@@ -1,0 +1,21 @@
+# Local credentials and device state
+private/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+deploy-config.json
+backups/
+artifacts/
+logs/
+
+# Local build caches
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.DS_Store
+Thumbs.db
