@@ -206,8 +206,23 @@ class MotrixAdapterTest(unittest.TestCase):
             restored_index = (nas_root / "home/u10001/plugin/motrix/src/ui/index.html").read_text(encoding="utf-8")
             self.assertIn(f"/plugin/10001/motrix/api/{ws_ticket}", restored_index)
 
-            # Uninstall motrix: program & registry entry removed, persistent /data/motrix-server/data & ws-ticket preserved
-            installer.uninstall("motrix")
+            # Uninstall motrix: stops motrix-web-proxy.service AND motrix-server container,
+            # removes program & registry entry, preserves persistent /data/motrix-server/data & ws-ticket
+            uninstall_cmds: list[list[str]] = []
+            with (
+                patch.object(installer, "_run_cmd", side_effect=lambda cmd: uninstall_cmds.append(cmd)),
+                patch.object(installer, "_container_query_running", return_value=False),
+            ):
+                installer.uninstall("motrix")
+
+            self.assertIn(
+                ["systemctl", "disable", "--now", "motrix-web-proxy.service"],
+                uninstall_cmds,
+            )
+            self.assertIn(
+                ["/data/docker/docker", "stop", "motrix-server"],
+                uninstall_cmds,
+            )
             reg_after_uninstall = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertNotIn("motrix", reg_after_uninstall)
             self.assertIn("sysmon", reg_after_uninstall)
@@ -278,6 +293,73 @@ class MotrixAdapterTest(unittest.TestCase):
             self.assertIn("rollback was aborted", str(ctx.exception))
             self.assertTrue((nas_root / "etc/systemd/system/motrix-web-proxy.service").is_file())
             self.assertTrue((nas_root / "data/backup/plugins/motrix/ws-ticket").is_file())
+
+    def test_motrix_proxy_socket_health_failure_rolls_back_and_stops_started_container(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["motrix"],
+            )
+
+            nas_root = work / "nas-root"
+            token_file = nas_root / "data/motrix-server/data/operator-token"
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            token_file.write_text("motrix_secret_operator_token_123\n", encoding="utf-8")
+
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=True,
+            )
+
+            # Container was NOT running before install; container health passes,
+            # but Unix socket proxy returns HTTP 503 (e.g., proxy failed to read token).
+            recorded_cmds: list[list[str]] = []
+            with (
+                patch.object(installer, "_detect_nas_ip", return_value="192.168.31.88"),
+                patch.object(installer, "_run_cmd", side_effect=lambda cmd: recorded_cmds.append(cmd)),
+                patch.object(installer, "_unit_query", return_value=False),
+                patch.object(installer, "_container_query_running", return_value=False),
+                patch.object(installer, "_wait_health", return_value=None),
+                patch.object(
+                    installer,
+                    "_probe_unix_socket_http",
+                    side_effect=OSError("proxy socket unavailable"),
+                ),
+                patch("hub.installer.time.sleep", return_value=None),
+                patch(
+                    "hub.installer.time.monotonic",
+                    side_effect=[0.0, 0.5, 25.0],
+                ),
+            ):
+                with self.assertRaises(HubError) as ctx:
+                    installer.install("motrix")
+
+            self.assertIn("Unix socket health check failed", str(ctx.exception))
+            self.assertIn(
+                ["/data/docker/docker", "start", "motrix-server"],
+                recorded_cmds,
+            )
+            self.assertIn(
+                ["systemctl", "stop", "motrix-web-proxy.service"],
+                recorded_cmds,
+            )
+            self.assertIn(
+                ["/data/docker/docker", "stop", "motrix-server"],
+                recorded_cmds,
+            )
+            self.assertFalse((nas_root / "etc/systemd/system/motrix-web-proxy.service").exists())
+            self.assertFalse((installer.state_dir / "motrix.json").exists())
 
 
 if __name__ == "__main__":

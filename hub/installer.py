@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,9 @@ from .signing import SignatureError, extract_verified_bundle, sha256_digest, ver
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
 MOTRIX_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+$")
 MOTRIX_TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
+MOTRIX_DOCKER_BIN = "/data/docker/docker"
+MOTRIX_CONTAINER_NAME = "motrix-server"
+MOTRIX_PROXY_SOCK_PATH = "/run/motrix-web-proxy/proxy.sock"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
 HUB_PACKAGE_DIR = Path(__file__).resolve().parent
 HUB_RESTORE_TEMPLATE_PATH = (
@@ -136,6 +141,14 @@ class HubInstaller:
             detail = (res.stderr or res.stdout or "command failed").strip()
             raise HubError(f"{cmd[0]} failed: {detail}")
 
+    def _run_cmd_best_effort(self, cmd: list[str]) -> None:
+        if not self.execute_system:
+            return
+        try:
+            self._run_cmd(cmd)
+        except Exception:
+            pass
+
     def _unit_query(self, subcmd: str, unit_name: str) -> bool:
         if not self.execute_system:
             return False
@@ -157,11 +170,27 @@ class HubInstaller:
     ) -> None:
         if not self.execute_system:
             return
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
+        self._run_cmd_best_effort(["systemctl", "daemon-reload"])
         if was_enabled:
-            subprocess.run(["systemctl", "enable", unit_name], capture_output=True, check=False)
+            self._run_cmd_best_effort(["systemctl", "enable", unit_name])
         if was_active:
-            subprocess.run(["systemctl", "restart", unit_name], capture_output=True, check=False)
+            self._run_cmd_best_effort(["systemctl", "restart", unit_name])
+
+    def _container_query_running(self, container_name: str) -> bool:
+        if not self.execute_system:
+            return False
+        res = subprocess.run(
+            [MOTRIX_DOCKER_BIN, "inspect", "-f", "{{.State.Running}}", container_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 0 and res.stdout.strip().lower() == "true"
+
+    def _stop_and_confirm_container_stopped(self, container_name: str) -> None:
+        self._run_cmd([MOTRIX_DOCKER_BIN, "stop", container_name])
+        if self._container_query_running(container_name):
+            raise HubError(f"Container {container_name} is still running after docker stop")
 
     def _wait_health(self, url: str, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
@@ -176,6 +205,61 @@ class HubInstaller:
                 last_err = exc
             time.sleep(0.3)
         raise HubError(f"Health check failed for {url}: {last_err}")
+
+    def _probe_unix_socket_http(self, socket_path: Path, path: str, timeout: float = 2.0) -> int:
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            res = subprocess.run(
+                [
+                    "curl",
+                    "-fsS",
+                    "-o",
+                    os.devnull,
+                    "-w",
+                    "%{http_code}",
+                    "--max-time",
+                    str(int(max(1, timeout))),
+                    "--unix-socket",
+                    str(socket_path),
+                    f"http://localhost{path}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "curl unix-socket probe failed").strip()
+                raise OSError(detail)
+            return int(res.stdout.strip() or "0")
+
+        with socket.socket(af_unix, socket.SOCK_STREAM) as raw_sock:
+            raw_sock.settimeout(timeout)
+            raw_sock.connect(str(socket_path))
+            conn = http.client.HTTPConnection("localhost", timeout=timeout)
+            conn.sock = raw_sock
+            try:
+                conn.request("GET", path)
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                conn.sock = None
+
+    def _wait_unix_socket_health(
+        self, socket_path: Path, path: str = "/healthz", timeout: float = 20.0
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                status = self._probe_unix_socket_http(socket_path, path, timeout=2.0)
+                if 200 <= status < 400:
+                    return
+                last_err = HubError(f"HTTP {status} from unix:{socket_path}{path}")
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.3)
+        raise HubError(f"Unix socket health check failed for {socket_path}{path}: {last_err}")
 
     def _render_template(self, text: str, extra: dict[str, str] | None = None) -> str:
         rendered = (
@@ -559,6 +643,8 @@ class HubInstaller:
             legacy_rollback_journal: list[dict[str, Any]] = []
             migrated_data_paths: list[Path] = []
             created_hub_release: Path | None = None
+            motrix_container_was_running = False
+            motrix_container_started = False
             new_service_started = False
             registry_modified = False
 
@@ -609,8 +695,12 @@ class HubInstaller:
                 self._run_cmd(["systemctl", "daemon-reload"])
                 self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
-                if manifest["id"] == "motrix" and self.execute_system:
-                    self._run_cmd(["/data/docker/docker", "start", "motrix-server"])
+                if manifest["id"] == "motrix":
+                    motrix_container_was_running = self._container_query_running(
+                        MOTRIX_CONTAINER_NAME
+                    )
+                    motrix_container_started = True
+                    self._run_cmd([MOTRIX_DOCKER_BIN, "start", MOTRIX_CONTAINER_NAME])
                     egress_script = current_link / "ensure-egress.sh"
                     if egress_script.is_file():
                         self._run_cmd(["/bin/sh", str(egress_script)])
@@ -619,6 +709,10 @@ class HubInstaller:
                 self._run_cmd(["systemctl", "reload", "nginx"])
                 if self.execute_system:
                     self._wait_health(f"http://127.0.0.1:{manifest['port']}{manifest['healthPath']}")
+                    if manifest["id"] == "motrix":
+                        self._wait_unix_socket_health(
+                            self._host(MOTRIX_PROXY_SOCK_PATH), manifest["healthPath"]
+                        )
 
                 self.registry.upsert_plugin(manifest, self.user_id)
                 registry_modified = True
@@ -645,6 +739,19 @@ class HubInstaller:
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
                             f"current program and user data were preserved to prevent concurrent writers"
                         ) from exc
+                if (
+                    manifest["id"] == "motrix"
+                    and motrix_container_started
+                    and not motrix_container_was_running
+                ):
+                    try:
+                        self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
+                    except Exception as stop_exc:
+                        raise HubError(
+                            f"Installation failed ({exc}), and rollback was aborted because "
+                            f"container {MOTRIX_CONTAINER_NAME} could not be confirmed stopped ({stop_exc}); "
+                            f"current program and user data were preserved to prevent orphaned download writer"
+                        ) from exc
                 for key, path in tracked.items():
                     _remove_path(path)
                     if had_existing[key]:
@@ -659,15 +766,11 @@ class HubInstaller:
                     self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
                 self._restore_legacy_journal(manifest["id"], legacy_rollback_journal)
                 if self.execute_system:
-                    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
-                    subprocess.run(["nginx", "-t"], capture_output=True, check=False)
+                    self._run_cmd_best_effort(["systemctl", "daemon-reload"])
+                    self._run_cmd_best_effort(["nginx", "-t"])
                     if had_existing["service"]:
-                        subprocess.run(
-                            ["systemctl", "restart", manifest["service"]],
-                            capture_output=True,
-                            check=False,
-                        )
-                    subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, check=False)
+                        self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
+                    self._run_cmd_best_effort(["systemctl", "reload", "nginx"])
                 if isinstance(exc, HubError):
                     raise
                 raise HubError(f"Installation failed and was rolled back: {exc}") from exc
@@ -697,6 +800,8 @@ class HubInstaller:
 
         self._disarm_legacy_restore(manifest["id"], manifest["service"])
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
+        if manifest["id"] == "motrix":
+            self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
 
         ui_key = manifest["paths"]["uiKey"]
         cleanup_paths = [
