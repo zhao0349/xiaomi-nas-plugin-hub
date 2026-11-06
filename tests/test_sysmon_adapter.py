@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import hub.installer as installer_mod
 from hub.installer import HubError, HubInstaller
 from scripts.build_catalog import build_catalog
 
@@ -90,15 +91,55 @@ class SysmonAdapterTest(unittest.TestCase):
             self.assertTrue(legacy_service_unit.is_file())
             self.assertTrue(legacy_restore_sh.is_file())
 
-            # Case 2: nginx -t fails after legacy files were moved -> rollback restores all legacy files
+            # Case 2: archive copy fails AFTER systemctl disable --now succeeded -> restores unit state
+            restored_units: list[tuple[str, bool, bool]] = []
+            orig_replace = installer_mod._replace_tree_or_file
+
+            def fail_archive_copy(src: Path, dst: Path) -> None:
+                if dst.name == "sysmon-restore.service.legacy":
+                    raise OSError("disk full archiving legacy unit")
+                orig_replace(src, dst)
+
+            with (
+                patch.object(installer, "_unit_query", return_value=True),
+                patch.object(
+                    installer,
+                    "_restore_legacy_unit_state",
+                    side_effect=lambda u, en, ac: restored_units.append((u, en, ac)),
+                ),
+                patch("hub.installer._replace_tree_or_file", side_effect=fail_archive_copy),
+            ):
+                with self.assertRaises(HubError):
+                    installer.install("sysmon")
+
+            self.assertEqual(restored_units, [("sysmon-restore.service", True, True)])
+            self.assertTrue(legacy_restore_unit.is_file())
+            self.assertTrue(legacy_service_unit.is_file())
+            self.assertTrue(legacy_restore_sh.is_file())
+
+            # Case 3: nginx -t fails after legacy files were moved -> rollback restores all legacy files & unit state
+            restored_units.clear()
+
             def fail_on_nginx(cmd: list[str]) -> None:
                 if cmd == ["nginx", "-t"]:
                     raise HubError("nginx config test failed")
 
-            with patch.object(installer, "_run_cmd", side_effect=fail_on_nginx):
+            with (
+                patch.object(installer, "_unit_query", return_value=True),
+                patch.object(
+                    installer,
+                    "_restore_legacy_unit_state",
+                    side_effect=lambda u, en, ac: restored_units.append((u, en, ac)),
+                ),
+                patch.object(installer, "_run_cmd", side_effect=fail_on_nginx),
+            ):
                 with self.assertRaises(HubError):
                     installer.install("sysmon")
 
+            self.assertEqual(
+                restored_units,
+                [("sysmon.service", True, True), ("sysmon-restore.service", True, True)],
+            )
             self.assertTrue(legacy_restore_unit.is_file())
             self.assertTrue(legacy_service_unit.is_file())
             self.assertTrue(legacy_restore_sh.is_file())
@@ -191,6 +232,33 @@ class SysmonAdapterTest(unittest.TestCase):
             )
             deployed_hub_cwd = nas_root / "data/plugin/plugin-hub/current"
             self.assertTrue((deployed_hub_cwd / "hub" / "cli.py").is_file())
+
+            # Execute install/upgrade directly from deployed /data/plugin/plugin-hub/current (no SameFileError)
+            reinstall_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "hub.cli",
+                    "--catalog-dir",
+                    str(catalog_dir),
+                    "--public-key",
+                    str(pub_key),
+                    "--user-id",
+                    "u10001",
+                    "--root",
+                    str(nas_root),
+                    "--no-system",
+                    "install",
+                    "sysmon",
+                ],
+                cwd=deployed_hub_cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            reinstall_res = json.loads(reinstall_proc.stdout.strip())
+            self.assertTrue(reinstall_res["ok"])
+            self.assertEqual(reinstall_res["version"], "1.0.1-hub.1")
 
             nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-sysmon.conf").read_text(encoding="utf-8")
             self.assertIn("^/plugin/u?10001/sysmon/api/", nginx_conf)

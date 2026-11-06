@@ -75,6 +75,15 @@ def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
         shutil.copytree(target_dir, link_path)
 
 
+def _is_same_dir(path_a: Path, path_b: Path) -> bool:
+    if not path_a.exists() or not path_b.exists():
+        return False
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return path_a.resolve() == path_b.resolve()
+
+
 class HubInstaller:
     """Manages bundle-v1 installation, legacy restore handover, and boot recovery."""
 
@@ -132,6 +141,17 @@ class HubInstaller:
         )
         return res.returncode == 0
 
+    def _restore_legacy_unit_state(
+        self, unit_name: str, was_enabled: bool, was_active: bool
+    ) -> None:
+        if not self.execute_system:
+            return
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
+        if was_enabled:
+            subprocess.run(["systemctl", "enable", unit_name], capture_output=True, check=False)
+        if was_active:
+            subprocess.run(["systemctl", "restart", unit_name], capture_output=True, check=False)
+
     def _wait_health(self, url: str, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
         last_err: Exception | None = None
@@ -153,16 +173,20 @@ class HubInstaller:
             .replace("__URL_USER_ID__", self.uid_num)
         )
 
-    def _deploy_hub_restore_runtime(self) -> tuple[Path, Path]:
-        """Deploy /data/plugin/plugin-hub/current/hub and /etc/systemd/system/xiaomi-plugin-hub-restore.service."""
-        hub_release = self.hub_root / "releases" / "hub-v1"
-        hub_pkg_dst = hub_release / "hub"
-        hub_pkg_dst.mkdir(parents=True, exist_ok=True)
-        for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
-            shutil.copy2(py_file, hub_pkg_dst / py_file.name)
-
+    def _deploy_hub_restore_runtime(self, op_id: str) -> Path | None:
+        """Deploy Hub CLI runtime into a new release dir (unless running from current) and write restore unit."""
         hub_current = self.hub_root / "current"
-        _link_or_copy_dir(hub_release, hub_current)
+        current_hub_pkg = hub_current / "hub"
+        created_hub_release: Path | None = None
+
+        if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
+            hub_release = self.hub_root / "releases" / f"hub-{op_id}"
+            hub_pkg_dst = hub_release / "hub"
+            hub_pkg_dst.mkdir(parents=True, exist_ok=True)
+            for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
+                shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            created_hub_release = hub_release
+            _link_or_copy_dir(hub_release, hub_current)
 
         if HUB_RESTORE_TEMPLATE_PATH.is_file():
             raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -172,7 +196,7 @@ class HubInstaller:
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         restore_unit_target.parent.mkdir(parents=True, exist_ok=True)
         restore_unit_target.write_text(rendered_unit, encoding="utf-8")
-        return hub_current, restore_unit_target
+        return created_hub_release
 
     def _disarm_legacy_restore(
         self,
@@ -194,28 +218,36 @@ class HubInstaller:
                 return
             was_enabled = self._unit_query("is-enabled", unit_name) if unit_name else False
             was_active = self._unit_query("is-active", unit_name) if unit_name else False
+            archived_dst = migration_target / archive_name
+
+            # Register in rollback_journal BEFORE any side effect (disable or file copy)
+            journal_entry: dict[str, Any] = {
+                "original": src,
+                "archived": archived_dst,
+                "prev_archive_backup": None,
+                "file_archived": False,
+                "unit_name": unit_name,
+                "was_enabled": was_enabled,
+                "was_active": was_active,
+                "unit_disabled": False,
+            }
+            if rollback_journal is not None:
+                rollback_journal.append(journal_entry)
+
             if unit_name:
                 self._run_cmd(["systemctl", "disable", "--now", unit_name])
+                journal_entry["unit_disabled"] = True
+
             migration_target.mkdir(parents=True, exist_ok=True)
-            archived_dst = migration_target / archive_name
             had_previous_archive = archived_dst.exists() or archived_dst.is_symlink()
-            prev_archive_backup: Path | None = None
             if had_previous_archive and rollback_journal is not None:
                 prev_archive_backup = migration_target / f"{archive_name}.prev-bak"
                 _replace_tree_or_file(archived_dst, prev_archive_backup)
+                journal_entry["prev_archive_backup"] = prev_archive_backup
+
             _replace_tree_or_file(src, archived_dst)
+            journal_entry["file_archived"] = True
             _remove_path(src)
-            if rollback_journal is not None:
-                rollback_journal.append(
-                    {
-                        "original": src,
-                        "archived": archived_dst,
-                        "prev_archive_backup": prev_archive_backup,
-                        "unit_name": unit_name,
-                        "was_enabled": was_enabled,
-                        "was_active": was_active,
-                    }
-                )
             actions["archived"].append(str(archived_dst))
 
         if legacy_restore_unit.exists() or legacy_restore_unit.is_symlink():
@@ -246,23 +278,23 @@ class HubInstaller:
             orig: Path = item["original"]
             archived: Path = item["archived"]
             prev_bak: Path | None = item["prev_archive_backup"]
-            if archived.exists() or archived.is_symlink():
-                _replace_tree_or_file(archived, orig)
-                _remove_path(archived)
+            if item.get("file_archived"):
+                if archived.exists() or archived.is_symlink():
+                    _replace_tree_or_file(archived, orig)
+                    _remove_path(archived)
+            else:
+                if (orig.exists() or orig.is_symlink()) and (
+                    archived.exists() or archived.is_symlink()
+                ):
+                    _remove_path(archived)
             if prev_bak is not None and (prev_bak.exists() or prev_bak.is_symlink()):
                 _replace_tree_or_file(prev_bak, archived)
                 _remove_path(prev_bak)
             unit_name: str | None = item["unit_name"]
-            if unit_name and self.execute_system:
-                subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
-                if item["was_enabled"]:
-                    subprocess.run(
-                        ["systemctl", "enable", unit_name], capture_output=True, check=False
-                    )
-                if item["was_active"]:
-                    subprocess.run(
-                        ["systemctl", "restart", unit_name], capture_output=True, check=False
-                    )
+            if unit_name and item.get("unit_disabled"):
+                self._restore_legacy_unit_state(
+                    unit_name, bool(item["was_enabled"]), bool(item["was_active"])
+                )
         migration_target = self.migrations_dir / plugin_id
         if migration_target.is_dir() and not any(migration_target.iterdir()):
             shutil.rmtree(migration_target, ignore_errors=True)
@@ -373,13 +405,14 @@ class HubInstaller:
                     _replace_tree_or_file(path, backup_dir / key)
 
             legacy_rollback_journal: list[dict[str, Any]] = []
+            created_hub_release: Path | None = None
             registry_modified = False
 
             try:
                 migration_info = self._disarm_legacy_restore(
                     manifest["id"], manifest["service"], rollback_journal=legacy_rollback_journal
                 )
-                self._deploy_hub_restore_runtime()
+                created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
                 _replace_tree_or_file(staging_dir / "ui", ui_cache)
@@ -429,6 +462,8 @@ class HubInstaller:
                     if had_existing[key]:
                         _replace_tree_or_file(backup_dir / key, path)
                 _remove_path(release_dir)
+                if created_hub_release is not None:
+                    _remove_path(created_hub_release)
                 if registry_modified:
                     self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
                 self._restore_legacy_journal(manifest["id"], legacy_rollback_journal)
