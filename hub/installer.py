@@ -26,7 +26,7 @@ HUB_RESTORE_TEMPLATE_PATH = (
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=xiaomi-sysmon.service
+Before=xiaomi-sysmon.service xiaomi-dockerctl.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]
@@ -192,11 +192,29 @@ class HubInstaller:
             raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
         else:
             raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
-        rendered_unit = self._render_template(raw_unit)
+        rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         restore_unit_target.parent.mkdir(parents=True, exist_ok=True)
-        restore_unit_target.write_text(rendered_unit, encoding="utf-8")
+        restore_unit_target.write_bytes(rendered_unit.encode("utf-8"))
         return created_hub_release
+
+    def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:
+        """Migrate plugin-specific legacy runtime data into persistent storage before starting service."""
+        migrated: list[str] = []
+        if plugin_id == "dockerctl":
+            legacy_compose = self._host("/tmp/dockerctl/compose")
+            persistent_compose = self._host("/data/backup/plugins/dockerctl/compose")
+            if legacy_compose.is_dir():
+                persistent_compose.mkdir(parents=True, exist_ok=True)
+                for old_proj in sorted(legacy_compose.iterdir()):
+                    if not old_proj.is_dir():
+                        continue
+                    dst_proj = persistent_compose / old_proj.name
+                    if not dst_proj.exists() and not dst_proj.is_symlink():
+                        created_paths.append(dst_proj)
+                        _replace_tree_or_file(old_proj, dst_proj)
+                        migrated.append(old_proj.name)
+        return migrated
 
     def _disarm_legacy_restore(
         self,
@@ -405,6 +423,7 @@ class HubInstaller:
                     _replace_tree_or_file(path, backup_dir / key)
 
             legacy_rollback_journal: list[dict[str, Any]] = []
+            migrated_data_paths: list[Path] = []
             created_hub_release: Path | None = None
             registry_modified = False
 
@@ -412,6 +431,9 @@ class HubInstaller:
                 migration_info = self._disarm_legacy_restore(
                     manifest["id"], manifest["service"], rollback_journal=legacy_rollback_journal
                 )
+                migrated_items = self._migrate_legacy_data(manifest["id"], migrated_data_paths)
+                if migrated_items:
+                    migration_info["migratedCompose"] = migrated_items
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
@@ -422,14 +444,14 @@ class HubInstaller:
 
                 svc_content = self._render_template(
                     (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8")
-                )
+                ).replace("\r\n", "\n")
                 nginx_content = self._render_template(
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8")
-                )
+                ).replace("\r\n", "\n")
                 service_target.parent.mkdir(parents=True, exist_ok=True)
                 nginx_target.parent.mkdir(parents=True, exist_ok=True)
-                service_target.write_text(svc_content, encoding="utf-8")
-                nginx_target.write_text(nginx_content, encoding="utf-8")
+                service_target.write_bytes(svc_content.encode("utf-8"))
+                nginx_target.write_bytes(nginx_content.encode("utf-8"))
 
                 _link_or_copy_dir(release_dir, current_link)
 
@@ -464,6 +486,8 @@ class HubInstaller:
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
+                for migrated_path in reversed(migrated_data_paths):
+                    _remove_path(migrated_path)
                 if registry_modified:
                     self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
                 self._restore_legacy_journal(manifest["id"], legacy_rollback_journal)

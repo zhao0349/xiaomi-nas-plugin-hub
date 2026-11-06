@@ -125,6 +125,9 @@ def build_plugin_bundle(
     }
 
 
+DEFAULT_PLUGIN_IDS = ["sysmon", "dockerctl"]
+
+
 def build_catalog(
     minas_dir: Path,
     output_dir: Path,
@@ -145,7 +148,21 @@ def build_catalog(
     fingerprint = ensure_signing_key(signing_key.resolve(), pub_key, create=create_key)
     (output_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
 
-    selected = plugin_ids or ["sysmon"]
+    if plugin_ids is not None:
+        selected = plugin_ids
+    elif not allow_unverified_source:
+        selected = list(DEFAULT_PLUGIN_IDS)
+    else:
+        selected = []
+        for pid in DEFAULT_PLUGIN_IDS:
+            spec_path = adapters_root / pid / "spec.json"
+            if spec_path.is_file():
+                spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                if (minas_dir / spec["upstreamSubdir"]).is_dir():
+                    selected.append(pid)
+        if not selected:
+            selected = list(DEFAULT_PLUGIN_IDS)
+
     packages = [
         build_plugin_bundle(adapters_root / pid, minas_dir, output_dir, signing_key.resolve())
         for pid in selected
@@ -170,17 +187,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--create-key", action="store_true", help="Create signing key if missing")
     parser.add_argument("--output", type=Path, required=True, help="Output catalog directory")
     parser.add_argument(
+        "--plugins",
+        type=str,
+        default=None,
+        help="Comma-separated plugin IDs to build (default: all active hub plugins)",
+    )
+    parser.add_argument(
         "--allow-unverified-source",
         action="store_true",
         help="Skip git commit verification (for synthetic offline unit test fixtures only)",
     )
     args = parser.parse_args(argv)
+    plugin_ids = [item.strip() for item in args.plugins.split(",") if item.strip()] if args.plugins else None
     info = build_catalog(
         minas_dir=args.minas_dir,
         output_dir=args.output,
         signing_key=args.signing_key,
         create_key=args.create_key,
         allow_unverified_source=args.allow_unverified_source,
+        plugin_ids=plugin_ids,
     )
     print(
         f"Built {len(info['catalog']['packages'])} package(s) into {args.output}; "

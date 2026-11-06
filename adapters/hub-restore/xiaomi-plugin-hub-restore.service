@@ -1,7 +1,7 @@
 [Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=xiaomi-sysmon.service
+Before=xiaomi-sysmon.service xiaomi-dockerctl.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]

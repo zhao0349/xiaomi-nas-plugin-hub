@@ -10,14 +10,17 @@
   - **M1 离线实现**（PR #2，分支 `m1-sysmon-offline`）：
     - **M1a 基础模块**（[`hub/`](../hub/)）：实现兼容 `bundle-v1` 的 OpenSSL P-256 分离签名与校验（[`hub/signing.py`](../hub/signing.py)）、清单与目录校验（[`hub/manifest.py`](../hub/manifest.py)）、`/run/lock/minas-plugin-restore.lock` 排他锁 + 临时文件原子替换的注册表协调器及单条目回滚（[`hub/registry.py`](../hub/registry.py)）、支持隔离根目录的安装/升级/卸载/事务级回滚/开机恢复管理器（[`hub/installer.py`](../hub/installer.py)）及命令行入口（[`hub/cli.py`](../hub/cli.py)）。
     - **M1b `sysmon` 包适配与恢复交接**（[`adapters/sysmon/`](../adapters/sysmon/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)）：交付 `sysmon`（`1.0.1-hub.1`）适配清单、systemd 单元、独立 Nginx 反代配置、安装事务自动部署并启用的统一受管开机恢复单元 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 与 `/data/plugin/plugin-hub/current/hub/cli.py`，以及校核上游锁定 commit 的包构建器；完成旧 `sysmon-restore.service` / `restore.sh` 的事务级停用交接、失败回滚与重启后恢复/卸载后不复活的离线验证。
-- 未开始：M1 真机部署与共存验证（需设备型号/固件与用户明确授权）、M2（`dockerctl`、`pcbackup`）及 M3/M4 适配。
+  - **M2a `dockerctl` 离线适配与 CI 自动化**（PR #3，分支 `m2a-dockerctl`）：
+    - 新增 [`adapters/dockerctl/`](../adapters/dockerctl/)（[`spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service)、[`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)），完成 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）签名包构建、shebang 脚本可执行权限保留（`runtime/skopeo-container`）、旧 `/tmp/dockerctl/compose/*` 到 `/data/backup/plugins/dockerctl/compose/*` 的单向合并迁移与失败回滚，以及与 `sysmon` 和官方应用的共存、重启恢复和卸载保留用户 Compose 数据验证。
+    - 新增 GitHub Actions 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 Linux 环境自动执行 Markdown 链接校验、单元测试以及基于锁定上游 commit 的离线签名目录构建与安装/恢复全链路验证。
+- 未开始：M2b（`pcbackup` 适配及状态迁移）、M3/M4 适配，以及 NAS 真机部署与共存验证（需设备型号/固件与用户明确授权）。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
 
 ## 下一位智能体的首个任务
 
-1. 若尚未获得真机部署授权：执行 **M2a（`dockerctl` 离线适配）**，阅读锁定提交 `minas_plugin` 中 `xiaomi-nas-plugin-dockerctl` 的 `INFO`、后端服务、UI 与恢复脚本，在 `adapters/dockerctl/` 下编写 `bundle-v1` 适配规格与配置模板，并补充离线隔离生命周期与恢复测试。
-2. 若用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行 M1 真机共存、升级、卸载与重启验证。
+1. 若尚未获得真机部署授权：执行 **M2b（`pcbackup` 适配及状态迁移）**，阅读锁定提交 `minas_plugin` 中 `xiaomi-nas-plugin-pcbackup` 的 `INFO`、`scripts/control`、`deploy/deploy.sh`、后端服务与 UI，在 `adapters/pcbackup/` 下编写 `bundle-v1` 适配规格与配置模板，实现首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的安全单向状态迁移（若目标状态已存在则绝不覆盖），并补充离线隔离生命周期、状态迁移与恢复测试。
+2. 若用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行已适配插件的真机共存、升级、卸载与重启验证。
 
 不得把本交接文档当作真机部署或自动合并授权。
 
@@ -50,4 +53,18 @@
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建签名目录并运行 `python -X utf8 -m hub.cli ... install/inventory/restore/uninstall sysmon`：全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标 NAS 型号/固件上 `xiaomi-sysmon.service`、`xiaomi-plugin-hub-restore.service` 与 `xiaomi-sysmon.conf` 的实际 systemd/Nginx 重载、`plugin.cgi` 下静态资源加载、真实重启后与官方市场共存表现。
-- **下一项具体工作**：进入 M2a（`dockerctl` 离线适配）或在获得用户真机授权后执行 M1 真机共存验收。
+- **下一项具体工作**：进入 M2a（`dockerctl` 离线适配）。
+
+### M2a `dockerctl` 离线适配与 CI 自动化（2026-11-06）
+
+- **分支 / PR**：`m2a-dockerctl`（PR #3）
+- **改动行为**：
+  - 新增 [`adapters/dockerctl/spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service) 与 [`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)，将 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表。
+  - 更新 [`hub/signing.py`](../hub/signing.py) 对含 `#!` shebang 的无后缀脚本（如 `runtime/skopeo-container`）自动赋予 `0755` 可执行权限；更新 [`hub/installer.py`](../hub/installer.py) 支持 `dataMigrations`（将旧 `/tmp/dockerctl/compose/*` 按子目录补充迁移至 `/data/backup/plugins/dockerctl/compose/*`，已存在项目不覆盖，安装失败时回滚本次新增项目），并将 systemd/Nginx 模板写出统一规范为 LF 换行。
+  - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-dockerctl.service`，新增 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [`tests/test_dockerctl_adapter.py`](../tests/test_dockerctl_adapter.py)。
+- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
+  - `python -X utf8 -m unittest discover -s tests -v`：9 项测试全部通过。
+  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` 的签名目录，并验证隔离安装、重启恢复与卸载保留 Compose 数据。
+  - 文档相对链接校验与 `git diff --check`：通过。
+- **尚未验证的真机条件**：目标 NAS 上 `/data/docker/docker` 实际容器列表/启停/Compose 操作、`skopeo-container` 远端镜像摘要探测及 Nginx `/plugin/u<uid>/dockerctl/api/` 反代延迟。
+- **下一项具体工作**：进入 M2b（`pcbackup` 离线适配及状态迁移）。
