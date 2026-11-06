@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2026-11-06",
+  "upstreams": {
+    "minas_plugin": {
+      "repository": "https://github.com/lvmaple/minas_plugin.git",
+      "commit": "3f53223f5325742cc48876ffd1f786c066e5603d",
+      "license": "none-declared",
+      "redistribution": "blocked",
+      "notes": "No repository or plugin license; only the Motrix third-party assets carry their own MIT/third-party notices."
+    },
+    "plugin_market": {
+      "repository": "https://github.com/nijez/xiaomi-nas-plugin-market.git",
+      "commit": "8cce2f1340ab07221072abad272beee5e0f9c715",
+      "license": "none-declared",
+      "redistribution": "blocked",
+      "notes": "THIRD_PARTY_NOTICES.md states the license for the author's own code is not yet chosen."
+    }
+  }
+}
