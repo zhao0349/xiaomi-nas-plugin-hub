@@ -37,7 +37,7 @@ HUB_RESTORE_TEMPLATE_PATH = (
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=nginx.service xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
+Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]
