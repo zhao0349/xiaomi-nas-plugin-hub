@@ -1,0 +1,14 @@
+[Unit]
+Description=Xiaomi NAS Plugin Hub Managed Boot Restore
+After=network.target
+Before=xiaomi-sysmon.service
+ConditionPathExists=/data/plugin/plugin-hub/state
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/data/plugin/plugin-hub/current
+ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
+
+[Install]
+WantedBy=multi-user.target

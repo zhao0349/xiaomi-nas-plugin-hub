@@ -4,7 +4,7 @@
 
 本项目计划基于 [nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market) 的市场机制，逐步适配 [lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) 的插件。非小米官方项目，不代表上游作者背书。
 
-**当前状态：已完成 M0 基线与许可核实（见 [upstreams.lock.json](upstreams.lock.json) 与 [开发交接](docs/HANDOFF.md)），准备进入 M1 离线实现。尚无真机兼容性结论。** 本仓库未复制上游源码，也未操作 NAS。
+**当前状态：已完成 M0 基线核实与 M1 离线实现（`bundle-v1` 签名安装器、注册表加锁协调、旧恢复服务交接与 `sysmon` `1.0.1-hub.1` 包适配），待真机授权验证或推进 M2 离线适配。** 本仓库未复制上游源码，也未操作 NAS。
 
 ## 目标
 
@@ -26,4 +26,14 @@
 3. 依据 [架构设计](docs/ARCHITECTURE.md)、[上游记录](docs/UPSTREAMS.md) 和 [验证计划](docs/VALIDATION.md) 做小批次提交。
 4. 真机阶段遵循 [部署与回退计划](docs/DEPLOYMENT.md)。
 
-项目文档描述的是目标设计；只有带证据的完成记录才代表实现。仓库当前没有需要执行的构建或测试命令。
+项目文档描述的是目标设计；只有带证据的完成记录才代表实现。
+
+## 本地构建与测试
+
+```powershell
+# 运行离线单元测试（签名校验、注册表锁与冲突检查、sysmon 隔离生命周期与重启恢复）
+python -X utf8 -m unittest discover -s tests -v
+
+# 基于已检出的锁定提交 minas_plugin 本地构建签名目录（不入库、不提交私钥）
+python -X utf8 scripts/build_catalog.py --minas-dir <path-to-minas_plugin> --signing-key <path-to-key.pem> --output artifacts/catalog
+```
