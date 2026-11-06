@@ -141,10 +141,10 @@ class HubInstaller:
         )
         return res.returncode == 0
 
-    def _stop_service_best_effort(self, unit_name: str) -> None:
-        if not self.execute_system:
-            return
-        subprocess.run(["systemctl", "stop", unit_name], capture_output=True, check=False)
+    def _stop_and_confirm_service_stopped(self, unit_name: str) -> None:
+        self._run_cmd(["systemctl", "stop", unit_name])
+        if self._unit_query("is-active", unit_name):
+            raise HubError(f"Service {unit_name} is still active after systemctl stop")
 
     def _restore_legacy_unit_state(
         self, unit_name: str, was_enabled: bool, was_active: bool
@@ -487,8 +487,15 @@ class HubInstaller:
                         _remove_path(item["prev_archive_backup"])
             except Exception as exc:
                 if new_service_started:
-                    # Stop the running new writer BEFORE touching program files or state
-                    self._stop_service_best_effort(manifest["service"])
+                    # Confirm the running new writer is stopped BEFORE touching program files or starting legacy writer
+                    try:
+                        self._stop_and_confirm_service_stopped(manifest["service"])
+                    except Exception as stop_exc:
+                        raise HubError(
+                            f"Installation failed ({exc}), and rollback was aborted because "
+                            f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
+                            f"current program and user data were preserved to prevent concurrent writers"
+                        ) from exc
                 for key, path in tracked.items():
                     _remove_path(path)
                     if had_existing[key]:
