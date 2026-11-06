@@ -19,13 +19,16 @@
   - **M3a `motrix` 离线适配**（PR #5，分支 `m3a-motrix`）：
     - 新增 [`adapters/motrix/`](../adapters/motrix/)（[`spec.json`](../adapters/motrix/spec.json)、[`motrix-web-proxy.service`](../adapters/motrix/motrix-web-proxy.service)、[`xiaomi-motrix.conf`](../adapters/motrix/xiaomi-motrix.conf)），完成 `motrix`（`0.3.30-hub.1`，ID `95`，端口 `8080`）签名包构建。
     - 在 [`hub/installer.py`](../hub/installer.py) 中对齐上游 `deploy/install-web-proxy.sh`、`deploy/restore.sh` 与 `scripts/control`：自动读取或生成持久化 `/data/backup/plugins/motrix/ws-ticket`（`0600`），读取 `/data/motrix-server/data/operator-token`，在安装暂存区执行 `patch-web-assets.py` 注入插件前缀与 ticket，渲染 `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`）与权限 `0600` 的 `xiaomi-motrix.conf`（同时接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf`、`motrix-restore.service` 与 `restore.sh`），在安装就绪阶段同时探测 `http://127.0.0.1:8080/healthz` 与 `/run/motrix-web-proxy/proxy.sock` 的 `/healthz`，并在卸载与启动后回退时停止 `motrix-server` 容器（同时完整保留 `/data/motrix-server/data`、`/nas/pool0/<user>/data/motrix-downloads` 与 `ws-ticket`）。
-- 未开始：M3b（按需验证/审计市场内插件）、M4 体验与交付，以及 NAS 真机部署与共存验证（需设备型号/固件与用户明确授权）。
+  - **M3b 市场内插件统一构建与兼容验证**（PR #6，分支 `m3b-market-plugins`）：
+    - 新增 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`adapters/webdav/spec.json`](../adapters/webdav/spec.json)、[`adapters/qbittorrent/spec.json`](../adapters/qbittorrent/spec.json)、[`adapters/115sync/spec.json`](../adapters/115sync/spec.json) 与 [`adapters/aliyundrivesync/spec.json`](../adapters/aliyundrivesync/spec.json)，使 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 支持通过 `--market-dir` 从锁定的 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建全套 9 款社区插件签名目录（不向本仓库复制任何上游源码或图标）。
+    - 在 [`hub/installer.py`](../hub/installer.py) 中补齐 `manifest["requirements"]`（如 `115sync` 的 `runtime/requirements.txt` -> `/data/plugin/115-sync/current/lib`）校验与安装支持；在 [`hub/signing.py`](../hub/signing.py) 中对 ELF 二进制与 `/bin/*`（如 `webdav` 的 `runtime/bin/rclone`）自动赋予 `0755` 可执行权限并校验 `rclone` 锁定 SHA-256（`a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a`）；在 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 中将 `Before=` 扩展覆盖 `nginx.service` 与全部 9 款插件服务，解决 `devicemanager`、`115sync`、`aliyundrivesync` 的 Nginx `alias /home/<user>/plugin/<uiKey>/src/ui/` 在 NAS 重启后丢失前端资源的恢复缺口。
+- 未开始：M4 体验与交付（统一分类、导航、版本状态与发布交付说明），以及 NAS 真机部署、云盘授权账户与共存验证（需设备型号/固件、云盘授权与用户明确授权）。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
 
 ## 下一位智能体的首个任务
 
-1. 若尚未获得真机部署授权：执行 **M3b（按需插件契约兼容与共存验证）** 或进入 **M4（统一分类、导航、版本状态与发布交付文档）**，核对 `nijez/xiaomi-nas-plugin-market` 中已有 `bundle-v1` 插件（`devicemanager`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）在本项目 `HubInstaller` 下的兼容与共存表现，明确标注需云盘账户或真机环境的未验证项。
+1. 若尚未获得真机部署授权：执行 **M4（统一主要导航、图标、分类和状态；生成固定版本可验证包及升级说明）**，在不破坏已有插件独立后端与认证边界的前提下，补齐目录分类/渠道/状态元数据、发布包完整性校验脚本及升级回退说明文档。
 2. 若用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行已适配插件的真机共存、升级、卸载与重启验证。
 
 不得把本交接文档当作真机部署或自动合并授权。
@@ -101,4 +104,21 @@
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` + `motrix` 的四插件签名目录，并实测真实上游 `patch-web-assets.py` 资源补丁、隔离安装、重启恢复与卸载保留下载数据。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标 NAS 上 `ghcr.io/agalwood/motrix-server:2.0.0-beta.40` 容器实际运行、`iptables` `MOTRIX_EGRESS` 出网规则、真实 HTTP/BT 下载任务暂停继续与落盘、WebSocket `/rpc/events` 事件推送。
-- **下一项具体工作**：进入 M3b（按需插件契约兼容验证）或 M4。
+- **下一项具体工作**：进入 M3b（按需插件契约兼容验证）。
+
+### M3b 市场内插件统一构建与兼容验证（2026-11-06）
+
+- **分支 / PR**：`m3b-market-plugins`（PR #6）
+- **改动行为**：
+  - 新增 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)（ID `11001`，端口 `18080`）、[`adapters/webdav/spec.json`](../adapters/webdav/spec.json)（ID `11003`，端口 `18120`）、[`adapters/qbittorrent/spec.json`](../adapters/qbittorrent/spec.json)（ID `11004`，端口 `18122`）、[`adapters/115sync/spec.json`](../adapters/115sync/spec.json)（ID `1000`，端口 `18115`）与 [`adapters/aliyundrivesync/spec.json`](../adapters/aliyundrivesync/spec.json)（ID `1002`，端口 `18117`），扩展 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 支持 `--market-dir` 与 `--allow-missing-rclone`，实现从两份锁定上游提交一并生成 9 款社区插件签名目录。
+  - 更新 [`hub/installer.py`](../hub/installer.py) 新增 `_install_requirements()`，支持 `115sync` 的 `requirements: "runtime/requirements.txt"` 校验与 `--target <release/lib>` 依赖安装；更新 [`hub/signing.py`](../hub/signing.py) 对 ELF 二进制及 `/bin/*` 赋予 `0755` 权限；更新 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 覆盖 `nginx.service` 与全部 9 款受管插件服务，确保开机在 Nginx 与各插件服务启动前恢复 `/home/<user>/plugin/<uiKey>/src/ui`；新增 [`tests/test_market_plugins.py`](../tests/test_market_plugins.py) 并更新 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。
+- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
+  - `python -X utf8 -m unittest discover -s tests -v`：19 项测试全部通过。
+  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）执行 `scripts/build_catalog.py` 构建 9 款插件签名目录，完成全 9 款插件与官方应用（`baidupan`、`xunlei`）共存安装、模拟重启恢复与卸载保留持久化数据验证。
+  - 文档相对链接校验与 `git diff --check`：通过。
+- **尚未验证的真机与授权账户条件**：
+  - `115sync` / `aliyundrivesync`：需用户真实 115 OpenAPI / 阿里云盘扫码授权账户及外网可达环境以验证真实云端目录同步、断点续传与令牌刷新（未伪造授权完成）。
+  - `webdav`：需在 ARM64 NAS 真机放入经校验的 `rclone-v1.75.0-linux-arm64` 二进制（SHA-256 `a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a`）并验证客户端证书 DN 校验与远端 WebDAV 定时备份任务。
+  - `qbittorrent`：需在 NAS 真机 Docker 环境拉取 `ghcr.io/linuxserver/qbittorrent` 镜像并验证磁力/种子真实下载与 `--stop-owned` 容器回收。
+  - `devicemanager`：需在 NAS 真机验证 `/usr/sbin/smartctl` 磁盘健康与 `/data/docker/docker` 实时容器采样。
+- **下一项具体工作**：进入 M4（体验收敛、分类/状态元数据与可验证交付文档）。

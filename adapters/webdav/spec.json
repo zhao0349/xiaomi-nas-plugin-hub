@@ -1,0 +1,84 @@
+{
+  "id": "webdav",
+  "name": "WebDAV 文件桥",
+  "version": "0.2.0-rc5",
+  "summary": "NAS HTTPS 文件共享，以及远程 WebDAV 上传、下载与定时备份",
+  "upstreamSource": "plugin_market",
+  "upstreamSubdir": "projects/xiaomi-webdav-plugin",
+  "pluginId": 11003,
+  "port": 18120,
+  "releaseRoot": "/data/plugin/webdav",
+  "uiKey": "webdav",
+  "iconSource": "web/assets/webdav.png",
+  "iconName": "webdav-file-bridge.icon",
+  "rcloneBinary": {
+    "path": "bin/rclone",
+    "sha256": "a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a"
+  },
+  "runtime": {
+    "server.py": "server.py",
+    "engine.py": "engine.py",
+    "access.py": "access.py",
+    "multi_dav.py": "multi_dav.py",
+    "compatibility.py": "compatibility.py",
+    "vendor": "vendor",
+    "vendor-integrity.json": "vendor-integrity.json",
+    "scripts/check_after_upgrade.py": "scripts/check_after_upgrade.py",
+    "requirements-dav.txt": "requirements-dav.txt",
+    "bin": "bin",
+    "web": "web",
+    "licenses": "licenses",
+    "README.md": "README.md"
+  },
+  "ui": "web",
+  "serviceSource": "deploy/xiaomi-webdav.service",
+  "service": "xiaomi-webdav.service",
+  "nginxSource": "deploy/xiaomi-webdav.nginx.conf",
+  "nginx": "xiaomi-webdav.conf",
+  "healthPath": "/healthz",
+  "registry": {
+    "icon": "/icon/webdav-file-bridge.icon?v=0.1.0",
+    "frontend": {
+      "title": "WebDAV 文件桥",
+      "desc": "文件共享与备份",
+      "type": "url",
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "url": [
+        {
+          "dev_type": [
+            1
+          ],
+          "url": "/index.html#/webDavBridge_app"
+        },
+        {
+          "dev_type": [
+            2,
+            3,
+            4
+          ],
+          "url": "/index.html#/webDavBridge_pc"
+        }
+      ],
+      "sortid": 11003,
+      "widget": []
+    },
+    "info": {
+      "tags": [
+        "files",
+        "backup"
+      ],
+      "publisher": "community",
+      "ext": {
+        "admin": true
+      }
+    }
+  }
+}

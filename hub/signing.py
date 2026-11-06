@@ -134,6 +134,8 @@ def pack_deterministic_zip(source_dir: Path, target_zip: Path) -> None:
                 item.suffix == ".cgi"
                 or item.name.endswith(".sh")
                 or raw_bytes.startswith(b"#!")
+                or raw_bytes.startswith(b"\x7fELF")
+                or "/bin/" in f"/{rel}"
             )
             mode = 0o100755 if is_exec else 0o100644
             info.external_attr = (mode & 0xFFFF) << 16

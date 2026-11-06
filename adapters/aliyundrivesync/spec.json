@@ -1,0 +1,67 @@
+{
+  "id": "aliyundrivesync",
+  "name": "阿里云盘备份",
+  "version": "0.1.0",
+  "summary": "扫码连接阿里云盘并同步 NAS 文件",
+  "upstreamSource": "plugin_market",
+  "upstreamSubdir": "projects/xiaomi-aliyundrive-sync-plugin",
+  "pluginId": 1002,
+  "port": 18117,
+  "releaseRoot": "/data/plugin/aliyundrive-sync",
+  "uiKey": "aliyundrivesync",
+  "iconSource": "web/assets/aliyundrive-icon.png",
+  "iconName": "aliyundrive-sync.icon",
+  "runtime": {
+    "server.py": "server.py"
+  },
+  "ui": "web",
+  "serviceSource": "deploy/xiaomi-aliyundrive-sync.service",
+  "service": "xiaomi-aliyundrive-sync.service",
+  "nginxSource": "deploy/xiaomi-aliyundrive-sync.nginx.conf",
+  "nginx": "xiaomi-aliyundrive-sync.conf",
+  "healthPath": "/api/status",
+  "registry": {
+    "icon": "/icon/aliyundrive-sync.icon?v=0.1.0",
+    "frontend": {
+      "title": "阿里云盘备份",
+      "type": "url",
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "url": [
+        {
+          "dev_type": [
+            1
+          ],
+          "url": "/index.html#/aliyunDriveSync_app"
+        },
+        {
+          "dev_type": [
+            2,
+            3,
+            4
+          ],
+          "url": "/index.html#/aliyunDriveSync_pc"
+        }
+      ],
+      "sortid": 1002,
+      "widget": []
+    },
+    "info": {
+      "tags": [
+        "cloud",
+        "backup"
+      ],
+      "publisher": "community",
+      "ext": {
+        "admin": true
+      }
+    }
+  }
+}

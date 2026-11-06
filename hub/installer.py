@@ -37,7 +37,7 @@ HUB_RESTORE_TEMPLATE_PATH = (
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service
+Before=nginx.service xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]
@@ -261,6 +261,59 @@ class HubInstaller:
             time.sleep(0.3)
         raise HubError(f"Unix socket health check failed for {socket_path}{path}: {last_err}")
 
+    def _install_requirements(
+        self, staging_dir: Path, manifest: dict[str, Any], release_dir: Path
+    ) -> None:
+        requirements = manifest.get("requirements")
+        if not requirements:
+            return
+        req_path = staging_dir / str(requirements)
+        if not req_path.is_file():
+            raise HubError(f"Declared requirements file is missing in bundle: {requirements}")
+        if not self.execute_system:
+            return
+        pip_check = subprocess.run(
+            ["/usr/bin/python3", "-m", "pip", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if pip_check.returncode != 0:
+            self._run_cmd(["/usr/bin/python3", "-m", "ensurepip", "--upgrade"])
+        indexes = (
+            "https://pypi.org/simple",
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://mirrors.aliyun.com/pypi/simple",
+        )
+        fastest = indexes[0]
+        best_elapsed = float("inf")
+        for index in indexes:
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(index, timeout=4) as resp:
+                    elapsed = time.monotonic() - started
+                    if resp.status < 400 and elapsed < best_elapsed:
+                        best_elapsed = elapsed
+                        fastest = index
+            except Exception:
+                continue
+        self._run_cmd(
+            [
+                "/usr/bin/python3",
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-warn-script-location",
+                "--index-url",
+                fastest,
+                "--target",
+                str(release_dir / "lib"),
+                "-r",
+                str(req_path),
+            ]
+        )
+
     def _render_template(self, text: str, extra: dict[str, str] | None = None) -> str:
         rendered = (
             text.replace("__NAS_USER_ID__", self.user_id)
@@ -372,19 +425,23 @@ class HubInstaller:
         current_hub_pkg = hub_current / "hub"
         created_hub_release: Path | None = None
 
+        if HUB_RESTORE_TEMPLATE_PATH.is_file():
+            raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
+        else:
+            raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
+
         if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
             hub_release = self.hub_root / "releases" / f"hub-{op_id}"
             hub_pkg_dst = hub_release / "hub"
             hub_pkg_dst.mkdir(parents=True, exist_ok=True)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
+            deployed_tpl.parent.mkdir(parents=True, exist_ok=True)
+            deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
             created_hub_release = hub_release
             _link_or_copy_dir(hub_release, hub_current)
 
-        if HUB_RESTORE_TEMPLATE_PATH.is_file():
-            raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
-        else:
-            raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         restore_unit_target.parent.mkdir(parents=True, exist_ok=True)
@@ -666,6 +723,7 @@ class HubInstaller:
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
+                self._install_requirements(staging_dir, manifest, release_dir)
                 _replace_tree_or_file(staging_dir / "ui", ui_cache)
                 _replace_tree_or_file(staging_dir / "ui", ui_target)
                 _link_or_copy_dir(ui_target, www_link)

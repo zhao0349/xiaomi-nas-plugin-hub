@@ -59,28 +59,59 @@ def build_plugin_bundle(
     upstream_root: Path,
     catalog_dir: Path,
     signing_key: Path,
+    allow_unverified_source: bool = False,
+    allow_missing_rclone: bool = False,
 ) -> dict[str, Any]:
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
     plugin_src = upstream_root / spec["upstreamSubdir"]
     if not plugin_src.is_dir():
         raise RuntimeError(f"Missing plugin directory in upstream checkout: {plugin_src}")
 
+    rclone_spec = spec.get("rcloneBinary")
+    skip_runtime_keys: set[str] = set()
+    if isinstance(rclone_spec, dict):
+        rclone_rel = str(rclone_spec["path"])
+        rclone_expected_sha = str(rclone_spec["sha256"])
+        rclone_file = plugin_src / rclone_rel
+        if rclone_file.is_file():
+            if not allow_unverified_source:
+                actual_sha = sha256_digest(rclone_file)
+                if actual_sha != rclone_expected_sha:
+                    raise RuntimeError(
+                        f"rclone binary SHA-256 mismatch at {rclone_file}: "
+                        f"expected {rclone_expected_sha}, got {actual_sha}"
+                    )
+        elif allow_missing_rclone or allow_unverified_source:
+            skip_runtime_keys.add(rclone_rel.split("/", 1)[0])
+        else:
+            raise RuntimeError(
+                f"Missing verified Linux ARM64 rclone binary at {rclone_file} "
+                f"(expected SHA-256 {rclone_expected_sha}); place the binary or pass "
+                f"--allow-missing-rclone for offline contract testing"
+            )
+
     with tempfile.TemporaryDirectory(prefix=f"hub-bundle-{spec['id']}-") as tmp:
         stage = Path(tmp)
         for src_rel, dst_rel in spec["runtime"].items():
+            if src_rel in skip_runtime_keys and not (plugin_src / src_rel).exists():
+                continue
             _copy_entry(plugin_src / src_rel, stage / "runtime" / dst_rel)
         _copy_entry(plugin_src / spec["ui"], stage / "ui")
         _copy_entry(plugin_src / spec["iconSource"], stage / "icon")
-        _copy_entry(
-            adapter_dir / spec["serviceTemplate"],
-            stage / "config" / spec["service"],
+        service_src = (
+            adapter_dir / spec["serviceTemplate"]
+            if "serviceTemplate" in spec
+            else plugin_src / spec["serviceSource"]
         )
-        _copy_entry(
-            adapter_dir / spec["nginxTemplate"],
-            stage / "config" / spec["nginx"],
+        nginx_src = (
+            adapter_dir / spec["nginxTemplate"]
+            if "nginxTemplate" in spec
+            else plugin_src / spec["nginxSource"]
         )
+        _copy_entry(service_src, stage / "config" / spec["service"])
+        _copy_entry(nginx_src, stage / "config" / spec["nginx"])
 
-        manifest = {
+        manifest: dict[str, Any] = {
             "schemaVersion": 1,
             "id": spec["id"],
             "name": spec["name"],
@@ -97,6 +128,8 @@ def build_plugin_bundle(
             "healthPath": spec["healthPath"],
             "registry": spec["registry"],
         }
+        if spec.get("requirements"):
+            manifest["requirements"] = spec["requirements"]
         validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -111,6 +144,7 @@ def build_plugin_bundle(
     sign_detached(bundle_path, signing_key, sig_path)
     icon_filename = f"{spec['id']}.png"
     _copy_entry(plugin_src / spec["iconSource"], catalog_dir / "icons" / icon_filename)
+    channel = spec.get("channel") or ("candidate" if "-rc" in spec["version"] else "stable")
 
     return {
         "id": spec["id"],
@@ -121,11 +155,14 @@ def build_plugin_bundle(
         "signature": f"bundles/{sig_path.name}",
         "sha256": sha256_digest(bundle_path),
         "icon": f"icons/{icon_filename}",
-        "channel": "stable",
+        "channel": channel,
     }
 
 
-DEFAULT_PLUGIN_IDS = ["sysmon", "dockerctl", "pcbackup", "motrix"]
+MINAS_PLUGIN_IDS = ["sysmon", "dockerctl", "pcbackup", "motrix"]
+MARKET_PLUGIN_IDS = ["devicemanager", "webdav", "qbittorrent", "115sync", "aliyundrivesync"]
+DEFAULT_PLUGIN_IDS = MINAS_PLUGIN_IDS
+ALL_PLUGIN_IDS = MINAS_PLUGIN_IDS + MARKET_PLUGIN_IDS
 
 
 def build_catalog(
@@ -137,36 +174,63 @@ def build_catalog(
     lock_file: Path = REPO_ROOT / "upstreams.lock.json",
     adapters_root: Path = REPO_ROOT / "adapters",
     plugin_ids: list[str] | None = None,
+    market_dir: Path | None = None,
+    allow_missing_rclone: bool = False,
 ) -> dict[str, Any]:
     lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
-    expected_commit = lock_data["upstreams"]["minas_plugin"]["commit"]
+    expected_minas_commit = lock_data["upstreams"]["minas_plugin"]["commit"]
     if not allow_unverified_source:
-        verify_upstream_checkout(minas_dir, expected_commit)
+        verify_upstream_checkout(minas_dir, expected_minas_commit)
+    if market_dir is not None and not allow_unverified_source:
+        expected_market_commit = lock_data["upstreams"]["plugin_market"]["commit"]
+        verify_upstream_checkout(market_dir, expected_market_commit)
+
+    upstream_roots: dict[str, Path] = {"minas_plugin": minas_dir}
+    if market_dir is not None:
+        upstream_roots["plugin_market"] = market_dir
 
     output_dir = output_dir.resolve()
     pub_key = output_dir / "repository-public.pem"
     fingerprint = ensure_signing_key(signing_key.resolve(), pub_key, create=create_key)
     (output_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
 
+    default_candidates = ALL_PLUGIN_IDS if market_dir is not None else DEFAULT_PLUGIN_IDS
     if plugin_ids is not None:
         selected = plugin_ids
     elif not allow_unverified_source:
-        selected = list(DEFAULT_PLUGIN_IDS)
+        selected = list(default_candidates)
     else:
         selected = []
-        for pid in DEFAULT_PLUGIN_IDS:
+        for pid in default_candidates:
             spec_path = adapters_root / pid / "spec.json"
             if spec_path.is_file():
                 spec = json.loads(spec_path.read_text(encoding="utf-8"))
-                if (minas_dir / spec["upstreamSubdir"]).is_dir():
+                source_key = spec.get("upstreamSource", "minas_plugin")
+                source_root = upstream_roots.get(source_key)
+                if source_root is not None and (source_root / spec["upstreamSubdir"]).is_dir():
                     selected.append(pid)
         if not selected:
-            selected = list(DEFAULT_PLUGIN_IDS)
+            selected = list(default_candidates)
 
-    packages = [
-        build_plugin_bundle(adapters_root / pid, minas_dir, output_dir, signing_key.resolve())
-        for pid in selected
-    ]
+    packages: list[dict[str, Any]] = []
+    for pid in selected:
+        adapter_dir = adapters_root / pid
+        spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
+        source_key = spec.get("upstreamSource", "minas_plugin")
+        if source_key not in upstream_roots:
+            raise RuntimeError(
+                f"Plugin {pid!r} requires upstream source {source_key!r} (pass --market-dir)"
+            )
+        packages.append(
+            build_plugin_bundle(
+                adapter_dir=adapter_dir,
+                upstream_root=upstream_roots[source_key],
+                catalog_dir=output_dir,
+                signing_key=signing_key.resolve(),
+                allow_unverified_source=allow_unverified_source,
+                allow_missing_rclone=allow_missing_rclone,
+            )
+        )
     catalog = {
         "schemaVersion": 1,
         "name": "Xiaomi NAS Plugin Hub",
@@ -183,6 +247,12 @@ def build_catalog(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build signed bundle-v1 catalog for Xiaomi NAS Plugin Hub")
     parser.add_argument("--minas-dir", type=Path, required=True, help="Local checkout of lvmaple/minas_plugin")
+    parser.add_argument(
+        "--market-dir",
+        type=Path,
+        default=None,
+        help="Optional local checkout of nijez/xiaomi-nas-plugin-market to include market plugins",
+    )
     parser.add_argument("--signing-key", type=Path, required=True, help="External P-256 private key PEM")
     parser.add_argument("--create-key", action="store_true", help="Create signing key if missing")
     parser.add_argument("--output", type=Path, required=True, help="Output catalog directory")
@@ -190,7 +260,12 @@ def main(argv: list[str] | None = None) -> int:
         "--plugins",
         type=str,
         default=None,
-        help="Comma-separated plugin IDs to build (default: all active hub plugins)",
+        help="Comma-separated plugin IDs to build (default: all active hub plugins for provided sources)",
+    )
+    parser.add_argument(
+        "--allow-missing-rclone",
+        action="store_true",
+        help="Allow building webdav bundle without external Linux ARM64 bin/rclone (offline testing only)",
     )
     parser.add_argument(
         "--allow-unverified-source",
@@ -201,10 +276,12 @@ def main(argv: list[str] | None = None) -> int:
     plugin_ids = [item.strip() for item in args.plugins.split(",") if item.strip()] if args.plugins else None
     info = build_catalog(
         minas_dir=args.minas_dir,
+        market_dir=args.market_dir,
         output_dir=args.output,
         signing_key=args.signing_key,
         create_key=args.create_key,
         allow_unverified_source=args.allow_unverified_source,
+        allow_missing_rclone=args.allow_missing_rclone,
         plugin_ids=plugin_ids,
     )
     print(
