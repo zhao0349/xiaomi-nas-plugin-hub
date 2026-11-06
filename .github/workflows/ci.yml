@@ -82,7 +82,7 @@ jobs:
           }
           JSON
 
-          for plugin in sysmon dockerctl; do
+          for plugin in sysmon dockerctl pcbackup; do
             python3 -m hub.cli \
               --catalog-dir "${WORK_DIR}/catalog" \
               --public-key "${WORK_DIR}/catalog/repository-public.pem" \
@@ -94,7 +94,9 @@ jobs:
 
           test -x "${NAS_ROOT}/data/plugin/dockerctl/current/skopeo-container"
           test -x "${NAS_ROOT}/home/u10001/plugin/dockerctl/src/ui/dockerctl.cgi"
+          test -x "${NAS_ROOT}/home/u10001/plugin/pcbackup/src/ui/pcbackup.cgi"
           test -x "${NAS_ROOT}/home/u10001/plugin/sysmon/src/ui/sysmon.cgi"
+          test -d "${NAS_ROOT}/data/backup/plugins/pcbackup/state"
 
           # Simulate reboot wipe of volatile paths and run deployed hub.cli restore
           rm -rf "${NAS_ROOT}/home/u10001/plugin" "${NAS_ROOT}/data/plugin/www/u10001"
@@ -111,3 +113,4 @@ jobs:
 
           test -f "${NAS_ROOT}/data/plugin/www/u10001/sysmon/index.html"
           test -f "${NAS_ROOT}/data/plugin/www/u10001/dockerctl/index.html"
+          test -f "${NAS_ROOT}/data/plugin/www/u10001/pcbackup/index.html"

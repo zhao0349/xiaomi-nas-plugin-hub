@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -26,7 +27,7 @@ HUB_RESTORE_TEMPLATE_PATH = (
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=xiaomi-sysmon.service xiaomi-dockerctl.service
+Before=xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]
@@ -219,6 +220,25 @@ class HubInstaller:
                         created_paths.append(dst_proj)
                         _replace_tree_or_file(old_proj, dst_proj)
                         migrated.append(old_proj.name)
+        elif plugin_id == "pcbackup":
+            target_state = self._host("/data/backup/plugins/pcbackup/state")
+            if not target_state.exists() and not target_state.is_symlink():
+                legacy_etc = self._host(f"/home/{self.user_id}/plugin/pcbackup/etc")
+                backup_etc = self._host("/data/backup/plugins/pcbackup/pcbackup/etc")
+                source_etc = legacy_etc if legacy_etc.is_dir() else (backup_etc if backup_etc.is_dir() else None)
+                parent_dir = target_state.parent
+                parent_dir.mkdir(parents=True, exist_ok=True)
+                temp_dir = Path(tempfile.mkdtemp(prefix=".state-migrate-", dir=str(parent_dir)))
+                try:
+                    if source_etc is not None:
+                        shutil.copytree(source_etc, temp_dir, symlinks=True, dirs_exist_ok=True)
+                    created_paths.append(target_state)
+                    os.replace(temp_dir, target_state)
+                    if source_etc is not None:
+                        migrated.append(str(source_etc))
+                finally:
+                    if temp_dir.is_dir():
+                        shutil.rmtree(temp_dir, ignore_errors=True)
         return migrated
 
     def _disarm_legacy_restore(
@@ -439,7 +459,10 @@ class HubInstaller:
                 )
                 migrated_items = self._migrate_legacy_data(manifest["id"], migrated_data_paths)
                 if migrated_items:
-                    migration_info["migratedCompose"] = migrated_items
+                    if manifest["id"] == "dockerctl":
+                        migration_info["migratedCompose"] = migrated_items
+                    else:
+                        migration_info["migratedState"] = migrated_items
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)

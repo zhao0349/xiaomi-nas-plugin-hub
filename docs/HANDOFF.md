@@ -13,13 +13,16 @@
   - **M2a `dockerctl` 离线适配与 CI 自动化**（PR #3，分支 `m2a-dockerctl`）：
     - 新增 [`adapters/dockerctl/`](../adapters/dockerctl/)（[`spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service)、[`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)），完成 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）签名包构建、shebang 脚本可执行权限保留（`runtime/skopeo-container`）、旧 `/tmp/dockerctl/compose/*` 到 `/data/backup/plugins/dockerctl/compose/*` 的单向合并迁移与失败回滚，以及与 `sysmon` 和官方应用的共存、重启恢复和卸载保留用户 Compose 数据验证。
     - 新增 GitHub Actions 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 Linux 环境自动执行 Markdown 链接校验、单元测试以及基于锁定上游 commit 的离线签名目录构建与安装/恢复全链路验证。
-- 未开始：M2b（`pcbackup` 适配及状态迁移）、M3/M4 适配，以及 NAS 真机部署与共存验证（需设备型号/固件与用户明确授权）。
+  - **M2b `pcbackup` 离线适配及状态迁移**（PR #4，分支 `m2b-pcbackup`）：
+    - 新增 [`adapters/pcbackup/`](../adapters/pcbackup/)（[`spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service)、[`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)），完成 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）签名包构建、独立 Nginx 大文件直通反代（`client_max_body_size 256m`、`proxy_request_buffering off`、`proxy_read_timeout 3600s`）及 `PCBACKUP_DATA=/data/backup/plugins/pcbackup/state` 与 `PLUG_USER=__NAS_USER_ID__` 注入。
+    - 在 [`hub/installer.py`](../hub/installer.py) 中实现与上游 `scripts/control` 对齐的单向状态迁移：仅当 `/data/backup/plugins/pcbackup/state` 尚不存在时，在停用旧 `pcbackup.service` 后从 `/home/<user>/plugin/pcbackup/etc`（或 `/data/backup/plugins/pcbackup/pcbackup/etc`）通过同级临时目录原子重命名迁移到 `/data/backup/plugins/pcbackup/state`，保留原 `etc` 作为备份；当 `/data/backup/plugins/pcbackup/state` 已存在时在升级、重装、回退与卸载中绝不覆盖。
+- 未开始：M3（`motrix` 与按需插件适配）、M4 体验与交付，以及 NAS 真机部署与共存验证（需设备型号/固件与用户明确授权）。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
 
 ## 下一位智能体的首个任务
 
-1. 若尚未获得真机部署授权：执行 **M2b（`pcbackup` 适配及状态迁移）**，阅读锁定提交 `minas_plugin` 中 `xiaomi-nas-plugin-pcbackup` 的 `INFO`、`scripts/control`、`deploy/deploy.sh`、后端服务与 UI，在 `adapters/pcbackup/` 下编写 `bundle-v1` 适配规格与配置模板，实现首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的安全单向状态迁移（若目标状态已存在则绝不覆盖），并补充离线隔离生命周期、状态迁移与恢复测试。
+1. 若尚未获得真机部署授权：执行 **M3（`motrix` 离线适配）**，阅读锁定提交 `minas_plugin` 中 `xiaomi-nas-plugin-motrix` 的 `INFO`、`deploy/deploy2.sh`、`deploy/install-web-proxy.sh` 与容器编排逻辑，在 `adapters/motrix/` 下设计适配方案（对齐 `motrix-web-proxy.service`、`/run/motrix-web-proxy/proxy.sock` 与 `/data/plugin/motrix/config`、`/data/docker/volumes/motrix-downloads` 持久化边界）。
 2. 若用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行已适配插件的真机共存、升级、卸载与重启验证。
 
 不得把本交接文档当作真机部署或自动合并授权。
@@ -68,3 +71,17 @@
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标 NAS 上 `/data/docker/docker` 实际容器列表/启停/Compose 操作、`skopeo-container` 远端镜像摘要探测及 Nginx `/plugin/u<uid>/dockerctl/api/` 反代延迟。
 - **下一项具体工作**：进入 M2b（`pcbackup` 离线适配及状态迁移）。
+
+### M2b `pcbackup` 离线适配及状态迁移（2026-11-06）
+
+- **分支 / PR**：`m2b-pcbackup`（PR #4）
+- **改动行为**：
+  - 新增 [`adapters/pcbackup/spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service) 与 [`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)，将 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 全链路验证。
+  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `pcbackup` 首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的原子单向状态迁移（先停用旧 `pcbackup.service` 冻结写入，通过 `.state-migrate-*` 临时目录拷贝并原子替换，若安装失败则自动清理新创建的 `state` 并还原旧服务；若 `/data/backup/plugins/pcbackup/state` 已存在则绝不覆盖）。
+  - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-pcbackup.service`，新增 [`tests/test_pcbackup_adapter.py`](../tests/test_pcbackup_adapter.py)。
+- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
+  - `python -X utf8 -m unittest discover -s tests -v`：11 项测试全部通过。
+  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` 的签名目录，并验证隔离安装、状态迁移、升级不覆盖最新任务/断点、重启恢复与卸载保留用户状态。
+  - 文档相对链接校验与 `git diff --check`：通过。
+- **尚未验证的真机条件**：目标 NAS 上真实浏览器/原生桥接分块上传、`proxy_request_buffering off` 下的大目录增量与断点续传、`/nas/pool0/<user>/data` 实际落盘权限。
+- **下一项具体工作**：进入 M3（`motrix` 离线适配）或在获得真机授权后执行 M1/M2 真机验收。

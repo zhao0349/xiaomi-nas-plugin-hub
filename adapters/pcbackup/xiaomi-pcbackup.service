@@ -1,0 +1,15 @@
+[Unit]
+Description=Xiaomi NAS Plugin Hub - pcbackup service (PC incremental backup)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /data/plugin/pcbackup/current/httpd.py
+Restart=on-failure
+RestartSec=5
+Environment=PLUG_PORT=9303
+Environment=PCBACKUP_DATA=/data/backup/plugins/pcbackup/state
+Environment=PLUG_USER=__NAS_USER_ID__
+
+[Install]
+WantedBy=multi-user.target
