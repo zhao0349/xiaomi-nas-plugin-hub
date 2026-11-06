@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="csrf-token" content="__CSRF_TOKEN__" />
+  <meta name="session-token" content="__SESSION_TOKEN__" />
+  <title>设备管家 · 小米智能存储</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="dm-shell">
+    <header class="dm-header">
+      <div class="dm-brand">
+        <span class="dm-badge-live" id="pollBadge">实时采样中</span>
+        <h1>设备管家</h1>
+        <p class="dm-meta" id="hostMeta">主机加载中…</p>
+      </div>
+      <div class="dm-actions">
+        <span class="dm-updated" id="updatedAt">等待首次同步…</span>
+        <button type="button" class="dm-btn" id="refreshBtn">立即刷新</button>
+      </div>
+    </header>
+
+    <div class="dm-error-banner" id="errorBanner" hidden></div>
+
+    <!-- 1. 实时总览 -->
+    <section class="dm-section" aria-label="系统实时总览">
+      <div class="dm-grid-overview">
+        <article class="dm-card">
+          <div class="dm-card-head">
+            <span class="dm-card-title">处理器负载</span>
+            <span class="dm-pill" id="cpuSource">读取中</span>
+          </div>
+          <div class="dm-metric-primary" id="cpuPercent">—</div>
+          <div class="dm-progress"><div class="dm-progress-bar" id="cpuBar"></div></div>
+          <div class="dm-card-foot" id="cpuLoad">核心 — · 负载 — / — / —</div>
+        </article>
+
+        <article class="dm-card">
+          <div class="dm-card-head">
+            <span class="dm-card-title">系统内存</span>
+            <span class="dm-pill" id="memSource">proc_meminfo</span>
+          </div>
+          <div class="dm-metric-primary" id="memPercent">—</div>
+          <div class="dm-progress"><div class="dm-progress-bar" id="memBar"></div></div>
+          <div class="dm-card-foot" id="memDetail">已用 — / 总计 —</div>
+        </article>
+
+        <article class="dm-card">
+          <div class="dm-card-head">
+            <span class="dm-card-title">存储池容量</span>
+            <span class="dm-pill" id="storageMount">/nas/pool0</span>
+          </div>
+          <div class="dm-metric-primary" id="storagePercent">—</div>
+          <div class="dm-progress"><div class="dm-progress-bar" id="storageBar"></div></div>
+          <div class="dm-card-foot" id="storageDetail">已用 — / 总计 —</div>
+        </article>
+
+        <article class="dm-card">
+          <div class="dm-card-head">
+            <span class="dm-card-title">最高传感器温度</span>
+            <span class="dm-pill" id="peakTempSource">传感器</span>
+          </div>
+          <div class="dm-metric-primary" id="peakTempVal">—</div>
+          <div class="dm-card-foot" id="peakTempLabel">来源：检测中…</div>
+        </article>
+
+        <article class="dm-card">
+          <div class="dm-card-head">
+            <span class="dm-card-title">物理网卡吞吐</span>
+            <span class="dm-pill" id="netIfaces">—</span>
+          </div>
+          <div class="dm-io-row">
+            <div><span class="dm-io-label">下行 RX</span><strong id="netRx">—</strong></div>
+            <div><span class="dm-io-label">上行 TX</span><strong id="netTx">—</strong></div>
+          </div>
+          <div class="dm-card-foot">仅统计 UP 状态物理网卡（排除虚拟网桥/容器网卡）</div>
+        </article>
+
+        <article class="dm-card">
+          <div class="dm-card-head">
+            <span class="dm-card-title">物理磁盘 I/O</span>
+            <span class="dm-pill" id="diskDevices">—</span>
+          </div>
+          <div class="dm-io-row">
+            <div><span class="dm-io-label">读取</span><strong id="diskRead">—</strong></div>
+            <div><span class="dm-io-label">写入</span><strong id="diskWrite">—</strong></div>
+          </div>
+          <div class="dm-card-foot">仅统计整块物理盘（避免分区重复累加）</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 2. UPS 与断电保护策略 -->
+    <section class="dm-section dm-panel" aria-label="UPS 电源与自动关机保护">
+      <div class="dm-panel-head">
+        <div>
+          <h2>UPS 断电保护电源</h2>
+          <p class="dm-sub">后台独立守护，连续确认 UPS 后备供电满 300 秒后执行安全关机（新安装默认关闭策略）</p>
+        </div>
+        <div class="dm-ups-controls">
+          <span class="dm-pill" id="upsBadge">检测中</span>
+          <label class="dm-switch">
+            <input type="checkbox" id="upsPolicyToggle" />
+            <span>启用 300 秒自动关机策略</span>
+          </label>
+        </div>
+      </div>
+      <div class="dm-ups-grid">
+        <div class="dm-kv"><span>当前供电模式</span><strong id="upsState">—</strong></div>
+        <div class="dm-kv"><span>固件健康标志</span><strong id="upsHealth">—</strong></div>
+        <div class="dm-kv"><span>策略状态</span><strong id="upsPolicyState">默认关闭</strong></div>
+        <div class="dm-kv"><span>后备供电计时</span><strong id="upsCountdown">—</strong></div>
+      </div>
+    </section>
+
+    <!-- 3. 24 小时历史趋势 -->
+    <section class="dm-section dm-panel" aria-label="24 小时历史趋势">
+      <div class="dm-panel-head">
+        <div>
+          <h2>24 小时历史趋势</h2>
+          <p class="dm-sub">后台每 60 秒记录共享快照，最多保留 1440 点（存于 release 目录外）</p>
+        </div>
+        <div class="dm-tabs" id="historyTabs">
+          <button type="button" class="dm-tab active" data-metric="cpuPercent">CPU %</button>
+          <button type="button" class="dm-tab" data-metric="memoryPercent">内存 %</button>
+          <button type="button" class="dm-tab" data-metric="maxTempCelsius">最高温 °C</button>
+          <button type="button" class="dm-tab" data-metric="networkBps">网络吞吐</button>
+          <button type="button" class="dm-tab" data-metric="diskIoBps">磁盘 I/O</button>
+        </div>
+      </div>
+      <div class="dm-chart-box" id="historyBox">
+        <p class="dm-empty">暂无历史采样点（后台每 60 秒自动记录一次）</p>
+      </div>
+    </section>
+
+    <!-- 4. 温度传感器与风扇转速 -->
+    <section class="dm-section dm-panel" aria-label="传感器与风扇">
+      <div class="dm-panel-head">
+        <div>
+          <h2>温度传感器与风扇转速</h2>
+          <p class="dm-sub">枚举 hwmon 与 thermal_zone 全部传感器，按真实标签区分来源</p>
+        </div>
+        <span class="dm-pill" id="sensorCount">0 项</span>
+      </div>
+      <div class="dm-sensor-columns">
+        <div>
+          <h3 class="dm-col-title">温度明细</h3>
+          <div class="dm-chip-grid" id="tempList"></div>
+        </div>
+        <div>
+          <h3 class="dm-col-title">风扇转速 (RPM)</h3>
+          <div class="dm-chip-grid" id="fanList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 物理硬盘 SMART 健康 -->
+    <section class="dm-section dm-panel" aria-label="物理硬盘健康">
+      <div class="dm-panel-head">
+        <div>
+          <h2>硬盘健康（SMART）</h2>
+          <p class="dm-sub">5 分钟缓存 · 使用 <code>smartctl -n standby,0</code> 避免主动唤醒待机休眠硬盘</p>
+        </div>
+        <span class="dm-pill" id="driveCount">0 块</span>
+      </div>
+      <div class="dm-drive-list" id="driveList"></div>
+    </section>
+
+    <!-- 6. Docker 容器与实时资源 -->
+    <section class="dm-section dm-panel" aria-label="Docker 容器状态">
+      <div class="dm-panel-head">
+        <div>
+          <h2>Docker 容器状态（只读）</h2>
+          <p class="dm-sub">基于 <code>docker ps -a</code> 展示全部容器；仅对运行中容器合并 10 秒缓存资源统计</p>
+        </div>
+        <div class="dm-docker-badges">
+          <span class="dm-pill" id="dockerServiceBadge">检测中</span>
+          <span class="dm-pill" id="dockerCounts">运行 0 · 退出 0</span>
+        </div>
+      </div>
+      <div class="dm-docker-list" id="dockerList"></div>
+    </section>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

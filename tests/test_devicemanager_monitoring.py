@@ -490,6 +490,156 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             ups_new_boot.tick()
             self.assertEqual(len(shutdown_calls), 2)
 
+    def test_http_plugin_routes_auth_csrf_and_ui_contracts(self) -> None:
+        import re
+        import threading
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        nginx_conf = (REPO_ROOT / "adapters" / "devicemanager" / "xiaomi-device-manager.conf").read_text(
+            encoding="utf-8"
+        )
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+
+        # Verify UI and Nginx contracts
+        self.assertIn("visibilitychange", app_js)
+        self.assertIn("document.hidden", app_js)
+        self.assertIn(r"(\/plugin\/[^\/]+\/[^\/]+)", app_js)
+        self.assertIn("@media (max-width: 768px)", styles_css)
+        self.assertIn("@media (max-width: 480px)", styles_css)
+        self.assertIn("location ~ ^/plugin/[^/]+/devicemanager/", nginx_conf)
+        self.assertIn("proxy_pass http://127.0.0.1:18080;", nginx_conf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                proc_root=root / "proc",
+                sys_root=root / "sys",
+                pool_mount=root / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"),
+                statvfs_reader=lambda p: None,
+                boot_id_reader=lambda: "boot-http",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            backend.sample_live_snapshot()
+
+            server = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+
+                # 1. /healthz works without session and does not leak status metrics
+                with urlopen(f"{base}/healthz", timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["ok"])
+                    self.assertNotIn("cpu", health)
+
+                # 2. Unauthenticated API calls are rejected with 401
+                for ep in ("/api/live", "/api/details"):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(f"{base}{ep}", timeout=5)
+                    self.assertEqual(ctx.exception.code, 401)
+                    ctx.exception.close()
+
+                # Untrusted remote client opening index.html is rejected with 401
+                untrusted_req = Request(
+                    f"{base}/index.html",
+                    headers={"X-Real-IP": "192.168.31.88"},
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(untrusted_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+                ctx.exception.close()
+
+                # 3. Trusted Xiaomi client opening index.html receives session + CSRF tokens
+                trusted_req = Request(
+                    f"{base}/index.html",
+                    headers={
+                        "X-Real-IP": "192.168.31.88",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                    },
+                )
+                with urlopen(trusted_req, timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                    set_cookie = resp.headers.get("Set-Cookie", "")
+                self.assertIn("xiaomi_devicemanager_session=", set_cookie)
+                self.assertIn("Path=/plugin/u10001/devicemanager/", set_cookie)
+
+                csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
+                sess_match = re.search(r'<meta name="session-token" content="([^"]+)"', html)
+                self.assertIsNotNone(csrf_match)
+                self.assertIsNotNone(sess_match)
+                csrf_token = csrf_match.group(1)
+                sess_token = sess_match.group(1)
+
+                # 4. Authenticated GET /api/live and /api/details via plugin path return JSON
+                for ep, expected_key in (("/api/live", "cpu"), ("/api/details", "drives")):
+                    req = Request(
+                        f"{base}{ep}",
+                        headers={"X-DeviceManager-Session": sess_token},
+                    )
+                    with urlopen(req, timeout=5) as resp:
+                        self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(payload["ok"])
+                        self.assertIn(expected_key, payload)
+
+                # Legacy /api/info is not kept (returns 404)
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(
+                        Request(
+                            f"{base}/api/info",
+                            headers={"X-DeviceManager-Session": sess_token},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                # 5. POST /api/ups/policy requires valid CSRF token
+                bad_csrf_req = Request(
+                    f"{base}/api/ups/policy",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DeviceManager-Session": sess_token,
+                        "X-CSRF-Token": "invalid",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(bad_csrf_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+
+                good_csrf_req = Request(
+                    f"{base}/api/ups/policy",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DeviceManager-Session": sess_token,
+                        "X-CSRF-Token": csrf_token,
+                    },
+                    method="POST",
+                )
+                with urlopen(good_csrf_req, timeout=5) as resp:
+                    res_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(res_data["ok"])
+                    self.assertTrue(res_data["ups"]["policyEnabled"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

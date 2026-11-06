@@ -1,0 +1,21 @@
+[Unit]
+Description=Xiaomi NAS Unified Device Manager (Plugin Hub)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/plugin/xiaomi-device-manager/current
+Environment=HOST=127.0.0.1
+Environment=PORT=18080
+Environment=NAS_USER_ID=__NAS_USER_ID__
+Environment=STATIC_DIR=/data/plugin/xiaomi-device-manager/current/ui
+Environment=STATE_DIR=/data/plugin/xiaomi-device-manager/state
+Environment=POOL_MOUNT=/nas/pool0
+Environment=DOCKER_BIN=/data/docker/docker
+Environment=SMARTCTL_BIN=/usr/sbin/smartctl
+ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
