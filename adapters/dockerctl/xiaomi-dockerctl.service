@@ -1,0 +1,19 @@
+[Unit]
+Description=Xiaomi NAS Docker Console (Plugin Hub)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/plugin/dockerctl/current
+RuntimeDirectory=dockerctl
+Environment=PLUG_PORT=9302
+Environment=DOCKER_BIN=/data/docker/docker
+Environment=SKOPEO_BIN=/data/plugin/dockerctl/current/skopeo-container
+Environment=COMPOSE_DIR=/data/backup/plugins/dockerctl/compose
+Environment=NAS_USER_ID=__NAS_USER_ID__
+ExecStart=/usr/bin/python3 /data/plugin/dockerctl/current/httpd.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

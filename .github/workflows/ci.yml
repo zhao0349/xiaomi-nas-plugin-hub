@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Unit Tests, Link Check & Offline Catalog E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check git whitespace and diff cleanliness
+        run: git diff --check HEAD~1..HEAD || git diff --check
+
+      - name: Validate Markdown links and upstreams.lock.json
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+
+          root = Path(".")
+          lock = json.loads((root / "upstreams.lock.json").read_text(encoding="utf-8"))
+          assert "minas_plugin" in lock["upstreams"]
+          assert "plugin_market" in lock["upstreams"]
+
+          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          for md in sorted(root.rglob("*.md")):
+              text = md.read_text(encoding="utf-8")
+              for m in link_re.finditer(text):
+                  target = m.group(1).strip()
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  path_part = target.split("#", 1)[0]
+                  if not path_part:
+                      continue
+                  resolved = (md.parent / path_part).resolve()
+                  if not resolved.exists():
+                      raise SystemExit(f"Broken relative link in {md}: {target} -> {resolved}")
+          print("All Markdown links and upstreams.lock.json verified.")
+          PY
+
+      - name: Run unit tests
+        run: python3 -X utf8 -m unittest discover -s tests -v
+
+      - name: Offline Catalog Build & E2E Install/Restore/Uninstall against Locked Upstream
+        run: |
+          LOCKED_COMMIT=$(python3 -c 'import json; print(json.load(open("upstreams.lock.json"))["upstreams"]["minas_plugin"]["commit"])')
+          UPSTREAM_DIR="${RUNNER_TEMP}/minas_plugin"
+          git init "${UPSTREAM_DIR}"
+          git -C "${UPSTREAM_DIR}" remote add origin https://github.com/lvmaple/minas_plugin.git
+          git -C "${UPSTREAM_DIR}" fetch --depth 1 origin "${LOCKED_COMMIT}"
+          git -C "${UPSTREAM_DIR}" checkout FETCH_HEAD
+
+          WORK_DIR="${RUNNER_TEMP}/hub-e2e"
+          mkdir -p "${WORK_DIR}"
+          python3 scripts/build_catalog.py \
+            --minas-dir "${UPSTREAM_DIR}" \
+            --signing-key "${WORK_DIR}/keys/signing.pem" \
+            --create-key \
+            --output "${WORK_DIR}/catalog"
+
+          NAS_ROOT="${WORK_DIR}/nas-root"
+          mkdir -p "${NAS_ROOT}/data/plugin"
+          cat > "${NAS_ROOT}/data/plugin/u10001.list" <<'JSON'
+          {
+            "baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}},
+            "xunlei": {"status": "running", "info": {"plugin": "xunlei", "id": 2, "port": "9200"}},
+            "communitystore": {"status": "running", "info": {"plugin": "communitystore", "id": 11002, "port": "18119"}}
+          }
+          JSON
+
+          for plugin in sysmon dockerctl; do
+            python3 -m hub.cli \
+              --catalog-dir "${WORK_DIR}/catalog" \
+              --public-key "${WORK_DIR}/catalog/repository-public.pem" \
+              --user-id u10001 \
+              --root "${NAS_ROOT}" \
+              --no-system \
+              install "${plugin}"
+          done
+
+          test -x "${NAS_ROOT}/data/plugin/dockerctl/current/skopeo-container"
+          test -x "${NAS_ROOT}/home/u10001/plugin/dockerctl/src/ui/dockerctl.cgi"
+          test -x "${NAS_ROOT}/home/u10001/plugin/sysmon/src/ui/sysmon.cgi"
+
+          # Simulate reboot wipe of volatile paths and run deployed hub.cli restore
+          rm -rf "${NAS_ROOT}/home/u10001/plugin" "${NAS_ROOT}/data/plugin/www/u10001"
+          (
+            cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
+            python3 -m hub.cli \
+              --catalog-dir "${WORK_DIR}/catalog" \
+              --public-key "${WORK_DIR}/catalog/repository-public.pem" \
+              --user-id u10001 \
+              --root "${NAS_ROOT}" \
+              --no-system \
+              restore
+          )
+
+          test -f "${NAS_ROOT}/data/plugin/www/u10001/sysmon/index.html"
+          test -f "${NAS_ROOT}/data/plugin/www/u10001/dockerctl/index.html"

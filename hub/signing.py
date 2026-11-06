@@ -129,9 +129,15 @@ def pack_deterministic_zip(source_dir: Path, target_zip: Path) -> None:
             validate_rel_posix_path(rel)
             info = zipfile.ZipInfo(rel, date_time=DETERMINISTIC_ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
-            mode = 0o100755 if item.suffix == ".cgi" or item.name.endswith(".sh") else 0o100644
+            raw_bytes = item.read_bytes()
+            is_exec = (
+                item.suffix == ".cgi"
+                or item.name.endswith(".sh")
+                or raw_bytes.startswith(b"#!")
+            )
+            mode = 0o100755 if is_exec else 0o100644
             info.external_attr = (mode & 0xFFFF) << 16
-            zf.writestr(info, item.read_bytes())
+            zf.writestr(info, raw_bytes)
 
 
 def extract_verified_bundle(bundle_zip: Path, dest_dir: Path) -> None:
