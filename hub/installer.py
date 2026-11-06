@@ -37,7 +37,7 @@ HUB_RESTORE_TEMPLATE_PATH = (
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service
+Before=nginx.service xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]
@@ -425,19 +425,23 @@ class HubInstaller:
         current_hub_pkg = hub_current / "hub"
         created_hub_release: Path | None = None
 
+        if HUB_RESTORE_TEMPLATE_PATH.is_file():
+            raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
+        else:
+            raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
+
         if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
             hub_release = self.hub_root / "releases" / f"hub-{op_id}"
             hub_pkg_dst = hub_release / "hub"
             hub_pkg_dst.mkdir(parents=True, exist_ok=True)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
+            deployed_tpl.parent.mkdir(parents=True, exist_ok=True)
+            deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
             created_hub_release = hub_release
             _link_or_copy_dir(hub_release, hub_current)
 
-        if HUB_RESTORE_TEMPLATE_PATH.is_file():
-            raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
-        else:
-            raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         restore_unit_target.parent.mkdir(parents=True, exist_ok=True)

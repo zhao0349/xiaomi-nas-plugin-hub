@@ -12,7 +12,12 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from hub.installer import HubError, HubInstaller
+from hub.installer import (
+    DEFAULT_HUB_RESTORE_TEMPLATE,
+    HUB_RESTORE_TEMPLATE_PATH,
+    HubError,
+    HubInstaller,
+)
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle
 from tests.test_motrix_adapter import _create_fake_minas_checkout
 
@@ -176,14 +181,49 @@ class MarketPluginsTest(unittest.TestCase):
             )
 
             for pid in ALL_PLUGIN_IDS:
+                if pid == "aliyundrivesync":
+                    continue
                 res = installer.install(pid)
                 self.assertTrue(res["ok"])
+
+            # Verify embedded fallback template matches adapter template file verbatim
+            self.assertEqual(
+                DEFAULT_HUB_RESTORE_TEMPLATE.strip(),
+                HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8").strip(),
+            )
+
+            # Install the remaining plugin (aliyundrivesync) via the DEPLOYED runtime CLI
+            # in /data/plugin/plugin-hub/current to ensure it does not overwrite the restore unit with an outdated template
+            deployed_hub_cwd = nas_root / "data/plugin/plugin-hub/current"
+            install_cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "hub.cli",
+                    "--catalog-dir",
+                    str(catalog_dir),
+                    "--public-key",
+                    str(pub_key),
+                    "--user-id",
+                    "u10001",
+                    "--root",
+                    str(nas_root),
+                    "--no-system",
+                    "install",
+                    "aliyundrivesync",
+                ],
+                cwd=deployed_hub_cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(install_cli_proc.stdout.strip())["ok"])
 
             reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
             for pid in ["baidupan", "xunlei", *ALL_PLUGIN_IDS]:
                 self.assertIn(pid, reg_data)
 
-            # Verify restore unit orders before nginx.service and all 9 plugin services
+            # Verify restore unit STILL orders before nginx.service and all 9 plugin services after deployed CLI install
             restore_unit_text = (
                 nas_root / "etc/systemd/system/xiaomi-plugin-hub-restore.service"
             ).read_text(encoding="utf-8")
@@ -209,7 +249,6 @@ class MarketPluginsTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            deployed_hub_cwd = nas_root / "data/plugin/plugin-hub/current"
             cli_proc = subprocess.run(
                 [
                     sys.executable,
