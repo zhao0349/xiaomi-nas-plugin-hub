@@ -139,3 +139,17 @@ class RegistryCoordinator:
             registry.pop(plugin_key, None)
             atomic_write_json(self.registry_path, registry)
             return existed
+
+    def restore_plugin_entry(self, plugin_key: str, previous_entry: dict[str, Any] | None) -> None:
+        """Roll back only the target plugin key under the exclusive lock, preserving other entries."""
+        with self._exclusive_lock():
+            if not self.registry_path.exists() and previous_entry is None:
+                return
+            registry = self._read_unlocked()
+            if previous_entry is None:
+                if plugin_key not in registry:
+                    return
+                registry.pop(plugin_key, None)
+            else:
+                registry[plugin_key] = previous_entry
+            atomic_write_json(self.registry_path, registry)

@@ -74,8 +74,8 @@ M0 核实发现两份上游仓库（`nijez/xiaomi-nas-plugin-market` 与 `lvmapl
 
 ### 4. 后续 `pcbackup` 与 `motrix` 所需最小扩展（M2/M3 边界）
 
-- `pcbackup`：状态目录已分离至 `/data/backup/pcbackup-state`（`PCBACKUP_STATE_DIR`），M2b 适配时仅需在服务环境变量中注入 `PCBACKUP_STATE_DIR` 并在首次接管时单向迁移旧 `src/files/state`（不覆盖已有新状态）。
-- `motrix`：涉及 Docker 容器 `motrix` 与宿主 Unix socket 代理 `motrix-api.service`，M3 适配时再按需增加伴随服务/容器健康检查钩子，不在 M1 提前复杂化 `bundle-v1`。
+- `pcbackup`：锁定提交的 [scripts/control](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/scripts/control) 与 [src/files/httpd.py](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/src/files/httpd.py) 使用持久状态目录 `DATA_DIR=/data/backup/plugins/pcbackup/state`，并通过环境变量 `PCBACKUP_DATA` 注入后端（未设置时回退到插件目录 `etc`）。首次接管时仅当 `/data/backup/plugins/pcbackup/state` 尚不存在时，才在停用旧写进程后从 `${HOME_DIR}/etc`（`/home/u<uid>/plugin/pcbackup/etc`）单向迁移，识别并保留已存在的 `/data/backup/plugins/pcbackup/state`，不得创建空状态覆盖已有任务和断点。
+- `motrix`：锁定提交的 [install-web-proxy.sh](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-motrix/deploy/install-web-proxy.sh) 涉及 Docker 容器 `motrix` 与宿主 Unix socket 代理服务 `motrix-web-proxy.service`（监听 `/run/motrix-web-proxy/proxy.sock`）。M3 适配时对齐该真实服务名与 socket 路径处理接管与健康检查，不在 M1 提前复杂化 `bundle-v1`。
 
 ## 界面范围
 

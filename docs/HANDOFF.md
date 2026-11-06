@@ -6,10 +6,10 @@
 
 - 已完成：
   - 整合目标、官方市场共存设计、阶段计划与开发约定。
-  - **M0 基线核实**（PR #1，分支 `m0-baseline`）：核实两份上游仓库锁定提交可达（见 [upstreams.lock.json](../upstreams.lock.json)），完成许可证与再分发审计（见 [上游记录](UPSTREAMS.md)），交付 `bundle-v1` 与 `sysmon` 差异清单及协调设计（见 [架构与决策](ARCHITECTURE.md)）。
-  - **M1 离线实现**（分支 `m1-sysmon-offline`）：
-    - **M1a 基础模块**（[`hub/`](../hub/)）：实现兼容 `bundle-v1` 的 OpenSSL P-256 分离签名与校验（[`hub/signing.py`](../hub/signing.py)）、清单与目录校验（[`hub/manifest.py`](../hub/manifest.py)）、`/run/lock/minas-plugin-restore.lock` 排他锁 + 临时文件原子替换的注册表协调器（[`hub/registry.py`](../hub/registry.py)）、支持隔离根目录的安装/升级/卸载/失败回滚/开机恢复管理器（[`hub/installer.py`](../hub/installer.py)）及命令行入口（[`hub/cli.py`](../hub/cli.py)）。
-    - **M1b `sysmon` 包适配与恢复交接**（[`adapters/sysmon/`](../adapters/sysmon/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)）：交付 `sysmon`（`1.0.1-hub.1`）适配清单、systemd 单元、独立 Nginx 反代配置、统一受管开机恢复单元 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，以及校核上游锁定 commit 的包构建器；完成旧 `sysmon-restore.service` / `restore.sh` 停用归档交接与重启后恢复/卸载后不复活的离线验证。
+  - **M0 基线核实**（PR #1，分支 `m0-baseline`）：核实两份上游仓库锁定提交可达（见 [upstreams.lock.json](../upstreams.lock.json)），完成许可证与再分发审计（见 [上游记录](UPSTREAMS.md)），交付 `bundle-v1` 与 `sysmon` 差异清单、协调设计及 `pcbackup` / `motrix` 上游真实契约基线（见 [架构与决策](ARCHITECTURE.md)）。
+  - **M1 离线实现**（PR #2，分支 `m1-sysmon-offline`）：
+    - **M1a 基础模块**（[`hub/`](../hub/)）：实现兼容 `bundle-v1` 的 OpenSSL P-256 分离签名与校验（[`hub/signing.py`](../hub/signing.py)）、清单与目录校验（[`hub/manifest.py`](../hub/manifest.py)）、`/run/lock/minas-plugin-restore.lock` 排他锁 + 临时文件原子替换的注册表协调器及单条目回滚（[`hub/registry.py`](../hub/registry.py)）、支持隔离根目录的安装/升级/卸载/事务级回滚/开机恢复管理器（[`hub/installer.py`](../hub/installer.py)）及命令行入口（[`hub/cli.py`](../hub/cli.py)）。
+    - **M1b `sysmon` 包适配与恢复交接**（[`adapters/sysmon/`](../adapters/sysmon/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)）：交付 `sysmon`（`1.0.1-hub.1`）适配清单、systemd 单元、独立 Nginx 反代配置、安装事务自动部署并启用的统一受管开机恢复单元 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 与 `/data/plugin/plugin-hub/current/hub/cli.py`，以及校核上游锁定 commit 的包构建器；完成旧 `sysmon-restore.service` / `restore.sh` 的事务级停用交接、失败回滚与重启后恢复/卸载后不复活的离线验证。
 - 未开始：M1 真机部署与共存验证（需设备型号/固件与用户明确授权）、M2（`dockerctl`、`pcbackup`）及 M3/M4 适配。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
@@ -24,30 +24,30 @@
 ## 已解决的设计与实现问题（M0-M1）
 
 1. **`bundle-v1` 与 `sysmon` 目录/服务要求**：已通过 [`adapters/sysmon/spec.json`](../adapters/sysmon/spec.json)、[`xiaomi-sysmon.service`](../adapters/sysmon/xiaomi-sysmon.service) 与 [`xiaomi-sysmon.conf`](../adapters/sysmon/xiaomi-sysmon.conf) 对齐 `/data/plugin/sysmon/current/httpd.py`、`/api/health`、`/data/plugin/www/<user>/sysmon` 软链与 `sysmon.cgi` 静态页面入口。
-2. **注册表读改写协调**：[`hub/registry.py`](../hub/registry.py) 已实现 `/run/lock/minas-plugin-restore.lock` 跨进程排他锁 + 同目录临时文件 `fsync` 原子替换，并校验 `pluginId` 与 `port` 冲突。
-3. **旧部署与恢复服务交接**：[`hub/installer.py`](../hub/installer.py) 在安装/卸载时自动停用 `<id>-restore.service` 并将旧 unit 与 `/data/backup/plugins/<id>/restore.sh` 归档至 `/data/plugin/plugin-hub/migrations/<id>/`，防止卸载后复活或重启回退。
-4. **市场与插件重启恢复**：`HubInstaller.restore_managed()` 与 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 从 `/data/plugin/plugin-hub/state/*.json` 和 `ui-cache/` 恢复 `/home/<user>/plugin/<uiKey>/src/ui`、`www` 软链与 `.list` 条目。
-5. **后续 Motrix 与 PC 备份扩展**：保持 M1 最小化，M2b/M3 再按需扩展 `PCBACKUP_STATE_DIR` 状态迁移与容器伴随生命周期。
+2. **注册表读改写与失败回滚协调**：[`hub/registry.py`](../hub/registry.py) 已实现 `/run/lock/minas-plugin-restore.lock` 跨进程排他锁 + 同目录临时文件 `fsync` 原子替换，校验 `pluginId` 与 `port` 冲突；安装失败回滚通过 `restore_plugin_entry` 仅在锁内恢复或移除目标插件键，不覆盖并发写入的其他插件条目。
+3. **旧部署与恢复服务事务级交接**：[`hub/installer.py`](../hub/installer.py) 在安装事务内执行 `systemctl disable --now`（校验返回码）并将旧 unit 与 `/data/backup/plugins/<id>/restore.sh` 归档至 `/data/plugin/plugin-hub/migrations/<id>/`；若后续安装步骤失败则原位恢复旧 unit、脚本与启用状态。
+4. **市场与插件重启恢复**：安装时自动部署 `/data/plugin/plugin-hub/current/hub/cli.py` 并渲染启用 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，开机从 `/data/plugin/plugin-hub/state/*.json` 和 `ui-cache/` 恢复 `/home/<user>/plugin/<uiKey>/src/ui`、`www` 软链与 `.list` 条目。
+5. **后续 Motrix 与 PC 备份扩展**：保持 M1 最小化，M2b 适配 `pcbackup` 时对齐上游 [scripts/control](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/scripts/control) 的 `PCBACKUP_DATA=/data/backup/plugins/pcbackup/state` 与首次从 `${HOME_DIR}/etc` 的单向状态迁移；M3 适配 `motrix` 时对齐上游 [install-web-proxy.sh](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-motrix/deploy/install-web-proxy.sh) 的 `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`）与容器伴随生命周期。
 
 ## 阶段完成记录
 
 ### M0 基线核实（2026-11-06）
 
-- **分支 / PR**：`m0-baseline`（提交 `c43e99d`，PR #1）
-- **改动行为**：新增 [upstreams.lock.json](../upstreams.lock.json) 锁定上游仓库提交与许可状态；更新 [docs/UPSTREAMS.md](UPSTREAMS.md) 与 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 交付许可证审计、`bundle-v1` 与 `sysmon` 差异清单、注册表锁协调、旧恢复服务交接及重启恢复设计。
+- **分支 / PR**：`m0-baseline`（提交 `c43e99d`、`6c5c1c9`，PR #1）
+- **改动行为**：新增 [upstreams.lock.json](../upstreams.lock.json) 锁定上游仓库提交与许可状态；更新 [docs/UPSTREAMS.md](UPSTREAMS.md) 与 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 交付许可证审计、`bundle-v1` 与 `sysmon` 差异清单、注册表锁协调、旧恢复服务交接、重启恢复设计，以及 `pcbackup` (`PCBACKUP_DATA` / `/data/backup/plugins/pcbackup/state` / `${HOME_DIR}/etc`) 与 `motrix` (`motrix-web-proxy.service` / `/run/motrix-web-proxy/proxy.sock`) 的上游契约基线。
 - **运行的验证与结果**：文档相对链接、内容一致性、[upstreams.lock.json](../upstreams.lock.json) JSON 语法与 `git diff --check` 全部通过（离线环境）。
 - **尚未验证的真机条件**：目标 NAS 型号/固件、Nginx 实际加载顺序、重启后 `/etc/config/plugin` `ports` 表行为。
 - **下一项具体工作**：执行 M1 离线实现。
 
 ### M1 最小共存与 `sysmon` 离线实现（2026-11-06）
 
-- **分支**：`m1-sysmon-offline`（包含 M1a 提交 `06f833e` 与 M1b 提交）
+- **分支 / PR**：`m1-sysmon-offline`（PR #2）
 - **改动行为**：
-  - M1a：新增 [`hub/`](../hub/) 包与 [`tests/test_hub_foundation.py`](../tests/test_hub_foundation.py)，实现 P-256 分离签名构建/校验、带锁 `.list` 合并与冲突检查、隔离根目录安装/升级/卸载/回滚与受管恢复。
-  - M1b：新增 [`adapters/sysmon/`](../adapters/sysmon/)、[`adapters/hub-restore/`](../adapters/hub-restore/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 [`tests/test_sysmon_adapter.py`](../tests/test_sysmon_adapter.py)，完成 `sysmon` (`1.0.1-hub.1`) 签名包构建、旧 `sysmon-restore.service` 停用交接及模拟重启恢复验证。
+  - M1a：新增 [`hub/`](../hub/) 包与 [`tests/test_hub_foundation.py`](../tests/test_hub_foundation.py)，实现 P-256 分离签名构建/校验、带锁 `.list` 合并、冲突检查与单键回滚、隔离根目录安装/升级/卸载/回滚与受管恢复。
+  - M1b：新增 [`adapters/sysmon/`](../adapters/sysmon/)、[`adapters/hub-restore/`](../adapters/hub-restore/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 [`tests/test_sysmon_adapter.py`](../tests/test_sysmon_adapter.py)，完成 `sysmon` (`1.0.1-hub.1`) 签名包构建、旧 `sysmon-restore.service` 事务级交接与失败还原、安装期部署 `/data/plugin/plugin-hub/current/hub/cli.py` 与 `xiaomi-plugin-hub-restore.service`，以及模拟重启恢复验证。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
-  - `python -X utf8 -m unittest discover -s tests -v`：5 项测试全部通过（签名防篡改、官方条目保留与 ID/端口冲突拦截、隔离目录安装/升级/卸载、上游锁定 commit 校验、旧 `sysmon-restore.service` 交接与重启恢复/卸载后不复活）。
+  - `python -X utf8 -m unittest discover -s tests -v`：7 项测试全部通过（签名防篡改、官方条目保留与 ID/端口冲突拦截、隔离目录安装/升级/卸载、并发写入下失败回滚保留其他条目与旧版本、上游锁定 commit 校验、旧恢复服务交接失败回滚与停用失败阻断、已部署 `/data/plugin/plugin-hub/current/hub/cli.py` 重启恢复与卸载后不复活）。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建签名目录并运行 `python -X utf8 -m hub.cli ... install/inventory/restore/uninstall sysmon`：全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机条件**：目标 NAS 型号/固件上 `xiaomi-sysmon.service` 与 `xiaomi-sysmon.conf` 的实际 systemd/Nginx 重载、`plugin.cgi` 下静态资源加载、真实重启后 `xiaomi-plugin-hub-restore.service` 与官方市场共存表现。
+- **尚未验证的真机条件**：目标 NAS 型号/固件上 `xiaomi-sysmon.service`、`xiaomi-plugin-hub-restore.service` 与 `xiaomi-sysmon.conf` 的实际 systemd/Nginx 重载、`plugin.cgi` 下静态资源加载、真实重启后与官方市场共存表现。
 - **下一项具体工作**：进入 M2a（`dockerctl` 离线适配）或在获得用户真机授权后执行 M1 真机共存验收。

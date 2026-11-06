@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
@@ -230,6 +231,84 @@ class HubFoundationTest(unittest.TestCase):
             self.assertIn("xunlei", final_reg)
             self.assertNotIn("demoapp", final_reg)
             self.assertFalse((nas_root / "etc/systemd/system/xiaomi-demoapp.service").exists())
+
+    def test_rollback_preserves_concurrent_registry_updates_and_previous_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {
+                            "status": "running",
+                            "info": {"plugin": "baidupan", "id": 1, "version": "2.0.0", "port": "9000"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            catalog_dir, pub_key = _build_sample_catalog(work, version="0.1.0")
+            installer = HubInstaller(
+                catalog_dir, pub_key, user_id="10001", root=nas_root, execute_system=False
+            )
+
+            # Simulate another writer inserting `otherapp` during _run_cmd, followed by nginx -t failure
+            def fake_run_cmd(cmd: list[str]) -> None:
+                if cmd == ["nginx", "-t"]:
+                    installer.registry.upsert_plugin(
+                        {
+                            "id": "otherapp",
+                            "name": "并发其他插件",
+                            "version": "1.2.3",
+                            "pluginId": 13001,
+                            "port": 19301,
+                            "registry": {},
+                        },
+                        "u10001",
+                    )
+                    raise HubError("nginx -t failed")
+
+            with patch.object(installer, "_run_cmd", side_effect=fake_run_cmd):
+                with self.assertRaises(HubError):
+                    installer.install("demoapp")
+
+            reg_after_fail = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertIn("baidupan", reg_after_fail)
+            self.assertIn("otherapp", reg_after_fail)
+            self.assertNotIn("demoapp", reg_after_fail)
+
+            # Now install demoapp 0.1.0, then fail during upgrade to 0.2.0 after registry upsert
+            installer.install("demoapp")
+            catalog_dir_v2, pub_key_v2 = _build_sample_catalog(work, version="0.2.0")
+            installer_v2 = HubInstaller(
+                catalog_dir_v2, pub_key_v2, user_id="10001", root=nas_root, execute_system=False
+            )
+
+            def fail_state_write(target: Path, payload: object, mode: int = 0o644) -> None:
+                installer_v2.registry.upsert_plugin(
+                    {
+                        "id": "thirdapp",
+                        "name": "第三个插件",
+                        "version": "0.5.0",
+                        "pluginId": 13002,
+                        "port": 19302,
+                        "registry": {},
+                    },
+                    "u10001",
+                )
+                raise OSError("disk full writing state")
+
+            with patch("hub.installer.atomic_write_json", side_effect=fail_state_write):
+                with self.assertRaises(HubError):
+                    installer_v2.install("demoapp")
+
+            reg_after_upgrade_fail = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(reg_after_upgrade_fail["demoapp"]["info"]["version"], "0.1.0")
+            self.assertIn("otherapp", reg_after_upgrade_fail)
+            self.assertIn("thirdapp", reg_after_upgrade_fail)
 
 
 if __name__ == "__main__":
