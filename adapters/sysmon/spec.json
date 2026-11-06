@@ -2,6 +2,7 @@
   "id": "sysmon",
   "name": "系统状态",
   "version": "1.0.1-hub.1",
+  "category": "monitoring",
   "summary": "查看 NAS CPU、内存、磁盘、温度、风扇、UPS 与 Docker 容器状态",
   "upstream": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-sysmon",

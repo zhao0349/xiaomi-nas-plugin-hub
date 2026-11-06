@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import load_verified_catalog, validate_manifest
+from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
 from hub.signing import (
     ensure_signing_key,
     pack_deterministic_zip,
@@ -145,17 +145,31 @@ def build_plugin_bundle(
     icon_filename = f"{spec['id']}.png"
     _copy_entry(plugin_src / spec["iconSource"], catalog_dir / "icons" / icon_filename)
     channel = spec.get("channel") or ("candidate" if "-rc" in spec["version"] else "stable")
+    category = str(spec.get("category", "monitoring"))
+    if category not in CATEGORY_LABELS:
+        raise RuntimeError(f"Unknown category {category!r} for plugin {spec['id']!r}")
+    frontend = spec["registry"].get("frontend", {})
 
     return {
         "id": spec["id"],
         "name": spec["name"],
         "version": spec["version"],
+        "category": category,
+        "categoryLabel": CATEGORY_LABELS[category],
         "summary": spec["summary"],
+        "pluginId": spec["pluginId"],
+        "port": spec["port"],
+        "uiKey": spec["uiKey"],
         "bundle": f"bundles/{bundle_filename}",
         "signature": f"bundles/{sig_path.name}",
         "sha256": sha256_digest(bundle_path),
         "icon": f"icons/{icon_filename}",
         "channel": channel,
+        "navigation": {
+            "entryPath": f"/plugin/__URL_USER_ID__/{spec['uiKey']}/",
+            "sortid": frontend.get("sortid", spec["pluginId"]),
+            "urls": frontend.get("url", []),
+        },
     }
 
 
@@ -235,12 +249,22 @@ def build_catalog(
         "schemaVersion": 1,
         "name": "Xiaomi NAS Plugin Hub",
         "generatedAt": int(time.time()),
+        "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
         "packages": packages,
     }
     catalog_path = output_dir / "catalog.json"
     catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sign_detached(catalog_path, signing_key.resolve(), output_dir / "catalog.json.sig")
     load_verified_catalog(output_dir, pub_key)
+
+    checksum_lines: list[str] = []
+    for artifact in sorted(p for p in output_dir.rglob("*") if p.is_file()):
+        rel = artifact.relative_to(output_dir).as_posix()
+        if rel in ("SHA256SUMS.txt", "verification.json"):
+            continue
+        checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
+    (output_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
+
     return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(pub_key)}
 
 

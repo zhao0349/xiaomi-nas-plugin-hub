@@ -2,6 +2,7 @@
   "id": "devicemanager",
   "name": "设备管家",
   "version": "0.4.1",
+  "category": "monitoring",
   "summary": "2 秒实时监控系统、网络、磁盘健康与 Docker 容器资源",
   "upstreamSource": "plugin_market",
   "upstreamSubdir": "projects/xiaomi-device-manager-prototype",

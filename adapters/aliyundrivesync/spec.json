@@ -2,6 +2,7 @@
   "id": "aliyundrivesync",
   "name": "阿里云盘备份",
   "version": "0.1.0",
+  "category": "backup",
   "summary": "扫码连接阿里云盘并同步 NAS 文件",
   "upstreamSource": "plugin_market",
   "upstreamSubdir": "projects/xiaomi-aliyundrive-sync-plugin",

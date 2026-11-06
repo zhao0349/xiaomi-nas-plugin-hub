@@ -19,6 +19,14 @@ ICON_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.icon$")
 REQUIREMENTS_RE = re.compile(r"^runtime/[A-Za-z0-9._/-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
+CATEGORY_LABELS: dict[str, str] = {
+    "monitoring": "系统监控",
+    "container": "容器管理",
+    "backup": "备份与同步",
+    "download": "下载管理",
+    "files": "文件共享",
+}
+
 REQUIRED_MANIFEST_KEYS = {
     "schemaVersion",
     "id",
@@ -107,4 +115,10 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             raise SignatureError(f"Invalid package sha256 for {pkg_id}")
         for rel_field in ("bundle", "signature", "icon"):
             validate_rel_posix_path(str(pkg.get(rel_field, "")))
+        if "category" in pkg and pkg["category"] not in CATEGORY_LABELS:
+            raise SignatureError(f"Invalid package category for {pkg_id}: {pkg['category']!r}")
+        if "navigation" in pkg:
+            nav = pkg["navigation"]
+            if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
+                raise SignatureError(f"Invalid package navigation for {pkg_id}")
     return catalog

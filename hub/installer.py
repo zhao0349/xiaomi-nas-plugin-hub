@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .manifest import SEMVER_RE, load_verified_catalog, validate_manifest
+from .manifest import CATEGORY_LABELS, SEMVER_RE, load_verified_catalog, validate_manifest
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .signing import SignatureError, extract_verified_bundle, sha256_digest, verify_detached
 
@@ -436,6 +436,9 @@ class HubInstaller:
             hub_pkg_dst.mkdir(parents=True, exist_ok=True)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            web_src = HUB_PACKAGE_DIR / "web"
+            if web_src.is_dir():
+                shutil.copytree(web_src, hub_pkg_dst / "web", dirs_exist_ok=True)
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
             deployed_tpl.parent.mkdir(parents=True, exist_ok=True)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
@@ -942,3 +945,80 @@ class HubInstaller:
         for key, ver in self.installed().items():
             result[key] = {"version": ver, "managed": True}
         return result
+
+    def catalog_status(self) -> dict[str, Any]:
+        """Return verified catalog enriched with unified categories, navigation, install status, and official app coexistence."""
+        try:
+            catalog = load_verified_catalog(self.catalog_dir, self.public_key)
+        except SignatureError as exc:
+            raise HubError(str(exc)) from exc
+
+        inv = self.inventory()
+        reg = self.registry.load()
+        catalog_ids: set[str] = set()
+        enriched: list[dict[str, Any]] = []
+
+        for raw_pkg in catalog["packages"]:
+            pkg = dict(raw_pkg)
+            pkg_id = pkg["id"]
+            catalog_ids.add(pkg_id)
+            cat = str(pkg.get("category", "monitoring"))
+            pkg["category"] = cat if cat in CATEGORY_LABELS else "monitoring"
+            pkg["categoryLabel"] = pkg.get("categoryLabel") or CATEGORY_LABELS[pkg["category"]]
+
+            ui_key = str(pkg.get("uiKey") or pkg_id)
+            pkg["uiKey"] = ui_key
+            pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
+
+            item_inv = inv.get(pkg_id)
+            if not item_inv:
+                pkg["installedVersion"] = None
+                pkg["managed"] = False
+                pkg["status"] = "not_installed"
+                pkg["statusLabel"] = "未安装"
+            elif not item_inv.get("managed"):
+                pkg["installedVersion"] = item_inv.get("version")
+                pkg["managed"] = False
+                pkg["status"] = "external"
+                pkg["statusLabel"] = "外部安装"
+            elif item_inv.get("version") == pkg["version"]:
+                pkg["installedVersion"] = item_inv.get("version")
+                pkg["managed"] = True
+                pkg["status"] = "installed"
+                pkg["statusLabel"] = "已安装"
+            else:
+                pkg["installedVersion"] = item_inv.get("version")
+                pkg["managed"] = True
+                pkg["status"] = "update_available"
+                pkg["statusLabel"] = "可更新"
+
+            enriched.append(pkg)
+
+        official_apps: list[dict[str, Any]] = []
+        for key, record in sorted(reg.items()):
+            if key in catalog_ids or key in ("communitystore", "pluginhub"):
+                continue
+            if not isinstance(record, dict):
+                continue
+            info = record.get("info") if isinstance(record.get("info"), dict) else {}
+            frontend = record.get("frontend") if isinstance(record.get("frontend"), dict) else {}
+            official_apps.append(
+                {
+                    "id": key,
+                    "name": str(info.get("name") or frontend.get("title") or key),
+                    "status": str(record.get("status") or "running"),
+                    "pluginId": info.get("id"),
+                }
+            )
+
+        categories = catalog.get("categories") or [
+            {"id": k, "label": v} for k, v in CATEGORY_LABELS.items()
+        ]
+        return {
+            "schemaVersion": catalog["schemaVersion"],
+            "name": catalog.get("name", "Xiaomi NAS Plugin Hub"),
+            "generatedAt": catalog.get("generatedAt"),
+            "categories": categories,
+            "packages": enriched,
+            "officialApps": official_apps,
+        }

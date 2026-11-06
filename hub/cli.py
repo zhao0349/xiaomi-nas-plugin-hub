@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("restore")
     sub.add_parser("inventory")
+    sub.add_parser("status")
 
     args = parser.parse_args(argv)
     try:
@@ -50,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
             result = installer.uninstall(args.package_id)
         elif args.command == "restore":
             result = installer.restore_managed()
+        elif args.command == "status":
+            result = {"ok": True, "catalog": installer.catalog_status()}
         else:
             result = {"ok": True, "inventory": installer.inventory()}
     except HubError as exc:

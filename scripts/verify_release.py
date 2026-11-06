@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Verify signed catalog checksums, detached signatures, bundle manifests, and privacy constraints."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
+from hub.signing import (
+    extract_verified_bundle,
+    find_openssl,
+    sha256_digest,
+    validate_rel_posix_path,
+    verify_detached,
+)
+
+
+SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
+    "private_key": re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
+    "github_token": re.compile(rb"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{25,}\b"),
+    "api_token": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b"),
+    "local_macos_user_path": re.compile(rb"/Users/[A-Za-z0-9_-]+/"),
+    "local_windows_user_path": re.compile(rb"[A-Za-z]:\\Users\\[A-Za-z0-9_-]+\\"),
+}
+FORBIDDEN_NAMES = {
+    ".env",
+    "admin-token",
+    "session.key",
+    "signing.pem",
+    "signing-key.pem",
+    "nas-root-key",
+    "operator-token",
+    "ws-ticket",
+}
+EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "artifacts"}
+UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_browser/htdocs"
+
+
+class VerificationError(RuntimeError):
+    """Raised when release verification detects a checksum, signature, or privacy violation."""
+
+
+def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[tuple[str, str]]:
+    issues: list[tuple[str, str]] = []
+    if label.endswith((".pyc", ".pyo", ".so", ".pyd")):
+        issues.append((label, "disallowed bytecode or native extension"))
+    scan_data = raw.replace(UPSTREAM_WSGIDAV_EXAMPLE, b"<upstream-doc-example>")
+    for kind, pattern in SECRET_PATTERNS.items():
+        if is_rclone_binary and kind == "private_key":
+            continue
+        if pattern.search(scan_data):
+            issues.append((label, kind))
+    return issues
+
+
+def verify_release_catalog(
+    catalog_dir: Path,
+    repo_root: Path | None = REPO_ROOT,
+) -> dict[str, Any]:
+    catalog_dir = catalog_dir.resolve()
+    sums_file = catalog_dir / "SHA256SUMS.txt"
+    pub_key = catalog_dir / "repository-public.pem"
+    pub_fp_file = catalog_dir / "repository-public.sha256"
+
+    if not sums_file.is_file():
+        raise VerificationError(f"Missing SHA256SUMS.txt in {catalog_dir}")
+    if not pub_key.is_file() or not pub_fp_file.is_file():
+        raise VerificationError("Missing repository-public.pem or repository-public.sha256")
+
+    openssl = find_openssl()
+    der_proc = subprocess.run(
+        [openssl, "pkey", "-pubin", "-in", str(pub_key), "-outform", "DER"],
+        capture_output=True,
+        check=True,
+    )
+    expected_fp = hashlib.sha256(der_proc.stdout).hexdigest()
+    recorded_fp = pub_fp_file.read_text(encoding="ascii").strip()
+    if expected_fp != recorded_fp:
+        raise VerificationError(
+            f"Public key fingerprint mismatch: expected {expected_fp}, got {recorded_fp}"
+        )
+
+    issues: list[tuple[str, str]] = []
+    source_files_scanned = 0
+    if repo_root is not None:
+        repo_root = repo_root.resolve()
+        for item in sorted(repo_root.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(repo_root)
+            if set(rel.parts) & EXCLUDED_DIRS:
+                continue
+            try:
+                if item.is_relative_to(catalog_dir):
+                    continue
+            except ValueError:
+                pass
+            if set(rel.parts) & FORBIDDEN_NAMES:
+                issues.append((rel.as_posix(), "forbidden file name"))
+            issues.extend(_scan_bytes(rel.as_posix(), item.read_bytes()))
+            source_files_scanned += 1
+
+    # Verify SHA256SUMS.txt completeness and accuracy
+    recorded_sums: dict[str, str] = {}
+    for line in sums_file.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            raise VerificationError(f"Malformed line in SHA256SUMS.txt: {line!r}")
+        digest, rel_name = parts
+        validate_rel_posix_path(rel_name)
+        recorded_sums[rel_name] = digest
+
+    actual_files = {
+        p.relative_to(catalog_dir).as_posix()
+        for p in catalog_dir.rglob("*")
+        if p.is_file() and p.name not in ("SHA256SUMS.txt", "verification.json")
+    }
+    if set(recorded_sums.keys()) != actual_files:
+        missing = sorted(actual_files - set(recorded_sums.keys()))
+        extra = sorted(set(recorded_sums.keys()) - actual_files)
+        raise VerificationError(
+            f"SHA256SUMS.txt file list mismatch: missing={missing}, extra={extra}"
+        )
+
+    for rel_name, expected_digest in sorted(recorded_sums.items()):
+        target = catalog_dir / rel_name
+        actual_digest = sha256_digest(target)
+        if actual_digest != expected_digest:
+            raise VerificationError(
+                f"Checksum mismatch for {rel_name}: expected {expected_digest}, got {actual_digest}"
+            )
+        if not rel_name.endswith(".zip"):
+            issues.extend(_scan_bytes(f"catalog/{rel_name}", target.read_bytes()))
+
+    catalog = load_verified_catalog(catalog_dir, pub_key)
+    packages = catalog["packages"]
+    for pkg in packages:
+        pkg_id = pkg["id"]
+        if pkg.get("category") not in CATEGORY_LABELS:
+            raise VerificationError(f"Package {pkg_id} missing valid category")
+        nav = pkg.get("navigation")
+        if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
+            raise VerificationError(f"Package {pkg_id} missing valid navigation metadata")
+
+        bundle_file = catalog_dir / pkg["bundle"]
+        sig_file = catalog_dir / pkg["signature"]
+        if sha256_digest(bundle_file) != pkg["sha256"]:
+            raise VerificationError(f"Catalog sha256 mismatch for bundle {pkg['bundle']}")
+        verify_detached(bundle_file, sig_file, pub_key)
+
+        with zipfile.ZipFile(bundle_file) as zf:
+            if zf.testzip() is not None:
+                raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
+            for entry in zf.infolist():
+                if entry.is_dir():
+                    continue
+                rel_p = validate_rel_posix_path(entry.filename)
+                if set(rel_p.parts) & FORBIDDEN_NAMES:
+                    issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
+                is_rclone = entry.filename.endswith("/bin/rclone")
+                issues.extend(
+                    _scan_bytes(
+                        f"{pkg['bundle']}!{entry.filename}",
+                        zf.read(entry),
+                        is_rclone_binary=is_rclone,
+                    )
+                )
+
+        with tempfile.TemporaryDirectory(prefix=f"verify-bundle-{pkg_id}-") as tmp:
+            stage = Path(tmp)
+            extract_verified_bundle(bundle_file, stage)
+            manifest = validate_manifest(
+                json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+            )
+            if (manifest["id"], manifest["version"]) != (pkg["id"], pkg["version"]):
+                raise VerificationError(f"Manifest identity mismatch in {pkg['bundle']}")
+
+    if issues:
+        formatted = ", ".join(f"{name} ({kind})" for name, kind in issues[:10])
+        raise VerificationError(f"Privacy or artifact scan blocked release: {formatted}")
+
+    report = {
+        "ok": True,
+        "publicKeyFingerprint": expected_fp,
+        "sourceFilesScanned": source_files_scanned,
+        "verifiedPackages": [p["id"] for p in packages],
+        "packageCount": len(packages),
+        "checksumsVerified": len(recorded_sums),
+        "privacyScanPassed": True,
+    }
+    (catalog_dir / "verification.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify signed Xiaomi NAS Plugin Hub catalog")
+    parser.add_argument("--catalog-dir", type=Path, required=True, help="Built catalog directory")
+    parser.add_argument(
+        "--no-repo-scan",
+        action="store_true",
+        help="Only scan the catalog directory (skip repository source scan)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        report = verify_release_catalog(
+            catalog_dir=args.catalog_dir,
+            repo_root=None if args.no_repo_scan else REPO_ROOT,
+        )
+    except VerificationError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

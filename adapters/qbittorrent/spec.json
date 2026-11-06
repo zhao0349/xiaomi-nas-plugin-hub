@@ -2,6 +2,7 @@
   "id": "qbittorrent",
   "name": "qB 下载",
   "version": "0.1.0-rc1",
+  "category": "download",
   "summary": "磁力与种子下载、暂停继续和限速；首次启动需拉取独立 Docker 镜像",
   "upstreamSource": "plugin_market",
   "upstreamSubdir": "projects/xiaomi-qbittorrent-plugin",

@@ -4,7 +4,7 @@
 
 本项目计划基于 [nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market) 的市场机制，逐步适配 [lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) 的插件。非小米官方项目，不代表上游作者背书。
 
-**当前状态：已完成 M0 基线核实、M1（`sysmon` `1.0.1-hub.1`）、M2（`dockerctl` `1.0.0-hub.1` + `pcbackup` `1.6.4-hub.1`）及 M3（M3a `motrix` `0.3.30-hub.1` + M3b 市场内 `devicemanager`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync` 共 9 款插件统一签名目录与离线安装/恢复兼容验证），并启用 GitHub Actions CI 自动验证；待推进 M4 界面收敛与发布交付文档或真机授权验证。** 本仓库未复制上游源码，也未操作 NAS。
+**当前状态：已完成 M0 基线核实、M1（`sysmon` `1.0.1-hub.1`）、M2（`dockerctl` `1.0.0-hub.1` + `pcbackup` `1.6.4-hub.1`）、M3（M3a `motrix` `0.3.30-hub.1` + M3b 市场内 `devicemanager`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）及 M4（统一分类/导航/版本状态、响应式插件中心服务 `hub/server.py` 与固定版本发布校验 `scripts/verify_release.py`），并启用 GitHub Actions CI 全链路自动验证；等待真机与云盘账号授权验证。** 本仓库未复制上游源码，也未操作 NAS。
 
 ## 目标
 
@@ -31,9 +31,10 @@
 ## 本地构建与测试
 
 ```powershell
-# 运行离线单元测试（签名校验、注册表锁与冲突检查、sysmon 隔离生命周期与重启恢复）
+# 运行离线单元测试（签名校验、注册表锁与冲突检查、9 款插件生命周期与重启恢复、插件中心 Web 服务与发布校验）
 python -X utf8 -m unittest discover -s tests -v
 
-# 基于已检出的锁定提交 minas_plugin 本地构建签名目录（不入库、不提交私钥）
-python -X utf8 scripts/build_catalog.py --minas-dir <path-to-minas_plugin> --signing-key <path-to-key.pem> --output artifacts/catalog
+# 基于已检出的锁定提交 minas_plugin 与 xiaomi-nas-plugin-market 本地构建 9 插件签名目录并执行发布校验
+python -X utf8 scripts/build_catalog.py --minas-dir <path-to-minas_plugin> --market-dir <path-to-market> --signing-key <path-to-key.pem> --output artifacts/catalog
+python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 ```
