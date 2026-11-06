@@ -1,16 +1,20 @@
 # 架构与决策
 
-状态：拟议设计，尚未实现。
+状态：M0 基线核实完成；准备进入 M1 离线实现。
 
 ## 两个市场共存
 
 小米客户端承载官方市场、官方应用和独立社区市场入口。官方市场继续管理官方应用；社区市场管理其拥有的第三方插件。已安装第三方插件可以注册到客户端应用列表，但不等于上架官方市场。
 
-市场上游注册键为 communitystore，默认数字 ID 11002、回环端口 18119。注册脚本读取现有用户列表，仅更新自己的条目，并检查数字 ID 冲突。安装器使用独立服务和 Nginx 配置。此设计支持共存，但共享注册表、Nginx 和固件生命周期仍需验证。
+市场上游注册键为 `communitystore`，默认数字 ID `11002`、回环端口 `18119`。注册脚本读取现有用户列表，仅更新自己的条目，并检查数字 ID 冲突。安装器使用独立服务和 Nginx 配置。此设计支持共存，但共享注册表、Nginx 和固件生命周期仍需真机验证。
 
-## 复用策略
+## 复用策略与许可边界
 
-优先复用市场的签名包、目录和安装事务；为 minas_plugin 编写小型适配层，保留独立业务后端。M0 先确认许可与可复用范围，再决定固定版本引入方式，禁止无记录复制整个仓库。
+M0 核实发现两份上游仓库（`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin`）均未对自编代码声明开源许可证（详见 [上游记录](UPSTREAMS.md) 与 [upstreams.lock.json](../upstreams.lock.json)）。因此：
+
+1. **不在本仓库直接复制或分发上游源码、UI 资产、图标或预构建包**。
+2. **契约兼容、独立实现**：本项目使用纯自研代码实现兼容 `bundle-v1` 的包构建、签名校验、安装事务、带锁注册表合并以及开机恢复协调。
+3. **本地构建期按锁定提交引用**：打包脚本在本地接受用户已检出的上游目录参数，核对 [upstreams.lock.json](../upstreams.lock.json) 中的 commit SHA 后，在被 Git 忽略的隔离目录生成签名包供本地验证。
 
 当前市场为随安装包分发的签名快照，不能假定支持添加任意 GitHub URL。初期采用自行构建的固定版本目录和独立签名身份；不把在线多源更新作为首轮要求。
 
@@ -19,17 +23,60 @@
 | 契约 | 设计要求 |
 | --- | --- |
 | 身份 | 插件字符串键、数字 ID、服务名、端口、代理路径均有清单，部署前与设备核对 |
-| 软件包 | 映射 runtime、UI、图标、服务、代理、healthPath；与实际安装器校验规则共同核对 |
+| 软件包 | 映射 `runtime`、`ui`、`icon`、`service`、`nginx`、`healthPath`；与实际安装器校验规则共同核对 |
 | 注册 | 同一写入协调机制保护读改写；保留不属于当前插件的条目 |
 | 生命周期 | 安装、升级、卸载、重启恢复只有一个明确管理者 |
 | 数据 | 程序发布目录与持久状态分离；卸载默认保留数据 |
 | 认证 | 随当前设备打开；保留插件及服务自身的授权边界 |
 | 更新 | 固定上游版本，适配版本可追踪，校验包与目录签名 |
 
-上游 bundle-v1 描述单个 service、nginx 配置和受约束的 releaseRoot。Motrix 的容器、代理、恢复服务以及 PC 备份的状态迁移不能假定由现有格式直接表达。先做 sysmon 试点，再针对后续插件的实际需要最小扩展；不得直接执行旧 deploy.sh 充当市场安装步骤。
+## M0 核实：`bundle-v1` 与 `sysmon` 差异清单
 
-旧恢复服务迁移须处理启用状态、程序备份位置和注册写入，防止市场卸载后再次注册。市场自身的启动与恢复也须检查，不能只验证所装插件。
+通过对照市场上游 `storelib.py`、`manifest-v1.schema.json` 与 `minas_plugin` 的 `xiaomi-nas-plugin-sysmon`（`deploy/deploy2.sh`、`files/httpd.py`、`ui/app.js`、`ui/sysmon.cgi`），确认以下具体差异与适配方案：
+
+| 维度 | `sysmon` 原生实现 (`deploy2.sh`) | `bundle-v1` 市场安装器契约 (`storelib.py`) | M1 适配方案 |
+| --- | --- | --- | --- |
+| 发布目录 | `/home/u<uid>/plugin/sysmon/src/{files,ui}`（重启易失）+ `/data/backup/plugins/sysmon` | `paths.releaseRoot` 须匹配 `^/data/plugin/[a-z0-9-]+$`，落盘于 `<releaseRoot>/releases/<ver>-<op>` 并软链 `current` | `releaseRoot` 设为 `/data/plugin/sysmon`，`runtime/httpd.py` 从 `/data/plugin/sysmon/current/httpd.py` 启动（位于 `/data` 持久分区） |
+| 静态 UI 与 CGI 路由 | `httpd.py` 仅响应 `/api/{info,health,docker,temps}`，**不托管静态文件**；静态页面由 `/home/u<uid>/plugin/sysmon/src/ui` 软链至 `/data/plugin/www/u<uid>/sysmon` 经 `plugin.cgi` / `sysmon.cgi` 提供 | `storelib.py` 仅复制 `ui/` 到 `/home/<user>/plugin/<uiKey>/src/ui`，不自动创建 `/data/plugin/www/<user>/<uiKey>` 软链；市场自身插件由各自 `server.py` 直接托管静态文件 | 方案 A：在独立 Nginx 配置 `/etc/nginx/conf.d/luci/xiaomi-sysmon.conf` 中仅反代 `/plugin/u?[^/]+/sysmon/api/` 到 `127.0.0.1:9301`（正则 `location ~` 优先级高于 `plugincenter.conf` 的前缀 `location /plugin`），并在本项目的安装/恢复协调器中维护 `/data/plugin/www/<user>/sysmon -> /home/<user>/plugin/sysmon/src/ui` 软链及 `sysmon.cgi` 可执行权限，或由轻量静态包装/Nginx 静态规则兜底，保留 `plugin.cgi` 登录态边界 |
+| Nginx 配置归属 | 直接修改固件文件 `/etc/nginx/conf.d/luci/plugincenter.conf` 注入 `location` 块 | 写入独立文件 `/etc/nginx/conf.d/luci/<nginx>`（`^[a-z0-9-]+\.conf$`），卸载时直接删除该文件 | 使用独立 `/etc/nginx/conf.d/luci/xiaomi-sysmon.conf`，不修改固件 `plugincenter.conf`；若设备曾运行 `deploy2.sh` 留有同端口 `9301` 注入块，接管时可安全共存或按备份清理 |
+| systemd 服务与权限 | `/etc/systemd/system/sysmon.service`，以 root 运行 `httpd.py`（内置 `UpsShutdownMonitor` 需执行 `systemctl poweroff` 并读写 `/run/sysmon/ups-timer.json`） | `manifest.service` 须匹配 `^[a-z0-9-]+\.service$` | 命名为 `xiaomi-sysmon.service`（或 `sysmon.service` 统一收口），保留 root 权限以支持 UPS 关机监控，不启用会阻断 `systemctl poweroff` 的 `NoNewPrivileges=true` |
+| 健康检查 | `GET /api/health` 返回 `200 {"code":0,"message":"ok","data":{"status":"running"}}` | 轮询 `http://127.0.0.1:<port><healthPath>` 状态码 `< 400` | `healthPath` 设为 `/api/health`，端口 `9301`，完全兼容 |
+| 版本号与标识 | `INFO` 为 `1.0.0`，`deploy2.sh` 写入 `1.0.1`，`pluginId: 98` | `version` 支持 SemVer 含预发布/构建后缀 | 使用 `1.0.1-hub.1` 标识基于上游 `1.0.1` 的首次 Hub 适配包 |
+
+## 共享注册表写入协调与生命周期交接
+
+### 1. 注册表读改写协调
+
+- **现状问题**：市场上游 `storelib.py` / `register_plugin.py` 使用临时文件原子替换（`.replace()`）但未加锁；`minas_plugin` 的 `restore.sh` 使用 `fcntl.flock("/run/lock/minas-plugin-restore.lock")` 但直接覆盖写 `.list`（非原子替换）。两者并发或交错执行时会互相丢失条目或读到半截 JSON。
+- **协调设计**：本项目注册表模块统一采用**跨进程排他锁 + 临时文件原子替换**双保险：
+  1. 获取 `/run/lock/minas-plugin-restore.lock`（Windows 离线测试环境自动回退为同目录锁文件排他打开）后再读取 `/data/plugin/<user_id>.list`。
+  2. 校验其他条目未占用相同 `info.id`（数字 ID）或 `info.port`。
+  3. 仅更新或删除目标插件键，完整保留官方应用（如 `baidupan`、`xunlei`）、`communitystore` 及未知第三方条目。
+  4. 写入同目录临时文件、`fsync` 后 `os.replace` 原子替换目标 `.list`，最后释放锁。
+
+### 2. 旧部署与恢复服务（`sysmon-restore.service`）交接
+
+- **现状问题**：若设备曾通过 `minas_plugin` 的 `deploy2.sh` 安装 `sysmon`，则存在已启用的 `sysmon-restore.service` 与 `/data/backup/plugins/sysmon/restore.sh`。若不交接，重启后旧恢复服务会用旧备份覆盖新安装目录，或在用户卸载后将插件“复活”。
+- **交接流程**：
+  1. 安装/接管 `sysmon` 时，检测 `/etc/systemd/system/sysmon-restore.service`、旧 `sysmon.service` 及 `/data/backup/plugins/sysmon/restore.sh`。
+  2. 先停用并禁用 `sysmon-restore.service`，将旧 unit 与 `/data/backup/plugins/sysmon/restore.sh` 移入受管迁移归档目录（使旧 `ConditionPathExists` 失效，同时保留回退凭据）。
+  3. 卸载受管插件时，确认旧恢复服务保持禁用且不再存在活动 `restore.sh`。
+
+### 3. 市场与受管插件的重启恢复
+
+- **现状问题**：根据《小米 NAS 插件开发规范》第 9 节，NAS 重启会重置 `/home/u<uid>/plugin/` 并根据 `/etc/config/plugin` 的 `ports` 表重建 `/data/plugin/u<uid>.list`。市场上游将运行文件放在 `/data/plugin/`、服务放在 `/etc/systemd/system/`（重启保留），但**未提供开机恢复服务**来重建 `/home/u<uid>/plugin/<uiKey>/src/ui`、`/data/plugin/www/u<uid>/<uiKey>` 软链及 `.list` 中的 `communitystore` 与已安装插件条目。
+- **恢复设计**：
+  - 提供统一的受管恢复入口（`xiaomi-plugin-hub-restore.service` 及其恢复命令），开机时在 `/run/lock/minas-plugin-restore.lock` 保护下遍历受管状态目录 `/data/plugin/plugin-hub/state/*.json`：
+    1. 若某插件已在状态目录中标记为已安装，则从其持久发布目录 `<releaseRoot>/current`（或受管 UI 快照）恢复 `/home/<user>/plugin/<uiKey>/src/ui` 与 `/data/plugin/www/<user>/<uiKey>` 软链。
+    2. 将受管插件条目（含 `communitystore` 入口，若启用）重新合并进 `/data/plugin/<user>.list`，已卸载插件因为已删除 state 文件不会复活。
+    3. 确保对应 systemd 服务启动。
+  - `/etc/config/plugin` 的 `ports` 表写入在真机未核实固件行为前作为可选开关，不在默认离线/首次部署中盲目改写系统主配置。
+
+### 4. 后续 `pcbackup` 与 `motrix` 所需最小扩展（M2/M3 边界）
+
+- `pcbackup`：锁定提交的 [scripts/control](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/scripts/control) 与 [src/files/httpd.py](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/src/files/httpd.py) 使用持久状态目录 `DATA_DIR=/data/backup/plugins/pcbackup/state`，并通过环境变量 `PCBACKUP_DATA` 注入后端（未设置时回退到插件目录 `etc`）。首次接管时仅当 `/data/backup/plugins/pcbackup/state` 尚不存在时，才在停用旧写进程后从 `${HOME_DIR}/etc`（`/home/u<uid>/plugin/pcbackup/etc`）单向迁移，识别并保留已存在的 `/data/backup/plugins/pcbackup/state`，不得创建空状态覆盖已有任务和断点。
+- `motrix`：锁定提交的 [install-web-proxy.sh](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-motrix/deploy/install-web-proxy.sh) 涉及 Docker 容器 `motrix` 与宿主 Unix socket 代理服务 `motrix-web-proxy.service`（监听 `/run/motrix-web-proxy/proxy.sock`）。M3 适配时对齐该真实服务名与 socket 路径处理接管与健康检查，不在 M1 提前复杂化 `bundle-v1`。
 
 ## 界面范围
 
-社区市场使用明确名称，与官方市场区分；统一分类、图标规格、导航、版本和常用状态提示。保留各业务页面，不强行把 PC 原生上传迁入不具备客户端桥接能力的独立网页。sysmon 用作适配样本，最终日常监控主入口可选设备管家或 sysmon。
+社区市场使用明确名称，与官方市场区分；统一分类、图标规格、导航、版本和常用状态提示。保留各业务页面，不强行把 PC 原生上传迁入不具备客户端桥接能力的独立网页。`sysmon` 用作适配样本，最终日常监控主入口可选设备管家或 `sysmon`。

@@ -4,7 +4,7 @@
 
 本项目计划基于 [nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market) 的市场机制，逐步适配 [lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) 的插件。非小米官方项目，不代表上游作者背书。
 
-**当前状态：规划与开发交接阶段。尚无整合实现、可安装发行包或真机兼容性结论。** 本仓库仅包含文档，未复制上游源码，也未操作 NAS。
+**当前状态：已完成 M0 基线与许可核实（见 [upstreams.lock.json](upstreams.lock.json) 与 [开发交接](docs/HANDOFF.md)），准备进入 M1 离线实现。尚无真机兼容性结论。** 本仓库未复制上游源码，也未操作 NAS。
 
 ## 目标
 
