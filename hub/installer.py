@@ -261,6 +261,59 @@ class HubInstaller:
             time.sleep(0.3)
         raise HubError(f"Unix socket health check failed for {socket_path}{path}: {last_err}")
 
+    def _install_requirements(
+        self, staging_dir: Path, manifest: dict[str, Any], release_dir: Path
+    ) -> None:
+        requirements = manifest.get("requirements")
+        if not requirements:
+            return
+        req_path = staging_dir / str(requirements)
+        if not req_path.is_file():
+            raise HubError(f"Declared requirements file is missing in bundle: {requirements}")
+        if not self.execute_system:
+            return
+        pip_check = subprocess.run(
+            ["/usr/bin/python3", "-m", "pip", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if pip_check.returncode != 0:
+            self._run_cmd(["/usr/bin/python3", "-m", "ensurepip", "--upgrade"])
+        indexes = (
+            "https://pypi.org/simple",
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://mirrors.aliyun.com/pypi/simple",
+        )
+        fastest = indexes[0]
+        best_elapsed = float("inf")
+        for index in indexes:
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(index, timeout=4) as resp:
+                    elapsed = time.monotonic() - started
+                    if resp.status < 400 and elapsed < best_elapsed:
+                        best_elapsed = elapsed
+                        fastest = index
+            except Exception:
+                continue
+        self._run_cmd(
+            [
+                "/usr/bin/python3",
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-warn-script-location",
+                "--index-url",
+                fastest,
+                "--target",
+                str(release_dir / "lib"),
+                "-r",
+                str(req_path),
+            ]
+        )
+
     def _render_template(self, text: str, extra: dict[str, str] | None = None) -> str:
         rendered = (
             text.replace("__NAS_USER_ID__", self.user_id)
@@ -666,6 +719,7 @@ class HubInstaller:
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
+                self._install_requirements(staging_dir, manifest, release_dir)
                 _replace_tree_or_file(staging_dir / "ui", ui_cache)
                 _replace_tree_or_file(staging_dir / "ui", ui_target)
                 _link_or_copy_dir(ui_target, www_link)

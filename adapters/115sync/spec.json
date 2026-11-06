@@ -1,0 +1,69 @@
+{
+  "id": "115sync",
+  "name": "115 云备份",
+  "version": "0.1.0",
+  "summary": "使用 115 官方 OpenAPI 同步与备份 NAS 文件",
+  "upstreamSource": "plugin_market",
+  "upstreamSubdir": "projects/xiaomi-115-sync-plugin",
+  "pluginId": 1000,
+  "port": 18115,
+  "releaseRoot": "/data/plugin/115-sync",
+  "uiKey": "115sync",
+  "iconSource": "web/assets/115-sync-icon.png",
+  "iconName": "115-sync.icon",
+  "runtime": {
+    "server.py": "server.py",
+    "requirements.txt": "requirements.txt"
+  },
+  "requirements": "runtime/requirements.txt",
+  "ui": "web",
+  "serviceSource": "deploy/xiaomi-115-sync.service",
+  "service": "xiaomi-115-sync.service",
+  "nginxSource": "deploy/xiaomi-115-sync.nginx.conf",
+  "nginx": "xiaomi-115-sync.conf",
+  "healthPath": "/api/status",
+  "registry": {
+    "icon": "/icon/115-sync.icon?v=115life-38.2.0",
+    "frontend": {
+      "title": "115 云备份",
+      "type": "url",
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "url": [
+        {
+          "dev_type": [
+            1
+          ],
+          "url": "/index.html#/115Sync_app"
+        },
+        {
+          "dev_type": [
+            2,
+            3,
+            4
+          ],
+          "url": "/index.html#/115Sync_pc"
+        }
+      ],
+      "sortid": 1000,
+      "widget": []
+    },
+    "info": {
+      "tags": [
+        "cloud",
+        "backup"
+      ],
+      "publisher": "community",
+      "ext": {
+        "admin": true
+      }
+    }
+  }
+}

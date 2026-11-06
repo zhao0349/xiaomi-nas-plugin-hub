@@ -1,0 +1,71 @@
+{
+  "id": "devicemanager",
+  "name": "设备管家",
+  "version": "0.4.1",
+  "summary": "2 秒实时监控系统、网络、磁盘健康与 Docker 容器资源",
+  "upstreamSource": "plugin_market",
+  "upstreamSubdir": "projects/xiaomi-device-manager-prototype",
+  "pluginId": 11001,
+  "port": 18080,
+  "releaseRoot": "/data/plugin/xiaomi-device-manager",
+  "uiKey": "devicemanager",
+  "iconSource": "assets/xiaomi-device-manager-v2.png",
+  "iconName": "xiaomi-device-manager-v2.icon",
+  "runtime": {
+    "scripts/nas_status_server.py": "server.py",
+    "dist/client": "public"
+  },
+  "ui": "dist/client",
+  "serviceSource": "deploy/xiaomi-device-manager.service",
+  "service": "xiaomi-device-manager.service",
+  "nginxSource": "deploy/xiaomi-device-manager.nginx.conf",
+  "nginx": "xiaomi-device-manager.conf",
+  "healthPath": "/healthz",
+  "registry": {
+    "icon": "/icon/xiaomi-device-manager-v2.icon?v=2",
+    "frontend": {
+      "title": "设备管家",
+      "desc": "设备状态管家",
+      "type": "url",
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "url": [
+        {
+          "dev_type": [
+            1
+          ],
+          "url": "/index.html#/deviceManager_app"
+        },
+        {
+          "dev_type": [
+            2,
+            3,
+            4
+          ],
+          "url": "/index.html#/deviceManager_pc"
+        }
+      ],
+      "sortid": 11001,
+      "widget": []
+    },
+    "info": {
+      "tags": [
+        "tool",
+        "monitoring"
+      ],
+      "desc": "监控 NAS 系统、网络、硬盘健康与 Docker 容器资源",
+      "developer": "Kingwell Community",
+      "publisher": "community",
+      "ext": {
+        "admin": true
+      }
+    }
+  }
+}

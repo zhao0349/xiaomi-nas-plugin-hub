@@ -1,6 +1,6 @@
 # 验证计划
 
-当前已完成 M0 文档校验、M1（`sysmon`）、M2a（`dockerctl`）、M2b（`pcbackup`）与 M3a（`motrix`）离线隔离测试（`python -X utf8 -m unittest discover -s tests -v` 及 GitHub Actions CI），尚无 NAS 真机运行验证。后续记录必须区分离线测试、NAS 隔离目录测试、真实客户端测试和实际重启测试。
+当前已完成 M0 文档校验、M1（`sysmon`）、M2a（`dockerctl`）、M2b（`pcbackup`）、M3a（`motrix`）与 M3b（`devicemanager`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）离线隔离测试（`python -X utf8 -m unittest discover -s tests -v` 及 GitHub Actions CI 全 9 款插件构建/安装/重启恢复），尚无 NAS 真机运行与真实云盘账户授权验证。后续记录必须区分离线测试、NAS 隔离目录测试、真实客户端测试和实际重启测试。
 
 ## 按变更验证
 
