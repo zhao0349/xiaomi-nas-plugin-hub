@@ -1,0 +1,580 @@
+"""Declarative bundle-v1 installer, legacy restore handover, and boot recovery manager."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .manifest import SEMVER_RE, load_verified_catalog, validate_manifest
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json
+from .signing import SignatureError, extract_verified_bundle, sha256_digest, verify_detached
+
+
+USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
+HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
+HUB_PACKAGE_DIR = Path(__file__).resolve().parent
+HUB_RESTORE_TEMPLATE_PATH = (
+    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
+)
+DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
+Description=Xiaomi NAS Plugin Hub Managed Boot Restore
+After=network.target
+Before=xiaomi-sysmon.service
+ConditionPathExists=/data/plugin/plugin-hub/state
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/data/plugin/plugin-hub/current
+ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+class HubError(RuntimeError):
+    """Raised when a hub install, uninstall, or restore operation fails."""
+
+
+def _replace_tree_or_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _remove_path(dst)
+    if src.is_symlink():
+        try:
+            dst.symlink_to(os.readlink(src))
+            return
+        except OSError:
+            pass
+    if src.is_dir():
+        shutil.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _remove_path(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
+def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    _remove_path(link_path)
+    try:
+        link_path.symlink_to(target_dir, target_is_directory=True)
+    except OSError:
+        shutil.copytree(target_dir, link_path)
+
+
+def _is_same_dir(path_a: Path, path_b: Path) -> bool:
+    if not path_a.exists() or not path_b.exists():
+        return False
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return path_a.resolve() == path_b.resolve()
+
+
+class HubInstaller:
+    """Manages bundle-v1 installation, legacy restore handover, and boot recovery."""
+
+    def __init__(
+        self,
+        catalog_dir: Path,
+        public_key: Path,
+        user_id: str,
+        root: Path = Path("/"),
+        execute_system: bool = True,
+    ) -> None:
+        if not USER_ID_RE.fullmatch(user_id):
+            raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
+        self.catalog_dir = catalog_dir.resolve()
+        self.public_key = public_key.resolve()
+        self.user_id = user_id if user_id.startswith("u") else f"u{user_id}"
+        self.uid_num = self.user_id.lstrip("u")
+        self.root = root.resolve()
+        self.execute_system = execute_system
+
+        self.hub_root = self._host("/data/plugin/plugin-hub")
+        self.state_dir = self.hub_root / "state"
+        self.ui_cache_dir = self.hub_root / "ui-cache"
+        self.migrations_dir = self.hub_root / "migrations"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.migrations_dir.mkdir(parents=True, exist_ok=True)
+
+        self.registry = RegistryCoordinator(
+            registry_path=self._host(f"/data/plugin/{self.user_id}.list"),
+            lock_path=self._host("/run/lock/minas-plugin-restore.lock"),
+        )
+
+    def _host(self, abs_posix: str) -> Path:
+        if not abs_posix.startswith("/"):
+            raise HubError(f"Expected absolute POSIX path: {abs_posix}")
+        return self.root / abs_posix.lstrip("/")
+
+    def _run_cmd(self, cmd: list[str]) -> None:
+        if not self.execute_system:
+            return
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "command failed").strip()
+            raise HubError(f"{cmd[0]} failed: {detail}")
+
+    def _unit_query(self, subcmd: str, unit_name: str) -> bool:
+        if not self.execute_system:
+            return False
+        res = subprocess.run(
+            ["systemctl", subcmd, "--quiet", unit_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 0
+
+    def _restore_legacy_unit_state(
+        self, unit_name: str, was_enabled: bool, was_active: bool
+    ) -> None:
+        if not self.execute_system:
+            return
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
+        if was_enabled:
+            subprocess.run(["systemctl", "enable", unit_name], capture_output=True, check=False)
+        if was_active:
+            subprocess.run(["systemctl", "restart", unit_name], capture_output=True, check=False)
+
+    def _wait_health(self, url: str, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=2) as resp:
+                    if resp.status < 400:
+                        return
+                    last_err = HubError(f"HTTP {resp.status}")
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.3)
+        raise HubError(f"Health check failed for {url}: {last_err}")
+
+    def _render_template(self, text: str) -> str:
+        return (
+            text.replace("__NAS_USER_ID__", self.user_id)
+            .replace("__NAS_UID__", self.uid_num)
+            .replace("__URL_USER_ID__", self.uid_num)
+        )
+
+    def _deploy_hub_restore_runtime(self, op_id: str) -> Path | None:
+        """Deploy Hub CLI runtime into a new release dir (unless running from current) and write restore unit."""
+        hub_current = self.hub_root / "current"
+        current_hub_pkg = hub_current / "hub"
+        created_hub_release: Path | None = None
+
+        if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
+            hub_release = self.hub_root / "releases" / f"hub-{op_id}"
+            hub_pkg_dst = hub_release / "hub"
+            hub_pkg_dst.mkdir(parents=True, exist_ok=True)
+            for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
+                shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            created_hub_release = hub_release
+            _link_or_copy_dir(hub_release, hub_current)
+
+        if HUB_RESTORE_TEMPLATE_PATH.is_file():
+            raw_unit = HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8")
+        else:
+            raw_unit = DEFAULT_HUB_RESTORE_TEMPLATE
+        rendered_unit = self._render_template(raw_unit)
+        restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
+        restore_unit_target.parent.mkdir(parents=True, exist_ok=True)
+        restore_unit_target.write_text(rendered_unit, encoding="utf-8")
+        return created_hub_release
+
+    def _disarm_legacy_restore(
+        self,
+        plugin_id: str,
+        managed_service: str,
+        rollback_journal: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Take over from legacy minas_plugin deploy2.sh restore service with transactional rollback tracking."""
+        legacy_restore_unit_name = f"{plugin_id}-restore.service"
+        legacy_service_unit_name = f"{plugin_id}.service"
+        legacy_restore_unit = self._host(f"/etc/systemd/system/{legacy_restore_unit_name}")
+        legacy_restore_script = self._host(f"/data/backup/plugins/{plugin_id}/restore.sh")
+        legacy_service_unit = self._host(f"/etc/systemd/system/{legacy_service_unit_name}")
+        migration_target = self.migrations_dir / plugin_id
+        actions: dict[str, Any] = {"disarmed": False, "archived": []}
+
+        def _archive_item(src: Path, archive_name: str, unit_name: str | None) -> None:
+            if not src.exists() and not src.is_symlink():
+                return
+            was_enabled = self._unit_query("is-enabled", unit_name) if unit_name else False
+            was_active = self._unit_query("is-active", unit_name) if unit_name else False
+            archived_dst = migration_target / archive_name
+
+            # Register in rollback_journal BEFORE any side effect (disable or file copy)
+            journal_entry: dict[str, Any] = {
+                "original": src,
+                "archived": archived_dst,
+                "prev_archive_backup": None,
+                "file_archived": False,
+                "unit_name": unit_name,
+                "was_enabled": was_enabled,
+                "was_active": was_active,
+                "unit_disabled": False,
+            }
+            if rollback_journal is not None:
+                rollback_journal.append(journal_entry)
+
+            if unit_name:
+                self._run_cmd(["systemctl", "disable", "--now", unit_name])
+                journal_entry["unit_disabled"] = True
+
+            migration_target.mkdir(parents=True, exist_ok=True)
+            had_previous_archive = archived_dst.exists() or archived_dst.is_symlink()
+            if had_previous_archive and rollback_journal is not None:
+                prev_archive_backup = migration_target / f"{archive_name}.prev-bak"
+                _replace_tree_or_file(archived_dst, prev_archive_backup)
+                journal_entry["prev_archive_backup"] = prev_archive_backup
+
+            _replace_tree_or_file(src, archived_dst)
+            journal_entry["file_archived"] = True
+            _remove_path(src)
+            actions["archived"].append(str(archived_dst))
+
+        if legacy_restore_unit.exists() or legacy_restore_unit.is_symlink():
+            _archive_item(
+                legacy_restore_unit,
+                f"{legacy_restore_unit_name}.legacy",
+                legacy_restore_unit_name,
+            )
+            actions["disarmed"] = True
+
+        if legacy_restore_script.exists() or legacy_restore_script.is_symlink():
+            _archive_item(legacy_restore_script, "restore.sh.legacy", None)
+            actions["disarmed"] = True
+
+        if managed_service != legacy_service_unit_name and (
+            legacy_service_unit.exists() or legacy_service_unit.is_symlink()
+        ):
+            _archive_item(
+                legacy_service_unit,
+                f"{legacy_service_unit_name}.legacy",
+                legacy_service_unit_name,
+            )
+
+        return actions
+
+    def _restore_legacy_journal(self, plugin_id: str, rollback_journal: list[dict[str, Any]]) -> None:
+        for item in reversed(rollback_journal):
+            orig: Path = item["original"]
+            archived: Path = item["archived"]
+            prev_bak: Path | None = item["prev_archive_backup"]
+            if item.get("file_archived"):
+                if archived.exists() or archived.is_symlink():
+                    _replace_tree_or_file(archived, orig)
+                    _remove_path(archived)
+            else:
+                if (orig.exists() or orig.is_symlink()) and (
+                    archived.exists() or archived.is_symlink()
+                ):
+                    _remove_path(archived)
+            if prev_bak is not None and (prev_bak.exists() or prev_bak.is_symlink()):
+                _replace_tree_or_file(prev_bak, archived)
+                _remove_path(prev_bak)
+            unit_name: str | None = item["unit_name"]
+            if unit_name and item.get("unit_disabled"):
+                self._restore_legacy_unit_state(
+                    unit_name, bool(item["was_enabled"]), bool(item["was_active"])
+                )
+        migration_target = self.migrations_dir / plugin_id
+        if migration_target.is_dir() and not any(migration_target.iterdir()):
+            shutil.rmtree(migration_target, ignore_errors=True)
+
+    def _find_package(self, package_id: str) -> dict[str, Any]:
+        try:
+            catalog = load_verified_catalog(self.catalog_dir, self.public_key)
+        except SignatureError as exc:
+            raise HubError(str(exc)) from exc
+        for pkg in catalog["packages"]:
+            if pkg["id"] == package_id:
+                return pkg
+        raise HubError(f"Package not found in catalog: {package_id}")
+
+    def _resolve_catalog_artifact(self, rel_path: str) -> Path:
+        candidate = (self.catalog_dir / rel_path).resolve()
+        try:
+            candidate.relative_to(self.catalog_dir)
+        except ValueError as exc:
+            raise HubError(f"Catalog artifact escaped catalog directory: {rel_path}") from exc
+        if not candidate.is_file():
+            raise HubError(f"Missing catalog artifact: {rel_path}")
+        return candidate
+
+    def install(self, package_id: str) -> dict[str, Any]:
+        pkg = self._find_package(package_id)
+        bundle_path = self._resolve_catalog_artifact(pkg["bundle"])
+        sig_path = self._resolve_catalog_artifact(pkg["signature"])
+        if sha256_digest(bundle_path) != pkg["sha256"]:
+            raise HubError("Bundle SHA-256 mismatch")
+        try:
+            verify_detached(bundle_path, sig_path, self.public_key)
+        except SignatureError as exc:
+            raise HubError(str(exc)) from exc
+
+        op_id = f"{int(time.time() * 1000)}-{os.getpid()}"
+        staging_dir = self.hub_root / "staging" / op_id
+        backup_dir = self.hub_root / "backups" / op_id
+        staging_dir.mkdir(parents=True, exist_ok=False)
+        backup_dir.mkdir(parents=True, exist_ok=False)
+
+        try:
+            try:
+                extract_verified_bundle(bundle_path, staging_dir)
+                raw_manifest = json.loads((staging_dir / "manifest.json").read_text(encoding="utf-8"))
+                manifest = validate_manifest(raw_manifest)
+            except (OSError, json.JSONDecodeError, SignatureError) as exc:
+                raise HubError(f"Invalid bundle manifest or payload: {exc}") from exc
+
+            if manifest["id"] != pkg["id"] or manifest["version"] != pkg["version"]:
+                raise HubError("Catalog package identity does not match bundle manifest")
+
+            required_items = (
+                "runtime",
+                "ui",
+                "icon",
+                f"config/{manifest['service']}",
+                f"config/{manifest['nginx']}",
+            )
+            for item in required_items:
+                if not (staging_dir / item).exists():
+                    raise HubError(f"Bundle missing required entry: {item}")
+
+            try:
+                current_reg = self.registry.load()
+                self.registry.check_conflicts(
+                    current_reg, manifest["id"], manifest["pluginId"], manifest["port"]
+                )
+            except RegistryError as exc:
+                raise HubError(str(exc)) from exc
+
+            previous_registry_entry = (
+                json.loads(json.dumps(current_reg[manifest["id"]], ensure_ascii=False))
+                if manifest["id"] in current_reg
+                else None
+            )
+
+            release_root = self._host(manifest["paths"]["releaseRoot"])
+            release_dir = release_root / "releases" / f"{manifest['version']}-{op_id}"
+            current_link = release_root / "current"
+            ui_key = manifest["paths"]["uiKey"]
+            ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
+            www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
+            ui_cache = self.ui_cache_dir / manifest["id"]
+            icon_target = self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}")
+            service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
+            nginx_target = self._host(f"/etc/nginx/conf.d/luci/{manifest['nginx']}")
+            state_file = self.state_dir / f"{manifest['id']}.json"
+            hub_current = self.hub_root / "current"
+            hub_restore_unit = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
+
+            tracked = {
+                "ui": ui_target,
+                "www": www_link,
+                "ui_cache": ui_cache,
+                "icon": icon_target,
+                "service": service_target,
+                "nginx": nginx_target,
+                "current": current_link,
+                "state": state_file,
+                "hub_current": hub_current,
+                "hub_restore_unit": hub_restore_unit,
+            }
+            had_existing: dict[str, bool] = {}
+            for key, path in tracked.items():
+                had_existing[key] = path.exists() or path.is_symlink()
+                if had_existing[key]:
+                    _replace_tree_or_file(path, backup_dir / key)
+
+            legacy_rollback_journal: list[dict[str, Any]] = []
+            created_hub_release: Path | None = None
+            registry_modified = False
+
+            try:
+                migration_info = self._disarm_legacy_restore(
+                    manifest["id"], manifest["service"], rollback_journal=legacy_rollback_journal
+                )
+                created_hub_release = self._deploy_hub_restore_runtime(op_id)
+
+                _replace_tree_or_file(staging_dir / "runtime", release_dir)
+                _replace_tree_or_file(staging_dir / "ui", ui_cache)
+                _replace_tree_or_file(staging_dir / "ui", ui_target)
+                _link_or_copy_dir(ui_target, www_link)
+                _replace_tree_or_file(staging_dir / "icon", icon_target)
+
+                svc_content = self._render_template(
+                    (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8")
+                )
+                nginx_content = self._render_template(
+                    (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8")
+                )
+                service_target.parent.mkdir(parents=True, exist_ok=True)
+                nginx_target.parent.mkdir(parents=True, exist_ok=True)
+                service_target.write_text(svc_content, encoding="utf-8")
+                nginx_target.write_text(nginx_content, encoding="utf-8")
+
+                _link_or_copy_dir(release_dir, current_link)
+
+                self._run_cmd(["nginx", "-t"])
+                self._run_cmd(["systemctl", "daemon-reload"])
+                self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
+                self._run_cmd(["systemctl", "enable", manifest["service"]])
+                self._run_cmd(["systemctl", "restart", manifest["service"]])
+                self._run_cmd(["systemctl", "reload", "nginx"])
+                if self.execute_system:
+                    self._wait_health(f"http://127.0.0.1:{manifest['port']}{manifest['healthPath']}")
+
+                self.registry.upsert_plugin(manifest, self.user_id)
+                registry_modified = True
+                state_payload = {
+                    "managed": True,
+                    "installedAt": int(time.time()),
+                    "userId": self.user_id,
+                    "manifest": manifest,
+                    "release": str(release_dir),
+                    "legacyMigration": migration_info,
+                }
+                atomic_write_json(state_file, state_payload, mode=0o600)
+                for item in legacy_rollback_journal:
+                    if item["prev_archive_backup"] is not None:
+                        _remove_path(item["prev_archive_backup"])
+            except Exception as exc:
+                for key, path in tracked.items():
+                    _remove_path(path)
+                    if had_existing[key]:
+                        _replace_tree_or_file(backup_dir / key, path)
+                _remove_path(release_dir)
+                if created_hub_release is not None:
+                    _remove_path(created_hub_release)
+                if registry_modified:
+                    self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
+                self._restore_legacy_journal(manifest["id"], legacy_rollback_journal)
+                if self.execute_system:
+                    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
+                    subprocess.run(["nginx", "-t"], capture_output=True, check=False)
+                    subprocess.run(
+                        ["systemctl", "restart", manifest["service"]],
+                        capture_output=True,
+                        check=False,
+                    )
+                    subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, check=False)
+                if isinstance(exc, HubError):
+                    raise
+                raise HubError(f"Installation failed and was rolled back: {exc}") from exc
+
+            return {
+                "ok": True,
+                "id": manifest["id"],
+                "version": manifest["version"],
+                "legacyMigration": migration_info,
+            }
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def uninstall(self, package_id: str) -> dict[str, Any]:
+        state_file = self.state_dir / f"{package_id}.json"
+        if not state_file.is_file():
+            raise HubError(f"Plugin {package_id!r} is not managed by Plugin Hub")
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        manifest = validate_manifest(state.get("manifest"))
+        release_root = self._host(manifest["paths"]["releaseRoot"])
+        releases_root = (release_root / "releases").resolve()
+        release_dir = Path(str(state.get("release", ""))).resolve()
+        try:
+            release_dir.relative_to(releases_root)
+        except ValueError as exc:
+            raise HubError("Managed release path is outside plugin releaseRoot") from exc
+
+        self._disarm_legacy_restore(manifest["id"], manifest["service"])
+        self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
+
+        ui_key = manifest["paths"]["uiKey"]
+        cleanup_paths = [
+            self._host(f"/etc/nginx/conf.d/luci/{manifest['nginx']}"),
+            self._host(f"/etc/systemd/system/{manifest['service']}"),
+            self._host(f"/data/plugin/www/{self.user_id}/{ui_key}"),
+            self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui"),
+            self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}"),
+            self.ui_cache_dir / manifest["id"],
+            release_root / "current",
+        ]
+        for path in cleanup_paths:
+            _remove_path(path)
+        if releases_root.is_dir():
+            shutil.rmtree(releases_root)
+
+        self.registry.remove_plugin(manifest["id"])
+        _remove_path(state_file)
+
+        self._run_cmd(["systemctl", "daemon-reload"])
+        self._run_cmd(["nginx", "-t"])
+        self._run_cmd(["systemctl", "reload", "nginx"])
+        return {"ok": True, "id": package_id, "dataPreserved": True}
+
+    def restore_managed(self) -> dict[str, Any]:
+        """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
+        restored: list[str] = []
+        for state_file in sorted(self.state_dir.glob("*.json")):
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            manifest = validate_manifest(state["manifest"])
+            plugin_id = manifest["id"]
+            ui_key = manifest["paths"]["uiKey"]
+            ui_cache = self.ui_cache_dir / plugin_id
+            ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
+            www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
+
+            self._disarm_legacy_restore(plugin_id, manifest["service"])
+            if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
+                _replace_tree_or_file(ui_cache, ui_target)
+            if ui_target.is_dir() and not www_link.exists():
+                _link_or_copy_dir(ui_target, www_link)
+
+            self.registry.upsert_plugin(manifest, self.user_id)
+            if self.execute_system:
+                subprocess.run(["systemctl", "--no-block", "start", manifest["service"]], check=False)
+            restored.append(plugin_id)
+        return {"ok": True, "restored": restored}
+
+    def installed(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for state_file in sorted(self.state_dir.glob("*.json")):
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                manifest = validate_manifest(state.get("manifest"))
+                out[manifest["id"]] = manifest["version"]
+            except Exception:
+                continue
+        return out
+
+    def inventory(self) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        for key, record in self.registry.load().items():
+            if not isinstance(record, dict):
+                continue
+            info = record.get("info")
+            if not isinstance(info, dict):
+                continue
+            ver = info.get("version")
+            if isinstance(ver, str) and SEMVER_RE.fullmatch(ver):
+                result[key] = {"version": ver, "managed": False}
+        for key, ver in self.installed().items():
+            result[key] = {"version": ver, "managed": True}
+        return result

@@ -1,0 +1,16 @@
+[Unit]
+Description=Xiaomi NAS System Monitor (Plugin Hub)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/plugin/sysmon/current
+RuntimeDirectory=sysmon
+Environment=PLUG_PORT=9301
+Environment=NAS_USER_ID=__NAS_USER_ID__
+ExecStart=/usr/bin/python3 /data/plugin/sysmon/current/httpd.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

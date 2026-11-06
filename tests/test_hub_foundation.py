@@ -1,0 +1,315 @@
+"""Offline verification for M1a bundle-v1 signing, registry locking, and isolated installation."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from hub.installer import HubError, HubInstaller
+from hub.manifest import load_verified_catalog, validate_manifest
+from hub.registry import RegistryCoordinator, RegistryError
+from hub.signing import (
+    SignatureError,
+    ensure_signing_key,
+    pack_deterministic_zip,
+    sha256_digest,
+    sign_detached,
+)
+
+
+def _build_sample_catalog(
+    work_dir: Path,
+    plugin_id: str = "demoapp",
+    version: str = "0.1.0",
+    numeric_id: int = 12001,
+    port: int = 19001,
+) -> tuple[Path, Path]:
+    key_path = work_dir / "keys" / "test-signing.pem"
+    catalog_dir = work_dir / "catalog"
+    pub_key = catalog_dir / "repository-public.pem"
+    ensure_signing_key(key_path, pub_key, create=True)
+
+    src_bundle = work_dir / f"src-{plugin_id}-{version}"
+    (src_bundle / "runtime").mkdir(parents=True, exist_ok=True)
+    (src_bundle / "ui").mkdir(parents=True, exist_ok=True)
+    (src_bundle / "config").mkdir(parents=True, exist_ok=True)
+
+    (src_bundle / "runtime" / "server.py").write_text(f"# {plugin_id} {version}\n", encoding="utf-8")
+    (src_bundle / "ui" / "index.html").write_text(f"<h1>{plugin_id} {version}</h1>\n", encoding="utf-8")
+    (src_bundle / "icon").write_bytes(b"\x89PNG\r\n\x1a\n")
+    service_name = f"xiaomi-{plugin_id}.service"
+    nginx_name = f"xiaomi-{plugin_id}.conf"
+    (src_bundle / "config" / service_name).write_text(
+        "[Service]\nEnvironment=NAS_USER=__NAS_USER_ID__\n", encoding="utf-8"
+    )
+    (src_bundle / "config" / nginx_name).write_text(
+        "# user=__NAS_USER_ID__ uid=__NAS_UID__\n", encoding="utf-8"
+    )
+
+    manifest = {
+        "schemaVersion": 1,
+        "id": plugin_id,
+        "name": "示例插件",
+        "version": version,
+        "pluginId": numeric_id,
+        "port": port,
+        "paths": {
+            "releaseRoot": f"/data/plugin/{plugin_id}",
+            "uiKey": plugin_id,
+            "iconName": f"{plugin_id}.icon",
+        },
+        "service": service_name,
+        "nginx": nginx_name,
+        "healthPath": "/healthz",
+        "registry": {
+            "icon": f"/icon/{plugin_id}.icon",
+            "frontend": {"title": "示例插件", "type": "url", "sortid": numeric_id},
+            "info": {"tags": ["tool"], "publisher": "community"},
+        },
+    }
+    validate_manifest(manifest)
+    (src_bundle / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    bundle_rel = f"bundles/{plugin_id}-{version}.bundle.zip"
+    sig_rel = f"{bundle_rel}.sig"
+    icon_rel = f"icons/{plugin_id}.png"
+    bundle_file = catalog_dir / bundle_rel
+    sig_file = catalog_dir / sig_rel
+    icon_file = catalog_dir / icon_rel
+    icon_file.parent.mkdir(parents=True, exist_ok=True)
+    icon_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    pack_deterministic_zip(src_bundle, bundle_file)
+    sign_detached(bundle_file, key_path, sig_file)
+
+    catalog = {
+        "schemaVersion": 1,
+        "name": "测试插件目录",
+        "generatedAt": 1762420000,
+        "packages": [
+            {
+                "id": plugin_id,
+                "name": "示例插件",
+                "version": version,
+                "summary": "离线隔离验证包",
+                "bundle": bundle_rel,
+                "signature": sig_rel,
+                "sha256": sha256_digest(bundle_file),
+                "icon": icon_rel,
+                "channel": "stable",
+            }
+        ],
+    }
+    catalog_path = catalog_dir / "catalog.json"
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sign_detached(catalog_path, key_path, catalog_dir / "catalog.json.sig")
+    return catalog_dir, pub_key
+
+
+class HubFoundationTest(unittest.TestCase):
+    def test_signature_verification_rejects_tampered_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            catalog_dir, pub_key = _build_sample_catalog(work)
+            loaded = load_verified_catalog(catalog_dir, pub_key)
+            self.assertEqual(loaded["packages"][0]["id"], "demoapp")
+
+            catalog_path = catalog_dir / "catalog.json"
+            catalog_path.write_text(
+                catalog_path.read_text(encoding="utf-8").replace("示例插件", "篡改名称"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SignatureError):
+                load_verified_catalog(catalog_dir, pub_key)
+
+    def test_registry_preserves_official_entries_and_detects_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = root / "data/plugin/u10001.list"
+            lock_path = root / "run/lock/minas-plugin-restore.lock"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            initial = {
+                "baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}},
+                "xunlei": {"status": "running", "info": {"plugin": "xunlei", "id": 2, "port": "9200"}},
+                "communitystore": {
+                    "status": "running",
+                    "info": {"plugin": "communitystore", "id": 11002, "port": "18119"},
+                },
+            }
+            reg_path.write_text(json.dumps(initial), encoding="utf-8")
+
+            coord = RegistryCoordinator(reg_path, lock_path)
+            with self.assertRaises(RegistryError):
+                coord.upsert_plugin(
+                    {
+                        "id": "conflict-id",
+                        "name": "冲突插件",
+                        "version": "1.0.0",
+                        "pluginId": 1,
+                        "port": 19999,
+                        "registry": {},
+                    },
+                    "u10001",
+                )
+            with self.assertRaises(RegistryError):
+                coord.upsert_plugin(
+                    {
+                        "id": "conflict-port",
+                        "name": "冲突端口",
+                        "version": "1.0.0",
+                        "pluginId": 999,
+                        "port": 9200,
+                        "registry": {},
+                    },
+                    "u10001",
+                )
+
+    def test_isolated_install_upgrade_and_uninstall_preserve_official_apps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {
+                            "status": "running",
+                            "info": {"plugin": "baidupan", "id": 1, "version": "2.0.0", "port": "9000"},
+                        },
+                        "xunlei": {
+                            "status": "running",
+                            "info": {"plugin": "xunlei", "id": 2, "version": "3.1.0", "port": "9200"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            catalog_dir, pub_key = _build_sample_catalog(work, version="0.1.0")
+            installer = HubInstaller(
+                catalog_dir, pub_key, user_id="10001", root=nas_root, execute_system=False
+            )
+            res = installer.install("demoapp")
+            self.assertEqual(res["version"], "0.1.0")
+            self.assertTrue((nas_root / "home/u10001/plugin/demoapp/src/ui/index.html").is_file())
+            self.assertTrue((nas_root / "data/plugin/www/u10001/demoapp/index.html").is_file())
+            self.assertIn(
+                "NAS_USER=u10001",
+                (nas_root / "etc/systemd/system/xiaomi-demoapp.service").read_text(encoding="utf-8"),
+            )
+
+            # Upgrade to 0.2.0
+            catalog_dir, pub_key = _build_sample_catalog(work, version="0.2.0")
+            installer = HubInstaller(
+                catalog_dir, pub_key, user_id="10001", root=nas_root, execute_system=False
+            )
+            res_up = installer.install("demoapp")
+            self.assertEqual(res_up["version"], "0.2.0")
+            self.assertIn(
+                "0.2.0",
+                (nas_root / "home/u10001/plugin/demoapp/src/ui/index.html").read_text(encoding="utf-8"),
+            )
+
+            inv = installer.inventory()
+            self.assertEqual(inv["demoapp"], {"version": "0.2.0", "managed": True})
+            self.assertEqual(inv["baidupan"], {"version": "2.0.0", "managed": False})
+
+            # Refuse to uninstall official app
+            with self.assertRaises(HubError):
+                installer.uninstall("baidupan")
+
+            # Uninstall demoapp and verify official apps remain intact
+            installer.uninstall("demoapp")
+            final_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertIn("baidupan", final_reg)
+            self.assertIn("xunlei", final_reg)
+            self.assertNotIn("demoapp", final_reg)
+            self.assertFalse((nas_root / "etc/systemd/system/xiaomi-demoapp.service").exists())
+
+    def test_rollback_preserves_concurrent_registry_updates_and_previous_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {
+                            "status": "running",
+                            "info": {"plugin": "baidupan", "id": 1, "version": "2.0.0", "port": "9000"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            catalog_dir, pub_key = _build_sample_catalog(work, version="0.1.0")
+            installer = HubInstaller(
+                catalog_dir, pub_key, user_id="10001", root=nas_root, execute_system=False
+            )
+
+            # Simulate another writer inserting `otherapp` during _run_cmd, followed by nginx -t failure
+            def fake_run_cmd(cmd: list[str]) -> None:
+                if cmd == ["nginx", "-t"]:
+                    installer.registry.upsert_plugin(
+                        {
+                            "id": "otherapp",
+                            "name": "并发其他插件",
+                            "version": "1.2.3",
+                            "pluginId": 13001,
+                            "port": 19301,
+                            "registry": {},
+                        },
+                        "u10001",
+                    )
+                    raise HubError("nginx -t failed")
+
+            with patch.object(installer, "_run_cmd", side_effect=fake_run_cmd):
+                with self.assertRaises(HubError):
+                    installer.install("demoapp")
+
+            reg_after_fail = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertIn("baidupan", reg_after_fail)
+            self.assertIn("otherapp", reg_after_fail)
+            self.assertNotIn("demoapp", reg_after_fail)
+
+            # Now install demoapp 0.1.0, then fail during upgrade to 0.2.0 after registry upsert
+            installer.install("demoapp")
+            catalog_dir_v2, pub_key_v2 = _build_sample_catalog(work, version="0.2.0")
+            installer_v2 = HubInstaller(
+                catalog_dir_v2, pub_key_v2, user_id="10001", root=nas_root, execute_system=False
+            )
+
+            def fail_state_write(target: Path, payload: object, mode: int = 0o644) -> None:
+                installer_v2.registry.upsert_plugin(
+                    {
+                        "id": "thirdapp",
+                        "name": "第三个插件",
+                        "version": "0.5.0",
+                        "pluginId": 13002,
+                        "port": 19302,
+                        "registry": {},
+                    },
+                    "u10001",
+                )
+                raise OSError("disk full writing state")
+
+            with patch("hub.installer.atomic_write_json", side_effect=fail_state_write):
+                with self.assertRaises(HubError):
+                    installer_v2.install("demoapp")
+
+            reg_after_upgrade_fail = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(reg_after_upgrade_fail["demoapp"]["info"]["version"], "0.1.0")
+            self.assertIn("otherapp", reg_after_upgrade_fail)
+            self.assertIn("thirdapp", reg_after_upgrade_fail)
+
+
+if __name__ == "__main__":
+    unittest.main()
