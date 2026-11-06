@@ -125,7 +125,7 @@ def build_plugin_bundle(
     }
 
 
-DEFAULT_PLUGIN_IDS = ["sysmon", "dockerctl", "pcbackup"]
+DEFAULT_PLUGIN_IDS = ["sysmon", "dockerctl", "pcbackup", "motrix"]
 
 
 def build_catalog(

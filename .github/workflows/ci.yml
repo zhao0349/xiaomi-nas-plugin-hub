@@ -82,7 +82,7 @@ jobs:
           }
           JSON
 
-          for plugin in sysmon dockerctl pcbackup; do
+          for plugin in sysmon dockerctl pcbackup motrix; do
             python3 -m hub.cli \
               --catalog-dir "${WORK_DIR}/catalog" \
               --public-key "${WORK_DIR}/catalog/repository-public.pem" \
@@ -95,8 +95,11 @@ jobs:
           test -x "${NAS_ROOT}/data/plugin/dockerctl/current/skopeo-container"
           test -x "${NAS_ROOT}/home/u10001/plugin/dockerctl/src/ui/dockerctl.cgi"
           test -x "${NAS_ROOT}/home/u10001/plugin/pcbackup/src/ui/pcbackup.cgi"
+          test -x "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/motrix.cgi"
           test -x "${NAS_ROOT}/home/u10001/plugin/sysmon/src/ui/sysmon.cgi"
           test -d "${NAS_ROOT}/data/backup/plugins/pcbackup/state"
+          test -s "${NAS_ROOT}/data/backup/plugins/motrix/ws-ticket"
+          ls "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/assets"/window-chrome-motrix-*.js
 
           # Simulate reboot wipe of volatile paths and run deployed hub.cli restore
           rm -rf "${NAS_ROOT}/home/u10001/plugin" "${NAS_ROOT}/data/plugin/www/u10001"
@@ -114,3 +117,4 @@ jobs:
           test -f "${NAS_ROOT}/data/plugin/www/u10001/sysmon/index.html"
           test -f "${NAS_ROOT}/data/plugin/www/u10001/dockerctl/index.html"
           test -f "${NAS_ROOT}/data/plugin/www/u10001/pcbackup/index.html"
+          test -f "${NAS_ROOT}/data/plugin/www/u10001/motrix/index.html"

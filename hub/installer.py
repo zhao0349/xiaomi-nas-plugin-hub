@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -19,6 +22,8 @@ from .signing import SignatureError, extract_verified_bundle, sha256_digest, ver
 
 
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
+MOTRIX_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+$")
+MOTRIX_TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
 HUB_PACKAGE_DIR = Path(__file__).resolve().parent
 HUB_RESTORE_TEMPLATE_PATH = (
@@ -27,7 +32,7 @@ HUB_RESTORE_TEMPLATE_PATH = (
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 After=network.target
-Before=xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service
+Before=xiaomi-sysmon.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service
 ConditionPathExists=/data/plugin/plugin-hub/state
 
 [Service]
@@ -172,12 +177,110 @@ class HubInstaller:
             time.sleep(0.3)
         raise HubError(f"Health check failed for {url}: {last_err}")
 
-    def _render_template(self, text: str) -> str:
-        return (
+    def _render_template(self, text: str, extra: dict[str, str] | None = None) -> str:
+        rendered = (
             text.replace("__NAS_USER_ID__", self.user_id)
             .replace("__NAS_UID__", self.uid_num)
             .replace("__URL_USER_ID__", self.uid_num)
         )
+        if extra:
+            for placeholder, value in extra.items():
+                rendered = rendered.replace(placeholder, value)
+        return rendered
+
+    def _detect_nas_ip(self) -> str:
+        env_ip = os.environ.get("MOTRIX_NAS_IP", "").strip()
+        if env_ip:
+            try:
+                ipaddress.ip_address(env_ip)
+                return env_ip
+            except ValueError as exc:
+                raise HubError(f"Invalid MOTRIX_NAS_IP: {env_ip!r}") from exc
+        if not self.execute_system:
+            return "127.0.0.1"
+        res = subprocess.run(
+            ["ip", "route", "get", "1.1.1.1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            match = re.search(r"\bsrc\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b", res.stdout)
+            if match:
+                return match.group(1)
+        res_host = subprocess.run(
+            ["hostname", "-I"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res_host.returncode == 0:
+            for candidate in res_host.stdout.split():
+                if not candidate.startswith("127."):
+                    try:
+                        if isinstance(ipaddress.ip_address(candidate), ipaddress.IPv4Address):
+                            return candidate
+                    except ValueError:
+                        continue
+        raise HubError("Unable to determine NAS IPv4 address for Motrix web proxy")
+
+    def _ensure_motrix_credentials_and_patch_ui(
+        self,
+        staging_dir: Path,
+        created_paths: list[Path],
+    ) -> dict[str, str]:
+        ws_ticket_file = self._host("/data/backup/plugins/motrix/ws-ticket")
+        if ws_ticket_file.is_file() and ws_ticket_file.stat().st_size > 0:
+            ws_ticket = ws_ticket_file.read_text(encoding="ascii").strip()
+        else:
+            ws_ticket_file.parent.mkdir(parents=True, exist_ok=True)
+            ws_ticket = secrets.token_hex(32)
+            created_paths.append(ws_ticket_file)
+            ws_ticket_file.write_text(ws_ticket, encoding="ascii")
+            try:
+                os.chmod(ws_ticket_file, 0o600)
+            except OSError:
+                pass
+        if not MOTRIX_TICKET_RE.fullmatch(ws_ticket):
+            raise HubError("Invalid Motrix WebSocket ticket format")
+
+        token_file = self._host("/data/motrix-server/data/operator-token")
+        if token_file.is_file() and token_file.stat().st_size > 0:
+            operator_token = token_file.read_text(encoding="utf-8").strip()
+        elif not self.execute_system:
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            operator_token = secrets.token_urlsafe(32)
+            created_paths.append(token_file)
+            token_file.write_text(operator_token + "\n", encoding="utf-8")
+            try:
+                os.chmod(token_file, 0o600)
+            except OSError:
+                pass
+        else:
+            raise HubError(
+                "Missing /data/motrix-server/data/operator-token; start motrix-server container first"
+            )
+        if not MOTRIX_TOKEN_RE.fullmatch(operator_token):
+            raise HubError("Invalid Motrix operator token format")
+
+        patch_script = staging_dir / "runtime" / "patch-web-assets.py"
+        ui_stage = staging_dir / "ui"
+        if patch_script.is_file() and (ui_stage / "assets" / "window-chrome-CZCTzY6z.js").is_file():
+            res = subprocess.run(
+                [sys.executable, str(patch_script), str(ui_stage), self.uid_num, ws_ticket],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "patch-web-assets.py failed").strip()
+                raise HubError(f"Motrix UI asset patching failed: {detail}")
+
+        return {
+            "__WS_TICKET__": ws_ticket,
+            "__OPERATOR_TOKEN__": operator_token,
+            "__NAS_IP__": self._detect_nas_ip(),
+        }
 
     def _deploy_hub_restore_runtime(self, op_id: str) -> Path | None:
         """Deploy Hub CLI runtime into a new release dir (unless running from current) and write restore unit."""
@@ -313,6 +416,12 @@ class HubInstaller:
                 f"{legacy_service_unit_name}.legacy",
                 legacy_service_unit_name,
             )
+
+        if plugin_id == "motrix":
+            legacy_motrix_nginx = self._host("/etc/nginx/conf.d/luci/motrix.conf")
+            if legacy_motrix_nginx.exists() or legacy_motrix_nginx.is_symlink():
+                _archive_item(legacy_motrix_nginx, "motrix.conf.legacy", None)
+                actions["disarmed"] = True
 
         return actions
 
@@ -463,6 +572,11 @@ class HubInstaller:
                         migration_info["migratedCompose"] = migrated_items
                     else:
                         migration_info["migratedState"] = migrated_items
+                extra_vars: dict[str, str] | None = None
+                if manifest["id"] == "motrix":
+                    extra_vars = self._ensure_motrix_credentials_and_patch_ui(
+                        staging_dir, migrated_data_paths
+                    )
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
@@ -472,15 +586,22 @@ class HubInstaller:
                 _replace_tree_or_file(staging_dir / "icon", icon_target)
 
                 svc_content = self._render_template(
-                    (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8")
+                    (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8"),
+                    extra=extra_vars,
                 ).replace("\r\n", "\n")
                 nginx_content = self._render_template(
-                    (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8")
+                    (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
+                    extra=extra_vars,
                 ).replace("\r\n", "\n")
                 service_target.parent.mkdir(parents=True, exist_ok=True)
                 nginx_target.parent.mkdir(parents=True, exist_ok=True)
                 service_target.write_bytes(svc_content.encode("utf-8"))
                 nginx_target.write_bytes(nginx_content.encode("utf-8"))
+                if manifest["id"] == "motrix":
+                    try:
+                        os.chmod(nginx_target, 0o600)
+                    except OSError:
+                        pass
 
                 _link_or_copy_dir(release_dir, current_link)
 
@@ -488,6 +609,11 @@ class HubInstaller:
                 self._run_cmd(["systemctl", "daemon-reload"])
                 self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
+                if manifest["id"] == "motrix" and self.execute_system:
+                    self._run_cmd(["/data/docker/docker", "start", "motrix-server"])
+                    egress_script = current_link / "ensure-egress.sh"
+                    if egress_script.is_file():
+                        self._run_cmd(["/bin/sh", str(egress_script)])
                 new_service_started = True
                 self._run_cmd(["systemctl", "restart", manifest["service"]])
                 self._run_cmd(["systemctl", "reload", "nginx"])
@@ -615,6 +741,15 @@ class HubInstaller:
 
             self.registry.upsert_plugin(manifest, self.user_id)
             if self.execute_system:
+                if plugin_id == "motrix":
+                    subprocess.run(
+                        ["/data/docker/docker", "start", "motrix-server"],
+                        capture_output=True,
+                        check=False,
+                    )
+                    egress_script = self._host(manifest["paths"]["releaseRoot"]) / "current" / "ensure-egress.sh"
+                    if egress_script.is_file():
+                        subprocess.run(["/bin/sh", str(egress_script)], capture_output=True, check=False)
                 subprocess.run(["systemctl", "--no-block", "start", manifest["service"]], check=False)
             restored.append(plugin_id)
         return {"ok": True, "restored": restored}

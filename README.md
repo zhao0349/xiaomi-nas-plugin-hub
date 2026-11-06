@@ -4,7 +4,7 @@
 
 本项目计划基于 [nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market) 的市场机制，逐步适配 [lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) 的插件。非小米官方项目，不代表上游作者背书。
 
-**当前状态：已完成 M0 基线核实、M1 离线实现（`bundle-v1` 签名安装器与 `sysmon` `1.0.1-hub.1`）、M2a `dockerctl`（`1.0.0-hub.1`）与 M2b `pcbackup`（`1.6.4-hub.1`）离线适配，并启用 GitHub Actions CI 自动验证；待推进 M3 `motrix` 适配或真机授权验证。** 本仓库未复制上游源码，也未操作 NAS。
+**当前状态：已完成 M0 基线核实、M1 离线实现（`sysmon` `1.0.1-hub.1`）、M2（`dockerctl` `1.0.0-hub.1` + `pcbackup` `1.6.4-hub.1`）及 M3a `motrix`（`0.3.30-hub.1`）离线适配，并启用 GitHub Actions CI 自动验证；待推进 M3b 按需插件审计/适配或真机授权验证。** 本仓库未复制上游源码，也未操作 NAS。
 
 ## 目标
 

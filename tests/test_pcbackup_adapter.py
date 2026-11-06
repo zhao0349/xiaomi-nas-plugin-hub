@@ -74,7 +74,9 @@ class PcbackupAdapterTest(unittest.TestCase):
                 allow_unverified_source=True,
             )
             pkg_ids = [pkg["id"] for pkg in build_info["catalog"]["packages"]]
-            self.assertEqual(pkg_ids, ["sysmon", "dockerctl", "pcbackup"])
+            self.assertIn("sysmon", pkg_ids)
+            self.assertIn("dockerctl", pkg_ids)
+            self.assertIn("pcbackup", pkg_ids)
 
             nas_root = work / "nas-root"
             reg_path = nas_root / "data/plugin/u10001.list"
