@@ -141,6 +141,11 @@ class HubInstaller:
         )
         return res.returncode == 0
 
+    def _stop_service_best_effort(self, unit_name: str) -> None:
+        if not self.execute_system:
+            return
+        subprocess.run(["systemctl", "stop", unit_name], capture_output=True, check=False)
+
     def _restore_legacy_unit_state(
         self, unit_name: str, was_enabled: bool, was_active: bool
     ) -> None:
@@ -425,6 +430,7 @@ class HubInstaller:
             legacy_rollback_journal: list[dict[str, Any]] = []
             migrated_data_paths: list[Path] = []
             created_hub_release: Path | None = None
+            new_service_started = False
             registry_modified = False
 
             try:
@@ -459,6 +465,7 @@ class HubInstaller:
                 self._run_cmd(["systemctl", "daemon-reload"])
                 self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
+                new_service_started = True
                 self._run_cmd(["systemctl", "restart", manifest["service"]])
                 self._run_cmd(["systemctl", "reload", "nginx"])
                 if self.execute_system:
@@ -479,6 +486,9 @@ class HubInstaller:
                     if item["prev_archive_backup"] is not None:
                         _remove_path(item["prev_archive_backup"])
             except Exception as exc:
+                if new_service_started:
+                    # Stop the running new writer BEFORE touching program files or state
+                    self._stop_service_best_effort(manifest["service"])
                 for key, path in tracked.items():
                     _remove_path(path)
                     if had_existing[key]:
@@ -486,19 +496,21 @@ class HubInstaller:
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
-                for migrated_path in reversed(migrated_data_paths):
-                    _remove_path(migrated_path)
+                if not new_service_started:
+                    for migrated_path in reversed(migrated_data_paths):
+                        _remove_path(migrated_path)
                 if registry_modified:
                     self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
                 self._restore_legacy_journal(manifest["id"], legacy_rollback_journal)
                 if self.execute_system:
                     subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=False)
                     subprocess.run(["nginx", "-t"], capture_output=True, check=False)
-                    subprocess.run(
-                        ["systemctl", "restart", manifest["service"]],
-                        capture_output=True,
-                        check=False,
-                    )
+                    if had_existing["service"]:
+                        subprocess.run(
+                            ["systemctl", "restart", manifest["service"]],
+                            capture_output=True,
+                            check=False,
+                        )
                     subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, check=False)
                 if isinstance(exc, HubError):
                     raise

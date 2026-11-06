@@ -60,10 +60,10 @@
 - **分支 / PR**：`m2a-dockerctl`（PR #3）
 - **改动行为**：
   - 新增 [`adapters/dockerctl/spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service) 与 [`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)，将 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表。
-  - 更新 [`hub/signing.py`](../hub/signing.py) 对含 `#!` shebang 的无后缀脚本（如 `runtime/skopeo-container`）自动赋予 `0755` 可执行权限；更新 [`hub/installer.py`](../hub/installer.py) 支持 `dataMigrations`（将旧 `/tmp/dockerctl/compose/*` 按子目录补充迁移至 `/data/backup/plugins/dockerctl/compose/*`，已存在项目不覆盖，安装失败时回滚本次新增项目），并将 systemd/Nginx 模板写出统一规范为 LF 换行。
+  - 更新 [`hub/signing.py`](../hub/signing.py) 对含 `#!` shebang 的无后缀脚本（如 `runtime/skopeo-container`）自动赋予 `0755` 可执行权限；更新 [`hub/installer.py`](../hub/installer.py) 支持旧 `/tmp/dockerctl/compose/*` 到 `/data/backup/plugins/dockerctl/compose/*` 的单向合并迁移（已存在项目不覆盖；新服务启动前若安装失败则撤销本次新增迁移目录，新服务启动后若失败则先停止新服务并保留最新迁移/写入的用户数据），并将 systemd/Nginx 模板写出统一规范为 LF 换行。
   - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-dockerctl.service`，新增 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [`tests/test_dockerctl_adapter.py`](../tests/test_dockerctl_adapter.py)。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：9 项测试全部通过。
+  - `python -X utf8 -m unittest discover -s tests -v`：10 项测试全部通过。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` 的签名目录，并验证隔离安装、重启恢复与卸载保留 Compose 数据。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标 NAS 上 `/data/docker/docker` 实际容器列表/启停/Compose 操作、`skopeo-container` 远端镜像摘要探测及 Nginx `/plugin/u<uid>/dockerctl/api/` 反代延迟。

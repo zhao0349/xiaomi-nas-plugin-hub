@@ -10,8 +10,10 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+import hub.installer as installer_mod
 from hub.installer import HubError, HubInstaller
 from scripts.build_catalog import build_catalog
 
@@ -236,6 +238,90 @@ class DockerctlAdapterTest(unittest.TestCase):
             self.assertTrue(legacy_restore_unit.is_file())
             self.assertFalse((nas_root / "data/backup/plugins/dockerctl/compose/portainer").exists())
             self.assertTrue((existing_compose / "docker-compose.yml").is_file())
+
+    def test_post_start_failure_stops_new_service_first_and_preserves_migrated_compose_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["dockerctl"],
+            )
+
+            nas_root = work / "nas-root"
+            legacy_compose = nas_root / "tmp/dockerctl/compose/portainer"
+            legacy_compose.mkdir(parents=True, exist_ok=True)
+            (legacy_compose / "docker-compose.yml").write_text("services:\n  old: {}\n", encoding="utf-8")
+
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            events: list[str] = []
+            migrated_compose_file = nas_root / "data/backup/plugins/dockerctl/compose/portainer/docker-compose.yml"
+            live_marker = nas_root / "data/backup/plugins/dockerctl/compose/portainer/live-write.json"
+            service_unit_path = nas_root / "etc/systemd/system/xiaomi-dockerctl.service"
+            orig_remove_path = installer_mod._remove_path
+
+            def spy_run_cmd(cmd: list[str]) -> None:
+                if cmd == ["systemctl", "restart", "xiaomi-dockerctl.service"]:
+                    events.append("start_new_service")
+                    # Simulate new service writing updated compose state right after start
+                    migrated_compose_file.write_text("services:\n  updated: {}\n", encoding="utf-8")
+                    live_marker.write_text('{"deployed":true}\n', encoding="utf-8")
+
+            def spy_stop_service(unit_name: str) -> None:
+                # Verify service unit and migrated data are still intact when stop is called
+                self.assertTrue(service_unit_path.exists())
+                self.assertTrue(live_marker.is_file())
+                events.append(f"stop:{unit_name}")
+
+            def spy_remove_path(target: Path) -> None:
+                if target == service_unit_path:
+                    events.append("remove_service_unit")
+                orig_remove_path(target)
+
+            state_target = installer.state_dir / "dockerctl.json"
+            orig_atomic_write = installer_mod.atomic_write_json
+
+            def fail_on_state_write(path: Path, payload: Any, mode: int = 0o644) -> None:
+                if path == state_target:
+                    events.append("state_write_failed")
+                    raise OSError("disk full writing final state file")
+                orig_atomic_write(path, payload, mode=mode)
+
+            with (
+                patch.object(installer, "_run_cmd", side_effect=spy_run_cmd),
+                patch.object(installer, "_stop_service_best_effort", side_effect=spy_stop_service),
+                patch("hub.installer._remove_path", side_effect=spy_remove_path),
+                patch("hub.installer.atomic_write_json", side_effect=fail_on_state_write),
+            ):
+                with self.assertRaises(HubError):
+                    installer.install("dockerctl")
+
+            self.assertEqual(
+                events[:4],
+                [
+                    "start_new_service",
+                    "state_write_failed",
+                    "stop:xiaomi-dockerctl.service",
+                    "remove_service_unit",
+                ],
+            )
+            # Latest migrated data and post-start writes MUST be preserved
+            self.assertEqual(migrated_compose_file.read_text(encoding="utf-8"), "services:\n  updated: {}\n")
+            self.assertTrue(live_marker.is_file())
+            self.assertFalse(service_unit_path.exists())
 
 
 if __name__ == "__main__":
