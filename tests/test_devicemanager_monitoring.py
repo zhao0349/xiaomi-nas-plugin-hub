@@ -1,0 +1,495 @@
+"""Unit tests for the unified Device Manager monitoring backend and UPS monitor."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
+
+
+def _load_dm_module():
+    spec = importlib.util.spec_from_file_location("devicemanager_server", SERVER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["devicemanager_server"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+dm = _load_dm_module()
+
+
+class FakeClock:
+    def __init__(self, boottime: float = 100.0, walltime: float = 1700000000.0) -> None:
+        self.boottime = boottime
+        self.walltime = walltime
+
+    def advance(self, sec: float) -> None:
+        self.boottime += sec
+        self.walltime += sec
+
+    def __call__(self) -> float:
+        return self.boottime
+
+    def wall(self) -> float:
+        return self.walltime
+
+
+class DeviceManagerMonitoringTest(unittest.TestCase):
+    def test_counter_deltas_sensors_missing_values_and_history_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            sys_root = root / "sys"
+            state_dir = root / "state"
+            pool = root / "nas" / "pool0"
+            proc.mkdir(parents=True)
+            sys_root.mkdir(parents=True)
+            pool.mkdir(parents=True)
+
+            clock = FakeClock(boottime=500.0, walltime=1700000000.0)
+
+            # 1. Missing proc/sys files report None / "unavailable" (never fake 0%)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                proc_root=proc,
+                sys_root=sys_root,
+                pool_mount=root / "nonexistent-pool",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", "missing"),
+                statvfs_reader=lambda p: None,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-alpha",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            missing_snap = backend.sample_live_snapshot()
+            self.assertIsNone(missing_snap["cpu"]["percent"])
+            self.assertEqual(missing_snap["cpu"]["source"], "unavailable")
+            self.assertIsNone(missing_snap["memory"]["percent"])
+            self.assertEqual(missing_snap["memory"]["source"], "unavailable")
+            self.assertIsNone(missing_snap["storage"]["percent"])
+            self.assertEqual(missing_snap["storage"]["source"], "unavailable")
+            self.assertFalse(missing_snap["sensors"]["available"])
+            self.assertEqual(backend.get_history()["points"], [])
+
+            # 2. Populate synthetic proc/sys counters and sensors (including non-CPU max temp)
+            (proc / "loadavg").write_text("1.25 0.80 0.45 2/200 1001\n", encoding="utf-8")
+            (proc / "uptime").write_text("3661.8 7000.0\n", encoding="utf-8")
+            (proc / "meminfo").write_text(
+                "MemTotal:       8000000 kB\nMemFree:        2000000 kB\nMemAvailable:   6000000 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "stat").write_text("cpu  1000 0 500 8500 0 0 0 0 0 0\n", encoding="utf-8")
+
+            # eth0 (physical up), eth1 (physical down), docker0 (virtual up - must be excluded)
+            for iface, state in (("eth0", "up"), ("eth1", "down"), ("docker0", "up"), ("lo", "up")):
+                iface_dir = sys_root / "class" / "net" / iface
+                iface_dir.mkdir(parents=True)
+                (iface_dir / "operstate").write_text(f"{state}\n", encoding="utf-8")
+
+            (proc / "net").mkdir(parents=True)
+            (proc / "net" / "dev").write_text(
+                "Inter-|   Receive                                                |  Transmit\n"
+                " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+                "    lo: 999999       10    0    0    0     0          0         0   999999       10\n"
+                "docker0: 888888      10    0    0    0     0          0         0   888888       10\n"
+                "  eth0: 100000       10    0    0    0     0          0         0    50000       10\n"
+                "  eth1: 500000       10    0    0    0     0          0         0   500000       10\n",
+                encoding="utf-8",
+            )
+
+            # Physical disks sda and nvme0n1; sda1 partition must be excluded
+            for bname in ("sda", "sda1", "nvme0n1", "loop0"):
+                (sys_root / "block" / bname).mkdir(parents=True)
+
+            # Sector counts (512 bytes/sector): sda read 100, write 200; nvme0n1 read 300, write 400
+            (proc / "diskstats").write_text(
+                "   8       0 sda 10 0 100 5 20 0 200 5 0 5 10\n"
+                "   8       1 sda1 10 0 9999 5 20 0 9999 5 0 5 10\n"
+                " 259       0 nvme0n1 10 0 300 5 20 0 400 5 0 5 10\n"
+                "   7       0 loop0 10 0 5000 5 20 0 5000 5 0 5 10\n",
+                encoding="utf-8",
+            )
+
+            # hwmon0: CPU temp 48.0C + fan1 1450 RPM; hwmon1 (drivetemp): 56.5C (hottest is drive, NOT CPU!)
+            hw0 = sys_root / "class" / "hwmon" / "hwmon0"
+            hw0.mkdir(parents=True)
+            (hw0 / "name").write_text("coretemp\n", encoding="utf-8")
+            (hw0 / "temp1_label").write_text("Package id 0\n", encoding="utf-8")
+            (hw0 / "temp1_input").write_text("48000\n", encoding="utf-8")
+            (hw0 / "fan1_label").write_text("系统风扇\n", encoding="utf-8")
+            (hw0 / "fan1_input").write_text("1450\n", encoding="utf-8")
+
+            hw1 = sys_root / "class" / "hwmon" / "hwmon1"
+            hw1.mkdir(parents=True)
+            (hw1 / "name").write_text("drivetemp\n", encoding="utf-8")
+            (hw1 / "temp1_input").write_text("56500\n", encoding="utf-8")
+
+            backend.pool_mount = pool
+            backend.statvfs_reader = lambda p: (1000 * 1024 * 1024, 400 * 1024 * 1024)
+
+            # First baseline sample
+            backend.sample_live_snapshot()
+
+            # Advance 2 seconds and update counters:
+            # CPU: +200 total jiffies, +150 idle jiffies -> 25.0% busy
+            # eth0: +20000 rx -> 10000 B/s, +10000 tx -> 5000 B/s
+            # disks: sda +40 sectors read, +20 sectors write; nvme0n1 +60 read, +80 write
+            # total read delta = 100 sectors = 51200 B -> 25600 B/s; write delta = 100 sectors -> 25600 B/s
+            clock.advance(2.0)
+            (proc / "stat").write_text("cpu  1040 0 510 8650 0 0 0 0 0 0\n", encoding="utf-8")
+            (proc / "net" / "dev").write_text(
+                "Inter-|   Receive                                                |  Transmit\n"
+                " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+                "    lo: 1999999      10    0    0    0     0          0         0  1999999       10\n"
+                "docker0: 1888888     10    0    0    0     0          0         0  1888888       10\n"
+                "  eth0: 120000       10    0    0    0     0          0         0    60000       10\n"
+                "  eth1: 900000       10    0    0    0     0          0         0   900000       10\n",
+                encoding="utf-8",
+            )
+            (proc / "diskstats").write_text(
+                "   8       0 sda 10 0 140 5 20 0 220 5 0 5 10\n"
+                "   8       1 sda1 10 0 19999 5 20 0 19999 5 0 5 10\n"
+                " 259       0 nvme0n1 10 0 360 5 20 0 480 5 0 5 10\n",
+                encoding="utf-8",
+            )
+
+            snap = backend.sample_live_snapshot()
+            self.assertEqual(snap["cpu"]["percent"], 25.0)
+            self.assertEqual(snap["cpu"]["source"], "proc_stat")
+            self.assertEqual(snap["memory"]["percent"], 25.0)
+            self.assertEqual(snap["storage"]["percent"], 60.0)
+            self.assertEqual(snap["network"]["interfaces"], ["eth0"])
+            self.assertEqual(snap["network"]["rxBps"], 10000)
+            self.assertEqual(snap["network"]["txBps"], 5000)
+            self.assertEqual(snap["diskIo"]["devices"], ["nvme0n1", "sda"])
+            self.assertEqual(snap["diskIo"]["readBps"], 25600)
+            self.assertEqual(snap["diskIo"]["writeBps"], 25600)
+
+            # Highest sensor is drivetemp (硬盘1, 56.5°C), NOT falsely labeled CPU
+            self.assertTrue(snap["sensors"]["available"])
+            self.assertEqual(snap["sensors"]["summary"]["maxCelsius"], 56.5)
+            self.assertEqual(snap["sensors"]["summary"]["sensorLabel"], "硬盘1")
+            self.assertEqual(snap["sensors"]["summary"]["chip"], "drivetemp")
+            self.assertEqual(len(snap["sensors"]["fans"]), 1)
+            self.assertEqual(snap["sensors"]["fans"][0]["rpm"], 1450)
+
+            # Record history from the shared snapshot and reload in a new backend instance
+            backend.record_history_point(snap)
+            reloaded = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                proc_root=proc,
+                sys_root=sys_root,
+                pool_mount=pool,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-alpha",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            hist = reloaded.get_history()
+            self.assertEqual(len(hist["points"]), 1)
+            self.assertEqual(hist["points"][0]["cpuPercent"], 25.0)
+            self.assertEqual(hist["points"][0]["networkBps"], 15000)
+            self.assertEqual(hist["points"][0]["diskIoBps"], 51200)
+
+    def test_smart_standby_protection_and_docker_stats_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            recorded_cmds: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                if cmd[0] == "lsblk":
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "blockdevices": [
+                                    {
+                                        "name": "sda",
+                                        "type": "disk",
+                                        "size": 4000787030016,
+                                        "model": "WD40EFZX",
+                                        "serial": "WD-111",
+                                        "rota": True,
+                                    },
+                                    {
+                                        "name": "sdb",
+                                        "type": "disk",
+                                        "size": 4000787030016,
+                                        "model": "ST4000VN008",
+                                        "serial": "ST-222",
+                                        "rota": True,
+                                    },
+                                    {
+                                        "name": "sda1",
+                                        "type": "part",
+                                        "size": 1000000,
+                                    },
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        return (
+                            0,
+                            json.dumps(
+                                {
+                                    "model_name": "WDC WD40EFZX",
+                                    "serial_number": "WD-111",
+                                    "user_capacity": {"bytes": 4000787030016},
+                                    "temperature": {"current": 36},
+                                    "smart_status": {"passed": True},
+                                    "power_on_time": {"hours": 1280},
+                                    "rotation_rate": 5400,
+                                    "ata_smart_attributes": {
+                                        "table": [
+                                            {"id": 5, "raw": {"value": 0}},
+                                            {"id": 197, "raw": {"value": 0}},
+                                            {"id": 198, "raw": {"value": 0}},
+                                            {"id": 199, "raw": {"value": 2}},
+                                        ]
+                                    },
+                                }
+                            ),
+                            "",
+                        )
+                    if dev == "/dev/sdb":
+                        return (
+                            2,
+                            json.dumps(
+                                {
+                                    "power_mode": "STANDBY",
+                                    "smartctl": {
+                                        "messages": [{"string": "Device is in STANDBY mode, exit(2)"}]
+                                    },
+                                }
+                            ),
+                            "",
+                        )
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    lines = [
+                        json.dumps(
+                            {
+                                "ID": "c1",
+                                "Names": "miot_central",
+                                "Image": "xiaomi/miot:1.0",
+                                "State": "running",
+                                "Status": "Up 2 hours",
+                                "Ports": "",
+                                "RunningFor": "2 hours ago",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ID": "c2",
+                                "Names": "qbittorrent",
+                                "Image": "lscr.io/linuxserver/qbittorrent:latest",
+                                "State": "exited",
+                                "Status": "Exited (0) 5 minutes ago",
+                                "Ports": "",
+                                "RunningFor": "1 day ago",
+                            }
+                        ),
+                    ]
+                    return (0, "\n".join(lines), "")
+                if cmd[:2] == ["/data/docker/docker", "stats"]:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "Name": "miot_central",
+                                "CPUPerc": "3.20%",
+                                "MemPerc": "4.50%",
+                                "MemUsage": "120MiB / 8GiB",
+                                "NetIO": "1.2MB / 800kB",
+                                "BlockIO": "4MB / 0B",
+                                "PIDs": "18",
+                            }
+                        ),
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    return (0, "24.0.7\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                proc_root=root / "proc",
+                sys_root=root / "sys",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-beta",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+
+            drives1 = backend.collect_drives()
+            self.assertTrue(drives1["available"])
+            self.assertEqual(len(drives1["items"]), 2)
+            # Verify `-n standby,0` was passed to smartctl
+            smart_calls = [c for c in recorded_cmds if "smartctl" in c[0]]
+            self.assertEqual(len(smart_calls), 2)
+            for call in smart_calls:
+                self.assertIn("-n", call)
+                self.assertIn("standby,0", call)
+
+            sda, sdb = drives1["items"]
+            self.assertFalse(sda["standby"])
+            self.assertTrue(sda["smartPassed"])
+            self.assertEqual(sda["crcErrors"], 2)
+            self.assertTrue(sdb["standby"])
+            self.assertIsNone(sdb["smartPassed"])
+            self.assertIsNone(sdb["powerOnHours"])
+
+            # Within 300s TTL, cached drives are returned without invoking smartctl again
+            clock.advance(120.0)
+            backend.collect_drives()
+            self.assertEqual(len([c for c in recorded_cmds if "smartctl" in c[0]]), 2)
+
+            # Docker merges stats only for running containers; exited container stats is None
+            docker_info = backend.collect_docker()
+            self.assertTrue(docker_info["available"])
+            self.assertEqual(docker_info["counts"], {"total": 2, "running": 1, "exited": 1, "other": 0})
+            c_run = next(c for c in docker_info["containers"] if c["name"] == "miot_central")
+            c_exit = next(c for c in docker_info["containers"] if c["name"] == "qbittorrent")
+            self.assertTrue(c_run["system"])
+            self.assertEqual(c_run["stats"]["cpuPercent"], "3.20%")
+            self.assertFalse(c_exit["system"])
+            self.assertIsNone(c_exit["stats"])
+
+    def test_ups_policy_default_off_300s_threshold_recovery_unknown_and_boot_id_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            clock = FakeClock(boottime=100.0, walltime=1700000000.0)
+            uci_state: dict[str, str | None] = {"state": "UPS", "health": "HEALTH"}
+            current_boot = ["boot-1"]
+            shutdown_calls: list[float] = []
+            fail_shutdown = [False]
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                if cmd[:3] == ["uci", "-q", "get"]:
+                    key = cmd[3]
+                    if key == "system.ups.state":
+                        val = uci_state["state"]
+                        return (0, f"{val}\n", "") if val is not None else (1, "", "not found")
+                    if key == "system.ups.health":
+                        val = uci_state["health"]
+                        return (0, f"{val}\n", "") if val is not None else (1, "", "not found")
+                return (1, "", "")
+
+            def fake_shutdown() -> None:
+                shutdown_calls.append(clock.boottime)
+                if fail_shutdown[0]:
+                    raise RuntimeError("simulated poweroff failure")
+
+            ups = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: current_boot[0],
+                shutdown_executor=fake_shutdown,
+            )
+
+            # 1. Default policy is OFF on fresh install; 500s on UPS must NOT trigger shutdown
+            snap0 = ups.tick()
+            self.assertFalse(snap0["policyEnabled"])
+            self.assertEqual(snap0["state"], "UPS")
+            self.assertFalse(snap0["timer"]["active"])
+            clock.advance(500.0)
+            ups.tick()
+            self.assertEqual(shutdown_calls, [])
+
+            # 2. Enable policy -> starts fresh countdown from enable/tick time (not retroactive!)
+            ups.set_policy(True)
+            snap1 = ups.tick()
+            self.assertTrue(snap1["policyEnabled"])
+            self.assertTrue(snap1["timer"]["active"])
+            self.assertEqual(snap1["timer"]["elapsedSec"], 0)
+            self.assertEqual(snap1["timer"]["remainingSec"], 300)
+
+            # Advance 180s on same boot and simulate service restart (new UpsMonitor instance, same boot_id)
+            clock.advance(180.0)
+            ups_restarted_same_boot = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: current_boot[0],
+                shutdown_executor=fake_shutdown,
+            )
+            snap_same_boot = ups_restarted_same_boot.tick()
+            self.assertTrue(snap_same_boot["timer"]["active"])
+            self.assertEqual(snap_same_boot["timer"]["elapsedSec"], 180)
+            self.assertEqual(snap_same_boot["timer"]["remainingSec"], 120)
+
+            # 3. Unknown / failed UCI reading or ADAPTER recovery resets timer
+            uci_state["state"] = None
+            snap_unknown = ups_restarted_same_boot.tick()
+            self.assertFalse(snap_unknown["timer"]["active"])
+            self.assertFalse((state_dir / "ups-timer.json").exists())
+
+            uci_state["state"] = "UPS"
+            ups_restarted_same_boot.tick()
+            clock.advance(100.0)
+            uci_state["state"] = "ADAPTER"
+            snap_adapter = ups_restarted_same_boot.tick()
+            self.assertFalse(snap_adapter["timer"]["active"])
+
+            # 4. Cross-boot restart ignores previous boot's timer file
+            uci_state["state"] = "UPS"
+            ups_restarted_same_boot.tick()
+            clock.advance(200.0)
+            ups_restarted_same_boot.tick()
+            self.assertTrue((state_dir / "ups-timer.json").exists())
+
+            current_boot[0] = "boot-2"
+            clock.boottime = 50.0
+            ups_new_boot = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: current_boot[0],
+                shutdown_executor=fake_shutdown,
+            )
+            snap_new_boot = ups_new_boot.tick()
+            self.assertEqual(snap_new_boot["timer"]["elapsedSec"], 0)
+            self.assertEqual(shutdown_calls, [])
+
+            # 5. Continuous 300s triggers shutdown, and failed shutdown throttles retry for 30s
+            fail_shutdown[0] = True
+            clock.advance(299.0)
+            ups_new_boot.tick()
+            self.assertEqual(shutdown_calls, [])
+
+            clock.advance(1.0)
+            ups_new_boot.tick()
+            self.assertEqual(len(shutdown_calls), 1)
+
+            # 15s later: throttled (no new call)
+            clock.advance(15.0)
+            ups_new_boot.tick()
+            self.assertEqual(len(shutdown_calls), 1)
+
+            # +15s (total 30s since last attempt): retries shutdown
+            fail_shutdown[0] = False
+            clock.advance(15.0)
+            ups_new_boot.tick()
+            self.assertEqual(len(shutdown_calls), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

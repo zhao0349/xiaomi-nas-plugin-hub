@@ -1,0 +1,1495 @@
+#!/usr/bin/env python3
+"""Unified Xiaomi NAS Device Manager backend (merging sysmon + devicemanager).
+
+Provides:
+- Shared real-time snapshot sampling (CPU, load, memory, storage, physical network & disk I/O,
+  hwmon/thermal multi-sensor temperatures, and hwmon fan RPMs) without per-request blocking sleeps.
+- Cached slow probes: physical disk SMART health (300s TTL, `-n standby,0` standby protection)
+  and all Docker containers merged with running-container resource stats (10s TTL).
+- Persistent 24-hour history (60s interval, 1440 points) stored outside `releases/`.
+- Independent background UPS monitor with default-off auto-shutdown policy, boot_id + monotonic
+  boottime persistence across same-boot service restarts, 300s threshold, and 30s retry throttle.
+- Loopback-only HTTP server with same-origin Xiaomi client verification, HMAC session cookie,
+  and CSRF protection on policy updates.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import mimetypes
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from datetime import datetime
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import unquote, urlparse
+
+
+PLUGIN_VERSION = "1.0.0-hub.1"
+COOKIE_NAME = "xiaomi_devicemanager_session"
+SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+UPS_SHUTDOWN_AFTER_SEC = 300
+UPS_RETRY_THROTTLE_SEC = 30
+PHYSICAL_DISK_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+)$")
+VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
+
+
+def _default_boottime() -> float:
+    clock_id = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
+    if clock_id is not None and hasattr(time, "clock_gettime"):
+        try:
+            return float(time.clock_gettime(clock_id))
+        except OSError:
+            pass
+    return float(time.monotonic())
+
+
+def _default_cmd_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return completed.returncode, completed.stdout or "", completed.stderr or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
+
+
+def _default_statvfs_reader(mount_path: Path) -> tuple[int, int] | None:
+    try:
+        if not mount_path.exists():
+            return None
+        if hasattr(os, "statvfs"):
+            st = os.statvfs(mount_path)
+            total = int(st.f_blocks) * int(st.f_frsize)
+            free = int(st.f_bavail) * int(st.f_frsize)
+            return (total, free) if total > 0 else None
+        usage = shutil.disk_usage(mount_path)
+        return (int(usage.total), int(usage.free)) if usage.total > 0 else None
+    except OSError:
+        return None
+
+
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp_path, mode)
+    except OSError:
+        pass
+    tmp_path.replace(path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def parse_cpu_jiffies(proc_stat_text: str | None) -> tuple[int, int] | None:
+    if not proc_stat_text:
+        return None
+    for line in proc_stat_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "cpu":
+            try:
+                nums = [int(x) for x in parts[1:9]]
+            except ValueError:
+                return None
+            while len(nums) < 8:
+                nums.append(0)
+            user, nice, system, idle, iowait, irq, softirq, steal = nums[:8]
+            idle_all = idle + iowait
+            total = user + nice + system + idle + iowait + irq + softirq + steal
+            return (total, idle_all) if total > 0 else None
+    return None
+
+
+def compute_cpu_percent(first: tuple[int, int] | None, second: tuple[int, int] | None) -> float | None:
+    if first is None or second is None:
+        return None
+    d_total = second[0] - first[0]
+    d_idle = second[1] - first[1]
+    if d_total <= 0 or d_idle < 0 or d_idle > d_total:
+        return None
+    return round(max(0.0, min(100.0, ((d_total - d_idle) / d_total) * 100.0)), 1)
+
+
+def parse_loadavg(text: str | None) -> dict[str, float | None]:
+    if not text:
+        return {"load1": None, "load5": None, "load15": None}
+    parts = text.split()
+    if len(parts) < 3:
+        return {"load1": None, "load5": None, "load15": None}
+    try:
+        return {
+            "load1": round(float(parts[0]), 2),
+            "load5": round(float(parts[1]), 2),
+            "load15": round(float(parts[2]), 2),
+        }
+    except ValueError:
+        return {"load1": None, "load5": None, "load15": None}
+
+
+def parse_meminfo(text: str | None) -> dict[str, Any]:
+    if not text:
+        return {
+            "percent": None,
+            "totalBytes": None,
+            "usedBytes": None,
+            "availableBytes": None,
+            "source": "unavailable",
+        }
+    values_kb: dict[str, int] = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        tokens = rest.split()
+        if tokens:
+            try:
+                values_kb[key.strip()] = int(tokens[0])
+            except ValueError:
+                continue
+    total_kb = values_kb.get("MemTotal", 0)
+    if total_kb <= 0:
+        return {
+            "percent": None,
+            "totalBytes": None,
+            "usedBytes": None,
+            "availableBytes": None,
+            "source": "unavailable",
+        }
+    if "MemAvailable" in values_kb:
+        avail_kb = max(0, values_kb["MemAvailable"])
+    else:
+        avail_kb = max(
+            0,
+            values_kb.get("MemFree", 0) + values_kb.get("Buffers", 0) + values_kb.get("Cached", 0),
+        )
+    total_bytes = total_kb * 1024
+    avail_bytes = min(total_bytes, avail_kb * 1024)
+    used_bytes = max(0, total_bytes - avail_bytes)
+    percent = round((used_bytes / total_bytes) * 100.0, 1)
+    return {
+        "percent": percent,
+        "totalBytes": total_bytes,
+        "usedBytes": used_bytes,
+        "availableBytes": avail_bytes,
+        "source": "proc_meminfo",
+    }
+
+
+def list_active_physical_interfaces(sys_root: Path) -> list[str]:
+    net_dir = sys_root / "class" / "net"
+    if not net_dir.is_dir():
+        return []
+    active: list[str] = []
+    for entry in sorted(net_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if any(name == prefix or name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES):
+            continue
+        try:
+            resolved_str = str(entry.resolve()).replace("\\", "/")
+            if "/virtual/" in resolved_str:
+                continue
+        except OSError:
+            pass
+        if _read_text(entry / "operstate") == "up":
+            active.append(name)
+    return active
+
+
+def parse_net_dev_counters(text: str | None, allowed_interfaces: list[str]) -> tuple[int, int] | None:
+    if not text:
+        return None
+    if not allowed_interfaces:
+        return (0, 0)
+    allowed = set(allowed_interfaces)
+    rx_total = 0
+    tx_total = 0
+    matched = False
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        iface, payload = line.split(":", 1)
+        iface = iface.strip()
+        if iface not in allowed:
+            continue
+        cols = payload.split()
+        if len(cols) < 9:
+            continue
+        try:
+            rx_total += int(cols[0])
+            tx_total += int(cols[8])
+            matched = True
+        except ValueError:
+            continue
+    return (rx_total, tx_total) if matched else None
+
+
+def list_physical_disks(sys_root: Path) -> list[str]:
+    block_dir = sys_root / "block"
+    if not block_dir.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in block_dir.iterdir()
+        if PHYSICAL_DISK_RE.fullmatch(entry.name)
+    )
+
+
+def parse_diskstats_counters(text: str | None, allowed_disks: list[str]) -> tuple[int, int] | None:
+    if not text:
+        return None
+    if not allowed_disks:
+        return (0, 0)
+    allowed = set(allowed_disks)
+    read_bytes = 0
+    write_bytes = 0
+    matched = False
+    for line in text.splitlines():
+        cols = line.split()
+        if len(cols) < 10:
+            continue
+        dev_name = cols[2]
+        if dev_name not in allowed or not PHYSICAL_DISK_RE.fullmatch(dev_name):
+            continue
+        try:
+            read_bytes += int(cols[5]) * 512
+            write_bytes += int(cols[9]) * 512
+            matched = True
+        except ValueError:
+            continue
+    return (read_bytes, write_bytes) if matched else None
+
+
+def read_sensors(sys_root: Path) -> dict[str, Any]:
+    temperatures: list[dict[str, Any]] = []
+    fans: list[dict[str, Any]] = []
+    drive_index = 1
+
+    hwmon_base = sys_root / "class" / "hwmon"
+    if hwmon_base.is_dir():
+        for hw_dir in sorted(hwmon_base.iterdir(), key=lambda p: p.name):
+            if not hw_dir.is_dir():
+                continue
+            chip = _read_text(hw_dir / "name") or hw_dir.name
+            entries = sorted(hw_dir.iterdir(), key=lambda p: p.name)
+            for item in entries:
+                fname = item.name
+                if fname.startswith("temp") and fname.endswith("_input"):
+                    idx = fname[4:-6]
+                    raw_text = _read_text(item)
+                    if raw_text is None:
+                        continue
+                    try:
+                        raw_val = int(raw_text)
+                    except ValueError:
+                        continue
+                    celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
+                    label = _read_text(hw_dir / f"temp{idx}_label") or ""
+                    if not label:
+                        if chip == "drivetemp":
+                            label = f"硬盘{drive_index}"
+                            drive_index += 1
+                        else:
+                            label = f"{chip}:temp{idx}"
+                    temperatures.append(
+                        {
+                            "source": "hwmon",
+                            "chip": chip,
+                            "label": label,
+                            "celsius": round(celsius, 1),
+                        }
+                    )
+                elif fname.startswith("fan") and fname.endswith("_input"):
+                    idx = fname[3:-6]
+                    raw_text = _read_text(item)
+                    if raw_text is None:
+                        continue
+                    try:
+                        rpm = int(raw_text)
+                    except ValueError:
+                        continue
+                    label = _read_text(hw_dir / f"fan{idx}_label") or f"{chip}:fan{idx}"
+                    fans.append(
+                        {
+                            "source": "hwmon",
+                            "chip": chip,
+                            "label": label,
+                            "rpm": max(0, rpm),
+                        }
+                    )
+
+    thermal_base = sys_root / "class" / "thermal"
+    if thermal_base.is_dir():
+        for tz_dir in sorted(thermal_base.iterdir(), key=lambda p: p.name):
+            if not tz_dir.name.startswith("thermal_zone") or not tz_dir.is_dir():
+                continue
+            raw_text = _read_text(tz_dir / "temp")
+            if raw_text is None:
+                continue
+            try:
+                raw_val = int(raw_text)
+            except ValueError:
+                continue
+            celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
+            tz_type = _read_text(tz_dir / "type") or tz_dir.name
+            temperatures.append(
+                {
+                    "source": "thermal",
+                    "chip": tz_dir.name,
+                    "label": tz_type,
+                    "celsius": round(celsius, 1),
+                }
+            )
+
+    if temperatures:
+        hottest = max(temperatures, key=lambda item: float(item["celsius"]))
+        summary = {
+            "maxCelsius": hottest["celsius"],
+            "sensorLabel": hottest["label"],
+            "sensorSource": hottest["source"],
+            "chip": hottest["chip"],
+        }
+    else:
+        summary = {
+            "maxCelsius": None,
+            "sensorLabel": None,
+            "sensorSource": None,
+            "chip": None,
+        }
+
+    return {
+        "available": bool(temperatures or fans),
+        "summary": summary,
+        "temperatures": temperatures,
+        "fans": fans,
+    }
+
+
+def _extract_ata_attr(smart_payload: dict[str, Any], attr_id: int) -> int | None:
+    table = smart_payload.get("ata_smart_attributes", {}).get("table")
+    if not isinstance(table, list):
+        return None
+    for entry in table:
+        if isinstance(entry, dict) and entry.get("id") == attr_id:
+            raw = entry.get("raw")
+            if isinstance(raw, dict) and isinstance(raw.get("value"), int):
+                return int(raw["value"])
+    return None
+
+
+def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bool:
+    power_mode = str(smart_payload.get("power_mode") or "").lower()
+    if "standby" in power_mode or "sleep" in power_mode:
+        return True
+    messages = smart_payload.get("smartctl", {}).get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            text = str(msg.get("string") if isinstance(msg, dict) else msg).lower()
+            if "standby" in text or "sleep" in text:
+                return True
+    if "standby" in stdout.lower() and not smart_payload.get("smart_status"):
+        return True
+    return False
+
+
+class UpsMonitor:
+    """Independent UPS state & countdown monitor with default-off auto-shutdown policy."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
+        clock: Callable[[], float] = _default_boottime,
+        wall_clock: Callable[[], float] = time.time,
+        boot_id_reader: Callable[[], str | None] | None = None,
+        shutdown_executor: Callable[[], None] | None = None,
+        shutdown_after_sec: int = UPS_SHUTDOWN_AFTER_SEC,
+        retry_throttle_sec: int = UPS_RETRY_THROTTLE_SEC,
+    ) -> None:
+        self.state_dir = state_dir
+        self.config_file = state_dir / "config.json"
+        self.timer_file = state_dir / "ups-timer.json"
+        self.cmd_runner = cmd_runner
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.boot_id_reader = boot_id_reader or (
+            lambda: _read_text(Path("/proc/sys/kernel/random/boot_id"))
+        )
+        self.shutdown_executor = shutdown_executor or self._default_poweroff
+        self.shutdown_after_sec = shutdown_after_sec
+        self.retry_throttle_sec = retry_throttle_sec
+
+        self._lock = threading.Lock()
+        self._boot_id = self.boot_id_reader()
+        self._policy_enabled = self._load_policy()
+        self._started_boottime: float | None = None
+        self._started_at: int | None = None
+        self._last_shutdown_attempt: float | None = None
+        self._last_state: str | None = None
+        self._last_health: str | None = None
+        self._load_timer()
+
+    def _default_poweroff(self) -> None:
+        rc, _out, err = self.cmd_runner(["systemctl", "poweroff"], 10.0)
+        if rc != 0:
+            raise RuntimeError(f"systemctl poweroff failed ({rc}): {err.strip()}")
+
+    def _load_policy(self) -> bool:
+        try:
+            data = json.loads(self.config_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("upsAutoShutdown"), bool):
+                return data["upsAutoShutdown"]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return False
+
+    def _save_policy(self, enabled: bool) -> None:
+        payload: dict[str, Any] = {}
+        try:
+            existing = json.loads(self.config_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                payload.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+        payload["upsAutoShutdown"] = bool(enabled)
+        _atomic_write_json(self.config_file, payload)
+
+    def _load_timer(self) -> None:
+        if not self._policy_enabled:
+            self._unlink_timer_file()
+            return
+        try:
+            saved = json.loads(self.timer_file.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                self._unlink_timer_file()
+                return
+            saved_boot = saved.get("boot_id")
+            started_bt = float(saved["started_boottime"])
+            started_at = int(saved["started_at"])
+            now_bt = self.clock()
+            if (
+                not self._boot_id
+                or saved_boot != self._boot_id
+                or started_bt < 0
+                or started_bt > now_bt
+            ):
+                self._unlink_timer_file()
+                return
+            self._started_boottime = started_bt
+            self._started_at = started_at
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            self._unlink_timer_file()
+
+    def _save_timer(self) -> None:
+        try:
+            _atomic_write_json(
+                self.timer_file,
+                {
+                    "boot_id": self._boot_id,
+                    "started_boottime": self._started_boottime,
+                    "started_at": self._started_at,
+                },
+            )
+        except OSError:
+            pass
+
+    def _unlink_timer_file(self) -> None:
+        try:
+            self.timer_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _reset_timer_locked(self) -> None:
+        self._started_boottime = None
+        self._started_at = None
+        self._last_shutdown_attempt = None
+        self._unlink_timer_file()
+
+    def read_uci_ups(self) -> tuple[str | None, str | None]:
+        rc_state, out_state, _ = self.cmd_runner(["uci", "-q", "get", "system.ups.state"], 2.0)
+        rc_health, out_health, _ = self.cmd_runner(["uci", "-q", "get", "system.ups.health"], 2.0)
+        state = out_state.strip().upper() if rc_state == 0 and out_state.strip() else None
+        health = out_health.strip().upper() if rc_health == 0 and out_health.strip() else None
+        return state, health
+
+    def set_policy(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._policy_enabled = bool(enabled)
+            self._save_policy(self._policy_enabled)
+            if not self._policy_enabled:
+                self._reset_timer_locked()
+        return self.snapshot()
+
+    def tick(self) -> dict[str, Any]:
+        state, health = self.read_uci_ups()
+        now_bt = self.clock()
+        should_shutdown = False
+
+        with self._lock:
+            self._last_state = state
+            self._last_health = health
+            if not self._policy_enabled or state != "UPS":
+                if self._started_boottime is not None:
+                    self._reset_timer_locked()
+                return self._format_snapshot_locked(now_bt)
+
+            if self._started_boottime is None:
+                self._started_boottime = now_bt
+                self._started_at = int(self.wall_clock())
+                self._save_timer()
+
+            elapsed = max(0.0, now_bt - self._started_boottime)
+            if elapsed >= self.shutdown_after_sec and (
+                self._last_shutdown_attempt is None
+                or (now_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
+            ):
+                self._last_shutdown_attempt = now_bt
+                should_shutdown = True
+
+            snap = self._format_snapshot_locked(now_bt)
+
+        if should_shutdown:
+            confirm_state, _ = self.read_uci_ups()
+            with self._lock:
+                still_enabled = self._policy_enabled
+            if still_enabled and confirm_state == "UPS":
+                try:
+                    self.shutdown_executor()
+                except Exception:
+                    pass
+        return snap
+
+    def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
+        available = bool(self._last_state or self._last_health)
+        if self._started_boottime is None or not self._policy_enabled or self._last_state != "UPS":
+            timer = {
+                "active": False,
+                "elapsedSec": 0,
+                "remainingSec": None,
+                "startedAt": None,
+                "bootId": self._boot_id,
+            }
+        else:
+            elapsed = max(0, int(now_bt - self._started_boottime))
+            timer = {
+                "active": True,
+                "elapsedSec": elapsed,
+                "remainingSec": max(0, self.shutdown_after_sec - elapsed),
+                "startedAt": self._started_at,
+                "bootId": self._boot_id,
+            }
+        return {
+            "available": available,
+            "state": self._last_state,
+            "health": self._last_health,
+            "policyEnabled": self._policy_enabled,
+            "shutdownAfterSec": self.shutdown_after_sec,
+            "timer": timer,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            if self._last_state is None and self._last_health is None:
+                state, health = self.read_uci_ups()
+                self._last_state = state
+                self._last_health = health
+            return self._format_snapshot_locked(self.clock())
+
+
+class DeviceMonitorBackend:
+    """Unified collector, cache manager, history recorder, and UPS coordinator."""
+
+    def __init__(
+        self,
+        state_dir: Path = Path("/data/plugin/xiaomi-device-manager/state"),
+        proc_root: Path = Path("/proc"),
+        sys_root: Path = Path("/sys"),
+        pool_mount: Path = Path("/nas/pool0"),
+        docker_bin: str = "/data/docker/docker",
+        smartctl_bin: str = "/usr/sbin/smartctl",
+        cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
+        statvfs_reader: Callable[[Path], tuple[int, int] | None] = _default_statvfs_reader,
+        clock: Callable[[], float] = _default_boottime,
+        wall_clock: Callable[[], float] = time.time,
+        boot_id_reader: Callable[[], str | None] | None = None,
+        shutdown_executor: Callable[[], None] | None = None,
+        drive_ttl_sec: int = 300,
+        docker_stats_ttl_sec: int = 10,
+        history_interval_sec: int = 60,
+        max_history_points: int = 1440,
+    ) -> None:
+        self.state_dir = state_dir
+        self.proc_root = proc_root
+        self.sys_root = sys_root
+        self.pool_mount = pool_mount
+        self.docker_bin = docker_bin
+        self.smartctl_bin = smartctl_bin
+        self.cmd_runner = cmd_runner
+        self.statvfs_reader = statvfs_reader
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.drive_ttl_sec = drive_ttl_sec
+        self.docker_stats_ttl_sec = docker_stats_ttl_sec
+        self.history_interval_sec = history_interval_sec
+        self.max_history_points = max_history_points
+        self.history_file = state_dir / "history.json"
+
+        self._snapshot_lock = threading.Lock()
+        self._prev_cpu: tuple[int, int] | None = None
+        self._prev_net: tuple[int, int] | None = None
+        self._prev_disk: tuple[int, int] | None = None
+        self._prev_clock: float | None = None
+        self._latest_snapshot: dict[str, Any] | None = None
+
+        self._drive_lock = threading.Lock()
+        self._drive_cache: dict[str, Any] | None = None
+        self._drive_cache_clock: float | None = None
+
+        self._docker_lock = threading.Lock()
+        self._docker_stats_cache: dict[str, dict[str, str]] = {}
+        self._docker_stats_clock: float | None = None
+        self._docker_stats_wall_ms: int | None = None
+
+        self._history_lock = threading.Lock()
+        self._history: list[dict[str, Any]] = self._load_history()
+
+        self.ups = UpsMonitor(
+            state_dir=state_dir,
+            cmd_runner=cmd_runner,
+            clock=clock,
+            wall_clock=wall_clock,
+            boot_id_reader=boot_id_reader or (
+                lambda: _read_text(proc_root / "sys" / "kernel" / "random" / "boot_id")
+            ),
+            shutdown_executor=shutdown_executor,
+        )
+
+    def _load_history(self) -> list[dict[str, Any]]:
+        try:
+            raw = json.loads(self.history_file.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)][-self.max_history_points :]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def _save_history_locked(self) -> None:
+        try:
+            _atomic_write_json(self.history_file, self._history, mode=0o600)
+        except OSError:
+            pass
+
+    def _read_uptime_sec(self) -> int | None:
+        raw = _read_text(self.proc_root / "uptime")
+        if not raw:
+            return None
+        try:
+            return max(0, int(float(raw.split()[0])))
+        except (ValueError, IndexError):
+            return None
+
+    def sample_live_snapshot(self) -> dict[str, Any]:
+        """Collect one counter reading, update deltas and the shared live snapshot."""
+        now_bt = self.clock()
+        now_wall = self.wall_clock()
+        now_ms = int(now_wall * 1000)
+
+        load = parse_loadavg(_read_text(self.proc_root / "loadavg"))
+        cores = os.cpu_count() or 1
+        cur_cpu = parse_cpu_jiffies(_read_text(self.proc_root / "stat"))
+
+        interfaces = list_active_physical_interfaces(self.sys_root)
+        cur_net = parse_net_dev_counters(_read_text(self.proc_root / "net" / "dev"), interfaces)
+
+        disks = list_physical_disks(self.sys_root)
+        cur_disk = parse_diskstats_counters(_read_text(self.proc_root / "diskstats"), disks)
+
+        with self._snapshot_lock:
+            dt = (now_bt - self._prev_clock) if self._prev_clock is not None else 0.0
+            cpu_pct = compute_cpu_percent(self._prev_cpu, cur_cpu) if dt > 0 else None
+            cpu_source = "proc_stat"
+            if cpu_pct is None:
+                if cur_cpu is not None and self._prev_cpu is None:
+                    # First baseline reading taken; if load1 is available provide fallback until next tick
+                    if load["load1"] is not None:
+                        cpu_pct = round(min(100.0, max(0.0, (float(load["load1"]) / cores) * 100.0)), 1)
+                        cpu_source = "load_average_fallback"
+                    else:
+                        cpu_pct = None
+                        cpu_source = "unavailable"
+                elif load["load1"] is not None:
+                    cpu_pct = round(min(100.0, max(0.0, (float(load["load1"]) / cores) * 100.0)), 1)
+                    cpu_source = "load_average_fallback"
+                else:
+                    cpu_pct = None
+                    cpu_source = "unavailable"
+
+            if cur_net is None:
+                net_info = {
+                    "interfaces": interfaces,
+                    "rxBps": None,
+                    "txBps": None,
+                    "unit": "B/s",
+                    "source": "unavailable",
+                }
+            elif self._prev_net is not None and dt > 0:
+                net_info = {
+                    "interfaces": interfaces,
+                    "rxBps": max(0, round((cur_net[0] - self._prev_net[0]) / dt)),
+                    "txBps": max(0, round((cur_net[1] - self._prev_net[1]) / dt)),
+                    "unit": "B/s",
+                    "source": "proc_net_dev",
+                }
+            else:
+                net_info = {
+                    "interfaces": interfaces,
+                    "rxBps": 0 if interfaces else None,
+                    "txBps": 0 if interfaces else None,
+                    "unit": "B/s",
+                    "source": "proc_net_dev" if interfaces else "unavailable",
+                }
+
+            if cur_disk is None:
+                disk_io = {
+                    "devices": disks,
+                    "readBps": None,
+                    "writeBps": None,
+                    "unit": "B/s",
+                    "source": "unavailable",
+                }
+            elif self._prev_disk is not None and dt > 0:
+                disk_io = {
+                    "devices": disks,
+                    "readBps": max(0, round((cur_disk[0] - self._prev_disk[0]) / dt)),
+                    "writeBps": max(0, round((cur_disk[1] - self._prev_disk[1]) / dt)),
+                    "unit": "B/s",
+                    "source": "proc_diskstats",
+                }
+            else:
+                disk_io = {
+                    "devices": disks,
+                    "readBps": 0 if disks else None,
+                    "writeBps": 0 if disks else None,
+                    "unit": "B/s",
+                    "source": "proc_diskstats" if disks else "unavailable",
+                }
+
+            if cur_cpu is not None:
+                self._prev_cpu = cur_cpu
+            if cur_net is not None:
+                self._prev_net = cur_net
+            if cur_disk is not None:
+                self._prev_disk = cur_disk
+            self._prev_clock = now_bt
+
+            mem_info = parse_meminfo(_read_text(self.proc_root / "meminfo"))
+            vfs = self.statvfs_reader(self.pool_mount)
+            if vfs is not None and vfs[0] > 0:
+                total_b, free_b = vfs
+                used_b = max(0, total_b - free_b)
+                storage_info = {
+                    "mount": str(self.pool_mount).replace("\\", "/"),
+                    "percent": round((used_b / total_b) * 100.0, 1),
+                    "totalBytes": total_b,
+                    "usedBytes": used_b,
+                    "freeBytes": free_b,
+                    "source": "statvfs",
+                }
+            else:
+                storage_info = {
+                    "mount": str(self.pool_mount).replace("\\", "/"),
+                    "percent": None,
+                    "totalBytes": None,
+                    "usedBytes": None,
+                    "freeBytes": None,
+                    "source": "unavailable",
+                }
+
+            sensors = read_sensors(self.sys_root)
+            ups_status = self.ups.snapshot()
+
+            snapshot = {
+                "ok": True,
+                "sampledAtMs": now_ms,
+                "updatedAt": datetime.fromtimestamp(now_wall).strftime("%H:%M:%S"),
+                "hostname": socket.gethostname(),
+                "platform": platform.platform(),
+                "kernel": platform.release(),
+                "uptimeSec": self._read_uptime_sec(),
+                "cpu": {
+                    "percent": cpu_pct,
+                    "source": cpu_source,
+                    "cores": cores,
+                    "load": load,
+                },
+                "memory": mem_info,
+                "storage": storage_info,
+                "network": net_info,
+                "diskIo": disk_io,
+                "sensors": sensors,
+                "ups": ups_status,
+            }
+            self._latest_snapshot = snapshot
+            return copy_snapshot(snapshot)
+
+    def get_live_snapshot(self, max_age_sec: float = 2.5) -> dict[str, Any]:
+        """Return the shared real-time snapshot, refreshing only if stale or absent."""
+        with self._snapshot_lock:
+            if (
+                self._latest_snapshot is not None
+                and self._prev_clock is not None
+                and (self.clock() - self._prev_clock) <= max_age_sec
+            ):
+                snap = copy_snapshot(self._latest_snapshot)
+                snap["ups"] = self.ups.snapshot()
+                return snap
+        return self.sample_live_snapshot()
+
+    def record_history_point(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Record a history point reusing the shared snapshot."""
+        snap = snapshot or self.get_live_snapshot()
+        rx = snap["network"]["rxBps"]
+        tx = snap["network"]["txBps"]
+        net_total = (rx + tx) if (rx is not None and tx is not None) else None
+        r_bps = snap["diskIo"]["readBps"]
+        w_bps = snap["diskIo"]["writeBps"]
+        disk_total = (r_bps + w_bps) if (r_bps is not None and w_bps is not None) else None
+
+        point = {
+            "at": int(snap["sampledAtMs"]),
+            "cpuPercent": snap["cpu"]["percent"],
+            "memoryPercent": snap["memory"]["percent"],
+            "storagePercent": snap["storage"]["percent"],
+            "maxTempCelsius": snap["sensors"]["summary"]["maxCelsius"],
+            "networkBps": net_total,
+            "diskIoBps": disk_total,
+        }
+        window_ms = int(self.history_interval_sec * 900)
+        with self._history_lock:
+            if self._history and (point["at"] - int(self._history[-1].get("at", 0))) < window_ms:
+                self._history[-1] = point
+            else:
+                self._history.append(point)
+            del self._history[: -self.max_history_points]
+            self._save_history_locked()
+        return point
+
+    def get_history(self) -> dict[str, Any]:
+        with self._history_lock:
+            points = [dict(item) for item in self._history]
+        return {
+            "intervalSec": self.history_interval_sec,
+            "maxPoints": self.max_history_points,
+            "points": points,
+        }
+
+    def collect_drives(self, force: bool = False) -> dict[str, Any]:
+        now_bt = self.clock()
+        with self._drive_lock:
+            if (
+                not force
+                and self._drive_cache is not None
+                and self._drive_cache_clock is not None
+                and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
+            ):
+                return copy_snapshot(self._drive_cache)
+
+        rc, out, _err = self.cmd_runner(
+            ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA"],
+            5.0,
+        )
+        if rc != 0 or not out.strip():
+            result = {
+                "available": False,
+                "cachedAtMs": None,
+                "ttlSec": self.drive_ttl_sec,
+                "standbyProtected": True,
+                "items": [],
+            }
+            return result
+
+        try:
+            block_devices = json.loads(out).get("blockdevices", [])
+        except (json.JSONDecodeError, AttributeError):
+            return {
+                "available": False,
+                "cachedAtMs": None,
+                "ttlSec": self.drive_ttl_sec,
+                "standbyProtected": True,
+                "items": [],
+            }
+
+        items: list[dict[str, Any]] = []
+        for blk in block_devices:
+            if not isinstance(blk, dict):
+                continue
+            name = str(blk.get("name") or "")
+            if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
+                continue
+            s_rc, s_out, _s_err = self.cmd_runner(
+                [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
+                8.0,
+            )
+            try:
+                smart = json.loads(s_out) if s_out.strip() else {}
+            except json.JSONDecodeError:
+                smart = {}
+            if not isinstance(smart, dict):
+                smart = {}
+
+            standby = _is_smart_standby(s_rc, s_out, smart)
+            cap = smart.get("user_capacity", {}).get("bytes") or blk.get("size")
+            cap_bytes = int(cap) if isinstance(cap, (int, float)) or (isinstance(cap, str) and cap.isdigit()) else None
+
+            temp_c = smart.get("temperature", {}).get("current")
+            if temp_c is None:
+                nvme_temp = smart.get("nvme_smart_health_information_log", {}).get("temperature")
+                if isinstance(nvme_temp, (int, float)):
+                    temp_c = nvme_temp
+
+            smart_passed = None if standby else smart.get("smart_status", {}).get("passed")
+            smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
+
+            items.append(
+                {
+                    "device": f"/dev/{name}",
+                    "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
+                    "serial": str(smart.get("serial_number") or blk.get("serial") or "").strip(),
+                    "capacityBytes": cap_bytes,
+                    "rotationRate": smart.get("rotation_rate"),
+                    "standby": standby,
+                    "smartAvailable": smart_avail,
+                    "smartPassed": smart_passed if isinstance(smart_passed, bool) else None,
+                    "temperatureCelsius": float(temp_c) if isinstance(temp_c, (int, float)) else None,
+                    "powerOnHours": smart.get("power_on_time", {}).get("hours") if not standby else None,
+                    "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
+                    "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
+                    "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
+                    "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
+                }
+            )
+
+        cached_at_ms = int(self.wall_clock() * 1000)
+        payload = {
+            "available": True,
+            "cachedAtMs": cached_at_ms,
+            "ttlSec": self.drive_ttl_sec,
+            "standbyProtected": True,
+            "items": items,
+        }
+        with self._drive_lock:
+            self._drive_cache = payload
+            self._drive_cache_clock = now_bt
+        return copy_snapshot(payload)
+
+    def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:
+        now_bt = self.clock()
+        with self._docker_lock:
+            if (
+                self._docker_stats_clock is not None
+                and (now_bt - self._docker_stats_clock) < self.docker_stats_ttl_sec
+            ):
+                return (
+                    {k: dict(v) for k, v in self._docker_stats_cache.items()},
+                    self._docker_stats_wall_ms,
+                )
+
+        rc, out, _err = self.cmd_runner(
+            [self.docker_bin, "stats", "--no-stream", "--format", "{{json .}}"],
+            8.0,
+        )
+        stats_map: dict[str, dict[str, str]] = {}
+        if rc == 0 and out.strip():
+            for line in out.splitlines():
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("Name") or "").strip().lstrip("/")
+                if not name:
+                    continue
+                stats_map[name] = {
+                    "cpuPercent": str(row.get("CPUPerc") or ""),
+                    "memoryPercent": str(row.get("MemPerc") or ""),
+                    "memoryUsage": str(row.get("MemUsage") or ""),
+                    "networkIo": str(row.get("NetIO") or ""),
+                    "blockIo": str(row.get("BlockIO") or ""),
+                    "pids": str(row.get("PIDs") or ""),
+                }
+        wall_ms = int(self.wall_clock() * 1000)
+        with self._docker_lock:
+            self._docker_stats_cache = {k: dict(v) for k, v in stats_map.items()}
+            self._docker_stats_clock = now_bt
+            self._docker_stats_wall_ms = wall_ms
+        return stats_map, wall_ms
+
+    def collect_docker(self) -> dict[str, Any]:
+        rc, out, err = self.cmd_runner(
+            [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
+            5.0,
+        )
+        if rc != 0:
+            return {
+                "available": False,
+                "cachedAtMs": None,
+                "statsTtlSec": self.docker_stats_ttl_sec,
+                "serviceActive": False,
+                "version": None,
+                "error": (err or "docker unavailable").strip()[:200],
+                "counts": {"total": 0, "running": 0, "exited": 0, "other": 0},
+                "containers": [],
+            }
+
+        raw_containers: list[dict[str, Any]] = []
+        counts = {"total": 0, "running": 0, "exited": 0, "other": 0}
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("Names") or "").strip().lstrip("/")
+            state = str(row.get("State") or "").strip().lower()
+            counts["total"] += 1
+            if state == "running":
+                counts["running"] += 1
+            elif state == "exited":
+                counts["exited"] += 1
+            else:
+                counts["other"] += 1
+            raw_containers.append(
+                {
+                    "id": str(row.get("ID") or ""),
+                    "name": name,
+                    "image": str(row.get("Image") or ""),
+                    "state": state,
+                    "status": str(row.get("Status") or ""),
+                    "ports": str(row.get("Ports") or ""),
+                    "runningFor": str(row.get("RunningFor") or ""),
+                    "system": name == "miot_central",
+                    "stats": None,
+                }
+            )
+
+        stats_map: dict[str, dict[str, str]] = {}
+        cached_ms: int | None = int(self.wall_clock() * 1000)
+        if counts["running"] > 0:
+            stats_map, cached_ms = self._get_docker_stats()
+            for container in raw_containers:
+                if container["state"] == "running":
+                    container["stats"] = stats_map.get(container["name"])
+
+        ver_rc, ver_out, _ = self.cmd_runner(
+            [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
+            3.0,
+        )
+        version = ver_out.strip() if ver_rc == 0 and ver_out.strip() else None
+
+        return {
+            "available": True,
+            "cachedAtMs": cached_ms,
+            "statsTtlSec": self.docker_stats_ttl_sec,
+            "serviceActive": True,
+            "version": version,
+            "error": None,
+            "counts": counts,
+            "containers": raw_containers,
+        }
+
+    def get_details(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "sampledAtMs": int(self.wall_clock() * 1000),
+            "drives": self.collect_drives(),
+            "docker": self.collect_docker(),
+            "history": self.get_history(),
+        }
+
+
+def copy_snapshot(obj: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(obj))
+
+
+def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
+    """Strip optional `/plugin/<uid>/devicemanager` prefix and return (base_prefix, sub_path)."""
+    parsed = urlparse(raw_path).path
+    match = re.match(r"^(/plugin/[^/]+/devicemanager)(/.*)?$", parsed)
+    if match:
+        base_prefix = match.group(1)
+        sub_path = match.group(2) or "/"
+        return base_prefix, sub_path
+    return "", parsed or "/"
+
+
+class DeviceManagerHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        backend: DeviceMonitorBackend,
+        ui_dir: Path,
+        dev: bool = False,
+    ) -> None:
+        self.backend = backend
+        self.ui_dir = ui_dir
+        self.dev = dev
+        self.secret_key = self._load_or_create_secret(backend.state_dir / "session.key")
+        super().__init__(address, DeviceManagerRequestHandler)
+
+    @staticmethod
+    def _load_or_create_secret(key_file: Path) -> bytes:
+        try:
+            if key_file.is_file():
+                raw = key_file.read_bytes()
+                if len(raw) >= 32:
+                    return raw
+        except OSError:
+            pass
+        secret = secrets.token_bytes(32)
+        try:
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            key_file.write_bytes(secret)
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return secret
+
+
+class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
+    server_version = "XiaomiDeviceManager/1.0"
+
+    @property
+    def dm_server(self) -> DeviceManagerHTTPServer:
+        return self.server  # type: ignore[return-value]
+
+    def log_message(self, format_str: str, *args: Any) -> None:
+        return
+
+    def _send_bytes(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+        )
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
+
+    def _sign(self, text: str) -> str:
+        return hmac.new(self.dm_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def _issue_session(self) -> tuple[str, str]:
+        expires = int(time.time()) + SESSION_TTL_SECONDS
+        body = f"{expires}.{secrets.token_urlsafe(24)}"
+        token = f"{body}.{self._sign(body)}"
+        csrf = self._sign(f"csrf:{token}")
+        return token, csrf
+
+    def _extract_token(self) -> str | None:
+        hdr = self.headers.get("X-DeviceManager-Session", "").strip()
+        if hdr:
+            return hdr
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        morsel = cookie.get(COOKIE_NAME)
+        return morsel.value if morsel else None
+
+    def _verify_session(self) -> dict[str, Any] | None:
+        token = self._extract_token()
+        if not token or len(token) > 256:
+            return None
+        try:
+            body, sig = token.rsplit(".", 1)
+            expires_str, _nonce = body.split(".", 1)
+            expires = int(expires_str)
+        except (ValueError, TypeError):
+            return None
+        if expires < int(time.time()):
+            return None
+        if not secrets.compare_digest(self._sign(body), sig):
+            return None
+        return {
+            "token": token,
+            "csrf": self._sign(f"csrf:{token}"),
+            "expires": expires,
+        }
+
+    def _is_trusted_client(self) -> bool:
+        if self.dm_server.dev:
+            return True
+        if self.headers.get("X-Xiaomi-Client-Verify", "").upper() == "SUCCESS":
+            return True
+        real_ip = self.headers.get("X-Real-IP", "").strip()
+        if real_ip:
+            try:
+                return ipaddress.ip_address(real_ip).is_loopback
+            except ValueError:
+                return False
+        try:
+            return ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            return False
+
+    def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+        sess = self._verify_session()
+        if sess is None:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "未授权访问，请从小米智能存储客户端打开设备管家"},
+            )
+            return None
+        if mutate:
+            csrf_hdr = self.headers.get("X-CSRF-Token", "").strip()
+            if not secrets.compare_digest(str(sess["csrf"]), csrf_hdr):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "安全令牌无效，请刷新页面后重试"},
+                )
+                return None
+        return sess
+
+    def _resolve_static(self, rel_path: str) -> Path | None:
+        candidate = (self.dm_server.ui_dir / unquote(rel_path).lstrip("/")).resolve()
+        try:
+            candidate.relative_to(self.dm_server.ui_dir.resolve())
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def _serve_index(self, base_prefix: str) -> None:
+        sess = self._verify_session()
+        new_token: str | None = None
+        if sess is None and self._is_trusted_client():
+            new_token, csrf = self._issue_session()
+            sess = {"token": new_token, "csrf": csrf}
+        if sess is None:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "请从已授权的小米客户端入口打开设备管家"},
+            )
+            return
+
+        index_file = self.dm_server.ui_dir / "index.html"
+        if not index_file.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "UI index not found"})
+            return
+
+        html = index_file.read_text(encoding="utf-8")
+        html = html.replace("__CSRF_TOKEN__", str(sess["csrf"])).replace(
+            "__SESSION_TOKEN__", str(sess["token"])
+        )
+        headers: dict[str, str] = {}
+        if new_token:
+            cookie_path = (base_prefix + "/") if base_prefix else "/"
+            secure_flag = "" if self.dm_server.dev else "; Secure"
+            headers["Set-Cookie"] = (
+                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
+            )
+        self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+
+    def do_GET(self) -> None:
+        base_prefix, sub_path = normalize_plugin_route(self.path)
+        if sub_path == "/healthz":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "service": "xiaomi-device-manager",
+                    "version": PLUGIN_VERSION,
+                },
+            )
+            return
+        if sub_path in ("/", "/index.html"):
+            self._serve_index(base_prefix)
+            return
+        if sub_path == "/api/live":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
+            return
+        if sub_path == "/api/details":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
+            return
+        if sub_path.startswith("/api/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+
+        static_file = self._resolve_static(sub_path)
+        if static_file is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
+        self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
+
+    def do_POST(self) -> None:
+        _base_prefix, sub_path = normalize_plugin_route(self.path)
+        if sub_path != "/api/ups/policy":
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        if not self._require_auth(mutate=True):
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 2048:
+                raise ValueError("Invalid request body length")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+                raise ValueError("Field 'enabled' must be a boolean")
+            ups_state = self.dm_server.backend.ups.set_policy(body["enabled"])
+            self._send_json(HTTPStatus.OK, {"ok": True, "ups": ups_state})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+
+
+def start_background_workers(
+    backend: DeviceMonitorBackend,
+    stop_event: threading.Event,
+    live_interval_sec: float = 1.0,
+) -> list[threading.Thread]:
+    """Start independent live/history sampler and UPS monitor threads."""
+
+    def sampler_loop() -> None:
+        last_history_bt: float | None = None
+        while not stop_event.is_set():
+            try:
+                snap = backend.sample_live_snapshot()
+                now_bt = backend.clock()
+                if (
+                    last_history_bt is None
+                    or (now_bt - last_history_bt) >= backend.history_interval_sec
+                ):
+                    backend.record_history_point(snap)
+                    last_history_bt = now_bt
+            except Exception:
+                pass
+            stop_event.wait(live_interval_sec)
+
+    def ups_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                backend.ups.tick()
+            except Exception:
+                pass
+            stop_event.wait(1.0)
+
+    threads = [
+        threading.Thread(target=sampler_loop, name="dm-shared-sampler", daemon=True),
+        threading.Thread(target=ups_loop, name="dm-ups-monitor", daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Xiaomi NAS Unified Device Manager")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18080")))
+    parser.add_argument(
+        "--ui-dir",
+        type=Path,
+        default=Path(
+            os.environ.get("STATIC_DIR", str(Path(__file__).resolve().parent / "ui"))
+        ),
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(
+            os.environ.get("STATE_DIR", "/data/plugin/xiaomi-device-manager/state")
+        ),
+    )
+    parser.add_argument(
+        "--pool-mount",
+        type=Path,
+        default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")),
+    )
+    parser.add_argument("--dev", action="store_true")
+    args = parser.parse_args(argv)
+
+    backend = DeviceMonitorBackend(
+        state_dir=args.state_dir,
+        pool_mount=args.pool_mount,
+        docker_bin=os.environ.get("DOCKER_BIN", "/data/docker/docker"),
+        smartctl_bin=os.environ.get("SMARTCTL_BIN", "/usr/sbin/smartctl"),
+    )
+    stop_event = threading.Event()
+    backend.sample_live_snapshot()
+    backend.ups.tick()
+    start_background_workers(backend, stop_event)
+
+    server = DeviceManagerHTTPServer(
+        (args.host, args.port),
+        backend=backend,
+        ui_dir=args.ui_dir,
+        dev=args.dev,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
