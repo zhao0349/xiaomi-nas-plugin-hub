@@ -65,7 +65,8 @@ class DockerctlAdapterTest(unittest.TestCase):
                 allow_unverified_source=True,
             )
             pkg_ids = [pkg["id"] for pkg in build_info["catalog"]["packages"]]
-            self.assertEqual(pkg_ids, ["sysmon", "dockerctl"])
+            self.assertIn("sysmon", pkg_ids)
+            self.assertIn("dockerctl", pkg_ids)
 
             bundle_zip = catalog_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip"
             self.assertTrue(bundle_zip.is_file())
