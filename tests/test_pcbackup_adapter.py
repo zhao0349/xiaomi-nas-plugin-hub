@@ -279,11 +279,10 @@ class PcbackupAdapterTest(unittest.TestCase):
                     events.append("start_new_service")
                     # Simulate new pcbackup backend writing a resume checkpoint after starting
                     checkpoint_file.write_text('{"run_id":"r-new","uploaded":99}\n', encoding="utf-8")
-
-            def spy_stop_service(unit_name: str) -> None:
-                self.assertTrue(service_unit_path.exists())
-                self.assertTrue(checkpoint_file.is_file())
-                events.append(f"stop:{unit_name}")
+                elif cmd == ["systemctl", "stop", "xiaomi-pcbackup.service"]:
+                    self.assertTrue(service_unit_path.exists())
+                    self.assertTrue(checkpoint_file.is_file())
+                    events.append("stop:xiaomi-pcbackup.service")
 
             def spy_remove_path(target: Path) -> None:
                 if target == service_unit_path:
@@ -301,7 +300,7 @@ class PcbackupAdapterTest(unittest.TestCase):
 
             with (
                 patch.object(installer, "_run_cmd", side_effect=spy_run_cmd),
-                patch.object(installer, "_stop_service_best_effort", side_effect=spy_stop_service),
+                patch.object(installer, "_unit_query", return_value=False),
                 patch("hub.installer._remove_path", side_effect=spy_remove_path),
                 patch("hub.installer.atomic_write_json", side_effect=fail_on_state_write),
             ):
@@ -324,6 +323,36 @@ class PcbackupAdapterTest(unittest.TestCase):
                 {"run_id": "r-new", "uploaded": 99},
             )
             self.assertFalse(service_unit_path.exists())
+
+            # Case 2: If stopping the new service fails (or remains active),
+            # destructive program rollback and legacy unit restoration MUST NOT execute.
+            legacy_service_unit = nas_root / "etc/systemd/system/pcbackup.service"
+            legacy_service_unit.parent.mkdir(parents=True, exist_ok=True)
+            legacy_service_unit.write_text("[Unit]\nDescription=legacy pcbackup\n", encoding="utf-8")
+            restored_legacy_units: list[str] = []
+
+            def fail_on_stop_cmd(cmd: list[str]) -> None:
+                if cmd == ["systemctl", "stop", "xiaomi-pcbackup.service"]:
+                    raise HubError("systemctl failed: stop timed out")
+
+            with (
+                patch.object(installer, "_run_cmd", side_effect=fail_on_stop_cmd),
+                patch.object(
+                    installer,
+                    "_restore_legacy_unit_state",
+                    side_effect=lambda u, en, ac: restored_legacy_units.append(u),
+                ),
+                patch("hub.installer.atomic_write_json", side_effect=fail_on_state_write),
+            ):
+                with self.assertRaises(HubError) as ctx:
+                    installer.install("pcbackup")
+
+            self.assertIn("rollback was aborted", str(ctx.exception))
+            self.assertEqual(restored_legacy_units, [])
+            self.assertTrue(service_unit_path.is_file())
+            self.assertTrue((nas_root / "data/plugin/pcbackup/current/httpd.py").is_file())
+            self.assertFalse(legacy_service_unit.exists())
+            self.assertTrue(checkpoint_file.is_file())
 
 
 if __name__ == "__main__":

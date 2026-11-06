@@ -77,7 +77,7 @@
 - **分支 / PR**：`m2b-pcbackup`（PR #4）
 - **改动行为**：
   - 新增 [`adapters/pcbackup/spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service) 与 [`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)，将 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 全链路验证。
-  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `pcbackup` 首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的原子单向状态迁移（先停用旧 `pcbackup.service` 冻结写入，通过 `.state-migrate-*` 临时目录拷贝并原子替换；若在新服务启动前安装失败则自动清理新创建的 `state` 并还原旧服务，若新服务已启动则先停止新服务并保留最新状态；若 `/data/backup/plugins/pcbackup/state` 已存在则绝不覆盖）。
+  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `pcbackup` 首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的原子单向状态迁移（先停用旧 `pcbackup.service` 冻结写入，通过 `.state-migrate-*` 临时目录拷贝并原子替换；若在新服务启动前安装失败则自动清理新创建的 `state` 并还原旧服务，若新服务已启动则必须先确认新服务停止再回退程序并保留最新状态，停止确认失败时中止破坏性回退防止双写入者并发；若 `/data/backup/plugins/pcbackup/state` 已存在则绝不覆盖）。
   - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-pcbackup.service`，新增 [`tests/test_pcbackup_adapter.py`](../tests/test_pcbackup_adapter.py)。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
   - `python -X utf8 -m unittest discover -s tests -v`：13 项测试全部通过。
