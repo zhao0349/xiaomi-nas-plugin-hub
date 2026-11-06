@@ -54,8 +54,8 @@
 | --- | --- | --- | --- |
 | `sysmon` | 98 | 9301 | `/data/plugin/sysmon`（适配后） / `/run/sysmon/ups-timer.json` |
 | `dockerctl` | 97 | 9302 | `/data/plugin/dockerctl`（规划） |
-| `pcbackup` | 96 | 9303 | `/data/backup/pcbackup-state`（持久状态） |
-| `motrix` | 95 | 8080 | 容器 `motrix` + `/tmp/motrix_api.sock` |
+| `pcbackup` | 96 | 9303 | `/data/backup/plugins/pcbackup/state`（持久状态，环境变量 `PCBACKUP_DATA`） |
+| `motrix` | 95 | 8080 | 容器 `motrix` + `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`） |
 | `communitystore` | 11002 | 18119 | `/data/plugin/community-store` |
 | `devicemanager` | 11001 | 18080 | `/data/plugin/xiaomi-device-manager` |
 | `115sync` | 1000 | 18115 | `/data/plugin/115-sync` |

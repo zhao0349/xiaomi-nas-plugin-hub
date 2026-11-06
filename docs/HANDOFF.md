@@ -26,7 +26,7 @@
 2. **注册表读改写协调**：统一使用 `/run/lock/minas-plugin-restore.lock` 排他锁 + 同目录临时文件原子替换，兼顾 `minas_plugin` 恢复锁与原子写入完整性。
 3. **旧部署与恢复服务交接**：接管时停用 `sysmon-restore.service` 并归档移除 `/data/backup/plugins/sysmon/restore.sh`，防止重启覆盖或卸载后复活。
 4. **市场与插件重启恢复**：通过统一受管恢复入口根据持久状态目录重建 `/home/<user>/plugin/<uiKey>/src/ui`、`www` 软链与 `.list` 条目；`/etc/config/plugin` 的 `ports` 表行为留待真机只读核实。
-5. **后续 Motrix 与 PC 备份扩展**：保持 M1 最小化，M2b/M3 再按需接入 `PCBACKUP_STATE_DIR` 单向状态迁移与容器/代理伴随生命周期。
+5. **后续 Motrix 与 PC 备份扩展**：保持 M1 最小化，M2b 适配 `pcbackup` 时对齐上游 [scripts/control](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/scripts/control) 的 `PCBACKUP_DATA=/data/backup/plugins/pcbackup/state` 与首次从 `${HOME_DIR}/etc` 的单向状态迁移；M3 适配 `motrix` 时对齐上游 [install-web-proxy.sh](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-motrix/deploy/install-web-proxy.sh) 的 `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`）与容器伴随生命周期。
 
 ## 阶段完成记录
 
