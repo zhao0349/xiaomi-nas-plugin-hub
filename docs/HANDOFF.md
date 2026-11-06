@@ -77,10 +77,10 @@
 - **分支 / PR**：`m2b-pcbackup`（PR #4）
 - **改动行为**：
   - 新增 [`adapters/pcbackup/spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service) 与 [`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)，将 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 全链路验证。
-  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `pcbackup` 首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的原子单向状态迁移（先停用旧 `pcbackup.service` 冻结写入，通过 `.state-migrate-*` 临时目录拷贝并原子替换，若安装失败则自动清理新创建的 `state` 并还原旧服务；若 `/data/backup/plugins/pcbackup/state` 已存在则绝不覆盖）。
+  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `pcbackup` 首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的原子单向状态迁移（先停用旧 `pcbackup.service` 冻结写入，通过 `.state-migrate-*` 临时目录拷贝并原子替换；若在新服务启动前安装失败则自动清理新创建的 `state` 并还原旧服务，若新服务已启动则先停止新服务并保留最新状态；若 `/data/backup/plugins/pcbackup/state` 已存在则绝不覆盖）。
   - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-pcbackup.service`，新增 [`tests/test_pcbackup_adapter.py`](../tests/test_pcbackup_adapter.py)。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：11 项测试全部通过。
+  - `python -X utf8 -m unittest discover -s tests -v`：13 项测试全部通过。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` 的签名目录，并验证隔离安装、状态迁移、升级不覆盖最新任务/断点、重启恢复与卸载保留用户状态。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标 NAS 上真实浏览器/原生桥接分块上传、`proxy_request_buffering off` 下的大目录增量与断点续传、`/nas/pool0/<user>/data` 实际落盘权限。

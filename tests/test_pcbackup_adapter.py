@@ -9,8 +9,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+import hub.installer as installer_mod
 from hub.installer import HubError, HubInstaller
 from scripts.build_catalog import build_catalog
 
@@ -237,6 +239,91 @@ class PcbackupAdapterTest(unittest.TestCase):
             self.assertTrue(legacy_service_unit.is_file())
             self.assertTrue((legacy_etc / "jobs.json").is_file())
             self.assertFalse((nas_root / "data/backup/plugins/pcbackup/state").exists())
+
+    def test_post_start_failure_stops_new_service_first_and_preserves_migrated_pcbackup_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["pcbackup"],
+            )
+
+            nas_root = work / "nas-root"
+            legacy_etc = nas_root / "home/u10001/plugin/pcbackup/etc"
+            (legacy_etc / "jobs" / "job-1").mkdir(parents=True, exist_ok=True)
+            (legacy_etc / "jobs.json").write_text('[{"id":"job-1"}]\n', encoding="utf-8")
+
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            events: list[str] = []
+            state_dir = nas_root / "data/backup/plugins/pcbackup/state"
+            checkpoint_file = state_dir / "jobs" / "job-1" / "pending-run.json"
+            service_unit_path = nas_root / "etc/systemd/system/xiaomi-pcbackup.service"
+            orig_remove_path = installer_mod._remove_path
+
+            def spy_run_cmd(cmd: list[str]) -> None:
+                if cmd == ["systemctl", "restart", "xiaomi-pcbackup.service"]:
+                    events.append("start_new_service")
+                    # Simulate new pcbackup backend writing a resume checkpoint after starting
+                    checkpoint_file.write_text('{"run_id":"r-new","uploaded":99}\n', encoding="utf-8")
+
+            def spy_stop_service(unit_name: str) -> None:
+                self.assertTrue(service_unit_path.exists())
+                self.assertTrue(checkpoint_file.is_file())
+                events.append(f"stop:{unit_name}")
+
+            def spy_remove_path(target: Path) -> None:
+                if target == service_unit_path:
+                    events.append("remove_service_unit")
+                orig_remove_path(target)
+
+            state_target = installer.state_dir / "pcbackup.json"
+            orig_atomic_write = installer_mod.atomic_write_json
+
+            def fail_on_state_write(path: Path, payload: Any, mode: int = 0o644) -> None:
+                if path == state_target:
+                    events.append("state_write_failed")
+                    raise OSError("disk full writing final state file")
+                orig_atomic_write(path, payload, mode=mode)
+
+            with (
+                patch.object(installer, "_run_cmd", side_effect=spy_run_cmd),
+                patch.object(installer, "_stop_service_best_effort", side_effect=spy_stop_service),
+                patch("hub.installer._remove_path", side_effect=spy_remove_path),
+                patch("hub.installer.atomic_write_json", side_effect=fail_on_state_write),
+            ):
+                with self.assertRaises(HubError):
+                    installer.install("pcbackup")
+
+            self.assertEqual(
+                events[:4],
+                [
+                    "start_new_service",
+                    "state_write_failed",
+                    "stop:xiaomi-pcbackup.service",
+                    "remove_service_unit",
+                ],
+            )
+            # Latest migrated state and post-start checkpoint MUST be preserved
+            self.assertTrue((state_dir / "jobs.json").is_file())
+            self.assertEqual(
+                json.loads(checkpoint_file.read_text(encoding="utf-8")),
+                {"run_id": "r-new", "uploaded": 99},
+            )
+            self.assertFalse(service_unit_path.exists())
 
 
 if __name__ == "__main__":
