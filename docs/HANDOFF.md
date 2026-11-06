@@ -16,13 +16,16 @@
   - **M2b `pcbackup` 离线适配及状态迁移**（PR #4，分支 `m2b-pcbackup`）：
     - 新增 [`adapters/pcbackup/`](../adapters/pcbackup/)（[`spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service)、[`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)），完成 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）签名包构建、独立 Nginx 大文件直通反代（`client_max_body_size 256m`、`proxy_request_buffering off`、`proxy_read_timeout 3600s`）及 `PCBACKUP_DATA=/data/backup/plugins/pcbackup/state` 与 `PLUG_USER=__NAS_USER_ID__` 注入。
     - 在 [`hub/installer.py`](../hub/installer.py) 中实现与上游 `scripts/control` 对齐的单向状态迁移：仅当 `/data/backup/plugins/pcbackup/state` 尚不存在时，在停用旧 `pcbackup.service` 后从 `/home/<user>/plugin/pcbackup/etc`（或 `/data/backup/plugins/pcbackup/pcbackup/etc`）通过同级临时目录原子重命名迁移到 `/data/backup/plugins/pcbackup/state`，保留原 `etc` 作为备份；当 `/data/backup/plugins/pcbackup/state` 已存在时在升级、重装、回退与卸载中绝不覆盖。
-- 未开始：M3（`motrix` 与按需插件适配）、M4 体验与交付，以及 NAS 真机部署与共存验证（需设备型号/固件与用户明确授权）。
+  - **M3a `motrix` 离线适配**（PR #5，分支 `m3a-motrix`）：
+    - 新增 [`adapters/motrix/`](../adapters/motrix/)（[`spec.json`](../adapters/motrix/spec.json)、[`motrix-web-proxy.service`](../adapters/motrix/motrix-web-proxy.service)、[`xiaomi-motrix.conf`](../adapters/motrix/xiaomi-motrix.conf)），完成 `motrix`（`0.3.30-hub.1`，ID `95`，端口 `8080`）签名包构建。
+    - 在 [`hub/installer.py`](../hub/installer.py) 中对齐上游 `deploy/install-web-proxy.sh`、`deploy/restore.sh` 与 `scripts/control`：自动读取或生成持久化 `/data/backup/plugins/motrix/ws-ticket`（`0600`），读取 `/data/motrix-server/data/operator-token`，在安装暂存区执行 `patch-web-assets.py` 注入插件前缀与 ticket，渲染 `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`）与权限 `0600` 的 `xiaomi-motrix.conf`（同时接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf`、`motrix-restore.service` 与 `restore.sh`），在安装就绪阶段同时探测 `http://127.0.0.1:8080/healthz` 与 `/run/motrix-web-proxy/proxy.sock` 的 `/healthz`，并在卸载与启动后回退时停止 `motrix-server` 容器（同时完整保留 `/data/motrix-server/data`、`/nas/pool0/<user>/data/motrix-downloads` 与 `ws-ticket`）。
+- 未开始：M3b（按需验证/审计市场内插件）、M4 体验与交付，以及 NAS 真机部署与共存验证（需设备型号/固件与用户明确授权）。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
 
 ## 下一位智能体的首个任务
 
-1. 若尚未获得真机部署授权：执行 **M3（`motrix` 离线适配）**，阅读锁定提交 `minas_plugin` 中 `xiaomi-nas-plugin-motrix` 的 `INFO`、`deploy/deploy2.sh`、`deploy/install-web-proxy.sh` 与容器编排逻辑，在 `adapters/motrix/` 下设计适配方案（对齐 `motrix-web-proxy.service`、`/run/motrix-web-proxy/proxy.sock` 与 `/data/plugin/motrix/config`、`/data/docker/volumes/motrix-downloads` 持久化边界）。
+1. 若尚未获得真机部署授权：执行 **M3b（按需插件契约兼容与共存验证）** 或进入 **M4（统一分类、导航、版本状态与发布交付文档）**，核对 `nijez/xiaomi-nas-plugin-market` 中已有 `bundle-v1` 插件（`devicemanager`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）在本项目 `HubInstaller` 下的兼容与共存表现，明确标注需云盘账户或真机环境的未验证项。
 2. 若用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行已适配插件的真机共存、升级、卸载与重启验证。
 
 不得把本交接文档当作真机部署或自动合并授权。
@@ -84,4 +87,18 @@
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` 的签名目录，并验证隔离安装、状态迁移、升级不覆盖最新任务/断点、重启恢复与卸载保留用户状态。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标 NAS 上真实浏览器/原生桥接分块上传、`proxy_request_buffering off` 下的大目录增量与断点续传、`/nas/pool0/<user>/data` 实际落盘权限。
-- **下一项具体工作**：进入 M3（`motrix` 离线适配）或在获得真机授权后执行 M1/M2 真机验收。
+- **下一项具体工作**：进入 M3a（`motrix` 离线适配）。
+
+### M3a `motrix` 离线适配（2026-11-06）
+
+- **分支 / PR**：`m3a-motrix`（PR #5）
+- **改动行为**：
+  - 新增 [`adapters/motrix/spec.json`](../adapters/motrix/spec.json)、[`motrix-web-proxy.service`](../adapters/motrix/motrix-web-proxy.service) 与 [`xiaomi-motrix.conf`](../adapters/motrix/xiaomi-motrix.conf)，将 `motrix`（`0.3.30-hub.1`，ID `95`，端口 `8080`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 全链路验证。
+  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `motrix` 的持久化 `/data/backup/plugins/motrix/ws-ticket` 管理、`/data/motrix-server/data/operator-token` 读取、安装期调用 `patch-web-assets.py` 将前端静态资源打补丁后写入 `ui-cache/motrix` 与 `/home/<user>/plugin/motrix/src/ui`、接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf` 与 `motrix-restore.service`、设置 `xiaomi-motrix.conf` 权限为 `0600`，在安装与开机恢复时协调 `motrix-server` 容器与 `ensure-egress.sh`，在安装就绪阶段双端校验容器端口 `127.0.0.1:8080/healthz` 与代理 Unix socket `/run/motrix-web-proxy/proxy.sock`（`/healthz`），并在卸载或安装失败回退时停止 `motrix-server` 容器（若停止确认失败则中止破坏性回退）。
+  - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `motrix-web-proxy.service`，新增 [`tests/test_motrix_adapter.py`](../tests/test_motrix_adapter.py)。
+- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
+  - `python -X utf8 -m unittest discover -s tests -v`：16 项测试全部通过。
+  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` + `motrix` 的四插件签名目录，并实测真实上游 `patch-web-assets.py` 资源补丁、隔离安装、重启恢复与卸载保留下载数据。
+  - 文档相对链接校验与 `git diff --check`：通过。
+- **尚未验证的真机条件**：目标 NAS 上 `ghcr.io/agalwood/motrix-server:2.0.0-beta.40` 容器实际运行、`iptables` `MOTRIX_EGRESS` 出网规则、真实 HTTP/BT 下载任务暂停继续与落盘、WebSocket `/rpc/events` 事件推送。
+- **下一项具体工作**：进入 M3b（按需插件契约兼容验证）或 M4。
