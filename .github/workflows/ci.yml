@@ -93,7 +93,7 @@ jobs:
           }
           JSON
 
-          for plugin in sysmon dockerctl pcbackup motrix devicemanager webdav qbittorrent 115sync aliyundrivesync; do
+          for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
             python3 -m hub.cli \
               --catalog-dir "${WORK_DIR}/catalog" \
               --public-key "${WORK_DIR}/catalog/repository-public.pem" \
@@ -103,11 +103,11 @@ jobs:
               install "${plugin}"
           done
 
+          test -f "${NAS_ROOT}/data/plugin/xiaomi-device-manager/current/server.py"
           test -x "${NAS_ROOT}/data/plugin/dockerctl/current/skopeo-container"
           test -x "${NAS_ROOT}/home/u10001/plugin/dockerctl/src/ui/dockerctl.cgi"
           test -x "${NAS_ROOT}/home/u10001/plugin/pcbackup/src/ui/pcbackup.cgi"
           test -x "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/motrix.cgi"
-          test -x "${NAS_ROOT}/home/u10001/plugin/sysmon/src/ui/sysmon.cgi"
           test -d "${NAS_ROOT}/data/backup/plugins/pcbackup/state"
           test -s "${NAS_ROOT}/data/backup/plugins/motrix/ws-ticket"
           ls "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/assets"/window-chrome-motrix-*.js
@@ -125,7 +125,7 @@ jobs:
               restore
           )
 
-          for ui_key in sysmon dockerctl pcbackup motrix devicemanager webdav qbittorrent 115sync aliyundrivesync; do
+          for ui_key in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
             test -f "${NAS_ROOT}/data/plugin/www/u10001/${ui_key}/index.html"
             test -f "${NAS_ROOT}/home/u10001/plugin/${ui_key}/src/ui/index.html"
           done
@@ -137,4 +137,4 @@ jobs:
             --root "${NAS_ROOT}" \
             --no-system \
             status > "${WORK_DIR}/status.json"
-          python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 9 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"
+          python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 8 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"

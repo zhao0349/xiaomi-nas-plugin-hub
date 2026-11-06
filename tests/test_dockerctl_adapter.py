@@ -20,17 +20,6 @@ from scripts.build_catalog import build_catalog
 
 def _create_fake_minas_checkout(base: Path) -> Path:
     minas = base / "minas-fixture"
-    sysmon = minas / "xiaomi-nas-plugin-sysmon"
-    (sysmon / "files").mkdir(parents=True, exist_ok=True)
-    (sysmon / "ui").mkdir(parents=True, exist_ok=True)
-    (sysmon / "files" / "httpd.py").write_text("#!/usr/bin/env python3\n# sysmon httpd\n", encoding="utf-8")
-    (sysmon / "files" / "server.sh").write_text("#!/bin/sh\necho running\n", encoding="utf-8")
-    (sysmon / "ui" / "index.html").write_text("<html><body>sysmon</body></html>\n", encoding="utf-8")
-    (sysmon / "ui" / "app.js").write_text("console.log('sysmon');\n", encoding="utf-8")
-    (sysmon / "ui" / "style.css").write_text("body { margin: 0; }\n", encoding="utf-8")
-    (sysmon / "ui" / "sysmon.cgi").write_text("#!/bin/sh\necho cgi\n", encoding="utf-8")
-    (sysmon / "ui" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-
     dockerctl = minas / "xiaomi-nas-plugin-dockerctl"
     (dockerctl / "src" / "files").mkdir(parents=True, exist_ok=True)
     (dockerctl / "src" / "ui").mkdir(parents=True, exist_ok=True)
@@ -51,7 +40,7 @@ def _create_fake_minas_checkout(base: Path) -> Path:
 
 
 class DockerctlAdapterTest(unittest.TestCase):
-    def test_dockerctl_bundle_preserves_executable_permissions_and_coexists_with_sysmon(self) -> None:
+    def test_dockerctl_bundle_preserves_executable_permissions_and_coexists_with_devicemanager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -65,7 +54,7 @@ class DockerctlAdapterTest(unittest.TestCase):
                 allow_unverified_source=True,
             )
             pkg_ids = [pkg["id"] for pkg in build_info["catalog"]["packages"]]
-            self.assertIn("sysmon", pkg_ids)
+            self.assertIn("devicemanager", pkg_ids)
             self.assertIn("dockerctl", pkg_ids)
 
             bundle_zip = catalog_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip"
@@ -121,7 +110,7 @@ class DockerctlAdapterTest(unittest.TestCase):
                 execute_system=False,
             )
 
-            installer.install("sysmon")
+            installer.install("devicemanager")
             res = installer.install("dockerctl")
             self.assertTrue(res["ok"])
             self.assertEqual(res["version"], "1.0.0-hub.1")
@@ -175,10 +164,10 @@ class DockerctlAdapterTest(unittest.TestCase):
                 check=True,
             )
             restore_res = json.loads(cli_proc.stdout.strip())
-            self.assertEqual(restore_res["restored"], ["dockerctl", "sysmon"])
+            self.assertEqual(restore_res["restored"], ["devicemanager", "dockerctl"])
             restored_reg = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertIn("baidupan", restored_reg)
-            self.assertIn("sysmon", restored_reg)
+            self.assertIn("devicemanager", restored_reg)
             self.assertIn("dockerctl", restored_reg)
             self.assertEqual(restored_reg["dockerctl"]["info"]["port"], "9302")
 
@@ -186,7 +175,7 @@ class DockerctlAdapterTest(unittest.TestCase):
             installer.uninstall("dockerctl")
             reg_after_uninstall = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertNotIn("dockerctl", reg_after_uninstall)
-            self.assertIn("sysmon", reg_after_uninstall)
+            self.assertIn("devicemanager", reg_after_uninstall)
             self.assertIn("baidupan", reg_after_uninstall)
             self.assertTrue(migrated_jellyfin.is_file())
             self.assertTrue((existing_compose_proj / "docker-compose.yml").is_file())

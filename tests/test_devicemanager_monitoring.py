@@ -1,13 +1,21 @@
-"""Unit tests for the unified Device Manager monitoring backend and UPS monitor."""
+"""Unit tests for the unified Device Manager monitoring backend, UPS monitor, and bundle lifecycle."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import hub.installer as installer_mod
+from hub.installer import HubError, HubInstaller
+from scripts.build_catalog import build_catalog
+from tests.test_motrix_adapter import _create_fake_minas_checkout
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -639,6 +647,195 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_build_catalog_rejects_unverified_checkout_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            with self.assertRaises(RuntimeError):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=work / "catalog",
+                    signing_key=work / "keys" / "signing.pem",
+                    create_key=True,
+                    allow_unverified_source=False,
+                )
+
+    def test_devicemanager_lifecycle_upgrade_state_preservation_and_boot_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_info = build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            pkg = build_info["catalog"]["packages"][0]
+            self.assertEqual(pkg["id"], "devicemanager")
+            self.assertEqual(pkg["version"], "1.0.0-hub.1")
+            self.assertEqual(pkg["pluginId"], 11001)
+            self.assertEqual(pkg["port"], 18080)
+
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}},
+                        "xunlei": {"status": "running", "info": {"plugin": "xunlei", "id": 2, "port": "9200"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            pub_key = catalog_dir / "repository-public.pem"
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            res = installer.install("devicemanager")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["version"], "1.0.0-hub.1")
+
+            systemd_unit = (nas_root / "etc/systemd/system/xiaomi-device-manager.service").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(
+                "Environment=STATE_DIR=/data/plugin/xiaomi-device-manager/state",
+                systemd_unit,
+            )
+            nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-device-manager.conf").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("location ~ ^/plugin/[^/]+/devicemanager/ {", nginx_conf)
+            self.assertIn("proxy_pass http://127.0.0.1:18080;", nginx_conf)
+            self.assertIn("proxy_set_header X-Xiaomi-Client-Verify $ssl_client_verify;", nginx_conf)
+
+            # Seed persistent state outside releases/ and verify upgrade preserves state/
+            state_dir = nas_root / "data/plugin/xiaomi-device-manager/state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            history_file = state_dir / "history.json"
+            config_file = state_dir / "config.json"
+            ups_timer_file = state_dir / "ups-timer.json"
+            history_file.write_text(json.dumps({"points": [{"ts": 1700000000, "cpu": 18.5}]}), encoding="utf-8")
+            config_file.write_text(json.dumps({"upsAutoShutdown": True, "upsThresholdSeconds": 300}), encoding="utf-8")
+            ups_timer_file.write_text(
+                json.dumps({"bootId": "boot-1", "startedBoottime": 120.0, "lastSeenBoottime": 180.0}),
+                encoding="utf-8",
+            )
+
+            # Build upgraded catalog (1.0.1-hub.1) and upgrade via deployed CLI
+            upgraded_adapters = work / "adapters-v2"
+            shutil.copytree(REPO_ROOT / "adapters" / "devicemanager", upgraded_adapters / "devicemanager")
+            spec_v2_path = upgraded_adapters / "devicemanager" / "spec.json"
+            spec_v2 = json.loads(spec_v2_path.read_text(encoding="utf-8"))
+            spec_v2["version"] = "1.0.1-hub.1"
+            spec_v2["registry"]["version"] = "1.0.1-hub.1"
+            spec_v2["registry"]["icon"] = "/icon/devicemanager.png?v=1.0.1-hub.1"
+            spec_v2_path.write_text(json.dumps(spec_v2, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=False,
+                allow_unverified_source=True,
+                adapters_root=upgraded_adapters,
+                plugin_ids=["devicemanager"],
+            )
+
+            deployed_hub_cwd = nas_root / "data/plugin/plugin-hub/current"
+            upgrade_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "hub.cli",
+                    "--catalog-dir",
+                    str(catalog_dir),
+                    "--public-key",
+                    str(pub_key),
+                    "--user-id",
+                    "u10001",
+                    "--root",
+                    str(nas_root),
+                    "--no-system",
+                    "install",
+                    "devicemanager",
+                ],
+                cwd=deployed_hub_cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            upgrade_res = json.loads(upgrade_proc.stdout.strip())
+            self.assertTrue(upgrade_res["ok"])
+            self.assertEqual(upgrade_res["version"], "1.0.1-hub.1")
+            self.assertEqual(
+                json.loads(history_file.read_text(encoding="utf-8"))["points"][0]["cpu"],
+                18.5,
+            )
+            self.assertTrue(json.loads(config_file.read_text(encoding="utf-8"))["upsAutoShutdown"])
+            self.assertEqual(
+                json.loads(ups_timer_file.read_text(encoding="utf-8"))["bootId"],
+                "boot-1",
+            )
+
+            # Simulate NAS reboot: wipe volatile /home and /data/plugin/www, reset u10001.list
+            shutil.rmtree(nas_root / "home/u10001/plugin")
+            shutil.rmtree(nas_root / "data/plugin/www/u10001")
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            restore_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "hub.cli",
+                    "--catalog-dir",
+                    str(catalog_dir),
+                    "--public-key",
+                    str(pub_key),
+                    "--user-id",
+                    "u10001",
+                    "--root",
+                    str(nas_root),
+                    "--no-system",
+                    "restore",
+                ],
+                cwd=deployed_hub_cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            restore_res = json.loads(restore_proc.stdout.strip())
+            self.assertEqual(restore_res["restored"], ["devicemanager"])
+            self.assertTrue((nas_root / "home/u10001/plugin/devicemanager/src/ui/index.html").is_file())
+            restored_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(restored_reg["devicemanager"]["info"]["version"], "1.0.1-hub.1")
+
+            # Uninstall devicemanager: does not resurrect on reboot and preserves state/
+            installer.uninstall("devicemanager")
+            self.assertEqual(installer.restore_managed()["restored"], [])
+            self.assertNotIn("devicemanager", json.loads(reg_path.read_text(encoding="utf-8")))
+            self.assertTrue(history_file.is_file())
+            self.assertTrue(config_file.is_file())
+            self.assertTrue(ups_timer_file.is_file())
 
 
 if __name__ == "__main__":
