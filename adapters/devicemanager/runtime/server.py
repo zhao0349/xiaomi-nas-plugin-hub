@@ -1587,8 +1587,18 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return not self._is_trusted_client()
         return False
 
+    def _drain_small_request_body(self, max_bytes: int = 2048) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if 0 < length <= max_bytes:
+                self.rfile.read(length)
+        except Exception:
+            pass
+
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
         if self._has_conflicting_client_identity():
+            if mutate:
+                self._drain_small_request_body()
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "error": "当前账号无设备管家管理权限"},
@@ -1596,6 +1606,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return None
         sess = self._verify_session()
         if sess is None:
+            if mutate:
+                self._drain_small_request_body()
             self._send_json(
                 HTTPStatus.UNAUTHORIZED,
                 {"ok": False, "error": "未授权访问，请从小米智能存储客户端打开设备管家"},
@@ -1604,6 +1616,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if mutate:
             csrf_hdr = self.headers.get("X-CSRF-Token", "").strip()
             if not secrets.compare_digest(str(sess["csrf"]), csrf_hdr):
+                self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "error": "安全令牌无效，请刷新页面后重试"},
@@ -1695,9 +1708,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         _base_prefix, sub_path = normalize_plugin_route(self.path)
         if sub_path != "/api/ups/policy":
+            self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         if not self._require_auth(mutate=True):
+            self._drain_small_request_body()
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
