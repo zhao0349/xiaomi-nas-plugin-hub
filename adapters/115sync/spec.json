@@ -2,6 +2,7 @@
   "id": "115sync",
   "name": "115 云备份",
   "version": "0.1.0",
+  "category": "backup",
   "summary": "使用 115 官方 OpenAPI 同步与备份 NAS 文件",
   "upstreamSource": "plugin_market",
   "upstreamSubdir": "projects/xiaomi-115-sync-plugin",

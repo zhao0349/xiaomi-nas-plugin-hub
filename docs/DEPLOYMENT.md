@@ -1,6 +1,23 @@
 # 部署与回退计划
 
-本文件为将来执行步骤，不是执行授权。当前无整合安装包，不应照搬上游安装命令直接部署。
+本文件为将来执行步骤，不是执行授权。当前已完成 M0-M4 全部离线实现、9 款插件固定版本签名包构建与验证工具链，真机部署仍须获得用户的明确设备授权。
+
+## 固定版本可验证包生成与升级说明（M4）
+
+1. **生成固定版本签名目录与校验清单**：
+   ```powershell
+   # 基于已检出的两份锁定上游提交（minas_plugin @ 3f53223f5325742cc48876ffd1f786c066e5603d 与 xiaomi-nas-plugin-market @ 8cce2f1340ab07221072abad272beee5e0f9c715）
+   python -X utf8 scripts/build_catalog.py --minas-dir <path-to-minas_plugin> --market-dir <path-to-xiaomi-nas-plugin-market> --signing-key <path-to-key.pem> --output artifacts/catalog
+
+   # 运行完整性、分离签名、SHA256SUMS.txt 与隐私扫描验证，生成 verification.json
+   python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
+   ```
+2. **各插件升级与回退数据保留契约**：
+   - `sysmon`（`1.0.1-hub.1`）：升级或回退仅替换 `/data/plugin/sysmon/releases/<ver>-<op>` 与 `current` 软链，自动归档接管旧 `sysmon-restore.service`。
+   - `dockerctl`（`1.0.0-hub.1`）：首次安装单向迁移 `/tmp/dockerctl/compose/*` 至持久化 `/data/backup/plugins/dockerctl/compose/*`；新服务启动后若回退，先确认新服务已停止再恢复旧版本程序，绝不删除已迁移或新写入的 Compose 项目。
+   - `pcbackup`（`1.6.4-hub.1`）：首次安装当 `/data/backup/plugins/pcbackup/state` 不存在时，停用旧 `pcbackup.service` 后从 `/home/<user>/plugin/pcbackup/etc` 原子迁移状态；后续升级、回退与卸载均完整保留 `/data/backup/plugins/pcbackup/state` 中的备份任务与断点记录。
+   - `motrix`（`0.3.30-hub.1`）：持久化保存 `/data/backup/plugins/motrix/ws-ticket`（`0600`），读取 `/data/motrix-server/data/operator-token`，在安装期完成前端补丁与 `/run/motrix-web-proxy/proxy.sock` 双端健康检查；卸载或启动后回退时协同停止 `motrix-server` 容器，完整保留 `/data/motrix-server/data` 与下载目录。
+   - `devicemanager`（`0.4.1`）/ `webdav`（`0.2.0-rc5`）/ `qbittorrent`（`0.1.0-rc1`）/ `115sync`（`0.1.0`）/ `aliyundrivesync`（`0.1.0`）：升级与卸载仅清理 `current` 与 `releases/`，完整保留各插件 `releaseRoot` 下的 `data/` 或 `history.json`，并通过 `xiaomi-plugin-hub-restore.service` 在开机 `nginx.service` 启动前自动还原易失 UI 目录。
 
 ## 部署前
 

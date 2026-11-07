@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,7 +65,13 @@ def _create_fake_minas_checkout(base: Path) -> Path:
     (motrix / "deploy").mkdir(parents=True, exist_ok=True)
     (motrix / "scripts").mkdir(parents=True, exist_ok=True)
     (motrix / "licenses").mkdir(parents=True, exist_ok=True)
-    (motrix / "src" / "files" / "web_proxy.py").write_text("#!/usr/bin/env python3\n# web_proxy\n", encoding="utf-8")
+    (motrix / "src" / "files" / "web_proxy.py").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if os.environ.get('HUB_TEST_DUMP_PROXY_ARGV') == '1':\n"
+        "    print(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
     (motrix / "deploy" / "ensure-egress.sh").write_text("#!/bin/sh\necho egress\n", encoding="utf-8")
     (motrix / "deploy" / "patch-web-assets.py").write_text(
         "#!/usr/bin/env python3\n"
@@ -163,8 +171,13 @@ class MotrixAdapterTest(unittest.TestCase):
 
             # Verify systemd unit and nginx config rendering
             proxy_unit = (nas_root / "etc/systemd/system/motrix-web-proxy.service").read_text(encoding="utf-8")
+            self.assertIn("/data/plugin/motrix/current/launch_web_proxy.py", proxy_unit)
             self.assertIn("--unix-socket /run/motrix-web-proxy/proxy.sock", proxy_unit)
-            self.assertIn(f"--prefix /plugin/10001/motrix/api/{ws_ticket}", proxy_unit)
+            self.assertIn("--prefix-base /plugin/10001/motrix/api", proxy_unit)
+            self.assertIn("--ticket-file /data/backup/plugins/motrix/ws-ticket", proxy_unit)
+            self.assertNotIn(ws_ticket, proxy_unit)
+            self.assertNotIn("motrix_secret_operator_token_123", proxy_unit)
+            self.assertTrue((nas_root / "data/plugin/motrix/current/launch_web_proxy.py").is_file())
 
             nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-motrix.conf").read_text(encoding="utf-8")
             self.assertIn(f"^/plugin/u?10001/motrix/api/{ws_ticket}/rpc/events$", nginx_conf)
@@ -360,6 +373,204 @@ class MotrixAdapterTest(unittest.TestCase):
             )
             self.assertFalse((nas_root / "etc/systemd/system/motrix-web-proxy.service").exists())
             self.assertFalse((installer.state_dir / "motrix.json").exists())
+
+    def test_motrix_reclaims_service_owned_dir_and_rejects_symlinks_without_modifying_targets(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["motrix"],
+            )
+
+            nas_root = work / "nas-root"
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            motrix_backup_dir = nas_root / "data/backup/plugins/motrix"
+            ws_ticket_file = motrix_backup_dir / "ws-ticket"
+            motrix_backup_dir.parent.mkdir(parents=True, exist_ok=True)
+
+            # 0. Symlink at /data/backup/plugins/motrix itself is refused without changing target dir metadata
+            target_dir = work / "outside-dir"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(target_dir, 0o755)
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(target_dir, 65534, 65534)
+            can_dir_symlink = True
+            try:
+                motrix_backup_dir.symlink_to(target_dir, target_is_directory=True)
+            except OSError:
+                can_dir_symlink = False
+            if can_dir_symlink:
+                before_dir_st = os.stat(target_dir)
+                with self.assertRaises(HubError) as ctx_dir_sym:
+                    installer.install("motrix")
+                self.assertIn("Refusing non-directory Motrix credential directory", str(ctx_dir_sym.exception))
+                after_dir_st = os.stat(target_dir)
+                self.assertEqual(stat.S_IMODE(after_dir_st.st_mode), stat.S_IMODE(before_dir_st.st_mode))
+                self.assertEqual(after_dir_st.st_uid, before_dir_st.st_uid)
+                self.assertEqual(after_dir_st.st_gid, before_dir_st.st_gid)
+                motrix_backup_dir.unlink()
+
+            motrix_backup_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Existing symlink at ws-ticket (even inside a directory previously owned by service user 10001)
+            # must be rejected without modifying the symlink target's permissions or ownership.
+            symlink_target = work / "target-file.txt"
+            valid_looking_hex = "a" * 64 + "\n"
+            symlink_target.write_text(valid_looking_hex, encoding="ascii")
+            os.chmod(symlink_target, 0o644)
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(symlink_target, 65534, 65534)
+                os.chown(motrix_backup_dir, 10001, 10001)
+                os.chmod(motrix_backup_dir, 0o700)
+
+            can_symlink = True
+            try:
+                ws_ticket_file.symlink_to(symlink_target)
+            except OSError:
+                can_symlink = False
+
+            if can_symlink:
+                before_st = os.stat(symlink_target)
+                with self.assertRaises(HubError) as ctx_sym:
+                    installer.install("motrix")
+                self.assertIn("Refusing non-regular Motrix WebSocket ticket file", str(ctx_sym.exception))
+                after_st = os.stat(symlink_target)
+                self.assertEqual(stat.S_IMODE(after_st.st_mode), stat.S_IMODE(before_st.st_mode))
+                self.assertEqual(after_st.st_uid, before_st.st_uid)
+                self.assertEqual(after_st.st_gid, before_st.st_gid)
+                self.assertEqual(symlink_target.read_text(encoding="ascii"), valid_looking_hex)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(motrix_backup_dir.stat().st_mode), 0o750)
+                    if hasattr(os, "geteuid") and os.geteuid() == 0:
+                        self.assertEqual(motrix_backup_dir.stat().st_uid, 0)
+                        self.assertEqual(motrix_backup_dir.stat().st_gid, 10001)
+                ws_ticket_file.unlink()
+
+            # 2. Regular file with invalid ticket format is rejected BEFORE chmod/chown
+            ws_ticket_file.write_text("not-a-valid-64-char-hex-ticket\n", encoding="ascii")
+            os.chmod(ws_ticket_file, 0o644)
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(ws_ticket_file, 65534, 65534)
+            before_bad_st = os.stat(ws_ticket_file)
+            with self.assertRaises(HubError) as ctx_bad:
+                installer.install("motrix")
+            self.assertIn("Invalid Motrix WebSocket ticket format", str(ctx_bad.exception))
+            after_bad_st = os.stat(ws_ticket_file)
+            self.assertEqual(stat.S_IMODE(after_bad_st.st_mode), stat.S_IMODE(before_bad_st.st_mode))
+            self.assertEqual(after_bad_st.st_uid, before_bad_st.st_uid)
+            self.assertEqual(after_bad_st.st_gid, before_bad_st.st_gid)
+            ws_ticket_file.unlink()
+
+            # 2b. Regular file with valid 64-hex ticket but unexpected owner (e.g. 65534 nobody) is rejected BEFORE chmod/chown
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                ws_ticket_file.write_text("c" * 64 + "\n", encoding="ascii")
+                os.chmod(ws_ticket_file, 0o644)
+                os.chown(ws_ticket_file, 65534, 65534)
+                before_uid_st = os.stat(ws_ticket_file)
+                with self.assertRaises(HubError) as ctx_uid:
+                    installer.install("motrix")
+                self.assertIn("unexpected owner", str(ctx_uid.exception))
+                after_uid_st = os.stat(ws_ticket_file)
+                self.assertEqual(stat.S_IMODE(after_uid_st.st_mode), stat.S_IMODE(before_uid_st.st_mode))
+                self.assertEqual(after_uid_st.st_uid, before_uid_st.st_uid)
+                self.assertEqual(after_uid_st.st_gid, before_uid_st.st_gid)
+                ws_ticket_file.unlink()
+
+            # 3. Directory and valid ws-ticket previously owned by service user (10001:10001)
+            # are reclaimed to root:10001 with 0750 / 0640 permissions while preserving the ticket,
+            # and replacing the service-owned inode so any pre-existing writable fd cannot tamper with ws-ticket.
+            preserved_ticket = "b" * 64
+            ws_ticket_file.write_text(preserved_ticket + "\n", encoding="ascii")
+            os.chmod(motrix_backup_dir, 0o700)
+            os.chmod(ws_ticket_file, 0o600)
+            stale_rw_fd: int | None = None
+            before_service_ino: int | None = None
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(motrix_backup_dir, 10001, 10001)
+                os.chown(ws_ticket_file, 10001, 10001)
+                before_service_ino = ws_ticket_file.stat().st_ino
+                stale_rw_fd = os.open(ws_ticket_file, os.O_RDWR)
+
+            try:
+                res = installer.install("motrix")
+                self.assertTrue(res["ok"])
+                self.assertEqual(ws_ticket_file.read_text(encoding="ascii").strip(), preserved_ticket)
+                if stale_rw_fd is not None and before_service_ino is not None:
+                    old_fd_st = os.fstat(stale_rw_fd)
+                    self.assertEqual(old_fd_st.st_uid, 10001)
+                    self.assertEqual(stat.S_IMODE(old_fd_st.st_mode), 0o600)
+                    self.assertNotEqual(ws_ticket_file.stat().st_ino, before_service_ino)
+                    os.lseek(stale_rw_fd, 0, os.SEEK_SET)
+                    os.write(stale_rw_fd, b"f" * 64 + b"\n")
+                    self.assertEqual(ws_ticket_file.read_text(encoding="ascii").strip(), preserved_ticket)
+            finally:
+                if stale_rw_fd is not None:
+                    os.close(stale_rw_fd)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(motrix_backup_dir.stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(ws_ticket_file.stat().st_mode), 0o640)
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    self.assertEqual(motrix_backup_dir.stat().st_uid, 0)
+                    self.assertEqual(motrix_backup_dir.stat().st_gid, 10001)
+                    self.assertEqual(ws_ticket_file.stat().st_uid, 0)
+                    self.assertEqual(ws_ticket_file.stat().st_gid, 10001)
+
+                    os.chmod(work, 0o755)
+                    for ancestor in (
+                        nas_root,
+                        nas_root / "data",
+                        nas_root / "data/backup",
+                        nas_root / "data/backup/plugins",
+                    ):
+                        os.chmod(ancestor, 0o755)
+                    svc_read = subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text().strip())",
+                            str(ws_ticket_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        user=10001,
+                        group=10001,
+                        extra_groups=[],
+                    )
+                    self.assertEqual(svc_read.stdout.strip(), preserved_ticket)
+
+                    for tamper_code in (
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('tamper')",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).unlink()",
+                        "import os, pathlib, sys; os. symlink('/etc/passwd', pathlib.Path(sys.argv[1]).parent / 'swap.lnk')",
+                    ):
+                        svc_tamper = subprocess.run(
+                            [sys.executable, "-c", tamper_code.replace("os. symlink", "os.symlink"), str(ws_ticket_file)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            user=10001,
+                            group=10001,
+                            extra_groups=[],
+                        )
+                        self.assertNotEqual(svc_tamper.returncode, 0)
+                        self.assertIn("PermissionError", svc_tamper.stderr)
 
 
 if __name__ == "__main__":

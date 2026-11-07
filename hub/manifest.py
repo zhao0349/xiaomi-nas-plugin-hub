@@ -19,6 +19,14 @@ ICON_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.icon$")
 REQUIREMENTS_RE = re.compile(r"^runtime/[A-Za-z0-9._/-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
+CATEGORY_LABELS: dict[str, str] = {
+    "monitoring": "系统监控",
+    "container": "容器管理",
+    "backup": "备份与同步",
+    "download": "下载管理",
+    "files": "文件共享",
+}
+
 REQUIRED_MANIFEST_KEYS = {
     "schemaVersion",
     "id",
@@ -33,6 +41,47 @@ REQUIRED_MANIFEST_KEYS = {
     "registry",
 }
 OPTIONAL_MANIFEST_KEYS = {"requirements"}
+
+
+def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]]:
+    core_and_pre = version.strip().split("+", 1)[0]
+    if "-" in core_and_pre:
+        core_str, pre_str = core_and_pre.split("-", 1)
+    else:
+        core_str, pre_str = core_and_pre, ""
+    parts = core_str.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"Invalid SemVer string: {version!r}")
+    core = (int(parts[0]), int(parts[1]), int(parts[2]))
+    if not pre_str:
+        return (core, 1, ())
+    pre_tokens: list[tuple[int, int | str]] = []
+    for field in pre_str.split("."):
+        if not field:
+            raise ValueError(f"Invalid SemVer pre-release identifier: {version!r}")
+        if field.isdigit():
+            pre_tokens.append((0, int(field)))
+        else:
+            pre_tokens.append((1, field))
+    return (core, 0, tuple(pre_tokens))
+
+
+def compare_semver(ver_a: str, ver_b: str) -> int:
+    """Compare two SemVer strings (including pre-release versions). Returns -1, 0, or 1."""
+    key_a = _parse_semver_key(ver_a)
+    key_b = _parse_semver_key(ver_b)
+    if key_a[:2] != key_b[:2]:
+        return 1 if key_a[:2] > key_b[:2] else -1
+    pre_a, pre_b = key_a[2], key_b[2]
+    for tok_a, tok_b in zip(pre_a, pre_b):
+        if tok_a == tok_b:
+            continue
+        if tok_a[0] != tok_b[0]:
+            return 1 if tok_a[0] > tok_b[0] else -1
+        return 1 if tok_a[1] > tok_b[1] else -1  # type: ignore[operator]
+    if len(pre_a) != len(pre_b):
+        return 1 if len(pre_a) > len(pre_b) else -1
+    return 0
 
 
 def validate_manifest(data: Any) -> dict[str, Any]:
@@ -107,4 +156,10 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             raise SignatureError(f"Invalid package sha256 for {pkg_id}")
         for rel_field in ("bundle", "signature", "icon"):
             validate_rel_posix_path(str(pkg.get(rel_field, "")))
+        if "category" in pkg and pkg["category"] not in CATEGORY_LABELS:
+            raise SignatureError(f"Invalid package category for {pkg_id}: {pkg['category']!r}")
+        if "navigation" in pkg:
+            nav = pkg["navigation"]
+            if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
+                raise SignatureError(f"Invalid package navigation for {pkg_id}")
     return catalog

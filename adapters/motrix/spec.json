@@ -2,6 +2,7 @@
   "id": "motrix",
   "name": "Motrix 下载",
   "version": "0.3.30-hub.1",
+  "category": "download",
   "summary": "Motrix Server 下载管理器",
   "upstream": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-motrix",

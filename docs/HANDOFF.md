@@ -22,14 +22,17 @@
   - **M3b 市场内插件统一构建与兼容验证**（PR #6，分支 `m3b-market-plugins`）：
     - 新增 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`adapters/webdav/spec.json`](../adapters/webdav/spec.json)、[`adapters/qbittorrent/spec.json`](../adapters/qbittorrent/spec.json)、[`adapters/115sync/spec.json`](../adapters/115sync/spec.json) 与 [`adapters/aliyundrivesync/spec.json`](../adapters/aliyundrivesync/spec.json)，使 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 支持通过 `--market-dir` 从锁定的 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建全套 9 款社区插件签名目录（不向本仓库复制任何上游源码或图标）。
     - 在 [`hub/installer.py`](../hub/installer.py) 中补齐 `manifest["requirements"]`（如 `115sync` 的 `runtime/requirements.txt` -> `/data/plugin/115-sync/current/lib`）校验与安装支持；在 [`hub/signing.py`](../hub/signing.py) 中对 ELF 二进制与 `/bin/*`（如 `webdav` 的 `runtime/bin/rclone`）自动赋予 `0755` 可执行权限并校验 `rclone` 锁定 SHA-256（`a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a`）；在 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 中将 `Before=` 扩展覆盖 `nginx.service` 与全部 9 款插件服务，解决 `devicemanager`、`115sync`、`aliyundrivesync` 的 Nginx `alias /home/<user>/plugin/<uiKey>/src/ui/` 在 NAS 重启后丢失前端资源的恢复缺口。
-- 未开始：M4 体验与交付（统一分类、导航、版本状态与发布交付说明），以及 NAS 真机部署、云盘授权账户与共存验证（需设备型号/固件、云盘授权与用户明确授权）。
+  - **M4 体验与交付**（PR #8，分支 `m4-experience-delivery`）：
+    - 在 9 款插件 `adapters/*/spec.json`、[`hub/manifest.py`](../hub/manifest.py)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 [`hub/installer.py`](../hub/installer.py)（`catalog_status()`）中完成统一分类（`monitoring`、`container`、`backup`、`download`、`files`）、独立同源导航元数据（`entryUrl: /plugin/<uid>/<uiKey>/`，不跨插件共享认证令牌）、版本状态（`not_installed`、`installed`、`update_available`、`external`）与官方应用只读共存状态汇总，并自动生成 `SHA256SUMS.txt`。
+    - 新增自研插件中心 Web 服务 [`hub/server.py`](../hub/server.py)、响应式桌面/窄屏前端 [`hub/web/`](../hub/web/)（[`index.html`](../hub/web/index.html)、[`styles.css`](../hub/web/styles.css)、[`app.js`](../hub/web/app.js)）与服务模板 [`adapters/hub-store/`](../adapters/hub-store/)，以及固定版本签名目录完整性与隐私扫描校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 和升级回退说明（见 [部署与回退计划](DEPLOYMENT.md)）。
+- 未开始：NAS 真机部署、云盘授权账户与真实重启/共存验证（需设备型号/固件、云盘授权与用户明确授权）。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
 
 ## 下一位智能体的首个任务
 
-1. 若尚未获得真机部署授权：执行 **M4（统一主要导航、图标、分类和状态；生成固定版本可验证包及升级说明）**，在不破坏已有插件独立后端与认证边界的前提下，补齐目录分类/渠道/状态元数据、发布包完整性校验脚本及升级回退说明文档。
-2. 若用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行已适配插件的真机共存、升级、卸载与重启验证。
+1. 若获得用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行插件中心与 9 款已适配插件的真机共存、升级、卸载与重启验证。
+2. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
 
 不得把本交接文档当作真机部署或自动合并授权。
 
@@ -122,3 +125,24 @@
   - `qbittorrent`：需在 NAS 真机 Docker 环境拉取 `ghcr.io/linuxserver/qbittorrent` 镜像并验证磁力/种子真实下载与 `--stop-owned` 容器回收。
   - `devicemanager`：需在 NAS 真机验证 `/usr/sbin/smartctl` 磁盘健康与 `/data/docker/docker` 实时容器采样。
 - **下一项具体工作**：进入 M4（体验收敛、分类/状态元数据与可验证交付文档）。
+
+### M4 体验收敛、响应式插件中心与可验证交付（2026-11-06）
+
+- **分支 / PR**：`m4-experience-delivery`（PR #8）
+- **改动行为**：
+  - 为全部 9 款插件（[`adapters/*/spec.json`](../adapters/)）与 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 增加统一分类（`monitoring`、`container`、`backup`、`download`、`files`）、独立同源导航元数据（`navigation.entryPath` / `sortid` / `urls`）及自动生成的 `SHA256SUMS.txt`；在 [`hub/installer.py`](../hub/installer.py) 中新增 `catalog_status()` 并在 [`hub/cli.py`](../hub/cli.py) 中新增 `status` 子命令。
+  - 新增自研插件中心服务 [`hub/server.py`](../hub/server.py)、响应式桌面/移动端前端 [`hub/web/`](../hub/web/)（含 `@media (max-width: 640px)` 窄屏布局、分类筛选、官方应用只读共存栏、独立同源打开入口与 CSRF 保护的安装/升级/卸载操作）及部署模板 [`adapters/hub-store/`](../adapters/hub-store/)。
+  - 新增发布包与仓库隐私/完整性校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 与回归测试 [`tests/test_m4_experience_and_delivery.py`](../tests/test_m4_experience_and_delivery.py)，更新 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [部署与回退计划](DEPLOYMENT.md)。
+- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
+  - `python -X utf8 -m unittest discover -s tests -v`：23 项测试全部通过。
+  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 9 款签名包并执行 `scripts/verify_release.py`，31 项文件校验和、分离签名、包内清单与隐私扫描全部通过。
+  - 文档相对链接校验与 `git diff --check`：通过。
+- **尚未验证的真机与授权账户条件**：真机客户端 WebView 渲染、真机重启与 OTA 兼容性、`115sync` / `aliyundrivesync` 真实云盘账号授权、`webdav` ARM64 `rclone` 真机运行及 `motrix` / `qbittorrent` 真机容器下载落盘。
+- **下一项具体工作**：等待用户真机部署与云盘账户授权后按 [部署与回退计划](DEPLOYMENT.md) 执行真机验收。
+
+### PR #8 认证拒绝重复读取修复（2026-11-07）
+
+- 核实最新 P2 评审成立：认证拒绝已读取两字节请求体，`do_POST()` 又读取一次；新增回归测试在修复前三种拒绝路径均记录 `read(2), read(2)`。
+- 删除 `hub/server.py` 认证失败返回后的第二次读取，保留 `_require_auth()` 内发送拒绝响应前的读取。
+- 验证：`python -X utf8 -m unittest tests.test_m4_experience_and_delivery -v` 5 项通过；新增测试覆盖身份冲突、缺少会话、CSRF 错误，断言响应前及处理结束均只读一次。沙箱中 OpenSSL 启动失败，正常本地环境重跑通过；`git diff --check` 通过。
+- 下一项：同步基底修复至 PR #9，并修复设备管家同类重复读取问题。

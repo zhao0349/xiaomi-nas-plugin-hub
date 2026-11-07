@@ -1,0 +1,690 @@
+"""Loopback HTTP server for the unified Xiaomi NAS Plugin Hub UI."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import socket
+import socketserver
+import stat
+import threading
+import time
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows
+    grp = None  # type: ignore[assignment]
+
+from .installer import HubError, HubInstaller
+
+
+HUB_DIR = Path(__file__).resolve().parent
+WEB_DIR = HUB_DIR / "web"
+COOKIE_NAME = "xiaomi_plugin_hub_session"
+SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+DEFAULT_UNIX_SOCKET = "/run/xiaomi-plugin-hub/http.sock"
+DEFAULT_SOCKET_GROUP = "www-data"
+MUTATION_LOCK = threading.Lock()
+HUB_ROUTE_RE = re.compile(
+    r"^(?P<prefix>/plugin/(?P<user>[^/]+)/pluginhub)(?P<subpath>/.*)?$"
+)
+NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+
+
+def resolve_socket_gid(socket_group: str | int | None) -> int | None:
+    if socket_group is None:
+        return None
+    if isinstance(socket_group, int):
+        return socket_group
+    group_str = str(socket_group).strip()
+    if not group_str:
+        return None
+    if group_str.isdigit():
+        return int(group_str)
+    if grp is None:
+        raise RuntimeError(f"POSIX group resolution is unavailable for {group_str!r}")
+    try:
+        return grp.getgrnam(group_str).gr_gid
+    except KeyError as exc:
+        raise KeyError(f"Unknown socket group: {group_str!r}") from exc
+
+
+def prepare_unix_socket_path(
+    socket_path: str | Path,
+    socket_group: str | int | None = None,
+) -> Path:
+    sock_file = Path(socket_path)
+    sock_dir = sock_file.parent
+    gid = resolve_socket_gid(socket_group)
+    dir_mode = 0o700 if socket_group == "" else 0o750
+
+    try:
+        st = os.lstat(sock_file)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISSOCK(st.st_mode):
+        raise FileExistsError(
+            f"Refusing to remove existing non-socket path: {sock_file}"
+        )
+
+    missing_dirs: list[Path] = []
+    curr = sock_dir
+    while not curr.exists() and not curr.is_symlink():
+        missing_dirs.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+
+    if missing_dirs:
+        for new_dir in reversed(missing_dirs):
+            new_dir.mkdir(mode=dir_mode, exist_ok=False)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(new_dir, -1, gid)
+            try:
+                os.chmod(new_dir, dir_mode)
+            except OSError:
+                pass
+    elif not sock_dir.is_dir():
+        raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
+    else:
+        runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
+        dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
+        if runtime_dir_env:
+            dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
+        if sock_dir in dedicated_dirs:
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(sock_dir, -1, gid)
+            try:
+                os.chmod(sock_dir, dir_mode)
+            except OSError:
+                pass
+
+    if st is not None:
+        sock_file.unlink()
+    return sock_file
+
+
+def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
+    parsed = urlparse(raw_path).path or "/"
+    match = HUB_ROUTE_RE.match(parsed)
+    if not match:
+        return "", parsed, None
+    prefix = match.group("prefix")
+    subpath = match.group("subpath") or "/"
+    return prefix, subpath, match.group("user")
+
+
+def is_authorized_admin_dn(
+    dn: str,
+    user_id: str,
+    admin_users: set[str] | None = None,
+) -> bool:
+    uid_num = user_id.lstrip("u")
+    if not uid_num:
+        return False
+    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+        return False
+    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
+        if ou.lower() in NON_ADMIN_ROLES:
+            return False
+    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
+    if not cns:
+        return False
+    valid_exact = {
+        user_id,
+        uid_num,
+        f"nas.{uid_num}",
+        f"nas.{user_id}",
+        f"admin.{uid_num}",
+        f"admin.{user_id}",
+    }
+    valid_prefixes = (
+        f"nas.{uid_num}.",
+        f"nas.{user_id}.",
+        f"admin.{uid_num}.",
+        f"admin.{user_id}.",
+    )
+    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
+
+
+class HubWebServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        address: tuple[str, int] | str | Path,
+        installer: HubInstaller,
+        admin_secret: str,
+        dev: bool = False,
+        base_path: str = "/",
+        admin_users: set[str] | None = None,
+        trusted_proxy: bool | None = None,
+        proxy_token: str | None = None,
+        socket_group: str | int | None = None,
+    ) -> None:
+        self.installer = installer
+        self.user_id = installer.user_id
+        self.uid_num = installer.uid_num
+        self.admin_users = (
+            {str(u) for u in admin_users}
+            if admin_users is not None
+            else {self.user_id, self.uid_num}
+        )
+        self.dev = dev
+        self.base_path = base_path
+        self.proxy_token = proxy_token
+        self.socket_group = socket_group
+        self._bound_unix_socket = False
+        self.secret_key = hashlib.sha256(admin_secret.encode("utf-8")).digest()
+        if isinstance(address, (str, Path)):
+            if not hasattr(socket, "AF_UNIX"):
+                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
+            self.is_unix_socket = True
+            self.socket_path: Path | None = Path(address)
+            self.address_family = getattr(socket, "AF_UNIX")
+            self.trusted_proxy = True if trusted_proxy is None else bool(trusted_proxy)
+            bind_addr: Any = str(self.socket_path)
+        else:
+            self.is_unix_socket = False
+            self.socket_path = None
+            self.trusted_proxy = (
+                (bool(dev) or bool(proxy_token))
+                if trusted_proxy is None
+                else bool(trusted_proxy)
+            )
+            bind_addr = address
+        super().__init__(bind_addr, HubRequestHandler)
+
+    def server_bind(self) -> None:
+        if self.is_unix_socket and self.socket_path is not None:
+            gid = resolve_socket_gid(self.socket_group)
+            prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
+            sock_mode = 0o600 if self.socket_group == "" else 0o660
+            old_umask = os.umask(0o177)
+            try:
+                socketserver.TCPServer.server_bind(self)
+                self._bound_unix_socket = True
+            finally:
+                os.umask(old_umask)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(self.socket_path, -1, gid)
+            try:
+                os.chmod(self.socket_path, sock_mode)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
+        else:
+            super().server_bind()
+
+    def get_request(self) -> tuple[Any, tuple[str, int]]:
+        sock, addr = super().get_request()
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            addr = ("unix", 0)
+        return sock, addr
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.socket_path is not None and self._bound_unix_socket:
+            try:
+                st = os.lstat(self.socket_path)
+                if stat.S_ISSOCK(st.st_mode):
+                    self.socket_path.unlink()
+            except OSError:
+                pass
+
+
+class HubUnixWebServer(HubWebServer):
+    """Permission-isolated Unix domain socket HTTP server for Nginx reverse proxy."""
+
+    def __init__(
+        self,
+        socket_path: str | Path,
+        installer: HubInstaller,
+        admin_secret: str,
+        dev: bool = False,
+        base_path: str = "/",
+        admin_users: set[str] | None = None,
+        proxy_token: str | None = None,
+        socket_group: str | int | None = None,
+    ) -> None:
+        super().__init__(
+            Path(socket_path),
+            installer=installer,
+            admin_secret=admin_secret,
+            dev=dev,
+            base_path=base_path,
+            admin_users=admin_users,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            socket_group=socket_group,
+        )
+
+
+class HubRequestHandler(BaseHTTPRequestHandler):
+    server_version = "XiaomiNASPluginHub/1.0"
+
+    @property
+    def hub_server(self) -> HubWebServer:
+        return self.server  # type: ignore[return-value]
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix"
+
+    def log_message(self, format_str: str, *args: Any) -> None:
+        return
+
+    def _send_bytes(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+        )
+        for header_name, header_val in (extra_headers or {}).items():
+            self.send_header(header_name, header_val)
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_json(
+        self,
+        status: int,
+        data: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
+
+    def _sign_text(self, value: str) -> str:
+        return hmac.new(self.hub_server.secret_key, value.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def _issue_session(self) -> tuple[str, str]:
+        expires = int(time.time()) + SESSION_TTL_SECONDS
+        body = f"{expires}.{self.hub_server.user_id}.{secrets.token_urlsafe(24)}"
+        token = f"{body}.{self._sign_text(body)}"
+        csrf = self._sign_text(f"csrf:{token}")
+        return token, csrf
+
+    def _extract_session_token(self) -> str | None:
+        hdr = self.headers.get("X-Hub-Session", "").strip()
+        if hdr:
+            return hdr
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        morsel = cookie.get(COOKIE_NAME)
+        return morsel.value if morsel else None
+
+    def _is_matching_route_user(self) -> bool:
+        _, _, route_user = normalize_hub_route(getattr(self, "path", "/"))
+        if route_user is not None and route_user not in {
+            self.hub_server.user_id,
+            self.hub_server.uid_num,
+        }:
+            return False
+        return (
+            self.hub_server.user_id in self.hub_server.admin_users
+            or self.hub_server.uid_num in self.hub_server.admin_users
+        )
+
+    def _is_trusted_proxy(self) -> bool:
+        if not getattr(self.hub_server, "trusted_proxy", True):
+            return False
+        proxy_token = getattr(self.hub_server, "proxy_token", None)
+        if proxy_token:
+            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
+            return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        return True
+
+    def _verify_session(self) -> dict[str, Any] | None:
+        if not self._is_matching_route_user():
+            return None
+        if not self.hub_server.dev and not self._is_trusted_proxy():
+            return None
+        token = self._extract_session_token()
+        if not token or len(token) > 256:
+            return None
+        try:
+            body, sig = token.rsplit(".", 1)
+            expires_str, token_user, _nonce = body.split(".", 2)
+            expires = int(expires_str)
+        except (ValueError, TypeError):
+            return None
+        if token_user != self.hub_server.user_id:
+            return None
+        if expires < int(time.time()):
+            return None
+        if not secrets.compare_digest(self._sign_text(body), sig):
+            return None
+        return {
+            "token": token,
+            "csrf": self._sign_text(f"csrf:{token}"),
+            "expires": expires,
+        }
+
+    def _is_trusted_client(self) -> bool:
+        if not self._is_matching_route_user():
+            return False
+        if self.hub_server.dev:
+            return True
+        if not self._is_trusted_proxy():
+            return False
+        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
+            return False
+        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
+        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        return is_authorized_admin_dn(
+            dn_hdr,
+            self.hub_server.user_id,
+            self.hub_server.admin_users,
+        )
+
+    def _has_conflicting_client_identity(self) -> bool:
+        if not self._is_matching_route_user():
+            return True
+        if not self.hub_server.dev and not self._is_trusted_proxy():
+            if (
+                self.headers.get("X-Xiaomi-Client-Verify")
+                or self.headers.get("X-Xiaomi-Client-DN")
+                or self.headers.get("X-Xiaomi-Client-Role")
+                or self.headers.get("X-Xiaomi-Proxy-Token")
+            ):
+                return True
+            return False
+        if (
+            self.headers.get("X-Xiaomi-Client-Verify")
+            or self.headers.get("X-Xiaomi-Client-DN")
+            or self.headers.get("X-Xiaomi-Client-Role")
+        ):
+            return not self._is_trusted_client()
+        return False
+
+    def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+        if self._has_conflicting_client_identity():
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无插件中心管理权限"},
+            )
+            return None
+        sess = self._verify_session()
+        if sess is None:
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
+            )
+            return None
+        if mutate:
+            provided_csrf = self.headers.get("X-CSRF-Token", "").strip()
+            if not secrets.compare_digest(str(sess["csrf"]), provided_csrf):
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "安全令牌已失效，请刷新页面后重试"},
+                )
+                return None
+        return sess
+
+    def _resolve_static(self, base_dir: Path, rel_url: str) -> Path | None:
+        candidate = (base_dir / unquote(rel_url).lstrip("/")).resolve()
+        try:
+            candidate.relative_to(base_dir.resolve())
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def _serve_index_html(self, base_prefix: str) -> None:
+        if self._has_conflicting_client_identity():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无插件中心管理权限"},
+            )
+            return
+        sess = self._verify_session()
+        new_token: str | None = None
+        if sess is None and self._is_trusted_client():
+            new_token, csrf = self._issue_session()
+            sess = {"token": new_token, "csrf": csrf}
+        if sess is None:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
+            )
+            return
+        csrf_val = str(sess["csrf"])
+        sess_val = str(sess["token"])
+        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace("__CSRF_TOKEN__", csrf_val).replace("__SESSION_TOKEN__", sess_val)
+        headers: dict[str, str] = {}
+        if new_token:
+            secure_flag = "" if self.hub_server.dev else "; Secure"
+            cookie_path = (
+                "/"
+                if self.hub_server.dev
+                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
+            )
+            headers["Set-Cookie"] = (
+                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
+            )
+        self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+
+    def do_GET(self) -> None:
+        base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if req_path in ("/", "/index.html"):
+            self._serve_index_html(base_prefix)
+            return
+        if req_path == "/healthz":
+            self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
+            return
+        if req_path == "/api/status":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "service": "xiaomi-nas-plugin-hub",
+                    "mode": "preview" if self.hub_server.dev else "active",
+                },
+            )
+            return
+        if req_path == "/api/catalog":
+            if not self._require_auth(mutate=False):
+                return
+            try:
+                status_data = self.hub_server.installer.catalog_status()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "preview": self.hub_server.dev,
+                        "catalog": status_data,
+                    },
+                )
+            except HubError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        if req_path.startswith("/catalog/icons/"):
+            target = self._resolve_static(
+                self.hub_server.installer.catalog_dir,
+                req_path.removeprefix("/catalog/"),
+            )
+        else:
+            target = self._resolve_static(WEB_DIR, req_path)
+
+        if target is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
+
+    def _drain_small_request_body(self, max_bytes: int = 4096) -> None:
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            if 0 < content_len <= max_bytes:
+                self.rfile.read(content_len)
+        except Exception:
+            pass
+
+    def do_POST(self) -> None:
+        _base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if req_path not in ("/api/install", "/api/uninstall"):
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        if not self._require_auth(mutate=True):
+            return
+        if self.hub_server.dev:
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行安装或卸载"})
+            return
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            if content_len <= 0 or content_len > 4096:
+                raise HubError("Invalid request body length")
+            body = json.loads(self.rfile.read(content_len))
+            if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+                raise HubError("Request body must provide string field 'id'")
+            pkg_id = body["id"].strip()
+            if not MUTATION_LOCK.acquire(blocking=False):
+                raise HubError("另一个插件操作正在进行，请稍候")
+            try:
+                if req_path == "/api/install":
+                    res = self.hub_server.installer.install(pkg_id)
+                else:
+                    res = self.hub_server.installer.uninstall(pkg_id)
+            finally:
+                MUTATION_LOCK.release()
+            self._send_json(HTTPStatus.OK, res)
+        except HubError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"操作异常：{exc}"})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Xiaomi NAS Plugin Hub web service")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18119")))
+    parser.add_argument(
+        "--unix-socket",
+        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
+        help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
+    )
+    parser.add_argument(
+        "--socket-group",
+        default=os.environ.get("SOCKET_GROUP", DEFAULT_SOCKET_GROUP),
+        help="Group name or GID granted rw access to the Unix domain socket",
+    )
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
+    parser.add_argument(
+        "--catalog-dir",
+        type=Path,
+        default=Path(os.environ.get("CATALOG_DIR", "/data/plugin/plugin-hub/catalog")),
+    )
+    parser.add_argument(
+        "--public-key",
+        type=Path,
+        default=Path(
+            os.environ.get("PUBLIC_KEY", "/data/plugin/plugin-hub/catalog/repository-public.pem")
+        ),
+    )
+    parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "/")))
+    parser.add_argument(
+        "--admin-token-file",
+        type=Path,
+        default=Path(os.environ.get("ADMIN_TOKEN_FILE", "/data/plugin/plugin-hub/admin-token")),
+    )
+    parser.add_argument("--dev", action="store_true", help="Run in local read-only preview mode")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+
+    installer = HubInstaller(
+        catalog_dir=args.catalog_dir,
+        public_key=args.public_key,
+        user_id=args.user_id,
+        root=args.root,
+        execute_system=not args.dev,
+    )
+    if args.dev:
+        secret = "dev-preview-secret-do-not-use-in-production"
+    else:
+        secret = args.admin_token_file.read_text(encoding="utf-8").strip()
+        if len(secret) < 20:
+            raise SystemExit("Admin token file is too short")
+
+    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+        unix_srv = HubUnixWebServer(
+            args.unix_socket,
+            installer=installer,
+            admin_secret=secret,
+            dev=False,
+            socket_group=args.socket_group,
+        )
+        health_srv = HubWebServer(
+            (args.host, args.port),
+            installer=installer,
+            admin_secret=secret,
+            dev=False,
+            trusted_proxy=False,
+        )
+        health_thread = threading.Thread(
+            target=health_srv.serve_forever,
+            name="hub-health-tcp",
+            daemon=True,
+        )
+        health_thread.start()
+        try:
+            unix_srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            unix_srv.server_close()
+            health_srv.shutdown()
+            health_srv.server_close()
+        return 0
+
+    srv = HubWebServer((args.host, args.port), installer=installer, admin_secret=secret, dev=args.dev)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
