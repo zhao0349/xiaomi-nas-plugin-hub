@@ -582,7 +582,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                         "    'X-Xiaomi-Client-DN': 'CN=nas.10001.client'\n"
                         "})\n"
                         "assert status == 200, status\n"
-                        "sess = re.search(r'<meta name=\"hub-session\" content=\"([^\"]+)\"', html).group(1)\n"
+                        "sess = re.search(r'<meta name=\"session-token\" content=\"([^\"]+)\"', html).group(1)\n"
                         "csrf = re.search(r'<meta name=\"csrf-token\" content=\"([^\"]+)\"', html).group(1)\n"
                         "istatus, ibody = req(sys.argv[1], 'POST', '/plugin/u10001/pluginhub/api/install', {\n"
                         "    'Content-Type': 'application/json',\n"
