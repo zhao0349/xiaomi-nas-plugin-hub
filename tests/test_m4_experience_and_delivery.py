@@ -621,8 +621,8 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(motrix_unit.stat().st_mode), 0o644)
                     self.assertEqual(stat.S_IMODE(installed_state.parent.stat().st_mode), 0o700)
                     self.assertEqual(stat.S_IMODE(installed_state.stat().st_mode), 0o600)
-                    self.assertEqual(stat.S_IMODE(ws_ticket_file.parent.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE(ws_ticket_file.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(ws_ticket_file.parent.stat().st_mode), 0o750)
+                    self.assertEqual(stat.S_IMODE(ws_ticket_file.stat().st_mode), 0o640)
                     self.assertEqual(stat.S_IMODE(motrix_nginx.stat().st_mode), 0o600)
 
                     ws_ticket = ws_ticket_file.read_text(encoding="ascii").strip()
@@ -674,8 +674,45 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                         self.assertEqual(motrix_unit.stat().st_gid, 0)
                         self.assertEqual(installed_state.parent.stat().st_gid, 0)
                         self.assertEqual(installed_state.stat().st_gid, 0)
-                        self.assertEqual(ws_ticket_file.stat().st_uid, 10001)
+                        self.assertEqual(ws_ticket_file.parent.stat().st_uid, 0)
+                        self.assertEqual(ws_ticket_file.parent.stat().st_gid, 10001)
+                        self.assertEqual(ws_ticket_file.stat().st_uid, 0)
                         self.assertEqual(ws_ticket_file.stat().st_gid, 10001)
+
+                        # Verify Motrix service identity (10001:10001) can read ws-ticket but CANNOT modify, unlink, or replace it
+                        svc_read = subprocess.run(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text().strip())",
+                                str(ws_ticket_file),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            user=10001,
+                            group=10001,
+                            extra_groups=[],
+                        )
+                        self.assertEqual(svc_read.stdout.strip(), ws_ticket)
+
+                        for tamper_code in (
+                            "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('tamper')",
+                            "import pathlib, sys; pathlib.Path(sys.argv[1]).unlink()",
+                            "import pathlib, sys; (pathlib.Path(sys.argv[1]).parent / 'injected').write_text('x')",
+                            "import os, pathlib, sys; os.symlink('/etc/passwd', pathlib.Path(sys.argv[1]).parent / 'evil.lnk')",
+                        ):
+                            svc_tamper = subprocess.run(
+                                [sys.executable, "-c", tamper_code, str(ws_ticket_file)],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                user=10001,
+                                group=10001,
+                                extra_groups=[],
+                            )
+                            self.assertNotEqual(svc_tamper.returncode, 0)
+                            self.assertIn("PermissionError", svc_tamper.stderr)
 
                         # Verify www-data cannot read secret ticket/nginx files
                         for secret_path in (ws_ticket_file, motrix_nginx):
