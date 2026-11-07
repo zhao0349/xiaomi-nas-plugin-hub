@@ -73,11 +73,18 @@ TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _read_regular_ticket(path: Path) -> str:
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise SystemExit("Motrix ticket-file is not a regular file")
+    if os.name != "nt" and lst.st_nlink != 1:
+        raise SystemExit("Motrix ticket-file must not be hardlinked")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or (
+            os.name != "nt" and (st.st_nlink != 1 or st.st_ino != lst.st_ino or st.st_dev != lst.st_dev)
+        ):
             raise SystemExit("Motrix ticket-file is not a regular file")
         return os.read(fd, 256).decode("ascii").strip()
     finally:
@@ -146,8 +153,8 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
         except OSError:
             pass
     if src.is_dir():
-        shutil.copytree(src, dst)
-        for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir())):
+        shutil.copytree(src, dst, symlinks=True)
+        for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir() and not p.is_symlink())):
             try:
                 os.chmod(sub_dir, 0o755)
             except OSError:
@@ -468,10 +475,13 @@ class HubInstaller:
             except ValueError:
                 return None
 
-    def _secure_motrix_backup_dir(self, create: bool = True) -> tuple[Path, int | None]:
+    def _secure_motrix_backup_dir(
+        self, create: bool = True, keep_fd: bool = False
+    ) -> tuple[Path, int | None, int | None, int | None]:
         """Ensure /data/backup/plugins/motrix is a real directory owned by root with 0750 service-group read/traverse."""
         motrix_dir = self._host("/data/backup/plugins/motrix")
         ug = self._resolve_nas_user_ids()
+        service_uid = ug[0] if ug is not None else None
         service_gid = ug[1] if ug is not None else None
         dir_mode = 0o750 if service_gid is not None else 0o700
 
@@ -479,7 +489,7 @@ class HubInstaller:
             lst = os.lstat(motrix_dir)
         except FileNotFoundError:
             if not create:
-                return motrix_dir, service_gid
+                return motrix_dir, service_uid, service_gid, None
             _mkdir_traversable(motrix_dir.parent, 0o755)
             motrix_dir.mkdir(mode=dir_mode, exist_ok=True)
             lst = os.lstat(motrix_dir)
@@ -498,6 +508,7 @@ class HubInstaller:
                 dir_fd = os.open(motrix_dir, dir_flags)
             except OSError as exc:
                 raise HubError(f"Failed to safely open Motrix credential directory: {exc}") from exc
+            success = False
             try:
                 fst = os.fstat(dir_fd)
                 if (
@@ -506,84 +517,39 @@ class HubInstaller:
                     or fst.st_dev != lst.st_dev
                 ):
                     raise HubError(f"Motrix credential directory changed during open: {motrix_dir}")
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
-                    os.fchown(dir_fd, 0, service_gid if service_gid is not None else 0)
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    allowed_uids = {0} | ({service_uid} if service_uid is not None else set())
+                    if fst.st_uid not in allowed_uids:
+                        raise HubError(
+                            f"Refusing Motrix credential directory with unexpected owner uid={fst.st_uid}: {motrix_dir}"
+                        )
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(dir_fd, 0o700)
+                    if hasattr(os, "fchown"):
+                        os.fchown(dir_fd, 0, service_gid if service_gid is not None else 0)
                 if hasattr(os, "fchmod"):
                     os.fchmod(dir_fd, dir_mode)
+                success = True
             finally:
-                os.close(dir_fd)
+                if not (keep_fd and success):
+                    os.close(dir_fd)
+            return motrix_dir, service_uid, service_gid, (dir_fd if keep_fd else None)
         else:
             try:
                 os.chmod(motrix_dir, dir_mode)
             except OSError:
                 pass
+            return motrix_dir, service_uid, service_gid, None
 
-        return motrix_dir, service_gid
-
-    def _load_or_create_motrix_ticket(
+    def _write_root_ticket_file_in_dir(
         self,
         motrix_dir: Path,
+        entry_name: str,
+        ws_ticket: str,
         service_gid: int | None,
-        created_paths: list[Path],
-    ) -> str:
-        ws_ticket_file = motrix_dir / "ws-ticket"
-        ticket_mode = 0o640 if service_gid is not None else 0o600
-        open_ro_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-
-        need_unlink_empty = False
-        try:
-            lst = os.lstat(ws_ticket_file)
-        except FileNotFoundError:
-            lst = None
-
-        if lst is not None:
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-                raise HubError(f"Refusing non-regular Motrix WebSocket ticket file: {ws_ticket_file}")
-            if os.name != "nt" and lst.st_nlink != 1:
-                raise HubError(f"Refusing hardlinked Motrix WebSocket ticket file: {ws_ticket_file}")
-            try:
-                fd = os.open(ws_ticket_file, open_ro_flags)
-            except OSError as exc:
-                raise HubError(f"Failed to safely open Motrix WebSocket ticket file: {exc}") from exc
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode) or (
-                    os.name != "nt"
-                    and (fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev)
-                ):
-                    raise HubError(f"Refusing non-regular Motrix WebSocket ticket file: {ws_ticket_file}")
-                if fst.st_size == 0:
-                    need_unlink_empty = True
-                else:
-                    raw_bytes = os.read(fd, 256)
-                    try:
-                        ws_ticket = raw_bytes.decode("ascii").strip()
-                    except UnicodeDecodeError as exc:
-                        raise HubError("Invalid Motrix WebSocket ticket encoding") from exc
-                    if not MOTRIX_TICKET_RE.fullmatch(ws_ticket):
-                        raise HubError("Invalid Motrix WebSocket ticket format")
-                    if os.name != "nt":
-                        if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
-                            os.fchown(fd, 0, service_gid if service_gid is not None else 0)
-                        if hasattr(os, "fchmod"):
-                            os.fchmod(fd, ticket_mode)
-                    else:
-                        try:
-                            os.chmod(ws_ticket_file, ticket_mode)
-                        except OSError:
-                            pass
-                    return ws_ticket
-            finally:
-                os.close(fd)
-
-            if need_unlink_empty:
-                ws_ticket_file.unlink()
-
-        ws_ticket = secrets.token_hex(32)
+        ticket_mode: int,
+        dir_fd: int | None,
+    ) -> None:
         create_flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -591,15 +557,16 @@ class HubInstaller:
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
+        open_target: str | Path = entry_name if dir_fd is not None else (motrix_dir / entry_name)
+        open_kwargs: dict[str, Any] = {"dir_fd": dir_fd} if dir_fd is not None else {}
         try:
-            fd = os.open(ws_ticket_file, create_flags, 0o600)
+            fd = os.open(open_target, create_flags, 0o600, **open_kwargs)
         except OSError as exc:
             raise HubError(f"Failed to create Motrix WebSocket ticket file: {exc}") from exc
-        created_paths.append(ws_ticket_file)
         try:
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode):
-                raise HubError(f"Created Motrix WebSocket ticket is not a regular file: {ws_ticket_file}")
+                raise HubError(f"Created Motrix WebSocket ticket is not a regular file: {motrix_dir / entry_name}")
             payload = (ws_ticket + "\n").encode("ascii")
             written = 0
             while written < len(payload):
@@ -615,12 +582,123 @@ class HubInstaller:
                     os.fchmod(fd, ticket_mode)
             else:
                 try:
-                    os.chmod(ws_ticket_file, ticket_mode)
+                    os.chmod(motrix_dir / entry_name, ticket_mode)
                 except OSError:
                     pass
         finally:
             os.close(fd)
 
+    def _load_or_create_motrix_ticket(
+        self,
+        motrix_dir: Path,
+        service_uid: int | None,
+        service_gid: int | None,
+        dir_fd: int | None,
+        created_paths: list[Path],
+    ) -> str:
+        ws_ticket_file = motrix_dir / "ws-ticket"
+        ticket_mode = 0o640 if service_gid is not None else 0o600
+        open_ro_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        stat_target: str | Path = "ws-ticket" if dir_fd is not None else ws_ticket_file
+        dir_kwargs: dict[str, Any] = {"dir_fd": dir_fd} if dir_fd is not None else {}
+
+        need_unlink_empty = False
+        try:
+            lst = os.stat(stat_target, follow_symlinks=False, **dir_kwargs)
+        except FileNotFoundError:
+            lst = None
+
+        if lst is not None:
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                raise HubError(f"Refusing non-regular Motrix WebSocket ticket file: {ws_ticket_file}")
+            if os.name != "nt" and lst.st_nlink != 1:
+                raise HubError(f"Refusing hardlinked Motrix WebSocket ticket file: {ws_ticket_file}")
+            try:
+                fd = os.open(stat_target, open_ro_flags, **dir_kwargs)
+            except OSError as exc:
+                raise HubError(f"Failed to safely open Motrix WebSocket ticket file: {exc}") from exc
+            replace_service_owned = False
+            ws_ticket = ""
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or (
+                    os.name != "nt"
+                    and (fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev)
+                ):
+                    raise HubError(f"Refusing non-regular Motrix WebSocket ticket file: {ws_ticket_file}")
+                if fst.st_size == 0:
+                    need_unlink_empty = True
+                else:
+                    if fst.st_size > 128:
+                        raise HubError("Invalid Motrix WebSocket ticket format")
+                    raw_bytes = os.read(fd, 129)
+                    try:
+                        ws_ticket = raw_bytes.decode("ascii").strip()
+                    except UnicodeDecodeError as exc:
+                        raise HubError("Invalid Motrix WebSocket ticket encoding") from exc
+                    if not MOTRIX_TICKET_RE.fullmatch(ws_ticket):
+                        raise HubError("Invalid Motrix WebSocket ticket format")
+                    if os.name != "nt":
+                        if hasattr(os, "geteuid") and os.geteuid() == 0:
+                            allowed_uids = {0} | ({service_uid} if service_uid is not None else set())
+                            if fst.st_uid not in allowed_uids:
+                                raise HubError(
+                                    f"Refusing Motrix WebSocket ticket file with unexpected owner uid={fst.st_uid}: {ws_ticket_file}"
+                                )
+                            if fst.st_uid != 0:
+                                replace_service_owned = True
+                            else:
+                                if hasattr(os, "fchown"):
+                                    os.fchown(fd, 0, service_gid if service_gid is not None else 0)
+                                if hasattr(os, "fchmod"):
+                                    os.fchmod(fd, ticket_mode)
+                        elif hasattr(os, "fchmod"):
+                            os.fchmod(fd, ticket_mode)
+                    else:
+                        try:
+                            os.chmod(ws_ticket_file, ticket_mode)
+                        except OSError:
+                            pass
+            finally:
+                os.close(fd)
+
+            if replace_service_owned:
+                tmp_name = f".ws-ticket.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+                try:
+                    self._write_root_ticket_file_in_dir(
+                        motrix_dir, tmp_name, ws_ticket, service_gid, ticket_mode, dir_fd
+                    )
+                    if dir_fd is not None:
+                        os.replace(tmp_name, "ws-ticket", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    else:
+                        os.replace(motrix_dir / tmp_name, ws_ticket_file)
+                finally:
+                    try:
+                        if dir_fd is not None:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        else:
+                            (motrix_dir / tmp_name).unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                return ws_ticket
+
+            if not need_unlink_empty:
+                return ws_ticket
+
+            if dir_fd is not None:
+                os.unlink("ws-ticket", dir_fd=dir_fd)
+            else:
+                ws_ticket_file.unlink()
+
+        ws_ticket = secrets.token_hex(32)
+        self._write_root_ticket_file_in_dir(
+            motrix_dir, "ws-ticket", ws_ticket, service_gid, ticket_mode, dir_fd
+        )
+        created_paths.append(ws_ticket_file)
         return ws_ticket
 
     def _load_or_create_motrix_operator_token(self, created_paths: list[Path]) -> str:
@@ -702,8 +780,16 @@ class HubInstaller:
         staging_dir: Path,
         created_paths: list[Path],
     ) -> dict[str, str]:
-        motrix_dir, service_gid = self._secure_motrix_backup_dir(create=True)
-        ws_ticket = self._load_or_create_motrix_ticket(motrix_dir, service_gid, created_paths)
+        motrix_dir, service_uid, service_gid, dir_fd = self._secure_motrix_backup_dir(
+            create=True, keep_fd=True
+        )
+        try:
+            ws_ticket = self._load_or_create_motrix_ticket(
+                motrix_dir, service_uid, service_gid, dir_fd, created_paths
+            )
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
         operator_token = self._load_or_create_motrix_operator_token(created_paths)
 
         launcher_path = staging_dir / "runtime" / "launch_web_proxy.py"
@@ -861,19 +947,16 @@ class HubInstaller:
             _remove_path(src)
             actions["archived"].append(str(archived_dst))
 
-        if legacy_restore_unit.exists() or legacy_restore_unit.is_symlink():
-            _archive_item(
-                legacy_restore_unit,
-                f"{legacy_restore_unit_name}.legacy",
-                legacy_restore_unit_name,
-            )
-            actions["disarmed"] = True
-
+        has_legacy_restore_script = False
         if legacy_restore_script.exists() or legacy_restore_script.is_symlink():
             script_lst = os.lstat(legacy_restore_script)
             if stat.S_ISLNK(script_lst.st_mode) or not stat.S_ISREG(script_lst.st_mode):
                 raise HubError(
                     f"Refusing non-regular legacy restore script: {legacy_restore_script}"
+                )
+            if os.name != "nt" and script_lst.st_nlink != 1:
+                raise HubError(
+                    f"Refusing hardlinked legacy restore script: {legacy_restore_script}"
                 )
             if (
                 os.name != "nt"
@@ -884,6 +967,17 @@ class HubInstaller:
                 raise HubError(
                     f"Refusing legacy restore script not owned by root: {legacy_restore_script}"
                 )
+            has_legacy_restore_script = True
+
+        if legacy_restore_unit.exists() or legacy_restore_unit.is_symlink():
+            _archive_item(
+                legacy_restore_unit,
+                f"{legacy_restore_unit_name}.legacy",
+                legacy_restore_unit_name,
+            )
+            actions["disarmed"] = True
+
+        if has_legacy_restore_script:
             _archive_item(legacy_restore_script, "restore.sh.legacy", None)
             actions["disarmed"] = True
 

@@ -477,19 +477,51 @@ class MotrixAdapterTest(unittest.TestCase):
             self.assertEqual(after_bad_st.st_gid, before_bad_st.st_gid)
             ws_ticket_file.unlink()
 
+            # 2b. Regular file with valid 64-hex ticket but unexpected owner (e.g. 65534 nobody) is rejected BEFORE chmod/chown
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                ws_ticket_file.write_text("c" * 64 + "\n", encoding="ascii")
+                os.chmod(ws_ticket_file, 0o644)
+                os.chown(ws_ticket_file, 65534, 65534)
+                before_uid_st = os.stat(ws_ticket_file)
+                with self.assertRaises(HubError) as ctx_uid:
+                    installer.install("motrix")
+                self.assertIn("unexpected owner", str(ctx_uid.exception))
+                after_uid_st = os.stat(ws_ticket_file)
+                self.assertEqual(stat.S_IMODE(after_uid_st.st_mode), stat.S_IMODE(before_uid_st.st_mode))
+                self.assertEqual(after_uid_st.st_uid, before_uid_st.st_uid)
+                self.assertEqual(after_uid_st.st_gid, before_uid_st.st_gid)
+                ws_ticket_file.unlink()
+
             # 3. Directory and valid ws-ticket previously owned by service user (10001:10001)
-            # are reclaimed to root:10001 with 0750 / 0640 permissions while preserving the ticket.
+            # are reclaimed to root:10001 with 0750 / 0640 permissions while preserving the ticket,
+            # and replacing the service-owned inode so any pre-existing writable fd cannot tamper with ws-ticket.
             preserved_ticket = "b" * 64
             ws_ticket_file.write_text(preserved_ticket + "\n", encoding="ascii")
             os.chmod(motrix_backup_dir, 0o700)
             os.chmod(ws_ticket_file, 0o600)
+            stale_rw_fd: int | None = None
+            before_service_ino: int | None = None
             if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
                 os.chown(motrix_backup_dir, 10001, 10001)
                 os.chown(ws_ticket_file, 10001, 10001)
+                before_service_ino = ws_ticket_file.stat().st_ino
+                stale_rw_fd = os.open(ws_ticket_file, os.O_RDWR)
 
-            res = installer.install("motrix")
-            self.assertTrue(res["ok"])
-            self.assertEqual(ws_ticket_file.read_text(encoding="ascii").strip(), preserved_ticket)
+            try:
+                res = installer.install("motrix")
+                self.assertTrue(res["ok"])
+                self.assertEqual(ws_ticket_file.read_text(encoding="ascii").strip(), preserved_ticket)
+                if stale_rw_fd is not None and before_service_ino is not None:
+                    old_fd_st = os.fstat(stale_rw_fd)
+                    self.assertEqual(old_fd_st.st_uid, 10001)
+                    self.assertEqual(stat.S_IMODE(old_fd_st.st_mode), 0o600)
+                    self.assertNotEqual(ws_ticket_file.stat().st_ino, before_service_ino)
+                    os.lseek(stale_rw_fd, 0, os.SEEK_SET)
+                    os.write(stale_rw_fd, b"f" * 64 + b"\n")
+                    self.assertEqual(ws_ticket_file.read_text(encoding="ascii").strip(), preserved_ticket)
+            finally:
+                if stale_rw_fd is not None:
+                    os.close(stale_rw_fd)
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(motrix_backup_dir.stat().st_mode), 0o750)
                 self.assertEqual(stat.S_IMODE(ws_ticket_file.stat().st_mode), 0o640)
