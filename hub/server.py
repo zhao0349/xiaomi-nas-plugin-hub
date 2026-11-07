@@ -173,6 +173,7 @@ class HubWebServer(ThreadingHTTPServer):
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
+        require_account_header: bool = False,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -183,6 +184,7 @@ class HubWebServer(ThreadingHTTPServer):
             else {self.user_id, self.uid_num}
         )
         self.dev = dev
+        self.require_account_header = require_account_header
         self.base_path = base_path
         self.proxy_token = proxy_token
         self.socket_group = socket_group
@@ -259,6 +261,7 @@ class HubUnixWebServer(HubWebServer):
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
+        require_account_header: bool = False,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -270,6 +273,7 @@ class HubUnixWebServer(HubWebServer):
             trusted_proxy=True,
             proxy_token=proxy_token,
             socket_group=socket_group,
+            require_account_header=require_account_header,
         )
 
 
@@ -394,6 +398,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
+        account = self.headers.get("X-Xiaomi-Authenticated-User", "").strip()
+        if self.hub_server.require_account_header:
+            return bool(account) and account in self.hub_server.admin_users
         role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
@@ -410,6 +417,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
+        if self.hub_server.require_account_header or self.headers.get("X-Xiaomi-Authenticated-User"):
+            return not (self._is_trusted_proxy() and self._is_trusted_client())
         if not self.hub_server.dev and not self._is_trusted_proxy():
             if (
                 self.headers.get("X-Xiaomi-Client-Verify")
@@ -628,8 +637,15 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(os.environ.get("ADMIN_TOKEN_FILE", "/data/plugin/plugin-hub/admin-token")),
     )
     parser.add_argument("--dev", action="store_true", help="Run in local read-only preview mode")
+    parser.add_argument("--native-access-file", type=Path, help="Authenticated NAS account whitelist for the native CGI bridge")
     args = parser.parse_args(argv)
     os.umask(0o077)
+    admin_users = None
+    if args.native_access_file:
+        access = json.loads(args.native_access_file.read_text(encoding="utf-8"))
+        if access["user_id"] != args.user_id or not access["allowed_users"]:
+            raise SystemExit("Native access configuration does not match the service owner")
+        admin_users = set(access["allowed_users"])
 
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,
@@ -652,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
             admin_secret=secret,
             dev=False,
             socket_group=args.socket_group,
+            admin_users=admin_users,
+            require_account_header=bool(args.native_access_file),
         )
         health_srv = HubWebServer(
             (args.host, args.port),
