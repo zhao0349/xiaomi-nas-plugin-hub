@@ -1,0 +1,611 @@
+(function () {
+  "use strict";
+
+  var LIVE_POLL_MS = 2000;
+  var DETAILS_POLL_MS = 15000;
+  var liveTimer = null;
+  var detailsTimer = null;
+  var currentHistoryMetric = "cpuPercent";
+  var latestHistoryPoints = [];
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function metaContent(name) {
+    var el = document.querySelector('meta[name="' + name + '"]');
+    return el ? (el.getAttribute("content") || "") : "";
+  }
+
+  function resolveApiUrl(subPath) {
+    var pathname = window.location.pathname || "/";
+    var match = pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
+    var prefix = match
+      ? match[1]
+      : pathname.replace(/\/index\.html$/, "").replace(/\/$/, "");
+    return prefix + "/api/" + subPath.replace(/^\/+/, "");
+  }
+
+  function authHeaders(withCsrf) {
+    var headers = { Accept: "application/json" };
+    var sess = metaContent("session-token");
+    if (sess && sess.indexOf("__") !== 0) {
+      headers["X-DeviceManager-Session"] = sess;
+    }
+    if (withCsrf) {
+      var csrf = metaContent("csrf-token");
+      if (csrf && csrf.indexOf("__") !== 0) {
+        headers["X-CSRF-Token"] = csrf;
+      }
+    }
+    return headers;
+  }
+
+  function esc(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtBytes(bytes) {
+    if (bytes == null || isNaN(bytes) || bytes < 0) return "未知";
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var n = Number(bytes);
+    var i = 0;
+    while (n >= 1024 && i < units.length - 1) {
+      n /= 1024;
+      i++;
+    }
+    return (n >= 10 || i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + units[i];
+  }
+
+  function fmtRate(bps) {
+    if (bps == null || isNaN(bps) || bps < 0) return "未知";
+    return fmtBytes(bps) + "/s";
+  }
+
+  function fmtUptime(sec) {
+    if (sec == null || isNaN(sec) || sec < 0) return "未知";
+    var s = Math.floor(Number(sec));
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + " 天 " + h + " 小时";
+    if (h > 0) return h + " 小时 " + m + " 分";
+    return m + " 分钟";
+  }
+
+  function fmtDuration(sec) {
+    if (sec == null || isNaN(sec) || sec < 0) return "—";
+    var s = Math.max(0, Math.floor(Number(sec)));
+    var m = Math.floor(s / 60);
+    var rem = s % 60;
+    return m + " 分 " + rem + " 秒";
+  }
+
+  function setBar(id, pct) {
+    var el = $(id);
+    if (!el) return;
+    if (pct == null || isNaN(pct)) {
+      el.style.width = "0%";
+      return;
+    }
+    el.style.width = Math.min(100, Math.max(0, Number(pct))) + "%";
+  }
+
+  function showError(msg) {
+    var banner = $("errorBanner");
+    if (!banner) return;
+    if (!msg) {
+      banner.hidden = true;
+      banner.textContent = "";
+    } else {
+      banner.hidden = false;
+      banner.textContent = msg;
+    }
+  }
+
+  function renderLive(data) {
+    $("hostMeta").textContent =
+      (data.hostname || "NAS") +
+      " · 内核 " +
+      (data.kernel || "—") +
+      " · 运行 " +
+      fmtUptime(data.uptimeSec);
+    $("updatedAt").textContent = "更新于 " + (data.updatedAt || "—");
+
+    var cpu = data.cpu || {};
+    $("cpuPercent").textContent = cpu.percent != null ? cpu.percent.toFixed(1) + "%" : "未知";
+    $("cpuSource").textContent =
+      cpu.source === "proc_stat"
+        ? "计数器差分"
+        : cpu.source === "load_average_fallback"
+        ? "负载估算回退"
+        : "不可用";
+    setBar("cpuBar", cpu.percent);
+    var load = cpu.load || {};
+    var l1 = load.load1 != null ? load.load1 : "—";
+    var l5 = load.load5 != null ? load.load5 : "—";
+    var l15 = load.load15 != null ? load.load15 : "—";
+    $("cpuLoad").textContent =
+      "核心 " + (cpu.cores || "—") + " · 负载 " + l1 + " / " + l5 + " / " + l15;
+
+    var mem = data.memory || {};
+    $("memPercent").textContent = mem.percent != null ? mem.percent.toFixed(1) + "%" : "未知";
+    $("memSource").textContent = mem.source === "proc_meminfo" ? "proc_meminfo" : "不可用";
+    setBar("memBar", mem.percent);
+    $("memDetail").textContent =
+      "已用 " + fmtBytes(mem.usedBytes) + " / 总计 " + fmtBytes(mem.totalBytes);
+
+    var st = data.storage || {};
+    $("storageMount").textContent = st.mount || "/nas/pool0";
+    $("storagePercent").textContent = st.percent != null ? st.percent.toFixed(1) + "%" : "未知";
+    setBar("storageBar", st.percent);
+    $("storageDetail").textContent =
+      "已用 " + fmtBytes(st.usedBytes) + " / 总计 " + fmtBytes(st.totalBytes);
+
+    var net = data.network || {};
+    var ifaces = net.interfaces && net.interfaces.length ? net.interfaces.join(", ") : "无活动网卡";
+    $("netIfaces").textContent = ifaces;
+    $("netRx").textContent = fmtRate(net.rxBps);
+    $("netTx").textContent = fmtRate(net.txBps);
+
+    var dio = data.diskIo || {};
+    var devs = dio.devices && dio.devices.length ? dio.devices.join(", ") : "无物理盘";
+    $("diskDevices").textContent = devs;
+    $("diskRead").textContent = fmtRate(dio.readBps);
+    $("diskWrite").textContent = fmtRate(dio.writeBps);
+
+    renderSensors(data.sensors || {});
+    renderUps(data.ups || {});
+  }
+
+  function renderSensors(sensors) {
+    var summary = sensors.summary || {};
+    if (summary.maxCelsius != null) {
+      $("peakTempVal").textContent = summary.maxCelsius.toFixed(1) + " °C";
+      $("peakTempSource").textContent = (summary.sensorSource || "sensor") + " · " + (summary.chip || "");
+      $("peakTempLabel").textContent = "最高温度传感器：" + (summary.sensorLabel || summary.chip || "未知");
+    } else {
+      $("peakTempVal").textContent = "未知";
+      $("peakTempSource").textContent = "未检测到";
+      $("peakTempLabel").textContent = "未读取到有效温度传感器";
+    }
+
+    var temps = sensors.temperatures || [];
+    var fans = sensors.fans || [];
+    $("sensorCount").textContent = "温度 " + temps.length + " · 风扇 " + fans.length;
+
+    var tempBox = $("tempList");
+    if (!temps.length) {
+      tempBox.innerHTML = '<p class="dm-empty">未检测到温度传感器</p>';
+    } else {
+      tempBox.innerHTML = temps
+        .map(function (t) {
+          var hot = Number(t.celsius) >= 70;
+          return (
+            '<div class="dm-chip' +
+            (hot ? " hot" : "") +
+            '">' +
+            '<div class="dm-chip-name">' +
+            esc(t.label) +
+            " (" +
+            esc(t.source) +
+            "/" +
+            esc(t.chip) +
+            ")</div>" +
+            '<div class="dm-chip-val">' +
+            Number(t.celsius).toFixed(1) +
+            " °C</div>" +
+            "</div>"
+          );
+        })
+        .join("");
+    }
+
+    var fanBox = $("fanList");
+    if (!fans.length) {
+      fanBox.innerHTML = '<p class="dm-empty">未检测到风扇转速传感器</p>';
+    } else {
+      fanBox.innerHTML = fans
+        .map(function (f) {
+          return (
+            '<div class="dm-chip">' +
+            '<div class="dm-chip-name">' +
+            esc(f.label) +
+            " (" +
+            esc(f.chip) +
+            ")</div>" +
+            '<div class="dm-chip-val">' +
+            esc(f.rpm) +
+            " RPM</div>" +
+            "</div>"
+          );
+        })
+        .join("");
+    }
+  }
+
+  function renderUps(ups) {
+    var toggle = $("upsPolicyToggle");
+    if (toggle) {
+      toggle.checked = Boolean(ups.policyEnabled);
+    }
+    $("upsPolicyState").textContent = ups.policyEnabled
+      ? "已启用（连续 UPS 供电 300 秒关机）"
+      : "已关闭（仅监控状态，不自动关机）";
+
+    var badge = $("upsBadge");
+    if (!ups.available) {
+      badge.className = "dm-pill";
+      badge.textContent = "固件 UPS 不可用";
+      $("upsState").textContent = "无法读取";
+      $("upsHealth").textContent = "未知";
+      $("upsCountdown").textContent = "未检测到 UCI 供电状态";
+      return;
+    }
+
+    $("upsState").textContent =
+      ups.state === "ADAPTER"
+        ? "适配器供电 (ADAPTER)"
+        : ups.state === "UPS"
+        ? "UPS 后备供电 (UPS)"
+        : "未确认";
+    $("upsHealth").textContent =
+      ups.health === "HEALTH"
+        ? "正常 (HEALTH)"
+        : ups.health === "UNHEALTH"
+        ? "异常 (UNHEALTH)"
+        : "未确认";
+
+    if (ups.health === "UNHEALTH") {
+      badge.className = "dm-pill alert";
+      badge.textContent = "电源异常";
+    } else if (ups.state === "UPS") {
+      badge.className = "dm-pill warn";
+      badge.textContent = "后备供电中";
+    } else {
+      badge.className = "dm-pill ok";
+      badge.textContent = "供电正常";
+    }
+
+    var timer = ups.timer || {};
+    if (!ups.policyEnabled) {
+      $("upsCountdown").textContent = "自动关机未启用";
+    } else if (ups.state === "UPS" && timer.active) {
+      $("upsCountdown").textContent =
+        "已持续 " +
+        fmtDuration(timer.elapsedSec) +
+        " · 剩余 " +
+        fmtDuration(timer.remainingSec) +
+        " 后关机";
+    } else {
+      $("upsCountdown").textContent = "待机（连续后备供电 5 分钟触发）";
+    }
+  }
+
+  function renderHistoryChart() {
+    var box = $("historyBox");
+    var pts = (latestHistoryPoints || []).filter(function (p) {
+      return p && p[currentHistoryMetric] != null && !isNaN(p[currentHistoryMetric]);
+    });
+    if (!pts.length) {
+      box.innerHTML = '<p class="dm-empty">暂无历史采样点（后台每 60 秒自动记录一次）</p>';
+      return;
+    }
+    var values = pts.map(function (p) {
+      return Number(p[currentHistoryMetric]);
+    });
+    var minVal = Math.min.apply(null, values);
+    var maxVal = Math.max.apply(null, values);
+    var span = maxVal - minVal || 1;
+    var w = 720;
+    var h = 120;
+    var coords = values
+      .map(function (v, idx) {
+        var x = values.length === 1 ? w / 2 : (idx / (values.length - 1)) * (w - 20) + 10;
+        var y = h - 14 - ((v - minVal) / span) * (h - 28);
+        return x.toFixed(1) + "," + y.toFixed(1);
+      })
+      .join(" ");
+
+    var latestVal = values[values.length - 1];
+    var unitLabel =
+      currentHistoryMetric.indexOf("Bps") >= 0
+        ? fmtRate(latestVal)
+        : currentHistoryMetric === "maxTempCelsius"
+        ? latestVal.toFixed(1) + " °C"
+        : latestVal.toFixed(1) + "%";
+
+    box.innerHTML =
+      '<div class="dm-row-sub" style="margin-bottom:6px">共 ' +
+      pts.length +
+      " 个采样点 · 最新值 " +
+      esc(unitLabel) +
+      "</div>" +
+      '<svg class="dm-chart-svg" viewBox="0 0 ' +
+      w +
+      " " +
+      h +
+      '" preserveAspectRatio="none">' +
+      '<polyline fill="none" stroke="#ff6900" stroke-width="2.5" points="' +
+      coords +
+      '" />' +
+      "</svg>";
+  }
+
+  function renderDrives(drives) {
+    var box = $("driveList");
+    if (!drives || !drives.available) {
+      $("driveCount").textContent = "不可用";
+      box.innerHTML = '<p class="dm-empty">未检测到物理块设备或 lsblk 不可用</p>';
+      return;
+    }
+    var items = drives.items || [];
+    $("driveCount").textContent = items.length + " 块物理盘";
+    if (!items.length) {
+      box.innerHTML = '<p class="dm-empty">暂无匹配的物理磁盘</p>';
+      return;
+    }
+    box.innerHTML = items
+      .map(function (d) {
+        var statusPill = d.standby
+          ? '<span class="dm-pill warn">休眠保护中（未唤醒）</span>'
+          : d.smartPassed === true
+          ? '<span class="dm-pill ok">SMART 正常</span>'
+          : d.smartPassed === false
+          ? '<span class="dm-pill alert">SMART 告警</span>'
+          : '<span class="dm-pill">SMART 未知</span>';
+        var tempText = d.temperatureCelsius != null ? d.temperatureCelsius + " °C" : "—";
+        var pohText = d.powerOnHours != null ? d.powerOnHours + " 小时" : "—";
+        var errText = d.standby
+          ? "待机未读取"
+          : "重映射 " +
+            (d.reallocatedSectors != null ? d.reallocatedSectors : "—") +
+            " · 待处理 " +
+            (d.pendingSectors != null ? d.pendingSectors : "—") +
+            " · CRC " +
+            (d.crcErrors != null ? d.crcErrors : "—");
+        return (
+          '<div class="dm-row-card">' +
+          "<div>" +
+          '<div class="dm-row-title">' +
+          esc(d.device) +
+          " · " +
+          esc(d.model) +
+          "</div>" +
+          '<div class="dm-row-sub">容量 ' +
+          fmtBytes(d.capacityBytes) +
+          (d.serial ? " · 序列号 " + esc(d.serial) : "") +
+          "</div>" +
+          "</div>" +
+          '<div class="dm-stats-inline">' +
+          "<span>温度：" +
+          esc(tempText) +
+          "</span>" +
+          "<span>通电：" +
+          esc(pohText) +
+          "</span>" +
+          "<span>" +
+          esc(errText) +
+          "</span>" +
+          statusPill +
+          "</div>" +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+  function renderDocker(docker) {
+    var box = $("dockerList");
+    var badge = $("dockerServiceBadge");
+    if (!docker || !docker.available) {
+      badge.className = "dm-pill";
+      badge.textContent = "Docker 不可用";
+      $("dockerCounts").textContent = "运行 — · 退出 —";
+      box.innerHTML =
+        '<p class="dm-empty">Docker 不可用' +
+        (docker && docker.error ? "（" + esc(docker.error) + "）" : "") +
+        "</p>";
+      return;
+    }
+    badge.className = "dm-pill ok";
+    badge.textContent = "Docker " + (docker.version || "运行中");
+    var c = docker.counts || {};
+    $("dockerCounts").textContent =
+      "运行 " + (c.running || 0) + " · 退出 " + (c.exited || 0) + " · 总计 " + (c.total || 0);
+
+    var list = docker.containers || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="dm-empty">当前无容器</p>';
+      return;
+    }
+    box.innerHTML = list
+      .map(function (item) {
+        var statePill =
+          item.state === "running"
+            ? '<span class="dm-pill ok">运行中</span>'
+            : '<span class="dm-pill">已停止 (' + esc(item.state) + ")</span>";
+        var sysPill = item.system ? ' <span class="dm-pill warn">系统容器</span>' : "";
+        var statsHtml = "";
+        if (item.state === "running" && item.stats) {
+          statsHtml =
+            "<span>CPU " +
+            esc(item.stats.cpuPercent || "—") +
+            "</span>" +
+            "<span>内存 " +
+            esc(item.stats.memoryUsage || item.stats.memoryPercent || "—") +
+            "</span>" +
+            "<span>网络 " +
+            esc(item.stats.networkIo || "—") +
+            "</span>" +
+            "<span>块 I/O " +
+            esc(item.stats.blockIo || "—") +
+            "</span>" +
+            "<span>PIDs " +
+            esc(item.stats.pids || "—") +
+            "</span>";
+        } else {
+          statsHtml = '<span class="dm-row-sub">已停止（无实时资源统计）</span>';
+        }
+        return (
+          '<div class="dm-row-card">' +
+          "<div>" +
+          '<div class="dm-row-title">' +
+          esc(item.name) +
+          " " +
+          statePill +
+          sysPill +
+          "</div>" +
+          '<div class="dm-row-sub">' +
+          esc(item.image) +
+          (item.status ? " · " + esc(item.status) : "") +
+          (item.ports ? " · " + esc(item.ports) : "") +
+          "</div>" +
+          "</div>" +
+          '<div class="dm-stats-inline">' +
+          statsHtml +
+          "</div>" +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+  function fetchLive() {
+    return fetch(resolveApiUrl("live"), {
+      method: "GET",
+      headers: authHeaders(false),
+      cache: "no-store",
+      credentials: "same-origin",
+    })
+      .then(function (res) {
+        return res.json().then(function (body) {
+          return { status: res.status, body: body };
+        });
+      })
+      .then(function (result) {
+        if (result.status !== 200 || !result.body || !result.body.ok) {
+          showError((result.body && result.body.error) || "实时状态读取失败");
+          return;
+        }
+        showError("");
+        renderLive(result.body);
+      })
+      .catch(function () {
+        showError("无法连接设备管家本地服务");
+      });
+  }
+
+  function fetchDetails() {
+    return fetch(resolveApiUrl("details"), {
+      method: "GET",
+      headers: authHeaders(false),
+      cache: "no-store",
+      credentials: "same-origin",
+    })
+      .then(function (res) {
+        return res.json().then(function (body) {
+          return { status: res.status, body: body };
+        });
+      })
+      .then(function (result) {
+        if (result.status !== 200 || !result.body || !result.body.ok) {
+          return;
+        }
+        renderDrives(result.body.drives);
+        renderDocker(result.body.docker);
+        latestHistoryPoints = (result.body.history && result.body.history.points) || [];
+        renderHistoryChart();
+      })
+      .catch(function () {});
+  }
+
+  function toggleUpsPolicy(enabled) {
+    fetch(resolveApiUrl("ups/policy"), {
+      method: "POST",
+      headers: Object.assign(authHeaders(true), {
+        "Content-Type": "application/json",
+      }),
+      body: JSON.stringify({ enabled: Boolean(enabled) }),
+      credentials: "same-origin",
+    })
+      .then(function (res) {
+        return res.json().then(function (body) {
+          return { status: res.status, body: body };
+        });
+      })
+      .then(function (result) {
+        if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
+          renderUps(result.body.ups);
+        } else {
+          showError((result.body && result.body.error) || "更新 UPS 策略失败");
+          fetchLive();
+        }
+      })
+      .catch(function () {
+        showError("无法提交 UPS 策略更改");
+      });
+  }
+
+  function startPolling() {
+    stopPolling();
+    if (document.hidden) {
+      $("pollBadge").textContent = "后台已暂停轮询";
+      $("pollBadge").className = "dm-badge-live paused";
+      return;
+    }
+    $("pollBadge").textContent = "实时采样中 (2s)";
+    $("pollBadge").className = "dm-badge-live";
+    fetchLive();
+    fetchDetails();
+    liveTimer = window.setInterval(fetchLive, LIVE_POLL_MS);
+    detailsTimer = window.setInterval(fetchDetails, DETAILS_POLL_MS);
+  }
+
+  function stopPolling() {
+    if (liveTimer) {
+      window.clearInterval(liveTimer);
+      liveTimer = null;
+    }
+    if (detailsTimer) {
+      window.clearInterval(detailsTimer);
+      detailsTimer = null;
+    }
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      stopPolling();
+      $("pollBadge").textContent = "后台已暂停轮询";
+      $("pollBadge").className = "dm-badge-live paused";
+    } else {
+      startPolling();
+    }
+  });
+
+  $("refreshBtn").addEventListener("click", function () {
+    fetchLive();
+    fetchDetails();
+  });
+
+  $("upsPolicyToggle").addEventListener("change", function (e) {
+    toggleUpsPolicy(e.target.checked);
+  });
+
+  $("historyTabs").addEventListener("click", function (e) {
+    var btn = e.target.closest(".dm-tab");
+    if (!btn) return;
+    currentHistoryMetric = btn.getAttribute("data-metric") || "cpuPercent";
+    var tabs = document.querySelectorAll("#historyTabs .dm-tab");
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].classList.toggle("active", tabs[i] === btn);
+    }
+    renderHistoryChart();
+  });
+
+  startPolling();
+})();

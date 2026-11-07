@@ -9,7 +9,7 @@
   - **M0 基线核实**（PR #1，分支 `m0-baseline`）：核实两份上游仓库锁定提交可达（见 [upstreams.lock.json](../upstreams.lock.json)），完成许可证与再分发审计（见 [上游记录](UPSTREAMS.md)），交付 `bundle-v1` 与 `sysmon` 差异清单、协调设计及 `pcbackup` / `motrix` 上游真实契约基线（见 [架构与决策](ARCHITECTURE.md)）。
   - **M1 离线实现**（PR #2，分支 `m1-sysmon-offline`）：
     - **M1a 基础模块**（[`hub/`](../hub/)）：实现兼容 `bundle-v1` 的 OpenSSL P-256 分离签名与校验（[`hub/signing.py`](../hub/signing.py)）、清单与目录校验（[`hub/manifest.py`](../hub/manifest.py)）、`/run/lock/minas-plugin-restore.lock` 排他锁 + 临时文件原子替换的注册表协调器及单条目回滚（[`hub/registry.py`](../hub/registry.py)）、支持隔离根目录的安装/升级/卸载/事务级回滚/开机恢复管理器（[`hub/installer.py`](../hub/installer.py)）及命令行入口（[`hub/cli.py`](../hub/cli.py)）。
-    - **M1b `sysmon` 包适配与恢复交接**（[`adapters/sysmon/`](../adapters/sysmon/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)）：交付 `sysmon`（`1.0.1-hub.1`）适配清单、systemd 单元、独立 Nginx 反代配置、安装事务自动部署并启用的统一受管开机恢复单元 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 与 `/data/plugin/plugin-hub/current/hub/cli.py`，以及校核上游锁定 commit 的包构建器；完成旧 `sysmon-restore.service` / `restore.sh` 的事务级停用交接、失败回滚与重启后恢复/卸载后不复活的离线验证。
+    - **M1b 监控包适配与恢复交接**（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）：交付初始监控插件适配清单、systemd 单元、独立 Nginx 反代配置、安装事务自动部署并启用的统一受管开机恢复单元 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 与 `/data/plugin/plugin-hub/current/hub/cli.py`，以及校核上游锁定 commit 的包构建器；完成旧恢复服务的事务级停用交接、失败回滚与重启后恢复/卸载后不复活的离线验证（后续在 Issue #7 中合并入统一的 [`adapters/devicemanager/`](../adapters/devicemanager/)）。
   - **M2a `dockerctl` 离线适配与 CI 自动化**（PR #3，分支 `m2a-dockerctl`）：
     - 新增 [`adapters/dockerctl/`](../adapters/dockerctl/)（[`spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service)、[`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)），完成 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）签名包构建、shebang 脚本可执行权限保留（`runtime/skopeo-container`）、旧 `/tmp/dockerctl/compose/*` 到 `/data/backup/plugins/dockerctl/compose/*` 的单向合并迁移与失败回滚，以及与 `sysmon` 和官方应用的共存、重启恢复和卸载保留用户 Compose 数据验证。
     - 新增 GitHub Actions 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 Linux 环境自动执行 Markdown 链接校验、单元测试以及基于锁定上游 commit 的离线签名目录构建与安装/恢复全链路验证。
@@ -25,20 +25,25 @@
   - **M4 体验与交付**（PR #8，分支 `m4-experience-delivery`）：
     - 在 9 款插件 `adapters/*/spec.json`、[`hub/manifest.py`](../hub/manifest.py)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 [`hub/installer.py`](../hub/installer.py)（`catalog_status()`）中完成统一分类（`monitoring`、`container`、`backup`、`download`、`files`）、独立同源导航元数据（`entryUrl: /plugin/<uid>/<uiKey>/`，不跨插件共享认证令牌）、版本状态（`not_installed`、`installed`、`update_available`、`external`）与官方应用只读共存状态汇总，并自动生成 `SHA256SUMS.txt`。
     - 新增自研插件中心 Web 服务 [`hub/server.py`](../hub/server.py)、响应式桌面/窄屏前端 [`hub/web/`](../hub/web/)（[`index.html`](../hub/web/index.html)、[`styles.css`](../hub/web/styles.css)、[`app.js`](../hub/web/app.js)）与服务模板 [`adapters/hub-store/`](../adapters/hub-store/)，以及固定版本签名目录完整性与隐私扫描校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 和升级回退说明（见 [部署与回退计划](DEPLOYMENT.md)）。
-- 未开始：NAS 真机部署、云盘授权账户与真实重启/共存验证（需设备型号/固件、云盘授权与用户明确授权）。
+  - **Issue #7 整合 `sysmon` 与设备管家：单一监控插件、统一采样与 UPS 能力（新安装方案）**（分支 `fix/issue-7-unified-devicemanager`）：
+    - 新增 [docs/MONITORING_MERGE.md](MONITORING_MERGE.md)，在 [`adapters/devicemanager/`](../adapters/devicemanager/) 中交付仓库自研后端 [`runtime/server.py`](../adapters/devicemanager/runtime/server.py)、响应式桌面/移动端前端 [`ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`app.js`](../adapters/devicemanager/ui/app.js)）、原创图标 [`assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png) 及部署模板 [`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) / [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf)。
+    - 统一身份为 `devicemanager`（名称 `设备管家`，版本 `1.0.0-hub.1`，ID `11001`，端口 `18080`），持久化状态目录固定为 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`，与 `releases/` 及 systemd `RuntimeDirectory` 分离）；实现单调时钟计数器差分（CPU `/proc/stat`、物理网卡与物理磁盘 `B/s`）、多路 `hwmon`/`thermal` 传感器温度与 `fan*_input` 转速、300s 缓存 + `smartctl -n standby,0` 磁盘休眠保护、10s 缓存 Docker 只读统计、60s/1440 点历史持久化及默认关闭的 UPS 连续 300s 自动关机策略（同 `boot_id` 跨服务重启恢复计时、跨主机重启自动作废）。
+    - 移除原 `adapters/sysmon/`、`xiaomi-sysmon.service` 恢复依赖与 `tests/test_sysmon_adapter.py`，标准插件目录收敛为 8 款插件（`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）。
+- 未开始：M5 前端开发（按约定与本 Issue #7 修复分开提交 PR）、NAS 真机部署、云盘授权账户与真实重启/共存验证（需设备型号/固件、云盘授权与用户明确授权）。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
 
 ## 下一位智能体的首个任务
 
-1. 若获得用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行插件中心与 9 款已适配插件的真机共存、升级、卸载与重启验证。
-2. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
+1. 在 Issue #7 的独立 PR 完成审阅后，推进 M5 阶段的前端开发（与本 Issue #7 修复分开提交 PR）。
+2. 若获得用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行插件中心与 8 款已适配插件的真机共存、升级、卸载与重启验证；针对统一 `devicemanager` 重点核查目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序（UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权）。
+3. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
 
 不得把本交接文档当作真机部署或自动合并授权。
 
-## 已解决的设计与实现问题（M0-M1）
+## 已解决的设计与实现问题（M0-M1 及 Issue #7）
 
-1. **`bundle-v1` 与 `sysmon` 目录/服务要求**：已通过 [`adapters/sysmon/spec.json`](../adapters/sysmon/spec.json)、[`xiaomi-sysmon.service`](../adapters/sysmon/xiaomi-sysmon.service) 与 [`xiaomi-sysmon.conf`](../adapters/sysmon/xiaomi-sysmon.conf) 对齐 `/data/plugin/sysmon/current/httpd.py`、`/api/health`、`/data/plugin/www/<user>/sysmon` 软链与 `sysmon.cgi` 静态页面入口。
+1. **`bundle-v1` 与统一监控插件（`devicemanager`）目录/服务要求**：已通过 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) 与 [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf) 统一系统监控入口（`127.0.0.1:18080`，健康探针 `/healthz`），并移除重复的 `sysmon`。
 2. **注册表读改写与失败回滚协调**：[`hub/registry.py`](../hub/registry.py) 已实现 `/run/lock/minas-plugin-restore.lock` 跨进程排他锁 + 同目录临时文件 `fsync` 原子替换，校验 `pluginId` 与 `port` 冲突；安装失败回滚通过 `restore_plugin_entry` 仅在锁内恢复或移除目标插件键，不覆盖并发写入的其他插件条目。
 3. **旧部署与恢复服务事务级交接**：[`hub/installer.py`](../hub/installer.py) 在安装事务内执行 `systemctl disable --now`（校验返回码）并将旧 unit 与 `/data/backup/plugins/<id>/restore.sh` 归档至 `/data/plugin/plugin-hub/migrations/<id>/`；若后续安装步骤失败则原位恢复旧 unit、脚本与启用状态。
 4. **市场与插件重启恢复**：安装时自动部署 `/data/plugin/plugin-hub/current/hub/cli.py` 并渲染启用 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，开机从 `/data/plugin/plugin-hub/state/*.json` 和 `ui-cache/` 恢复 `/home/<user>/plugin/<uiKey>/src/ui`、`www` 软链与 `.list` 条目。
@@ -59,7 +64,7 @@
 - **分支 / PR**：`m1-sysmon-offline`（PR #2）
 - **改动行为**：
   - M1a：新增 [`hub/`](../hub/) 包与 [`tests/test_hub_foundation.py`](../tests/test_hub_foundation.py)，实现 P-256 分离签名构建/校验、带锁 `.list` 合并、冲突检查与单键回滚、隔离根目录安装/升级/卸载/回滚与受管恢复。
-  - M1b：新增 [`adapters/sysmon/`](../adapters/sysmon/)、[`adapters/hub-restore/`](../adapters/hub-restore/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 [`tests/test_sysmon_adapter.py`](../tests/test_sysmon_adapter.py)，完成 `sysmon` (`1.0.1-hub.1`) 签名包构建、旧 `sysmon-restore.service` 事务级交接与失败还原、安装期部署 `/data/plugin/plugin-hub/current/hub/cli.py` 与 `xiaomi-plugin-hub-restore.service`，以及模拟重启恢复验证。
+  - M1b：新增 `adapters/sysmon/`（后于 Issue #7 合并移除）、[`adapters/hub-restore/`](../adapters/hub-restore/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 `tests/test_sysmon_adapter.py`，完成初始监控插件签名包构建、旧 `sysmon-restore.service` 事务级交接与失败还原、安装期部署 `/data/plugin/plugin-hub/current/hub/cli.py` 与 `xiaomi-plugin-hub-restore.service`，以及模拟重启恢复验证。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
   - `python -X utf8 -m unittest discover -s tests -v`：7 项测试全部通过（签名防篡改、官方条目保留与 ID/端口冲突拦截、隔离目录安装/升级/卸载、并发写入下失败回滚保留其他条目与旧版本、上游锁定 commit 校验、旧恢复服务交接失败回滚与停用失败阻断、已部署 `/data/plugin/plugin-hub/current/hub/cli.py` 重启恢复与卸载后不复活）。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建签名目录并运行 `python -X utf8 -m hub.cli ... install/inventory/restore/uninstall sysmon`：全部通过。
@@ -138,6 +143,23 @@
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 9 款签名包并执行 `scripts/verify_release.py`，31 项文件校验和、分离签名、包内清单与隐私扫描全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机与授权账户条件**：真机客户端 WebView 渲染、真机重启与 OTA 兼容性、`115sync` / `aliyundrivesync` 真实云盘账号授权、`webdav` ARM64 `rclone` 真机运行及 `motrix` / `qbittorrent` 真机容器下载落盘。
+- **下一项具体工作**：执行 Issue #7（整合 `sysmon` 与设备管家为单一监控插件）。
+
+### Issue #7 整合 `sysmon` 与设备管家（2026-11-06）
+
+- **分支 / PR**：`fix/issue-7-unified-devicemanager`
+- **改动行为**：
+  - 批次 A：新增 [docs/MONITORING_MERGE.md](MONITORING_MERGE.md) 并更新 [docs/ARCHITECTURE.md](ARCHITECTURE.md)，明确 `devicemanager`（`1.0.0-hub.1`，ID `11001`，端口 `18080`）单一监控身份、`/data/plugin/xiaomi-device-manager/state/` 持久目录、接口契约（`GET /healthz`、`GET /api/live`、`GET /api/details`、`POST /api/ups/policy`）与默认关闭的 UPS 自动关机策略。
+  - 批次 B：新增 [`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py) 与 [`tests/test_devicemanager_monitoring.py`](../tests/test_devicemanager_monitoring.py)，实现单调时钟差分采样、多传感器温度与风扇转速、300s 缓存 + `smartctl -n standby,0` 休眠保护、10s 缓存 Docker 只读统计、60s/1440 点历史落盘与 `UpsMonitor`（默认关闭、连续 300s 阈值、同 `boot_id` 跨服务重启恢复、跨主机重启作废、30s 重试节流）。
+  - 批次 C：新增 [`adapters/devicemanager/xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service)、[`adapters/devicemanager/xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf) 与 [`adapters/devicemanager/ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`app.js`](../adapters/devicemanager/ui/app.js)），支持 `/plugin/<user>/devicemanager/*` 路由、客户端证书头校验、会话 Cookie + CSRF 令牌保护及桌面/窄屏仪表盘展示。
+  - 批次 D：新增原创图标 [`adapters/devicemanager/assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png)，更新 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`hub/installer.py`](../hub/installer.py) 与 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，一次性删除 `adapters/sysmon/` 与 `tests/test_sysmon_adapter.py`，将标准插件目录收敛为 8 款插件。
+  - 批次 E：更新全量离线测试、CI 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与交接文档，完成 8 插件目录构建、签名与隐私校验及生命周期验证。
+- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
+  - `python -X utf8 -m unittest discover -s tests -v`：27 项测试全部通过。
+  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 8 款签名包并执行 `scripts/verify_release.py`：28 项文件校验和、分离签名、包内清单与 59 项仓库源码隐私扫描全部通过。
+  - 文档相对链接校验与 `git diff --check`：通过。
+- **尚未验证的真机条件**：目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序；UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权。
+- **下一项具体工作**：在 Issue #7 PR 审阅后，单独创建分支与 PR 推进 M5 阶段前端开发。
 - **下一项具体工作**：等待用户真机部署与云盘账户授权后按 [部署与回退计划](DEPLOYMENT.md) 执行真机验收。
 
 ### PR #8 认证拒绝重复读取修复（2026-11-07）
@@ -146,3 +168,11 @@
 - 删除 `hub/server.py` 认证失败返回后的第二次读取，保留 `_require_auth()` 内发送拒绝响应前的读取。
 - 验证：`python -X utf8 -m unittest tests.test_m4_experience_and_delivery -v` 5 项通过；新增测试覆盖身份冲突、缺少会话、CSRF 错误，断言响应前及处理结束均只读一次。沙箱中 OpenSSL 启动失败，正常本地环境重跑通过；`git diff --check` 通过。
 - 下一项：同步基底修复至 PR #9，并修复设备管家同类重复读取问题。
+
+### PR #9 认证拒绝重复读取修复（2026-11-07）
+
+- 同步 PR #8 的基底修复，保留两个分支的交接记录。
+- 核实设备管家最新 P2 评审成立，删除 `adapters/devicemanager/runtime/server.py` 中认证失败返回后的第二次读取；保留拒绝响应前的读取。
+- 新增针对性回归测试，身份冲突、缺少会话、CSRF 错误三种场景在修复前均读取两次，修复后在响应前和处理结束均只读一次。
+- 验证：`python -X utf8 -m unittest tests.test_devicemanager_monitoring tests.test_m4_experience_and_delivery -v` 13 项通过；`git diff --check` 通过。Linux 代理组权限及签名目录端到端验证由 CI 执行。
+- 下一项：等待两项 PR 复审；真机验证仍未执行。

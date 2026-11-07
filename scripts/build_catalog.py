@@ -173,10 +173,11 @@ def build_plugin_bundle(
     }
 
 
-MINAS_PLUGIN_IDS = ["sysmon", "dockerctl", "pcbackup", "motrix"]
-MARKET_PLUGIN_IDS = ["devicemanager", "webdav", "qbittorrent", "115sync", "aliyundrivesync"]
-DEFAULT_PLUGIN_IDS = MINAS_PLUGIN_IDS
-ALL_PLUGIN_IDS = MINAS_PLUGIN_IDS + MARKET_PLUGIN_IDS
+LOCAL_PLUGIN_IDS = ["devicemanager"]
+MINAS_PLUGIN_IDS = ["dockerctl", "pcbackup", "motrix"]
+MARKET_PLUGIN_IDS = ["webdav", "qbittorrent", "115sync", "aliyundrivesync"]
+DEFAULT_PLUGIN_IDS = LOCAL_PLUGIN_IDS + MINAS_PLUGIN_IDS
+ALL_PLUGIN_IDS = DEFAULT_PLUGIN_IDS + MARKET_PLUGIN_IDS
 
 
 def build_catalog(
@@ -199,7 +200,10 @@ def build_catalog(
         expected_market_commit = lock_data["upstreams"]["plugin_market"]["commit"]
         verify_upstream_checkout(market_dir, expected_market_commit)
 
-    upstream_roots: dict[str, Path] = {"minas_plugin": minas_dir}
+    upstream_roots: dict[str, Path] = {
+        "local": adapters_root,
+        "minas_plugin": minas_dir,
+    }
     if market_dir is not None:
         upstream_roots["plugin_market"] = market_dir
 

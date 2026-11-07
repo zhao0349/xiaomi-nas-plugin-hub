@@ -1,0 +1,1291 @@
+"""Unit tests for the unified Device Manager monitoring backend, UPS monitor, and bundle lifecycle."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import hub.installer as installer_mod
+from hub.installer import HubError, HubInstaller
+from scripts.build_catalog import build_catalog
+from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
+
+
+def _load_dm_module():
+    spec = importlib.util.spec_from_file_location("devicemanager_server", SERVER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["devicemanager_server"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+dm = _load_dm_module()
+
+
+class FakeClock:
+    def __init__(self, boottime: float = 100.0, walltime: float = 1700000000.0) -> None:
+        self.boottime = boottime
+        self.walltime = walltime
+
+    def advance(self, sec: float) -> None:
+        self.boottime += sec
+        self.walltime += sec
+
+    def __call__(self) -> float:
+        return self.boottime
+
+    def wall(self) -> float:
+        return self.walltime
+
+
+class DeviceManagerMonitoringTest(unittest.TestCase):
+    def test_rejected_post_reads_request_body_once_before_response(self) -> None:
+        for reason, status in (("identity", 403), ("session", 401), ("csrf", 403)):
+            with self.subTest(reason=reason):
+                handler = object.__new__(dm.DeviceManagerRequestHandler)
+                handler.path = "/plugin/u10001/devicemanager/api/ups/policy"
+                handler.headers = {"Content-Length": "2"}
+                handler.rfile = Mock()
+                handler.rfile.read.return_value = b"{}"
+                handler._has_conflicting_client_identity = Mock(return_value=reason == "identity")
+                handler._verify_session = Mock(
+                    return_value={"csrf": "expected"} if reason == "csrf" else None
+                )
+                handler._send_json = Mock(
+                    side_effect=lambda *_: handler.rfile.read.assert_called_once_with(2)
+                )
+
+                handler.do_POST()
+
+                handler.rfile.read.assert_called_once_with(2)
+                self.assertEqual(handler._send_json.call_count, 1)
+                self.assertEqual(handler._send_json.call_args.args[0], status)
+
+    def test_counter_deltas_sensors_missing_values_and_history_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            sys_root = root / "sys"
+            state_dir = root / "state"
+            pool = root / "nas" / "pool0"
+            proc.mkdir(parents=True)
+            sys_root.mkdir(parents=True)
+            pool.mkdir(parents=True)
+
+            clock = FakeClock(boottime=500.0, walltime=1700000000.0)
+
+            # 1. Missing proc/sys files report None / "unavailable" (never fake 0%)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                proc_root=proc,
+                sys_root=sys_root,
+                pool_mount=root / "nonexistent-pool",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", "missing"),
+                statvfs_reader=lambda p: None,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-alpha",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            missing_snap = backend.sample_live_snapshot()
+            self.assertIsNone(missing_snap["cpu"]["percent"])
+            self.assertEqual(missing_snap["cpu"]["source"], "unavailable")
+            self.assertIsNone(missing_snap["memory"]["percent"])
+            self.assertEqual(missing_snap["memory"]["source"], "unavailable")
+            self.assertIsNone(missing_snap["storage"]["percent"])
+            self.assertEqual(missing_snap["storage"]["source"], "unavailable")
+            self.assertFalse(missing_snap["sensors"]["available"])
+            self.assertEqual(backend.get_history()["points"], [])
+
+            # 2. Populate synthetic proc/sys counters and sensors (including non-CPU max temp)
+            (proc / "loadavg").write_text("1.25 0.80 0.45 2/200 1001\n", encoding="utf-8")
+            (proc / "uptime").write_text("3661.8 7000.0\n", encoding="utf-8")
+            (proc / "meminfo").write_text(
+                "MemTotal:       8000000 kB\nMemFree:        2000000 kB\nMemAvailable:   6000000 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "stat").write_text("cpu  1000 0 500 8500 0 0 0 0 0 0\n", encoding="utf-8")
+
+            # eth0 (physical up), eth1 (physical down), docker0 (virtual up - must be excluded)
+            for iface, state in (("eth0", "up"), ("eth1", "down"), ("docker0", "up"), ("lo", "up")):
+                iface_dir = sys_root / "class" / "net" / iface
+                iface_dir.mkdir(parents=True)
+                (iface_dir / "operstate").write_text(f"{state}\n", encoding="utf-8")
+
+            (proc / "net").mkdir(parents=True)
+            (proc / "net" / "dev").write_text(
+                "Inter-|   Receive                                                |  Transmit\n"
+                " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+                "    lo: 999999       10    0    0    0     0          0         0   999999       10\n"
+                "docker0: 888888      10    0    0    0     0          0         0   888888       10\n"
+                "  eth0: 100000       10    0    0    0     0          0         0    50000       10\n"
+                "  eth1: 500000       10    0    0    0     0          0         0   500000       10\n",
+                encoding="utf-8",
+            )
+
+            # Physical disks sda and nvme0n1; sda1 partition must be excluded
+            for bname in ("sda", "sda1", "nvme0n1", "loop0"):
+                (sys_root / "block" / bname).mkdir(parents=True)
+
+            # Sector counts (512 bytes/sector): sda read 100, write 200; nvme0n1 read 300, write 400
+            (proc / "diskstats").write_text(
+                "   8       0 sda 10 0 100 5 20 0 200 5 0 5 10\n"
+                "   8       1 sda1 10 0 9999 5 20 0 9999 5 0 5 10\n"
+                " 259       0 nvme0n1 10 0 300 5 20 0 400 5 0 5 10\n"
+                "   7       0 loop0 10 0 5000 5 20 0 5000 5 0 5 10\n",
+                encoding="utf-8",
+            )
+
+            # hwmon0: CPU temp 48.0C + fan1 1450 RPM; hwmon1 (drivetemp): 56.5C (hottest is drive, NOT CPU!)
+            hw0 = sys_root / "class" / "hwmon" / "hwmon0"
+            hw0.mkdir(parents=True)
+            (hw0 / "name").write_text("coretemp\n", encoding="utf-8")
+            (hw0 / "temp1_label").write_text("Package id 0\n", encoding="utf-8")
+            (hw0 / "temp1_input").write_text("48000\n", encoding="utf-8")
+            (hw0 / "fan1_label").write_text("系统风扇\n", encoding="utf-8")
+            (hw0 / "fan1_input").write_text("1450\n", encoding="utf-8")
+
+            hw1 = sys_root / "class" / "hwmon" / "hwmon1"
+            hw1.mkdir(parents=True)
+            (hw1 / "name").write_text("drivetemp\n", encoding="utf-8")
+            (hw1 / "temp1_input").write_text("56500\n", encoding="utf-8")
+
+            backend.pool_mount = pool
+            backend.statvfs_reader = lambda p: (1000 * 1024 * 1024, 400 * 1024 * 1024)
+
+            # First baseline sample
+            backend.sample_live_snapshot()
+
+            # Advance 2 seconds and update counters:
+            # CPU: +200 total jiffies, +150 idle jiffies -> 25.0% busy
+            # eth0: +20000 rx -> 10000 B/s, +10000 tx -> 5000 B/s
+            # disks: sda +40 sectors read, +20 sectors write; nvme0n1 +60 read, +80 write
+            # total read delta = 100 sectors = 51200 B -> 25600 B/s; write delta = 100 sectors -> 25600 B/s
+            clock.advance(2.0)
+            (proc / "stat").write_text("cpu  1040 0 510 8650 0 0 0 0 0 0\n", encoding="utf-8")
+            (proc / "net" / "dev").write_text(
+                "Inter-|   Receive                                                |  Transmit\n"
+                " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+                "    lo: 1999999      10    0    0    0     0          0         0  1999999       10\n"
+                "docker0: 1888888     10    0    0    0     0          0         0  1888888       10\n"
+                "  eth0: 120000       10    0    0    0     0          0         0    60000       10\n"
+                "  eth1: 900000       10    0    0    0     0          0         0   900000       10\n",
+                encoding="utf-8",
+            )
+            (proc / "diskstats").write_text(
+                "   8       0 sda 10 0 140 5 20 0 220 5 0 5 10\n"
+                "   8       1 sda1 10 0 19999 5 20 0 19999 5 0 5 10\n"
+                " 259       0 nvme0n1 10 0 360 5 20 0 480 5 0 5 10\n",
+                encoding="utf-8",
+            )
+
+            snap = backend.sample_live_snapshot()
+            self.assertEqual(snap["cpu"]["percent"], 25.0)
+            self.assertEqual(snap["cpu"]["source"], "proc_stat")
+            self.assertEqual(snap["memory"]["percent"], 25.0)
+            self.assertEqual(snap["storage"]["percent"], 60.0)
+            self.assertEqual(snap["network"]["interfaces"], ["eth0"])
+            self.assertEqual(snap["network"]["rxBps"], 10000)
+            self.assertEqual(snap["network"]["txBps"], 5000)
+            self.assertEqual(snap["diskIo"]["devices"], ["nvme0n1", "sda"])
+            self.assertEqual(snap["diskIo"]["readBps"], 25600)
+            self.assertEqual(snap["diskIo"]["writeBps"], 25600)
+
+            # Highest sensor is drivetemp (硬盘1, 56.5°C), NOT falsely labeled CPU
+            self.assertTrue(snap["sensors"]["available"])
+            self.assertEqual(snap["sensors"]["summary"]["maxCelsius"], 56.5)
+            self.assertEqual(snap["sensors"]["summary"]["sensorLabel"], "硬盘1")
+            self.assertEqual(snap["sensors"]["summary"]["chip"], "drivetemp")
+            self.assertEqual(len(snap["sensors"]["fans"]), 1)
+            self.assertEqual(snap["sensors"]["fans"][0]["rpm"], 1450)
+
+            # Record history from the shared snapshot and reload in a new backend instance
+            backend.record_history_point(snap)
+            reloaded = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                proc_root=proc,
+                sys_root=sys_root,
+                pool_mount=pool,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-alpha",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            hist = reloaded.get_history()
+            self.assertEqual(len(hist["points"]), 1)
+            self.assertEqual(hist["points"][0]["cpuPercent"], 25.0)
+            self.assertEqual(hist["points"][0]["networkBps"], 15000)
+            self.assertEqual(hist["points"][0]["diskIoBps"], 51200)
+
+    def test_smart_standby_protection_and_docker_stats_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            recorded_cmds: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                if cmd[0] == "lsblk":
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "blockdevices": [
+                                    {
+                                        "name": "sda",
+                                        "type": "disk",
+                                        "size": 4000787030016,
+                                        "model": "WD40EFZX",
+                                        "serial": "WD-111",
+                                        "rota": True,
+                                    },
+                                    {
+                                        "name": "sdb",
+                                        "type": "disk",
+                                        "size": 4000787030016,
+                                        "model": "ST4000VN008",
+                                        "serial": "ST-222",
+                                        "rota": True,
+                                    },
+                                    {
+                                        "name": "sda1",
+                                        "type": "part",
+                                        "size": 1000000,
+                                    },
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        return (
+                            0,
+                            json.dumps(
+                                {
+                                    "model_name": "WDC WD40EFZX",
+                                    "serial_number": "WD-111",
+                                    "user_capacity": {"bytes": 4000787030016},
+                                    "temperature": {"current": 36},
+                                    "smart_status": {"passed": True},
+                                    "power_on_time": {"hours": 1280},
+                                    "rotation_rate": 5400,
+                                    "ata_smart_attributes": {
+                                        "table": [
+                                            {"id": 5, "raw": {"value": 0}},
+                                            {"id": 197, "raw": {"value": 0}},
+                                            {"id": 198, "raw": {"value": 0}},
+                                            {"id": 199, "raw": {"value": 2}},
+                                        ]
+                                    },
+                                }
+                            ),
+                            "",
+                        )
+                    if dev == "/dev/sdb":
+                        return (
+                            2,
+                            json.dumps(
+                                {
+                                    "power_mode": "STANDBY",
+                                    "smartctl": {
+                                        "messages": [{"string": "Device is in STANDBY mode, exit(2)"}]
+                                    },
+                                }
+                            ),
+                            "",
+                        )
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    lines = [
+                        json.dumps(
+                            {
+                                "ID": "c1",
+                                "Names": "miot_central",
+                                "Image": "xiaomi/miot:1.0",
+                                "State": "running",
+                                "Status": "Up 2 hours",
+                                "Ports": "",
+                                "RunningFor": "2 hours ago",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ID": "c2",
+                                "Names": "qbittorrent",
+                                "Image": "lscr.io/linuxserver/qbittorrent:latest",
+                                "State": "exited",
+                                "Status": "Exited (0) 5 minutes ago",
+                                "Ports": "",
+                                "RunningFor": "1 day ago",
+                            }
+                        ),
+                    ]
+                    return (0, "\n".join(lines), "")
+                if cmd[:2] == ["/data/docker/docker", "stats"]:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "Name": "miot_central",
+                                "CPUPerc": "3.20%",
+                                "MemPerc": "4.50%",
+                                "MemUsage": "120MiB / 8GiB",
+                                "NetIO": "1.2MB / 800kB",
+                                "BlockIO": "4MB / 0B",
+                                "PIDs": "18",
+                            }
+                        ),
+                        "",
+                    )
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    return (0, "24.0.7\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                proc_root=root / "proc",
+                sys_root=root / "sys",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-beta",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+
+            drives1 = backend.collect_drives()
+            self.assertTrue(drives1["available"])
+            self.assertEqual(len(drives1["items"]), 2)
+            # Verify `-n standby,0` was passed to smartctl
+            smart_calls = [c for c in recorded_cmds if "smartctl" in c[0]]
+            self.assertEqual(len(smart_calls), 2)
+            for call in smart_calls:
+                self.assertIn("-n", call)
+                self.assertIn("standby,0", call)
+
+            sda, sdb = drives1["items"]
+            self.assertFalse(sda["standby"])
+            self.assertTrue(sda["smartPassed"])
+            self.assertEqual(sda["crcErrors"], 2)
+            self.assertTrue(sdb["standby"])
+            self.assertIsNone(sdb["smartPassed"])
+            self.assertIsNone(sdb["powerOnHours"])
+
+            # Within 300s TTL, cached drives are returned without invoking smartctl again
+            clock.advance(120.0)
+            backend.collect_drives()
+            self.assertEqual(len([c for c in recorded_cmds if "smartctl" in c[0]]), 2)
+
+            # Docker merges stats only for running containers; exited container stats is None
+            docker_info = backend.collect_docker()
+            self.assertTrue(docker_info["available"])
+            self.assertEqual(docker_info["counts"], {"total": 2, "running": 1, "exited": 1, "other": 0})
+            c_run = next(c for c in docker_info["containers"] if c["name"] == "miot_central")
+            c_exit = next(c for c in docker_info["containers"] if c["name"] == "qbittorrent")
+            self.assertTrue(c_run["system"])
+            self.assertEqual(c_run["stats"]["cpuPercent"], "3.20%")
+            self.assertFalse(c_exit["system"])
+            self.assertIsNone(c_exit["stats"])
+
+    def test_ups_policy_default_off_300s_threshold_recovery_unknown_and_boot_id_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            clock = FakeClock(boottime=100.0, walltime=1700000000.0)
+            uci_state: dict[str, str | None] = {"state": "UPS", "health": "HEALTH"}
+            current_boot = ["boot-1"]
+            shutdown_calls: list[float] = []
+            fail_shutdown = [False]
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                if cmd[:3] == ["uci", "-q", "get"]:
+                    key = cmd[3]
+                    if key == "system.ups.state":
+                        val = uci_state["state"]
+                        return (0, f"{val}\n", "") if val is not None else (1, "", "not found")
+                    if key == "system.ups.health":
+                        val = uci_state["health"]
+                        return (0, f"{val}\n", "") if val is not None else (1, "", "not found")
+                return (1, "", "")
+
+            def fake_shutdown() -> None:
+                shutdown_calls.append(clock.boottime)
+                if fail_shutdown[0]:
+                    raise RuntimeError("simulated poweroff failure")
+
+            ups = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: current_boot[0],
+                shutdown_executor=fake_shutdown,
+            )
+
+            # 1. Default policy is OFF on fresh install; 500s on UPS must NOT trigger shutdown
+            snap0 = ups.tick()
+            self.assertFalse(snap0["policyEnabled"])
+            self.assertEqual(snap0["state"], "UPS")
+            self.assertFalse(snap0["timer"]["active"])
+            clock.advance(500.0)
+            ups.tick()
+            self.assertEqual(shutdown_calls, [])
+
+            # 2. Enable policy -> starts fresh countdown from enable/tick time (not retroactive!)
+            ups.set_policy(True)
+            snap1 = ups.tick()
+            self.assertTrue(snap1["policyEnabled"])
+            self.assertTrue(snap1["timer"]["active"])
+            self.assertEqual(snap1["timer"]["elapsedSec"], 0)
+            self.assertEqual(snap1["timer"]["remainingSec"], 300)
+
+            # Advance 180s on same boot and simulate service restart (new UpsMonitor instance, same boot_id)
+            clock.advance(180.0)
+            ups_restarted_same_boot = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: current_boot[0],
+                shutdown_executor=fake_shutdown,
+            )
+            snap_same_boot = ups_restarted_same_boot.tick()
+            self.assertTrue(snap_same_boot["timer"]["active"])
+            self.assertEqual(snap_same_boot["timer"]["elapsedSec"], 180)
+            self.assertEqual(snap_same_boot["timer"]["remainingSec"], 120)
+
+            # 3. Unknown / failed UCI reading or ADAPTER recovery resets timer
+            uci_state["state"] = None
+            snap_unknown = ups_restarted_same_boot.tick()
+            self.assertFalse(snap_unknown["timer"]["active"])
+            self.assertFalse((state_dir / "ups-timer.json").exists())
+
+            uci_state["state"] = "UPS"
+            ups_restarted_same_boot.tick()
+            clock.advance(100.0)
+            uci_state["state"] = "ADAPTER"
+            snap_adapter = ups_restarted_same_boot.tick()
+            self.assertFalse(snap_adapter["timer"]["active"])
+
+            # 4. Cross-boot restart ignores previous boot's timer file
+            uci_state["state"] = "UPS"
+            ups_restarted_same_boot.tick()
+            clock.advance(200.0)
+            ups_restarted_same_boot.tick()
+            self.assertTrue((state_dir / "ups-timer.json").exists())
+
+            current_boot[0] = "boot-2"
+            clock.boottime = 50.0
+            ups_new_boot = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: current_boot[0],
+                shutdown_executor=fake_shutdown,
+            )
+            snap_new_boot = ups_new_boot.tick()
+            self.assertEqual(snap_new_boot["timer"]["elapsedSec"], 0)
+            self.assertEqual(shutdown_calls, [])
+
+            # 5. Continuous 300s triggers shutdown, and failed shutdown throttles retry for 30s
+            fail_shutdown[0] = True
+            clock.advance(299.0)
+            ups_new_boot.tick()
+            self.assertEqual(shutdown_calls, [])
+
+            clock.advance(1.0)
+            ups_new_boot.tick()
+            self.assertEqual(len(shutdown_calls), 1)
+
+            # 15s later: throttled (no new call)
+            clock.advance(15.0)
+            ups_new_boot.tick()
+            self.assertEqual(len(shutdown_calls), 1)
+
+            # +15s (total 30s since last attempt): retries shutdown
+            fail_shutdown[0] = False
+            clock.advance(15.0)
+            ups_new_boot.tick()
+            self.assertEqual(len(shutdown_calls), 2)
+
+            # 6. Secondary confirmation returning ADAPTER or None at t=300 resets timer and prevents premature shutdown at t=330
+            for confirm_recovery_state in ("ADAPTER", None):
+                shutdown_calls.clear()
+                state_seq = ["UPS", "UPS", confirm_recovery_state, "UPS"]
+
+                def seq_runner(
+                    cmd: list[str],
+                    timeout: float = 5.0,
+                    _seq: list[str | None] = state_seq,
+                ) -> tuple[int, str, str]:
+                    if cmd == ["uci", "-q", "get", "system.ups.state"]:
+                        val = _seq.pop(0) if _seq else "UPS"
+                        if val is None:
+                            return (1, "", "uci: Entry not found")
+                        return (0, f"{val}\n", "")
+                    if cmd == ["uci", "-q", "get", "system.ups.health"]:
+                        return (0, "GOOD\n", "")
+                    return (1, "", "")
+
+                clock_sec = FakeClock(boottime=1000.0)
+                ups_confirm = dm.UpsMonitor(
+                    state_dir=Path(tmp) / f"state-confirm-{confirm_recovery_state}",
+                    cmd_runner=seq_runner,
+                    clock=clock_sec,
+                    wall_clock=clock_sec.wall,
+                    boot_id_reader=lambda: "boot-confirm",
+                    shutdown_executor=fake_shutdown,
+                )
+                ups_confirm.set_policy(True)
+
+                # t=0: initial UPS tick starts timer
+                snap0 = ups_confirm.tick()
+                self.assertTrue(snap0["timer"]["active"])
+                self.assertEqual(snap0["timer"]["elapsedSec"], 0)
+                self.assertTrue((ups_confirm.state_dir / "ups-timer.json").is_file())
+
+                # t=300: first read is UPS, secondary confirmation read is ADAPTER or None -> resets timer!
+                clock_sec.advance(300.0)
+                snap300 = ups_confirm.tick()
+                self.assertEqual(shutdown_calls, [])
+                self.assertFalse(snap300["timer"]["active"])
+                self.assertEqual(snap300["timer"]["elapsedSec"], 0)
+                self.assertEqual(snap300["state"], confirm_recovery_state)
+                self.assertFalse(ups_confirm.snapshot()["timer"]["active"])
+                self.assertFalse((ups_confirm.state_dir / "ups-timer.json").exists())
+
+                # t=330: new UPS outage starts fresh at elapsedSec=0 and does NOT shut down
+                clock_sec.advance(30.0)
+                snap330 = ups_confirm.tick()
+                self.assertEqual(shutdown_calls, [])
+                self.assertTrue(snap330["timer"]["active"])
+                self.assertEqual(snap330["timer"]["elapsedSec"], 0)
+
+    def test_http_plugin_routes_auth_csrf_and_ui_contracts(self) -> None:
+        import http.client
+        import re
+        import socket
+        import stat
+        import threading
+        from urllib.error import HTTPError
+        from urllib.request import HTTPHandler, Request, build_opener, urlopen
+
+        class _UnixHTTPConnection(http.client.HTTPConnection):
+            def __init__(self, sock_path: Path, host: str = "localhost", timeout: float = 5.0) -> None:
+                super().__init__(host, timeout=timeout)
+                self._sock_path = sock_path
+
+            def connect(self) -> None:
+                af_unix = getattr(socket, "AF_UNIX")
+                sock = socket.socket(af_unix, socket.SOCK_STREAM)
+                sock.settimeout(self.timeout)
+                sock.connect(str(self._sock_path))
+                self.sock = sock
+
+        class _UnixHTTPHandler(HTTPHandler):
+            def __init__(self, sock_path: Path) -> None:
+                super().__init__()
+                self._sock_path = sock_path
+
+            def http_open(self, req: Request):
+                return self.do_open(
+                    lambda host, timeout=5.0, **kwargs: _UnixHTTPConnection(
+                        self._sock_path, host=host, timeout=timeout
+                    ),
+                    req,
+                )
+
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        nginx_conf = (REPO_ROOT / "adapters" / "devicemanager" / "xiaomi-device-manager.conf").read_text(
+            encoding="utf-8"
+        )
+        service_unit = (
+            REPO_ROOT / "adapters" / "devicemanager" / "xiaomi-device-manager.service"
+        ).read_text(encoding="utf-8")
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+
+        # Verify UI, systemd, and Nginx contracts
+        self.assertIn("visibilitychange", app_js)
+        self.assertIn("document.hidden", app_js)
+        self.assertIn(r"(\/plugin\/[^\/]+\/[^\/]+)", app_js)
+        self.assertIn("@media (max-width: 768px)", styles_css)
+        self.assertIn("@media (max-width: 480px)", styles_css)
+        self.assertNotIn("Group=www-data", service_unit)
+        self.assertIn("RuntimeDirectoryMode=0750", service_unit)
+        self.assertIn("UMask=0077", service_unit)
+        self.assertIn("Environment=SOCKET_GROUP=www-data", service_unit)
+        self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
+        self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
+        self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                proc_root=root / "proc",
+                sys_root=root / "sys",
+                pool_mount=root / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"),
+                statvfs_reader=lambda p: None,
+                boot_id_reader=lambda: "boot-http",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            backend.sample_live_snapshot()
+
+            # 0. Verify raw TCP listener only serves anonymous /healthz and blocks unauthenticated or forged-header session requests
+            tcp_health_srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+            )
+            tcp_port = tcp_health_srv.server_address[1]
+            tcp_base = f"http://127.0.0.1:{tcp_port}/plugin/u10001/devicemanager"
+            tcp_thread = threading.Thread(target=tcp_health_srv.serve_forever, daemon=True)
+            tcp_thread.start()
+            try:
+                with urlopen(f"{tcp_base}/healthz", timeout=5) as resp_tcp_h:
+                    self.assertEqual(resp_tcp_h.status, 200)
+                for local_headers in (
+                    {},
+                    {"X-Real-IP": "127.0.0.1"},
+                    {"X-Real-IP": "::1"},
+                ):
+                    with self.assertRaises(HTTPError) as ctx_tcp_401:
+                        urlopen(
+                            Request(f"{tcp_base}/index.html", headers=local_headers),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_tcp_401.exception.code, 401)
+                    ctx_tcp_401.exception.close()
+                with self.assertRaises(HTTPError) as ctx_tcp_forged:
+                    urlopen(
+                        Request(
+                            f"{tcp_base}/index.html",
+                            headers={
+                                "X-Real-IP": "127.0.0.1",
+                                "X-Xiaomi-Client-Verify": "SUCCESS",
+                                "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                            },
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_tcp_forged.exception.code, 403)
+                ctx_tcp_forged.exception.close()
+            finally:
+                tcp_health_srv.shutdown()
+                tcp_health_srv.server_close()
+
+            # Start production management entry (permission-isolated Unix socket where AF_UNIX is supported)
+            if hasattr(socket, "AF_UNIX"):
+                import os
+
+                shared_run = root / "run"
+                shared_run.mkdir(parents=True, exist_ok=True)
+                os.chmod(shared_run, 0o755)
+                sock_path = shared_run / "xiaomi-device-manager" / "http.sock"
+                worker_gid = os.getegid()
+                server = dm.DeviceManagerUnixHTTPServer(
+                    sock_path,
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    dev=False,
+                    socket_group=worker_gid,
+                )
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o660)
+                self.assertEqual(sock_path.stat().st_gid, worker_gid)
+                host_base = "http://localhost"
+                opener = build_opener(_UnixHTTPHandler(sock_path))
+                open_url = opener.open
+            else:
+                server = dm.DeviceManagerHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    dev=False,
+                    trusted_proxy=True,
+                )
+                port = server.server_address[1]
+                host_base = f"http://127.0.0.1:{port}"
+                open_url = urlopen
+
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"{host_base}/plugin/u10001/devicemanager"
+
+                # 1. /healthz works without session on production entry and does not leak status metrics
+                with open_url(f"{base}/healthz", timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["ok"])
+                    self.assertNotIn("cpu", health)
+
+                # 2. Unauthenticated API calls and index requests without client certificate identity (even with loopback X-Real-IP) are rejected with 401
+                for ep in ("/api/live", "/api/details"):
+                    with self.assertRaises(HTTPError) as ctx:
+                        open_url(f"{base}{ep}", timeout=5)
+                    self.assertEqual(ctx.exception.code, 401)
+                    ctx.exception.close()
+
+                for unauth_headers in (
+                    {},
+                    {"X-Real-IP": "127.0.0.1"},
+                    {"X-Real-IP": "::1"},
+                    {"X-Real-IP": "192.168.31.88"},
+                ):
+                    untrusted_req = Request(
+                        f"{base}/index.html",
+                        headers=unauth_headers,
+                    )
+                    with self.assertRaises(HTTPError) as ctx:
+                        open_url(untrusted_req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 401)
+                    ctx.exception.close()
+
+                # Valid client certificate for another user, missing DN, non-admin role, or other user URL prefix is rejected with 403
+                for bad_url, bad_headers in (
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=another-user",
+                        },
+                    ),
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10002.phone",
+                        },
+                    ),
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                        },
+                    ),
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client,OU=guest",
+                        },
+                    ),
+                    (
+                        f"{host_base}/plugin/u10002/devicemanager/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        },
+                    ),
+                ):
+                    with self.assertRaises(HTTPError) as ctx_forbid:
+                        open_url(Request(bad_url, headers=bad_headers), timeout=5)
+                    self.assertEqual(ctx_forbid.exception.code, 403)
+                    ctx_forbid.exception.close()
+
+                # 3. Trusted Xiaomi admin client opening index.html receives session + CSRF tokens
+                trusted_req = Request(
+                    f"{base}/index.html",
+                    headers={
+                        "X-Real-IP": "192.168.31.88",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    },
+                )
+                with open_url(trusted_req, timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                    set_cookie = resp.headers.get("Set-Cookie", "")
+                self.assertIn("xiaomi_devicemanager_session=", set_cookie)
+                self.assertIn("Path=/plugin/u10001/devicemanager/", set_cookie)
+
+                csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
+                sess_match = re.search(r'<meta name="session-token" content="([^"]+)"', html)
+                self.assertIsNotNone(csrf_match)
+                self.assertIsNotNone(sess_match)
+                csrf_token = csrf_match.group(1)
+                sess_token = sess_match.group(1)
+
+                # 4. Authenticated GET /api/live and /api/details via plugin path return JSON
+                for ep, expected_key in (("/api/live", "cpu"), ("/api/details", "drives")):
+                    req = Request(
+                        f"{base}{ep}",
+                        headers={"X-DeviceManager-Session": sess_token},
+                    )
+                    with open_url(req, timeout=5) as resp:
+                        self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(payload["ok"])
+                        self.assertIn(expected_key, payload)
+
+                # Legacy /api/info is not kept (returns 404)
+                with self.assertRaises(HTTPError) as ctx:
+                    open_url(
+                        Request(
+                            f"{base}/api/info",
+                            headers={"X-DeviceManager-Session": sess_token},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                # 5. POST /api/ups/policy requires valid CSRF token
+                bad_csrf_req = Request(
+                    f"{base}/api/ups/policy",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DeviceManager-Session": sess_token,
+                        "X-CSRF-Token": "invalid",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    open_url(bad_csrf_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+
+                good_csrf_req = Request(
+                    f"{base}/api/ups/policy",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DeviceManager-Session": sess_token,
+                        "X-CSRF-Token": csrf_token,
+                    },
+                    method="POST",
+                )
+                with open_url(good_csrf_req, timeout=5) as resp:
+                    res_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(res_data["ok"])
+                    self.assertTrue(res_data["ups"]["policyEnabled"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access(
+        self,
+    ) -> None:
+        import os
+        import socket
+        import stat
+        import threading
+        from typing import Any
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            os.chmod(work, 0o755)
+            shared_run = work / "run"
+            shared_run.mkdir(parents=True, exist_ok=True)
+            os.chmod(shared_run, 0o755)
+
+            # 1. Existing shared parent directory permissions are never modified
+            real_chmod = os.chmod
+            chmod_targets: list[Path] = []
+
+            def _record_chmod(target: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+                chmod_targets.append(Path(target))
+                real_chmod(target, mode, *args, **kwargs)
+
+            with patch.object(dm.os, "chmod", side_effect=_record_chmod):
+                dm.prepare_unix_socket_path(shared_run / "plugin.sock")
+            self.assertNotIn(shared_run, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+
+            chmod_targets.clear()
+            nested_sock = shared_run / "new-dm-dir" / "http.sock"
+            with patch.object(dm.os, "chmod", side_effect=_record_chmod):
+                dm.prepare_unix_socket_path(nested_sock)
+            self.assertNotIn(shared_run, chmod_targets)
+            self.assertIn(nested_sock.parent, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(nested_sock.parent.stat().st_mode), 0o750)
+
+            # 2. Regular files and directories at socket_path raise FileExistsError and are preserved
+            regular_file = shared_run / "important.conf"
+            regular_file.write_text("do-not-delete\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                dm.prepare_unix_socket_path(regular_file)
+            self.assertTrue(regular_file.is_file())
+            self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+            existing_dir = shared_run / "sub-dir"
+            existing_dir.mkdir()
+            with self.assertRaises(FileExistsError):
+                dm.prepare_unix_socket_path(existing_dir)
+            self.assertTrue(existing_dir.is_dir())
+
+            if hasattr(socket, "AF_UNIX"):
+                ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+                state_dir = work / "state"
+                backend = dm.DeviceMonitorBackend(
+                    state_dir=state_dir,
+                    proc_root=work / "proc",
+                    sys_root=work / "sys",
+                    pool_mount=work / "pool0",
+                    cmd_runner=lambda cmd, timeout=5.0: (
+                        (0, "UPS\n", "")
+                        if cmd == ["uci", "-q", "get", "system.ups.state"]
+                        else (1, "", "offline")
+                    ),
+                    statvfs_reader=lambda p: None,
+                    boot_id_reader=lambda: "boot-sock",
+                    shutdown_executor=lambda: self.fail("must not poweroff"),
+                )
+                backend.ups.set_policy(True)
+                backend.ups.tick()
+                backend.record_history_point()
+
+                # Confirm DeviceManagerUnixHTTPServer also preserves regular_file on init failure
+                with self.assertRaises(FileExistsError):
+                    dm.DeviceManagerUnixHTTPServer(
+                        regular_file,
+                        backend=backend,
+                        ui_dir=ui_dir,
+                    )
+                self.assertTrue(regular_file.is_file())
+                self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+                # Stale S_ISSOCK socket is cleaned up and rebound cleanly
+                stale_sock_path = shared_run / "new-dm-dir" / "stale.sock"
+                stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    stale_sock.bind(str(stale_sock_path))
+                finally:
+                    stale_sock.close()
+                self.assertTrue(stat.S_ISSOCK(os.lstat(stale_sock_path).st_mode))
+
+                import grp
+
+                target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
+                expected_gid = dm.resolve_socket_gid(target_group)
+                dm.prepare_unix_socket_path(stale_sock_path, socket_group=target_group)
+                self.assertFalse(stale_sock_path.exists())
+
+                proxy_sock_path = shared_run / "dm-proxy" / "http.sock"
+                srv = dm.DeviceManagerUnixHTTPServer(
+                    proxy_sock_path,
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    dev=False,
+                    socket_group=target_group,
+                )
+                thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(proxy_sock_path.parent.stat().st_mode), 0o750)
+                    self.assertEqual(stat.S_IMODE(proxy_sock_path.stat().st_mode), 0o660)
+                    self.assertEqual(proxy_sock_path.parent.stat().st_gid, expected_gid)
+                    self.assertEqual(proxy_sock_path.stat().st_gid, expected_gid)
+
+                    # Verify state_dir is 0700 and state files (config.json, ups-timer.json, history.json, session.key) are 0600
+                    self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+                    for state_name in ("config.json", "ups-timer.json", "history.json", "session.key"):
+                        sf = state_dir / state_name
+                        self.assertTrue(sf.is_file(), state_name)
+                        self.assertEqual(stat.S_IMODE(sf.stat().st_mode), 0o600)
+
+                    probe_code = (
+                        "import http.client, socket, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "s.settimeout(5)\n"
+                        "s.connect(sys.argv[1])\n"
+                        "c = http.client.HTTPConnection('localhost', timeout=5)\n"
+                        "c.sock = s\n"
+                        "c.request('GET', '/plugin/u10001/devicemanager/index.html', headers={\n"
+                        "    'X-Xiaomi-Client-Verify': 'SUCCESS',\n"
+                        "    'X-Xiaomi-Client-DN': 'CN=nas.10001.client'\n"
+                        "})\n"
+                        "r = c.getresponse()\n"
+                        "print(r.status)\n"
+                    )
+                    run_kwargs: dict[str, Any] = {}
+                    if os.geteuid() == 0:
+                        run_kwargs = {
+                            "user": "www-data",
+                            "group": "www-data",
+                            "extra_groups": [],
+                        }
+                    worker_proc = subprocess.run(
+                        [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        **run_kwargs,
+                    )
+                    self.assertEqual(worker_proc.stdout.strip(), "200")
+
+                    if os.geteuid() == 0:
+                        import pwd
+
+                        # Verify www-data proxy group cannot modify, delete, or replace persistent state files
+                        for state_name in ("config.json", "ups-timer.json", "history.json", "session.key"):
+                            sf = state_dir / state_name
+                            tamper_proc = subprocess.run(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    "import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.unlink() if sys.argv[2] == 'unlink' else p.write_text('tamper')",
+                                    str(sf),
+                                    "unlink",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                user="www-data",
+                                group="www-data",
+                                extra_groups=[],
+                            )
+                            self.assertNotEqual(tamper_proc.returncode, 0)
+                            self.assertIn("PermissionError", tamper_proc.stderr)
+                            self.assertTrue(sf.is_file())
+
+                        replace_proc = subprocess.run(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import pathlib, sys; (pathlib.Path(sys.argv[1]) / 'config.json').write_text('tamper')",
+                                str(state_dir),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            user="www-data",
+                            group="www-data",
+                            extra_groups=[],
+                        )
+                        self.assertNotEqual(replace_proc.returncode, 0)
+                        self.assertIn("PermissionError", replace_proc.stderr)
+
+                        nobody_pw = pwd.getpwnam("nobody")
+                        unpriv_proc = subprocess.run(
+                            [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            user=nobody_pw.pw_uid,
+                            group=nobody_pw.pw_gid,
+                            extra_groups=[],
+                        )
+                        self.assertNotEqual(unpriv_proc.returncode, 0)
+                        self.assertIn("PermissionError", unpriv_proc.stderr)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_build_catalog_rejects_unverified_checkout_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            with self.assertRaises(RuntimeError):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=work / "catalog",
+                    signing_key=work / "keys" / "signing.pem",
+                    create_key=True,
+                    allow_unverified_source=False,
+                )
+
+    def test_devicemanager_lifecycle_upgrade_state_preservation_and_boot_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_info = build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            pkg = build_info["catalog"]["packages"][0]
+            self.assertEqual(pkg["id"], "devicemanager")
+            self.assertEqual(pkg["version"], "1.0.0-hub.1")
+            self.assertEqual(pkg["pluginId"], 11001)
+            self.assertEqual(pkg["port"], 18080)
+
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}},
+                        "xunlei": {"status": "running", "info": {"plugin": "xunlei", "id": 2, "port": "9200"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            pub_key = catalog_dir / "repository-public.pem"
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            res = installer.install("devicemanager")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["version"], "1.0.0-hub.1")
+
+            systemd_unit = (nas_root / "etc/systemd/system/xiaomi-device-manager.service").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(
+                "Environment=STATE_DIR=/data/plugin/xiaomi-device-manager/state",
+                systemd_unit,
+            )
+            nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-device-manager.conf").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("location ~ ^/plugin/u?10001/devicemanager/ {", nginx_conf)
+            self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
+            self.assertIn("proxy_set_header X-Xiaomi-Client-Verify $ssl_client_verify;", nginx_conf)
+
+            # Seed persistent state outside releases/ and verify upgrade preserves state/
+            state_dir = nas_root / "data/plugin/xiaomi-device-manager/state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            history_file = state_dir / "history.json"
+            config_file = state_dir / "config.json"
+            ups_timer_file = state_dir / "ups-timer.json"
+            history_file.write_text(json.dumps({"points": [{"ts": 1700000000, "cpu": 18.5}]}), encoding="utf-8")
+            config_file.write_text(json.dumps({"upsAutoShutdown": True, "upsThresholdSeconds": 300}), encoding="utf-8")
+            ups_timer_file.write_text(
+                json.dumps({"bootId": "boot-1", "startedBoottime": 120.0, "lastSeenBoottime": 180.0}),
+                encoding="utf-8",
+            )
+
+            # Build upgraded catalog (1.0.1-hub.1) and upgrade via deployed CLI
+            upgraded_adapters = work / "adapters-v2"
+            shutil.copytree(REPO_ROOT / "adapters" / "devicemanager", upgraded_adapters / "devicemanager")
+            spec_v2_path = upgraded_adapters / "devicemanager" / "spec.json"
+            spec_v2 = json.loads(spec_v2_path.read_text(encoding="utf-8"))
+            spec_v2["version"] = "1.0.1-hub.1"
+            spec_v2["registry"]["version"] = "1.0.1-hub.1"
+            spec_v2["registry"]["icon"] = "/icon/devicemanager.png?v=1.0.1-hub.1"
+            spec_v2_path.write_text(json.dumps(spec_v2, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=False,
+                allow_unverified_source=True,
+                adapters_root=upgraded_adapters,
+                plugin_ids=["devicemanager"],
+            )
+
+            deployed_hub_cwd = nas_root / "data/plugin/plugin-hub/current"
+            upgrade_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "hub.cli",
+                    "--catalog-dir",
+                    str(catalog_dir),
+                    "--public-key",
+                    str(pub_key),
+                    "--user-id",
+                    "u10001",
+                    "--root",
+                    str(nas_root),
+                    "--no-system",
+                    "install",
+                    "devicemanager",
+                ],
+                cwd=deployed_hub_cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            upgrade_res = json.loads(upgrade_proc.stdout.strip())
+            self.assertTrue(upgrade_res["ok"])
+            self.assertEqual(upgrade_res["version"], "1.0.1-hub.1")
+            self.assertEqual(
+                json.loads(history_file.read_text(encoding="utf-8"))["points"][0]["cpu"],
+                18.5,
+            )
+            self.assertTrue(json.loads(config_file.read_text(encoding="utf-8"))["upsAutoShutdown"])
+            self.assertEqual(
+                json.loads(ups_timer_file.read_text(encoding="utf-8"))["bootId"],
+                "boot-1",
+            )
+
+            # Simulate NAS reboot: wipe volatile /home and /data/plugin/www, reset u10001.list
+            shutil.rmtree(nas_root / "home/u10001/plugin")
+            shutil.rmtree(nas_root / "data/plugin/www/u10001")
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            restore_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "hub.cli",
+                    "--catalog-dir",
+                    str(catalog_dir),
+                    "--public-key",
+                    str(pub_key),
+                    "--user-id",
+                    "u10001",
+                    "--root",
+                    str(nas_root),
+                    "--no-system",
+                    "restore",
+                ],
+                cwd=deployed_hub_cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            restore_res = json.loads(restore_proc.stdout.strip())
+            self.assertEqual(restore_res["restored"], ["devicemanager"])
+            self.assertTrue((nas_root / "home/u10001/plugin/devicemanager/src/ui/index.html").is_file())
+            restored_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(restored_reg["devicemanager"]["info"]["version"], "1.0.1-hub.1")
+
+            # Uninstall devicemanager: does not resurrect on reboot and preserves state/
+            installer.uninstall("devicemanager")
+            self.assertEqual(installer.restore_managed()["restored"], [])
+            self.assertNotIn("devicemanager", json.loads(reg_path.read_text(encoding="utf-8")))
+            self.assertTrue(history_file.is_file())
+            self.assertTrue(config_file.is_file())
+            self.assertTrue(ups_timer_file.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

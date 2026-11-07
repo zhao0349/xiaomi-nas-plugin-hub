@@ -130,7 +130,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 root=nas_root,
                 execute_system=False,
             )
-            installer.install("sysmon")
+            installer.install("devicemanager")
             installer.install("dockerctl")
             installer.install("pcbackup")
 
@@ -168,8 +168,8 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
             by_id = {pkg["id"]: pkg for pkg in status["packages"]}
             self.assertEqual(set(by_id.keys()), set(ALL_PLUGIN_IDS))
-            self.assertEqual(by_id["sysmon"]["status"], "installed")
-            self.assertEqual(by_id["sysmon"]["entryUrl"], "/plugin/10001/sysmon/")
+            self.assertEqual(by_id["devicemanager"]["status"], "installed")
+            self.assertEqual(by_id["devicemanager"]["entryUrl"], "/plugin/10001/devicemanager/")
             self.assertEqual(by_id["dockerctl"]["status"], "update_available")
             self.assertEqual(by_id["dockerctl"]["installedVersion"], "0.9.0-hub.1")
             self.assertEqual(by_id["pcbackup"]["status"], "rollback_available")
@@ -208,7 +208,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 signing_key=key_file,
                 create_key=True,
                 allow_unverified_source=True,
-                plugin_ids=["sysmon"],
+                plugin_ids=["devicemanager"],
             )
 
             nas_root = work / "nas-root"
@@ -408,7 +408,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 # 4. POST /api/install without CSRF token is rejected with 403
                 bad_post = urllib.request.Request(
                     f"{base_url}/api/install",
-                    data=json.dumps({"id": "sysmon"}).encode("utf-8"),
+                    data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
                     headers={
                         "Content-Type": "application/json",
                         "X-Hub-Session": session_token,
@@ -420,10 +420,10 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 self.assertEqual(ctx403.exception.code, 403)
                 ctx403.exception.close()
 
-                # 5. POST /api/install with valid session + CSRF installs sysmon
+                # 5. POST /api/install with valid session + CSRF installs devicemanager
                 good_post = urllib.request.Request(
                     f"{base_url}/api/install",
-                    data=json.dumps({"id": "sysmon"}).encode("utf-8"),
+                    data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
                     headers={
                         "Content-Type": "application/json",
                         "X-Hub-Session": session_token,
@@ -458,7 +458,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
     ) -> None:
         uninst_post = urllib.request.Request(
             f"{base_url}/api/uninstall",
-            data=json.dumps({"id": "sysmon"}).encode("utf-8"),
+            data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "X-Hub-Session": session_token,
@@ -529,7 +529,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     signing_key=key_file,
                     create_key=True,
                     allow_unverified_source=True,
-                    plugin_ids=["sysmon", "motrix"],
+                    plugin_ids=["devicemanager", "motrix"],
                 )
                 nas_root = work / "nas-root"
                 installer = HubInstaller(
@@ -621,7 +621,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                             "group": "www-data",
                             "extra_groups": [],
                         }
-                    for pkg_to_install in ("sysmon", "motrix"):
+                    for pkg_to_install in ("devicemanager", "motrix"):
                         worker_proc = subprocess.run(
                             [sys.executable, "-c", probe_code, str(proxy_sock_path), pkg_to_install],
                             capture_output=True,
@@ -631,9 +631,9 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                         )
                         self.assertEqual(worker_proc.stdout.strip(), "200")
 
-                    installed_unit = nas_root / "etc/systemd/system/xiaomi-sysmon.service"
+                    installed_unit = nas_root / "etc/systemd/system/xiaomi-device-manager.service"
                     motrix_unit = nas_root / "etc/systemd/system/motrix-web-proxy.service"
-                    installed_state = nas_root / "data/plugin/plugin-hub/state/sysmon.json"
+                    installed_state = nas_root / "data/plugin/plugin-hub/state/devicemanager.json"
                     ws_ticket_file = nas_root / "data/backup/plugins/motrix/ws-ticket"
                     operator_token_file = nas_root / "data/motrix-server/data/operator-token"
                     motrix_nginx = nas_root / "etc/nginx/conf.d/luci/xiaomi-motrix.conf"
@@ -781,7 +781,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
                         nobody_pw = pwd.getpwnam("nobody")
                         unpriv_proc = subprocess.run(
-                            [sys.executable, "-c", probe_code, str(proxy_sock_path), "sysmon"],
+                            [sys.executable, "-c", probe_code, str(proxy_sock_path), "devicemanager"],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -813,11 +813,11 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
             report = verify_release_catalog(catalog_dir=catalog_dir, repo_root=None)
             self.assertTrue(report["ok"])
-            self.assertEqual(report["packageCount"], 9)
+            self.assertEqual(report["packageCount"], 8)
             self.assertTrue((catalog_dir / "verification.json").is_file())
 
             # Tamper with an icon file and confirm verify_release_catalog rejects it
-            icon_file = catalog_dir / "icons" / "sysmon.png"
+            icon_file = catalog_dir / "icons" / "devicemanager.png"
             orig_bytes = icon_file.read_bytes()
             icon_file.write_bytes(orig_bytes + b"tampered")
             with self.assertRaises(VerificationError) as ctx_tamper:

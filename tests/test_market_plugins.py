@@ -1,4 +1,4 @@
-"""Offline verification for M3b market plugins (devicemanager, webdav, qbittorrent, 115sync, aliyundrivesync)."""
+"""Offline verification for M3b market plugins and 8-plugin full catalog coexistence."""
 
 from __future__ import annotations
 
@@ -24,23 +24,6 @@ from tests.test_motrix_adapter import _create_fake_minas_checkout
 
 def _create_fake_market_checkout(base: Path) -> Path:
     market = base / "market-fixture"
-
-    dm = market / "projects" / "xiaomi-device-manager-prototype"
-    (dm / "scripts").mkdir(parents=True, exist_ok=True)
-    (dm / "dist" / "client").mkdir(parents=True, exist_ok=True)
-    (dm / "assets").mkdir(parents=True, exist_ok=True)
-    (dm / "deploy").mkdir(parents=True, exist_ok=True)
-    (dm / "scripts" / "nas_status_server.py").write_text("#!/usr/bin/env python3\n# dm\n", encoding="utf-8")
-    (dm / "dist" / "client" / "index.html").write_text("<html>devicemanager</html>\n", encoding="utf-8")
-    (dm / "assets" / "xiaomi-device-manager-v2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (dm / "deploy" / "xiaomi-device-manager.service").write_text(
-        "[Unit]\nDescription=Xiaomi Device Manager\n[Service]\nExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n",
-        encoding="utf-8",
-    )
-    (dm / "deploy" / "xiaomi-device-manager.nginx.conf").write_text(
-        "location ~ ^/plugin/[^/]+/devicemanager/(.*)$ {\n    alias /home/__NAS_USER_ID__/plugin/devicemanager/src/ui/$1;\n}\n",
-        encoding="utf-8",
-    )
 
     webdav = market / "projects" / "xiaomi-webdav-plugin"
     (webdav / "vendor").mkdir(parents=True, exist_ok=True)
@@ -120,7 +103,7 @@ def _create_fake_market_checkout(base: Path) -> Path:
 
 
 class MarketPluginsTest(unittest.TestCase):
-    def test_all_nine_plugins_build_install_coexist_boot_restore_and_uninstall_preserve_data(self) -> None:
+    def test_all_eight_plugins_build_install_coexist_boot_restore_and_uninstall_preserve_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -136,7 +119,9 @@ class MarketPluginsTest(unittest.TestCase):
                 allow_unverified_source=True,
             )
             packages = build_info["catalog"]["packages"]
+            self.assertEqual(len(packages), 8)
             self.assertEqual([pkg["id"] for pkg in packages], ALL_PLUGIN_IDS)
+            self.assertNotIn("sysmon", [pkg["id"] for pkg in packages])
             channels = {pkg["id"]: pkg["channel"] for pkg in packages}
             self.assertEqual(channels["webdav"], "candidate")
             self.assertEqual(channels["qbittorrent"], "candidate")
@@ -159,9 +144,10 @@ class MarketPluginsTest(unittest.TestCase):
             (nas_root / "data/motrix-server/data").mkdir(parents=True, exist_ok=True)
             (nas_root / "data/motrix-server/data/operator-token").write_text("tok_123\n", encoding="utf-8")
 
-            # Seed persistent user data for the 5 market plugins
+            # Seed persistent user data for devicemanager (state/) and the 4 market plugins
             persisted_files = [
-                nas_root / "data/plugin/xiaomi-device-manager/history.json",
+                nas_root / "data/plugin/xiaomi-device-manager/state/history.json",
+                nas_root / "data/plugin/xiaomi-device-manager/state/config.json",
                 nas_root / "data/plugin/webdav/data/settings.json",
                 nas_root / "data/plugin/qbittorrent/data/settings.json",
                 nas_root / "data/plugin/115-sync/data/config.json",
@@ -223,13 +209,13 @@ class MarketPluginsTest(unittest.TestCase):
             for pid in ["baidupan", "xunlei", *ALL_PLUGIN_IDS]:
                 self.assertIn(pid, reg_data)
 
-            # Verify restore unit STILL orders before nginx.service and all 9 plugin services after deployed CLI install
+            # Verify restore unit STILL orders before nginx.service and all 8 plugin services after deployed CLI install
             restore_unit_text = (
                 nas_root / "etc/systemd/system/xiaomi-plugin-hub-restore.service"
             ).read_text(encoding="utf-8")
+            self.assertNotIn("xiaomi-sysmon.service", restore_unit_text)
             for svc in (
                 "nginx.service",
-                "xiaomi-sysmon.service",
                 "xiaomi-dockerctl.service",
                 "xiaomi-pcbackup.service",
                 "motrix-web-proxy.service",

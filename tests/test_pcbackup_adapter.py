@@ -20,17 +20,6 @@ from scripts.build_catalog import build_catalog
 def _create_fake_minas_checkout(base: Path) -> Path:
     minas = base / "minas-fixture"
 
-    sysmon = minas / "xiaomi-nas-plugin-sysmon"
-    (sysmon / "files").mkdir(parents=True, exist_ok=True)
-    (sysmon / "ui").mkdir(parents=True, exist_ok=True)
-    (sysmon / "files" / "httpd.py").write_text("#!/usr/bin/env python3\n# sysmon\n", encoding="utf-8")
-    (sysmon / "files" / "server.sh").write_text("#!/bin/sh\necho sysmon\n", encoding="utf-8")
-    (sysmon / "ui" / "index.html").write_text("<html>sysmon</html>\n", encoding="utf-8")
-    (sysmon / "ui" / "app.js").write_text("console.log('sysmon');\n", encoding="utf-8")
-    (sysmon / "ui" / "style.css").write_text("body{}\n", encoding="utf-8")
-    (sysmon / "ui" / "sysmon.cgi").write_text("#!/bin/sh\necho cgi\n", encoding="utf-8")
-    (sysmon / "ui" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-
     dockerctl = minas / "xiaomi-nas-plugin-dockerctl"
     (dockerctl / "src" / "files").mkdir(parents=True, exist_ok=True)
     (dockerctl / "src" / "ui").mkdir(parents=True, exist_ok=True)
@@ -74,7 +63,7 @@ class PcbackupAdapterTest(unittest.TestCase):
                 allow_unverified_source=True,
             )
             pkg_ids = [pkg["id"] for pkg in build_info["catalog"]["packages"]]
-            self.assertIn("sysmon", pkg_ids)
+            self.assertIn("devicemanager", pkg_ids)
             self.assertIn("dockerctl", pkg_ids)
             self.assertIn("pcbackup", pkg_ids)
 
@@ -116,7 +105,7 @@ class PcbackupAdapterTest(unittest.TestCase):
                 execute_system=False,
             )
 
-            installer.install("sysmon")
+            installer.install("devicemanager")
             installer.install("dockerctl")
             res = installer.install("pcbackup")
             self.assertTrue(res["ok"])
@@ -188,13 +177,13 @@ class PcbackupAdapterTest(unittest.TestCase):
                 check=True,
             )
             restore_res = json.loads(cli_proc.stdout.strip())
-            self.assertEqual(restore_res["restored"], ["dockerctl", "pcbackup", "sysmon"])
+            self.assertEqual(restore_res["restored"], ["devicemanager", "dockerctl", "pcbackup"])
 
             # Uninstall pcbackup: program & registry entry removed, /data/backup/plugins/pcbackup/state preserved
             installer.uninstall("pcbackup")
             reg_after_uninstall = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertNotIn("pcbackup", reg_after_uninstall)
-            self.assertIn("sysmon", reg_after_uninstall)
+            self.assertIn("devicemanager", reg_after_uninstall)
             self.assertIn("dockerctl", reg_after_uninstall)
             self.assertEqual(len(json.loads((state_dir / "jobs.json").read_text(encoding="utf-8"))), 2)
 

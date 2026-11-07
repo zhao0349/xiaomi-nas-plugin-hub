@@ -22,17 +22,6 @@ from scripts.build_catalog import build_catalog
 def _create_fake_minas_checkout(base: Path) -> Path:
     minas = base / "minas-fixture"
 
-    sysmon = minas / "xiaomi-nas-plugin-sysmon"
-    (sysmon / "files").mkdir(parents=True, exist_ok=True)
-    (sysmon / "ui").mkdir(parents=True, exist_ok=True)
-    (sysmon / "files" / "httpd.py").write_text("#!/usr/bin/env python3\n# sysmon\n", encoding="utf-8")
-    (sysmon / "files" / "server.sh").write_text("#!/bin/sh\necho sysmon\n", encoding="utf-8")
-    (sysmon / "ui" / "index.html").write_text("<html>sysmon</html>\n", encoding="utf-8")
-    (sysmon / "ui" / "app.js").write_text("console.log('sysmon');\n", encoding="utf-8")
-    (sysmon / "ui" / "style.css").write_text("body{}\n", encoding="utf-8")
-    (sysmon / "ui" / "sysmon.cgi").write_text("#!/bin/sh\necho cgi\n", encoding="utf-8")
-    (sysmon / "ui" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-
     dockerctl = minas / "xiaomi-nas-plugin-dockerctl"
     (dockerctl / "src" / "files").mkdir(parents=True, exist_ok=True)
     (dockerctl / "src" / "ui").mkdir(parents=True, exist_ok=True)
@@ -108,7 +97,7 @@ class MotrixAdapterTest(unittest.TestCase):
                 allow_unverified_source=True,
             )
             pkg_ids = [pkg["id"] for pkg in build_info["catalog"]["packages"]]
-            self.assertEqual(pkg_ids, ["sysmon", "dockerctl", "pcbackup", "motrix"])
+            self.assertEqual(pkg_ids, ["devicemanager", "dockerctl", "pcbackup", "motrix"])
 
             nas_root = work / "nas-root"
             reg_path = nas_root / "data/plugin/u10001.list"
@@ -149,7 +138,7 @@ class MotrixAdapterTest(unittest.TestCase):
                 execute_system=False,
             )
 
-            for pid in ("sysmon", "dockerctl", "pcbackup", "motrix"):
+            for pid in ("devicemanager", "dockerctl", "pcbackup", "motrix"):
                 res = installer.install(pid)
                 self.assertTrue(res["ok"])
 
@@ -215,7 +204,7 @@ class MotrixAdapterTest(unittest.TestCase):
                 check=True,
             )
             restore_res = json.loads(cli_proc.stdout.strip())
-            self.assertEqual(restore_res["restored"], ["dockerctl", "motrix", "pcbackup", "sysmon"])
+            self.assertEqual(restore_res["restored"], ["devicemanager", "dockerctl", "motrix", "pcbackup"])
             restored_index = (nas_root / "home/u10001/plugin/motrix/src/ui/index.html").read_text(encoding="utf-8")
             self.assertIn(f"/plugin/10001/motrix/api/{ws_ticket}", restored_index)
 
@@ -238,7 +227,7 @@ class MotrixAdapterTest(unittest.TestCase):
             )
             reg_after_uninstall = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertNotIn("motrix", reg_after_uninstall)
-            self.assertIn("sysmon", reg_after_uninstall)
+            self.assertIn("devicemanager", reg_after_uninstall)
             self.assertTrue(session_db_path.is_file())
             self.assertTrue(operator_token_path.is_file())
             self.assertTrue(ws_ticket_file.is_file())
