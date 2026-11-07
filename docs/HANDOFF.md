@@ -168,3 +168,11 @@
 - 删除 `hub/server.py` 认证失败返回后的第二次读取，保留 `_require_auth()` 内发送拒绝响应前的读取。
 - 验证：`python -X utf8 -m unittest tests.test_m4_experience_and_delivery -v` 5 项通过；新增测试覆盖身份冲突、缺少会话、CSRF 错误，断言响应前及处理结束均只读一次。沙箱中 OpenSSL 启动失败，正常本地环境重跑通过；`git diff --check` 通过。
 - 下一项：同步基底修复至 PR #9，并修复设备管家同类重复读取问题。
+
+### PR #9 认证拒绝重复读取修复（2026-11-07）
+
+- 同步 PR #8 的基底修复，保留两个分支的交接记录。
+- 核实设备管家最新 P2 评审成立，删除 `adapters/devicemanager/runtime/server.py` 中认证失败返回后的第二次读取；保留拒绝响应前的读取。
+- 新增针对性回归测试，身份冲突、缺少会话、CSRF 错误三种场景在修复前均读取两次，修复后在响应前和处理结束均只读一次。
+- 验证：`python -X utf8 -m unittest tests.test_devicemanager_monitoring tests.test_m4_experience_and_delivery -v` 13 项通过；`git diff --check` 通过。Linux 代理组权限及签名目录端到端验证由 CI 执行。
+- 下一项：等待两项 PR 复审；真机验证仍未执行。

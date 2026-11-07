@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hub.installer as installer_mod
 from hub.installer import HubError, HubInstaller
@@ -51,6 +51,28 @@ class FakeClock:
 
 
 class DeviceManagerMonitoringTest(unittest.TestCase):
+    def test_rejected_post_reads_request_body_once_before_response(self) -> None:
+        for reason, status in (("identity", 403), ("session", 401), ("csrf", 403)):
+            with self.subTest(reason=reason):
+                handler = object.__new__(dm.DeviceManagerRequestHandler)
+                handler.path = "/plugin/u10001/devicemanager/api/ups/policy"
+                handler.headers = {"Content-Length": "2"}
+                handler.rfile = Mock()
+                handler.rfile.read.return_value = b"{}"
+                handler._has_conflicting_client_identity = Mock(return_value=reason == "identity")
+                handler._verify_session = Mock(
+                    return_value={"csrf": "expected"} if reason == "csrf" else None
+                )
+                handler._send_json = Mock(
+                    side_effect=lambda *_: handler.rfile.read.assert_called_once_with(2)
+                )
+
+                handler.do_POST()
+
+                handler.rfile.read.assert_called_once_with(2)
+                self.assertEqual(handler._send_json.call_count, 1)
+                self.assertEqual(handler._send_json.call_args.args[0], status)
+
     def test_counter_deltas_sensors_missing_values_and_history_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
