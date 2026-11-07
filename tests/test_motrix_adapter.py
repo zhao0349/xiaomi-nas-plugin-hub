@@ -52,7 +52,13 @@ def _create_fake_minas_checkout(base: Path) -> Path:
     (motrix / "deploy").mkdir(parents=True, exist_ok=True)
     (motrix / "scripts").mkdir(parents=True, exist_ok=True)
     (motrix / "licenses").mkdir(parents=True, exist_ok=True)
-    (motrix / "src" / "files" / "web_proxy.py").write_text("#!/usr/bin/env python3\n# web_proxy\n", encoding="utf-8")
+    (motrix / "src" / "files" / "web_proxy.py").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if os.environ.get('HUB_TEST_DUMP_PROXY_ARGV') == '1':\n"
+        "    print(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
     (motrix / "deploy" / "ensure-egress.sh").write_text("#!/bin/sh\necho egress\n", encoding="utf-8")
     (motrix / "deploy" / "patch-web-assets.py").write_text(
         "#!/usr/bin/env python3\n"
@@ -152,8 +158,13 @@ class MotrixAdapterTest(unittest.TestCase):
 
             # Verify systemd unit and nginx config rendering
             proxy_unit = (nas_root / "etc/systemd/system/motrix-web-proxy.service").read_text(encoding="utf-8")
+            self.assertIn("/data/plugin/motrix/current/launch_web_proxy.py", proxy_unit)
             self.assertIn("--unix-socket /run/motrix-web-proxy/proxy.sock", proxy_unit)
-            self.assertIn(f"--prefix /plugin/10001/motrix/api/{ws_ticket}", proxy_unit)
+            self.assertIn("--prefix-base /plugin/10001/motrix/api", proxy_unit)
+            self.assertIn("--ticket-file /data/backup/plugins/motrix/ws-ticket", proxy_unit)
+            self.assertNotIn(ws_ticket, proxy_unit)
+            self.assertNotIn("motrix_secret_operator_token_123", proxy_unit)
+            self.assertTrue((nas_root / "data/plugin/motrix/current/launch_web_proxy.py").is_file())
 
             nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-motrix.conf").read_text(encoding="utf-8")
             self.assertIn(f"^/plugin/u?10001/motrix/api/{ws_ticket}/rpc/events$", nginx_conf)

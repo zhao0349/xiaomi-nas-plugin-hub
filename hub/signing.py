@@ -159,12 +159,16 @@ def extract_verified_bundle(bundle_zip: Path, dest_dir: Path) -> None:
             if stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
                 raise SignatureError(f"Bundle contains disallowed special file: {info.filename}")
         zf.extractall(dest_dir)
+        for sub_dir in (dest_dir, *(p for p in dest_dir.rglob("*") if p.is_dir())):
+            try:
+                os.chmod(sub_dir, 0o755)
+            except OSError:
+                pass
         for info in entries:
-            mode = (info.external_attr >> 16) & 0o777
-            if mode & 0o111:
-                extracted_file = dest_dir / info.filename
-                if extracted_file.is_file():
-                    try:
-                        os.chmod(extracted_file, mode)
-                    except OSError:
-                        pass
+            mode = ((info.external_attr >> 16) & 0o777) or 0o644
+            extracted_file = dest_dir / info.filename
+            if extracted_file.is_file():
+                try:
+                    os.chmod(extracted_file, mode)
+                except OSError:
+                    pass
