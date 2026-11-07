@@ -57,22 +57,17 @@ def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tu
         return (core, 1, ())
     pre_tokens: list[tuple[int, int | str]] = []
     for field in pre_str.split("."):
+        if not field:
+            raise ValueError(f"Invalid SemVer pre-release identifier: {version!r}")
         if field.isdigit():
             pre_tokens.append((0, int(field)))
         else:
-            match = re.fullmatch(r"([A-Za-z-]+)([0-9]+)", field)
-            if match:
-                pre_tokens.append((1, match.group(1)))
-                pre_tokens.append((0, int(match.group(2))))
-            else:
-                pre_tokens.append((1, field))
+            pre_tokens.append((1, field))
     return (core, 0, tuple(pre_tokens))
 
 
 def compare_semver(ver_a: str, ver_b: str) -> int:
     """Compare two SemVer strings (including pre-release versions). Returns -1, 0, or 1."""
-    if ver_a == ver_b:
-        return 0
     key_a = _parse_semver_key(ver_a)
     key_b = _parse_semver_key(ver_b)
     if key_a[:2] != key_b[:2]:

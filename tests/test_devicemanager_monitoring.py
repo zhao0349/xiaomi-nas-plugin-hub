@@ -552,26 +552,59 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 self.assertEqual(snap330["timer"]["elapsedSec"], 0)
 
     def test_http_plugin_routes_auth_csrf_and_ui_contracts(self) -> None:
+        import http.client
         import re
+        import socket
+        import stat
         import threading
         from urllib.error import HTTPError
-        from urllib.request import Request, urlopen
+        from urllib.request import HTTPHandler, Request, build_opener, urlopen
+
+        class _UnixHTTPConnection(http.client.HTTPConnection):
+            def __init__(self, sock_path: Path, host: str = "localhost", timeout: float = 5.0) -> None:
+                super().__init__(host, timeout=timeout)
+                self._sock_path = sock_path
+
+            def connect(self) -> None:
+                af_unix = getattr(socket, "AF_UNIX")
+                sock = socket.socket(af_unix, socket.SOCK_STREAM)
+                sock.settimeout(self.timeout)
+                sock.connect(str(self._sock_path))
+                self.sock = sock
+
+        class _UnixHTTPHandler(HTTPHandler):
+            def __init__(self, sock_path: Path) -> None:
+                super().__init__()
+                self._sock_path = sock_path
+
+            def http_open(self, req: Request):
+                return self.do_open(
+                    lambda host, timeout=5.0, **kwargs: _UnixHTTPConnection(
+                        self._sock_path, host=host, timeout=timeout
+                    ),
+                    req,
+                )
 
         ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
         nginx_conf = (REPO_ROOT / "adapters" / "devicemanager" / "xiaomi-device-manager.conf").read_text(
             encoding="utf-8"
         )
+        service_unit = (
+            REPO_ROOT / "adapters" / "devicemanager" / "xiaomi-device-manager.service"
+        ).read_text(encoding="utf-8")
         app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
         styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
 
-        # Verify UI and Nginx contracts
+        # Verify UI, systemd, and Nginx contracts
         self.assertIn("visibilitychange", app_js)
         self.assertIn("document.hidden", app_js)
         self.assertIn(r"(\/plugin\/[^\/]+\/[^\/]+)", app_js)
         self.assertIn("@media (max-width: 768px)", styles_css)
         self.assertIn("@media (max-width: 480px)", styles_css)
+        self.assertIn("RuntimeDirectoryMode=0700", service_unit)
+        self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock", service_unit)
         self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
-        self.assertIn("proxy_pass http://127.0.0.1:18080;", nginx_conf)
+        self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -587,40 +620,108 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             )
             backend.sample_live_snapshot()
 
-            server = dm.DeviceManagerHTTPServer(
+            # 0. Verify raw TCP listener only serves anonymous /healthz and blocks unauthenticated or forged-header session requests
+            tcp_health_srv = dm.DeviceManagerHTTPServer(
                 ("127.0.0.1", 0),
                 backend=backend,
                 ui_dir=ui_dir,
                 dev=False,
             )
-            port = server.server_address[1]
+            tcp_port = tcp_health_srv.server_address[1]
+            tcp_base = f"http://127.0.0.1:{tcp_port}/plugin/u10001/devicemanager"
+            tcp_thread = threading.Thread(target=tcp_health_srv.serve_forever, daemon=True)
+            tcp_thread.start()
+            try:
+                with urlopen(f"{tcp_base}/healthz", timeout=5) as resp_tcp_h:
+                    self.assertEqual(resp_tcp_h.status, 200)
+                for local_headers in (
+                    {},
+                    {"X-Real-IP": "127.0.0.1"},
+                    {"X-Real-IP": "::1"},
+                ):
+                    with self.assertRaises(HTTPError) as ctx_tcp_401:
+                        urlopen(
+                            Request(f"{tcp_base}/index.html", headers=local_headers),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_tcp_401.exception.code, 401)
+                    ctx_tcp_401.exception.close()
+                with self.assertRaises(HTTPError) as ctx_tcp_forged:
+                    urlopen(
+                        Request(
+                            f"{tcp_base}/index.html",
+                            headers={
+                                "X-Real-IP": "127.0.0.1",
+                                "X-Xiaomi-Client-Verify": "SUCCESS",
+                                "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                            },
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_tcp_forged.exception.code, 403)
+                ctx_tcp_forged.exception.close()
+            finally:
+                tcp_health_srv.shutdown()
+                tcp_health_srv.server_close()
+
+            # Start production management entry (permission-isolated Unix socket where AF_UNIX is supported)
+            if hasattr(socket, "AF_UNIX"):
+                sock_path = root / "run" / "xiaomi-device-manager" / "http.sock"
+                server = dm.DeviceManagerUnixHTTPServer(
+                    sock_path,
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    dev=False,
+                )
+                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+                host_base = "http://localhost"
+                opener = build_opener(_UnixHTTPHandler(sock_path))
+                open_url = opener.open
+            else:
+                server = dm.DeviceManagerHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    dev=False,
+                    trusted_proxy=True,
+                )
+                port = server.server_address[1]
+                host_base = f"http://127.0.0.1:{port}"
+                open_url = urlopen
+
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+                base = f"{host_base}/plugin/u10001/devicemanager"
 
-                # 1. /healthz works without session and does not leak status metrics
-                with urlopen(f"{base}/healthz", timeout=5) as resp:
+                # 1. /healthz works without session on production entry and does not leak status metrics
+                with open_url(f"{base}/healthz", timeout=5) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(health["ok"])
                     self.assertNotIn("cpu", health)
 
-                # 2. Unauthenticated API calls are rejected with 401
+                # 2. Unauthenticated API calls and index requests without client certificate identity (even with loopback X-Real-IP) are rejected with 401
                 for ep in ("/api/live", "/api/details"):
                     with self.assertRaises(HTTPError) as ctx:
-                        urlopen(f"{base}{ep}", timeout=5)
+                        open_url(f"{base}{ep}", timeout=5)
                     self.assertEqual(ctx.exception.code, 401)
                     ctx.exception.close()
 
-                # Untrusted remote client opening index.html is rejected with 401
-                untrusted_req = Request(
-                    f"{base}/index.html",
-                    headers={"X-Real-IP": "192.168.31.88"},
-                )
-                with self.assertRaises(HTTPError) as ctx:
-                    urlopen(untrusted_req, timeout=5)
-                self.assertEqual(ctx.exception.code, 401)
-                ctx.exception.close()
+                for unauth_headers in (
+                    {},
+                    {"X-Real-IP": "127.0.0.1"},
+                    {"X-Real-IP": "::1"},
+                    {"X-Real-IP": "192.168.31.88"},
+                ):
+                    untrusted_req = Request(
+                        f"{base}/index.html",
+                        headers=unauth_headers,
+                    )
+                    with self.assertRaises(HTTPError) as ctx:
+                        open_url(untrusted_req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 401)
+                    ctx.exception.close()
 
                 # Valid client certificate for another user, missing DN, non-admin role, or other user URL prefix is rejected with 403
                 for bad_url, bad_headers in (
@@ -656,7 +757,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                         },
                     ),
                     (
-                        f"http://127.0.0.1:{port}/plugin/u10002/devicemanager/index.html",
+                        f"{host_base}/plugin/u10002/devicemanager/index.html",
                         {
                             "X-Real-IP": "192.168.31.88",
                             "X-Xiaomi-Client-Verify": "SUCCESS",
@@ -665,7 +766,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     ),
                 ):
                     with self.assertRaises(HTTPError) as ctx_forbid:
-                        urlopen(Request(bad_url, headers=bad_headers), timeout=5)
+                        open_url(Request(bad_url, headers=bad_headers), timeout=5)
                     self.assertEqual(ctx_forbid.exception.code, 403)
                     ctx_forbid.exception.close()
 
@@ -678,7 +779,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                         "X-Xiaomi-Client-DN": "CN=nas.10001.client",
                     },
                 )
-                with urlopen(trusted_req, timeout=5) as resp:
+                with open_url(trusted_req, timeout=5) as resp:
                     html = resp.read().decode("utf-8")
                     set_cookie = resp.headers.get("Set-Cookie", "")
                 self.assertIn("xiaomi_devicemanager_session=", set_cookie)
@@ -697,7 +798,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                         f"{base}{ep}",
                         headers={"X-DeviceManager-Session": sess_token},
                     )
-                    with urlopen(req, timeout=5) as resp:
+                    with open_url(req, timeout=5) as resp:
                         self.assertIn("application/json", resp.headers.get("Content-Type", ""))
                         payload = json.loads(resp.read().decode("utf-8"))
                         self.assertTrue(payload["ok"])
@@ -705,7 +806,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
                 # Legacy /api/info is not kept (returns 404)
                 with self.assertRaises(HTTPError) as ctx:
-                    urlopen(
+                    open_url(
                         Request(
                             f"{base}/api/info",
                             headers={"X-DeviceManager-Session": sess_token},
@@ -727,7 +828,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(HTTPError) as ctx:
-                    urlopen(bad_csrf_req, timeout=5)
+                    open_url(bad_csrf_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 403)
                 ctx.exception.close()
 
@@ -741,7 +842,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     },
                     method="POST",
                 )
-                with urlopen(good_csrf_req, timeout=5) as resp:
+                with open_url(good_csrf_req, timeout=5) as resp:
                     res_data = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(res_data["ok"])
                     self.assertTrue(res_data["ups"]["policyEnabled"])
@@ -819,7 +920,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn("location ~ ^/plugin/u?10001/devicemanager/ {", nginx_conf)
-            self.assertIn("proxy_pass http://127.0.0.1:18080;", nginx_conf)
+            self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
             self.assertIn("proxy_set_header X-Xiaomi-Client-Verify $ssl_client_verify;", nginx_conf)
 
             # Seed persistent state outside releases/ and verify upgrade preserves state/

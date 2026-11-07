@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import ipaddress
 import json
 import mimetypes
 import os
@@ -27,6 +26,7 @@ import re
 import secrets
 import shutil
 import socket
+import socketserver
 import subprocess
 import threading
 import time
@@ -42,10 +42,24 @@ from urllib.parse import unquote, urlparse
 PLUGIN_VERSION = "1.0.0-hub.1"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
 UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_RETRY_THROTTLE_SEC = 30
 PHYSICAL_DISK_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+)$")
 VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
+
+
+def prepare_unix_socket_path(socket_path: str | Path) -> Path:
+    sock_file = Path(socket_path)
+    sock_dir = sock_file.parent
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(sock_dir, 0o700)
+    except OSError:
+        pass
+    if sock_file.exists() or sock_file.is_symlink():
+        sock_file.unlink()
+    return sock_file
 
 
 def _default_boottime() -> float:
@@ -1204,16 +1218,19 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
 
     def __init__(
         self,
-        address: tuple[str, int],
+        address: tuple[str, int] | str | Path,
         backend: DeviceMonitorBackend,
         ui_dir: Path,
         dev: bool = False,
         user_id: str | None = None,
         admin_users: set[str] | None = None,
+        trusted_proxy: bool | None = None,
+        proxy_token: str | None = None,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
+        self.proxy_token = proxy_token
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id.lstrip("u")
@@ -1223,7 +1240,56 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
             else {self.user_id, self.uid_num}
         )
         self.secret_key = self._load_or_create_secret(backend.state_dir / "session.key")
-        super().__init__(address, DeviceManagerRequestHandler)
+        if isinstance(address, (str, Path)):
+            if not hasattr(socket, "AF_UNIX"):
+                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
+            self.is_unix_socket = True
+            self.socket_path: Path | None = Path(address)
+            self.address_family = getattr(socket, "AF_UNIX")
+            self.trusted_proxy = True if trusted_proxy is None else bool(trusted_proxy)
+            bind_addr: Any = str(self.socket_path)
+        else:
+            self.is_unix_socket = False
+            self.socket_path = None
+            self.trusted_proxy = (
+                (bool(dev) or bool(proxy_token))
+                if trusted_proxy is None
+                else bool(trusted_proxy)
+            )
+            bind_addr = address
+        super().__init__(bind_addr, DeviceManagerRequestHandler)
+
+    def server_bind(self) -> None:
+        if self.is_unix_socket and self.socket_path is not None:
+            prepare_unix_socket_path(self.socket_path)
+            old_umask = os.umask(0o177)
+            try:
+                socketserver.TCPServer.server_bind(self)
+            finally:
+                os.umask(old_umask)
+            try:
+                os.chmod(self.socket_path, 0o600)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
+        else:
+            super().server_bind()
+
+    def get_request(self) -> tuple[Any, tuple[str, int]]:
+        sock, addr = super().get_request()
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            addr = ("unix", 0)
+        return sock, addr
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.socket_path is not None:
+            try:
+                if self.socket_path.exists() or self.socket_path.is_symlink():
+                    self.socket_path.unlink()
+            except OSError:
+                pass
 
     @staticmethod
     def _load_or_create_secret(key_file: Path) -> bytes:
@@ -1244,12 +1310,42 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         return secret
 
 
+class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
+    """Permission-isolated Unix domain socket HTTP server for Nginx reverse proxy."""
+
+    def __init__(
+        self,
+        socket_path: str | Path,
+        backend: DeviceMonitorBackend,
+        ui_dir: Path,
+        dev: bool = False,
+        user_id: str | None = None,
+        admin_users: set[str] | None = None,
+        proxy_token: str | None = None,
+    ) -> None:
+        super().__init__(
+            Path(socket_path),
+            backend=backend,
+            ui_dir=ui_dir,
+            dev=dev,
+            user_id=user_id,
+            admin_users=admin_users,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+        )
+
+
 class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     server_version = "XiaomiDeviceManager/1.0"
 
     @property
     def dm_server(self) -> DeviceManagerHTTPServer:
         return self.server  # type: ignore[return-value]
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix"
 
     def log_message(self, format_str: str, *args: Any) -> None:
         return
@@ -1318,8 +1414,19 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             or self.dm_server.uid_num in self.dm_server.admin_users
         )
 
+    def _is_trusted_proxy(self) -> bool:
+        if not getattr(self.dm_server, "trusted_proxy", True):
+            return False
+        proxy_token = getattr(self.dm_server, "proxy_token", None)
+        if proxy_token:
+            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
+            return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        return True
+
     def _verify_session(self) -> dict[str, Any] | None:
         if not self._is_matching_route_user():
+            return None
+        if not self.dm_server.dev and not self._is_trusted_proxy():
             return None
         token = self._extract_token()
         if not token or len(token) > 256:
@@ -1347,30 +1454,33 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.dm_server.dev:
             return True
+        if not self._is_trusted_proxy():
+            return False
         role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
         verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
         dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
-        if verify_hdr or dn_hdr:
-            if verify_hdr.upper() != "SUCCESS":
-                return False
-            return is_authorized_admin_dn(
-                dn_hdr,
-                self.dm_server.user_id,
-                self.dm_server.admin_users,
-            )
-        real_ip = self.headers.get("X-Real-IP", "").strip()
-        if real_ip:
-            try:
-                return ipaddress.ip_address(real_ip).is_loopback
-            except ValueError:
-                return False
-        return False
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        return is_authorized_admin_dn(
+            dn_hdr,
+            self.dm_server.user_id,
+            self.dm_server.admin_users,
+        )
 
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
+        if not self.dm_server.dev and not self._is_trusted_proxy():
+            if (
+                self.headers.get("X-Xiaomi-Client-Verify")
+                or self.headers.get("X-Xiaomi-Client-DN")
+                or self.headers.get("X-Xiaomi-Client-Role")
+                or self.headers.get("X-Xiaomi-Proxy-Token")
+            ):
+                return True
+            return False
         if (
             self.headers.get("X-Xiaomi-Client-Verify")
             or self.headers.get("X-Xiaomi-Client-DN")
@@ -1549,6 +1659,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18080")))
     parser.add_argument(
+        "--unix-socket",
+        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
+        help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
+    )
+    parser.add_argument(
         "--ui-dir",
         type=Path,
         default=Path(
@@ -1581,6 +1696,39 @@ def main(argv: list[str] | None = None) -> int:
     backend.sample_live_snapshot()
     backend.ups.tick()
     start_background_workers(backend, stop_event)
+
+    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+        unix_srv = DeviceManagerUnixHTTPServer(
+            args.unix_socket,
+            backend=backend,
+            ui_dir=args.ui_dir,
+            dev=False,
+            user_id=args.user_id,
+        )
+        health_srv = DeviceManagerHTTPServer(
+            (args.host, args.port),
+            backend=backend,
+            ui_dir=args.ui_dir,
+            dev=False,
+            user_id=args.user_id,
+            trusted_proxy=False,
+        )
+        health_thread = threading.Thread(
+            target=health_srv.serve_forever,
+            name="dm-health-tcp",
+            daemon=True,
+        )
+        health_thread.start()
+        try:
+            unix_srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_event.set()
+            unix_srv.server_close()
+            health_srv.shutdown()
+            health_srv.server_close()
+        return 0
 
     server = DeviceManagerHTTPServer(
         (args.host, args.port),
