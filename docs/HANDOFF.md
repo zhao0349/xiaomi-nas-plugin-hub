@@ -139,3 +139,10 @@
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机与授权账户条件**：真机客户端 WebView 渲染、真机重启与 OTA 兼容性、`115sync` / `aliyundrivesync` 真实云盘账号授权、`webdav` ARM64 `rclone` 真机运行及 `motrix` / `qbittorrent` 真机容器下载落盘。
 - **下一项具体工作**：等待用户真机部署与云盘账户授权后按 [部署与回退计划](DEPLOYMENT.md) 执行真机验收。
+
+### PR #8 认证拒绝重复读取修复（2026-11-07）
+
+- 核实最新 P2 评审成立：认证拒绝已读取两字节请求体，`do_POST()` 又读取一次；新增回归测试在修复前三种拒绝路径均记录 `read(2), read(2)`。
+- 删除 `hub/server.py` 认证失败返回后的第二次读取，保留 `_require_auth()` 内发送拒绝响应前的读取。
+- 验证：`python -X utf8 -m unittest tests.test_m4_experience_and_delivery -v` 5 项通过；新增测试覆盖身份冲突、缺少会话、CSRF 错误，断言响应前及处理结束均只读一次。沙箱中 OpenSSL 启动失败，正常本地环境重跑通过；`git diff --check` 通过。
+- 下一项：同步基底修复至 PR #9，并修复设备管家同类重复读取问题。

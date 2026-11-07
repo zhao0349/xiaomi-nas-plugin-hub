@@ -565,7 +565,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         if not self._require_auth(mutate=True):
-            self._drain_small_request_body()
             return
         if self.hub_server.dev:
             self._drain_small_request_body()
