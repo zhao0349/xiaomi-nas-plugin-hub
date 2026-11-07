@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import re
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -14,10 +17,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from hub.installer import HubInstaller
 from hub.manifest import compare_semver
-from hub.server import HubUnixWebServer, HubWebServer
+from hub.server import HubUnixWebServer, HubWebServer, prepare_unix_socket_path, resolve_socket_gid
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests.test_market_plugins import _create_fake_market_checkout
@@ -161,8 +165,10 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
         hub_nginx = (repo_root / "adapters" / "hub-store" / "xiaomi-plugin-hub.conf").read_text(
             encoding="utf-8"
         )
-        self.assertIn("RuntimeDirectoryMode=0700", hub_service)
-        self.assertIn("--unix-socket /run/xiaomi-plugin-hub/http.sock", hub_service)
+        self.assertIn("Group=www-data", hub_service)
+        self.assertIn("RuntimeDirectoryMode=0750", hub_service)
+        self.assertIn("UMask=0007", hub_service)
+        self.assertIn("--unix-socket /run/xiaomi-plugin-hub/http.sock --socket-group www-data", hub_service)
         self.assertIn(
             "proxy_pass http://unix:/run/xiaomi-plugin-hub/http.sock:/plugin/__NAS_USER_ID__/pluginhub/$1$is_args$args;",
             hub_nginx,
@@ -248,15 +254,22 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
             # Start production management entry (permission-isolated Unix socket where AF_UNIX is supported)
             if hasattr(socket, "AF_UNIX"):
-                sock_path = work / "run" / "xiaomi-plugin-hub" / "http.sock"
+                shared_run = work / "run"
+                shared_run.mkdir(parents=True, exist_ok=True)
+                os.chmod(shared_run, 0o755)
+                sock_path = shared_run / "xiaomi-plugin-hub" / "http.sock"
+                worker_gid = os.getegid()
                 server: HubWebServer = HubUnixWebServer(
                     sock_path,
                     installer=installer,
                     admin_secret="unit-test-secret-token-with-sufficient-length",
                     dev=False,
+                    socket_group=worker_gid,
                 )
-                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o700)
-                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o660)
+                self.assertEqual(sock_path.stat().st_gid, worker_gid)
                 base_url = "http://localhost"
                 opener = urllib.request.build_opener(_UnixHTTPHandler(sock_path))
                 open_url = opener.open
@@ -408,23 +421,194 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     cat_body = json.loads(resp_cat.read().decode("utf-8"))
                     self.assertEqual(cat_body["catalog"]["packages"][0]["status"], "installed")
 
-                # 7. POST /api/uninstall removes sysmon and preserves baidupan
-                uninst_post = urllib.request.Request(
-                    f"{base_url}/api/uninstall",
-                    data=json.dumps({"id": "sysmon"}).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-Hub-Session": session_token,
-                        "X-CSRF-Token": csrf_token,
-                    },
-                    method="POST",
-                )
-                with open_url(uninst_post, timeout=5) as resp_uninst:
-                    uninst_body = json.loads(resp_uninst.read().decode("utf-8"))
-                    self.assertTrue(uninst_body["ok"])
+                self._send_and_verify_uninstall(open_url, base_url, session_token, csrf_token)
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def _send_and_verify_uninstall(
+        self,
+        open_url: Any,
+        base_url: str,
+        session_token: str,
+        csrf_token: str,
+    ) -> None:
+        uninst_post = urllib.request.Request(
+            f"{base_url}/api/uninstall",
+            data=json.dumps({"id": "sysmon"}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Hub-Session": session_token,
+                "X-CSRF-Token": csrf_token,
+            },
+            method="POST",
+        )
+        with open_url(uninst_post, timeout=5) as resp_uninst:
+            uninst_body = json.loads(resp_uninst.read().decode("utf-8"))
+            self.assertTrue(uninst_body["ok"])
+
+    def test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            os.chmod(work, 0o755)
+            shared_run = work / "run"
+            shared_run.mkdir(parents=True, exist_ok=True)
+            os.chmod(shared_run, 0o755)
+
+            # 1. Existing shared parent directory permissions are never modified
+            real_chmod = os.chmod
+            chmod_targets: list[Path] = []
+
+            def _record_chmod(target: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+                chmod_targets.append(Path(target))
+                real_chmod(target, mode, *args, **kwargs)
+
+            with patch("hub.server.os.chmod", side_effect=_record_chmod):
+                prepare_unix_socket_path(shared_run / "plugin.sock")
+            self.assertNotIn(shared_run, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+
+            # Only newly created subdirectories receive 0750; existing ancestors stay untouched
+            chmod_targets.clear()
+            nested_sock = shared_run / "new-hub-dir" / "http.sock"
+            with patch("hub.server.os.chmod", side_effect=_record_chmod):
+                prepare_unix_socket_path(nested_sock)
+            self.assertNotIn(shared_run, chmod_targets)
+            self.assertIn(nested_sock.parent, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(nested_sock.parent.stat().st_mode), 0o750)
+
+            # 2. Regular files and directories at socket_path raise FileExistsError and are preserved
+            regular_file = shared_run / "important.conf"
+            regular_file.write_text("do-not-delete\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                prepare_unix_socket_path(regular_file)
+            self.assertTrue(regular_file.is_file())
+            self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+            existing_dir = shared_run / "sub-dir"
+            existing_dir.mkdir()
+            with self.assertRaises(FileExistsError):
+                prepare_unix_socket_path(existing_dir)
+            self.assertTrue(existing_dir.is_dir())
+
+            if hasattr(socket, "AF_UNIX"):
+                minas = _create_fake_minas_checkout(work)
+                catalog_dir = work / "catalog"
+                key_file = work / "keys" / "signing.pem"
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=catalog_dir,
+                    signing_key=key_file,
+                    create_key=True,
+                    allow_unverified_source=True,
+                    plugin_ids=["sysmon"],
+                )
+                nas_root = work / "nas-root"
+                installer = HubInstaller(
+                    catalog_dir=catalog_dir,
+                    public_key=catalog_dir / "repository-public.pem",
+                    user_id="u10001",
+                    root=nas_root,
+                    execute_system=False,
+                )
+
+                # Confirm HubUnixWebServer also preserves regular_file on init failure (server_close does not unlink it)
+                with self.assertRaises(FileExistsError):
+                    HubUnixWebServer(
+                        regular_file,
+                        installer=installer,
+                        admin_secret="unit-test-secret-token-with-sufficient-length",
+                    )
+                self.assertTrue(regular_file.is_file())
+                self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+                # Stale S_ISSOCK socket is cleaned up and rebound cleanly
+                stale_sock_path = shared_run / "new-hub-dir" / "stale.sock"
+                stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    stale_sock.bind(str(stale_sock_path))
+                finally:
+                    stale_sock.close()
+                self.assertTrue(stat.S_ISSOCK(os.lstat(stale_sock_path).st_mode))
+
+                import grp
+
+                target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
+                expected_gid = resolve_socket_gid(target_group)
+                proxy_sock_path = shared_run / "hub-proxy" / "http.sock"
+                prepare_unix_socket_path(stale_sock_path, socket_group=target_group)
+                self.assertFalse(stale_sock_path.exists())
+
+                srv = HubUnixWebServer(
+                    proxy_sock_path,
+                    installer=installer,
+                    admin_secret="unit-test-secret-token-with-sufficient-length",
+                    dev=False,
+                    socket_group=target_group,
+                )
+                thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(proxy_sock_path.parent.stat().st_mode), 0o750)
+                    self.assertEqual(stat.S_IMODE(proxy_sock_path.stat().st_mode), 0o660)
+                    self.assertEqual(proxy_sock_path.parent.stat().st_gid, expected_gid)
+                    self.assertEqual(proxy_sock_path.stat().st_gid, expected_gid)
+
+                    # Offline verification using the target proxy worker identity (www-data when root)
+                    probe_code = (
+                        "import http.client, socket, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "s.settimeout(5)\n"
+                        "s.connect(sys.argv[1])\n"
+                        "c = http.client.HTTPConnection('localhost', timeout=5)\n"
+                        "c.sock = s\n"
+                        "c.request('GET', '/plugin/u10001/pluginhub/index.html', headers={\n"
+                        "    'X-Xiaomi-Client-Verify': 'SUCCESS',\n"
+                        "    'X-Xiaomi-Client-DN': 'CN=nas.10001.client'\n"
+                        "})\n"
+                        "r = c.getresponse()\n"
+                        "print(r.status)\n"
+                    )
+                    run_kwargs: dict[str, Any] = {}
+                    if os.geteuid() == 0:
+                        run_kwargs = {
+                            "user": "www-data",
+                            "group": "www-data",
+                            "extra_groups": [],
+                        }
+                    worker_proc = subprocess.run(
+                        [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        **run_kwargs,
+                    )
+                    self.assertEqual(worker_proc.stdout.strip(), "200")
+
+                    if os.geteuid() == 0:
+                        import pwd
+
+                        nobody_pw = pwd.getpwnam("nobody")
+                        unpriv_proc = subprocess.run(
+                            [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            user=nobody_pw.pw_uid,
+                            group=nobody_pw.pw_gid,
+                            extra_groups=[],
+                        )
+                        self.assertNotEqual(unpriv_proc.returncode, 0)
+                        self.assertIn("PermissionError", unpriv_proc.stderr)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
     def test_verify_release_validates_checksums_signatures_and_blocks_tampering_or_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
