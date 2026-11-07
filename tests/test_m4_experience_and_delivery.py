@@ -507,7 +507,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     signing_key=key_file,
                     create_key=True,
                     allow_unverified_source=True,
-                    plugin_ids=["sysmon"],
+                    plugin_ids=["sysmon", "motrix"],
                 )
                 nas_root = work / "nas-root"
                 installer = HubInstaller(
@@ -599,30 +599,110 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                             "group": "www-data",
                             "extra_groups": [],
                         }
-                    worker_proc = subprocess.run(
-                        [sys.executable, "-c", probe_code, str(proxy_sock_path), "sysmon"],
+                    for pkg_to_install in ("sysmon", "motrix"):
+                        worker_proc = subprocess.run(
+                            [sys.executable, "-c", probe_code, str(proxy_sock_path), pkg_to_install],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            **run_kwargs,
+                        )
+                        self.assertEqual(worker_proc.stdout.strip(), "200")
+
+                    installed_unit = nas_root / "etc/systemd/system/xiaomi-sysmon.service"
+                    motrix_unit = nas_root / "etc/systemd/system/motrix-web-proxy.service"
+                    installed_state = nas_root / "data/plugin/plugin-hub/state/sysmon.json"
+                    ws_ticket_file = nas_root / "data/backup/plugins/motrix/ws-ticket"
+                    operator_token_file = nas_root / "data/motrix-server/data/operator-token"
+                    motrix_nginx = nas_root / "etc/nginx/conf.d/luci/xiaomi-motrix.conf"
+                    motrix_launcher = nas_root / "data/plugin/motrix/current/launch_web_proxy.py"
+
+                    self.assertEqual(stat.S_IMODE(installed_unit.stat().st_mode), 0o644)
+                    self.assertEqual(stat.S_IMODE(motrix_unit.stat().st_mode), 0o644)
+                    self.assertEqual(stat.S_IMODE(installed_state.parent.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(installed_state.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(ws_ticket_file.parent.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(ws_ticket_file.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(motrix_nginx.stat().st_mode), 0o600)
+
+                    ws_ticket = ws_ticket_file.read_text(encoding="ascii").strip()
+                    operator_token = operator_token_file.read_text(encoding="utf-8").strip()
+                    motrix_unit_text = motrix_unit.read_text(encoding="utf-8")
+                    self.assertNotIn(ws_ticket, motrix_unit_text)
+                    self.assertNotIn(operator_token, motrix_unit_text)
+                    self.assertIn("--ticket-file /data/backup/plugins/motrix/ws-ticket", motrix_unit_text)
+
+                    launcher_env = dict(os.environ, HUB_TEST_DUMP_PROXY_ARGV="1")
+                    launcher_kwargs: dict[str, Any] = {}
+                    if os.geteuid() == 0:
+                        launcher_kwargs = {"user": 10001, "group": 10001, "extra_groups": []}
+                    launcher_proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(motrix_launcher),
+                            "--unix-socket",
+                            "/run/motrix-web-proxy/proxy.sock",
+                            "--prefix-base",
+                            "/plugin/10001/motrix/api",
+                            "--ticket-file",
+                            str(ws_ticket_file),
+                            "--public-origin",
+                            "http://127.0.0.1:8080",
+                        ],
                         capture_output=True,
                         text=True,
                         check=True,
-                        **run_kwargs,
+                        env=launcher_env,
+                        **launcher_kwargs,
                     )
-                    self.assertEqual(worker_proc.stdout.strip(), "200")
-
-                    installed_unit = nas_root / "etc/systemd/system/xiaomi-sysmon.service"
-                    installed_state = nas_root / "data/plugin/plugin-hub/state/sysmon.json"
-                    self.assertEqual(stat.S_IMODE(installed_unit.stat().st_mode), 0o644)
-                    self.assertEqual(stat.S_IMODE(installed_state.parent.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE(installed_state.stat().st_mode), 0o600)
+                    self.assertEqual(
+                        json.loads(launcher_proc.stdout.strip()),
+                        [
+                            "--unix-socket",
+                            "/run/motrix-web-proxy/proxy.sock",
+                            "--prefix",
+                            f"/plugin/10001/motrix/api/{ws_ticket}",
+                            "--public-origin",
+                            "http://127.0.0.1:8080",
+                        ],
+                    )
 
                     if os.geteuid() == 0:
                         import pwd
 
                         self.assertEqual(installed_unit.stat().st_gid, 0)
+                        self.assertEqual(motrix_unit.stat().st_gid, 0)
                         self.assertEqual(installed_state.parent.stat().st_gid, 0)
                         self.assertEqual(installed_state.stat().st_gid, 0)
+                        self.assertEqual(ws_ticket_file.stat().st_uid, 10001)
+                        self.assertEqual(ws_ticket_file.stat().st_gid, 10001)
 
-                        # Verify www-data proxy group cannot modify or replace the installed systemd unit or managed state
-                        for protected_path in (installed_unit, installed_state, installed_state.parent / "injected.json"):
+                        # Verify www-data cannot read secret ticket/nginx files
+                        for secret_path in (ws_ticket_file, motrix_nginx):
+                            read_attempt = subprocess.run(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    "import pathlib, sys; pathlib.Path(sys.argv[1]).read_text()",
+                                    str(secret_path),
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                user="www-data",
+                                group="www-data",
+                                extra_groups=[],
+                            )
+                            self.assertNotEqual(read_attempt.returncode, 0)
+                            self.assertIn("PermissionError", read_attempt.stderr)
+
+                        # Verify www-data proxy group cannot modify or replace the installed systemd units or managed state
+                        for protected_path in (
+                            installed_unit,
+                            motrix_unit,
+                            installed_state,
+                            installed_state.parent / "injected.json",
+                        ):
                             write_attempt = subprocess.run(
                                 [
                                     sys.executable,

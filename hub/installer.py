@@ -55,14 +55,74 @@ ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
 [Install]
 WantedBy=multi-user.target
 """
+MOTRIX_PROXY_LAUNCHER_CODE = """#!/usr/bin/env python3
+\"\"\"Launch Motrix web_proxy.py after loading the WebSocket ticket from a restricted file.\"\"\"
+
+from __future__ import annotations
+
+import argparse
+import re
+import runpy
+import sys
+from pathlib import Path
+
+TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Motrix web_proxy launcher")
+    parser.add_argument("--unix-socket", required=True)
+    parser.add_argument("--prefix-base", required=True)
+    parser.add_argument("--ticket-file", type=Path, required=True)
+    parser.add_argument("--public-origin", required=True)
+    args = parser.parse_args(argv)
+
+    ticket = args.ticket_file.read_text(encoding="ascii").strip()
+    if not TICKET_RE.fullmatch(ticket):
+        raise SystemExit("Invalid Motrix WebSocket ticket in ticket-file")
+
+    prefix = f"{args.prefix_base.rstrip('/')}/{ticket}"
+    target = Path(__file__).resolve().with_name("web_proxy.py")
+    sys.argv = [
+        str(target),
+        "--unix-socket",
+        args.unix_socket,
+        "--prefix",
+        prefix,
+        "--public-origin",
+        args.public_origin,
+    ]
+    runpy.run_path(str(target), run_name="__main__")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
 
 
 class HubError(RuntimeError):
     """Raised when a hub install, uninstall, or restore operation fails."""
 
 
+def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
+    missing: list[Path] = []
+    curr = dir_path
+    while not curr.exists() and not curr.is_symlink():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=mode, exist_ok=True)
+        try:
+            os.chmod(new_dir, mode)
+        except OSError:
+            pass
+
+
 def _replace_tree_or_file(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_traversable(dst.parent, 0o755)
     _remove_path(dst)
     if src.is_symlink():
         try:
@@ -72,6 +132,11 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
             pass
     if src.is_dir():
         shutil.copytree(src, dst)
+        for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir())):
+            try:
+                os.chmod(sub_dir, 0o755)
+            except OSError:
+                pass
     else:
         shutil.copy2(src, dst)
 
@@ -84,7 +149,7 @@ def _remove_path(target: Path) -> None:
 
 
 def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
-    link_path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_traversable(link_path.parent, 0o755)
     _remove_path(link_path)
     try:
         link_path.symlink_to(target_dir, target_is_directory=True)
@@ -122,6 +187,7 @@ class HubInstaller:
         self.execute_system = execute_system
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
+        _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
         self.ui_cache_dir = self.hub_root / "ui-cache"
         self.migrations_dir = self.hub_root / "migrations"
@@ -372,23 +438,51 @@ class HubInstaller:
                         continue
         raise HubError("Unable to determine NAS IPv4 address for Motrix web proxy")
 
+    def _resolve_nas_user_ids(self) -> tuple[int, int] | None:
+        if os.name == "nt":
+            return None
+        try:
+            import pwd
+
+            pw = pwd.getpwnam(self.user_id)
+            return pw.pw_uid, pw.pw_gid
+        except Exception:
+            try:
+                uid = int(self.uid_num)
+                return uid, uid
+            except ValueError:
+                return None
+
     def _ensure_motrix_credentials_and_patch_ui(
         self,
         staging_dir: Path,
         created_paths: list[Path],
     ) -> dict[str, str]:
         ws_ticket_file = self._host("/data/backup/plugins/motrix/ws-ticket")
+        _mkdir_traversable(ws_ticket_file.parent.parent, 0o755)
+        ws_ticket_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(ws_ticket_file.parent, 0o700)
+        except OSError:
+            pass
         if ws_ticket_file.is_file() and ws_ticket_file.stat().st_size > 0:
             ws_ticket = ws_ticket_file.read_text(encoding="ascii").strip()
         else:
-            ws_ticket_file.parent.mkdir(parents=True, exist_ok=True)
             ws_ticket = secrets.token_hex(32)
             created_paths.append(ws_ticket_file)
-            ws_ticket_file.write_text(ws_ticket, encoding="ascii")
-            try:
-                os.chmod(ws_ticket_file, 0o600)
-            except OSError:
-                pass
+            ws_ticket_file.write_text(ws_ticket + "\n", encoding="ascii")
+        try:
+            os.chmod(ws_ticket_file, 0o600)
+        except OSError:
+            pass
+        if os.name != "nt" and hasattr(os, "chown") and hasattr(os, "geteuid") and os.geteuid() == 0:
+            ug = self._resolve_nas_user_ids()
+            if ug is not None:
+                try:
+                    os.chown(ws_ticket_file.parent, ug[0], ug[1])
+                    os.chown(ws_ticket_file, ug[0], ug[1])
+                except OSError:
+                    pass
         if not MOTRIX_TICKET_RE.fullmatch(ws_ticket):
             raise HubError("Invalid Motrix WebSocket ticket format")
 
@@ -410,6 +504,14 @@ class HubInstaller:
             )
         if not MOTRIX_TOKEN_RE.fullmatch(operator_token):
             raise HubError("Invalid Motrix operator token format")
+
+        launcher_path = staging_dir / "runtime" / "launch_web_proxy.py"
+        if launcher_path.parent.is_dir():
+            launcher_path.write_text(MOTRIX_PROXY_LAUNCHER_CODE, encoding="utf-8")
+            try:
+                os.chmod(launcher_path, 0o755)
+            except OSError:
+                pass
 
         patch_script = staging_dir / "runtime" / "patch-web-assets.py"
         ui_stage = staging_dir / "ui"
@@ -444,21 +546,21 @@ class HubInstaller:
         if not _is_same_dir(current_hub_pkg, HUB_PACKAGE_DIR):
             hub_release = self.hub_root / "releases" / f"hub-{op_id}"
             hub_pkg_dst = hub_release / "hub"
-            hub_pkg_dst.mkdir(parents=True, exist_ok=True)
+            _mkdir_traversable(hub_pkg_dst, 0o755)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
                 shutil.copytree(web_src, hub_pkg_dst / "web", dirs_exist_ok=True)
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
-            deployed_tpl.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
             created_hub_release = hub_release
             _link_or_copy_dir(hub_release, hub_current)
 
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
-        restore_unit_target.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_traversable(restore_unit_target.parent, 0o755)
         restore_unit_target.write_bytes(rendered_unit.encode("utf-8"))
         try:
             os.chmod(restore_unit_target, 0o644)
@@ -747,16 +849,21 @@ class HubInstaller:
                 _link_or_copy_dir(ui_target, www_link)
                 _replace_tree_or_file(staging_dir / "icon", icon_target)
 
+                svc_extra = (
+                    {"__NAS_IP__": extra_vars["__NAS_IP__"]}
+                    if extra_vars and "__NAS_IP__" in extra_vars
+                    else None
+                )
                 svc_content = self._render_template(
                     (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8"),
-                    extra=extra_vars,
+                    extra=svc_extra,
                 ).replace("\r\n", "\n")
                 nginx_content = self._render_template(
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
                     extra=extra_vars,
                 ).replace("\r\n", "\n")
-                service_target.parent.mkdir(parents=True, exist_ok=True)
-                nginx_target.parent.mkdir(parents=True, exist_ok=True)
+                _mkdir_traversable(service_target.parent, 0o755)
+                _mkdir_traversable(nginx_target.parent, 0o755)
                 service_target.write_bytes(svc_content.encode("utf-8"))
                 nginx_target.write_bytes(nginx_content.encode("utf-8"))
                 try:
