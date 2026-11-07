@@ -1314,10 +1314,12 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
+        require_account_header: bool = False,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
+        self.require_account_header = require_account_header
         self.proxy_token = proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
@@ -1419,6 +1421,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
+        require_account_header: bool = False,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -1430,6 +1433,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
             trusted_proxy=True,
             proxy_token=proxy_token,
             socket_group=socket_group,
+            require_account_header=require_account_header,
         )
 
 
@@ -1554,6 +1558,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
+        if self.dm_server.require_account_header:
+            return self.headers.get('X-Xiaomi-Authenticated-User', '').strip() in self.dm_server.admin_users
         role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
@@ -1570,6 +1576,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
+        if self.dm_server.require_account_header:
+            return not self._is_trusted_client()
         if not self.dm_server.dev and not self._is_trusted_proxy():
             if (
                 self.headers.get("X-Xiaomi-Client-Verify")
@@ -1801,8 +1809,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
     parser.add_argument("--dev", action="store_true")
+    parser.add_argument('--native-access-file', type=Path, default=os.environ.get('NATIVE_ACCESS_FILE'))
     args = parser.parse_args(argv)
     os.umask(0o077)
+    admin_users = None
+    if args.native_access_file:
+        access = json.loads(args.native_access_file.read_text(encoding='utf-8'))
+        if access['user_id'] != args.user_id or not access['allowed_users']:
+            raise SystemExit('Native access configuration does not match the service owner')
+        admin_users = set(access['allowed_users'])
 
     backend = DeviceMonitorBackend(
         state_dir=args.state_dir,
@@ -1823,6 +1838,8 @@ def main(argv: list[str] | None = None) -> int:
             dev=False,
             user_id=args.user_id,
             socket_group=args.socket_group,
+            admin_users=admin_users,
+            require_account_header=bool(args.native_access_file),
         )
         health_srv = DeviceManagerHTTPServer(
             (args.host, args.port),

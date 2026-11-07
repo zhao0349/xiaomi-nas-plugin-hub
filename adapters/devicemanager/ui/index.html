@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="csrf-token" content="__CSRF_TOKEN__" />
   <meta name="session-token" content="__SESSION_TOKEN__" />
+  <meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__" />
   <title>设备管家 · 小米智能存储</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -17,6 +18,7 @@
         <p class="dm-meta" id="hostMeta">主机加载中…</p>
       </div>
       <div class="dm-actions">
+        <a id="returnToMarket" class="btn" hidden>返回插件市场</a>
         <span class="dm-updated" id="updatedAt">等待首次同步…</span>
         <button type="button" class="dm-btn" id="refreshBtn">立即刷新</button>
       </div>

@@ -18,12 +18,21 @@
   }
 
   function resolveApiUrl(subPath) {
+    var injected = metaContent('plugin-base-path');
+    if (injected.indexOf('/plugin/') === 0) return injected + '/api/' + subPath.replace(/^\/+/, '');
     var pathname = window.location.pathname || "/";
     var match = pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
     var prefix = match
       ? match[1]
       : pathname.replace(/\/index\.html$/, "").replace(/\/$/, "");
     return prefix + "/api/" + subPath.replace(/^\/+/, "");
+  }
+
+  var communityPrefix = metaContent('plugin-base-path');
+  var returnLink = $('returnToMarket');
+  if (returnLink && communityPrefix.indexOf('/plugin/') === 0) {
+    returnLink.href = communityPrefix.replace(/\/apps\/devicemanager$/, '') + '/index.html#/';
+    returnLink.hidden = false;
   }
 
   function authHeaders(withCsrf) {

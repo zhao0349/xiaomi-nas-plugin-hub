@@ -2,6 +2,8 @@
 
 2026-11-08：RP05 固件 1.0.9.464 已通过本轮单入口验收。官方目录刷新后，所有者可以从小米客户端在移动网络下立即打开“社区插件市场”。本轮没有部署子插件，也没有重启设备。
 
+后续旧前端功能修复已将设备管家纳入市场内部导航，并修复 PNG 图标、桌面 API 路径及两列表重复分类，当前进展见 [旧前端客户端验收](LEGACY_CLIENT_ACCEPTANCE.md)。下文验收记录保留单入口首批的范围。
+
 ## 实现与身份边界
 
 固件的 `luci.function.NasPluginCenter` 用 `plugincenter -u <user> list` 生成市场列表和应用列表，用 `plugincenter -u <user> -p <plugin> info` 查询详情。固件原有 CGI 在调用这些函数前完成证书或令牌认证，设置 `USER`、`MIUID` 等环境变量。
@@ -32,7 +34,7 @@
 | `/data/plugin/plugin-hub/admin-token` | 本项目市场会话签名材料 |
 | `/etc/systemd/system/xiaomi-plugin-hub.service` | 市场服务 |
 | `/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` | 四个 API 精确地址及本项目页面路由 |
-| `/data/plugin/www/icon/pluginhub.svg` | 本项目图标 |
+| `/data/plugin/www/icon/pluginhub.icon` | PNG 图标；旧 SVG 在后续兼容修复中替换 |
 
 撤下步骤只作用于本项目资源，保留目录、持久化状态和备份，不回写任何旧用户列表：
 

@@ -1,5 +1,7 @@
 const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
 const sessionToken = document.querySelector('meta[name="session-token"]')?.content || '';
+const hubPrefix = HubNavigation.basePrefix(window.location.pathname, document.querySelector('meta[name="plugin-base-path"]')?.content);
+const hubUrl = path => HubNavigation.resourceUrl(hubPrefix, path);
 const categoryFilterBar = document.getElementById('categoryFilterBar');
 const pluginGrid = document.getElementById('pluginGrid');
 const officialAppList = document.getElementById('officialAppList');
@@ -77,7 +79,7 @@ function createPluginCard(pkg) {
 
   const icon = document.createElement('img');
   icon.className = 'plugin-icon';
-  icon.src = `catalog/${pkg.icon}`;
+  icon.src = hubUrl(`catalog/${pkg.icon}`);
   icon.alt = pkg.name;
 
   const meta = document.createElement('div');
@@ -128,7 +130,7 @@ function createPluginCard(pkg) {
     const openLink = document.createElement('a');
     openLink.className = 'btn btn-secondary';
     openLink.href = pkg.entryUrl;
-    openLink.target = '_blank';
+    openLink.target = '_self';
     openLink.rel = 'noopener noreferrer';
     openLink.textContent = '打开插件';
     btnGroup.append(openLink);
@@ -180,7 +182,7 @@ function renderPluginGrid() {
 
 async function refreshCatalog() {
   try {
-    const resp = await fetch('api/catalog', {
+    const resp = await fetch(hubUrl('api/catalog'), {
       credentials: 'same-origin',
       cache: 'no-store',
       headers: { 'X-Hub-Session': sessionToken },
@@ -210,7 +212,7 @@ async function runMutation(action, pkg, btn) {
   btn.disabled = true;
   btn.textContent = action === 'install' ? '处理中…' : '卸载中…';
   try {
-    const resp = await fetch(`api/${action}`, {
+    const resp = await fetch(hubUrl(`api/${action}`), {
       method: 'POST',
       credentials: 'same-origin',
       headers: {
