@@ -41,6 +41,18 @@
 
 不得把本交接文档当作真机部署或自动合并授权。
 
+## M5 云盘退出登录与重新授权（115、阿里云盘）
+
+**现有行为（锁定上游源码静态核对）**。两个插件的已连接卡片都有“解除连接”，调用 `POST /api/auth/unbind`。解绑清除本插件在 NAS 上保存的令牌和账号信息，保留 App ID，把现有任务的定时开关设为关闭，允许再次发起扫码授权。该操作不删除已写入的 NAS 文件或云端文件，也未调用提供商的授权撤销接口。真实账号退出、再授权及运行中传输尚待验证。[115 解绑](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-115-sync-plugin/server.py#L422-L432) · [阿里云盘解绑](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-aliyundrive-sync-plugin/server.py#L541-L550)
+
+**后端缺口**。两者都按插件保存一份任务列表。解绑后，状态接口仍能返回旧任务，任务路径、运行摘要和日志未按云盘账号隔离；阿里云盘任务还保留用于增量比对的文件清单。重新授权会替换当前账号，原任务可被手动运行或重新启用。解绑也没有等待已排队或运行中的传输结束。仅在页面隐藏旧任务不足以隔离账号。[115 状态与任务](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-115-sync-plugin/server.py#L312-L333) · [阿里云盘任务与增量清单](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-aliyundrive-sync-plugin/server.py#L595-L630)
+
+**下一批的行为与验收**（待实现）：
+
+- 在已连接卡片显示账号标识和“退出登录”。确认时说明范围为当前 NAS 上的此网盘插件，已同步文件保留、定时任务暂停。若有在途任务，建议暂缓退出并显示原因；后端须协调任务调度、旧授权会话及迟到的状态更新，确认成功后再回到“连接账号”。
+- 用户文件与账号工作数据分开处理。退出时清除临时目录列表、授权界面和选中路径。旧任务、日志、增量清单及已有续传信息按原账号隔离，退出后及其他账号登录时均不可读取、执行或复用。旧版记录无法确认归属时保持停用并隔离；账号昵称不能证明归属。若以后允许原账号恢复旧任务，须先确认稳定账号标识，再由用户显式恢复。
+- 分别核验两款插件的“A 有任务 → 退出 → B 扫码登录”：NAS 与云端已有文件保留，B 从自己的任务及目录开始，A 的历史和未完成传输不会出现在 B 的会话中。待账号与独立测试目录可用后补真机验证。多账号原地无缝切换归档待议，本阶段只设计退出后重新授权。
+
 ## 已解决的设计与实现问题（M0-M1 及 Issue #7）
 
 1. **`bundle-v1` 与统一监控插件（`devicemanager`）目录/服务要求**：已通过 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) 与 [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf) 统一系统监控入口（`127.0.0.1:18080`，健康探针 `/healthz`），并移除重复的 `sysmon`。
