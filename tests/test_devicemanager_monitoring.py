@@ -601,8 +601,10 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
         self.assertIn(r"(\/plugin\/[^\/]+\/[^\/]+)", app_js)
         self.assertIn("@media (max-width: 768px)", styles_css)
         self.assertIn("@media (max-width: 480px)", styles_css)
-        self.assertIn("RuntimeDirectoryMode=0700", service_unit)
-        self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock", service_unit)
+        self.assertIn("Group=www-data", service_unit)
+        self.assertIn("RuntimeDirectoryMode=0750", service_unit)
+        self.assertIn("UMask=0007", service_unit)
+        self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
         self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
         self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
 
@@ -666,15 +668,24 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             # Start production management entry (permission-isolated Unix socket where AF_UNIX is supported)
             if hasattr(socket, "AF_UNIX"):
-                sock_path = root / "run" / "xiaomi-device-manager" / "http.sock"
+                import os
+
+                shared_run = root / "run"
+                shared_run.mkdir(parents=True, exist_ok=True)
+                os.chmod(shared_run, 0o755)
+                sock_path = shared_run / "xiaomi-device-manager" / "http.sock"
+                worker_gid = os.getegid()
                 server = dm.DeviceManagerUnixHTTPServer(
                     sock_path,
                     backend=backend,
                     ui_dir=ui_dir,
                     dev=False,
+                    socket_group=worker_gid,
                 )
-                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o700)
-                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o660)
+                self.assertEqual(sock_path.stat().st_gid, worker_gid)
                 host_base = "http://localhost"
                 opener = build_opener(_UnixHTTPHandler(sock_path))
                 open_url = opener.open
@@ -849,6 +860,165 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access(
+        self,
+    ) -> None:
+        import os
+        import socket
+        import stat
+        import threading
+        from typing import Any
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            os.chmod(work, 0o755)
+            shared_run = work / "run"
+            shared_run.mkdir(parents=True, exist_ok=True)
+            os.chmod(shared_run, 0o755)
+
+            # 1. Existing shared parent directory permissions are never modified
+            real_chmod = os.chmod
+            chmod_targets: list[Path] = []
+
+            def _record_chmod(target: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+                chmod_targets.append(Path(target))
+                real_chmod(target, mode, *args, **kwargs)
+
+            with patch.object(dm.os, "chmod", side_effect=_record_chmod):
+                dm.prepare_unix_socket_path(shared_run / "plugin.sock")
+            self.assertNotIn(shared_run, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+
+            chmod_targets.clear()
+            nested_sock = shared_run / "new-dm-dir" / "http.sock"
+            with patch.object(dm.os, "chmod", side_effect=_record_chmod):
+                dm.prepare_unix_socket_path(nested_sock)
+            self.assertNotIn(shared_run, chmod_targets)
+            self.assertIn(nested_sock.parent, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(nested_sock.parent.stat().st_mode), 0o750)
+
+            # 2. Regular files and directories at socket_path raise FileExistsError and are preserved
+            regular_file = shared_run / "important.conf"
+            regular_file.write_text("do-not-delete\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                dm.prepare_unix_socket_path(regular_file)
+            self.assertTrue(regular_file.is_file())
+            self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+            existing_dir = shared_run / "sub-dir"
+            existing_dir.mkdir()
+            with self.assertRaises(FileExistsError):
+                dm.prepare_unix_socket_path(existing_dir)
+            self.assertTrue(existing_dir.is_dir())
+
+            if hasattr(socket, "AF_UNIX"):
+                ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+                backend = dm.DeviceMonitorBackend(
+                    state_dir=work / "state",
+                    proc_root=work / "proc",
+                    sys_root=work / "sys",
+                    pool_mount=work / "pool0",
+                    cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"),
+                    statvfs_reader=lambda p: None,
+                    boot_id_reader=lambda: "boot-sock",
+                    shutdown_executor=lambda: self.fail("must not poweroff"),
+                )
+
+                # Confirm DeviceManagerUnixHTTPServer also preserves regular_file on init failure
+                with self.assertRaises(FileExistsError):
+                    dm.DeviceManagerUnixHTTPServer(
+                        regular_file,
+                        backend=backend,
+                        ui_dir=ui_dir,
+                    )
+                self.assertTrue(regular_file.is_file())
+                self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+                # Stale S_ISSOCK socket is cleaned up and rebound cleanly
+                stale_sock_path = shared_run / "new-dm-dir" / "stale.sock"
+                stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    stale_sock.bind(str(stale_sock_path))
+                finally:
+                    stale_sock.close()
+                self.assertTrue(stat.S_ISSOCK(os.lstat(stale_sock_path).st_mode))
+
+                import grp
+
+                target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
+                expected_gid = dm.resolve_socket_gid(target_group)
+                dm.prepare_unix_socket_path(stale_sock_path, socket_group=target_group)
+                self.assertFalse(stale_sock_path.exists())
+
+                proxy_sock_path = shared_run / "dm-proxy" / "http.sock"
+                srv = dm.DeviceManagerUnixHTTPServer(
+                    proxy_sock_path,
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    dev=False,
+                    socket_group=target_group,
+                )
+                thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(proxy_sock_path.parent.stat().st_mode), 0o750)
+                    self.assertEqual(stat.S_IMODE(proxy_sock_path.stat().st_mode), 0o660)
+                    self.assertEqual(proxy_sock_path.parent.stat().st_gid, expected_gid)
+                    self.assertEqual(proxy_sock_path.stat().st_gid, expected_gid)
+
+                    probe_code = (
+                        "import http.client, socket, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "s.settimeout(5)\n"
+                        "s.connect(sys.argv[1])\n"
+                        "c = http.client.HTTPConnection('localhost', timeout=5)\n"
+                        "c.sock = s\n"
+                        "c.request('GET', '/plugin/u10001/devicemanager/index.html', headers={\n"
+                        "    'X-Xiaomi-Client-Verify': 'SUCCESS',\n"
+                        "    'X-Xiaomi-Client-DN': 'CN=nas.10001.client'\n"
+                        "})\n"
+                        "r = c.getresponse()\n"
+                        "print(r.status)\n"
+                    )
+                    run_kwargs: dict[str, Any] = {}
+                    if os.geteuid() == 0:
+                        run_kwargs = {
+                            "user": "www-data",
+                            "group": "www-data",
+                            "extra_groups": [],
+                        }
+                    worker_proc = subprocess.run(
+                        [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        **run_kwargs,
+                    )
+                    self.assertEqual(worker_proc.stdout.strip(), "200")
+
+                    if os.geteuid() == 0:
+                        import pwd
+
+                        nobody_pw = pwd.getpwnam("nobody")
+                        unpriv_proc = subprocess.run(
+                            [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            user=nobody_pw.pw_uid,
+                            group=nobody_pw.pw_gid,
+                            extra_groups=[],
+                        )
+                        self.assertNotEqual(unpriv_proc.returncode, 0)
+                        self.assertIn("PermissionError", unpriv_proc.stderr)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
     def test_build_catalog_rejects_unverified_checkout_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,18 +4,21 @@ After=network.target nginx.service xiaomi-plugin-hub-restore.service
 
 [Service]
 Type=simple
+User=root
+Group=www-data
 WorkingDirectory=/data/plugin/plugin-hub/current
 RuntimeDirectory=xiaomi-plugin-hub
-RuntimeDirectoryMode=0700
-UMask=0077
+RuntimeDirectoryMode=0750
+UMask=0007
 Environment=HOST=127.0.0.1
 Environment=PORT=18119
 Environment=UNIX_SOCKET=/run/xiaomi-plugin-hub/http.sock
+Environment=SOCKET_GROUP=www-data
 Environment=NAS_USER_ID=__NAS_USER_ID__
 Environment=CATALOG_DIR=/data/plugin/plugin-hub/catalog
 Environment=PUBLIC_KEY=/data/plugin/plugin-hub/catalog/repository-public.pem
 Environment=ADMIN_TOKEN_FILE=/data/plugin/plugin-hub/admin-token
-ExecStart=/usr/bin/python3 -m hub.server --unix-socket /run/xiaomi-plugin-hub/http.sock
+ExecStart=/usr/bin/python3 -m hub.server --unix-socket /run/xiaomi-plugin-hub/http.sock --socket-group www-data
 Restart=on-failure
 RestartSec=3
 

@@ -139,7 +139,7 @@
   - 新增自研插件中心服务 [`hub/server.py`](../hub/server.py)、响应式桌面/移动端前端 [`hub/web/`](../hub/web/)（含 `@media (max-width: 640px)` 窄屏布局、分类筛选、官方应用只读共存栏、独立同源打开入口与 CSRF 保护的安装/升级/卸载操作）及部署模板 [`adapters/hub-store/`](../adapters/hub-store/)。
   - 新增发布包与仓库隐私/完整性校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 与回归测试 [`tests/test_m4_experience_and_delivery.py`](../tests/test_m4_experience_and_delivery.py)，更新 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [部署与回退计划](DEPLOYMENT.md)。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：22 项测试全部通过。
+  - `python -X utf8 -m unittest discover -s tests -v`：23 项测试全部通过。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 9 款签名包并执行 `scripts/verify_release.py`，31 项文件校验和、分离签名、包内清单与隐私扫描全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机与授权账户条件**：真机客户端 WebView 渲染、真机重启与 OTA 兼容性、`115sync` / `aliyundrivesync` 真实云盘账号授权、`webdav` ARM64 `rclone` 真机运行及 `motrix` / `qbittorrent` 真机容器下载落盘。
@@ -155,7 +155,7 @@
   - 批次 D：新增原创图标 [`adapters/devicemanager/assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png)，更新 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`hub/installer.py`](../hub/installer.py) 与 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，一次性删除 `adapters/sysmon/` 与 `tests/test_sysmon_adapter.py`，将标准插件目录收敛为 8 款插件。
   - 批次 E：更新全量离线测试、CI 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与交接文档，完成 8 插件目录构建、签名与隐私校验及生命周期验证。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
-  - `python -X utf8 -m unittest discover -s tests -v`：25 项测试全部通过。
+  - `python -X utf8 -m unittest discover -s tests -v`：27 项测试全部通过。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 8 款签名包并执行 `scripts/verify_release.py`：28 项文件校验和、分离签名、包内清单与 59 项仓库源码隐私扫描全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序；UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权。

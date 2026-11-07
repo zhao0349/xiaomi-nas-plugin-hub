@@ -27,6 +27,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import stat
 import subprocess
 import threading
 import time
@@ -38,26 +39,80 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows
+    grp = None  # type: ignore[assignment]
+
 
 PLUGIN_VERSION = "1.0.0-hub.1"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
+DEFAULT_SOCKET_GROUP = "www-data"
 UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_RETRY_THROTTLE_SEC = 30
 PHYSICAL_DISK_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+)$")
 VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
 
 
-def prepare_unix_socket_path(socket_path: str | Path) -> Path:
+def resolve_socket_gid(socket_group: str | int | None) -> int | None:
+    if socket_group is None:
+        return None
+    if isinstance(socket_group, int):
+        return socket_group
+    group_str = str(socket_group).strip()
+    if not group_str:
+        return None
+    if group_str.isdigit():
+        return int(group_str)
+    if grp is None:
+        raise RuntimeError(f"POSIX group resolution is unavailable for {group_str!r}")
+    try:
+        return grp.getgrnam(group_str).gr_gid
+    except KeyError as exc:
+        raise KeyError(f"Unknown socket group: {group_str!r}") from exc
+
+
+def prepare_unix_socket_path(
+    socket_path: str | Path,
+    socket_group: str | int | None = None,
+) -> Path:
     sock_file = Path(socket_path)
     sock_dir = sock_file.parent
-    sock_dir.mkdir(parents=True, exist_ok=True)
+    gid = resolve_socket_gid(socket_group)
+    dir_mode = 0o700 if socket_group == "" else 0o750
+
     try:
-        os.chmod(sock_dir, 0o700)
-    except OSError:
-        pass
-    if sock_file.exists() or sock_file.is_symlink():
+        st = os.lstat(sock_file)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISSOCK(st.st_mode):
+        raise FileExistsError(
+            f"Refusing to remove existing non-socket path: {sock_file}"
+        )
+
+    missing_dirs: list[Path] = []
+    curr = sock_dir
+    while not curr.exists() and not curr.is_symlink():
+        missing_dirs.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+
+    if missing_dirs:
+        for new_dir in reversed(missing_dirs):
+            new_dir.mkdir(mode=dir_mode, exist_ok=False)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(new_dir, -1, gid)
+            try:
+                os.chmod(new_dir, dir_mode)
+            except OSError:
+                pass
+    elif not sock_dir.is_dir():
+        raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
+
+    if st is not None:
         sock_file.unlink()
     return sock_file
 
@@ -1226,11 +1281,14 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         admin_users: set[str] | None = None,
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
+        socket_group: str | int | None = None,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
         self.proxy_token = proxy_token
+        self.socket_group = socket_group
+        self._bound_unix_socket = False
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id.lstrip("u")
@@ -1261,14 +1319,19 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
-            prepare_unix_socket_path(self.socket_path)
+            gid = resolve_socket_gid(self.socket_group)
+            prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
+            sock_mode = 0o600 if self.socket_group == "" else 0o660
             old_umask = os.umask(0o177)
             try:
                 socketserver.TCPServer.server_bind(self)
+                self._bound_unix_socket = True
             finally:
                 os.umask(old_umask)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(self.socket_path, -1, gid)
             try:
-                os.chmod(self.socket_path, 0o600)
+                os.chmod(self.socket_path, sock_mode)
             except OSError:
                 pass
             self.server_name = "localhost"
@@ -1284,9 +1347,10 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         super().server_close()
-        if self.socket_path is not None:
+        if self.socket_path is not None and self._bound_unix_socket:
             try:
-                if self.socket_path.exists() or self.socket_path.is_symlink():
+                st = os.lstat(self.socket_path)
+                if stat.S_ISSOCK(st.st_mode):
                     self.socket_path.unlink()
             except OSError:
                 pass
@@ -1322,6 +1386,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         user_id: str | None = None,
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
+        socket_group: str | int | None = None,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -1332,6 +1397,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
             admin_users=admin_users,
             trusted_proxy=True,
             proxy_token=proxy_token,
+            socket_group=socket_group,
         )
 
 
@@ -1664,6 +1730,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
     )
     parser.add_argument(
+        "--socket-group",
+        default=os.environ.get("SOCKET_GROUP", DEFAULT_SOCKET_GROUP),
+        help="Group name or GID granted rw access to the Unix domain socket",
+    )
+    parser.add_argument(
         "--ui-dir",
         type=Path,
         default=Path(
@@ -1704,6 +1775,7 @@ def main(argv: list[str] | None = None) -> int:
             ui_dir=args.ui_dir,
             dev=False,
             user_id=args.user_id,
+            socket_group=args.socket_group,
         )
         health_srv = DeviceManagerHTTPServer(
             (args.host, args.port),

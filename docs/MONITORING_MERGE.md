@@ -43,7 +43,7 @@
 
 ### 3.1 认证与路由边界
 
-1. 生产管理入口绑定经过权限隔离的 Unix Socket `/run/xiaomi-device-manager/http.sock`（目录权限 `0700`、Socket 权限 `0600`），仅允许可信代理连接并提交认证头；回环端口 `127.0.0.1:18080` 仅保留匿名 `/healthz` 健康检查，不接受管理会话签发或接口调用。
+1. 生产管理入口绑定经过权限隔离的 Unix Socket `/run/xiaomi-device-manager/http.sock`（专用运行目录 `0750`、Socket 权限 `0660`，属组为可信反代组 `www-data`），仅允许可信代理连接并提交认证头；回环端口 `127.0.0.1:18080` 仅保留匿名 `/healthz` 健康检查，不接受管理会话签发或接口调用。
 2. `xiaomi-device-manager.conf` 将 `/plugin/u?<uid>/devicemanager/` 下的页面、静态资源与全部 `/api/*` 请求同源反代至 `http://unix:/run/xiaomi-device-manager/http.sock`，并传递 `X-Xiaomi-Client-Verify`、`X-Xiaomi-Client-DN` 与 `X-Real-IP`。
 3. 客户端访问页面入口 `/` 或 `/index.html` 时，必须通过可信代理转发的目标管理员客户端证书校验（`X-Xiaomi-Client-Verify=SUCCESS` 且 `X-Xiaomi-Client-DN` 匹配目标管理员用户），不接受无证书身份或仅凭回环 IP 的请求；校验通过后服务端签发 HMAC 会话 Cookie `xiaomi_devicemanager_session`（`HttpOnly; SameSite=Strict`）并向页面注入会话令牌与 CSRF 令牌。
 4. 除 `/healthz` 外，所有 `/api/*` 接口均校验有效会话（Cookie 或 `X-DeviceManager-Session` 头），未授权访问返回 `401 Unauthorized`；`POST /api/ups/policy` 额外校验 `X-CSRF-Token`，缺失或错误返回 `403 Forbidden`。HTTP API 不提供任何直接关机或命令执行接口。
