@@ -1,6 +1,6 @@
 # 开发交接
 
-更新日期：2026-11-06。
+更新日期：2026-11-07。
 
 ## 当前状态
 
@@ -18,7 +18,7 @@
     - 在 [`hub/installer.py`](../hub/installer.py) 中实现与上游 `scripts/control` 对齐的单向状态迁移：仅当 `/data/backup/plugins/pcbackup/state` 尚不存在时，在停用旧 `pcbackup.service` 后从 `/home/<user>/plugin/pcbackup/etc`（或 `/data/backup/plugins/pcbackup/pcbackup/etc`）通过同级临时目录原子重命名迁移到 `/data/backup/plugins/pcbackup/state`，保留原 `etc` 作为备份；当 `/data/backup/plugins/pcbackup/state` 已存在时在升级、重装、回退与卸载中绝不覆盖。
   - **M3a `motrix` 离线适配**（PR #5，分支 `m3a-motrix`）：
     - 新增 [`adapters/motrix/`](../adapters/motrix/)（[`spec.json`](../adapters/motrix/spec.json)、[`motrix-web-proxy.service`](../adapters/motrix/motrix-web-proxy.service)、[`xiaomi-motrix.conf`](../adapters/motrix/xiaomi-motrix.conf)），完成 `motrix`（`0.3.30-hub.1`，ID `95`，端口 `8080`）签名包构建。
-    - 在 [`hub/installer.py`](../hub/installer.py) 中对齐上游 `deploy/install-web-proxy.sh`、`deploy/restore.sh` 与 `scripts/control`：自动读取或生成持久化 `/data/backup/plugins/motrix/ws-ticket`（`0600`），读取 `/data/motrix-server/data/operator-token`，在安装暂存区执行 `patch-web-assets.py` 注入插件前缀与 ticket，渲染 `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`）与权限 `0600` 的 `xiaomi-motrix.conf`（同时接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf`、`motrix-restore.service` 与 `restore.sh`），在安装就绪阶段同时探测 `http://127.0.0.1:8080/healthz` 与 `/run/motrix-web-proxy/proxy.sock` 的 `/healthz`，并在卸载与启动后回退时停止 `motrix-server` 容器（同时完整保留 `/data/motrix-server/data`、`/nas/pool0/<user>/data/motrix-downloads` 与 `ws-ticket`）。
+    - 在 [`hub/installer.py`](../hub/installer.py) 中对齐上游 `deploy/install-web-proxy.sh`、`deploy/restore.sh` 与 `scripts/control`：自动读取或生成持久化 `/data/backup/plugins/motrix/ws-ticket`（有服务组时，目录和票据归 root 与服务组所有，权限分别为 `0750`、`0640`），读取 `/data/motrix-server/data/operator-token`，在安装暂存区执行 `patch-web-assets.py` 注入插件前缀与 ticket，`launch_web_proxy.py --ticket-file` 读取票据，服务单元仅引用票据文件。代理监听 `/run/motrix-web-proxy/proxy.sock`，Nginx 配置 `xiaomi-motrix.conf` 的权限为 `0600`（同时接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf`、`motrix-restore.service` 与 `restore.sh`），在安装就绪阶段同时探测 `http://127.0.0.1:8080/healthz` 与 `/run/motrix-web-proxy/proxy.sock` 的 `/healthz`，并在卸载与启动后回退时停止 `motrix-server` 容器（同时完整保留 `/data/motrix-server/data`、`/nas/pool0/<user>/data/motrix-downloads` 与 `ws-ticket`）。
   - **M3b 市场内插件统一构建与兼容验证**（PR #6，分支 `m3b-market-plugins`）：
     - 新增 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`adapters/webdav/spec.json`](../adapters/webdav/spec.json)、[`adapters/qbittorrent/spec.json`](../adapters/qbittorrent/spec.json)、[`adapters/115sync/spec.json`](../adapters/115sync/spec.json) 与 [`adapters/aliyundrivesync/spec.json`](../adapters/aliyundrivesync/spec.json)，使 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 支持通过 `--market-dir` 从锁定的 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建全套 9 款社区插件签名目录（不向本仓库复制任何上游源码或图标）。
     - 在 [`hub/installer.py`](../hub/installer.py) 中补齐 `manifest["requirements"]`（如 `115sync` 的 `runtime/requirements.txt` -> `/data/plugin/115-sync/current/lib`）校验与安装支持；在 [`hub/signing.py`](../hub/signing.py) 中对 ELF 二进制与 `/bin/*`（如 `webdav` 的 `runtime/bin/rclone`）自动赋予 `0755` 可执行权限并校验 `rclone` 锁定 SHA-256（`a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a`）；在 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 中将 `Before=` 扩展覆盖 `nginx.service` 与全部 9 款插件服务，解决 `devicemanager`、`115sync`、`aliyundrivesync` 的 Nginx `alias /home/<user>/plugin/<uiKey>/src/ui/` 在 NAS 重启后丢失前端资源的恢复缺口。
@@ -35,7 +35,7 @@
 
 ## 下一位智能体的首个任务
 
-1. 在 Issue #7 的独立 PR 完成审阅后，推进 M5 阶段的前端开发（与本 Issue #7 修复分开提交 PR）。
+1. PR #8 和 #9 已合入 main。下一项是在独立分支推进 M5 前端开发并提交 PR。
 2. 若获得用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行插件中心与 8 款已适配插件的真机共存、升级、卸载与重启验证；针对统一 `devicemanager` 重点核查目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序（UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权）。
 3. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
 
@@ -139,11 +139,13 @@
   - 新增自研插件中心服务 [`hub/server.py`](../hub/server.py)、响应式桌面/移动端前端 [`hub/web/`](../hub/web/)（含 `@media (max-width: 640px)` 窄屏布局、分类筛选、官方应用只读共存栏、独立同源打开入口与 CSRF 保护的安装/升级/卸载操作）及部署模板 [`adapters/hub-store/`](../adapters/hub-store/)。
   - 新增发布包与仓库隐私/完整性校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 与回归测试 [`tests/test_m4_experience_and_delivery.py`](../tests/test_m4_experience_and_delivery.py)，更新 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [部署与回退计划](DEPLOYMENT.md)。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：23 项测试全部通过。
+  - `python -X utf8 -m unittest discover -s tests -v`：本阶段当时的 23 项测试全部通过。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 9 款签名包并执行 `scripts/verify_release.py`，31 项文件校验和、分离签名、包内清单与隐私扫描全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机与授权账户条件**：真机客户端 WebView 渲染、真机重启与 OTA 兼容性、`115sync` / `aliyundrivesync` 真实云盘账号授权、`webdav` ARM64 `rclone` 真机运行及 `motrix` / `qbittorrent` 真机容器下载落盘。
 - **下一项具体工作**：执行 Issue #7（整合 `sysmon` 与设备管家为单一监控插件）。
+
+- 插件中心在身份冲突、缺少会话和 CSRF 错误时均在拒绝响应前只读取一次请求体。
 
 ### Issue #7 整合 `sysmon` 与设备管家（2026-11-06）
 
@@ -155,24 +157,9 @@
   - 批次 D：新增原创图标 [`adapters/devicemanager/assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png)，更新 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`hub/installer.py`](../hub/installer.py) 与 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，一次性删除 `adapters/sysmon/` 与 `tests/test_sysmon_adapter.py`，将标准插件目录收敛为 8 款插件。
   - 批次 E：更新全量离线测试、CI 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与交接文档，完成 8 插件目录构建、签名与隐私校验及生命周期验证。
 - **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
-  - `python -X utf8 -m unittest discover -s tests -v`：27 项测试全部通过。
+  - `python -X utf8 -m unittest discover -s tests -v`：本阶段当时的 27 项测试全部通过。
   - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 8 款签名包并执行 `scripts/verify_release.py`：28 项文件校验和、分离签名、包内清单与 59 项仓库源码隐私扫描全部通过。
   - 文档相对链接校验与 `git diff --check`：通过。
 - **尚未验证的真机条件**：目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序；UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权。
-- **下一项具体工作**：在 Issue #7 PR 审阅后，单独创建分支与 PR 推进 M5 阶段前端开发。
-- **下一项具体工作**：等待用户真机部署与云盘账户授权后按 [部署与回退计划](DEPLOYMENT.md) 执行真机验收。
-
-### PR #8 认证拒绝重复读取修复（2026-11-07）
-
-- 核实最新 P2 评审成立：认证拒绝已读取两字节请求体，`do_POST()` 又读取一次；新增回归测试在修复前三种拒绝路径均记录 `read(2), read(2)`。
-- 删除 `hub/server.py` 认证失败返回后的第二次读取，保留 `_require_auth()` 内发送拒绝响应前的读取。
-- 验证：`python -X utf8 -m unittest tests.test_m4_experience_and_delivery -v` 5 项通过；新增测试覆盖身份冲突、缺少会话、CSRF 错误，断言响应前及处理结束均只读一次。沙箱中 OpenSSL 启动失败，正常本地环境重跑通过；`git diff --check` 通过。
-- 下一项：同步基底修复至 PR #9，并修复设备管家同类重复读取问题。
-
-### PR #9 认证拒绝重复读取修复（2026-11-07）
-
-- 同步 PR #8 的基底修复，保留两个分支的交接记录。
-- 核实设备管家最新 P2 评审成立，删除 `adapters/devicemanager/runtime/server.py` 中认证失败返回后的第二次读取；保留拒绝响应前的读取。
-- 新增针对性回归测试，身份冲突、缺少会话、CSRF 错误三种场景在修复前均读取两次，修复后在响应前和处理结束均只读一次。
-- 验证：`python -X utf8 -m unittest tests.test_devicemanager_monitoring tests.test_m4_experience_and_delivery -v` 13 项通过；`git diff --check` 通过。Linux 代理组权限及签名目录端到端验证由 CI 执行。
-- 下一项：等待两项 PR 复审；真机验证仍未执行。
+- 设备管家的 UPS 策略接口同样覆盖三种认证拒绝路径，拒绝响应前只读取一次请求体。
+- 合并后的主干共发现 30 项单元测试。下一项工作见上文“下一位智能体的首个任务”。
