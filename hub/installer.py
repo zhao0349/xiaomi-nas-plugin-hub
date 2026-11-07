@@ -1415,6 +1415,12 @@ class HubInstaller:
                 pkg["managed"] = False
                 pkg["status"] = "external"
                 pkg["statusLabel"] = "外部安装"
+            elif pkg_id not in reg:
+                pkg["installedVersion"] = item_inv["version"]
+                pkg["managed"] = True
+                pkg["entryUrl"] = None
+                pkg["status"] = "entry_missing"
+                pkg["statusLabel"] = "客户端入口已移除"
             else:
                 installed_ver = str(item_inv.get("version") or "")
                 pkg["installedVersion"] = installed_ver

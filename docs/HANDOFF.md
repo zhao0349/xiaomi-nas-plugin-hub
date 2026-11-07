@@ -1,6 +1,8 @@
 # 开发交接
 
-更新日期：2026-11-07。
+**当前优先事项（2026-11-08）**：`pluginhub` 单一原生入口阻塞已解决并完成授权部署。官方目录刷新后，所有者已确认可在手机移动网络下打开社区插件市场；家人账号不可见且手动访问被白名单拒绝。见 [单入口实现与验收](NATIVE_ENTRY.md)。下一批先让子插件仅由社区市场提供托管导航，避免再次登记进官方用户列表；M5 仍暂缓。本轮未部署子插件、未重启设备。
+
+更新日期：2026-11-08。
 
 ## 当前状态
 
@@ -29,14 +31,14 @@
     - 新增 [docs/MONITORING_MERGE.md](MONITORING_MERGE.md)，在 [`adapters/devicemanager/`](../adapters/devicemanager/) 中交付仓库自研后端 [`runtime/server.py`](../adapters/devicemanager/runtime/server.py)、响应式桌面/移动端前端 [`ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`app.js`](../adapters/devicemanager/ui/app.js)）、原创图标 [`assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png) 及部署模板 [`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) / [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf)。
     - 统一身份为 `devicemanager`（名称 `设备管家`，版本 `1.0.0-hub.1`，ID `11001`，端口 `18080`），持久化状态目录固定为 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`，与 `releases/` 及 systemd `RuntimeDirectory` 分离）；实现单调时钟计数器差分（CPU `/proc/stat`、物理网卡与物理磁盘 `B/s`）、多路 `hwmon`/`thermal` 传感器温度与 `fan*_input` 转速、300s 缓存 + `smartctl -n standby,0` 磁盘休眠保护、10s 缓存 Docker 只读统计、60s/1440 点历史持久化及默认关闭的 UPS 连续 300s 自动关机策略（同 `boot_id` 跨服务重启恢复计时、跨主机重启自动作废）。
     - 移除原 `adapters/sysmon/`、`xiaomi-sysmon.service` 恢复依赖与 `tests/test_sysmon_adapter.py`，标准插件目录收敛为 8 款插件（`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）。
-- 未开始：M5 前端开发（按约定与本 Issue #7 修复分开提交 PR）、NAS 真机部署、云盘授权账户与真实重启/共存验证（需设备型号/固件、云盘授权与用户明确授权）。
+- 未开始：M5 前端开发、子插件新导航模式下的实机部署、云盘授权账户与真实重启/OTA 验证。市场单入口的授权部署与移动网络验收已完成，见 [本轮记录](NATIVE_ENTRY.md)。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
-- 目标设备的当前型号、固件和访问条件未在本项目核实；不要从父目录或历史对话推断为已验证。
+- 目标设备 RP05、固件 1.0.9.464 的本轮服务与访问条件已经实机核对，限制见 [本轮记录](NATIVE_ENTRY.md)。
 
 ## 下一位智能体的首个任务
 
-1. PR #8 和 #9 已合入 main。下一项是在独立分支按 [UI/UX 设计规范](UI_UX_DESIGN.md) 与 [前端技术栈约定](FRONTEND_STACK.md) 推进 M5 前端开发（M5a-M5c）并提交 PR。
-2. 若获得用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行插件中心与 8 款已适配插件的真机共存、升级、卸载与重启验证；针对统一 `devicemanager` 重点核查目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序（UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权）。
+1. 保持 `pluginhub` 为唯一原生入口。调整子插件安装/卸载与目录状态，使其仅使用社区托管记录及社区导航，不再写入官方用户列表，也不以原生条目是否存在判断可打开性。原“客户端入口已移除”状态不是该后续模型。
+2. 子插件变更验证后再推进独立实机批次，先设备管家。此次授权限于单入口部署，不扩大为重启、UPS 关机、云盘授权或其余插件部署授权；M5 在入口及子插件导航明确后，按 [UI/UX 设计规范](UI_UX_DESIGN.md) 与 [前端技术栈约定](FRONTEND_STACK.md) 继续。
 3. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
 
 不得把本交接文档当作真机部署或自动合并授权。
@@ -178,3 +180,16 @@
 - **尚未验证的真机条件**：目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序；UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权。
 - 设备管家的 UPS 策略接口同样覆盖三种认证拒绝路径，拒绝响应前只读取一次请求体。
 - 合并后的主干共发现 30 项单元测试。下一项工作见上文“下一位智能体的首个任务”。
+
+## RP05 实机验收补记（2026-11-07）
+
+固件 1.0.9.464 上，社区市场和设备管家均能启动。正常目录更新期间，plugincenter 将用户列表中的两个社区条目标为已下架并执行卸载。后续客户端 info 查询对应的 CGI 响应错误码为 5000。原生客户端入口验收仍未通过。
+
+市场目录现在会区分本地托管记录与用户注册条目：注册条目消失后显示“客户端入口已移除”，保留卸载操作。下一步须确认独立于官方目录同步的受支持登记方式；系统启动脚本中的本地 MPK 安装用于系统插件，尚无证据表明社区签名包可通过该路径注册。
+
+### 单入口修复与远程验收（2026-11-08）
+
+- 分支：`codex/native-market-entry`。独立 CGI 保留固件认证，在读取层组合所有者的 `pluginhub` 列表和详情；不写用户列表或共享目录缓存。市场页面和后端逐次校验项目白名单。实现、资源清单及撤下步骤见 [单入口记录](NATIVE_ENTRY.md)。
+- 验证：新增 4 项和既有 5 项相关回归通过；NAS 官方 Lua 处理函数验收通过；真实 HTTPS 认证链、家人拒绝访问、官方刷新后立即读取均通过。用户已确认所有者手机移动网络打开成功。
+- 收尾：Nginx、Docker、社区市场 active，设备管家 inactive。部署基线仅留在设备项目备份目录；官方条目完整保留。无重启、无子插件部署。
+- 下一项：子插件仅采用社区托管状态与导航，随后分批实机验收；当前交付不声称全插件或重启/OTA 验收完成。
