@@ -2,22 +2,53 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import socket
+import stat
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from hub.installer import HubInstaller
 from hub.manifest import compare_semver
-from hub.server import HubWebServer
+from hub.server import HubUnixWebServer, HubWebServer
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests.test_market_plugins import _create_fake_market_checkout
 from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: Path, host: str = "localhost", timeout: float = 5.0) -> None:
+        super().__init__(host, timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        af_unix = getattr(socket, "AF_UNIX")
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(str(self._sock_path))
+        self.sock = sock
+
+
+class _UnixHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, sock_path: Path) -> None:
+        super().__init__()
+        self._sock_path = sock_path
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(
+            lambda host, timeout=5.0, **kwargs: _UnixHTTPConnection(
+                self._sock_path, host=host, timeout=timeout
+            ),
+            req,
+        )
 
 
 class M4ExperienceAndDeliveryTest(unittest.TestCase):
@@ -89,12 +120,17 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             pcbackup_state["manifest"]["version"] = "2.0.0"
             pcbackup_state_path.write_text(json.dumps(pcbackup_state), encoding="utf-8")
 
-            # Verify SemVer pre-release ordering
+            # Verify SemVer pre-release ordering (dot-separated identifiers only, ASCII lexical for non-numeric)
             self.assertEqual(compare_semver("1.0.0", "2.0.0"), -1)
             self.assertEqual(compare_semver("2.0.0", "1.0.0"), 1)
             self.assertEqual(compare_semver("0.2.0-rc1", "0.2.0-rc5"), -1)
             self.assertEqual(compare_semver("0.2.0-rc5", "0.2.0"), -1)
             self.assertEqual(compare_semver("0.2.0", "0.2.0-rc5"), 1)
+            self.assertEqual(compare_semver("1.0.0-rc10", "1.0.0-rc2"), -1)
+            self.assertEqual(compare_semver("1.0.0-rc2", "1.0.0-rc10"), 1)
+            self.assertNotEqual(compare_semver("1.0.0-rc1", "1.0.0-rc.1"), 0)
+            self.assertEqual(compare_semver("1.0.0-rc1", "1.0.0-rc.1"), 1)
+            self.assertEqual(compare_semver("1.0.0-rc.2", "1.0.0-rc.10"), -1)
 
             status = installer.catalog_status()
             self.assertEqual(
@@ -118,6 +154,20 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             self.assertEqual(by_id["motrix"]["category"], "download")
 
     def test_hub_web_server_auth_csrf_install_uninstall_and_responsive_assets(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        hub_service = (repo_root / "adapters" / "hub-store" / "xiaomi-plugin-hub.service").read_text(
+            encoding="utf-8"
+        )
+        hub_nginx = (repo_root / "adapters" / "hub-store" / "xiaomi-plugin-hub.conf").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("RuntimeDirectoryMode=0700", hub_service)
+        self.assertIn("--unix-socket /run/xiaomi-plugin-hub/http.sock", hub_service)
+        self.assertIn(
+            "proxy_pass http://unix:/run/xiaomi-plugin-hub/http.sock:/plugin/__NAS_USER_ID__/pluginhub/$1$is_args$args;",
+            hub_nginx,
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -151,28 +201,101 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 root=nas_root,
                 execute_system=False,
             )
-            server = HubWebServer(
+
+            # 0. Verify raw TCP listener only serves anonymous /healthz and blocks unauthenticated or forged-header session requests
+            tcp_health_srv = HubWebServer(
                 ("127.0.0.1", 0),
                 installer=installer,
                 admin_secret="unit-test-secret-token-with-sufficient-length",
                 dev=False,
             )
-            port = server.server_address[1]
-            base_url = f"http://127.0.0.1:{port}"
+            tcp_port = tcp_health_srv.server_address[1]
+            tcp_base = f"http://127.0.0.1:{tcp_port}"
+            tcp_thread = threading.Thread(target=tcp_health_srv.serve_forever, daemon=True)
+            tcp_thread.start()
+            try:
+                with urllib.request.urlopen(f"{tcp_base}/healthz", timeout=5) as resp_tcp_h:
+                    self.assertEqual(resp_tcp_h.status, 200)
+                for local_headers in (
+                    {},
+                    {"X-Real-IP": "127.0.0.1"},
+                    {"X-Real-IP": "::1"},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_tcp_401:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{tcp_base}/", headers=local_headers),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_tcp_401.exception.code, 401)
+                    ctx_tcp_401.exception.close()
+                with self.assertRaises(urllib.error.HTTPError) as ctx_tcp_forged:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{tcp_base}/",
+                            headers={
+                                "X-Real-IP": "127.0.0.1",
+                                "X-Xiaomi-Client-Verify": "SUCCESS",
+                                "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                            },
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_tcp_forged.exception.code, 403)
+                ctx_tcp_forged.exception.close()
+            finally:
+                tcp_health_srv.shutdown()
+                tcp_health_srv.server_close()
+
+            # Start production management entry (permission-isolated Unix socket where AF_UNIX is supported)
+            if hasattr(socket, "AF_UNIX"):
+                sock_path = work / "run" / "xiaomi-plugin-hub" / "http.sock"
+                server: HubWebServer = HubUnixWebServer(
+                    sock_path,
+                    installer=installer,
+                    admin_secret="unit-test-secret-token-with-sufficient-length",
+                    dev=False,
+                )
+                self.assertEqual(stat.S_IMODE(sock_path.parent.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+                base_url = "http://localhost"
+                opener = urllib.request.build_opener(_UnixHTTPHandler(sock_path))
+                open_url = opener.open
+            else:
+                server = HubWebServer(
+                    ("127.0.0.1", 0),
+                    installer=installer,
+                    admin_secret="unit-test-secret-token-with-sufficient-length",
+                    dev=False,
+                    trusted_proxy=True,
+                )
+                port = server.server_address[1]
+                base_url = f"http://127.0.0.1:{port}"
+                open_url = urllib.request.urlopen
+
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                # 1. Health endpoint works without session
-                with urllib.request.urlopen(f"{base_url}/healthz", timeout=5) as resp:
+                # 1. Health endpoint works without session on production entry
+                with open_url(f"{base_url}/healthz", timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     health = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(health["ok"])
 
-                # 2. Catalog endpoint rejects unauthenticated request with 401
-                with self.assertRaises(urllib.error.HTTPError) as ctx401:
-                    urllib.request.urlopen(f"{base_url}/api/catalog", timeout=5)
-                self.assertEqual(ctx401.exception.code, 401)
-                ctx401.exception.close()
+                # 2. Catalog endpoint and index page reject requests without certificate identity (even with loopback X-Real-IP) with 401
+                for unauth_url, unauth_headers in (
+                    (f"{base_url}/api/catalog", {}),
+                    (f"{base_url}/", {}),
+                    (f"{base_url}/", {"X-Real-IP": "127.0.0.1"}),
+                    (f"{base_url}/plugin/u10001/pluginhub/index.html", {"X-Real-IP": "127.0.0.1"}),
+                    (f"{base_url}/plugin/u10001/pluginhub/index.html", {"X-Real-IP": "192.168.31.88"}),
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                        open_url(
+                            urllib.request.Request(unauth_url, headers=unauth_headers),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx401.exception.code, 401)
+                    ctx401.exception.close()
 
                 # 2b. Reject valid client cert belonging to another user, missing DN, non-admin role, or other user URL prefix
                 for bad_url, bad_headers in (
@@ -217,7 +340,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     ),
                 ):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_forbid:
-                        urllib.request.urlopen(
+                        open_url(
                             urllib.request.Request(bad_url, headers=bad_headers),
                             timeout=5,
                         )
@@ -233,7 +356,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                         "X-Xiaomi-Client-DN": "CN=nas.10001.client",
                     },
                 )
-                with urllib.request.urlopen(req_index, timeout=5) as resp_idx:
+                with open_url(req_index, timeout=5) as resp_idx:
                     html = resp_idx.read().decode("utf-8")
                 csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
                 sess_match = re.search(r'<meta name="session-token" content="([^"]+)"', html)
@@ -242,7 +365,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 csrf_token = csrf_match.group(1)  # type: ignore[union-attr]
                 session_token = sess_match.group(1)  # type: ignore[union-attr]
 
-                with urllib.request.urlopen(f"{base_url}/styles.css", timeout=5) as resp_css:
+                with open_url(f"{base_url}/styles.css", timeout=5) as resp_css:
                     css_text = resp_css.read().decode("utf-8")
                     self.assertIn("@media (max-width: 640px)", css_text)
 
@@ -257,7 +380,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx403:
-                    urllib.request.urlopen(bad_post, timeout=5)
+                    open_url(bad_post, timeout=5)
                 self.assertEqual(ctx403.exception.code, 403)
                 ctx403.exception.close()
 
@@ -272,7 +395,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(good_post, timeout=5) as resp_inst:
+                with open_url(good_post, timeout=5) as resp_inst:
                     inst_body = json.loads(resp_inst.read().decode("utf-8"))
                     self.assertTrue(inst_body["ok"])
 
@@ -281,7 +404,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     f"{base_url}/api/catalog",
                     headers={"X-Hub-Session": session_token},
                 )
-                with urllib.request.urlopen(req_cat, timeout=5) as resp_cat:
+                with open_url(req_cat, timeout=5) as resp_cat:
                     cat_body = json.loads(resp_cat.read().decode("utf-8"))
                     self.assertEqual(cat_body["catalog"]["packages"][0]["status"], "installed")
 
@@ -296,7 +419,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(uninst_post, timeout=5) as resp_uninst:
+                with open_url(uninst_post, timeout=5) as resp_uninst:
                     uninst_body = json.loads(resp_uninst.read().decode("utf-8"))
                     self.assertTrue(uninst_body["ok"])
             finally:

@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import ipaddress
 import json
 import mimetypes
 import os
 import re
 import secrets
+import socket
+import socketserver
 import threading
 import time
 from http import HTTPStatus
@@ -27,11 +28,25 @@ HUB_DIR = Path(__file__).resolve().parent
 WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+DEFAULT_UNIX_SOCKET = "/run/xiaomi-plugin-hub/http.sock"
 MUTATION_LOCK = threading.Lock()
 HUB_ROUTE_RE = re.compile(
     r"^(?P<prefix>/plugin/(?P<user>[^/]+)/pluginhub)(?P<subpath>/.*)?$"
 )
 NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+
+
+def prepare_unix_socket_path(socket_path: str | Path) -> Path:
+    sock_file = Path(socket_path)
+    sock_dir = sock_file.parent
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(sock_dir, 0o700)
+    except OSError:
+        pass
+    if sock_file.exists() or sock_file.is_symlink():
+        sock_file.unlink()
+    return sock_file
 
 
 def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
@@ -82,12 +97,14 @@ class HubWebServer(ThreadingHTTPServer):
 
     def __init__(
         self,
-        address: tuple[str, int],
+        address: tuple[str, int] | str | Path,
         installer: HubInstaller,
         admin_secret: str,
         dev: bool = False,
         base_path: str = "/",
         admin_users: set[str] | None = None,
+        trusted_proxy: bool | None = None,
+        proxy_token: str | None = None,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -99,8 +116,83 @@ class HubWebServer(ThreadingHTTPServer):
         )
         self.dev = dev
         self.base_path = base_path
+        self.proxy_token = proxy_token
         self.secret_key = hashlib.sha256(admin_secret.encode("utf-8")).digest()
-        super().__init__(address, HubRequestHandler)
+        if isinstance(address, (str, Path)):
+            if not hasattr(socket, "AF_UNIX"):
+                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
+            self.is_unix_socket = True
+            self.socket_path: Path | None = Path(address)
+            self.address_family = getattr(socket, "AF_UNIX")
+            self.trusted_proxy = True if trusted_proxy is None else bool(trusted_proxy)
+            bind_addr: Any = str(self.socket_path)
+        else:
+            self.is_unix_socket = False
+            self.socket_path = None
+            self.trusted_proxy = (
+                (bool(dev) or bool(proxy_token))
+                if trusted_proxy is None
+                else bool(trusted_proxy)
+            )
+            bind_addr = address
+        super().__init__(bind_addr, HubRequestHandler)
+
+    def server_bind(self) -> None:
+        if self.is_unix_socket and self.socket_path is not None:
+            prepare_unix_socket_path(self.socket_path)
+            old_umask = os.umask(0o177)
+            try:
+                socketserver.TCPServer.server_bind(self)
+            finally:
+                os.umask(old_umask)
+            try:
+                os.chmod(self.socket_path, 0o600)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
+        else:
+            super().server_bind()
+
+    def get_request(self) -> tuple[Any, tuple[str, int]]:
+        sock, addr = super().get_request()
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            addr = ("unix", 0)
+        return sock, addr
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.socket_path is not None:
+            try:
+                if self.socket_path.exists() or self.socket_path.is_symlink():
+                    self.socket_path.unlink()
+            except OSError:
+                pass
+
+
+class HubUnixWebServer(HubWebServer):
+    """Permission-isolated Unix domain socket HTTP server for Nginx reverse proxy."""
+
+    def __init__(
+        self,
+        socket_path: str | Path,
+        installer: HubInstaller,
+        admin_secret: str,
+        dev: bool = False,
+        base_path: str = "/",
+        admin_users: set[str] | None = None,
+        proxy_token: str | None = None,
+    ) -> None:
+        super().__init__(
+            Path(socket_path),
+            installer=installer,
+            admin_secret=admin_secret,
+            dev=dev,
+            base_path=base_path,
+            admin_users=admin_users,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+        )
 
 
 class HubRequestHandler(BaseHTTPRequestHandler):
@@ -109,6 +201,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     @property
     def hub_server(self) -> HubWebServer:
         return self.server  # type: ignore[return-value]
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix"
 
     def log_message(self, format_str: str, *args: Any) -> None:
         return
@@ -177,8 +274,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             or self.hub_server.uid_num in self.hub_server.admin_users
         )
 
+    def _is_trusted_proxy(self) -> bool:
+        if not getattr(self.hub_server, "trusted_proxy", True):
+            return False
+        proxy_token = getattr(self.hub_server, "proxy_token", None)
+        if proxy_token:
+            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
+            return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        return True
+
     def _verify_session(self) -> dict[str, Any] | None:
         if not self._is_matching_route_user():
+            return None
+        if not self.hub_server.dev and not self._is_trusted_proxy():
             return None
         token = self._extract_session_token()
         if not token or len(token) > 256:
@@ -206,30 +314,33 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.hub_server.dev:
             return True
+        if not self._is_trusted_proxy():
+            return False
         role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
         verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
         dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
-        if verify_hdr or dn_hdr:
-            if verify_hdr.upper() != "SUCCESS":
-                return False
-            return is_authorized_admin_dn(
-                dn_hdr,
-                self.hub_server.user_id,
-                self.hub_server.admin_users,
-            )
-        real_ip = self.headers.get("X-Real-IP", "").strip()
-        if real_ip:
-            try:
-                return ipaddress.ip_address(real_ip).is_loopback
-            except ValueError:
-                return False
-        return False
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        return is_authorized_admin_dn(
+            dn_hdr,
+            self.hub_server.user_id,
+            self.hub_server.admin_users,
+        )
 
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
+        if not self.hub_server.dev and not self._is_trusted_proxy():
+            if (
+                self.headers.get("X-Xiaomi-Client-Verify")
+                or self.headers.get("X-Xiaomi-Client-DN")
+                or self.headers.get("X-Xiaomi-Client-Role")
+                or self.headers.get("X-Xiaomi-Proxy-Token")
+            ):
+                return True
+            return False
         if (
             self.headers.get("X-Xiaomi-Client-Verify")
             or self.headers.get("X-Xiaomi-Client-DN")
@@ -394,6 +505,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Plugin Hub web service")
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18119")))
+    parser.add_argument(
+        "--unix-socket",
+        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
+        help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
+    )
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
     parser.add_argument(
         "--catalog-dir",
@@ -429,6 +545,36 @@ def main(argv: list[str] | None = None) -> int:
         secret = args.admin_token_file.read_text(encoding="utf-8").strip()
         if len(secret) < 20:
             raise SystemExit("Admin token file is too short")
+
+    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+        unix_srv = HubUnixWebServer(
+            args.unix_socket,
+            installer=installer,
+            admin_secret=secret,
+            dev=False,
+        )
+        health_srv = HubWebServer(
+            (args.host, args.port),
+            installer=installer,
+            admin_secret=secret,
+            dev=False,
+            trusted_proxy=False,
+        )
+        health_thread = threading.Thread(
+            target=health_srv.serve_forever,
+            name="hub-health-tcp",
+            daemon=True,
+        )
+        health_thread.start()
+        try:
+            unix_srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            unix_srv.server_close()
+            health_srv.shutdown()
+            health_srv.server_close()
+        return 0
 
     srv = HubWebServer((args.host, args.port), installer=installer, admin_secret=secret, dev=args.dev)
     try:
