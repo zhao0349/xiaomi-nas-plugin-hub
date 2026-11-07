@@ -35,7 +35,7 @@
 
 ## 下一位智能体的首个任务
 
-1. PR #8 和 #9 已合入 main。下一项是在独立分支按 [UI/UX 设计规范](UI_UX_DESIGN.md) 推进 M5 前端开发并提交 PR。
+1. PR #8 和 #9 已合入 main。下一项是在独立分支按 [UI/UX 设计规范](UI_UX_DESIGN.md) 与 [前端技术栈约定](FRONTEND_STACK.md) 推进 M5 前端开发（M5a-M5c）并提交 PR。
 2. 若获得用户明确授权真机验证并提供设备型号、固件及访问条件：按 [部署与回退计划](DEPLOYMENT.md) 先做只读盘点与配置备份，再执行插件中心与 8 款已适配插件的真机共存、升级、卸载与重启验证；针对统一 `devicemanager` 重点核查目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序（UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权）。
 3. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
 
