@@ -5,11 +5,10 @@ After=network.target
 [Service]
 Type=simple
 User=root
-Group=www-data
 WorkingDirectory=/data/plugin/xiaomi-device-manager/current
 RuntimeDirectory=xiaomi-device-manager
 RuntimeDirectoryMode=0750
-UMask=0007
+UMask=0077
 Environment=HOST=127.0.0.1
 Environment=PORT=18080
 Environment=UNIX_SOCKET=/run/xiaomi-device-manager/http.sock

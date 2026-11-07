@@ -601,9 +601,10 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
         self.assertIn(r"(\/plugin\/[^\/]+\/[^\/]+)", app_js)
         self.assertIn("@media (max-width: 768px)", styles_css)
         self.assertIn("@media (max-width: 480px)", styles_css)
-        self.assertIn("Group=www-data", service_unit)
+        self.assertNotIn("Group=www-data", service_unit)
         self.assertIn("RuntimeDirectoryMode=0750", service_unit)
-        self.assertIn("UMask=0007", service_unit)
+        self.assertIn("UMask=0077", service_unit)
+        self.assertIn("Environment=SOCKET_GROUP=www-data", service_unit)
         self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
         self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
         self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
@@ -917,16 +918,24 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             if hasattr(socket, "AF_UNIX"):
                 ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+                state_dir = work / "state"
                 backend = dm.DeviceMonitorBackend(
-                    state_dir=work / "state",
+                    state_dir=state_dir,
                     proc_root=work / "proc",
                     sys_root=work / "sys",
                     pool_mount=work / "pool0",
-                    cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"),
+                    cmd_runner=lambda cmd, timeout=5.0: (
+                        (0, "UPS\n", "")
+                        if cmd == ["uci", "-q", "get", "system.ups.state"]
+                        else (1, "", "offline")
+                    ),
                     statvfs_reader=lambda p: None,
                     boot_id_reader=lambda: "boot-sock",
                     shutdown_executor=lambda: self.fail("must not poweroff"),
                 )
+                backend.ups.set_policy(True)
+                backend.ups.tick()
+                backend.record_history_point()
 
                 # Confirm DeviceManagerUnixHTTPServer also preserves regular_file on init failure
                 with self.assertRaises(FileExistsError):
@@ -971,6 +980,13 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     self.assertEqual(proxy_sock_path.parent.stat().st_gid, expected_gid)
                     self.assertEqual(proxy_sock_path.stat().st_gid, expected_gid)
 
+                    # Verify state_dir is 0700 and state files (config.json, ups-timer.json, history.json, session.key) are 0600
+                    self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+                    for state_name in ("config.json", "ups-timer.json", "history.json", "session.key"):
+                        sf = state_dir / state_name
+                        self.assertTrue(sf.is_file(), state_name)
+                        self.assertEqual(stat.S_IMODE(sf.stat().st_mode), 0o600)
+
                     probe_code = (
                         "import http.client, socket, sys\n"
                         "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
@@ -1003,6 +1019,45 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
                     if os.geteuid() == 0:
                         import pwd
+
+                        # Verify www-data proxy group cannot modify, delete, or replace persistent state files
+                        for state_name in ("config.json", "ups-timer.json", "history.json", "session.key"):
+                            sf = state_dir / state_name
+                            tamper_proc = subprocess.run(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    "import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.unlink() if sys.argv[2] == 'unlink' else p.write_text('tamper')",
+                                    str(sf),
+                                    "unlink",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                user="www-data",
+                                group="www-data",
+                                extra_groups=[],
+                            )
+                            self.assertNotEqual(tamper_proc.returncode, 0)
+                            self.assertIn("PermissionError", tamper_proc.stderr)
+                            self.assertTrue(sf.is_file())
+
+                        replace_proc = subprocess.run(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import pathlib, sys; (pathlib.Path(sys.argv[1]) / 'config.json').write_text('tamper')",
+                                str(state_dir),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            user="www-data",
+                            group="www-data",
+                            extra_groups=[],
+                        )
+                        self.assertNotEqual(replace_proc.returncode, 0)
+                        self.assertIn("PermissionError", replace_proc.stderr)
 
                         nobody_pw = pwd.getpwnam("nobody")
                         unpriv_proc = subprocess.run(

@@ -165,9 +165,10 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
         hub_nginx = (repo_root / "adapters" / "hub-store" / "xiaomi-plugin-hub.conf").read_text(
             encoding="utf-8"
         )
-        self.assertIn("Group=www-data", hub_service)
+        self.assertNotIn("Group=www-data", hub_service)
         self.assertIn("RuntimeDirectoryMode=0750", hub_service)
-        self.assertIn("UMask=0007", hub_service)
+        self.assertIn("UMask=0077", hub_service)
+        self.assertIn("Environment=SOCKET_GROUP=www-data", hub_service)
         self.assertIn("--unix-socket /run/xiaomi-plugin-hub/http.sock --socket-group www-data", hub_service)
         self.assertIn(
             "proxy_pass http://unix:/run/xiaomi-plugin-hub/http.sock:/plugin/__NAS_USER_ID__/pluginhub/$1$is_args$args;",
@@ -560,20 +561,36 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     self.assertEqual(proxy_sock_path.parent.stat().st_gid, expected_gid)
                     self.assertEqual(proxy_sock_path.stat().st_gid, expected_gid)
 
-                    # Offline verification using the target proxy worker identity (www-data when root)
+                    # Offline verification using the target proxy worker identity (www-data when root):
+                    # 1. Proxy worker can connect to the Unix socket and install a plugin via Web API
+                    # 2. Installed systemd unit and managed state cannot be modified by the proxy group
                     probe_code = (
-                        "import http.client, socket, sys\n"
-                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-                        "s.settimeout(5)\n"
-                        "s.connect(sys.argv[1])\n"
-                        "c = http.client.HTTPConnection('localhost', timeout=5)\n"
-                        "c.sock = s\n"
-                        "c.request('GET', '/plugin/u10001/pluginhub/index.html', headers={\n"
+                        "import http.client, json, re, socket, sys\n"
+                        "def req(sock_path, method, path, headers=None, body=None):\n"
+                        "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "    s.settimeout(5)\n"
+                        "    s.connect(sock_path)\n"
+                        "    c = http.client.HTTPConnection('localhost', timeout=5)\n"
+                        "    c.sock = s\n"
+                        "    c.request(method, path, body=body, headers=headers or {})\n"
+                        "    r = c.getresponse()\n"
+                        "    data = r.read().decode('utf-8')\n"
+                        "    c.close()\n"
+                        "    return r.status, data\n"
+                        "status, html = req(sys.argv[1], 'GET', '/plugin/u10001/pluginhub/index.html', {\n"
                         "    'X-Xiaomi-Client-Verify': 'SUCCESS',\n"
                         "    'X-Xiaomi-Client-DN': 'CN=nas.10001.client'\n"
                         "})\n"
-                        "r = c.getresponse()\n"
-                        "print(r.status)\n"
+                        "assert status == 200, status\n"
+                        "sess = re.search(r'<meta name=\"hub-session\" content=\"([^\"]+)\"', html).group(1)\n"
+                        "csrf = re.search(r'<meta name=\"csrf-token\" content=\"([^\"]+)\"', html).group(1)\n"
+                        "istatus, ibody = req(sys.argv[1], 'POST', '/plugin/u10001/pluginhub/api/install', {\n"
+                        "    'Content-Type': 'application/json',\n"
+                        "    'X-Hub-Session': sess,\n"
+                        "    'X-CSRF-Token': csrf\n"
+                        "}, json.dumps({'id': sys.argv[2]}).encode('utf-8'))\n"
+                        "assert istatus == 200 and json.loads(ibody)['ok'], ibody\n"
+                        "print(istatus)\n"
                     )
                     run_kwargs: dict[str, Any] = {}
                     if os.geteuid() == 0:
@@ -583,7 +600,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                             "extra_groups": [],
                         }
                     worker_proc = subprocess.run(
-                        [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                        [sys.executable, "-c", probe_code, str(proxy_sock_path), "devicemanager"],
                         capture_output=True,
                         text=True,
                         check=True,
@@ -591,12 +608,41 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     )
                     self.assertEqual(worker_proc.stdout.strip(), "200")
 
+                    installed_unit = nas_root / "etc/systemd/system/xiaomi-device-manager.service"
+                    installed_state = nas_root / "data/plugin/plugin-hub/state/devicemanager.json"
+                    self.assertEqual(stat.S_IMODE(installed_unit.stat().st_mode), 0o644)
+                    self.assertEqual(stat.S_IMODE(installed_state.parent.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(installed_state.stat().st_mode), 0o600)
+
                     if os.geteuid() == 0:
                         import pwd
 
+                        self.assertEqual(installed_unit.stat().st_gid, 0)
+                        self.assertEqual(installed_state.parent.stat().st_gid, 0)
+                        self.assertEqual(installed_state.stat().st_gid, 0)
+
+                        # Verify www-data proxy group cannot modify or replace the installed systemd unit or managed state
+                        for protected_path in (installed_unit, installed_state, installed_state.parent / "injected.json"):
+                            write_attempt = subprocess.run(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('tamper')",
+                                    str(protected_path),
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                user="www-data",
+                                group="www-data",
+                                extra_groups=[],
+                            )
+                            self.assertNotEqual(write_attempt.returncode, 0)
+                            self.assertIn("PermissionError", write_attempt.stderr)
+
                         nobody_pw = pwd.getpwnam("nobody")
                         unpriv_proc = subprocess.run(
-                            [sys.executable, "-c", probe_code, str(proxy_sock_path)],
+                            [sys.executable, "-c", probe_code, str(proxy_sock_path), "devicemanager"],
                             capture_output=True,
                             text=True,
                             check=False,

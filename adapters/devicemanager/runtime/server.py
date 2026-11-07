@@ -111,6 +111,18 @@ def prepare_unix_socket_path(
                 pass
     elif not sock_dir.is_dir():
         raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
+    else:
+        runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
+        dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
+        if runtime_dir_env:
+            dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
+        if sock_dir in dedicated_dirs:
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(sock_dir, -1, gid)
+            try:
+                os.chmod(sock_dir, dir_mode)
+            except OSError:
+                pass
 
     if st is not None:
         sock_file.unlink()
@@ -156,8 +168,28 @@ def _default_statvfs_reader(mount_path: Path) -> tuple[int, int] | None:
         return None
 
 
+def _ensure_private_dir(dir_path: Path) -> None:
+    missing: list[Path] = []
+    curr = dir_path
+    while not curr.exists() and not curr.is_symlink():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=0o700, exist_ok=True)
+        try:
+            os.chmod(new_dir, 0o700)
+        except OSError:
+            pass
+    try:
+        os.chmod(dir_path, 0o700)
+    except OSError:
+        pass
+
+
 def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(path.parent)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
@@ -1366,7 +1398,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
             pass
         secret = secrets.token_bytes(32)
         try:
-            key_file.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(key_file.parent)
             key_file.write_bytes(secret)
             os.chmod(key_file, 0o600)
         except OSError:
@@ -1756,6 +1788,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
+    os.umask(0o077)
 
     backend = DeviceMonitorBackend(
         state_dir=args.state_dir,
