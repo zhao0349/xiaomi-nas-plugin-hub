@@ -179,6 +179,13 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             self.assertEqual(by_id["motrix"]["status"], "not_installed")
             self.assertEqual(by_id["motrix"]["category"], "download")
 
+            installer.registry.remove_plugin("devicemanager")
+            refreshed = installer.catalog_status()
+            removed = next(p for p in refreshed["packages"] if p["id"] == "devicemanager")
+            self.assertEqual(removed["status"], "entry_missing")
+            self.assertIsNone(removed["entryUrl"])
+            self.assertTrue(removed["managed"])
+
     def test_hub_web_server_auth_csrf_install_uninstall_and_responsive_assets(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         hub_service = (repo_root / "adapters" / "hub-store" / "xiaomi-plugin-hub.service").read_text(

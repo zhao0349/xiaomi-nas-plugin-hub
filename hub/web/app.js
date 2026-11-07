@@ -137,7 +137,10 @@ function createPluginCard(pkg) {
   const installBtn = document.createElement('button');
   installBtn.type = 'button';
   installBtn.className = 'btn btn-primary';
-  if (pkg.status === 'installed') {
+  if (pkg.status === 'entry_missing') {
+    installBtn.textContent = '入口不可用';
+    installBtn.disabled = true;
+  } else if (pkg.status === 'installed') {
     installBtn.textContent = '已安装';
     installBtn.disabled = true;
   } else if (pkg.status === 'update_available') {
