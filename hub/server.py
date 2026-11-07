@@ -429,6 +429,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
         if self._has_conflicting_client_identity():
+            if mutate:
+                self._drain_small_request_body()
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "error": "当前账号无插件中心管理权限"},
@@ -436,6 +438,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         sess = self._verify_session()
         if sess is None:
+            if mutate:
+                self._drain_small_request_body()
             self._send_json(
                 HTTPStatus.UNAUTHORIZED,
                 {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
@@ -444,6 +448,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if mutate:
             provided_csrf = self.headers.get("X-CSRF-Token", "").strip()
             if not secrets.compare_digest(str(sess["csrf"]), provided_csrf):
+                self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "error": "安全令牌已失效，请刷新页面后重试"},
@@ -545,14 +550,25 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
 
+    def _drain_small_request_body(self, max_bytes: int = 4096) -> None:
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            if 0 < content_len <= max_bytes:
+                self.rfile.read(content_len)
+        except Exception:
+            pass
+
     def do_POST(self) -> None:
         _base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path not in ("/api/install", "/api/uninstall"):
+            self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         if not self._require_auth(mutate=True):
+            self._drain_small_request_body()
             return
         if self.hub_server.dev:
+            self._drain_small_request_body()
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行安装或卸载"})
             return
         try:
