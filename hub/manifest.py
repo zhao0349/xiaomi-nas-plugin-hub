@@ -43,6 +43,52 @@ REQUIRED_MANIFEST_KEYS = {
 OPTIONAL_MANIFEST_KEYS = {"requirements"}
 
 
+def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]]:
+    core_and_pre = version.strip().split("+", 1)[0]
+    if "-" in core_and_pre:
+        core_str, pre_str = core_and_pre.split("-", 1)
+    else:
+        core_str, pre_str = core_and_pre, ""
+    parts = core_str.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"Invalid SemVer string: {version!r}")
+    core = (int(parts[0]), int(parts[1]), int(parts[2]))
+    if not pre_str:
+        return (core, 1, ())
+    pre_tokens: list[tuple[int, int | str]] = []
+    for field in pre_str.split("."):
+        if field.isdigit():
+            pre_tokens.append((0, int(field)))
+        else:
+            match = re.fullmatch(r"([A-Za-z-]+)([0-9]+)", field)
+            if match:
+                pre_tokens.append((1, match.group(1)))
+                pre_tokens.append((0, int(match.group(2))))
+            else:
+                pre_tokens.append((1, field))
+    return (core, 0, tuple(pre_tokens))
+
+
+def compare_semver(ver_a: str, ver_b: str) -> int:
+    """Compare two SemVer strings (including pre-release versions). Returns -1, 0, or 1."""
+    if ver_a == ver_b:
+        return 0
+    key_a = _parse_semver_key(ver_a)
+    key_b = _parse_semver_key(ver_b)
+    if key_a[:2] != key_b[:2]:
+        return 1 if key_a[:2] > key_b[:2] else -1
+    pre_a, pre_b = key_a[2], key_b[2]
+    for tok_a, tok_b in zip(pre_a, pre_b):
+        if tok_a == tok_b:
+            continue
+        if tok_a[0] != tok_b[0]:
+            return 1 if tok_a[0] > tok_b[0] else -1
+        return 1 if tok_a[1] > tok_b[1] else -1  # type: ignore[operator]
+    if len(pre_a) != len(pre_b):
+        return 1 if len(pre_a) > len(pre_b) else -1
+    return 0
+
+
 def validate_manifest(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise SignatureError("manifest.json must be a JSON object")

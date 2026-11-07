@@ -20,6 +20,7 @@ function showToast(msg) {
 function statusBadgeClass(status) {
   if (status === 'installed') return 'badge badge-success';
   if (status === 'update_available') return 'badge badge-warn';
+  if (status === 'rollback_available') return 'badge badge-neutral';
   return 'badge badge-neutral';
 }
 
@@ -141,6 +142,10 @@ function createPluginCard(pkg) {
     installBtn.disabled = true;
   } else if (pkg.status === 'update_available') {
     installBtn.textContent = '升级';
+    installBtn.addEventListener('click', () => runMutation('install', pkg, installBtn));
+  } else if (pkg.status === 'rollback_available') {
+    installBtn.className = 'btn btn-secondary';
+    installBtn.textContent = '回退';
     installBtn.addEventListener('click', () => runMutation('install', pkg, installBtn));
   } else {
     installBtn.textContent = '安装';

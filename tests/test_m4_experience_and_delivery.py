@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from hub.installer import HubInstaller
+from hub.manifest import compare_semver
 from hub.server import HubWebServer
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
@@ -74,12 +75,26 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             )
             installer.install("sysmon")
             installer.install("dockerctl")
+            installer.install("pcbackup")
 
             # Simulate an older managed version for dockerctl to test update_available status
             docker_state_path = installer.state_dir / "dockerctl.json"
             docker_state = json.loads(docker_state_path.read_text(encoding="utf-8"))
             docker_state["manifest"]["version"] = "0.9.0-hub.1"
             docker_state_path.write_text(json.dumps(docker_state), encoding="utf-8")
+
+            # Simulate a newer installed version (2.0.0) than catalog (1.6.4-hub.1) to verify rollback_available
+            pcbackup_state_path = installer.state_dir / "pcbackup.json"
+            pcbackup_state = json.loads(pcbackup_state_path.read_text(encoding="utf-8"))
+            pcbackup_state["manifest"]["version"] = "2.0.0"
+            pcbackup_state_path.write_text(json.dumps(pcbackup_state), encoding="utf-8")
+
+            # Verify SemVer pre-release ordering
+            self.assertEqual(compare_semver("1.0.0", "2.0.0"), -1)
+            self.assertEqual(compare_semver("2.0.0", "1.0.0"), 1)
+            self.assertEqual(compare_semver("0.2.0-rc1", "0.2.0-rc5"), -1)
+            self.assertEqual(compare_semver("0.2.0-rc5", "0.2.0"), -1)
+            self.assertEqual(compare_semver("0.2.0", "0.2.0-rc5"), 1)
 
             status = installer.catalog_status()
             self.assertEqual(
@@ -95,6 +110,9 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             self.assertEqual(by_id["sysmon"]["entryUrl"], "/plugin/10001/sysmon/")
             self.assertEqual(by_id["dockerctl"]["status"], "update_available")
             self.assertEqual(by_id["dockerctl"]["installedVersion"], "0.9.0-hub.1")
+            self.assertEqual(by_id["pcbackup"]["status"], "rollback_available")
+            self.assertEqual(by_id["pcbackup"]["statusLabel"], "可回退")
+            self.assertEqual(by_id["pcbackup"]["installedVersion"], "2.0.0")
             self.assertEqual(by_id["webdav"]["status"], "external")
             self.assertEqual(by_id["motrix"]["status"], "not_installed")
             self.assertEqual(by_id["motrix"]["category"], "download")
@@ -156,10 +174,64 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 self.assertEqual(ctx401.exception.code, 401)
                 ctx401.exception.close()
 
-                # 3. Index page issues session & CSRF token and serves responsive CSS
+                # 2b. Reject valid client cert belonging to another user, missing DN, non-admin role, or other user URL prefix
+                for bad_url, bad_headers in (
+                    (
+                        f"{base_url}/",
+                        {
+                            "X-Real-IP": "192.168.31.99",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=another-user",
+                        },
+                    ),
+                    (
+                        f"{base_url}/",
+                        {
+                            "X-Real-IP": "192.168.31.99",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10002.phone",
+                        },
+                    ),
+                    (
+                        f"{base_url}/",
+                        {
+                            "X-Real-IP": "192.168.31.99",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                        },
+                    ),
+                    (
+                        f"{base_url}/",
+                        {
+                            "X-Real-IP": "192.168.31.99",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client,OU=guest",
+                        },
+                    ),
+                    (
+                        f"{base_url}/plugin/u10002/pluginhub/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.99",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        },
+                    ),
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_forbid:
+                        urllib.request.urlopen(
+                            urllib.request.Request(bad_url, headers=bad_headers),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_forbid.exception.code, 403)
+                    ctx_forbid.exception.close()
+
+                # 3. Index page issues session & CSRF token for verified admin user and serves responsive CSS
                 req_index = urllib.request.Request(
-                    f"{base_url}/",
-                    headers={"X-Xiaomi-Client-Verify": "SUCCESS"},
+                    f"{base_url}/plugin/u10001/pluginhub/index.html",
+                    headers={
+                        "X-Real-IP": "192.168.31.88",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    },
                 )
                 with urllib.request.urlopen(req_index, timeout=5) as resp_idx:
                     html = resp_idx.read().decode("utf-8")

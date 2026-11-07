@@ -18,7 +18,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .manifest import CATEGORY_LABELS, SEMVER_RE, load_verified_catalog, validate_manifest
+from .manifest import (
+    CATEGORY_LABELS,
+    SEMVER_RE,
+    compare_semver,
+    load_verified_catalog,
+    validate_manifest,
+)
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .signing import SignatureError, extract_verified_bundle, sha256_digest, verify_detached
 
@@ -981,16 +987,23 @@ class HubInstaller:
                 pkg["managed"] = False
                 pkg["status"] = "external"
                 pkg["statusLabel"] = "外部安装"
-            elif item_inv.get("version") == pkg["version"]:
-                pkg["installedVersion"] = item_inv.get("version")
-                pkg["managed"] = True
-                pkg["status"] = "installed"
-                pkg["statusLabel"] = "已安装"
             else:
-                pkg["installedVersion"] = item_inv.get("version")
+                installed_ver = str(item_inv.get("version") or "")
+                pkg["installedVersion"] = installed_ver
                 pkg["managed"] = True
-                pkg["status"] = "update_available"
-                pkg["statusLabel"] = "可更新"
+                try:
+                    ver_cmp = compare_semver(str(pkg["version"]), installed_ver)
+                except ValueError:
+                    ver_cmp = 0 if installed_ver == str(pkg["version"]) else 1
+                if ver_cmp == 0:
+                    pkg["status"] = "installed"
+                    pkg["statusLabel"] = "已安装"
+                elif ver_cmp > 0:
+                    pkg["status"] = "update_available"
+                    pkg["statusLabel"] = "可更新"
+                else:
+                    pkg["status"] = "rollback_available"
+                    pkg["statusLabel"] = "可回退"
 
             enriched.append(pkg)
 
