@@ -5,11 +5,10 @@ After=network.target nginx.service xiaomi-plugin-hub-restore.service
 [Service]
 Type=simple
 User=root
-Group=www-data
 WorkingDirectory=/data/plugin/plugin-hub/current
 RuntimeDirectory=xiaomi-plugin-hub
 RuntimeDirectoryMode=0750
-UMask=0007
+UMask=0077
 Environment=HOST=127.0.0.1
 Environment=PORT=18119
 Environment=UNIX_SOCKET=/run/xiaomi-plugin-hub/http.sock

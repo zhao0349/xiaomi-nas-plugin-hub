@@ -98,6 +98,18 @@ def prepare_unix_socket_path(
                 pass
     elif not sock_dir.is_dir():
         raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
+    else:
+        runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
+        dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
+        if runtime_dir_env:
+            dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
+        if sock_dir in dedicated_dirs:
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(sock_dir, -1, gid)
+            try:
+                os.chmod(sock_dir, dir_mode)
+            except OSError:
+                pass
 
     if st is not None:
         sock_file.unlink()
@@ -602,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dev", action="store_true", help="Run in local read-only preview mode")
     args = parser.parse_args(argv)
+    os.umask(0o077)
 
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,

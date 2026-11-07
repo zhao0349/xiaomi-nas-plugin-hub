@@ -128,6 +128,11 @@ class HubInstaller:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
         self.migrations_dir.mkdir(parents=True, exist_ok=True)
+        for priv_dir in (self.state_dir, self.ui_cache_dir, self.migrations_dir):
+            try:
+                os.chmod(priv_dir, 0o700)
+            except OSError:
+                pass
 
         self.registry = RegistryCoordinator(
             registry_path=self._host(f"/data/plugin/{self.user_id}.list"),
@@ -455,6 +460,10 @@ class HubInstaller:
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         restore_unit_target.parent.mkdir(parents=True, exist_ok=True)
         restore_unit_target.write_bytes(rendered_unit.encode("utf-8"))
+        try:
+            os.chmod(restore_unit_target, 0o644)
+        except OSError:
+            pass
         return created_hub_release
 
     def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:
@@ -750,11 +759,11 @@ class HubInstaller:
                 nginx_target.parent.mkdir(parents=True, exist_ok=True)
                 service_target.write_bytes(svc_content.encode("utf-8"))
                 nginx_target.write_bytes(nginx_content.encode("utf-8"))
-                if manifest["id"] == "motrix":
-                    try:
-                        os.chmod(nginx_target, 0o600)
-                    except OSError:
-                        pass
+                try:
+                    os.chmod(service_target, 0o644)
+                    os.chmod(nginx_target, 0o600 if manifest["id"] == "motrix" else 0o644)
+                except OSError:
+                    pass
 
                 _link_or_copy_dir(release_dir, current_link)
 
