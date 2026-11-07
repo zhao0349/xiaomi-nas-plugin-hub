@@ -568,20 +568,25 @@ class UpsMonitor:
                 self._last_shutdown_attempt is None
                 or (now_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
             ):
-                self._last_shutdown_attempt = now_bt
                 should_shutdown = True
 
             snap = self._format_snapshot_locked(now_bt)
 
         if should_shutdown:
-            confirm_state, _ = self.read_uci_ups()
+            confirm_state, confirm_health = self.read_uci_ups()
             with self._lock:
+                self._last_state = confirm_state
+                self._last_health = confirm_health
                 still_enabled = self._policy_enabled
-            if still_enabled and confirm_state == "UPS":
-                try:
-                    self.shutdown_executor()
-                except Exception:
-                    pass
+                if not still_enabled or confirm_state != "UPS":
+                    self._reset_timer_locked()
+                    return self._format_snapshot_locked(now_bt)
+                self._last_shutdown_attempt = now_bt
+                snap = self._format_snapshot_locked(now_bt)
+            try:
+                self.shutdown_executor()
+            except Exception:
+                pass
         return snap
 
     def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
@@ -1140,15 +1145,58 @@ def copy_snapshot(obj: dict[str, Any]) -> dict[str, Any]:
     return json.loads(json.dumps(obj))
 
 
-def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
-    """Strip optional `/plugin/<uid>/devicemanager` prefix and return (base_prefix, sub_path)."""
+NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+
+
+def parse_plugin_route(raw_path: str) -> tuple[str, str, str | None]:
+    """Parse optional `/plugin/<uid>/devicemanager` prefix into (base_prefix, sub_path, route_user)."""
     parsed = urlparse(raw_path).path
-    match = re.match(r"^(/plugin/[^/]+/devicemanager)(/.*)?$", parsed)
+    match = re.match(r"^(/plugin/([^/]+)/devicemanager)(/.*)?$", parsed)
     if match:
         base_prefix = match.group(1)
-        sub_path = match.group(2) or "/"
-        return base_prefix, sub_path
-    return "", parsed or "/"
+        route_user = match.group(2)
+        sub_path = match.group(3) or "/"
+        return base_prefix, sub_path, route_user
+    return "", parsed or "/", None
+
+
+def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
+    """Strip optional `/plugin/<uid>/devicemanager` prefix and return (base_prefix, sub_path)."""
+    base_prefix, sub_path, _ = parse_plugin_route(raw_path)
+    return base_prefix, sub_path
+
+
+def is_authorized_admin_dn(
+    dn: str,
+    user_id: str,
+    admin_users: set[str] | None = None,
+) -> bool:
+    uid_num = user_id.lstrip("u")
+    if not uid_num:
+        return False
+    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+        return False
+    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
+        if ou.lower() in NON_ADMIN_ROLES:
+            return False
+    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
+    if not cns:
+        return False
+    valid_exact = {
+        user_id,
+        uid_num,
+        f"nas.{uid_num}",
+        f"nas.{user_id}",
+        f"admin.{uid_num}",
+        f"admin.{user_id}",
+    }
+    valid_prefixes = (
+        f"nas.{uid_num}.",
+        f"nas.{user_id}.",
+        f"admin.{uid_num}.",
+        f"admin.{user_id}.",
+    )
+    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
 
 
 class DeviceManagerHTTPServer(ThreadingHTTPServer):
@@ -1160,10 +1208,20 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         backend: DeviceMonitorBackend,
         ui_dir: Path,
         dev: bool = False,
+        user_id: str | None = None,
+        admin_users: set[str] | None = None,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
+        raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
+        self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+        self.uid_num = self.user_id.lstrip("u")
+        self.admin_users = (
+            {str(u) for u in admin_users}
+            if admin_users is not None
+            else {self.user_id, self.uid_num}
+        )
         self.secret_key = self._load_or_create_secret(backend.state_dir / "session.key")
         super().__init__(address, DeviceManagerRequestHandler)
 
@@ -1235,7 +1293,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
 
     def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
-        body = f"{expires}.{secrets.token_urlsafe(24)}"
+        body = f"{expires}.{self.dm_server.user_id}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign(body)}"
         csrf = self._sign(f"csrf:{token}")
         return token, csrf
@@ -1248,15 +1306,31 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         morsel = cookie.get(COOKIE_NAME)
         return morsel.value if morsel else None
 
+    def _is_matching_route_user(self) -> bool:
+        _, _, route_user = parse_plugin_route(getattr(self, "path", "/"))
+        if route_user is not None and route_user not in {
+            self.dm_server.user_id,
+            self.dm_server.uid_num,
+        }:
+            return False
+        return (
+            self.dm_server.user_id in self.dm_server.admin_users
+            or self.dm_server.uid_num in self.dm_server.admin_users
+        )
+
     def _verify_session(self) -> dict[str, Any] | None:
+        if not self._is_matching_route_user():
+            return None
         token = self._extract_token()
         if not token or len(token) > 256:
             return None
         try:
             body, sig = token.rsplit(".", 1)
-            expires_str, _nonce = body.split(".", 1)
+            expires_str, token_user, _nonce = body.split(".", 2)
             expires = int(expires_str)
         except (ValueError, TypeError):
+            return None
+        if token_user != self.dm_server.user_id:
             return None
         if expires < int(time.time()):
             return None
@@ -1269,22 +1343,49 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         }
 
     def _is_trusted_client(self) -> bool:
+        if not self._is_matching_route_user():
+            return False
         if self.dm_server.dev:
             return True
-        if self.headers.get("X-Xiaomi-Client-Verify", "").upper() == "SUCCESS":
-            return True
+        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
+            return False
+        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
+        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        if verify_hdr or dn_hdr:
+            if verify_hdr.upper() != "SUCCESS":
+                return False
+            return is_authorized_admin_dn(
+                dn_hdr,
+                self.dm_server.user_id,
+                self.dm_server.admin_users,
+            )
         real_ip = self.headers.get("X-Real-IP", "").strip()
         if real_ip:
             try:
                 return ipaddress.ip_address(real_ip).is_loopback
             except ValueError:
                 return False
-        try:
-            return ipaddress.ip_address(self.client_address[0]).is_loopback
-        except ValueError:
-            return False
+        return False
+
+    def _has_conflicting_client_identity(self) -> bool:
+        if not self._is_matching_route_user():
+            return True
+        if (
+            self.headers.get("X-Xiaomi-Client-Verify")
+            or self.headers.get("X-Xiaomi-Client-DN")
+            or self.headers.get("X-Xiaomi-Client-Role")
+        ):
+            return not self._is_trusted_client()
+        return False
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+        if self._has_conflicting_client_identity():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无设备管家管理权限"},
+            )
+            return None
         sess = self._verify_session()
         if sess is None:
             self._send_json(
@@ -1311,6 +1412,12 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return candidate if candidate.is_file() else None
 
     def _serve_index(self, base_prefix: str) -> None:
+        if self._has_conflicting_client_identity():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无设备管家管理权限"},
+            )
+            return
         sess = self._verify_session()
         new_token: str | None = None
         if sess is None and self._is_trusted_client():
@@ -1460,6 +1567,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")),
     )
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1479,6 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
         backend=backend,
         ui_dir=args.ui_dir,
         dev=args.dev,
+        user_id=args.user_id,
     )
     try:
         server.serve_forever()

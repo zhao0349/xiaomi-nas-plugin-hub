@@ -9,6 +9,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import re
 import secrets
 import threading
 import time
@@ -27,6 +28,53 @@ WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 MUTATION_LOCK = threading.Lock()
+HUB_ROUTE_RE = re.compile(
+    r"^(?P<prefix>/plugin/(?P<user>[^/]+)/pluginhub)(?P<subpath>/.*)?$"
+)
+NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+
+
+def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
+    parsed = urlparse(raw_path).path or "/"
+    match = HUB_ROUTE_RE.match(parsed)
+    if not match:
+        return "", parsed, None
+    prefix = match.group("prefix")
+    subpath = match.group("subpath") or "/"
+    return prefix, subpath, match.group("user")
+
+
+def is_authorized_admin_dn(
+    dn: str,
+    user_id: str,
+    admin_users: set[str] | None = None,
+) -> bool:
+    uid_num = user_id.lstrip("u")
+    if not uid_num:
+        return False
+    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+        return False
+    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
+        if ou.lower() in NON_ADMIN_ROLES:
+            return False
+    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
+    if not cns:
+        return False
+    valid_exact = {
+        user_id,
+        uid_num,
+        f"nas.{uid_num}",
+        f"nas.{user_id}",
+        f"admin.{uid_num}",
+        f"admin.{user_id}",
+    }
+    valid_prefixes = (
+        f"nas.{uid_num}.",
+        f"nas.{user_id}.",
+        f"admin.{uid_num}.",
+        f"admin.{user_id}.",
+    )
+    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
 
 
 class HubWebServer(ThreadingHTTPServer):
@@ -39,8 +87,16 @@ class HubWebServer(ThreadingHTTPServer):
         admin_secret: str,
         dev: bool = False,
         base_path: str = "/",
+        admin_users: set[str] | None = None,
     ) -> None:
         self.installer = installer
+        self.user_id = installer.user_id
+        self.uid_num = installer.uid_num
+        self.admin_users = (
+            {str(u) for u in admin_users}
+            if admin_users is not None
+            else {self.user_id, self.uid_num}
+        )
         self.dev = dev
         self.base_path = base_path
         self.secret_key = hashlib.sha256(admin_secret.encode("utf-8")).digest()
@@ -96,7 +152,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
-        body = f"{expires}.{secrets.token_urlsafe(24)}"
+        body = f"{expires}.{self.hub_server.user_id}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")
         return token, csrf
@@ -109,15 +165,31 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         morsel = cookie.get(COOKIE_NAME)
         return morsel.value if morsel else None
 
+    def _is_matching_route_user(self) -> bool:
+        _, _, route_user = normalize_hub_route(getattr(self, "path", "/"))
+        if route_user is not None and route_user not in {
+            self.hub_server.user_id,
+            self.hub_server.uid_num,
+        }:
+            return False
+        return (
+            self.hub_server.user_id in self.hub_server.admin_users
+            or self.hub_server.uid_num in self.hub_server.admin_users
+        )
+
     def _verify_session(self) -> dict[str, Any] | None:
+        if not self._is_matching_route_user():
+            return None
         token = self._extract_session_token()
         if not token or len(token) > 256:
             return None
         try:
             body, sig = token.rsplit(".", 1)
-            expires_str, _nonce = body.split(".", 1)
+            expires_str, token_user, _nonce = body.split(".", 2)
             expires = int(expires_str)
         except (ValueError, TypeError):
+            return None
+        if token_user != self.hub_server.user_id:
             return None
         if expires < int(time.time()):
             return None
@@ -130,22 +202,49 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         }
 
     def _is_trusted_client(self) -> bool:
+        if not self._is_matching_route_user():
+            return False
         if self.hub_server.dev:
             return True
-        if self.headers.get("X-Xiaomi-Client-Verify", "").upper() == "SUCCESS":
-            return True
+        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
+            return False
+        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
+        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        if verify_hdr or dn_hdr:
+            if verify_hdr.upper() != "SUCCESS":
+                return False
+            return is_authorized_admin_dn(
+                dn_hdr,
+                self.hub_server.user_id,
+                self.hub_server.admin_users,
+            )
         real_ip = self.headers.get("X-Real-IP", "").strip()
         if real_ip:
             try:
                 return ipaddress.ip_address(real_ip).is_loopback
             except ValueError:
                 return False
-        try:
-            return ipaddress.ip_address(self.client_address[0]).is_loopback
-        except ValueError:
-            return False
+        return False
+
+    def _has_conflicting_client_identity(self) -> bool:
+        if not self._is_matching_route_user():
+            return True
+        if (
+            self.headers.get("X-Xiaomi-Client-Verify")
+            or self.headers.get("X-Xiaomi-Client-DN")
+            or self.headers.get("X-Xiaomi-Client-Role")
+        ):
+            return not self._is_trusted_client()
+        return False
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+        if self._has_conflicting_client_identity():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无插件中心管理权限"},
+            )
+            return None
         sess = self._verify_session()
         if sess is None:
             self._send_json(
@@ -171,29 +270,45 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         return candidate if candidate.is_file() else None
 
-    def _serve_index_html(self) -> None:
+    def _serve_index_html(self, base_prefix: str) -> None:
+        if self._has_conflicting_client_identity():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无插件中心管理权限"},
+            )
+            return
         sess = self._verify_session()
         new_token: str | None = None
         if sess is None and self._is_trusted_client():
             new_token, csrf = self._issue_session()
             sess = {"token": new_token, "csrf": csrf}
-        csrf_val = str(sess["csrf"]) if sess else ""
-        sess_val = str(sess["token"]) if sess else ""
+        if sess is None:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
+            )
+            return
+        csrf_val = str(sess["csrf"])
+        sess_val = str(sess["token"])
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         html = html.replace("__CSRF_TOKEN__", csrf_val).replace("__SESSION_TOKEN__", sess_val)
         headers: dict[str, str] = {}
         if new_token:
             secure_flag = "" if self.hub_server.dev else "; Secure"
-            cookie_path = "/" if self.hub_server.dev else self.hub_server.base_path
+            cookie_path = (
+                "/"
+                if self.hub_server.dev
+                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
+            )
             headers["Set-Cookie"] = (
                 f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
             )
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
-        req_path = urlparse(self.path).path
+        base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path in ("/", "/index.html"):
-            self._serve_index_html()
+            self._serve_index_html(base_prefix)
             return
         if req_path == "/healthz":
             self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
@@ -242,7 +357,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
 
     def do_POST(self) -> None:
-        req_path = urlparse(self.path).path
+        _base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path not in ("/api/install", "/api/uninstall"):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return

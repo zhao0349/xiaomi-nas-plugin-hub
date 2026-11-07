@@ -498,6 +498,59 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             ups_new_boot.tick()
             self.assertEqual(len(shutdown_calls), 2)
 
+            # 6. Secondary confirmation returning ADAPTER or None at t=300 resets timer and prevents premature shutdown at t=330
+            for confirm_recovery_state in ("ADAPTER", None):
+                shutdown_calls.clear()
+                state_seq = ["UPS", "UPS", confirm_recovery_state, "UPS"]
+
+                def seq_runner(
+                    cmd: list[str],
+                    timeout: float = 5.0,
+                    _seq: list[str | None] = state_seq,
+                ) -> tuple[int, str, str]:
+                    if cmd == ["uci", "-q", "get", "system.ups.state"]:
+                        val = _seq.pop(0) if _seq else "UPS"
+                        if val is None:
+                            return (1, "", "uci: Entry not found")
+                        return (0, f"{val}\n", "")
+                    if cmd == ["uci", "-q", "get", "system.ups.health"]:
+                        return (0, "GOOD\n", "")
+                    return (1, "", "")
+
+                clock_sec = FakeClock(boottime=1000.0)
+                ups_confirm = dm.UpsMonitor(
+                    state_dir=Path(tmp) / f"state-confirm-{confirm_recovery_state}",
+                    cmd_runner=seq_runner,
+                    clock=clock_sec,
+                    wall_clock=clock_sec.wall,
+                    boot_id_reader=lambda: "boot-confirm",
+                    shutdown_executor=fake_shutdown,
+                )
+                ups_confirm.set_policy(True)
+
+                # t=0: initial UPS tick starts timer
+                snap0 = ups_confirm.tick()
+                self.assertTrue(snap0["timer"]["active"])
+                self.assertEqual(snap0["timer"]["elapsedSec"], 0)
+                self.assertTrue((ups_confirm.state_dir / "ups-timer.json").is_file())
+
+                # t=300: first read is UPS, secondary confirmation read is ADAPTER or None -> resets timer!
+                clock_sec.advance(300.0)
+                snap300 = ups_confirm.tick()
+                self.assertEqual(shutdown_calls, [])
+                self.assertFalse(snap300["timer"]["active"])
+                self.assertEqual(snap300["timer"]["elapsedSec"], 0)
+                self.assertEqual(snap300["state"], confirm_recovery_state)
+                self.assertFalse(ups_confirm.snapshot()["timer"]["active"])
+                self.assertFalse((ups_confirm.state_dir / "ups-timer.json").exists())
+
+                # t=330: new UPS outage starts fresh at elapsedSec=0 and does NOT shut down
+                clock_sec.advance(30.0)
+                snap330 = ups_confirm.tick()
+                self.assertEqual(shutdown_calls, [])
+                self.assertTrue(snap330["timer"]["active"])
+                self.assertEqual(snap330["timer"]["elapsedSec"], 0)
+
     def test_http_plugin_routes_auth_csrf_and_ui_contracts(self) -> None:
         import re
         import threading
@@ -517,7 +570,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
         self.assertIn(r"(\/plugin\/[^\/]+\/[^\/]+)", app_js)
         self.assertIn("@media (max-width: 768px)", styles_css)
         self.assertIn("@media (max-width: 480px)", styles_css)
-        self.assertIn("location ~ ^/plugin/[^/]+/devicemanager/", nginx_conf)
+        self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
         self.assertIn("proxy_pass http://127.0.0.1:18080;", nginx_conf)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -569,12 +622,60 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 401)
                 ctx.exception.close()
 
-                # 3. Trusted Xiaomi client opening index.html receives session + CSRF tokens
+                # Valid client certificate for another user, missing DN, non-admin role, or other user URL prefix is rejected with 403
+                for bad_url, bad_headers in (
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=another-user",
+                        },
+                    ),
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10002.phone",
+                        },
+                    ),
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                        },
+                    ),
+                    (
+                        f"{base}/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client,OU=guest",
+                        },
+                    ),
+                    (
+                        f"http://127.0.0.1:{port}/plugin/u10002/devicemanager/index.html",
+                        {
+                            "X-Real-IP": "192.168.31.88",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        },
+                    ),
+                ):
+                    with self.assertRaises(HTTPError) as ctx_forbid:
+                        urlopen(Request(bad_url, headers=bad_headers), timeout=5)
+                    self.assertEqual(ctx_forbid.exception.code, 403)
+                    ctx_forbid.exception.close()
+
+                # 3. Trusted Xiaomi admin client opening index.html receives session + CSRF tokens
                 trusted_req = Request(
                     f"{base}/index.html",
                     headers={
                         "X-Real-IP": "192.168.31.88",
                         "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
                     },
                 )
                 with urlopen(trusted_req, timeout=5) as resp:
@@ -717,7 +818,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-device-manager.conf").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("location ~ ^/plugin/[^/]+/devicemanager/ {", nginx_conf)
+            self.assertIn("location ~ ^/plugin/u?10001/devicemanager/ {", nginx_conf)
             self.assertIn("proxy_pass http://127.0.0.1:18080;", nginx_conf)
             self.assertIn("proxy_set_header X-Xiaomi-Client-Verify $ssl_client_verify;", nginx_conf)
 
