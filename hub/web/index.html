@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <div id="marketView">
     <header class="hub-header">
       <div class="hub-brand">
         <span class="hub-logo" aria-hidden="true">◆</span>
@@ -39,9 +40,12 @@
         <div id="pluginGrid" class="plugin-grid" aria-live="polite"></div>
       </section>
     </main>
+    </div>
+
+    <section id="managedPluginView" aria-label="插件页面" hidden></section>
 
     <div id="toastBanner" class="toast-banner" role="status" aria-live="polite"></div>
     <script src="navigation.js" defer></script>
-    <script src="app.js" defer></script>
+    <script src="app.js?v=contained-view-1" defer></script>
   </body>
 </html>

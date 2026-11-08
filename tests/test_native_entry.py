@@ -99,6 +99,9 @@ class NativeEntryTest(unittest.TestCase):
         output = subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(output.stdout), ['/plugin/10001/pluginhub/api/catalog'] * 2)
 
+    def test_device_view_mount_return_and_cleanup_preserve_host_document(self):
+        subprocess.run(['node', 'tests/device_manager_view.cjs'], check=True, capture_output=True, text=True)
+
     def test_backend_rechecks_account_even_with_existing_market_session(self):
         handler = object.__new__(HubRequestHandler)
         handler.path = '/plugin/u10001/pluginhub/index.html'

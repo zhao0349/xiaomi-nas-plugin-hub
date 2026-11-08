@@ -1,4 +1,4 @@
-:root {
+:root, :host {
   --bg: #f4f6f9;
   --surface: #ffffff;
   --border: #e2e8f0;
@@ -15,7 +15,7 @@
   box-sizing: border-box;
 }
 
-body {
+body, :host {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   background: var(--bg);

@@ -11,6 +11,59 @@ const toastBanner = document.getElementById('toastBanner');
 let catalogState = { categories: [], packages: [], officialApps: [] };
 let activeCategory = 'all';
 let isPreview = false;
+let closeManagedView = null;
+let deviceManagerUiVersion = null;
+
+async function openManagedPlugin(pkg) {
+  const pluginUrl = pkg.entryUrl.split('#')[0];
+  try {
+    const response = await fetch(pluginUrl, { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) throw new Error('无法打开插件');
+    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const basePath = page.querySelector('meta[name="plugin-base-path"]').content;
+    const session = page.querySelector('meta[name="session-token"]').content;
+    const csrf = page.querySelector('meta[name="csrf-token"]').content;
+    const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location.href;
+    const assetVersion = encodeURIComponent(pkg.installedVersion);
+    if (!globalThis.DeviceManagerUI || deviceManagerUiVersion !== pkg.installedVersion) {
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = new URL(basePath + '/app.js?v=' + assetVersion, assetBase).href;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('无法加载设备管家界面'));
+        document.body.append(script);
+      });
+      deviceManagerUiVersion = pkg.installedVersion;
+    }
+    const container = document.getElementById('managedPluginView');
+    const root = container.shadowRoot || container.attachShadow({ mode: 'open' });
+    closeManagedView?.();
+    closeManagedView = null;
+    root.replaceChildren();
+    const styles = document.createElement('link');
+    styles.rel = 'stylesheet';
+    styles.href = new URL(basePath + '/styles.css?v=' + assetVersion, assetBase).href;
+    root.append(styles, document.importNode(page.querySelector('.dm-shell'), true));
+    const market = document.getElementById('marketView');
+    market.hidden = true;
+    container.hidden = false;
+    const stop = globalThis.DeviceManagerUI.mount(root, {
+      basePath, session, csrf,
+      onReturn: () => {
+        stop();
+        root.replaceChildren();
+        container.hidden = true;
+        market.hidden = false;
+        closeManagedView = null;
+      },
+    });
+    closeManagedView = stop;
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+window.addEventListener('unmount', () => closeManagedView?.());
 
 function showToast(msg) {
   toastBanner.textContent = msg;
@@ -127,12 +180,14 @@ function createPluginCard(pkg) {
   btnGroup.className = 'plugin-btn-group';
 
   if (pkg.installedVersion && pkg.entryUrl) {
-    const openLink = document.createElement('a');
+    const openLink = document.createElement('button');
+    openLink.type = 'button';
     openLink.className = 'btn btn-secondary';
-    openLink.href = pkg.entryUrl;
-    openLink.target = '_self';
-    openLink.rel = 'noopener noreferrer';
     openLink.textContent = '打开插件';
+    openLink.addEventListener('click', event => {
+      event.preventDefault();
+      openManagedPlugin(pkg);
+    });
     btnGroup.append(openLink);
   }
 

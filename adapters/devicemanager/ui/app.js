@@ -1,6 +1,10 @@
 (function () {
   "use strict";
 
+  function mount(root, context) {
+  context = context || {};
+  var active = true;
+
   var LIVE_POLL_MS = 2000;
   var DETAILS_POLL_MS = 15000;
   var liveTimer = null;
@@ -9,11 +13,14 @@
   var latestHistoryPoints = [];
 
   function $(id) {
-    return document.getElementById(id);
+    return root.querySelector('#' + id);
   }
 
   function metaContent(name) {
-    var el = document.querySelector('meta[name="' + name + '"]');
+    if (name === 'session-token' && context.session) return context.session;
+    if (name === 'csrf-token' && context.csrf) return context.csrf;
+    if (name === 'plugin-base-path' && context.basePath) return context.basePath;
+    var el = root.querySelector('meta[name="' + name + '"]');
     return el ? (el.getAttribute("content") || "") : "";
   }
 
@@ -31,8 +38,13 @@
   var communityPrefix = metaContent('plugin-base-path');
   var returnLink = $('returnToMarket');
   if (returnLink && communityPrefix.indexOf('/plugin/') === 0) {
-    returnLink.href = communityPrefix.replace(/\/apps\/devicemanager$/, '') + '/index.html#/';
+    var returnUrl = communityPrefix.replace(/\/apps\/devicemanager$/, '') + '/index.html#/';
     returnLink.hidden = false;
+    returnLink.addEventListener('click', function (event) {
+      event.preventDefault();
+      if (context.onReturn) context.onReturn();
+      else window.location.assign(returnUrl);
+    });
   }
 
   function authHeaders(withCsrf) {
@@ -497,6 +509,7 @@
         });
       })
       .then(function (result) {
+        if (!active) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
           showError((result.body && result.body.error) || "实时状态读取失败");
           return;
@@ -505,6 +518,7 @@
         renderLive(result.body);
       })
       .catch(function () {
+        if (!active) return;
         showError("无法连接设备管家本地服务");
       });
   }
@@ -522,6 +536,7 @@
         });
       })
       .then(function (result) {
+        if (!active) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
           return;
         }
@@ -548,6 +563,7 @@
         });
       })
       .then(function (result) {
+        if (!active) return;
         if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
           renderUps(result.body.ups);
         } else {
@@ -556,6 +572,7 @@
         }
       })
       .catch(function () {
+        if (!active) return;
         showError("无法提交 UPS 策略更改");
       });
   }
@@ -586,7 +603,7 @@
     }
   }
 
-  document.addEventListener("visibilitychange", function () {
+  function onVisibilityChange() {
     if (document.hidden) {
       stopPolling();
       $("pollBadge").textContent = "后台已暂停轮询";
@@ -594,7 +611,8 @@
     } else {
       startPolling();
     }
-  });
+  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
 
   $("refreshBtn").addEventListener("click", function () {
     fetchLive();
@@ -609,7 +627,7 @@
     var btn = e.target.closest(".dm-tab");
     if (!btn) return;
     currentHistoryMetric = btn.getAttribute("data-metric") || "cpuPercent";
-    var tabs = document.querySelectorAll("#historyTabs .dm-tab");
+    var tabs = root.querySelectorAll("#historyTabs .dm-tab");
     for (var i = 0; i < tabs.length; i++) {
       tabs[i].classList.toggle("active", tabs[i] === btn);
     }
@@ -617,4 +635,12 @@
   });
 
   startPolling();
+  return function () {
+    active = false;
+    stopPolling();
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+  };
+  }
+
+  globalThis.DeviceManagerUI = { mount: mount };
 })();

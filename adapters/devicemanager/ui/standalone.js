@@ -1,0 +1,1 @@
+DeviceManagerUI.mount(document);
