@@ -117,5 +117,28 @@ class NativeEntryTest(unittest.TestCase):
         self.assertTrue(handler._has_conflicting_client_identity())
 
 
+
+    def test_non_trailing_slash_entry_redirects_preserving_query_string(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            (state_dir / 'devicemanager.json').write_text(json.dumps({
+                'managed': True, 'userId': 'u10001', 'manifest': {'id': 'devicemanager'},
+            }))
+            for uri, expected in (
+                ('/plugin/10001/pluginhub?channel=stable', '/plugin/10001/pluginhub/?channel=stable'),
+                ('/plugin/u10001/pluginhub', '/plugin/u10001/pluginhub/'),
+                ('/plugin/10001/pluginhub/apps/devicemanager?tab=ups', '/plugin/10001/pluginhub/apps/devicemanager/?tab=ups'),
+            ):
+                status, headers, body = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_URI': uri,
+                    'REQUEST_METHOD': 'GET',
+                }, io.BytesIO(), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+                self.assertEqual(status, 302)
+                self.assertEqual(dict(headers)['Location'], expected)
+                self.assertEqual(body, b'')
+            connection.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

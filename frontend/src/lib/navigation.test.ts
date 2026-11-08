@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  resolveHubBasePrefix,
+  buildHubResourceUrl,
+  detectHostEnvironment,
+  detectRuntimeCapabilities,
+} from './navigation';
+
+test('resolveHubBasePrefix prefers valid injected /plugin/ prefix and strips trailing slash', () => {
+  assert.equal(
+    resolveHubBasePrefix('/C:/plugin/10001/pluginhub/index.html', '/plugin/10001/pluginhub/'),
+    '/plugin/10001/pluginhub',
+  );
+  assert.equal(
+    resolveHubBasePrefix('/index.html', '__COMMUNITY_BASE_PATH__'),
+    '',
+  );
+});
+
+test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname', () => {
+  const paths = [
+    '/plugin/10001/pluginhub/index.html',
+    '/C:/plugin/10001/pluginhub/index.html',
+    '/D:/plugin/u10001/pluginhub',
+  ];
+  assert.deepEqual(
+    paths.map((p) => buildHubResourceUrl(resolveHubBasePrefix(p, '__COMMUNITY_BASE_PATH__'), 'api/catalog')),
+    [
+      '/plugin/10001/pluginhub/api/catalog',
+      '/plugin/10001/pluginhub/api/catalog',
+      '/plugin/u10001/pluginhub/api/catalog',
+    ],
+  );
+});
+
+test('buildHubResourceUrl resolves relative paths when prefix is empty (direct LAN root)', () => {
+  assert.equal(buildHubResourceUrl('', 'api/catalog'), './api/catalog');
+  assert.equal(buildHubResourceUrl('', '/catalog/icons/devicemanager.png'), './catalog/icons/devicemanager.png');
+});
+
+test('detectRuntimeCapabilities does not disable backdropBlur merely because host is app-embedded', () => {
+  const caps = detectRuntimeCapabilities(
+    {
+      isSecureContext: true,
+      location: { pathname: '/C:/plugin/10001/pluginhub/index.html' },
+      __MICRO_APP_ENVIRONMENT__: true,
+      navigator: { clipboard: { writeText: () => Promise.resolve() } },
+      matchMedia: () => ({ matches: false }),
+    },
+    (prop) => prop === 'backdrop-filter',
+  );
+  assert.equal(caps.entryMode, 'app-embedded');
+  assert.equal(caps.backdropBlur, 'supported');
+  assert.equal(caps.clipboardWrite, 'supported');
+  assert.equal(caps.directoryPicker, 'unsupported');
+});
+
+test('detectRuntimeCapabilities marks clipboard and directoryPicker as insecure_context on HTTP LAN', () => {
+  const caps = detectRuntimeCapabilities(
+    {
+      isSecureContext: false,
+      location: { pathname: '/' },
+      navigator: { clipboard: { writeText: () => Promise.resolve() } },
+      showDirectoryPicker: () => Promise.resolve(),
+    },
+    () => true,
+  );
+  assert.equal(detectHostEnvironment({ location: { pathname: '/' } }), 'lan-direct');
+  assert.equal(caps.entryMode, 'lan-direct');
+  assert.equal(caps.clipboardWrite, 'insecure_context');
+  assert.equal(caps.directoryPicker, 'insecure_context');
+});

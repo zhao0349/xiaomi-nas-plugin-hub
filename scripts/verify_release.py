@@ -45,7 +45,7 @@ FORBIDDEN_NAMES = {
     "operator-token",
     "ws-ticket",
 }
-EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "artifacts"}
+EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "artifacts", "node_modules"}
 UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_browser/htdocs"
 
 

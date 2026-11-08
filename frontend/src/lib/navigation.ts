@@ -1,0 +1,140 @@
+export type HostEntryMode = 'app-embedded' | 'lan-direct';
+
+export type CapabilityState = 'supported' | 'unsupported' | 'insecure_context' | 'unknown';
+
+export interface RuntimeCapabilities {
+  entryMode: HostEntryMode;
+  secureContext: boolean;
+  backdropBlur: CapabilityState;
+  clipboardWrite: CapabilityState;
+  directoryPicker: CapabilityState;
+  reducedMotion: boolean;
+}
+
+const HUB_PATH_REGEX = /(\/plugin\/[^/]+\/pluginhub)(?:\/|$)/;
+
+/**
+ * Resolves the canonical Hub plugin prefix without trailing slash.
+ * Strips Windows Electron drive prefixes (e.g. `/C:/plugin/10001/pluginhub/index.html`)
+ * and respects authenticated bridge injection (`__COMMUNITY_BASE_PATH__`).
+ */
+export function resolveHubBasePrefix(
+  pathname: string,
+  injectedPrefix?: string | null,
+): string {
+  const trimmedInjected = (injectedPrefix ?? '').trim();
+  if (trimmedInjected.startsWith('/plugin/')) {
+    return trimmedInjected.replace(/\/+$/, '');
+  }
+  const match = (pathname || '').match(HUB_PATH_REGEX);
+  return match ? match[1] : '';
+}
+
+/**
+ * Joins a resolved base prefix and a relative path into a clean same-origin URL.
+ * Never allows a Windows drive prefix or parent-directory escape into API/asset URLs.
+ */
+export function buildHubResourceUrl(prefix: string, relativePath: string): string {
+  const cleanRel = relativePath.replace(/^\/+/, '');
+  const cleanPrefix = prefix.replace(/\/+$/, '');
+  if (!cleanPrefix) {
+    return cleanRel ? `./${cleanRel}` : './';
+  }
+  return `${cleanPrefix}/${cleanRel}`;
+}
+
+/**
+ * Identifies whether the page is hosted inside the Xiaomi App (Electron / micro-app / WebView)
+ * or accessed directly via a LAN browser tab.
+ * Note: Used strictly for navigation/container mounting and entry display, NEVER as authentication
+ * and NEVER to preemptively disable CSS/Web capabilities.
+ */
+export function detectHostEnvironment(win?: {
+  location?: { pathname?: string };
+  __MICRO_APP_ENVIRONMENT__?: unknown;
+  __MICRO_APP_PUBLIC_PATH__?: unknown;
+}): HostEntryMode {
+  const target = win ?? (typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : undefined);
+  if (!target) {
+    return 'lan-direct';
+  }
+  if (Boolean(target.__MICRO_APP_ENVIRONMENT__) || Boolean(target.__MICRO_APP_PUBLIC_PATH__)) {
+    return 'app-embedded';
+  }
+  const pathname = (target.location as { pathname?: string } | undefined)?.pathname ?? '';
+  if (/^\/[A-Za-z]:\/plugin\//.test(pathname) || HUB_PATH_REGEX.test(pathname)) {
+    return 'app-embedded';
+  }
+  return 'lan-direct';
+}
+
+/**
+ * Passively probes runtime capabilities without triggering startup permission prompts.
+ * Distinguishes `supported`, `unsupported`, `insecure_context`, and `unknown`.
+ */
+export function detectRuntimeCapabilities(
+  win?: {
+    isSecureContext?: boolean;
+    location?: { pathname?: string };
+    navigator?: { clipboard?: { writeText?: unknown } };
+    showDirectoryPicker?: unknown;
+    matchMedia?: (query: string) => { matches: boolean };
+    __MICRO_APP_ENVIRONMENT__?: unknown;
+    __MICRO_APP_PUBLIC_PATH__?: unknown;
+  },
+  cssSupports?: (property: string, value: string) => boolean,
+): RuntimeCapabilities {
+  const targetWin =
+    win ?? (typeof window !== 'undefined' ? (window as unknown as NonNullable<typeof win>) : undefined);
+  const supportsFn =
+    cssSupports ??
+    (typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+      ? CSS.supports.bind(CSS)
+      : undefined);
+
+  const entryMode = detectHostEnvironment(targetWin);
+  const secureContext = Boolean(targetWin?.isSecureContext);
+
+  let backdropBlur: CapabilityState = 'unknown';
+  if (supportsFn) {
+    const hasBlur =
+      supportsFn('backdrop-filter', 'blur(16px)') ||
+      supportsFn('-webkit-backdrop-filter', 'blur(16px)');
+    backdropBlur = hasBlur ? 'supported' : 'unsupported';
+  }
+
+  let clipboardWrite: CapabilityState = 'unknown';
+  if (targetWin) {
+    if (!secureContext) {
+      clipboardWrite = 'insecure_context';
+    } else if (typeof targetWin.navigator?.clipboard?.writeText === 'function') {
+      clipboardWrite = 'supported';
+    } else {
+      clipboardWrite = 'unsupported';
+    }
+  }
+
+  let directoryPicker: CapabilityState = 'unknown';
+  if (targetWin) {
+    if (!secureContext) {
+      directoryPicker = 'insecure_context';
+    } else if (typeof targetWin.showDirectoryPicker === 'function') {
+      directoryPicker = 'supported';
+    } else {
+      directoryPicker = 'unsupported';
+    }
+  }
+
+  const reducedMotion = Boolean(
+    targetWin?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
+  );
+
+  return {
+    entryMode,
+    secureContext,
+    backdropBlur,
+    clipboardWrite,
+    directoryPicker,
+    reducedMotion,
+  };
+}

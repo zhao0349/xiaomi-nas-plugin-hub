@@ -189,6 +189,8 @@ class HubWebServer(ThreadingHTTPServer):
         self.proxy_token = proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
+        self.raw_admin_secret = admin_secret
+        self.revoked_tokens: set[str] = set()
         self.secret_key = hashlib.sha256(admin_secret.encode("utf-8")).digest()
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
@@ -365,13 +367,27 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
         return True
 
+    def _prune_revoked_tokens(self, now: int) -> None:
+        revoked = getattr(self.hub_server, "revoked_tokens", None)
+        if not revoked:
+            return
+        for tok in list(revoked):
+            try:
+                exp = int(tok.split(".", 1)[0])
+                if exp < now:
+                    revoked.discard(tok)
+            except (ValueError, TypeError):
+                revoked.discard(tok)
+
     def _verify_session(self) -> dict[str, Any] | None:
         if not self._is_matching_route_user():
             return None
-        if not self.hub_server.dev and not self._is_trusted_proxy():
-            return None
         token = self._extract_session_token()
         if not token or len(token) > 256:
+            return None
+        now = int(time.time())
+        self._prune_revoked_tokens(now)
+        if token in getattr(self.hub_server, "revoked_tokens", set()):
             return None
         try:
             body, sig = token.rsplit(".", 1)
@@ -381,7 +397,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         if token_user != self.hub_server.user_id:
             return None
-        if expires < int(time.time()):
+        if expires < now:
             return None
         if not secrets.compare_digest(self._sign_text(body), sig):
             return None
@@ -485,14 +501,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if sess is None and self._is_trusted_client():
             new_token, csrf = self._issue_session()
             sess = {"token": new_token, "csrf": csrf}
-        if sess is None:
-            self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
-            )
-            return
-        csrf_val = str(sess["csrf"])
-        sess_val = str(sess["token"])
+        csrf_val = str(sess["csrf"]) if sess is not None else ""
+        sess_val = str(sess["token"]) if sess is not None else ""
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         html = html.replace("__CSRF_TOKEN__", csrf_val).replace("__SESSION_TOKEN__", sess_val)
         headers: dict[str, str] = {}
@@ -509,7 +519,23 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
+        parsed_raw = urlparse(self.path)
         base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if base_prefix and parsed_raw.path == base_prefix:
+            if self._has_conflicting_client_identity():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "当前账号无插件中心管理权限"},
+                )
+                return
+            redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
+            self._send_bytes(
+                HTTPStatus.FOUND,
+                b"",
+                "text/plain; charset=utf-8",
+                {"Location": redirect_target},
+            )
+            return
         if req_path in ("/", "/index.html"):
             self._serve_index_html(base_prefix)
             return
@@ -556,7 +582,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if target is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        suffix = target.suffix.lower()
+        if suffix in (".js", ".mjs"):
+            mime = "application/javascript; charset=utf-8"
+        elif suffix == ".css":
+            mime = "text/css; charset=utf-8"
+        elif suffix == ".svg":
+            mime = "image/svg+xml"
+        else:
+            mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
 
     def _drain_small_request_body(self, max_bytes: int = 4096) -> None:
@@ -568,7 +602,76 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self) -> None:
-        _base_prefix, req_path, _ = normalize_hub_route(self.path)
+        base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if req_path == "/api/auth/login":
+            if self._has_conflicting_client_identity():
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "当前账号无插件中心管理权限"},
+                )
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                if content_len <= 0 or content_len > 4096:
+                    raise HubError("Invalid request body length")
+                body = json.loads(self.rfile.read(content_len))
+                if not isinstance(body, dict):
+                    raise HubError("Invalid login request")
+                user_id = str(body.get("userId", "")).strip()
+                provided_token = str(body.get("token", "")).strip()
+            except Exception:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
+                return
+            if (
+                not user_id
+                or user_id not in self.hub_server.admin_users
+                or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
+            ):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
+                return
+            if not provided_token or not secrets.compare_digest(provided_token, self.hub_server.raw_admin_secret):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "管理令牌校验未通过"})
+                return
+            new_token, csrf = self._issue_session()
+            secure_flag = "" if self.hub_server.dev else "; Secure"
+            cookie_path = (
+                "/"
+                if self.hub_server.dev
+                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
+            )
+            cookie_hdr = (
+                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "userId": self.hub_server.user_id,
+                    "sessionToken": new_token,
+                    "csrfToken": csrf,
+                },
+                {"Set-Cookie": cookie_hdr},
+            )
+            return
+        if req_path == "/api/auth/logout":
+            sess = self._require_auth(mutate=True)
+            if not sess:
+                return
+            self._prune_revoked_tokens(int(time.time()))
+            self.hub_server.revoked_tokens.add(str(sess["token"]))
+            self._drain_small_request_body()
+            secure_flag = "" if self.hub_server.dev else "; Secure"
+            cookie_path = (
+                "/"
+                if self.hub_server.dev
+                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
+            )
+            cookie_hdr = (
+                f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie_hdr})
+            return
         if req_path not in ("/api/install", "/api/uninstall"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})

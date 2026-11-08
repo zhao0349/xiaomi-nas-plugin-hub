@@ -1,0 +1,360 @@
+import React from 'react';
+
+export type HyperGlassIconName =
+  | 'hub-prism'
+  | 'search'
+  | 'refresh'
+  | 'download-install'
+  | 'upgrade-arrow'
+  | 'rollback'
+  | 'trash-uninstall'
+  | 'open-external'
+  | 'external-lock'
+  | 'coexistence-rings'
+  | 'theme-auto'
+  | 'theme-sun'
+  | 'theme-moon'
+  | 'close'
+  | 'check-circle'
+  | 'alert-triangle'
+  | 'shield-check'
+  | 'spinner'
+  | 'plugin-monitoring'
+  | 'plugin-container'
+  | 'plugin-backup'
+  | 'plugin-download'
+  | 'plugin-files';
+
+export interface HyperGlassIconProps {
+  name: HyperGlassIconName;
+  size?: number;
+  className?: string;
+}
+
+export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
+  name,
+  size = 18,
+  className = '',
+}) => {
+  const toneOpacity = 'var(--svg-duotone-opacity, 0.16)';
+
+  const renderPaths = () => {
+    switch (name) {
+      case 'hub-prism':
+        return (
+          <>
+            <polygon
+              points="12 2.5 20.5 7.2 20.5 16.8 12 21.5 3.5 16.8 3.5 7.2"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <polygon points="12 2.5 20.5 7.2 20.5 16.8 12 21.5 3.5 16.8 3.5 7.2" />
+            <polyline points="3.8 7.4 12 12 20.2 7.4" />
+            <line x1="12" y1="12" x2="12" y2="21.3" />
+          </>
+        );
+
+      case 'search':
+        return (
+          <>
+            <circle cx="11" cy="11" r="6.5" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="11" cy="11" r="6.5" />
+            <line x1="15.8" y1="15.8" x2="20.5" y2="20.5" />
+          </>
+        );
+
+      case 'refresh':
+        return (
+          <>
+            <path d="M20 11a8 8 0 0 0-14.3-4.8L4 8" />
+            <polyline points="4 3.5 4 8 8.5 8" />
+            <path d="M4 13a8 8 0 0 0 14.3 4.8L20 16" />
+            <polyline points="20 20.5 20 16 15.5 16" />
+          </>
+        );
+
+      case 'download-install':
+        return (
+          <>
+            <rect
+              x="4"
+              y="14"
+              width="16"
+              height="6"
+              rx="2.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M12 3.5v10.5" />
+            <polyline points="8 10.5 12 14.5 16 10.5" />
+            <path d="M4.5 16.5v1.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-1.5" />
+          </>
+        );
+
+      case 'upgrade-arrow':
+        return (
+          <>
+            <circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="12" cy="12" r="8.5" />
+            <path d="M12 16V8" />
+            <polyline points="8.5 11.5 12 8 15.5 11.5" />
+          </>
+        );
+
+      case 'rollback':
+        return (
+          <>
+            <path d="M4.5 9.5H14a5.5 5.5 0 1 1 0 11H8" />
+            <polyline points="8 6 4.5 9.5 8 13" />
+          </>
+        );
+
+      case 'trash-uninstall':
+        return (
+          <>
+            <path
+              d="M6.5 7h11l-.9 11.5a2 2 0 0 1-2 1.8H9.4a2 2 0 0 1-2-1.8L6.5 7z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <line x1="4.5" y1="7" x2="19.5" y2="7" />
+            <path d="M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2" />
+            <path d="M6.5 7l.9 11.5a2 2 0 0 0 2 1.8h5.2a2 2 0 0 0 2-1.8L17.5 7" />
+            <line x1="10" y1="11" x2="10" y2="16.5" />
+            <line x1="14" y1="11" x2="14" y2="16.5" />
+          </>
+        );
+
+      case 'open-external':
+        return (
+          <>
+            <rect
+              x="4"
+              y="5"
+              width="15"
+              height="15"
+              rx="3"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M13 4h7v7" />
+            <line x1="10.5" y1="13.5" x2="20" y2="4" />
+            <path d="M19 13.5v4a2.5 2.5 0 0 1-2.5 2.5h-10A2.5 2.5 0 0 1 4 17.5v-10A2.5 2.5 0 0 1 6.5 5h4" />
+          </>
+        );
+
+      case 'external-lock':
+        return (
+          <>
+            <rect
+              x="5"
+              y="10.5"
+              width="14"
+              height="9.5"
+              rx="2.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="5" y="10.5" width="14" height="9.5" rx="2.5" />
+            <path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3" />
+            <circle cx="12" cy="15.2" r="1.2" />
+          </>
+        );
+
+      case 'coexistence-rings':
+        return (
+          <>
+            <circle cx="9.2" cy="12" r="5.5" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="9.2" cy="12" r="5.5" />
+            <circle cx="14.8" cy="12" r="5.5" />
+          </>
+        );
+
+      case 'theme-auto':
+        return (
+          <>
+            <rect
+              x="3.5"
+              y="4.5"
+              width="17"
+              height="11.5"
+              rx="2.2"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="3.5" y="4.5" width="17" height="11.5" rx="2.2" />
+            <line x1="8.5" y1="19.5" x2="15.5" y2="19.5" />
+            <line x1="12" y1="16" x2="12" y2="19.5" />
+          </>
+        );
+
+      case 'theme-sun':
+        return (
+          <>
+            <circle cx="12" cy="12" r="4.2" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="12" cy="12" r="4.2" />
+            <line x1="12" y1="3" x2="12" y2="5.2" />
+            <line x1="12" y1="18.8" x2="12" y2="21" />
+            <line x1="5.6" y1="5.6" x2="7.2" y2="7.2" />
+            <line x1="16.8" y1="16.8" x2="18.4" y2="18.4" />
+            <line x1="3" y1="12" x2="5.2" y2="12" />
+            <line x1="18.8" y1="12" x2="21" y2="12" />
+            <line x1="5.6" y1="18.4" x2="7.2" y2="16.8" />
+            <line x1="16.8" y1="7.2" x2="18.4" y2="5.6" />
+          </>
+        );
+
+      case 'theme-moon':
+        return (
+          <>
+            <path
+              d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8a8.2 8.2 0 1 0 10.7 10.7z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8a8.2 8.2 0 1 0 10.7 10.7z" />
+          </>
+        );
+
+      case 'close':
+        return (
+          <>
+            <line x1="6.5" y1="6.5" x2="17.5" y2="17.5" />
+            <line x1="17.5" y1="6.5" x2="6.5" y2="17.5" />
+          </>
+        );
+
+      case 'check-circle':
+        return (
+          <>
+            <circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="12" cy="12" r="8.5" />
+            <polyline points="8.5 12.2 11 14.8 15.8 9.5" />
+          </>
+        );
+
+      case 'alert-triangle':
+        return (
+          <>
+            <path
+              d="M10.3 4.2L2.8 17.2a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M10.3 4.2L2.8 17.2a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z" />
+            <line x1="12" y1="9.5" x2="12" y2="13.5" />
+            <circle cx="12" cy="16.8" r="0.8" fill="currentColor" />
+          </>
+        );
+
+      case 'shield-check':
+        return (
+          <>
+            <path
+              d="M12 3L4.5 6.2v5.3c0 5 3.2 8.8 7.5 10 4.3-1.2 7.5-5 7.5-10V6.2L12 3z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M12 3L4.5 6.2v5.3c0 5 3.2 8.8 7.5 10 4.3-1.2 7.5-5 7.5-10V6.2L12 3z" />
+            <polyline points="8.8 12.2 11.2 14.5 15.5 9.8" />
+          </>
+        );
+
+      case 'spinner':
+        return (
+          <>
+            <circle cx="12" cy="12" r="8.5" strokeOpacity="0.25" />
+            <path d="M20.5 12a8.5 8.5 0 0 0-8.5-8.5" />
+          </>
+        );
+
+      case 'plugin-monitoring':
+        return (
+          <>
+            <rect
+              x="5.5"
+              y="5.5"
+              width="13"
+              height="13"
+              rx="2.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="5.5" y="5.5" width="13" height="13" rx="2.5" />
+            <polyline points="8 13.5 10.5 10.5 13 13 16 9.5" />
+          </>
+        );
+
+      case 'plugin-container':
+        return (
+          <>
+            <rect
+              x="3.5"
+              y="6.5"
+              width="17"
+              height="11"
+              rx="2.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="3.5" y="6.5" width="17" height="11" rx="2.5" />
+            <line x1="8.5" y1="6.5" x2="8.5" y2="17.5" />
+            <line x1="14.5" y1="6.5" x2="14.5" y2="17.5" />
+          </>
+        );
+
+      case 'plugin-backup':
+        return (
+          <>
+            <path
+              d="M6.5 18.5h11a4 4 0 0 0 .6-7.9A5.5 5.5 0 0 0 7.4 9a4.5 4.5 0 0 0-.9 9.5z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M6.5 18.5h11a4 4 0 0 0 .6-7.9A5.5 5.5 0 0 0 7.4 9a4.5 4.5 0 0 0-.9 9.5z" />
+            <polyline points="10 13.5 12 11.5 14 13.5" />
+            <line x1="12" y1="11.5" x2="12" y2="16.5" />
+          </>
+        );
+
+      case 'plugin-download':
+        return (
+          <>
+            <circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="12" cy="12" r="8.5" />
+            <path d="M12 8v7" />
+            <polyline points="9 12.5 12 15.5 15 12.5" />
+          </>
+        );
+
+      case 'plugin-files':
+        return (
+          <>
+            <path
+              d="M3.5 7.5a2 2 0 0 1 2-2h4.2l2 2.2h6.8a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M3.5 7.5a2 2 0 0 1 2-2h4.2l2 2.2h6.8a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5z" />
+          </>
+        );
+    }
+  };
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      {renderPaths()}
+    </svg>
+  );
+};
