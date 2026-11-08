@@ -1,5 +1,7 @@
 # M5 前端工程技术栈与前后端协同开发约定（React + TypeScript + Vite + HyperGlass 基座）
 
+运行边界以 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 为准。旧前端实机运行验证已结束，不再修补；后续重写面向局域网直连与小米 App 内嵌，共享完整业务与视觉设计，再按实际不可用能力逐项降级。直连入口的 IP/主机名、端口和 HTTP/可信 HTTPS 按需求确定；本文件不表示直连面板或新前端已实现。
+
 ## 背景与目标
 
 随着 M5 阶段视觉与交互设计规范（#12 / `docs/UI_UX_DESIGN.md`）的定稿，项目即将从设计阶段进入工程实现阶段。由于 M5 涵盖了高标准的可访问性交互（如三段式嵌套弹窗栈与单层 `Esc` 返回、焦点自动恢复、PC 锚定浮层与移动端 5 行透镜滚轮/双行抽屉、设备管家 2 秒轮询与 24h 触控趋势图）以及复杂的多状态业务流转（如 115 / 阿里云盘的 App ID 先验后存、双等级退出确认与账号数据隔离、WebDAV 跨连接路径重置等），在正���编写业务代码前，确立统一的前端技术栈、交付路径边界及前后端/CI 协同演进约定。
@@ -46,7 +48,7 @@
 3. **显式类型检查门禁、构建环境锁定与渐进增强兼容性**：
    - **锁定构建环境与独立类型检查**：固定 Node.js 版本并提交锁文件（`package-lock.json`）。Vite 仅负责转译 TypeScript 语法而不执行类型检查；必须将独立的 `tsc --noEmit` 与 `vite build` 一并纳入本地构建脚本与 CI 硬门禁，配合判别联合类型（Discriminated Unions）与穷尽检查（`assertNever`）阻断状态分支遗漏。
    - **语法目标与模块基线**：显式设置 `build.target: "es2020"` 约束语法降级输出（注：`es2020` ��约束 JS 语法，`base: "./"` 生产包仍依赖客户端 WebView 的原生 ES Module 加载能力；目标客户端 WebView 的具体内核版本与实测表现留待真机验收记录）。
-   - **玻璃材质的正向渐进增强（Solid-First Progressive Enhancement）**：CSS 默认以**高可读性的实色/近实色背景**作为基础兜底样式，仅在检测到浏览器支持标准或 WebKit 前缀滤镜（`@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)))`）时启用半透明磨砂模糊，确保在任何不支持背景模糊的 WebView 上天然具备合格的文字对比度。
+   - **完整设计与按能力降级**：以完整材质与交互为目标，按 `CSS.supports()` / API 检测、安全上下文、权限及实际宿主表现选择实现。小米 App 的模糊效果支持情况尚未验证；不能按 App 身份直接关闭，也不预先规定缺失时必须替换为半透明或纯色块。替代视觉随消费页面确定，保留可读性和操作含义，具体约定见 [运行环境限制](RUNTIME_CONSTRAINTS.md)。
 4. **高频轮询的按通道请求序号防乱序与交互状态保持**：
    - 设备管家后端的 `sampledAtMs` 由墙上时钟（`wall_clock`）生成，系统 NTP 校时回拨后新样本的 `sampledAtMs` 可能变小；若按时间戳单调性过滤会导致校时后界面停留在旧读数。
    - 因此，在设备管家（M5b）2 秒实时轮询（`/api/live`）与 15 秒详情轮询（`/api/details`）中，**两路轮询分别独立维护递增的请求序号（Request Sequence ID），仅丢弃各自通道内已被更新请求取代的旧响应**；`sampledAtMs` 仅用于展示采样时间与关联图表选点。轮询更新仅替换采样数据，完整保留用户当前在 24h 趋势图上的选点读数���页面焦点位置。
@@ -66,7 +68,7 @@
 ## 4. 分阶段推进路线（Roadmap within M5）
 
 1. **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**：
-   - 建立前端工程配置（锁定 Node 版本与 `package-lock.json`，配置 `tsc --noEmit` + Vite 构建输出至 `hub/web/`）、`HyperGlass` CSS 变量体系（实色兜底 + `@supports` 毛玻璃渐进增强）、同源外置 `theme-init.js`、双层 SVG 图标集，以及插件中心实际消费的原语（`ThemeSwitch`、`SegmentedControl`、`ModalStack`）。
+   - 建立前端工程配置（锁定 Node 版本与 `package-lock.json`，配置 `tsc --noEmit` + Vite 构建输出至 `hub/web/`）、`HyperGlass` CSS 变量体系（完整材质目标与按能力选择的替代实现）、同源外置 `theme-init.js`、双层 SVG 图标集，以及插件中心实际消费的原语（`ThemeSwitch`、`SegmentedControl`、`ModalStack`）。首个页面切片同时核对局域网浏览器与 App 宿主的资源、路由和实际消费能力，不延续旧前端修补。
    - 修正无尾斜杠入口重定向（保留查询参数），完成 `hub/web/` 重塑（5 态插件卡片、版本行升级绑定、单行官方应用归属条、卸载二次确认三段式弹窗），在生产页面验证键盘打开确认框、`Tab` 焦点锁定顶层、`Esc` 单层退出与焦点恢复，并从无尾斜杠地址打开生产页面验证脚本、样式和目录请求均落在插件前缀下且完成隔离环境 CSRF 写请求。
 2. **M5b · 设备管家（`adapters/devicemanager/ui/`）与独立插件包资源闭包验证**：
    - 落地 `ProgressBar` 与 `InteractiveChart` 原语，完成设备管家重塑（分层级采样/缓存时间标注、UPS 三维正交状态解耦与异常动态置顶面板、6 宫格实时遥测卡片、24h 历史趋势桌面悬停+手机点按固定读数、live/details 双通道独立请求序号防乱序与选点保持），并验证独立插件 `.bundle.zip` 包内的静态资源自包含构建、签名与恢复闭环。

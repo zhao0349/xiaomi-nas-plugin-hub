@@ -1,6 +1,6 @@
 # 开发交接
 
-**当前优先事项（2026-11-08）**：M5 新前端和视觉改造暂缓，沿用旧前端验证核心功能。设备管家 `1.0.0-hub.4` 已更新实机，市场使用普通按钮、内部组件视图与兼容 micro-app 的 Shadow DOM 挂载方式，并隔离宿主字号。Windows 实测正常排版、打开、刷新、返回、再次打开和外层关闭均通过，始终保留宿主标题栏；桌面市场图标为一个。20 项相关测试及 CI 通过。见 [旧前端客户端验收](LEGACY_CLIENT_ACCEPTANCE.md)。本批未重启 NAS、未部署其他插件。
+**当前优先事项（2026-11-08）**：旧前端已完成市场和设备管家的真机运行验证，Windows 主要流程及维护者反馈的手机端验收通过，旧前端修复到此停止。首屏闪烁是已知实现缺陷；未合并补丁 PR #22 已关闭，不再推进其部署或验收。后续重写以完整体验和局域网直连面板为目标，小米 App 内按实际能力逐项降级；新面板尚未实现。本批只整理 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md)，未部署或启动前端重写。
 
 更新日期：2026-11-08。
 
@@ -31,14 +31,14 @@
     - 新增 [docs/MONITORING_MERGE.md](MONITORING_MERGE.md)，在 [`adapters/devicemanager/`](../adapters/devicemanager/) 中交付仓库自研后端 [`runtime/server.py`](../adapters/devicemanager/runtime/server.py)、响应式桌面/移动端前端 [`ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`app.js`](../adapters/devicemanager/ui/app.js)）、原创图标 [`assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png) 及部署模板 [`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) / [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf)。
     - 统一身份为 `devicemanager`（名称 `设备管家`，版本 `1.0.0-hub.1`，ID `11001`，端口 `18080`），持久化状态目录固定为 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`，与 `releases/` 及 systemd `RuntimeDirectory` 分离）；实现单调时钟计数器差分（CPU `/proc/stat`、物理网卡与物理磁盘 `B/s`）、多路 `hwmon`/`thermal` 传感器温度与 `fan*_input` 转速、300s 缓存 + `smartctl -n standby,0` 磁盘休眠保护、10s 缓存 Docker 只读统计、60s/1440 点历史持久化及默认关闭的 UPS 连续 300s 自动关机策略（同 `boot_id` 跨服务重启恢复计时、跨主机重启自动作废）。
     - 移除原 `adapters/sysmon/`、`xiaomi-sysmon.service` 恢复依赖与 `tests/test_sysmon_adapter.py`，标准插件目录收敛为 8 款插件（`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）。
-- 未开始：M5 前端开发、子插件新导航模式下的实机部署、云盘授权账户与真实重启/OTA 验证。市场单入口的授权部署与移动网络验收已完成，见 [本轮记录](NATIVE_ENTRY.md)。
+- 未开始：M5 前端重写、局域网直连管理面板、设备管家以外子插件的实机部署、云盘授权账户与本项目真实重启/OTA 验证。市场单入口的授权部署与移动网络验收已完成，见 [本轮记录](NATIVE_ENTRY.md)。
 - 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
 - 目标设备 RP05、固件 1.0.9.464 的本轮服务与访问条件已经实机核对，限制见 [本轮记录](NATIVE_ENTRY.md)。
 
 ## 下一位智能体的首个任务
 
-1. 复核手机端设备管家组件模式的打开、返回和数据刷新；此前 `hub.2` 手机往返和图标已确认，`hub.4` Windows 容器内字号及完整往返/关闭已实测通过，不据此替代手机端验收。
-2. 保持 `pluginhub` 唯一原生入口。继续用旧前端逐项测试核心功能，再考虑其余插件。M5 视觉改造暂缓，现有 [UI/UX 设计规范](UI_UX_DESIGN.md) 与 [前端技术栈约定](FRONTEND_STACK.md) 保留为后续依据，不据此扩展本批范围。重启、UPS 关机、云盘授权或其余插件部署仍须对应授权。
+1. 先读 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md)，按新前端实现批次确定直连入口的协议/可信 HTTPS、登录和资源基址，再交付同时验证直连与 App 的首个页面切片。不要重开旧前端闪烁修复或继续部署旧补丁；本批文档不构成新面板部署授权。
+2. 保持 `pluginhub` 唯一原生入口。[UI/UX 设计规范](UI_UX_DESIGN.md) 描述完整体验，[前端技术栈约定](FRONTEND_STACK.md) 描述交付方式；宿主差异按能力适配，不默认认定小米 App 缺失模糊效果等能力，也不固定替代视觉。重启、UPS 关机、云盘授权或其余插件部署仍须对应授权。
 3. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
 
 不得把本交接文档当作真机部署或自动合并授权。
