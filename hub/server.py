@@ -367,12 +367,26 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
         return True
 
+    def _prune_revoked_tokens(self, now: int) -> None:
+        revoked = getattr(self.hub_server, "revoked_tokens", None)
+        if not revoked:
+            return
+        for tok in list(revoked):
+            try:
+                exp = int(tok.split(".", 1)[0])
+                if exp < now:
+                    revoked.discard(tok)
+            except (ValueError, TypeError):
+                revoked.discard(tok)
+
     def _verify_session(self) -> dict[str, Any] | None:
         if not self._is_matching_route_user():
             return None
         token = self._extract_session_token()
         if not token or len(token) > 256:
             return None
+        now = int(time.time())
+        self._prune_revoked_tokens(now)
         if token in getattr(self.hub_server, "revoked_tokens", set()):
             return None
         try:
@@ -383,7 +397,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         if token_user != self.hub_server.user_id:
             return None
-        if expires < int(time.time()):
+        if expires < now:
             return None
         if not secrets.compare_digest(self._sign_text(body), sig):
             return None
@@ -644,6 +658,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             sess = self._require_auth(mutate=True)
             if not sess:
                 return
+            self._prune_revoked_tokens(int(time.time()))
             self.hub_server.revoked_tokens.add(str(sess["token"]))
             self._drain_small_request_body()
             secure_flag = "" if self.hub_server.dev else "; Secure"
