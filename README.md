@@ -23,7 +23,7 @@
 
 1. 阅读 [AGENTS.md](AGENTS.md) 与 [开发交接](docs/HANDOFF.md)。
 2. 按 [路线图](docs/ROADMAP.md) 执行首个未完成阶段。
-3. 先读 [开发与运行环境限制](docs/RUNTIME_CONSTRAINTS.md)，再依据 [架构设计](docs/ARCHITECTURE.md)、[监控合并设计](docs/MONITORING_MERGE.md)、[UI/UX 设计规范](docs/UI_UX_DESIGN.md)、[前端技术栈约定](docs/FRONTEND_STACK.md)、[上游记录](docs/UPSTREAMS.md) 和 [验证计划](docs/VALIDATION.md) 做小批次提交。
+3. 先读 [开发与运行环境限制](docs/RUNTIME_CONSTRAINTS.md)，再依据 [架构设计](docs/ARCHITECTURE.md)、[安全架构规范](docs/SECURITY_ARCHITECTURE.md)、[监控合并设计](docs/MONITORING_MERGE.md)、[UI/UX 设计规范](docs/UI_UX_DESIGN.md)、[前端技术栈约定](docs/FRONTEND_STACK.md)、[上游记录](docs/UPSTREAMS.md) 和 [验证计划](docs/VALIDATION.md) 做小批次提交。
 4. 真机阶段遵循 [部署与回退计划](docs/DEPLOYMENT.md)。
 
 项目文档描述的是目标设计；只有带证据的完成记录才代表实现。
