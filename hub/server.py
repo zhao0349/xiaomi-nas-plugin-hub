@@ -493,7 +493,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         html = html.replace("__CSRF_TOKEN__", csrf_val).replace("__SESSION_TOKEN__", sess_val)
         headers: dict[str, str] = {}
         if new_token:
-            secure_flag = "; Secure" if (self.hub_server.is_unix_socket and not self.hub_server.dev) else ""
+            secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = (
                 "/"
                 if self.hub_server.dev
@@ -620,7 +620,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "管理令牌校验未通过"})
                 return
             new_token, csrf = self._issue_session()
-            secure_flag = "; Secure" if (self.hub_server.is_unix_socket and not self.hub_server.dev) else ""
+            secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = (
                 "/"
                 if self.hub_server.dev
@@ -646,7 +646,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             self.hub_server.revoked_tokens.add(str(sess["token"]))
             self._drain_small_request_body()
-            secure_flag = "; Secure" if (self.hub_server.is_unix_socket and not self.hub_server.dev) else ""
+            secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = (
                 "/"
                 if self.hub_server.dev

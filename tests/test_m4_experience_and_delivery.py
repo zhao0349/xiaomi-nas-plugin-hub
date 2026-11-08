@@ -993,6 +993,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 )
                 with opener.open(req_login, timeout=5) as resp_login:
                     self.assertEqual(resp_login.status, 200)
+                    self.assertIn("; Secure", resp_login.headers.get("Set-Cookie", ""))
                     login_data = json.loads(resp_login.read().decode("utf-8"))
                     self.assertTrue(login_data["ok"])
                     csrf_token = login_data["csrfToken"]
@@ -1064,6 +1065,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 )
                 with opener.open(req_logout, timeout=5) as resp_logout:
                     self.assertEqual(resp_logout.status, 200)
+                    self.assertIn("; Secure", resp_logout.headers.get("Set-Cookie", ""))
 
                 with self.assertRaises(urllib.error.HTTPError) as ctx_after_logout:
                     opener.open(

@@ -38,13 +38,15 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         npm_bin = shutil.which("npm", path=_build_node_env().get("PATH"))
         self.assertIsNotNone(npm_bin, "npm must be available in CI/test environment")
-        env = _build_node_env()
 
+        env = _build_node_env()
+        install_env = {k: v for k, v in env.items() if k != "NODE_ENV"}
+        build_env = {**env, "NODE_ENV": "production"}
         if not (REPO_ROOT / "node_modules").is_dir():
             subprocess.run(
                 [npm_bin, "ci", "--no-audit", "--no-fund"],
                 cwd=REPO_ROOT,
-                env=env,
+                env=install_env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -63,7 +65,7 @@ class FrontendBuildGateTest(unittest.TestCase):
         subprocess.run(
             [npm_bin, "run", "typecheck"],
             cwd=REPO_ROOT,
-            env=env,
+            env=build_env,
             check=True,
             capture_output=True,
             text=True,
@@ -71,7 +73,7 @@ class FrontendBuildGateTest(unittest.TestCase):
         subprocess.run(
             [npm_bin, "run", "test:unit"],
             cwd=REPO_ROOT,
-            env=env,
+            env=build_env,
             check=True,
             capture_output=True,
             text=True,
@@ -79,7 +81,7 @@ class FrontendBuildGateTest(unittest.TestCase):
         subprocess.run(
             [npm_bin, "run", "build"],
             cwd=REPO_ROOT,
-            env=env,
+            env=build_env,
             check=True,
             capture_output=True,
             text=True,

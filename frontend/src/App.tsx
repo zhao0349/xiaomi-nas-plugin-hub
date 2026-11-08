@@ -48,9 +48,41 @@ function readMetaContent(name: string): string {
   return content;
 }
 
+function getStorageKey(kind: 'session' | 'csrf', hubPrefix: string): string {
+  return `hg_${kind}:${hubPrefix || '/'}`;
+}
+
+function readInitialToken(metaName: string, kind: 'session' | 'csrf', hubPrefix: string): string {
+  const fromMeta = readMetaContent(metaName);
+  if (fromMeta) {
+    return fromMeta;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      return window.sessionStorage.getItem(getStorageKey(kind, hubPrefix))?.trim() ?? '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 const HubStoreScreen: React.FC = () => {
-  const [csrfToken, setCsrfToken] = useState<string>(() => readMetaContent('csrf-token'));
-  const [sessionToken, setSessionToken] = useState<string>(() => readMetaContent('session-token'));
+  const hubPrefix = useMemo(() => {
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+    const rawMeta =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
+        : '';
+    return resolveHubBasePrefix(pathname, rawMeta);
+  }, []);
+
+  const [csrfToken, setCsrfToken] = useState<string>(() =>
+    readInitialToken('csrf-token', 'csrf', hubPrefix),
+  );
+  const [sessionToken, setSessionToken] = useState<string>(() =>
+    readInitialToken('session-token', 'session', hubPrefix),
+  );
   const [catalog, setCatalog] = useState<CatalogPayload>({
     categories: [],
     packages: [],
@@ -76,21 +108,34 @@ const HubStoreScreen: React.FC = () => {
     () => createModalStackState<UninstallModalPayload>(),
   );
 
-  const hubPrefix = useMemo(() => {
-    const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
-    const rawMeta =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
-        : '';
-    return resolveHubBasePrefix(pathname, rawMeta);
-  }, []);
-
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
     [hubPrefix],
   );
 
   const capabilities = useMemo(() => detectRuntimeCapabilities(), []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      return;
+    }
+    if (sessionToken) {
+      document.querySelector('meta[name="session-token"]')?.setAttribute('content', sessionToken);
+      try {
+        window.sessionStorage.setItem(getStorageKey('session', hubPrefix), sessionToken);
+      } catch {
+        // Ignore storage quota / privacy mode errors
+      }
+    }
+    if (csrfToken) {
+      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', csrfToken);
+      try {
+        window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), csrfToken);
+      } catch {
+        // Ignore storage quota / privacy mode errors
+      }
+    }
+  }, [csrfToken, hubPrefix, sessionToken]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -180,6 +225,20 @@ const HubStoreScreen: React.FC = () => {
         } | null;
 
         if (resp.status === 401) {
+          if (typeof document !== 'undefined') {
+            document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+            document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+          }
+          if (typeof window !== 'undefined') {
+            try {
+              window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+              window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+            } catch {
+              // Ignore storage errors
+            }
+          }
+          setSessionToken('');
+          setCsrfToken('');
           setRequiresLanLogin(true);
           setErrorMessage(body?.error || '需要验证管理员身份以访问插件中心');
           return;
@@ -203,7 +262,7 @@ const HubStoreScreen: React.FC = () => {
         setRefreshing(false);
       }
     },
-    [hubUrl, sessionToken, showToast],
+    [hubPrefix, hubUrl, sessionToken, showToast],
   );
 
   useEffect(() => {
@@ -245,6 +304,12 @@ const HubStoreScreen: React.FC = () => {
       document
         .querySelector('meta[name="csrf-token"]')
         ?.setAttribute('content', body.csrfToken);
+      try {
+        window.sessionStorage.setItem(getStorageKey('session', hubPrefix), body.sessionToken);
+        window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), body.csrfToken);
+      } catch {
+        // Ignore storage errors
+      }
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
