@@ -370,8 +370,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _verify_session(self) -> dict[str, Any] | None:
         if not self._is_matching_route_user():
             return None
-        if not self.hub_server.dev and not self._is_trusted_proxy():
-            return None
         token = self._extract_session_token()
         if not token or len(token) > 256:
             return None
@@ -489,19 +487,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if sess is None and self._is_trusted_client():
             new_token, csrf = self._issue_session()
             sess = {"token": new_token, "csrf": csrf}
-        if sess is None:
-            self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
-            )
-            return
-        csrf_val = str(sess["csrf"])
-        sess_val = str(sess["token"])
+        csrf_val = str(sess["csrf"]) if sess is not None else ""
+        sess_val = str(sess["token"]) if sess is not None else ""
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         html = html.replace("__CSRF_TOKEN__", csrf_val).replace("__SESSION_TOKEN__", sess_val)
         headers: dict[str, str] = {}
         if new_token:
-            secure_flag = "" if self.hub_server.dev else "; Secure"
+            secure_flag = "; Secure" if (self.hub_server.is_unix_socket and not self.hub_server.dev) else ""
             cookie_path = (
                 "/"
                 if self.hub_server.dev
@@ -520,13 +512,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "error": "当前账号无插件中心管理权限"},
-                )
-                return
-            sess = self._verify_session()
-            if sess is None and not self._is_trusted_client():
-                self._send_json(
-                    HTTPStatus.UNAUTHORIZED,
-                    {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
                 )
                 return
             redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
@@ -624,14 +609,18 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
                 return
-            if not user_id or user_id not in self.hub_server.admin_users:
+            if (
+                not user_id
+                or user_id not in self.hub_server.admin_users
+                or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
+            ):
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
                 return
             if not provided_token or not secrets.compare_digest(provided_token, self.hub_server.raw_admin_secret):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "管理令牌校验未通过"})
                 return
             new_token, csrf = self._issue_session()
-            secure_flag = "" if self.hub_server.dev else "; Secure"
+            secure_flag = "; Secure" if (self.hub_server.is_unix_socket and not self.hub_server.dev) else ""
             cookie_path = (
                 "/"
                 if self.hub_server.dev
@@ -657,7 +646,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             self.hub_server.revoked_tokens.add(str(sess["token"]))
             self._drain_small_request_body()
-            secure_flag = "" if self.hub_server.dev else "; Secure"
+            secure_flag = "; Secure" if (self.hub_server.is_unix_socket and not self.hub_server.dev) else ""
             cookie_path = (
                 "/"
                 if self.hub_server.dev

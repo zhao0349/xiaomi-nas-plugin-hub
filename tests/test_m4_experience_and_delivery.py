@@ -259,11 +259,20 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 ):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_tcp_401:
                         urllib.request.urlopen(
-                            urllib.request.Request(f"{tcp_base}/", headers=local_headers),
+                            urllib.request.Request(f"{tcp_base}/api/catalog", headers=local_headers),
                             timeout=5,
                         )
                     self.assertEqual(ctx_tcp_401.exception.code, 401)
                     ctx_tcp_401.exception.close()
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{tcp_base}/", headers=local_headers),
+                        timeout=5,
+                    ) as resp_shell:
+                        self.assertEqual(resp_shell.status, 200)
+                        self.assertIsNone(resp_shell.headers.get("Set-Cookie"))
+                        shell_html = resp_shell.read().decode("utf-8")
+                        self.assertIn('<meta name="csrf-token" content=""', shell_html)
+                        self.assertIn('<meta name="session-token" content=""', shell_html)
                 with self.assertRaises(urllib.error.HTTPError) as ctx_tcp_forged:
                     urllib.request.urlopen(
                         urllib.request.Request(
@@ -324,13 +333,12 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     health = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(health["ok"])
 
-                # 2. Catalog endpoint and index page reject requests without certificate identity (even with loopback X-Real-IP) with 401
+                # 2. Protected API endpoints reject requests without certificate/session identity (even with loopback X-Real-IP) with 401, while index HTML shell issues no session
                 for unauth_url, unauth_headers in (
                     (f"{base_url}/api/catalog", {}),
-                    (f"{base_url}/", {}),
-                    (f"{base_url}/", {"X-Real-IP": "127.0.0.1"}),
-                    (f"{base_url}/plugin/u10001/pluginhub/index.html", {"X-Real-IP": "127.0.0.1"}),
-                    (f"{base_url}/plugin/u10001/pluginhub/index.html", {"X-Real-IP": "192.168.31.88"}),
+                    (f"{base_url}/api/catalog", {"X-Real-IP": "127.0.0.1"}),
+                    (f"{base_url}/api/status", {"X-Real-IP": "127.0.0.1"}),
+                    (f"{base_url}/plugin/u10001/pluginhub/api/catalog", {"X-Real-IP": "192.168.31.88"}),
                 ):
                     with self.assertRaises(urllib.error.HTTPError) as ctx401:
                         open_url(
@@ -339,6 +347,22 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                         )
                     self.assertEqual(ctx401.exception.code, 401)
                     ctx401.exception.close()
+
+                for shell_url, shell_headers in (
+                    (f"{base_url}/", {}),
+                    (f"{base_url}/", {"X-Real-IP": "127.0.0.1"}),
+                    (f"{base_url}/plugin/u10001/pluginhub/index.html", {"X-Real-IP": "127.0.0.1"}),
+                    (f"{base_url}/plugin/u10001/pluginhub/index.html", {"X-Real-IP": "192.168.31.88"}),
+                ):
+                    with open_url(
+                        urllib.request.Request(shell_url, headers=shell_headers),
+                        timeout=5,
+                    ) as resp_unauth_idx:
+                        self.assertEqual(resp_unauth_idx.status, 200)
+                        self.assertIsNone(resp_unauth_idx.headers.get("Set-Cookie"))
+                        unauth_html = resp_unauth_idx.read().decode("utf-8")
+                        self.assertIn('<meta name="csrf-token" content=""', unauth_html)
+                        self.assertIn('<meta name="session-token" content=""', unauth_html)
 
                 # 2b. Reject valid client cert belonging to another user, missing DN, non-admin role, or other user URL prefix
                 for bad_url, bad_headers in (
@@ -907,14 +931,15 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 root=nas_root,
                 execute_system=False,
             )
+            # Default production TCP configuration (dev=False, no trusted_proxy override)
             server = HubWebServer(
                 ("127.0.0.1", 0),
                 installer=installer,
                 dev=False,
-                trusted_proxy=True,
                 admin_users={"u10001"},
                 admin_secret="lan-secret-token-999",
             )
+            self.assertFalse(server.trusted_proxy)
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -922,15 +947,22 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             cookie_jar = http.cookiejar.CookieJar()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
             try:
-                # 1. Unauthenticated /api/catalog requires session
+                # 1. First open unauthenticated index page -> loads 200 HTML shell with empty tokens so React login form renders
+                with opener.open(f"{base_url}/plugin/u10001/pluginhub", timeout=5) as resp_shell:
+                    self.assertEqual(resp_shell.status, 200)
+                    shell_html = resp_shell.read().decode("utf-8")
+                    self.assertIn('<meta name="csrf-token" content=""', shell_html)
+                    self.assertIn('<meta name="session-token" content=""', shell_html)
+
+                # Unauthenticated /api/catalog returns 401 to trigger login view
                 with self.assertRaises(urllib.error.HTTPError) as ctx401:
-                    opener.open(f"{base_url}/api/catalog", timeout=5)
+                    opener.open(f"{base_url}/plugin/u10001/pluginhub/api/catalog", timeout=5)
                 self.assertEqual(ctx401.exception.code, 401)
                 ctx401.exception.close()
 
                 # 2. Non-whitelisted account is rejected with 403
                 req_bad_user = urllib.request.Request(
-                    f"{base_url}/api/auth/login",
+                    f"{base_url}/plugin/u10001/pluginhub/api/auth/login",
                     data=json.dumps({"userId": "u10002", "token": "lan-secret-token-999"}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -942,7 +974,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
                 # 3. Wrong secret is rejected with 401
                 req_bad_token = urllib.request.Request(
-                    f"{base_url}/api/auth/login",
+                    f"{base_url}/plugin/u10001/pluginhub/api/auth/login",
                     data=json.dumps({"userId": "u10001", "token": "wrong-token"}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -954,7 +986,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
                 # 4. Valid whitelisted user + admin_secret succeeds and issues session + CSRF
                 req_login = urllib.request.Request(
-                    f"{base_url}/api/auth/login",
+                    f"{base_url}/plugin/u10001/pluginhub/api/auth/login",
                     data=json.dumps({"userId": "u10001", "token": "lan-secret-token-999"}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -966,23 +998,51 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     csrf_token = login_data["csrfToken"]
                     session_token = login_data["sessionToken"]
 
-                # 5. Catalog and index.html now succeed with issued session
+                # 5. Subsequent index.html and /api/catalog succeed on default production TCP using issued session
                 req_idx = urllib.request.Request(
                     f"{base_url}/plugin/u10001/pluginhub/index.html",
                     headers={"X-Hub-Session": session_token},
                 )
                 with opener.open(req_idx, timeout=5) as resp_idx:
                     self.assertEqual(resp_idx.status, 200)
+                    authed_html = resp_idx.read().decode("utf-8")
+                    self.assertIn(f'<meta name="csrf-token" content="{csrf_token}"', authed_html)
+                    self.assertIn(f'<meta name="session-token" content="{session_token}"', authed_html)
+
                 req_cat = urllib.request.Request(
-                    f"{base_url}/api/catalog",
+                    f"{base_url}/plugin/u10001/pluginhub/api/catalog",
                     headers={"X-Hub-Session": session_token},
                 )
                 with opener.open(req_cat, timeout=5) as resp_cat:
                     self.assertEqual(resp_cat.status, 200)
+                    cat_payload = json.loads(resp_cat.read().decode("utf-8"))
+                    self.assertEqual(cat_payload["catalog"]["packages"][0]["status"], "not_installed")
 
-                # 6. Logout without CSRF is rejected with 403, logout with CSRF succeeds and invalidates session
+                # 6. Execute CSRF-protected install and uninstall mutations on default production TCP
+                req_install = urllib.request.Request(
+                    f"{base_url}/plugin/u10001/pluginhub/api/install",
+                    data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Hub-Session": session_token,
+                        "X-CSRF-Token": csrf_token,
+                    },
+                    method="POST",
+                )
+                with opener.open(req_install, timeout=5) as resp_inst:
+                    self.assertEqual(resp_inst.status, 200)
+                    self.assertTrue(json.loads(resp_inst.read().decode("utf-8"))["ok"])
+
+                self._send_and_verify_uninstall(
+                    opener.open,
+                    f"{base_url}/plugin/u10001/pluginhub",
+                    session_token,
+                    csrf_token,
+                )
+
+                # 7. Logout without CSRF is rejected with 403, logout with CSRF succeeds and invalidates session
                 req_logout_no_csrf = urllib.request.Request(
-                    f"{base_url}/api/auth/logout",
+                    f"{base_url}/plugin/u10001/pluginhub/api/auth/logout",
                     data=b"{}",
                     headers={"Content-Type": "application/json", "X-Hub-Session": session_token},
                     method="POST",
@@ -993,7 +1053,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 ctx_logout_403.exception.close()
 
                 req_logout = urllib.request.Request(
-                    f"{base_url}/api/auth/logout",
+                    f"{base_url}/plugin/u10001/pluginhub/api/auth/logout",
                     data=b"{}",
                     headers={
                         "Content-Type": "application/json",
@@ -1007,7 +1067,10 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
 
                 with self.assertRaises(urllib.error.HTTPError) as ctx_after_logout:
                     opener.open(
-                        urllib.request.Request(f"{base_url}/api/catalog", headers={"X-Hub-Session": session_token}),
+                        urllib.request.Request(
+                            f"{base_url}/plugin/u10001/pluginhub/api/catalog",
+                            headers={"X-Hub-Session": session_token},
+                        ),
                         timeout=5,
                     )
                 self.assertEqual(ctx_after_logout.exception.code, 401)

@@ -1,0 +1,101 @@
+"""CI gate verifying Node toolchain (.nvmrc), TypeScript typecheck, unit tests, and production bundle freshness."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _build_node_env() -> dict[str, str]:
+    env = dict(os.environ)
+    nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
+    toolcache = Path("/opt/hostedtoolcache/node")
+    if toolcache.is_dir():
+        candidates = sorted(toolcache.glob(f"{nvmrc}.*"), reverse=True)
+        for cand in candidates:
+            bin_dir = cand / "x64" / "bin"
+            if (bin_dir / "node").is_file():
+                env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+                break
+    return env
+
+
+class FrontendBuildGateTest(unittest.TestCase):
+    def test_frontend_typecheck_unit_tests_and_bundle_freshness(self) -> None:
+        nvmrc_path = REPO_ROOT / ".nvmrc"
+        self.assertTrue(nvmrc_path.is_file(), ".nvmrc must exist at repository root")
+        self.assertEqual(nvmrc_path.read_text(encoding="utf-8").strip(), "22")
+
+        npm_bin = shutil.which("npm", path=_build_node_env().get("PATH"))
+        self.assertIsNotNone(npm_bin, "npm must be available in CI/test environment")
+        env = _build_node_env()
+
+        if not (REPO_ROOT / "node_modules").is_dir():
+            subprocess.run(
+                [npm_bin, "ci", "--no-audit", "--no-fund"],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        bundle_js = REPO_ROOT / "hub" / "web" / "assets" / "hub-store.js"
+        bundle_css = REPO_ROOT / "hub" / "web" / "styles.css"
+        theme_init = REPO_ROOT / "hub" / "web" / "theme-init.js"
+        self.assertTrue(bundle_js.is_file())
+        self.assertTrue(bundle_css.is_file())
+        self.assertTrue(theme_init.is_file())
+
+        js_before = _sha256(bundle_js)
+        css_before = _sha256(bundle_css)
+
+        subprocess.run(
+            [npm_bin, "run", "typecheck"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [npm_bin, "run", "test:unit"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [npm_bin, "run", "build"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(
+            _sha256(bundle_js),
+            js_before,
+            "hub/web/assets/hub-store.js is out of sync with frontend/src; run 'npm run build'",
+        )
+        self.assertEqual(
+            _sha256(bundle_css),
+            css_before,
+            "hub/web/styles.css is out of sync with frontend/src; run 'npm run build'",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

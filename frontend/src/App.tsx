@@ -94,25 +94,63 @@ const HubStoreScreen: React.FC = () => {
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
+    const win = window as unknown as { __hgToastTimer?: number };
+    if (typeof document !== 'undefined') {
+      const domToast = document.getElementById('toastBanner');
+      if (domToast) {
+        domToast.hidden = false;
+        domToast.textContent = msg;
+        domToast.classList.add('visible');
+      }
+    }
+    if (win.__hgToastTimer !== undefined) {
+      window.clearTimeout(win.__hgToastTimer);
+    }
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
-    toastTimerRef.current = window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
       setToastMessage(null);
+      if (typeof document !== 'undefined') {
+        const domToast = document.getElementById('toastBanner');
+        if (domToast) {
+          domToast.classList.remove('visible');
+          domToast.hidden = true;
+        }
+      }
       toastTimerRef.current = null;
-    }, 3600);
+      win.__hgToastTimer = undefined;
+    }, 10000);
+    toastTimerRef.current = timerId;
+    win.__hgToastTimer = timerId;
   }, []);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const domToast = document.getElementById('toastBanner');
+    if (!domToast) return;
+    if (toastMessage) {
+      domToast.hidden = false;
+      domToast.textContent = toastMessage;
+      domToast.classList.add('visible');
+    } else {
+      domToast.classList.remove('visible');
+      domToast.hidden = true;
+    }
+  }, [toastMessage]);
+
+  useEffect(() => {
+    (window as unknown as { __hgShowToast?: (msg: string) => void }).__hgShowToast = showToast;
     return () => {
+      delete (window as unknown as { __hgShowToast?: (msg: string) => void }).__hgShowToast;
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, []);
+  }, [showToast]);
 
   const fetchCatalog = useCallback(
-    async (isBackgroundRefresh = false) => {
+    async (isBackgroundRefresh = false, overrideSessionToken?: string) => {
       if (isBackgroundRefresh) {
         setRefreshing(true);
       } else {
@@ -122,8 +160,10 @@ const HubStoreScreen: React.FC = () => {
 
       try {
         const headers: Record<string, string> = {};
-        if (sessionToken) {
-          headers['X-Hub-Session'] = sessionToken;
+        const activeSession =
+          overrideSessionToken !== undefined ? overrideSessionToken : sessionToken;
+        if (activeSession) {
+          headers['X-Hub-Session'] = activeSession;
         }
         const resp = await fetch(hubUrl('api/catalog'), {
           method: 'GET',
@@ -199,11 +239,18 @@ const HubStoreScreen: React.FC = () => {
         throw new Error(body?.error || '登录验证失败，请核对账号白名单与管理令牌');
       }
 
+      document
+        .querySelector('meta[name="session-token"]')
+        ?.setAttribute('content', body.sessionToken);
+      document
+        .querySelector('meta[name="csrf-token"]')
+        ?.setAttribute('content', body.csrfToken);
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
       setRequiresLanLogin(false);
       showToast('已通过局域网管理认证');
+      await fetchCatalog(false, body.sessionToken);
     } catch (err) {
       setLanLoginError(err instanceof Error ? err.message : '认证请求失败');
     } finally {
@@ -379,23 +426,15 @@ const HubStoreScreen: React.FC = () => {
         <section className="hg-coexistence-bar" aria-label="官方应用共存归属说明">
           <div className="hg-coexistence-left">
             <span className="hg-coexistence-icon" aria-hidden="true">
-              <HyperGlassIcon name="coexistence-rings" size={17} />
+              <HyperGlassIcon name="coexistence-rings" size={16} />
             </span>
             <span className="hg-coexistence-label">官方市场管理：</span>
             <span id="officialAppList" className="hg-coexistence-apps">
               {catalog.officialApps.length > 0
-                ? catalog.officialApps
-                    .map(
-                      (app) =>
-                        `${app.name}（${app.status === 'running' ? '运行中' : app.status} · 只读保留）`,
-                    )
-                    .join(' · ')
+                ? `${catalog.officialApps.map((app) => app.name).join('、')}（只读保留，请前往小米官方应用市场管理）`
                 : '未检测到其它已安装官方应用（官方应用安装与更新完全独立保留）'}
             </span>
           </div>
-          <span className="hg-coexistence-note">
-            仅管理本中心签名插件，官方应用请前往小米官方应用市场更新或卸载
-          </span>
         </section>
 
         {/* Direct LAN Authentication Form when accessed without App CGI session */}
@@ -621,13 +660,14 @@ const HubStoreScreen: React.FC = () => {
         }}
       />
 
-      {/* Toast Notification Banner */}
-      {toastMessage && (
-        <div className="hg-toast-banner" role="status" aria-live="polite">
-          <HyperGlassIcon name="shield-check" size={18} />
-          <span>{toastMessage}</span>
-        </div>
-      )}
+      {/* Toast Notification Banner (fallback when #toastBanner is not in host HTML) */}
+      {toastMessage &&
+        (typeof document === 'undefined' || !document.getElementById('toastBanner')) && (
+          <div className="hg-toast-banner" role="status" aria-live="polite">
+            <HyperGlassIcon name="shield-check" size={18} />
+            <span>{toastMessage}</span>
+          </div>
+        )}
     </div>
   );
 };

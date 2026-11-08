@@ -210,7 +210,7 @@
   - 在 [`hub/native_entry.py`](../hub/native_entry.py)、[`hub/server.py`](../hub/server.py) 与 Nginx 反代模板中补齐无尾斜杠入口 `302` 规范化重定向（保留 query string）、`/assets/*` 与 `/theme-init.js` 静态资源类型及 `Cache-Control: no-store`，并新增局域网直连白名单管理员登录/登出接口（`POST /api/auth/login`、`POST /api/auth/logout`）。
 - **运行的验证与结果**：
   - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 类型检查、12 项前端纯逻辑单元测试与 Vite 生产构建全部通过。
-  - `python3 -X utf8 -m unittest discover -s tests -v`：39 项单元与集成测试（含无尾斜杠重定向、受管子插件 Shadow DOM 挂载与清理、局域网直连登录/CSRF 校验及离线发布包校验）全部通过。
+  - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含 `test_frontend_build_gate.py` 锁定 Node 22 / `npm ci` / `typecheck` / `test:unit` / `build` 与产物一致性门禁）（含无尾斜杠重定向、受管子插件 Shadow DOM 挂载与清理、局域网直连登录/CSRF 校验及离线发布包校验）全部通过。
   - Playwright 真实浏览器（桌面 `1440x900` 与窄屏 `390x844`）端到端验证：从无尾斜杠 `/plugin/u10001/pluginhub?from=test` 启动真实 `hub/server.py`，验证 `302` 重定向、相对路径静态资源与 API 请求、亮暗主题切换、键盘打开卸载确认弹窗、`Tab` 焦点循环、`Escape` 单层关闭与焦点归还触发按钮，控制台零报错。
 - **尚未验证的真机条件**：新构建 `hub/web/` 产物尚未推送至真机部署目录进行小米桌面端/手机端 WebView 实机回归。
 - **下一项具体工作**：推进 **M5b · 监控工作台切片（`devicemanager` UI 重写与图表/安全抽屉闭环）**。

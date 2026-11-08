@@ -68,10 +68,32 @@ async function openManagedPlugin(pkg) {
 window.addEventListener('unmount', () => closeManagedView?.());
 
 function showToast(msg) {
-  toastBanner.textContent = msg;
-  toastBanner.classList.add('visible');
+  if (typeof globalThis.__hgShowToast === 'function') {
+    globalThis.__hgShowToast(msg);
+    return;
+  }
+  if (toastBanner) {
+    toastBanner.hidden = false;
+    toastBanner.textContent = msg;
+    if (toastBanner.classList) {
+      toastBanner.classList.add('visible');
+    }
+  }
+  if (globalThis.__hgToastTimer !== undefined) {
+    window.clearTimeout(globalThis.__hgToastTimer);
+  }
   window.clearTimeout(showToast.timer);
-  showToast.timer = window.setTimeout(() => toastBanner.classList.remove('visible'), 3200);
+  const timerId = window.setTimeout(() => {
+    if (toastBanner) {
+      if (toastBanner.classList) {
+        toastBanner.classList.remove('visible');
+      }
+      toastBanner.hidden = true;
+    }
+    globalThis.__hgToastTimer = undefined;
+  }, 10000);
+  showToast.timer = timerId;
+  globalThis.__hgToastTimer = timerId;
 }
 
 function statusBadgeClass(status) {
