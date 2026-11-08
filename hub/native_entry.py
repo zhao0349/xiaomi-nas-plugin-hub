@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import sys
+from http.cookies import SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Mapping
 from urllib.parse import urlsplit
@@ -26,7 +27,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 def entry_descriptor() -> dict:
     return {
         'status': 'running', 'install': True, 'enable': True, 'upgrade': False,
-        'icon': '/icon/pluginhub.svg',
+        'icon': '/icon/pluginhub.icon',
         'frontend': {
             'title': '社区插件市场', 'desc': '管理社区插件', 'type': 'url',
             'permission': ['admin'], 'dev_type': [1, 2, 3, 4],
@@ -69,13 +70,17 @@ def render_nginx(user_id: str) -> str:
 
 
 class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, timeout: float = 60, socket_path: str = SOCKET):
+        super().__init__(host, timeout=timeout)
+        self.socket_path = socket_path
+
     def connect(self) -> None:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
-        self.sock.connect(SOCKET)
+        self.sock.connect(self.socket_path)
 
 
-def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict) -> tuple[int, list, bytes]:
+def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_dir: Path = Path(BASE / 'state')) -> tuple[int, list, bytes]:
     # USER is set by fcgi-cgi after NAS_AUTH_METHOD=3, never from an HTTP header.
     account = env.get('USER', '')
     if account not in access['allowed_users']:
@@ -85,6 +90,30 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict) -> tupl
     match = re.fullmatch(r'/plugin/(?:' + re.escape(owner) + '|' + re.escape(owner[1:]) + r')/pluginhub(/.*)?', path)
     if not match:
         return 404, [], b'Not found'
+    subpath = match[1] or '/'
+    public_prefix = path[:len(path) - len(match[1])] if match[1] else path
+    backend_prefix = f'/plugin/{owner}/pluginhub'
+    socket_path = SOCKET
+    session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
+    cookie_name = 'xiaomi_plugin_hub_session'
+    if subpath.startswith('/apps/'):
+        child = re.fullmatch(r'/apps/devicemanager(/.*)?', subpath)
+        if not child:
+            return 404, [], b'Not found'
+        state_file = state_dir / 'devicemanager.json'
+        if not state_file.is_file():
+            return 404, [], b'Plugin is not installed'
+        state = json.loads(state_file.read_text(encoding='utf-8'))
+        if not state.get('managed') or state.get('userId') != owner or state['manifest']['id'] != 'devicemanager':
+            return 404, [], b'Plugin is not installed'
+        public_prefix += '/apps/devicemanager'
+        backend_prefix = f'/plugin/{owner}/devicemanager'
+        subpath = child[1] or '/'
+        socket_path = '/run/xiaomi-device-manager/http.sock'
+        session_header = ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session')
+        cookie_name = 'xiaomi_devicemanager_session'
+    if subpath == '/' and not path.endswith('/'):
+        return 302, [('Location', path + '/')], b''
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
@@ -92,18 +121,24 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict) -> tupl
     if length < 0 or length > 65536:
         return 413, [], b'Request too large'
     headers = {'X-Xiaomi-Authenticated-User': account}
+    cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
+    if cookie_name in cookies:
+        headers['Cookie'] = cookie_name + '=' + cookies[cookie_name].coded_value
     for cgi_name, header in (
-        ('HTTP_COOKIE', 'Cookie'), ('HTTP_X_HUB_SESSION', 'X-Hub-Session'),
+        session_header,
         ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token'), ('CONTENT_TYPE', 'Content-Type'),
     ):
         if env.get(cgi_name):
             headers[header] = env[cgi_name]
-    connection = UnixConnection('localhost', timeout=60)
+    connection = UnixConnection('localhost', timeout=60, socket_path=socket_path)
     try:
-        connection.request(method, f'/plugin/{owner}/pluginhub' + (match[1] or '/'), stream.read(length), headers)
+        connection.request(method, backend_prefix + subpath, stream.read(length), headers)
         response = connection.getresponse()
         allowed = {'content-type', 'set-cookie', 'content-security-policy', 'x-frame-options', 'x-content-type-options'}
-        return response.status, [(k, v) for k, v in response.getheaders() if k.lower() in allowed], response.read()
+        response_headers = [(k, v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/') if k.lower() == 'set-cookie' else v)
+                            for k, v in response.getheaders() if k.lower() in allowed]
+        body = response.read().replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
+        return response.status, response_headers, body
     finally:
         connection.close()
 
@@ -150,9 +185,9 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx),
     ):
         p = target(path); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding='utf-8', newline='\n')
-    icon = target('/data/plugin/www/icon/pluginhub.svg')
+    icon = target('/data/plugin/www/icon/pluginhub.icon')
     icon.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(SOURCE / 'hub/web/icon.svg', icon)
+    shutil.copyfile(SOURCE / 'hub/web/icon.png', icon)
 
 
 def main() -> None:
@@ -176,6 +211,7 @@ def withdraw(root: Path) -> None:
         '/etc/systemd/system/xiaomi-plugin-hub.service',
         '/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf',
         '/data/plugin/www/icon/pluginhub.svg',
+        '/data/plugin/www/icon/pluginhub.icon',
         str(BASE / 'native-access.json'), str(BASE / 'native-entry.json'),
     ):
         (root / name.lstrip('/')).unlink(missing_ok=True)

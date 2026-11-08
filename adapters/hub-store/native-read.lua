@@ -56,7 +56,12 @@ for _, name in ipairs({'plugin_list', 'plugin_control', '_get_plugin_list'}) do
             if result.data and result.data.info and result.data.info.plugin == 'pluginhub' then result.data.removable = false end
             if name == '_get_plugin_list' then
                 for _, app in ipairs(result) do
-                    if app.plugin == 'pluginhub' then app.removable = false end
+                    if app.plugin == 'pluginhub' then
+                        -- Desktop concatenates non-removable get_app_list apps with
+                        -- plugin_list entries. Classify this feed as a plugin to avoid
+                        -- rendering it twice; plugin_control still rejects uninstall.
+                        app.removable = tonumber(nixio.getenv('DEV_TYPE')) ~= 1
+                    end
                 end
             end
         end

@@ -226,6 +226,13 @@ class HubInstaller:
             registry_path=self._host(f"/data/plugin/{self.user_id}.list"),
             lock_path=self._host("/run/lock/minas-plugin-restore.lock"),
         )
+        self.community_only = self._host('/data/plugin/plugin-hub/native-access.json').is_file()
+
+    def _publish_plugin(self, manifest: dict[str, Any]) -> None:
+        if self.community_only:
+            self.registry.restore_plugin_entry(manifest['id'], None)
+        else:
+            self.registry.upsert_plugin(manifest, self.user_id)
 
     def _host(self, abs_posix: str) -> Path:
         if not abs_posix.startswith("/"):
@@ -842,6 +849,9 @@ class HubInstaller:
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
             _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
+            native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
+            if native_adapter.is_dir():
+                shutil.copytree(native_adapter, hub_release / 'adapters/hub-store', dirs_exist_ok=True)
             created_hub_release = hub_release
             _link_or_copy_dir(hub_release, hub_current)
 
@@ -1209,7 +1219,7 @@ class HubInstaller:
                             self._host(MOTRIX_PROXY_SOCK_PATH), manifest["healthPath"]
                         )
 
-                self.registry.upsert_plugin(manifest, self.user_id)
+                self._publish_plugin(manifest)
                 registry_modified = True
                 state_payload = {
                     "managed": True,
@@ -1313,7 +1323,10 @@ class HubInstaller:
         if releases_root.is_dir():
             shutil.rmtree(releases_root)
 
-        self.registry.remove_plugin(manifest["id"])
+        if self.community_only:
+            self.registry.restore_plugin_entry(manifest['id'], None)
+        else:
+            self.registry.remove_plugin(manifest["id"])
         _remove_path(state_file)
 
         self._run_cmd(["systemctl", "daemon-reload"])
@@ -1339,7 +1352,7 @@ class HubInstaller:
             if ui_target.is_dir() and not www_link.exists():
                 _link_or_copy_dir(ui_target, www_link)
 
-            self.registry.upsert_plugin(manifest, self.user_id)
+            self._publish_plugin(manifest)
             if self.execute_system:
                 if plugin_id == "motrix":
                     subprocess.run(
@@ -1403,6 +1416,8 @@ class HubInstaller:
             ui_key = str(pkg.get("uiKey") or pkg_id)
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
+            if self.community_only and pkg_id == 'devicemanager':
+                pkg['entryUrl'] = f'/plugin/{self.uid_num}/pluginhub/apps/devicemanager/index.html#/'
 
             item_inv = inv.get(pkg_id)
             if not item_inv:
@@ -1415,7 +1430,7 @@ class HubInstaller:
                 pkg["managed"] = False
                 pkg["status"] = "external"
                 pkg["statusLabel"] = "外部安装"
-            elif pkg_id not in reg:
+            elif pkg_id not in reg and not self.community_only:
                 pkg["installedVersion"] = item_inv["version"]
                 pkg["managed"] = True
                 pkg["entryUrl"] = None

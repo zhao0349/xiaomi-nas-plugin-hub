@@ -1126,7 +1126,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             )
             pkg = build_info["catalog"]["packages"][0]
             self.assertEqual(pkg["id"], "devicemanager")
-            self.assertEqual(pkg["version"], "1.0.0-hub.1")
+            self.assertEqual(pkg["version"], "1.0.0-hub.4")
             self.assertEqual(pkg["pluginId"], 11001)
             self.assertEqual(pkg["port"], 18080)
 
@@ -1154,7 +1154,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             res = installer.install("devicemanager")
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.0.0-hub.1")
+            self.assertEqual(res["version"], "1.0.0-hub.4")
 
             systemd_unit = (nas_root / "etc/systemd/system/xiaomi-device-manager.service").read_text(
                 encoding="utf-8"
@@ -1278,8 +1278,23 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             restored_reg = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertEqual(restored_reg["devicemanager"]["info"]["version"], "1.0.1-hub.1")
 
+            # Native Hub mode keeps child lifecycle and navigation out of firmware lists.
+            (nas_root / 'data/plugin/plugin-hub/native-access.json').write_text('{"user_id":"u10001","allowed_users":["u10001"]}')
+            community = HubInstaller(catalog_dir, pub_key, 'u10001', nas_root, execute_system=False)
+            official_before = {k: v for k, v in restored_reg.items() if k != 'devicemanager'}
+            community.restore_managed()
+            self.assertEqual(json.loads(reg_path.read_text()), official_before)
+            managed_status = community.catalog_status()['packages'][0]
+            self.assertNotEqual(managed_status['status'], 'entry_missing')
+            self.assertEqual(managed_status['entryUrl'], '/plugin/10001/pluginhub/apps/devicemanager/index.html#/')
+            community.install('devicemanager')
+            self.assertEqual(json.loads(reg_path.read_text()), official_before)
+            self.assertTrue((nas_root / 'data/plugin/plugin-hub/current/adapters/hub-store/native-page.cgi').is_file())
+
             # Uninstall devicemanager: does not resurrect on reboot and preserves state/
-            installer.uninstall("devicemanager")
+            firmware_before_uninstall = reg_path.read_bytes()
+            community.uninstall("devicemanager")
+            self.assertEqual(reg_path.read_bytes(), firmware_before_uninstall)
             self.assertEqual(installer.restore_managed()["restored"], [])
             self.assertNotIn("devicemanager", json.loads(reg_path.read_text(encoding="utf-8")))
             self.assertTrue(history_file.is_file())

@@ -2,6 +2,7 @@
 import io
 import json
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +34,7 @@ class NativeEntryTest(unittest.TestCase):
             config = (root / 'etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf').read_text()
             self.assertIn('location = /cgi-bin/luci/plugincenter/plugin_control', config)
             self.assertIn('NAS_AUTH_METHOD "3"', config)
+            self.assertEqual((root / 'data/plugin/www/icon/pluginhub.icon').read_bytes()[:8], b'\x89PNG\r\n\x1a\n')
             withdraw(root)
             self.assertFalse((root / 'etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf').exists())
             self.assertTrue((base / 'catalog/catalog.json').exists())
@@ -65,6 +67,40 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(headers['X-Xiaomi-Authenticated-User'], 'u10001')
             self.assertEqual(headers['X-CSRF-Token'], 'csrf')
             self.assertNotIn('X-Xiaomi-Client-DN', headers)
+
+    def test_child_bridge_keeps_device_session_and_rewrites_navigation_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            (state_dir / 'devicemanager.json').write_text(json.dumps({
+                'managed': True, 'userId': 'u10001', 'manifest': {'id': 'devicemanager'},
+            }))
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.getheaders.return_value = [('Content-Type', 'text/html'), ('Set-Cookie', 'dm=token; Path=/plugin/u10001/devicemanager/')]
+            response.read.return_value = b'<meta content="__COMMUNITY_BASE_PATH__">'
+            status, headers, body = page_request({
+                'USER': 'u10001', 'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/index.html',
+                'HTTP_X_HUB_SESSION': 'parent-session', 'HTTP_X_DEVICEMANAGER_SESSION': 'child-session',
+                'HTTP_COOKIE': 'xiaomi_plugin_hub_session=parent; xiaomi_devicemanager_session=child; token=nas-token',
+            }, io.BytesIO(), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status, 200)
+            self.assertIn(b'/plugin/10001/pluginhub/apps/devicemanager', body)
+            self.assertIn('Path=/plugin/10001/pluginhub/apps/devicemanager/', dict(headers)['Set-Cookie'])
+            args = connection.return_value.request.call_args.args
+            self.assertEqual(args[1], '/plugin/u10001/devicemanager/index.html')
+            self.assertEqual(args[3]['X-DeviceManager-Session'], 'child-session')
+            self.assertNotIn('X-Hub-Session', args[3])
+            self.assertEqual(args[3]['Cookie'], 'xiaomi_devicemanager_session=child')
+            self.assertEqual(connection.call_args.kwargs['socket_path'], '/run/xiaomi-device-manager/http.sock')
+
+    def test_desktop_drive_prefix_does_not_enter_api_or_icon_url(self):
+        module = Path('hub/web/navigation.js').resolve().as_posix()
+        script = f"const n=require({json.dumps(module)}); console.log(JSON.stringify(['/plugin/10001/pluginhub/index.html','/C:/plugin/10001/pluginhub/index.html'].map(p=>n.resourceUrl(n.basePrefix(p),'api/catalog'))));"
+        output = subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(output.stdout), ['/plugin/10001/pluginhub/api/catalog'] * 2)
+
+    def test_device_view_mount_return_and_cleanup_preserve_host_document(self):
+        subprocess.run(['node', 'tests/device_manager_view.cjs'], check=True, capture_output=True, text=True)
 
     def test_backend_rechecks_account_even_with_existing_market_session(self):
         handler = object.__new__(HubRequestHandler)

@@ -46,6 +46,18 @@ for _, app in ipairs(apps) do
     if app.plugin == 'pluginhub' then found = app.installed and not app.removable end
 end
 assert(found)
+for _, dev in ipairs({'2', '3', '4'}) do
+    nixio.setenv('DEV_TYPE', dev)
+    local desktop_count = 0
+    for _, app in ipairs(plugins._get_plugin_list()) do
+        if app.plugin == 'pluginhub' and not app.removable then desktop_count = desktop_count + 1 end
+    end
+    local market = plugins.plugin_list(false, nil, nil)
+    if market.data.pluginhub.install then desktop_count = desktop_count + 1 end
+    assert(desktop_count == 1, 'desktop app and plugin feeds must render one Hub')
+    assert(market.data.pluginhub.removable == false)
+    assert(plugins.plugin_control('uninstall', 'pluginhub').code == 2102)
+end
 nixio.setenv('USER', 'u10002'); nixio.setenv('MIUID', '10002')
 assert(plugins.plugin_list(nil, nil, nil).data.pluginhub == nil)
 assert(plugins.plugin_control('info', 'pluginhub').code == 2100)
