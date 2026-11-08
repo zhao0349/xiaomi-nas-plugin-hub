@@ -114,13 +114,36 @@ async function verifyContainedOpening() {
     queueMicrotask(() => script.onload());
   } };
   hubContext.fetch = async () => ({ ok: true, text: async () => '<html></html>' });
-  hubContext.showToast = message => { throw new Error(message); };
-  for (let cycle = 0; cycle < 2; cycle++) {
-    await hubContext.openManagedPlugin({ installedVersion: '1.0.0-hub.4', entryUrl: '/plugin/10001/pluginhub/apps/devicemanager/index.html#/' });
+  const errors = [];
+  hubContext.showToast = message => errors.push(message);
+  for (const outcome of ['error', 'load', 'load']) {
+    const opening = open.events.click({ preventDefault() {} });
+    assert.equal(open.disabled, true);
+    assert.equal(open.textContent, '正在打开…');
+    // Complete the fixture's HTML/script microtasks, but leave CSS loading pending.
+    await new Promise(setImmediate);
+    assert.equal(market.hidden, false, 'the market remains visible while CSS loads');
+    assert.equal(container.hidden, true, 'the unstyled plugin must never be shown');
+    assert.equal(shadow.children.length, 1, 'only the pending stylesheet is attached');
+    assert.equal(timers.size, 0, 'polling starts only after CSS is ready');
+    assert.equal(listeners.size, 0);
+    const styles = shadow.children[0];
+    assert.equal(styles.attributes.ignore, 'true', 'Shadow DOM styles must bypass host CSS selector rewriting');
+    styles['on' + outcome]();
+    await opening;
+    assert.equal(open.disabled, false);
+    assert.equal(open.textContent, '打开插件');
+    if (outcome === 'error') {
+      assert.deepEqual(errors, ['无法加载设备管家样式，请重试']);
+      assert.equal(market.hidden, false);
+      assert.equal(container.hidden, true);
+      assert.equal(timers.size, 0);
+      assert.equal(listeners.size, 0);
+      continue;
+    }
     assert.equal(market.hidden, true);
     assert.equal(container.hidden, false);
     assert.equal(shadow.children.length, 2);
-    assert.equal(shadow.children[0].attributes.ignore, 'true', 'Shadow DOM styles must bypass host CSS selector rewriting');
     assert.equal(timers.size, 2);
     shadow.querySelector('#returnToMarket').events.click({ preventDefault() {} });
     assert.equal(market.hidden, false);
@@ -131,5 +154,6 @@ async function verifyContainedOpening() {
   }
   assert.equal(scriptsLoaded, 1);
   console.log('Full contained opening and return work with the Electron ShadowRoot append limitation');
+  console.log('Delayed CSS stays hidden; CSS failure preserves the market and allows a successful retry');
 }
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });

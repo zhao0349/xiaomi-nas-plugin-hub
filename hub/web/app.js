@@ -44,7 +44,11 @@ async function openManagedPlugin(pkg) {
     styles.rel = 'stylesheet';
     styles.setAttribute('ignore', 'true');
     styles.href = new URL(basePath + '/styles.css?v=' + assetVersion, assetBase).href;
-    root.appendChild(styles);
+    await new Promise((resolve, reject) => {
+      styles.onload = resolve;
+      styles.onerror = () => reject(new Error('无法加载设备管家样式，请重试'));
+      root.appendChild(styles);
+    });
     root.appendChild(document.importNode(page.querySelector('.dm-shell'), true));
     const market = document.getElementById('marketView');
     const stop = globalThis.DeviceManagerUI.mount(root, {
@@ -186,9 +190,16 @@ function createPluginCard(pkg) {
     openLink.type = 'button';
     openLink.className = 'btn btn-secondary';
     openLink.textContent = '打开插件';
-    openLink.addEventListener('click', event => {
+    openLink.addEventListener('click', async event => {
       event.preventDefault();
-      openManagedPlugin(pkg);
+      openLink.disabled = true;
+      openLink.textContent = '正在打开…';
+      try {
+        await openManagedPlugin(pkg);
+      } finally {
+        openLink.disabled = false;
+        openLink.textContent = '打开插件';
+      }
     });
     btnGroup.append(openLink);
   }
