@@ -42,11 +42,11 @@ async function openManagedPlugin(pkg) {
     root.replaceChildren();
     const styles = document.createElement('link');
     styles.rel = 'stylesheet';
+    styles.setAttribute('ignore', 'true');
     styles.href = new URL(basePath + '/styles.css?v=' + assetVersion, assetBase).href;
-    root.append(styles, document.importNode(page.querySelector('.dm-shell'), true));
+    root.appendChild(styles);
+    root.appendChild(document.importNode(page.querySelector('.dm-shell'), true));
     const market = document.getElementById('marketView');
-    market.hidden = true;
-    container.hidden = false;
     const stop = globalThis.DeviceManagerUI.mount(root, {
       basePath, session, csrf,
       onReturn: () => {
@@ -57,6 +57,8 @@ async function openManagedPlugin(pkg) {
         closeManagedView = null;
       },
     });
+    market.hidden = true;
+    container.hidden = false;
     closeManagedView = stop;
   } catch (err) {
     showToast(err.message);

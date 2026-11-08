@@ -1126,7 +1126,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             )
             pkg = build_info["catalog"]["packages"][0]
             self.assertEqual(pkg["id"], "devicemanager")
-            self.assertEqual(pkg["version"], "1.0.0-hub.3")
+            self.assertEqual(pkg["version"], "1.0.0-hub.4")
             self.assertEqual(pkg["pluginId"], 11001)
             self.assertEqual(pkg["port"], 18080)
 
@@ -1154,7 +1154,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             res = installer.install("devicemanager")
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.0.0-hub.3")
+            self.assertEqual(res["version"], "1.0.0-hub.4")
 
             systemd_unit = (nas_root / "etc/systemd/system/xiaomi-device-manager.service").read_text(
                 encoding="utf-8"
