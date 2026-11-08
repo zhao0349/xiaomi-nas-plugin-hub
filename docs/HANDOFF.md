@@ -1,6 +1,6 @@
 # 开发交接
 
-**当前优先事项（2026-11-08）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**（HyperGlass 玻璃拟态 UI、零闪烁同步外链 `theme-init.js`、固定 `16px` 像素字号基准、尾斜杠规范化重定向、局域网直连白名单管理员登录及受控子插件视图挂载）。下一项具体工作为 **M5b · 监控工作台切片（`devicemanager` UI 重写与图表/安全抽屉闭环）**。
+**当前优先事项（2026-11-08）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片** 及 **Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘**。下一项具体工作为按安全基线开展存量模块合规量尺（Gap List）与推进 **M5b · 监控工作台切片（`devicemanager` UI 重写与图表/安全抽屉闭环）**。
 
 更新日期：2026-11-08。
 
@@ -202,7 +202,7 @@
 
 ### M5a 前端工程基座与社区插件中心全链路切片（2026-11-08）
 
-- **分支 / PR**：`feat/m5a-hub-store-frontend`
+- **分支 / PR**：`feat/m5a-hub-store-frontend`（PR #24）
 - **改动行为**：
   - 建立前端工程基座（[`.nvmrc`](../.nvmrc)、[`package.json`](../package.json)、[`package-lock.json`](../package-lock.json)、[`tsconfig.json`](../tsconfig.json)、[`vite.config.mts`](../vite.config.mts)），配置 `base: "./"`、`build.target: "es2020"`、确定性输出至 [`hub/web/assets/hub-store.js`](../hub/web/assets/hub-store.js) 与 [`hub/web/styles.css`](../hub/web/styles.css)。
   - 新增纯函数模块与 `node --test` 单元测试（[`frontend/src/lib/navigation.ts`](../frontend/src/lib/navigation.ts)、[`frontend/src/lib/modalStack.ts`](../frontend/src/lib/modalStack.ts)、[`frontend/src/lib/pluginCardState.ts`](../frontend/src/lib/pluginCardState.ts)），新增同步外链零闪烁初始化脚本 [`hub/web/theme-init.js`](../hub/web/theme-init.js)（遵循 `script-src 'self'` CSP，检测 `backdrop-filter: blur(16px)` 与触控能力，不因小米宿主标识误关闭模糊）。
@@ -213,4 +213,16 @@
   - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含 `test_frontend_build_gate.py` 锁定 Node 22 / `npm ci` / `typecheck` / `test:unit` / `build` 与产物一致性门禁）（含无尾斜杠重定向、受管子插件 Shadow DOM 挂载与清理、局域网直连登录/CSRF 校验及离线发布包校验）全部通过。
   - Playwright 真实浏览器（桌面 `1440x900` 与窄屏 `390x844`）端到端验证：从无尾斜杠 `/plugin/u10001/pluginhub?from=test` 启动真实 `hub/server.py`，验证 `302` 重定向、相对路径静态资源与 API 请求、亮暗主题切换、键盘打开卸载确认弹窗、`Tab` 焦点循环、`Escape` 单层关闭与焦点归还触发按钮，控制台零报错。
 - **尚未验证的真机条件**：新构建 `hub/web/` 产物尚未推送至真机部署目录进行小米桌面端/手机端 WebView 实机回归。
-- **下一项具体工作**：推进 **M5b · 监控工作台切片（`devicemanager` UI 重写与图表/安全抽屉闭环）**。
+- **下一项具体工作**：推进 **Issue #25 · 全仓前后端分离与前端零信任安全架构规范落盘** 及后续模块量尺与 **M5b · 监控工作台切片**。
+
+### Issue #25 全仓前后端分离与前端零信任安全架构规范落盘（2026-11-08）
+
+- **分支 / PR**：`docs/issue-25-security-architecture`
+- **改动行为**：
+  - 新增 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)，将 Issue #25 定稿的“一文双层”全仓安全架构规范（6 条上位安全公理、8 个工程控制维度、7 项模块与 PR 必过安全门禁及三步推进路线）正式固化为仓库权威文档。
+  - 更新 [AGENTS.md](../AGENTS.md)、[README.md](../README.md) 与 [docs/ARCHITECTURE.md](ARCHITECTURE.md)，建立安全架构基线的阅读入口与技术边界索引。
+- **运行的验证与结果**：
+  - 全仓 Markdown UTF-8 编码无损校验（零 `\ufffd` 替换字符）、相对链接可达性校验与 `git diff --check` 全部通过。
+  - `python3 -X utf8 -m unittest discover -s tests -v` 全量单元与集成测试通过。
+- **尚未验证的真机条件**：本批次为纯架构规范文档落盘（第一步“锁定尺子”），各存量模块的实际合规差距（Gap List）与固件 `DEV_TYPE` 等标记为 `[EVIDENCE_PENDING]` 的底层证据将在第二步“全面量尺”及实机阶段逐项核验。
+- **下一项具体工作**：按 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) §4.2 开展存量模块安全合规量尺（Gap List）并推进 **M5b · 监控工作台切片**。

@@ -2,7 +2,7 @@
 
 ## 先读与工作边界
 
-先读 README.md、docs/HANDOFF.md、docs/ROADMAP.md、docs/ARCHITECTURE.md、docs/UPSTREAMS.md 和 docs/RUNTIME_CONSTRAINTS.md。以当前代码和已记录证据为准，不把设计或上游测试当成本项目已完成能力。
+先读 README.md、docs/HANDOFF.md、docs/ROADMAP.md、docs/ARCHITECTURE.md、docs/SECURITY_ARCHITECTURE.md、docs/UPSTREAMS.md 和 docs/RUNTIME_CONSTRAINTS.md。以当前代码和已记录证据为准，不把设计或上游测试当成本项目已完成能力。
 
 当前仓库是规划脚手架。初始授权仅包含创建仓库和文档；这些文档不构成连接 NAS、root、部署、重启、修改账户或发布安装包的授权。后续用户明确授权的范围优先，已授权操作不重复确认。
 
@@ -32,6 +32,7 @@
 - 用户数据与程序版本分离，程序回退不能覆盖最新任务、断点和配置。
 - 保留市场签名验证，不通过允许任意安装 shell 来适配外部插件；必要扩展保持最小且可审查。
 - 保留已有认证边界，导航统一不等于共享所有令牌。云盘授权依赖不得伪装为已经解决。
+- 遵循 docs/SECURITY_ARCHITECTURE.md 的前后端分离与前端零信任安全基线：前端仅作无特权表现层并通过声明式意图 API 与后端通信，严格区分 UI 展示元数据与服务端准入校验，尊重单机主在安全性与便利性之间的自主取舍（类 UAC 原则），不向前端让渡裸 root 权限或宿主机系统分区修改能力。
 - 上游版本、许可证和再分发权限先核实后导入；公开源码不自动等于允许复制或再分发。
 
 ## 文件名说明
