@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  derivePluginCardModel,
+  filterCatalogPackages,
+  type CatalogPackage,
+} from './pluginCardState';
+
+const samplePackages: CatalogPackage[] = [
+  {
+    id: 'devicemanager',
+    name: '设备管家',
+    version: '1.0.0-hub.4',
+    installedVersion: '1.0.0-hub.4',
+    category: 'monitoring',
+    categoryLabel: '系统监控',
+    status: 'installed',
+    statusLabel: '已安装',
+    managed: true,
+    port: 18080,
+    summary: 'CPU、内存、传感器温度、SMART 休眠保护与 UPS 策略管理',
+    icon: 'icons/devicemanager.png',
+    entryUrl: '/plugin/10001/pluginhub/apps/devicemanager/index.html#/',
+  },
+  {
+    id: 'dockerctl',
+    name: 'Docker 控制台',
+    version: '1.0.0-hub.1',
+    installedVersion: '0.9.0-hub.1',
+    category: 'container',
+    categoryLabel: '容器管理',
+    status: 'update_available',
+    statusLabel: '可升级',
+    managed: true,
+    port: 9302,
+    summary: '容器、镜像、Compose 与存储卷管理',
+    icon: 'icons/dockerctl.png',
+    entryUrl: '/plugin/10001/dockerctl/',
+  },
+  {
+    id: 'pcbackup',
+    name: 'PC 备份',
+    version: '1.6.4-hub.1',
+    installedVersion: '2.0.0',
+    category: 'backup',
+    categoryLabel: '备份同步',
+    status: 'rollback_available',
+    statusLabel: '可回退',
+    managed: true,
+    port: 9303,
+    summary: '将电脑目录增量备份到 NAS',
+    icon: 'icons/pcbackup.png',
+    entryUrl: '/plugin/10001/pcbackup/',
+  },
+  {
+    id: 'webdav',
+    name: 'WebDAV 文件桥',
+    version: '0.2.0-hub.1',
+    installedVersion: '0.1.9',
+    category: 'files',
+    categoryLabel: '文件共享',
+    status: 'external',
+    statusLabel: '外部安装',
+    managed: false,
+    port: 18120,
+    summary: '双向加密 WebDAV 文件共享与定时同步备份',
+    icon: 'icons/webdav.png',
+    entryUrl: '/plugin/10001/webdav/',
+  },
+  {
+    id: 'motrix',
+    name: 'Motrix 全能下载',
+    version: '0.3.30-hub.1',
+    installedVersion: null,
+    category: 'download',
+    categoryLabel: '下载工具',
+    status: 'not_installed',
+    statusLabel: '未安装',
+    managed: false,
+    port: 8080,
+    summary: 'HTTP / BT / 磁力链接多协议高速下载器',
+    icon: 'icons/motrix.png',
+    entryUrl: null,
+  },
+];
+
+test('derivePluginCardModel binds upgrade button to version row and keeps 2 buttons in footer for update_available', () => {
+  const vm = derivePluginCardModel(samplePackages[1]);
+  assert.equal(vm.badgeTone, 'warn');
+  assert.equal(vm.versionInlineAction.kind, 'upgrade');
+  assert.equal(vm.footer.layout, 'managed-active');
+  if (vm.footer.layout === 'managed-active') {
+    assert.equal(vm.footer.openLabel, '打开插件');
+    assert.equal(vm.footer.uninstallLabel, '卸载');
+    assert.equal(vm.footer.canOpen, true);
+  }
+});
+
+test('derivePluginCardModel renders external package as standby read-only without install or uninstall actions', () => {
+  const vm = derivePluginCardModel(samplePackages[3]);
+  assert.equal(vm.badgeTone, 'standby');
+  assert.equal(vm.versionInlineAction.kind, 'none');
+  assert.equal(vm.footer.layout, 'external-readonly');
+  if (vm.footer.layout === 'external-readonly') {
+    assert.equal(vm.footer.openLabel, '打开插件');
+    assert.match(vm.footer.readonlyNotice, /由外部渠道安装/);
+  }
+});
+
+test('derivePluginCardModel maps rollback_available and not_installed accurately', () => {
+  const rollbackVm = derivePluginCardModel(samplePackages[2]);
+  assert.equal(rollbackVm.versionInlineAction.kind, 'rollback');
+  assert.equal(rollbackVm.footer.layout, 'managed-active');
+
+  const notInstalledVm = derivePluginCardModel(samplePackages[4]);
+  assert.equal(notInstalledVm.footer.layout, 'install-only');
+  assert.equal(notInstalledVm.badgeTone, 'neutral');
+});
+
+test('filterCatalogPackages filters by category and search query across name, id, summary, and port', () => {
+  assert.equal(filterCatalogPackages(samplePackages, 'all', '').length, 5);
+  assert.deepEqual(
+    filterCatalogPackages(samplePackages, 'backup', '').map((p) => p.id),
+    ['pcbackup'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(samplePackages, 'all', '18120').map((p) => p.id),
+    ['webdav'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(samplePackages, 'all', 'ups').map((p) => p.id),
+    ['devicemanager'],
+  );
+});

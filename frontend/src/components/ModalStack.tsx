@@ -1,0 +1,174 @@
+import React, { useEffect, useRef } from 'react';
+import { HyperGlassIcon } from './HyperGlassIcon';
+import { cycleFocusIndex, type ModalStackEntry } from '../lib/modalStack';
+
+export interface ModalRenderProps<TPayload = unknown> {
+  entry: ModalStackEntry<TPayload>;
+  isTop: boolean;
+  onRequestClose: () => void;
+}
+
+export interface ModalStackHostProps<TPayload = unknown> {
+  stack: ReadonlyArray<ModalStackEntry<TPayload>>;
+  lastRestoredTriggerId: string | null;
+  onPopTop: () => void;
+  renderBody: (props: ModalRenderProps<TPayload>) => React.ReactNode;
+  renderFooter: (props: ModalRenderProps<TPayload>) => React.ReactNode;
+  busy?: boolean;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export function ModalStackHost<TPayload = unknown>({
+  stack,
+  lastRestoredTriggerId,
+  onPopTop,
+  renderBody,
+  renderFooter,
+  busy = false,
+}: ModalStackHostProps<TPayload>): React.ReactElement | null {
+  const topDialogRef = useRef<HTMLDivElement | null>(null);
+  const prevStackLengthRef = useRef<number>(stack.length);
+
+  // Restore focus to the trigger control when a modal layer is popped
+  useEffect(() => {
+    if (stack.length < prevStackLengthRef.current && lastRestoredTriggerId) {
+      const triggerEl = document.getElementById(lastRestoredTriggerId);
+      if (triggerEl && typeof triggerEl.focus === 'function') {
+        triggerEl.focus();
+      }
+    }
+    prevStackLengthRef.current = stack.length;
+  }, [stack.length, lastRestoredTriggerId]);
+
+  // Lock background body scroll while any modal is open
+  useEffect(() => {
+    if (stack.length === 0) {
+      return;
+    }
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [stack.length]);
+
+  // Focus first focusable element inside the newly opened top modal and trap Escape/Tab
+  useEffect(() => {
+    if (stack.length === 0) {
+      return;
+    }
+    const dialogNode = topDialogRef.current;
+    if (dialogNode) {
+      const focusables = Array.from(
+        dialogNode.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      );
+      if (focusables.length > 0) {
+        // Focus the primary cancel or close button initially for safe keyboard operation
+        const preferred =
+          dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
+          focusables[0];
+        preferred.focus();
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!busy) {
+          onPopTop();
+        }
+        return;
+      }
+
+      if (event.key === 'Tab' && topDialogRef.current) {
+        const focusables = Array.from(
+          topDialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const activeEl = document.activeElement as HTMLElement | null;
+        const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
+        const nextIndex = cycleFocusIndex(
+          currentIndex,
+          focusables.length,
+          event.shiftKey,
+        );
+        if (nextIndex >= 0) {
+          event.preventDefault();
+          focusables[nextIndex].focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [stack, busy, onPopTop]);
+
+  if (stack.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="hg-modal-stack-root">
+      {stack.map((entry, index) => {
+        const isTop = index === stack.length - 1;
+        const titleId = `hg-modal-title-${entry.id}`;
+        return (
+          <div
+            key={entry.id}
+            className={`hg-modal-backdrop${isTop ? ' is-top' : ' is-underlay'}`}
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget && isTop && !busy) {
+                onPopTop();
+              }
+            }}
+          >
+            <div
+              ref={isTop ? topDialogRef : undefined}
+              role="dialog"
+              aria-modal={isTop ? 'true' : undefined}
+              aria-hidden={!isTop ? 'true' : undefined}
+              aria-labelledby={titleId}
+              className="hg-modal-dialog"
+            >
+              {/* Zone 1: Fixed Header with single [✕] close button */}
+              <header className="hg-modal-header">
+                <h2 id={titleId} className="hg-modal-title">
+                  {entry.title}
+                </h2>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-ghost hg-modal-close-btn"
+                  aria-label="关闭弹窗"
+                  disabled={busy}
+                  onClick={() => {
+                    if (isTop && !busy) {
+                      onPopTop();
+                    }
+                  }}
+                >
+                  <HyperGlassIcon name="close" size={18} />
+                </button>
+              </header>
+
+              {/* Zone 2: Scrollable Content Body with scroll shadow cues */}
+              <div className="hg-modal-body">
+                {renderBody({ entry, isTop, onRequestClose: onPopTop })}
+              </div>
+
+              {/* Zone 3: Fixed Footer with unified action bar */}
+              <footer className="hg-modal-footer">
+                {renderFooter({ entry, isTop, onRequestClose: onPopTop })}
+              </footer>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}

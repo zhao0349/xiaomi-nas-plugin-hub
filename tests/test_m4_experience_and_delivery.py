@@ -408,9 +408,47 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 csrf_token = csrf_match.group(1)  # type: ignore[union-attr]
                 session_token = sess_match.group(1)  # type: ignore[union-attr]
 
-                with open_url(f"{base_url}/styles.css", timeout=5) as resp_css:
+                # 3a. Non-trailing-slash entry redirects with 302 preserving query string
+                class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+
+                if hasattr(socket, "AF_UNIX"):
+                    no_redirect_opener = urllib.request.build_opener(_UnixHTTPHandler(sock_path), NoRedirectHandler)
+                else:
+                    no_redirect_opener = urllib.request.build_opener(NoRedirectHandler)
+                req_no_slash = urllib.request.Request(
+                    f"{base_url}/plugin/u10001/pluginhub?channel=stable",
+                    headers={
+                        "X-Real-IP": "192.168.31.88",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx302:
+                    no_redirect_opener.open(req_no_slash, timeout=5)
+                self.assertEqual(ctx302.exception.code, 302)
+                self.assertEqual(
+                    ctx302.exception.headers.get("Location"),
+                    "/plugin/u10001/pluginhub/?channel=stable",
+                )
+                ctx302.exception.close()
+
+                with open_url(f"{base_url}/plugin/u10001/pluginhub/styles.css", timeout=5) as resp_css:
                     css_text = resp_css.read().decode("utf-8")
                     self.assertIn("@media (max-width: 640px)", css_text)
+                    self.assertEqual(resp_css.headers.get("Cache-Control"), "no-store")
+
+                for asset_rel, expected_snippet in (
+                    ("theme-init.js", "data-theme"),
+                    ("navigation.js", "basePrefix"),
+                    ("assets/hub-store.js", "openManagedPlugin"),
+                ):
+                    with open_url(f"{base_url}/plugin/u10001/pluginhub/{asset_rel}", timeout=5) as resp_asset:
+                        self.assertEqual(resp_asset.status, 200)
+                        self.assertEqual(resp_asset.headers.get("Cache-Control"), "no-store")
+                        self.assertIn("script-src 'self'", resp_asset.headers.get("Content-Security-Policy", ""))
+                        self.assertIn(expected_snippet, resp_asset.read().decode("utf-8"))
 
                 # 4. POST /api/install without CSRF token is rejected with 403
                 bad_post = urllib.request.Request(
@@ -841,6 +879,142 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
             with self.assertRaises(VerificationError) as ctx_secret:
                 verify_release_catalog(catalog_dir=catalog_dir, repo_root=fake_repo)
             self.assertIn("private_key", str(ctx_secret.exception))
+
+
+
+    def test_direct_lan_admin_auth_login_and_logout_with_whitelist_and_csrf(self) -> None:
+        import http.cookiejar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = work / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            server = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer,
+                dev=False,
+                trusted_proxy=True,
+                admin_users={"u10001"},
+                admin_secret="lan-secret-token-999",
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+            cookie_jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+            try:
+                # 1. Unauthenticated /api/catalog requires session
+                with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                    opener.open(f"{base_url}/api/catalog", timeout=5)
+                self.assertEqual(ctx401.exception.code, 401)
+                ctx401.exception.close()
+
+                # 2. Non-whitelisted account is rejected with 403
+                req_bad_user = urllib.request.Request(
+                    f"{base_url}/api/auth/login",
+                    data=json.dumps({"userId": "u10002", "token": "lan-secret-token-999"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx403:
+                    opener.open(req_bad_user, timeout=5)
+                self.assertEqual(ctx403.exception.code, 403)
+                ctx403.exception.close()
+
+                # 3. Wrong secret is rejected with 401
+                req_bad_token = urllib.request.Request(
+                    f"{base_url}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": "wrong-token"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad_tok:
+                    opener.open(req_bad_token, timeout=5)
+                self.assertEqual(ctx_bad_tok.exception.code, 401)
+                ctx_bad_tok.exception.close()
+
+                # 4. Valid whitelisted user + admin_secret succeeds and issues session + CSRF
+                req_login = urllib.request.Request(
+                    f"{base_url}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": "lan-secret-token-999"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req_login, timeout=5) as resp_login:
+                    self.assertEqual(resp_login.status, 200)
+                    login_data = json.loads(resp_login.read().decode("utf-8"))
+                    self.assertTrue(login_data["ok"])
+                    csrf_token = login_data["csrfToken"]
+                    session_token = login_data["sessionToken"]
+
+                # 5. Catalog and index.html now succeed with issued session
+                req_idx = urllib.request.Request(
+                    f"{base_url}/plugin/u10001/pluginhub/index.html",
+                    headers={"X-Hub-Session": session_token},
+                )
+                with opener.open(req_idx, timeout=5) as resp_idx:
+                    self.assertEqual(resp_idx.status, 200)
+                req_cat = urllib.request.Request(
+                    f"{base_url}/api/catalog",
+                    headers={"X-Hub-Session": session_token},
+                )
+                with opener.open(req_cat, timeout=5) as resp_cat:
+                    self.assertEqual(resp_cat.status, 200)
+
+                # 6. Logout without CSRF is rejected with 403, logout with CSRF succeeds and invalidates session
+                req_logout_no_csrf = urllib.request.Request(
+                    f"{base_url}/api/auth/logout",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "X-Hub-Session": session_token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_logout_403:
+                    opener.open(req_logout_no_csrf, timeout=5)
+                self.assertEqual(ctx_logout_403.exception.code, 403)
+                ctx_logout_403.exception.close()
+
+                req_logout = urllib.request.Request(
+                    f"{base_url}/api/auth/logout",
+                    data=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Hub-Session": session_token,
+                        "X-CSRF-Token": csrf_token,
+                    },
+                    method="POST",
+                )
+                with opener.open(req_logout, timeout=5) as resp_logout:
+                    self.assertEqual(resp_logout.status, 200)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_after_logout:
+                    opener.open(
+                        urllib.request.Request(f"{base_url}/api/catalog", headers={"X-Hub-Session": session_token}),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_after_logout.exception.code, 401)
+                ctx_after_logout.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

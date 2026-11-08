@@ -85,7 +85,9 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     account = env.get('USER', '')
     if account not in access['allowed_users']:
         return 403, [('Content-Type', 'text/plain; charset=utf-8')], '此账号不在社区市场白名单中'.encode()
-    path = urlsplit(env.get('REQUEST_URI', '/')).path
+    parsed_uri = urlsplit(env.get('REQUEST_URI', '/'))
+    path = parsed_uri.path
+    query = parsed_uri.query or env.get('QUERY_STRING', '')
     owner = access['user_id']
     match = re.fullmatch(r'/plugin/(?:' + re.escape(owner) + '|' + re.escape(owner[1:]) + r')/pluginhub(/.*)?', path)
     if not match:
@@ -113,7 +115,8 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
         session_header = ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session')
         cookie_name = 'xiaomi_devicemanager_session'
     if subpath == '/' and not path.endswith('/'):
-        return 302, [('Location', path + '/')], b''
+        loc = path + '/' + (f'?{query}' if query else '')
+        return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'

@@ -292,5 +292,8 @@ async function runMutation(action, pkg, btn) {
   }
 }
 
-document.getElementById('refreshBtn')?.addEventListener('click', refreshCatalog);
-refreshCatalog();
+globalThis.openManagedPlugin = openManagedPlugin;
+if (document.querySelector('meta[name="hub-ui-engine"]')?.content !== 'react-hyperglass') {
+  document.getElementById('refreshBtn')?.addEventListener('click', refreshCatalog);
+  refreshCatalog();
+}

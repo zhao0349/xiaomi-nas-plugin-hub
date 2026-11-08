@@ -1,0 +1,643 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  buildHubResourceUrl,
+  detectRuntimeCapabilities,
+  resolveHubBasePrefix,
+} from './lib/navigation';
+import {
+  closeModalById,
+  createModalStackState,
+  popTopModal,
+  pushModal,
+  type ModalStackState,
+} from './lib/modalStack';
+import {
+  filterCatalogPackages,
+  type CatalogPackage,
+  type CatalogPayload,
+} from './lib/pluginCardState';
+import { HyperGlassIcon } from './components/HyperGlassIcon';
+import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
+import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
+import { ModalStackHost } from './components/ModalStack';
+import { PluginCard } from './components/PluginCard';
+
+interface UninstallModalPayload {
+  pkg: CatalogPackage;
+}
+
+declare global {
+  interface Window {
+    openManagedPlugin?: (pkg: CatalogPackage) => Promise<void>;
+  }
+}
+
+function readMetaContent(name: string): string {
+  if (typeof document === 'undefined') {
+    return '';
+  }
+  const meta = document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`);
+  const content = meta?.content?.trim() ?? '';
+  if (
+    content === '__CSRF_TOKEN__' ||
+    content === '__SESSION_TOKEN__' ||
+    content === '__COMMUNITY_BASE_PATH__'
+  ) {
+    return '';
+  }
+  return content;
+}
+
+const HubStoreScreen: React.FC = () => {
+  const [csrfToken, setCsrfToken] = useState<string>(() => readMetaContent('csrf-token'));
+  const [sessionToken, setSessionToken] = useState<string>(() => readMetaContent('session-token'));
+  const [catalog, setCatalog] = useState<CatalogPayload>({
+    categories: [],
+    packages: [],
+    officialApps: [],
+  });
+  const [isPreview, setIsPreview] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [requiresLanLogin, setRequiresLanLogin] = useState<boolean>(false);
+  const [lanUserId, setLanUserId] = useState<string>('u10001');
+  const [lanAdminToken, setLanAdminToken] = useState<string>('');
+  const [lanLoginBusy, setLanLoginBusy] = useState<boolean>(false);
+  const [lanLoginError, setLanLoginError] = useState<string | null>(null);
+
+  const [activeCategory, setActiveCategory] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [busyByPluginId, setBusyByPluginId] = useState<Record<string, 'install' | 'uninstall'>>({});
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [modalState, setModalState] = useState<ModalStackState<UninstallModalPayload>>(
+    () => createModalStackState<UninstallModalPayload>(),
+  );
+
+  const hubPrefix = useMemo(() => {
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+    const rawMeta =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
+        : '';
+    return resolveHubBasePrefix(pathname, rawMeta);
+  }, []);
+
+  const hubUrl = useCallback(
+    (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
+    [hubPrefix],
+  );
+
+  const capabilities = useMemo(() => detectRuntimeCapabilities(), []);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const fetchCatalog = useCallback(
+    async (isBackgroundRefresh = false) => {
+      if (isBackgroundRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setErrorMessage(null);
+
+      try {
+        const headers: Record<string, string> = {};
+        if (sessionToken) {
+          headers['X-Hub-Session'] = sessionToken;
+        }
+        const resp = await fetch(hubUrl('api/catalog'), {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers,
+        });
+
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          preview?: boolean;
+          catalog?: CatalogPayload;
+          error?: string;
+        } | null;
+
+        if (resp.status === 401) {
+          setRequiresLanLogin(true);
+          setErrorMessage(body?.error || '需要验证管理员身份以访问插件中心');
+          return;
+        }
+
+        if (!resp.ok || !body?.ok || !body.catalog) {
+          throw new Error(body?.error || `无法加载插件目录 (${resp.status})`);
+        }
+
+        setRequiresLanLogin(false);
+        setCatalog(body.catalog);
+        setIsPreview(Boolean(body.preview));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '加载插件目录失败';
+        setErrorMessage(msg);
+        if (isBackgroundRefresh) {
+          showToast(msg);
+        }
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [hubUrl, sessionToken, showToast],
+  );
+
+  useEffect(() => {
+    void fetchCatalog(false);
+  }, [fetchCatalog]);
+
+  const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmedUser = lanUserId.trim();
+    const trimmedToken = lanAdminToken.trim();
+    if (!trimmedUser || !trimmedToken) {
+      setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
+      return;
+    }
+
+    setLanLoginBusy(true);
+    setLanLoginError(null);
+    try {
+      const resp = await fetch(hubUrl('api/auth/login'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: trimmedUser, token: trimmedToken }),
+      });
+      const body = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        sessionToken?: string;
+        csrfToken?: string;
+        error?: string;
+      } | null;
+
+      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
+        throw new Error(body?.error || '登录验证失败，请核对账号白名单与管理令牌');
+      }
+
+      setSessionToken(body.sessionToken);
+      setCsrfToken(body.csrfToken);
+      setLanAdminToken('');
+      setRequiresLanLogin(false);
+      showToast('已通过局域网管理认证');
+    } catch (err) {
+      setLanLoginError(err instanceof Error ? err.message : '认证请求失败');
+    } finally {
+      setLanLoginBusy(false);
+    }
+  };
+
+  const runPluginMutation = useCallback(
+    async (action: 'install' | 'uninstall', pkg: CatalogPackage) => {
+      if (isPreview) {
+        showToast('预览模式不会修改真实 NAS 系统');
+        return false;
+      }
+
+      setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: action }));
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (sessionToken) {
+          headers['X-Hub-Session'] = sessionToken;
+        }
+        if (csrfToken) {
+          headers['X-CSRF-Token'] = csrfToken;
+        }
+
+        const resp = await fetch(hubUrl(`api/${action}`), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers,
+          body: JSON.stringify({ id: pkg.id }),
+        });
+
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+
+        if (!resp.ok || !body?.ok) {
+          throw new Error(body?.error || '操作未完成，请稍后重试');
+        }
+
+        showToast(
+          action === 'install'
+            ? `${pkg.name} 已部署完成`
+            : `${pkg.name} 已卸载（用户数据与持久状态已保留）`,
+        );
+        await fetchCatalog(true);
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '执行插件操作失败');
+        return false;
+      } finally {
+        setBusyByPluginId((prev) => {
+          const next = { ...prev };
+          delete next[pkg.id];
+          return next;
+        });
+      }
+    },
+    [csrfToken, fetchCatalog, hubUrl, isPreview, sessionToken, showToast],
+  );
+
+  const handleOpenPlugin = useCallback(
+    async (pkg: CatalogPackage) => {
+      if (!pkg.entryUrl) {
+        return;
+      }
+      if (typeof window.openManagedPlugin === 'function') {
+        await window.openManagedPlugin(pkg);
+        return;
+      }
+      showToast(`正在打开 ${pkg.name}`);
+    },
+    [showToast],
+  );
+
+  const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
+    setModalState((prev) =>
+      pushModal(prev, {
+        id: `uninstall-${pkg.id}`,
+        title: `卸载「${pkg.name}」？`,
+        triggerElementId: triggerId,
+        payload: { pkg },
+      }),
+    );
+  }, []);
+
+  const handlePopTopModal = useCallback(() => {
+    setModalState((prev) => popTopModal(prev));
+  }, []);
+
+  const categoryOptions: SegmentedOption[] = useMemo(() => {
+    const allOption: SegmentedOption = {
+      id: 'all',
+      label: '全部',
+      count: catalog.packages.length,
+    };
+    const catOptions = (catalog.categories || []).map((cat) => ({
+      id: cat.id,
+      label: cat.label,
+      count: catalog.packages.filter((p) => p.category === cat.id).length,
+    }));
+    return [allOption, ...catOptions];
+  }, [catalog.categories, catalog.packages]);
+
+  const filteredPackages = useMemo(
+    () => filterCatalogPackages(catalog.packages, activeCategory, searchQuery),
+    [catalog.packages, activeCategory, searchQuery],
+  );
+
+  const installedCount = useMemo(
+    () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
+    [catalog.packages],
+  );
+
+  const topModalEntry = modalState.stack[modalState.stack.length - 1];
+  const isModalBusy = Boolean(
+    topModalEntry?.payload?.pkg && busyByPluginId[topModalEntry.payload.pkg.id],
+  );
+
+  return (
+    <div className="hg-app-shell">
+      {/* Sticky Top Bar (3-Zone Contract: Brand Wordmark — Metadata Summary — Theme & Refresh Actions) */}
+      <header className="hg-topbar">
+        <div className="hg-topbar-inner">
+          {/* Zone 1: Brand Wordmark */}
+          <div className="hg-brand-zone">
+            <span className="hg-brand-logo" aria-hidden="true">
+              <HyperGlassIcon name="hub-prism" size={20} />
+            </span>
+            <h1 className="hg-brand-title">小米 NAS 社区插件中心</h1>
+          </div>
+
+          {/* Zone 2: Clean Inline Status Summary (Unboxed Typography) */}
+          <div className="hg-topbar-meta" aria-live="polite">
+            <span className="tabular-nums">
+              已安装 {installedCount} / {catalog.packages.length} 款插件
+            </span>
+            <span className="hg-topbar-sep" aria-hidden="true">·</span>
+            <span>ECDSA P-256 签名校验</span>
+            <span className="hg-topbar-sep" aria-hidden="true">·</span>
+            <span>
+              {capabilities.entryMode === 'app-embedded' ? '小米客户端容器' : '局域网直连视图'}
+              {isPreview ? '（只读预览）' : ''}
+            </span>
+          </div>
+
+          {/* Zone 3: Theme Switch + Refresh Action */}
+          <div className="hg-topbar-actions">
+            <ThemeSwitch />
+            <button
+              id="refreshBtn"
+              type="button"
+              className="hg-btn hg-btn-glass hg-btn-refresh"
+              aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
+              disabled={loading || refreshing}
+              onClick={() => void fetchCatalog(true)}
+            >
+              <HyperGlassIcon
+                name={refreshing ? 'spinner' : 'refresh'}
+                size={15}
+                className={refreshing ? 'hg-spin' : ''}
+              />
+              <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新状态'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="hg-main">
+        {/* Single-Line Official App Coexistence Attribution Bar (§7.1) */}
+        <section className="hg-coexistence-bar" aria-label="官方应用共存归属说明">
+          <div className="hg-coexistence-left">
+            <span className="hg-coexistence-icon" aria-hidden="true">
+              <HyperGlassIcon name="coexistence-rings" size={17} />
+            </span>
+            <span className="hg-coexistence-label">官方市场管理：</span>
+            <span id="officialAppList" className="hg-coexistence-apps">
+              {catalog.officialApps.length > 0
+                ? catalog.officialApps
+                    .map(
+                      (app) =>
+                        `${app.name}（${app.status === 'running' ? '运行中' : app.status} · 只读保留）`,
+                    )
+                    .join(' · ')
+                : '未检测到其它已安装官方应用（官方应用安装与更新完全独立保留）'}
+            </span>
+          </div>
+          <span className="hg-coexistence-note">
+            仅管理本中心签名插件，官方应用请前往小米官方应用市场更新或卸载
+          </span>
+        </section>
+
+        {/* Direct LAN Authentication Form when accessed without App CGI session */}
+        {requiresLanLogin ? (
+          <section className="hg-lan-auth-card" aria-label="局域网管理员认证">
+            <h2 className="hg-modal-title">局域网直连管理员验证</h2>
+            <p className="hg-plugin-summary">
+              当前通过浏览器直连访问，请验证白名单内的 NAS 管理员账号 ID 与插件中心管理令牌（
+              <code>/data/plugin/plugin-hub/admin-token</code>）。
+            </p>
+            <form onSubmit={(e) => void handleLanLogin(e)} style={{ marginTop: 16 }}>
+              <div style={{ marginBottom: 12 }}>
+                <label htmlFor="lan-user-id" className="hg-field-label">
+                  管理员账号 ID（Owner User ID）
+                </label>
+                <input
+                  id="lan-user-id"
+                  type="text"
+                  className="hg-text-input"
+                  value={lanUserId}
+                  onChange={(e) => setLanUserId(e.target.value)}
+                  placeholder="例如 u10001"
+                  autoComplete="username"
+                />
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label htmlFor="lan-admin-token" className="hg-field-label">
+                  插件中心管理令牌（Admin Token）
+                </label>
+                <input
+                  id="lan-admin-token"
+                  type="password"
+                  className="hg-text-input"
+                  value={lanAdminToken}
+                  onChange={(e) => setLanAdminToken(e.target.value)}
+                  placeholder="请输入 admin-token 文件内容"
+                  autoComplete="current-password"
+                />
+              </div>
+              {lanLoginError && (
+                <p style={{ color: 'var(--status-danger-text)', fontSize: 13, marginBottom: 12 }}>
+                  {lanLoginError}
+                </p>
+              )}
+              <button
+                type="submit"
+                className="hg-btn hg-btn-primary hg-btn-full"
+                disabled={lanLoginBusy}
+              >
+                {lanLoginBusy ? '正在验证身份…' : '验证并进入插件中心'}
+              </button>
+            </form>
+          </section>
+        ) : (
+          <>
+            {/* Filter & Search Toolbar */}
+            <div className="hg-toolbar-row">
+              <SegmentedControl
+                options={categoryOptions}
+                value={activeCategory}
+                onChange={setActiveCategory}
+                ariaLabel="插件分类筛选"
+              />
+
+              <div className="hg-search-wrap">
+                <span className="hg-search-icon" aria-hidden="true">
+                  <HyperGlassIcon name="search" size={16} />
+                </span>
+                <input
+                  type="search"
+                  className="hg-search-input"
+                  aria-label="搜索插件名称、ID、功能或端口"
+                  placeholder="搜索插件名称、ID、功能或端口…"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="hg-search-clear"
+                    aria-label="清除搜索关键词"
+                    onClick={() => setSearchQuery('')}
+                  >
+                    <HyperGlassIcon name="close" size={14} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Catalog Content Area */}
+            {loading ? (
+              <section className="hg-state-panel" aria-live="polite">
+                <HyperGlassIcon name="spinner" size={24} className="hg-spin" />
+                <p style={{ marginTop: 10 }}>正在加载签名插件目录…</p>
+              </section>
+            ) : errorMessage ? (
+              <section className="hg-state-panel" role="alert">
+                <p style={{ color: 'var(--status-danger-text)', fontWeight: 600 }}>
+                  {errorMessage}
+                </p>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-primary"
+                  style={{ marginTop: 12 }}
+                  onClick={() => void fetchCatalog(false)}
+                >
+                  重试加载
+                </button>
+              </section>
+            ) : filteredPackages.length === 0 ? (
+              <section className="hg-state-panel" aria-live="polite">
+                <p>没有找到匹配的插件条目。</p>
+                {(activeCategory !== 'all' || searchQuery) && (
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-glass"
+                    style={{ marginTop: 12 }}
+                    onClick={() => {
+                      setActiveCategory('all');
+                      setSearchQuery('');
+                    }}
+                  >
+                    显示全部插件
+                  </button>
+                )}
+              </section>
+            ) : (
+              <section aria-label="插件列表">
+                <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">
+                  {filteredPackages.map((pkg) => (
+                    <PluginCard
+                      key={pkg.id}
+                      pkg={pkg}
+                      iconUrl={hubUrl(`catalog/${pkg.icon}`)}
+                      busyAction={busyByPluginId[pkg.id] ?? null}
+                      onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
+                      onRequestUninstall={handleRequestUninstall}
+                      onOpenPlugin={(target) => void handleOpenPlugin(target)}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </main>
+
+      {/* 3-Zone Multi-Layer ModalStack for Uninstall Confirmation (§3.3) */}
+      <ModalStackHost
+        stack={modalState.stack}
+        lastRestoredTriggerId={modalState.lastRestoredTriggerId}
+        onPopTop={handlePopTopModal}
+        busy={isModalBusy}
+        renderBody={({ entry }) => {
+          const pkg = entry.payload?.pkg;
+          if (!pkg) {
+            return null;
+          }
+          return (
+            <div>
+              <p style={{ margin: 0, color: 'var(--text-primary)', fontWeight: 500 }}>
+                确认从当前 NAS 卸载受管插件「{pkg.name}」（版本{' '}
+                <span className="tabular-nums">{pkg.installedVersion ?? pkg.version}</span>，端口{' '}
+                <span className="tabular-nums">{pkg.port}</span>）吗？
+              </p>
+              <div className="hg-modal-info-box">
+                <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
+                  数据与配置保留说明
+                </div>
+                <div>
+                  卸载操作仅停止并移除本插件的程序运行目录、systemd 服务单元与反向代理配置；
+                  <strong>
+                    您在 NAS 上的历史采样记录、下载文件、同步任务、断点与账号配置将完整保留
+                  </strong>
+                  ，后续重新安装时可无缝恢复。
+                </div>
+              </div>
+            </div>
+          );
+        }}
+        renderFooter={({ entry, onRequestClose }) => {
+          const pkg = entry.payload?.pkg;
+          if (!pkg) {
+            return null;
+          }
+          const uninstalling = busyByPluginId[pkg.id] === 'uninstall';
+          return (
+            <>
+              <button
+                type="button"
+                data-autofocus="true"
+                className="hg-btn hg-btn-glass"
+                disabled={uninstalling}
+                onClick={onRequestClose}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-danger-solid"
+                disabled={uninstalling}
+                onClick={async () => {
+                  const ok = await runPluginMutation('uninstall', pkg);
+                  if (ok) {
+                    setModalState((prev) => closeModalById(prev, entry.id));
+                  }
+                }}
+              >
+                {uninstalling ? (
+                  <>
+                    <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                    <span>正在卸载…</span>
+                  </>
+                ) : (
+                  <>
+                    <HyperGlassIcon name="trash-uninstall" size={15} />
+                    <span>确认卸载</span>
+                  </>
+                )}
+              </button>
+            </>
+          );
+        }}
+      />
+
+      {/* Toast Notification Banner */}
+      {toastMessage && (
+        <div className="hg-toast-banner" role="status" aria-live="polite">
+          <HyperGlassIcon name="shield-check" size={18} />
+          <span>{toastMessage}</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export function App(): React.ReactElement {
+  return (
+    <ThemeProvider>
+      <HubStoreScreen />
+    </ThemeProvider>
+  );
+}
+
+export default App;

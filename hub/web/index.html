@@ -6,46 +6,20 @@
     <meta name="csrf-token" content="__CSRF_TOKEN__" />
     <meta name="session-token" content="__SESSION_TOKEN__" />
     <meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__" />
-    <title>小米 NAS 插件中心</title>
-    <link rel="stylesheet" href="styles.css" />
+    <meta name="theme-color" content="#F2F5F9" />
+    <meta name="hub-ui-engine" content="react-hyperglass" />
+    <title>小米 NAS 社区插件中心</title>
+    <script src="./theme-init.js"></script>
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div id="marketView">
-    <header class="hub-header">
-      <div class="hub-brand">
-        <span class="hub-logo" aria-hidden="true">◆</span>
-        <div>
-          <h1>小米 NAS 插件中心</h1>
-          <p class="hub-subtitle">与官方应用市场共存 · ECDSA P-256 签名验证 · 独立认证边界</p>
-        </div>
-      </div>
-      <div class="hub-actions">
-        <span id="hubSummaryBadge" class="badge badge-neutral">正在加载…</span>
-        <button id="refreshBtn" class="btn btn-secondary" type="button">刷新状态</button>
-      </div>
-    </header>
-
-    <main class="hub-container">
-      <section class="coexistence-bar" aria-label="官方应用共存状态">
-        <div class="coexistence-title">
-          <strong>官方应用共存保护</strong>
-          <span>仅管理本中心插件条目，保留官方市场与已装官方应用</span>
-        </div>
-        <div id="officialAppList" class="official-pills"></div>
-      </section>
-
-      <nav id="categoryFilterBar" class="category-bar" aria-label="插件分类筛选"></nav>
-
-      <section aria-label="插件列表">
-        <div id="pluginGrid" class="plugin-grid" aria-live="polite"></div>
-      </section>
-    </main>
+      <div id="hubRoot"></div>
     </div>
-
     <section id="managedPluginView" aria-label="插件页面" hidden></section>
-
-    <div id="toastBanner" class="toast-banner" role="status" aria-live="polite"></div>
-    <script src="navigation.js" defer></script>
-    <script src="app.js?v=contained-view-3" defer></script>
+    <div id="toastBanner" class="toast-banner" role="status" aria-live="polite" hidden></div>
+    <script src="./navigation.js" defer></script>
+    <script src="./app.js?v=contained-view-4" defer></script>
+    <script type="module" src="./assets/hub-store.js"></script>
   </body>
 </html>

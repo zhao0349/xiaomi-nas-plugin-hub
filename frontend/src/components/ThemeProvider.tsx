@@ -1,0 +1,146 @@
+import React, { createContext, useContext, useEffect, useState } from 'react';
+import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
+
+export type ThemeMode = 'auto' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+
+const THEME_STORAGE_KEY = 'xiaomi_nas_ui_theme';
+
+interface ThemeContextValue {
+  mode: ThemeMode;
+  resolvedTheme: ResolvedTheme;
+  setMode: (next: ThemeMode) => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue>({
+  mode: 'auto',
+  resolvedTheme: 'light',
+  setMode: () => {},
+});
+
+function readInitialMode(): ThemeMode {
+  if (typeof window === 'undefined') {
+    return 'auto';
+  }
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'auto') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors in restricted webviews
+  }
+  return 'auto';
+}
+
+function resolveSystemTheme(): ResolvedTheme {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return 'light';
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function syncDomTheme(mode: ThemeMode, resolved: ResolvedTheme): void {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  const root = document.documentElement;
+  root.setAttribute('data-theme', resolved);
+  root.setAttribute('data-theme-mode', mode);
+  const themeColor = resolved === 'dark' ? '#0B0F17' : '#F2F5F9';
+  let meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta && document.head) {
+    meta = document.createElement('meta');
+    meta.setAttribute('name', 'theme-color');
+    document.head.appendChild(meta);
+  }
+  if (meta) {
+    meta.setAttribute('content', themeColor);
+  }
+}
+
+export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [mode, setModeState] = useState<ThemeMode>(readInitialMode);
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(resolveSystemTheme);
+
+  const resolvedTheme: ResolvedTheme = mode === 'auto' ? systemTheme : mode;
+
+  useEffect(() => {
+    syncDomTheme(mode, resolvedTheme);
+  }, [mode, resolvedTheme]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      setSystemTheme(event.matches ? 'dark' : 'light');
+    };
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleChange);
+      return () => mediaQuery.removeEventListener('change', handleChange);
+    }
+    return undefined;
+  }, []);
+
+  const setMode = (next: ThemeMode) => {
+    setModeState(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage quota errors
+    }
+    const nextResolved = next === 'auto' ? resolveSystemTheme() : next;
+    syncDomTheme(next, nextResolved);
+  };
+
+  return (
+    <ThemeContext.Provider value={{ mode, resolvedTheme, setMode }}>
+      {children}
+    </ThemeContext.Provider>
+  );
+};
+
+export function useTheme(): ThemeContextValue {
+  return useContext(ThemeContext);
+}
+
+const THEME_OPTIONS: ReadonlyArray<{
+  id: ThemeMode;
+  label: string;
+  icon: HyperGlassIconName;
+}> = [
+  { id: 'auto', label: '跟随系统', icon: 'theme-auto' },
+  { id: 'light', label: '浅色', icon: 'theme-sun' },
+  { id: 'dark', label: '深色', icon: 'theme-moon' },
+];
+
+export const ThemeSwitch: React.FC = () => {
+  const { mode, setMode } = useTheme();
+
+  return (
+    <div
+      className="hg-theme-switch"
+      role="group"
+      aria-label="界面主题模式切换"
+    >
+      {THEME_OPTIONS.map((opt) => {
+        const active = mode === opt.id;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            aria-pressed={active}
+            aria-label={`切换至${opt.label}主题`}
+            className={`hg-theme-btn${active ? ' is-active' : ''}`}
+            onClick={() => setMode(opt.id)}
+          >
+            <HyperGlassIcon name={opt.icon} size={15} />
+            <span className="hg-theme-btn-text">{opt.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+};
