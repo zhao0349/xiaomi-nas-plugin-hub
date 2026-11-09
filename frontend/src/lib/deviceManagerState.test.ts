@@ -1081,4 +1081,133 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.equal(liveAbortSignals[len - 2].aborted, true, 'First concurrent forced GET must be aborted on stop()');
     assert.equal(liveAbortSignals[len - 1].aborted, true, 'Second concurrent forced GET must be aborted on stop()');
   });
+
+  it('generates distinct per-mount clientId when sessionToken is reused across remounts and never shows false success toast when applied=false', async () => {
+    const serverClientSeqs = new Map<string, number>();
+    let serverPolicyEnabled = false;
+    const toasts: string[] = [];
+    const stateBox: { live: LiveSnapshotPayload | null } = {
+      live: {
+        ok: true,
+        ups: {
+          available: true,
+          state: 'ADAPTER',
+          health: 'HEALTH',
+          policyEnabled: false,
+          shutdownAfterSec: 300,
+        },
+      },
+    };
+
+    const sharedFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/ups/policy') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as {
+          enabled: boolean;
+          clientId: string;
+          clientSeq: number;
+        };
+        const lastSeq = serverClientSeqs.get(body.clientId) ?? 0;
+        if (body.clientSeq <= lastSeq) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              ok: false,
+              applied: false,
+              error: '忽略过期的乱序 UPS 策略请求',
+              ups: {
+                available: true,
+                state: 'ADAPTER',
+                health: 'HEALTH',
+                policyEnabled: serverPolicyEnabled,
+                shutdownAfterSec: 300,
+              },
+            }),
+          } as Response;
+        }
+        serverClientSeqs.set(body.clientId, body.clientSeq);
+        serverPolicyEnabled = Boolean(body.enabled);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            applied: true,
+            ups: {
+              available: true,
+              state: 'ADAPTER',
+              health: 'HEALTH',
+              policyEnabled: serverPolicyEnabled,
+              shutdownAfterSec: 300,
+            },
+          }),
+        } as Response;
+      }
+      if (url.endsWith('/api/live')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            ups: {
+              available: true,
+              state: 'ADAPTER',
+              health: 'HEALTH',
+              policyEnabled: serverPolicyEnabled,
+              shutdownAfterSec: 300,
+            },
+          }),
+        } as Response;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    // Mount #1 with sessionToken 'sess-cookie-reused'
+    const ctrl1 = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-cookie-reused',
+      csrfToken: 'csrf-cookie-reused',
+      fetchImpl: sharedFetch,
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      onLiveUpdate: (u) => {
+        stateBox.live = u(stateBox.live);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (m) => toasts.push(m),
+    });
+
+    await ctrl1.toggleUpsPolicy(true);
+    assert.equal(serverPolicyEnabled, true);
+    assert.equal(stateBox.live?.ups?.policyEnabled, true);
+    assert.ok(toasts[toasts.length - 1]?.includes('已开启'));
+    ctrl1.stop();
+
+    // Mount #2 (user exits and re-enters DeviceManager with the SAME sessionToken 'sess-cookie-reused')
+    const ctrl2 = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-cookie-reused',
+      csrfToken: 'csrf-cookie-reused',
+      fetchImpl: sharedFetch,
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      onLiveUpdate: (u) => {
+        stateBox.live = u(stateBox.live);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (m) => toasts.push(m),
+    });
+
+    await ctrl2.toggleUpsPolicy(false);
+    assert.equal(
+      serverPolicyEnabled,
+      false,
+      'Remounted controller with same sessionToken must use a fresh clientId so seq=1 is applied',
+    );
+    assert.equal(stateBox.live?.ups?.policyEnabled, false);
+    assert.ok(toasts[toasts.length - 1]?.includes('已关闭'));
+    assert.equal(serverClientSeqs.size, 2, 'Two mounts must register two distinct clientIds');
+    ctrl2.stop();
+  });
 });

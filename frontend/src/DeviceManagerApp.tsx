@@ -305,7 +305,13 @@ export function createDeviceManagerRuntimeController(
   let mutating = false;
   let policySyncState: UpsPolicySyncState = 'idle';
   let policyMutationSeq = 0;
-  const clientId = (env.clientId || env.sessionToken || 'dm-web-client').trim() || 'dm-web-client';
+  const clientId =
+    (env.clientId ?? '').trim() ||
+    `dm-ctrl-${
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    }`;
   let liveTimer: unknown = null;
   let detailsTimer: unknown = null;
   const inFlightControls: Record<'live' | 'details', Map<number, InFlightRequestControl>> = {
@@ -517,6 +523,7 @@ export function createDeviceManagerRuntimeController(
         ok: boolean;
         body: {
           ok?: boolean;
+          applied?: boolean;
           ups?: UpsSnapshot;
           error?: string;
         } | null;
@@ -553,6 +560,7 @@ export function createDeviceManagerRuntimeController(
           .then(async (resp) => {
             const body = (await resp.json().catch(() => null)) as {
               ok?: boolean;
+              applied?: boolean;
               ups?: UpsSnapshot;
               error?: string;
             } | null;
@@ -564,8 +572,16 @@ export function createDeviceManagerRuntimeController(
       if (!active || policyControl.expectedAbort) {
         return;
       }
-      if (!result.ok || !result.body?.ok || !result.body.ups) {
-        throw new Error(result.body?.error || `设置 UPS 保护策略失败 (${result.status})`);
+      if (
+        !result.ok ||
+        !result.body?.ok ||
+        result.body.applied === false ||
+        !result.body.ups ||
+        Boolean(result.body.ups.policyEnabled) !== nextEnabled
+      ) {
+        throw new Error(
+          result.body?.error || `设置 UPS 保护策略未生效 (${result.status})`,
+        );
       }
       // Abort and invalidate any live GET issued while POST was in flight so stale snapshots cannot overwrite
       abortChannelInFlight('live', true);

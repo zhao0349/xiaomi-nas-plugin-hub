@@ -666,7 +666,9 @@ class UpsMonitor:
                 self._policy_enabled = target_enabled
                 if not self._policy_enabled:
                     self._reset_timer_locked()
-        return self.snapshot()
+        snap = self.snapshot()
+        snap["applied"] = not stale
+        return snap
 
     def tick(self) -> dict[str, Any]:
         state, health = self.read_uci_ups()
@@ -1770,7 +1772,21 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 client_id=effective_client_id,
                 client_seq=raw_seq,
             )
-            self._send_json(HTTPStatus.OK, {"ok": True, "ups": ups_state})
+            if ups_state.get("applied") is False:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "applied": False,
+                        "error": "忽略过期的乱序 UPS 策略请求",
+                        "ups": ups_state,
+                    },
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "applied": True, "ups": ups_state},
+            )
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         except OSError:
