@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { useModalStack } from './ModalStack';
 
 export interface FolderBrowserModalProps {
   modalId: string;
@@ -8,6 +7,8 @@ export interface FolderBrowserModalProps {
   storageLabel: string;
   directories: readonly string[];
   initialPath: string;
+  triggerElementId?: string;
+  isTopModal?: boolean;
   onCancel: () => void;
   onConfirm: (selectedPath: string) => void;
 }
@@ -18,12 +19,11 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   storageLabel,
   directories,
   initialPath,
+  triggerElementId,
+  isTopModal = true,
   onCancel,
   onConfirm,
 }) => {
-  const { topModalId } = useModalStack();
-  const isTopModal = topModalId === modalId;
-
   const [selectedPath, setSelectedPath] = useState<string>(
     initialPath.trim() || directories[0] || '/MiShare',
   );
@@ -34,6 +34,46 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     setAvailableDirs([...directories]);
     setSelectedPath(initialPath.trim() || directories[0] || '/MiShare');
   }, [directories, initialPath]);
+
+  const restoreTriggerFocus = () => {
+    if (!triggerElementId || typeof document === 'undefined') {
+      return;
+    }
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(triggerElementId);
+      if (el && typeof el.focus === 'function') {
+        el.focus();
+      }
+    });
+  };
+
+  const handleCancel = () => {
+    onCancel();
+    restoreTriggerFocus();
+  };
+
+  const handleConfirm = () => {
+    if (!selectedPath.trim()) {
+      return;
+    }
+    onConfirm(selectedPath);
+    restoreTriggerFocus();
+  };
+
+  useEffect(() => {
+    if (!isTopModal) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        handleCancel();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isTopModal, triggerElementId]);
 
   const handleAddSubfolder = () => {
     const cleaned = customSubfolder.trim().replace(/^\/+|\/+$/g, '');
@@ -55,7 +95,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       role="presentation"
       onClick={(event) => {
         if (event.target === event.currentTarget && isTopModal) {
-          onCancel();
+          handleCancel();
         }
       }}
       data-testid="folder-browser-overlay"
@@ -79,7 +119,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             type="button"
             className="hg-modal-close"
             aria-label="关闭目录选择器"
-            onClick={onCancel}
+            onClick={handleCancel}
             data-testid="folder-browser-close"
           >
             <HyperGlassIcon name="close" size={16} />
@@ -151,7 +191,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           <button
             type="button"
             className="hg-btn"
-            onClick={onCancel}
+            onClick={handleCancel}
             data-testid="folder-browser-cancel"
           >
             取消
@@ -160,7 +200,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             type="button"
             className="hg-btn hg-btn-primary"
             disabled={!selectedPath.trim()}
-            onClick={() => onConfirm(selectedPath)}
+            onClick={handleConfirm}
             data-testid="folder-browser-confirm"
           >
             选择此目录

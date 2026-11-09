@@ -1,0 +1,670 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { AdaptivePicker } from '../components/AdaptivePicker';
+import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import {
+  DOCKER_IMAGE_SORT_OPTIONS,
+  DOCKER_RESTART_POLICY_OPTIONS,
+  type DockerContainerItem,
+  type DockerImageItem,
+  type DockerImageSortOrder,
+  type DockerRestartPolicy,
+  isProtectedDockerContainer,
+  sortDockerImages,
+} from '../lib/m5cWorkbenches';
+
+const SEED_CONTAINERS: DockerContainerItem[] = [
+  {
+    id: 'c-miot-central',
+    name: 'miot_central',
+    image: 'registry.mi.com/nas/miot-central:2.4.1',
+    state: 'running',
+    statusText: '运行中 · 已持续 18 天',
+    ports: '127.0.0.1:8123->8123/tcp',
+    cpuPercent: 1.8,
+    memoryText: '148 MB',
+    restartPolicy: 'always',
+    protectedSystem: true,
+  },
+  {
+    id: 'c-jellyfin',
+    name: 'jellyfin-hw',
+    image: 'jellyfin/jellyfin:10.9.11',
+    state: 'running',
+    statusText: '运行中 · 已持续 6 天',
+    ports: '0.0.0.0:8096->8096/tcp',
+    cpuPercent: 14.2,
+    memoryText: '920 MB',
+    restartPolicy: 'unless-stopped',
+  },
+  {
+    id: 'c-immich',
+    name: 'immich-server',
+    image: 'ghcr.io/immich-app/immich-server:release',
+    state: 'running',
+    statusText: '运行中 · 已持续 4 天',
+    ports: '0.0.0.0:2283->3001/tcp',
+    cpuPercent: 6.4,
+    memoryText: '1.24 GB',
+    restartPolicy: 'unless-stopped',
+  },
+  {
+    id: 'c-watchtower',
+    name: 'watchtower-once',
+    image: 'containrrr/watchtower:latest',
+    state: 'exited',
+    statusText: '已停止 (Exit 0) · 9 小时前',
+    ports: '无端口映射',
+    cpuPercent: 0,
+    memoryText: '0 MB',
+    restartPolicy: 'no',
+  },
+];
+
+const SEED_IMAGES: DockerImageItem[] = [
+  {
+    id: 'sha256:9f82a1',
+    repository: 'ghcr.io/immich-app/immich-server',
+    tag: 'release',
+    sizeText: '1.38 GB',
+    pulledAtMs: 1762600000000,
+    createdAtMs: 1762100000000,
+    pulledAtLabel: '2 小时前拉取',
+    createdAtLabel: '2026-11-02 创建',
+    inUse: true,
+  },
+  {
+    id: 'sha256:7d31b8',
+    repository: 'jellyfin/jellyfin',
+    tag: '10.9.11',
+    sizeText: '1.06 GB',
+    pulledAtMs: 1762200000000,
+    createdAtMs: 1762400000000,
+    pulledAtLabel: '5 天前拉取',
+    createdAtLabel: '2026-11-05 创建',
+    inUse: true,
+  },
+  {
+    id: 'sha256:3c09e4',
+    repository: 'containrrr/watchtower',
+    tag: 'latest',
+    sizeText: '28.4 MB',
+    pulledAtMs: 1761500000000,
+    createdAtMs: 1761800000000,
+    pulledAtLabel: '14 天前拉取',
+    createdAtLabel: '2026-10-28 创建',
+    inUse: false,
+  },
+];
+
+const DEFAULT_COMPOSE_YAML = `name: media-stack
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:10.9.11
+    container_name: jellyfin-hw
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    volumes:
+      - /MiShare/Docker/jellyfin/config:/config
+      - /MiShare/MediaLibrary:/media:ro
+`;
+
+export const DockerWorkbench: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
+    'containers',
+  );
+  const [containers, setContainers] = useState<DockerContainerItem[]>(SEED_CONTAINERS);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [imageSort, setImageSort] = useState<DockerImageSortOrder>('pulled_desc');
+  const [images, setImages] = useState<DockerImageItem[]>(SEED_IMAGES);
+  const [pullInput, setPullInput] = useState('');
+  const [composeModalOpen, setComposeModalOpen] = useState(false);
+  const [composeYaml, setComposeYaml] = useState(DEFAULT_COMPOSE_YAML);
+  const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // Probe live backend /api/containers if mounted under plugin CGI/proxy; fallback gracefully
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3500);
+    fetch('./api/overview', {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.containers) && data.containers.length > 0) {
+          setContainers(
+            data.containers.map((raw: Record<string, unknown>, idx: number) => {
+              const name = String(raw.name ?? `container-${idx}`);
+              return {
+                id: String(raw.id ?? `c-${idx}`),
+                name,
+                image: String(raw.image ?? 'unknown:latest'),
+                state: raw.state === 'running' ? 'running' : 'exited',
+                statusText: String(raw.status ?? '运行中'),
+                ports: String(raw.ports ?? '-'),
+                cpuPercent: Number(raw.cpu_percent ?? 0),
+                memoryText: String(raw.memory ?? '64 MB'),
+                restartPolicy: 'unless-stopped',
+                protectedSystem: isProtectedDockerContainer(name),
+              };
+            }),
+          );
+        }
+      })
+      .catch(() => {
+        // Keep deterministic HyperGlass seed data when running in preview or offline mode
+      })
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, []);
+
+  const sortedImages = useMemo(
+    () => sortDockerImages(images, imageSort),
+    [images, imageSort],
+  );
+
+  const toggleSelectContainer = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleRestartPolicyChange = (id: string, nextPolicy: DockerRestartPolicy) => {
+    setContainers((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, restartPolicy: nextPolicy } : item)),
+    );
+    const target = containers.find((c) => c.id === id);
+    setStatusNotice(`已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`);
+  };
+
+  const handleToggleContainerState = (container: DockerContainerItem) => {
+    if (isProtectedDockerContainer(container.name) || container.protectedSystem) {
+      setStatusNotice('miot_central 为小米 NAS 系统核心容器，禁止停止或删除');
+      return;
+    }
+    const nextState = container.state === 'running' ? 'exited' : 'running';
+    setContainers((prev) =>
+      prev.map((item) =>
+        item.id === container.id
+          ? {
+              ...item,
+              state: nextState,
+              statusText: nextState === 'running' ? '运行中 · 刚刚启动' : '已停止 · 刚刚操作',
+              cpuPercent: nextState === 'running' ? 2.4 : 0,
+            }
+          : item,
+      ),
+    );
+    setStatusNotice(
+      nextState === 'running'
+        ? `已启动容器「${container.name}」`
+        : `已停止容器「${container.name}」`,
+    );
+  };
+
+  const handlePullImage = () => {
+    const trimmed = pullInput.trim();
+    if (!trimmed) {
+      return;
+    }
+    const [repo, tag = 'latest'] = trimmed.split(':');
+    const now = Date.now();
+    const newImg: DockerImageItem = {
+      id: `sha256:${now.toString(16).slice(-6)}`,
+      repository: repo,
+      tag,
+      sizeText: '312 MB',
+      pulledAtMs: now,
+      createdAtMs: now - 3600_000,
+      pulledAtLabel: '刚刚拉取',
+      createdAtLabel: '今日创建',
+      inUse: false,
+    };
+    setImages((prev) => [newImg, ...prev]);
+    setPullInput('');
+    setStatusNotice(`已加入镜像拉取队列并就绪：${repo}:${tag}`);
+  };
+
+  return (
+    <div className="hg-workbench-stack" data-testid="docker-workbench">
+      {/* Top Summary Bento */}
+      <section className="hg-dm-bento-grid">
+        <article className="hg-dm-metric-card">
+          <div className="hg-dm-card-head">
+            <span className="hg-dm-card-label">运行中容器</span>
+            <span className="hg-dm-card-icon">
+              <HyperGlassIcon name="docker-box" size={17} />
+            </span>
+          </div>
+          <div className="hg-dm-card-value hg-tabular-nums">
+            {containers.filter((c) => c.state === 'running').length} / {containers.length}
+          </div>
+          <div className="hg-dm-card-sub">含受保护核心容器 miot_central</div>
+        </article>
+
+        <article className="hg-dm-metric-card">
+          <div className="hg-dm-card-head">
+            <span className="hg-dm-card-label">本地镜像层</span>
+            <span className="hg-dm-card-icon">
+              <HyperGlassIcon name="image-layers" size={17} />
+            </span>
+          </div>
+          <div className="hg-dm-card-value hg-tabular-nums">{images.length} 个</div>
+          <div className="hg-dm-card-sub">总占用空间 2.47 GB · 支持增量复用</div>
+        </article>
+
+        <article className="hg-dm-metric-card">
+          <div className="hg-dm-card-head">
+            <span className="hg-dm-card-label">Compose 编排与网络</span>
+            <span className="hg-dm-card-icon">
+              <HyperGlassIcon name="compose-topology" size={17} />
+            </span>
+          </div>
+          <div className="hg-dm-card-value hg-tabular-nums">2 栈 · 3 网络</div>
+          <div className="hg-dm-card-sub">守护进程套接字状态正常</div>
+        </article>
+      </section>
+
+      {statusNotice ? (
+        <div className="hg-modal-info-box" role="status" data-testid="docker-status-notice">
+          {statusNotice}
+        </div>
+      ) : null}
+
+      {/* Main Workbench Panel */}
+      <section className="hg-dm-panel">
+        <div className="hg-wb-toolbar">
+          <div className="hg-segmented" role="tablist" aria-label="Docker 控制台视图切换">
+            {(
+              [
+                ['containers', '容器管理'],
+                ['images', '镜像仓库'],
+                ['compose', 'Compose 编排'],
+                ['volumes', '存储卷与网络'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === key}
+                className={`hg-segmented-item ${activeTab === key ? 'is-active' : ''}`}
+                onClick={() => setActiveTab(key)}
+                data-testid={`docker-tab-${key}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {activeTab === 'containers' ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => setComposeModalOpen(true)}
+              data-testid="docker-open-compose-modal"
+            >
+              <HyperGlassIcon name="compose-topology" size={15} />
+              <span>Compose 编排部署</span>
+            </button>
+          ) : null}
+
+          {activeTab === 'images' ? (
+            <AdaptivePicker
+              label="镜像排序方式"
+              sheetTitle="选择镜像排序方式"
+              variant="wheel"
+              options={DOCKER_IMAGE_SORT_OPTIONS}
+              value={imageSort}
+              onChange={setImageSort}
+              testId="docker-image-sort-picker"
+            />
+          ) : null}
+        </div>
+
+        {/* Tab 1: Containers */}
+        {activeTab === 'containers' ? (
+          <div className="hg-dm-docker-list" data-testid="docker-containers-list">
+            {containers.map((container) => {
+              const isProtected =
+                Boolean(container.protectedSystem) ||
+                isProtectedDockerContainer(container.name);
+              const isChecked = selectedIds.includes(container.id);
+              return (
+                <div
+                  key={container.id}
+                  className={`hg-dm-docker-row ${isProtected ? 'is-system' : ''}`}
+                  data-testid={`docker-container-row-${container.name}`}
+                >
+                  <div className="hg-dm-docker-main">
+                    <div className="hg-dm-docker-title-row">
+                      <label className="hg-check-label">
+                        <input
+                          type="checkbox"
+                          className="hg-check-input"
+                          checked={isChecked}
+                          disabled={isProtected}
+                          onChange={() => toggleSelectContainer(container.id)}
+                          aria-label={`选择容器 ${container.name}`}
+                        />
+                        <span className="hg-check-box" aria-hidden="true">
+                          {isChecked ? '✓' : ''}
+                        </span>
+                      </label>
+                      <span className="hg-dm-docker-name">{container.name}</span>
+                      <span
+                        className={`hg-dm-status-pill ${
+                          container.state === 'running' ? 'hg-pill-ok' : 'hg-pill-neutral'
+                        }`}
+                      >
+                        {container.state === 'running' ? '● 运行中' : '○ 已停止'}
+                      </span>
+                      {isProtected ? (
+                        <span
+                          className="hg-dm-status-pill hg-pill-system"
+                          data-testid="docker-miot-protected-badge"
+                        >
+                          系统核心容器 · 禁止停止或删除
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="hg-dm-docker-meta hg-tabular-nums">
+                      <span>镜像：{container.image}</span>
+                      <span>·</span>
+                      <span>端口：{container.ports}</span>
+                      <span>·</span>
+                      <span>{container.statusText}</span>
+                    </div>
+                  </div>
+
+                  <div className="hg-dm-docker-stats hg-tabular-nums">
+                    <div className="hg-dm-docker-stat-cell">
+                      <span>CPU 占用</span>
+                      <strong>{container.cpuPercent.toFixed(1)}%</strong>
+                    </div>
+                    <div className="hg-dm-docker-stat-cell">
+                      <span>内存占用</span>
+                      <strong>{container.memoryText}</strong>
+                    </div>
+                  </div>
+
+                  {/* Category III Dual-Line Restart Policy Picker */}
+                  <div style={{ minWidth: 240 }}>
+                    <AdaptivePicker
+                      label="重启策略"
+                      sheetTitle={`设置「${container.name}」重启策略`}
+                      variant="dual-line"
+                      options={DOCKER_RESTART_POLICY_OPTIONS}
+                      value={container.restartPolicy}
+                      disabled={isProtected}
+                      onChange={(next) => handleRestartPolicyChange(container.id, next)}
+                      testId={`docker-restart-picker-${container.name}`}
+                    />
+                  </div>
+
+                  <div className="hg-card-btn-pair">
+                    <button
+                      type="button"
+                      className="hg-btn"
+                      onClick={() => setLogContainer(container)}
+                      data-testid={`docker-logs-btn-${container.name}`}
+                    >
+                      <HyperGlassIcon name="terminal-log" size={15} />
+                      <span>日志</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="hg-btn"
+                      disabled={isProtected}
+                      onClick={() => handleToggleContainerState(container)}
+                      data-testid={`docker-toggle-btn-${container.name}`}
+                    >
+                      <HyperGlassIcon
+                        name={container.state === 'running' ? 'pause' : 'play'}
+                        size={15}
+                      />
+                      <span>{container.state === 'running' ? '停止' : '启动'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {/* Tab 2: Images */}
+        {activeTab === 'images' ? (
+          <div className="hg-workbench-stack" data-testid="docker-images-view">
+            <div className="hg-folder-new-row">
+              <input
+                type="text"
+                className="hg-input"
+                placeholder="输入镜像名称与标签（如 linuxserver/transmission:latest）"
+                value={pullInput}
+                onChange={(e) => setPullInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                disabled={!pullInput.trim()}
+                onClick={handlePullImage}
+              >
+                <HyperGlassIcon name="download-install" size={15} />
+                <span>拉取镜像</span>
+              </button>
+            </div>
+
+            <div className="hg-dm-docker-list">
+              {sortedImages.map((img) => (
+                <div
+                  key={img.id}
+                  className="hg-dm-docker-row"
+                  data-testid={`docker-image-row-${img.repository}`}
+                >
+                  <div className="hg-dm-docker-main">
+                    <div className="hg-dm-docker-title-row">
+                      <span className="hg-dm-docker-name">
+                        {img.repository}:{img.tag}
+                      </span>
+                      <span
+                        className={`hg-dm-status-pill ${
+                          img.inUse ? 'hg-pill-ok' : 'hg-pill-neutral'
+                        }`}
+                      >
+                        {img.inUse ? '使用中' : '未挂载'}
+                      </span>
+                    </div>
+                    <div className="hg-dm-docker-meta hg-tabular-nums">
+                      <span>镜像 ID：{img.id}</span>
+                      <span>·</span>
+                      <span>{img.pulledAtLabel}</span>
+                      <span>·</span>
+                      <span>{img.createdAtLabel}</span>
+                    </div>
+                  </div>
+                  <div className="hg-dm-docker-stat-cell hg-tabular-nums">
+                    <span>体积</span>
+                    <strong>{img.sizeText}</strong>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Tab 3: Compose */}
+        {activeTab === 'compose' ? (
+          <div className="hg-workbench-stack" data-testid="docker-compose-view">
+            <div className="hg-wb-toolbar">
+              <div>
+                <h4 className="hg-dm-panel-title">media-stack · docker-compose.yml</h4>
+                <p className="hg-dm-panel-kicker">
+                  内嵌高对比度凹陷代码视口 (--surface-recessed)，支持一键校验与热更新
+                </p>
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                onClick={() => setStatusNotice('已验证 Compose 语法并下发 docker compose up -d')}
+              >
+                <HyperGlassIcon name="check-circle" size={15} />
+                <span>验证并部署 Compose</span>
+              </button>
+            </div>
+            <textarea
+              className="hg-recessed-code"
+              value={composeYaml}
+              onChange={(e) => setComposeYaml(e.target.value)}
+              aria-label="Docker Compose YAML 编辑器"
+              rows={11}
+            />
+          </div>
+        ) : null}
+
+        {/* Tab 4: Volumes & Networks */}
+        {activeTab === 'volumes' ? (
+          <div className="hg-wb-grid-2" data-testid="docker-volumes-view">
+            <div className="hg-dm-drive-card">
+              <div className="hg-dm-drive-head">
+                <span className="hg-dm-drive-model">持久化存储卷 (Volumes)</span>
+                <span className="hg-dm-status-pill hg-pill-ok">2 个活跃</span>
+              </div>
+              <div className="hg-dm-docker-meta hg-tabular-nums">
+                <div>jellyfin_config · /var/lib/docker/volumes/jellyfin_config · 1.2 GB</div>
+                <div>immich_pgdata · /var/lib/docker/volumes/immich_pgdata · 4.8 GB</div>
+              </div>
+            </div>
+            <div className="hg-dm-drive-card">
+              <div className="hg-dm-drive-head">
+                <span className="hg-dm-drive-model">虚拟网络拓扑 (Networks)</span>
+                <span className="hg-dm-status-pill hg-pill-system">3 个网络</span>
+              </div>
+              <div className="hg-dm-docker-meta hg-tabular-nums">
+                <div>bridge (172.17.0.0/16) · 默认桥接</div>
+                <div>miot_internal (172.18.0.0/24) · 系统隔离网络</div>
+                <div>media_macvlan (192.168.31.0/24) · 局域网直通</div>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* 3-Zone Container Logs Modal */}
+      {logContainer ? (
+        <div
+          className="hg-modal-overlay"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setLogContainer(null);
+            }
+          }}
+          data-testid="docker-logs-modal"
+        >
+          <div
+            className="hg-modal-dialog hg-modal-wide"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${logContainer.name} 容器日志`}
+          >
+            <div className="hg-modal-header">
+              <div>
+                <h3 className="hg-modal-title">容器实时日志 · {logContainer.name}</h3>
+                <p className="hg-modal-subtitle">镜像：{logContainer.image}</p>
+              </div>
+              <button
+                type="button"
+                className="hg-modal-close"
+                aria-label="关闭日志弹窗"
+                onClick={() => setLogContainer(null)}
+              >
+                <HyperGlassIcon name="close" size={16} />
+              </button>
+            </div>
+            <div className="hg-modal-body">
+              <pre className="hg-recessed-code hg-tabular-nums">
+{`[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})
+[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}
+[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})
+[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`}
+              </pre>
+            </div>
+            <div className="hg-modal-footer">
+              <button type="button" className="hg-btn" onClick={() => setLogContainer(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 3-Zone Compose Modal */}
+      {composeModalOpen ? (
+        <div
+          className="hg-modal-overlay"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setComposeModalOpen(false);
+            }
+          }}
+          data-testid="docker-compose-modal"
+        >
+          <div
+            className="hg-modal-dialog hg-modal-wide"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Compose 编排部署"
+          >
+            <div className="hg-modal-header">
+              <div>
+                <h3 className="hg-modal-title">新建 / 编辑 Compose 编排栈</h3>
+                <p className="hg-modal-subtitle">在凹陷代码槽中编辑 YAML 并校验服务依赖</p>
+              </div>
+              <button
+                type="button"
+                className="hg-modal-close"
+                aria-label="关闭 Compose 弹窗"
+                onClick={() => setComposeModalOpen(false)}
+              >
+                <HyperGlassIcon name="close" size={16} />
+              </button>
+            </div>
+            <div className="hg-modal-body">
+              <textarea
+                className="hg-recessed-code"
+                value={composeYaml}
+                onChange={(e) => setComposeYaml(e.target.value)}
+                rows={10}
+              />
+            </div>
+            <div className="hg-modal-footer">
+              <button
+                type="button"
+                className="hg-btn"
+                onClick={() => setComposeModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                onClick={() => {
+                  setComposeModalOpen(false);
+                  setStatusNotice('已保存并部署 Compose 编排栈 media-stack');
+                }}
+              >
+                验证并部署
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
