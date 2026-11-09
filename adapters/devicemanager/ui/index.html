@@ -6,15 +6,18 @@
   <meta name="csrf-token" content="__CSRF_TOKEN__" />
   <meta name="session-token" content="__SESSION_TOKEN__" />
   <meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__" />
-  <title>设备管家 · 小米智能存储</title>
-  <link rel="stylesheet" href="styles.css" />
+  <meta name="dm-ui-engine" content="react-hyperglass" />
+  <meta name="theme-color" content="#F2F5F9" />
+  <title>小米 NAS 设备管家</title>
+  <script src="./theme-init.js"></script>
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="dm-shell">
     <header class="dm-header">
       <div class="dm-brand">
         <span class="dm-badge-live" id="pollBadge">实时采样中</span>
-        <h1>设备管家</h1>
+        <h1>小米 NAS 设备管家</h1>
         <p class="dm-meta" id="hostMeta">主机加载中…</p>
       </div>
       <div class="dm-actions">
@@ -26,7 +29,6 @@
 
     <div class="dm-error-banner" id="errorBanner" hidden></div>
 
-    <!-- 1. 实时总览 -->
     <section class="dm-section" aria-label="系统实时总览">
       <div class="dm-grid-overview">
         <article class="dm-card">
@@ -94,7 +96,6 @@
       </div>
     </section>
 
-    <!-- 2. UPS 与断电保护策略 -->
     <section class="dm-section dm-panel" aria-label="UPS 电源与自动关机保护">
       <div class="dm-panel-head">
         <div>
@@ -117,7 +118,6 @@
       </div>
     </section>
 
-    <!-- 3. 24 小时历史趋势 -->
     <section class="dm-section dm-panel" aria-label="24 小时历史趋势">
       <div class="dm-panel-head">
         <div>
@@ -137,7 +137,6 @@
       </div>
     </section>
 
-    <!-- 4. 温度传感器与风扇转速 -->
     <section class="dm-section dm-panel" aria-label="传感器与风扇">
       <div class="dm-panel-head">
         <div>
@@ -158,7 +157,6 @@
       </div>
     </section>
 
-    <!-- 5. 物理硬盘 SMART 健康 -->
     <section class="dm-section dm-panel" aria-label="物理硬盘健康">
       <div class="dm-panel-head">
         <div>
@@ -170,7 +168,6 @@
       <div class="dm-drive-list" id="driveList"></div>
     </section>
 
-    <!-- 6. Docker 容器与实时资源 -->
     <section class="dm-section dm-panel" aria-label="Docker 容器状态">
       <div class="dm-panel-head">
         <div>
@@ -185,7 +182,8 @@
       <div class="dm-docker-list" id="dockerList"></div>
     </section>
   </div>
-  <script src="app.js"></script>
-  <script src="standalone.js"></script>
+  <script src="./app.js"></script>
+  <script src="./standalone.js"></script>
+  <script type="module" src="./assets/devicemanager.js"></script>
 </body>
 </html>

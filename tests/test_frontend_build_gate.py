@@ -52,15 +52,18 @@ class FrontendBuildGateTest(unittest.TestCase):
                 text=True,
             )
 
-        bundle_js = REPO_ROOT / "hub" / "web" / "assets" / "hub-store.js"
-        bundle_css = REPO_ROOT / "hub" / "web" / "styles.css"
-        theme_init = REPO_ROOT / "hub" / "web" / "theme-init.js"
-        self.assertTrue(bundle_js.is_file())
-        self.assertTrue(bundle_css.is_file())
-        self.assertTrue(theme_init.is_file())
+        tracked_bundles = [
+            REPO_ROOT / "hub" / "web" / "assets" / "hub-store.js",
+            REPO_ROOT / "hub" / "web" / "styles.css",
+            REPO_ROOT / "hub" / "web" / "theme-init.js",
+            REPO_ROOT / "adapters" / "devicemanager" / "ui" / "assets" / "devicemanager.js",
+            REPO_ROOT / "adapters" / "devicemanager" / "ui" / "styles.css",
+            REPO_ROOT / "adapters" / "devicemanager" / "ui" / "theme-init.js",
+        ]
+        for path in tracked_bundles:
+            self.assertTrue(path.is_file(), f"Required static closure file missing: {path}")
 
-        js_before = _sha256(bundle_js)
-        css_before = _sha256(bundle_css)
+        hashes_before = {path: _sha256(path) for path in tracked_bundles}
 
         subprocess.run(
             [npm_bin, "run", "typecheck"],
@@ -87,16 +90,13 @@ class FrontendBuildGateTest(unittest.TestCase):
             text=True,
         )
 
-        self.assertEqual(
-            _sha256(bundle_js),
-            js_before,
-            "hub/web/assets/hub-store.js is out of sync with frontend/src; run 'npm run build'",
-        )
-        self.assertEqual(
-            _sha256(bundle_css),
-            css_before,
-            "hub/web/styles.css is out of sync with frontend/src; run 'npm run build'",
-        )
+        for path, digest_before in hashes_before.items():
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            self.assertEqual(
+                _sha256(path),
+                digest_before,
+                f"{rel} is out of sync with frontend/src; run 'npm run build'",
+            )
 
 
 if __name__ == "__main__":

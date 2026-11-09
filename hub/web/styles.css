@@ -6,7 +6,9 @@
  * ============================================================================ */
 
 :root,
-:root[data-theme="light"] {
+:root[data-theme="light"],
+:host,
+:host([data-theme="light"]) {
   color-scheme: light;
   --bg-canvas: #F2F5F9;
   --bg-ambient-1: rgba(22, 100, 255, 0.06);
@@ -54,7 +56,8 @@
   --focus-ring: 0 0 0 3px rgba(22, 100, 255, 0.28);
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:host([data-theme="dark"]) {
   color-scheme: dark;
   --bg-canvas: #0B0F17;
   --bg-ambient-1: rgba(59, 130, 246, 0.10);
@@ -975,12 +978,851 @@ textarea {
 }
 
 /* ============================================================================
- * Responsive Rules (Tablet <= 1023px & Mobile <= 640px per §3.1)
+ * Tri-Semantic ProgressBar (§2.4: Capacity / Task / UPS Countdown)
+ * ============================================================================ */
+
+.hg-progress-wrap {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hg-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.hg-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+  position: relative;
+}
+
+.hg-progress-track-ups-countdown {
+  height: 10px;
+}
+
+.hg-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms ease;
+}
+
+.hg-progress-tone-normal,
+.hg-progress-tone-primary {
+  background: linear-gradient(90deg, var(--accent-primary), #38BDF8);
+}
+
+.hg-progress-tone-ok {
+  background: linear-gradient(90deg, var(--status-ok-icon), #10B981);
+}
+
+.hg-progress-tone-warn {
+  background: linear-gradient(90deg, var(--status-warn-icon), #F59E0B);
+}
+
+.hg-progress-tone-danger {
+  background: linear-gradient(90deg, var(--status-danger-icon), #EF4444);
+}
+
+.hg-progress-tone-danger-countdown {
+  background: linear-gradient(90deg, var(--status-warn-icon), var(--status-danger-icon));
+}
+
+.hg-progress-text-normal,
+.hg-progress-text-primary {
+  color: var(--text-secondary);
+}
+
+.hg-progress-text-ok {
+  color: var(--status-ok-text);
+}
+
+.hg-progress-text-warn {
+  color: var(--status-warn-text);
+}
+
+.hg-progress-text-danger,
+.hg-progress-text-danger-countdown {
+  color: var(--status-danger-text);
+}
+
+.hg-progress-caption {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ============================================================================
+ * Device Manager Workbench & 6-Card Bento Grid (§7.2)
+ * ============================================================================ */
+
+.hg-btn-return {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  margin-right: 4px;
+}
+
+.hg-dm-freshness-tag {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.hg-dm-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.hg-dm-metric-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: var(--surface-glass-1-fallback);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-card);
+}
+
+@supports ((backdrop-filter: blur(16px)) or (-webkit-backdrop-filter: blur(16px))) {
+  .hg-dm-metric-card,
+  .hg-dm-panel {
+    background: var(--surface-glass-1);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+  }
+}
+
+.hg-dm-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hg-dm-card-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.hg-dm-card-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-recessed);
+  color: var(--accent-primary);
+  border: 1px solid var(--border-hairline);
+}
+
+.hg-dm-card-value {
+  margin-top: 10px;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+.hg-dm-card-value-sm {
+  font-size: 19px;
+}
+
+.hg-dm-card-sub {
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* ============================================================================
+ * Device Manager Section Panels & Status Pills
+ * ============================================================================ */
+
+.hg-dm-panel {
+  min-width: 0;
+  padding: 20px 22px;
+  border-radius: 20px;
+  background: var(--surface-glass-1-fallback);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.hg-dm-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.hg-dm-panel-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.hg-dm-section-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-recessed);
+  color: var(--accent-primary);
+  border: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.hg-dm-panel-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hg-dm-panel-kicker {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.hg-dm-cache-tag {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.hg-dm-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.hg-pill-ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok-text);
+  border-color: rgba(16, 185, 129, 0.25);
+}
+
+.hg-pill-warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.hg-pill-danger {
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.hg-pill-standby,
+.hg-pill-neutral {
+  background: var(--status-standby-bg);
+  color: var(--status-standby-text);
+  border-color: var(--border-hairline);
+}
+
+.hg-pill-system {
+  background: rgba(22, 100, 255, 0.12);
+  color: var(--accent-primary);
+  border-color: rgba(22, 100, 255, 0.24);
+}
+
+/* ============================================================================
+ * UPS Orthogonal 3-Dimension Power Panel (§7.2)
+ * ============================================================================ */
+
+.hg-ups-panel.is-promoted.hg-ups-tone-warn {
+  border-color: rgba(245, 158, 11, 0.42);
+  box-shadow: inset 0 1px 0 var(--border-specular), 0 10px 28px -8px rgba(217, 119, 6, 0.18);
+}
+
+.hg-ups-panel.is-promoted.hg-ups-tone-danger {
+  border-color: rgba(239, 68, 68, 0.48);
+  box-shadow: inset 0 1px 0 var(--border-specular), 0 12px 30px -8px rgba(220, 38, 38, 0.24);
+}
+
+.hg-ups-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 1fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.hg-ups-status-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-ups-headline {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hg-ups-tone-warn .hg-ups-headline {
+  color: var(--status-warn-text);
+}
+
+.hg-ups-tone-danger .hg-ups-headline {
+  color: var(--status-danger-text);
+}
+
+.hg-ups-desc {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.hg-ups-dimensions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.hg-ups-dim-item {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hg-ups-dim-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.hg-ups-dim-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.hg-ups-countdown-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--status-danger-bg);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+}
+
+.hg-ups-control-col {
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+}
+
+.hg-ups-switch-label {
+  width: 100%;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  cursor: pointer;
+}
+
+.hg-ups-switch-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hg-ups-switch-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hg-ups-switch-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.hg-ups-switch-control {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+.hg-ups-checkbox {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.hg-ups-slider {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.45);
+  border: 1px solid var(--border-hairline);
+  transition: background-color 180ms ease;
+}
+
+.hg-ups-slider::before {
+  content: "";
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  left: 2px;
+  top: 2px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.22);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.hg-ups-checkbox:checked + .hg-ups-slider {
+  background: var(--accent-primary);
+}
+
+.hg-ups-checkbox:checked + .hg-ups-slider::before {
+  transform: translateX(20px);
+}
+
+.hg-ups-checkbox:focus-visible + .hg-ups-slider {
+  box-shadow: var(--focus-ring);
+}
+
+.hg-ups-checkbox:disabled + .hg-ups-slider {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+ * InteractiveChart in High-Contrast Recessed Well (§4.1 & §7.2)
+ * ============================================================================ */
+
+.hg-chart-shell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hg-chart-toolbar {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.hg-chart-tabs {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hg-chart-readout {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.hg-chart-readout-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.hg-chart-readout-time {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.hg-chart-unpin-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 105, 0, 0.35);
+  background: rgba(255, 105, 0, 0.12);
+  color: var(--accent-telemetry);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hg-chart-recessed-well {
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 2px 4px rgba(15, 23, 42, 0.06);
+  touch-action: pan-y;
+}
+
+.hg-chart-svg {
+  width: 100%;
+  height: 230px;
+  display: block;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+
+.hg-chart-svg:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: 8px;
+}
+
+.hg-chart-axis-text {
+  fill: var(--text-muted);
+  font-size: 11px;
+}
+
+.hg-chart-empty {
+  min-height: 180px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+
+.hg-chart-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+/* ============================================================================
+ * SMART Physical Drives, Sensors & Docker Containers
+ * ============================================================================ */
+
+.hg-dm-drives-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.hg-dm-drive-card {
+  min-width: 0;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-dm-drive-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hg-dm-drive-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hg-dm-drive-dev {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--surface-glass-2);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.hg-dm-drive-model {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-dm-drive-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hg-dm-standby-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--status-standby-bg);
+  color: var(--status-standby-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.hg-dm-drive-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hg-dm-drive-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.hg-dm-drive-stat strong {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.hg-dm-sensor-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.hg-dm-subhead {
+  margin: 0 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.hg-dm-sensor-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.hg-dm-sensor-chip {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hg-dm-sensor-label {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-dm-sensor-val {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.hg-dm-docker-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 11px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.hg-dm-docker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-dm-docker-row {
+  min-width: 0;
+  padding: 14px 16px;
+  border-radius: 13px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.hg-dm-docker-row.is-system {
+  border-color: rgba(22, 100, 255, 0.28);
+}
+
+.hg-dm-docker-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.hg-dm-docker-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hg-dm-docker-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hg-dm-docker-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hg-dm-docker-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(84px, auto));
+  gap: 12px;
+}
+
+.hg-dm-docker-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.hg-dm-docker-stat-cell strong {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.hg-dm-docker-stopped-note {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hg-dm-empty-box {
+  padding: 20px;
+  border-radius: 12px;
+  background: var(--surface-recessed);
+  border: 1px dashed var(--border-hairline);
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  grid-column: 1 / -1;
+}
+
+/* Pause decorative animations when page is hidden (visibilitychange) */
+[data-page-hidden="true"] *,
+[data-page-hidden="true"] *::before,
+[data-page-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+/* ============================================================================
+ * Responsive Rules (Tablet <= 1023px / 768px & Mobile <= 640px / 480px)
  * ============================================================================ */
 
 @media (max-width: 1023px) {
-  .hg-plugin-grid {
+  .hg-plugin-grid,
+  .hg-dm-bento-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hg-ups-body,
+  .hg-dm-drives-grid,
+  .hg-dm-sensor-columns {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .hg-dm-bento-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hg-dm-drive-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .hg-dm-docker-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
   }
 }
 
@@ -1034,8 +1876,22 @@ textarea {
     padding: 14px 14px 36px;
   }
 
-  .hg-plugin-grid {
+  .hg-plugin-grid,
+  .hg-dm-bento-grid {
     grid-template-columns: 1fr;
+  }
+
+  .hg-ups-dimensions,
+  .hg-dm-sensor-list {
+    grid-template-columns: 1fr;
+  }
+
+  .hg-dm-cache-tag {
+    white-space: normal;
+  }
+
+  .hg-chart-tabs {
+    width: 100%;
   }
 
   .hg-btn {
@@ -1049,6 +1905,12 @@ textarea {
     height: 38px;
     padding: 0;
     flex-shrink: 0;
+  }
+
+  .hg-btn.hg-btn-return {
+    min-height: 38px;
+    height: 38px;
+    padding: 0 10px;
   }
 
   .hg-btn-inline-version {
@@ -1086,6 +1948,20 @@ textarea {
   .hg-modal-dialog {
     max-width: 100%;
     border-radius: 22px 22px 0 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .hg-dm-panel {
+    padding: 16px 14px;
+  }
+
+  .hg-dm-drive-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hg-chart-svg {
+    height: 195px;
   }
 }
 

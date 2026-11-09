@@ -21,6 +21,9 @@ import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard } from './components/PluginCard';
+import { registerGlobalDeviceManagerMount } from './DeviceManagerApp';
+
+registerGlobalDeviceManagerMount();
 
 interface UninstallModalPayload {
   pkg: CatalogPackage;
