@@ -573,6 +573,111 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.equal(listeners.size, 0);
   });
 
+  it('recovers automatically when an in-flight GET hangs indefinitely via AbortController timeout watchdog and aborts cleanly on stop()', async () => {
+    const intervals = new Map<number, { fn: () => void; ms: number }>();
+    const timeouts = new Map<number, { fn: () => void; ms: number }>();
+    let nextTimerId = 1;
+    let liveAttempt = 0;
+    const abortedSignals: boolean[] = [];
+    const liveUpdates: LiveSnapshotPayload[] = [];
+    const toasts: string[] = [];
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/pluginhub/apps/devicemanager',
+      sessionToken: 'sess-1',
+      csrfToken: 'csrf-1',
+      liveTimeoutMs: 5000,
+      setIntervalImpl: (fn, ms) => {
+        const id = nextTimerId++;
+        intervals.set(id, { fn, ms });
+        return id;
+      },
+      clearIntervalImpl: (id) => {
+        intervals.delete(id as number);
+      },
+      setTimeoutImpl: (fn, ms) => {
+        const id = nextTimerId++;
+        timeouts.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeoutImpl: (id) => {
+        timeouts.delete(id as number);
+      },
+      documentLike: {
+        hidden: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/api/live')) {
+          liveAttempt += 1;
+          const signal = init?.signal;
+          if (liveAttempt === 1 || liveAttempt === 3) {
+            // Attempt #1 and #3 hang forever until aborted
+            return new Promise<Response>(() => {
+              signal?.addEventListener('abort', () => {
+                abortedSignals.push(true);
+              });
+            });
+          }
+          // Attempt #2 succeeds immediately after attempt #1 times out
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, updatedAt: '12:00:10' }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true }),
+        } as Response;
+      }) as typeof fetch,
+      onLiveUpdate: (updater) => {
+        const next = updater(liveUpdates[liveUpdates.length - 1] ?? null);
+        if (next) liveUpdates.push(next);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (msg) => toasts.push(msg),
+    });
+
+    ctrl.start();
+    assert.equal(liveAttempt, 1);
+
+    // While attempt #1 is hung, 2s interval is blocked by backpressure
+    const liveInterval = [...intervals.values()].find((item) => item.ms === 2000)!;
+    liveInterval.fn();
+    assert.equal(liveAttempt, 1);
+
+    // Fire the 5000ms live timeout watchdog for hung attempt #1
+    const liveWatchdog = [...timeouts.values()].find((item) => item.ms === 5000)!;
+    liveWatchdog.fn();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Verify AbortSignal was aborted, timeout toast reported, and inFlightSeq released
+    assert.equal(abortedSignals.length, 1);
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], /超时/);
+    assert.equal(ctrl.getState().seqTracker.live.inFlightSeq, null);
+
+    // Next 2s interval automatically recovers and issues attempt #2 which succeeds
+    liveInterval.fn();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(liveAttempt, 2);
+    assert.equal(liveUpdates.length, 1);
+    assert.equal(liveUpdates[0].updatedAt, '12:00:10');
+
+    // Start hung attempt #3, then call stop(): must abort signal without emitting a toast
+    liveInterval.fn();
+    assert.equal(liveAttempt, 3);
+    const toastCountBeforeStop = toasts.length;
+    ctrl.stop();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(abortedSignals.length, 2);
+    assert.equal(toasts.length, toastCountBeforeStop);
+    assert.equal(timeouts.size, 0);
+  });
+
   it('prevents an earlier in-flight GET /api/live from overwriting a newer POST /api/ups/policy response', async () => {
     let resolveStaleGet!: (val: LiveSnapshotPayload) => void;
     let resolvePost!: (val: { ok: boolean; ups: LiveSnapshotPayload['ups'] }) => void;

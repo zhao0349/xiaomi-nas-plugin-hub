@@ -271,7 +271,128 @@ async function verifyContainedOpening() {
   await new Promise(r => setImmediate(r));
   assert.equal(uiRoot.querySelector('#upsBadge').textContent, '状态未确认');
   assert.equal(uiRoot.querySelector('#upsBadge').className, 'dm-pill warn');
+
+  // Verify fallback 24h history chart breaks segments across null samples and >180s time gaps
+  let detailsResolver = null;
+  customFetch = (url) => {
+    if (url.endsWith('/api/details')) {
+      return new Promise(resolve => {
+        detailsResolver = resolve;
+      });
+    }
+    return new Promise(() => {});
+  };
+  uiRoot.querySelector('#refreshBtn').events.click();
+  assert.notEqual(detailsResolver, null);
+  const t0 = 1700000000000;
+  detailsResolver({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      drives: { available: false, items: [] },
+      docker: { available: false, containers: [] },
+      history: {
+        points: [
+          { at: t0, cpuPercent: 20 },
+          { at: t0 + 60000, cpuPercent: 25 },
+          { at: t0 + 120000, cpuPercent: null },
+          { at: t0 + 180000, cpuPercent: 50 },
+          { at: t0 + 7320000, cpuPercent: 80 },
+        ],
+      },
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  const chartHtml = uiRoot.querySelector('#historyBox').innerHTML;
+  assert.match(chartHtml, /<path /);
+  assert.doesNotMatch(chartHtml, /<polyline /);
+  const moveCount = (chartHtml.match(/M /g) || []).length;
+  assert.equal(moveCount, 3, 'Fallback history chart must break into 3 segments across null and 2h gap');
+
   stopUi();
-  console.log('Slow-poll backpressure, GET<->POST UPS interleaving, timer.active=false, and partial UCI checks passed');
+
+  // Verify hung GET timeout recovery in fallback app.js
+  const watchdogTimers = new Map();
+  const pollTimers = new Map();
+  let hungAttempt = 0;
+  let abortedCount = 0;
+  const timeoutCtx = vm.createContext({
+    AbortController,
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/devicemanager/index.html' }),
+      setInterval(fn, ms) {
+        const id = ++nextTimer;
+        pollTimers.set(id, { fn, ms });
+        return id;
+      },
+      clearInterval(id) {
+        pollTimers.delete(id);
+      },
+      setTimeout(fn, ms) {
+        const id = ++nextTimer;
+        watchdogTimers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) {
+        watchdogTimers.delete(id);
+      },
+    },
+    fetch(url, options) {
+      if (url.endsWith('/api/live')) {
+        hungAttempt++;
+        if (hungAttempt === 1) {
+          return new Promise(() => {
+            if (options && options.signal) {
+              options.signal.addEventListener('abort', () => {
+                abortedCount++;
+              });
+            }
+          });
+        }
+        return Promise.resolve({
+          status: 200,
+          json: async () => ({
+            ok: true,
+            updatedAt: '12:05:00',
+            hostname: 'recovered-nas',
+            cpu: {},
+            memory: {},
+            storage: {},
+            network: {},
+            diskIo: {},
+            sensors: {},
+            ups: { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: false },
+          }),
+        });
+      }
+      return new Promise(() => {});
+    },
+  });
+  vm.runInContext(fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8'), timeoutCtx);
+  const timeoutRoot = makeRoot();
+  const stopTimeoutUi = timeoutCtx.DeviceManagerUI.mount(timeoutRoot, {
+    basePath: '/plugin/10001/devicemanager',
+    session: 'sess-1',
+    csrf: 'csrf-1',
+    liveTimeoutMs: 5000,
+  });
+  assert.equal(hungAttempt, 1);
+  // Trigger live watchdog timeout (5000ms)
+  const liveWatchdog = [...watchdogTimers.values()].find(t => t.ms === 5000);
+  liveWatchdog.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(abortedCount, 1, 'Hung live GET must be aborted by timeout watchdog');
+
+  // Next 2s poll interval must automatically recover and succeed
+  const livePoll = [...pollTimers.values()].find(t => t.ms === 2000);
+  livePoll.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(hungAttempt, 2);
+  assert.equal(timeoutRoot.querySelector('#updatedAt').textContent, '更新于 12:05:00');
+  assert.equal(timeoutRoot.querySelector('#upsBadge').textContent, '供电正常');
+  stopTimeoutUi();
+
+  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });
