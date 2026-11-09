@@ -64,7 +64,7 @@ test('AdaptivePicker Category II wheel viewport computes 3 visible items at edge
 });
 
 test('AdaptivePicker mobile draft state discards on cancel and commits on confirm', () => {
-  let draft = openMobilePickerDraft('1h');
+  let draft = openMobilePickerDraft<string>('1h');
   draft = updateMobilePickerDraft(draft, '24h');
   assert.equal(draft.committedValue, '1h');
   assert.equal(draft.draftValue, '24h');

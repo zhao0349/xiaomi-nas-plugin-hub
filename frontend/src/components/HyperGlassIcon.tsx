@@ -35,7 +35,29 @@ export type HyperGlassIconName =
   | 'ups-bolt'
   | 'drive-smart'
   | 'standby-moon'
-  | 'arrow-left';
+  | 'arrow-left'
+  | 'docker-box'
+  | 'image-layers'
+  | 'compose-topology'
+  | 'network-virtual'
+  | 'volume-disk'
+  | 'pc-sync'
+  | 'webdav-lock'
+  | 'magnet-link'
+  | 'torrent-file'
+  | 'speed-gauge'
+  | 'qr-code'
+  | 'folder'
+  | 'folder-plus'
+  | 'chevron-down'
+  | 'logout'
+  | 'settings-gear'
+  | 'play'
+  | 'pause'
+  | 'plus'
+  | 'minus'
+  | 'terminal-log'
+  | 'cloud-key';
 
 export interface HyperGlassIconProps {
   name: HyperGlassIconName;
@@ -156,6 +178,7 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
         );
 
       case 'external-lock':
+      case 'webdav-lock':
         return (
           <>
             <rect
@@ -183,6 +206,7 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
         );
 
       case 'theme-auto':
+      case 'pc-sync':
         return (
           <>
             <rect
@@ -331,6 +355,7 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
         );
 
       case 'storage-pool':
+      case 'volume-disk':
         return (
           <>
             <ellipse
@@ -348,6 +373,7 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
         );
 
       case 'net-duplex':
+      case 'network-virtual':
         return (
           <>
             <circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity={toneOpacity} />
@@ -432,6 +458,7 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
         );
 
       case 'plugin-container':
+      case 'docker-box':
         return (
           <>
             <rect
@@ -446,6 +473,35 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             <rect x="3.5" y="6.5" width="17" height="11" rx="2.5" />
             <line x1="8.5" y1="6.5" x2="8.5" y2="17.5" />
             <line x1="14.5" y1="6.5" x2="14.5" y2="17.5" />
+          </>
+        );
+
+      case 'image-layers':
+        return (
+          <>
+            <polygon
+              points="12 3.5 20.5 8 12 12.5 3.5 8 12 3.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <polygon points="12 3.5 20.5 8 12 12.5 3.5 8 12 3.5" />
+            <polyline points="3.5 12.5 12 17 20.5 12.5" />
+            <polyline points="3.5 16.5 12 21 20.5 16.5" />
+          </>
+        );
+
+      case 'compose-topology':
+        return (
+          <>
+            <circle cx="6.5" cy="6.5" r="3" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="17.5" cy="6.5" r="3" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="12" cy="17.5" r="3" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="6.5" cy="6.5" r="3" />
+            <circle cx="17.5" cy="6.5" r="3" />
+            <circle cx="12" cy="17.5" r="3" />
+            <line x1="9.5" y1="6.5" x2="14.5" y2="6.5" />
+            <line x1="8" y1="9.2" x2="10.6" y2="14.8" />
+            <line x1="16" y1="9.2" x2="13.4" y2="14.8" />
           </>
         );
 
@@ -464,6 +520,7 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
         );
 
       case 'plugin-download':
+      case 'torrent-file':
         return (
           <>
             <circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity={toneOpacity} />
@@ -473,7 +530,76 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
           </>
         );
 
+      case 'magnet-link':
+        return (
+          <>
+            <path
+              d="M6 4.5v6.5a6 6 0 0 0 12 0V4.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M6 4.5v6.5a6 6 0 0 0 12 0V4.5" />
+            <line x1="4.5" y1="8" x2="8.5" y2="8" />
+            <line x1="15.5" y1="8" x2="19.5" y2="8" />
+          </>
+        );
+
+      case 'speed-gauge':
+        return (
+          <>
+            <path
+              d="M4.5 16.5a8.5 8.5 0 1 1 15 0"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M4.5 16.5a8.5 8.5 0 1 1 15 0" />
+            <line x1="12" y1="15.5" x2="16" y2="10.5" />
+            <circle cx="12" cy="15.5" r="1.5" fill="currentColor" />
+          </>
+        );
+
+      case 'qr-code':
+        return (
+          <>
+            <rect
+              x="4"
+              y="4"
+              width="6.5"
+              height="6.5"
+              rx="1.2"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect
+              x="13.5"
+              y="4"
+              width="6.5"
+              height="6.5"
+              rx="1.2"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect
+              x="4"
+              y="13.5"
+              width="6.5"
+              height="6.5"
+              rx="1.2"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" />
+            <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2" />
+            <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2" />
+            <path d="M14 14h2.5v2.5H14z" />
+            <path d="M17.5 17.5H20V20h-2.5z" />
+            <line x1="14" y1="19.5" x2="16" y2="19.5" />
+            <line x1="19.5" y1="14" x2="19.5" y2="16" />
+          </>
+        );
+
       case 'plugin-files':
+      case 'folder':
         return (
           <>
             <path
@@ -482,6 +608,108 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
               fillOpacity={toneOpacity}
             />
             <path d="M3.5 7.5a2 2 0 0 1 2-2h4.2l2 2.2h6.8a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5z" />
+          </>
+        );
+
+      case 'folder-plus':
+        return (
+          <>
+            <path
+              d="M3.5 7.5a2 2 0 0 1 2-2h4.2l2 2.2h6.8a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M3.5 7.5a2 2 0 0 1 2-2h4.2l2 2.2h6.8a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5z" />
+            <line x1="12" y1="11" x2="12" y2="16" />
+            <line x1="9.5" y1="13.5" x2="14.5" y2="13.5" />
+          </>
+        );
+
+      case 'chevron-down':
+        return <polyline points="6.5 9.5 12 15 17.5 9.5" />;
+
+      case 'logout':
+        return (
+          <>
+            <path d="M9.5 20H5.5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4" />
+            <polyline points="15 16.5 19.5 12 15 7.5" />
+            <line x1="19.5" y1="12" x2="9" y2="12" />
+          </>
+        );
+
+      case 'settings-gear':
+      case 'cloud-key':
+        return (
+          <>
+            <circle cx="8.5" cy="12" r="4" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="8.5" cy="12" r="4" />
+            <line x1="12.5" y1="12" x2="20.5" y2="12" />
+            <line x1="17" y1="12" x2="17" y2="15" />
+            <line x1="20" y1="12" x2="20" y2="14.5" />
+          </>
+        );
+
+      case 'play':
+        return (
+          <polygon
+            points="7 5.5 18 12 7 18.5 7 5.5"
+            fill="currentColor"
+            fillOpacity={toneOpacity}
+          />
+        );
+
+      case 'pause':
+        return (
+          <>
+            <rect
+              x="6.5"
+              y="5.5"
+              width="3.8"
+              height="13"
+              rx="1"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect
+              x="13.7"
+              y="5.5"
+              width="3.8"
+              height="13"
+              rx="1"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="6.5" y="5.5" width="3.8" height="13" rx="1" />
+            <rect x="13.7" y="5.5" width="3.8" height="13" rx="1" />
+          </>
+        );
+
+      case 'plus':
+        return (
+          <>
+            <line x1="12" y1="5.5" x2="12" y2="18.5" />
+            <line x1="5.5" y1="12" x2="18.5" y2="12" />
+          </>
+        );
+
+      case 'minus':
+        return <line x1="5.5" y1="12" x2="18.5" y2="12" />;
+
+      case 'terminal-log':
+        return (
+          <>
+            <rect
+              x="3.5"
+              y="4.5"
+              width="17"
+              height="15"
+              rx="2.5"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+            <polyline points="7.5 9.5 10.5 12 7.5 14.5" />
+            <line x1="12.5" y1="14.5" x2="16.5" y2="14.5" />
           </>
         );
     }
