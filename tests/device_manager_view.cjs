@@ -539,7 +539,117 @@ async function verifyContainedOpening() {
   assert.match(policyRoot.querySelector('#upsPolicyState').textContent, /已启用/);
   stopPolicyUi();
 
-  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, timer.active=false, partial UCI, and segmented chart checks passed');
+  // Verify same-session remount in fallback app.js generates distinct clientId so seq=1 after remount is applied
+  const serverSeqByClient = new Map();
+  let remountServerPolicy = false;
+  const remountCtx = vm.createContext({
+    AbortController,
+    document: {
+      hidden: false,
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector(sel) {
+        if (sel === 'meta[name="session-token"]') return { getAttribute: () => 'sess-same-cookie' };
+        if (sel === 'meta[name="csrf-token"]') return { getAttribute: () => 'csrf-same-cookie' };
+        return null;
+      },
+    },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/devicemanager/index.html' }),
+      setInterval() { return ++nextTimer; },
+      clearInterval() {},
+      setTimeout() { return ++nextTimer; },
+      clearTimeout() {},
+    },
+    fetch(url, options) {
+      if (url.endsWith('/api/ups/policy') && options && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        const prevSeq = serverSeqByClient.get(body.clientId) || 0;
+        if (body.clientSeq <= prevSeq) {
+          return Promise.resolve({
+            status: 409,
+            json: async () => ({
+              ok: false,
+              applied: false,
+              error: '忽略过期的乱序 UPS 策略请求',
+              ups: { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: remountServerPolicy, shutdownAfterSec: 300 },
+            }),
+          });
+        }
+        serverSeqByClient.set(body.clientId, body.clientSeq);
+        remountServerPolicy = Boolean(body.enabled);
+        return Promise.resolve({
+          status: 200,
+          json: async () => ({
+            ok: true,
+            applied: true,
+            ups: { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: remountServerPolicy, shutdownAfterSec: 300 },
+          }),
+        });
+      }
+      if (url.endsWith('/api/live')) {
+        return Promise.resolve({
+          status: 200,
+          json: async () => ({
+            ok: true,
+            updatedAt: '12:15:00',
+            hostname: 'remount-nas',
+            cpu: {},
+            memory: {},
+            storage: {},
+            network: {},
+            diskIo: {},
+            sensors: {},
+            ups: { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: remountServerPolicy, shutdownAfterSec: 300 },
+          }),
+        });
+      }
+      return Promise.resolve({
+        status: 200,
+        json: async () => ({ ok: true, drives: { available: false, items: [] }, docker: { available: false, containers: [] }, history: { points: [] } }),
+      });
+    },
+  });
+  vm.runInContext(fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8'), remountCtx);
+
+  // Mount #1 with session 'sess-same-cookie': enable UPS policy (seq=1)
+  const remountRoot1 = makeRoot();
+  const stopRemount1 = remountCtx.DeviceManagerUI.mount(remountRoot1, {
+    basePath: '/plugin/10001/devicemanager',
+    session: 'sess-same-cookie',
+    csrf: 'csrf-same-cookie',
+  });
+  await new Promise(r => setImmediate(r));
+  const toggle1 = remountRoot1.querySelector('#upsPolicyToggle');
+  toggle1.checked = true;
+  toggle1.events.change({ target: toggle1 });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(remountServerPolicy, true);
+  assert.equal(toggle1.checked, true);
+  stopRemount1();
+
+  // Mount #2 with the SAME session 'sess-same-cookie': disable UPS policy (seq=1 on new mount)
+  const remountRoot2 = makeRoot();
+  const stopRemount2 = remountCtx.DeviceManagerUI.mount(remountRoot2, {
+    basePath: '/plugin/10001/devicemanager',
+    session: 'sess-same-cookie',
+    csrf: 'csrf-same-cookie',
+  });
+  await new Promise(r => setImmediate(r));
+  const toggle2 = remountRoot2.querySelector('#upsPolicyToggle');
+  assert.equal(toggle2.checked, true);
+  toggle2.checked = false;
+  toggle2.events.change({ target: toggle2 });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(remountServerPolicy, false, 'Second mount with same session must apply seq=1 disable action');
+  assert.equal(toggle2.checked, false);
+  assert.match(remountRoot2.querySelector('#upsPolicyState').textContent, /已关闭/);
+  assert.equal(serverSeqByClient.size, 2, 'Fallback mount() must generate a unique per-mount clientId');
+  stopRemount2();
+
+  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });

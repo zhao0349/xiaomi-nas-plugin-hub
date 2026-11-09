@@ -37,7 +37,12 @@
   var upsSyncState = "idle";
   var lastRenderedUpsPolicy = false;
   var upsPostControl = null;
-  var clientId = context.clientId || "dm-fallback-client";
+  var clientId =
+    (context && context.clientId) ||
+    "dm-ui-" +
+      (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10));
 
   function scheduleTimeout(fn, ms) {
     if (window && typeof window.setTimeout === "function") {
@@ -877,7 +882,7 @@
         }),
         body: JSON.stringify({
           enabled: Boolean(enabled),
-          clientId: metaContent("session-token") || clientId,
+          clientId: clientId,
           clientSeq: mutationSeq,
         }),
         credentials: "same-origin",
@@ -901,7 +906,14 @@
           if (toggle) toggle.disabled = false;
           return;
         }
-        if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
+        if (
+          result.status === 200 &&
+          result.body &&
+          result.body.ok &&
+          result.body.applied !== false &&
+          result.body.ups &&
+          Boolean(result.body.ups.policyEnabled) === Boolean(enabled)
+        ) {
           abortLiveInFlight(true);
           liveInvalidatedSeq = liveIssuedSeq;
           liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);

@@ -1340,6 +1340,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             # 2. New Finding A: Out-of-order arrival (POST B with seq=2 executes before delayed POST A with seq=1)
             snap_b = ups.set_policy(False, client_id="client-1", client_seq=2)
+            self.assertTrue(snap_b["applied"])
             self.assertFalse(snap_b["policyEnabled"])
             self.assertFalse(
                 json.loads((state_dir / "config.json").read_text(encoding="utf-8"))[
@@ -1347,8 +1348,9 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 ]
             )
 
-            # Delayed POST A (enabled=True, client_seq=1) arrives later -> must be ignored
+            # Delayed POST A (enabled=True, client_seq=1) arrives later -> must be ignored with applied=False
             snap_late_a = ups.set_policy(True, client_id="client-1", client_seq=1)
+            self.assertFalse(snap_late_a["applied"])
             self.assertFalse(
                 snap_late_a["policyEnabled"],
                 "Late-arriving POST A (seq=1 < seq=2) must not overwrite newer POST B",
@@ -1361,8 +1363,19 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             # Next newer request (seq=3) applies normally
             snap_c = ups.set_policy(True, client_id="client-1", client_seq=3)
+            self.assertTrue(snap_c["applied"])
             self.assertTrue(snap_c["policyEnabled"])
             self.assertTrue(
+                json.loads((state_dir / "config.json").read_text(encoding="utf-8"))[
+                    "upsAutoShutdown"
+                ]
+            )
+
+            # Remounted client instance (client-2) starting at client_seq=1 applies cleanly
+            snap_remount = ups.set_policy(False, client_id="client-2", client_seq=1)
+            self.assertTrue(snap_remount["applied"])
+            self.assertFalse(snap_remount["policyEnabled"])
+            self.assertFalse(
                 json.loads((state_dir / "config.json").read_text(encoding="utf-8"))[
                     "upsAutoShutdown"
                 ]
