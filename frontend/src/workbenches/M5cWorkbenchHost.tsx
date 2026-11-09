@@ -122,36 +122,25 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
       <main className="hg-main">
         {/* Workbench Switcher Strip for M5c Plugins */}
         <nav
-          className="hg-coexistence-bar"
+          className="hg-m5c-switcher-bar"
           aria-label="M5c 插件工作台切换"
           data-testid="m5c-workbench-switcher"
-          style={{ overflowX: 'auto', marginBottom: 18 }}
         >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              flexWrap: 'wrap',
-              width: '100%',
-            }}
-          >
-            {M5C_WORKBENCH_TABS.map((tab) => {
-              const isActive = tab.id === activePluginId;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  className={`hg-btn hg-btn-sm ${isActive ? 'hg-btn-primary' : 'hg-btn-ghost'}`}
-                  onClick={() => onSelectPluginId(tab.id)}
-                  data-testid={`m5c-switch-${tab.id}`}
-                >
-                  <HyperGlassIcon name={tab.icon} size={14} />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          {M5C_WORKBENCH_TABS.map((tab) => {
+            const isActive = tab.id === activePluginId;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                className={`hg-btn hg-btn-sm ${isActive ? 'hg-btn-primary' : 'hg-btn-ghost'}`}
+                onClick={() => onSelectPluginId(tab.id)}
+                data-testid={`m5c-switch-${tab.id}`}
+              >
+                <HyperGlassIcon name={tab.icon} size={14} />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
         {/* Active Workbench View */}

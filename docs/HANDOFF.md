@@ -1,8 +1,8 @@
 # 开发交接
 
-**当前优先事项（2026-11-08）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**、**Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘** 及 **M5b · 监控工作台切片（`adapters/devicemanager/ui/` HyperGlass 重写与共享图表/三语义进度条原语闭环）**。下一项具体工作为推进 **M5c · 存储、容器、同步与备份工作台切片**，并在 M5b/M5c 完成后由后端专项智能体统一开展历史后端代码的 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规量尺与收口。
+**当前优先事项（2026-11-09）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**、**Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘**、**M5b · 监控工作台切片（`adapters/devicemanager/ui/` HyperGlass 重写与共享图表/三语义进度条原语闭环）** 及 **M5c · 存储、容器、同步、下载与备份工作台切片（PR #29，分支 `feat/m5c-workbenches-frontend`）**。下一项具体工作为由后端专项智能体接手 M5c 后端契约落地与存量后端代码 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规量尺收口，随后进入 **M5d · 全端视觉走查、无障碍审计与性能压测**。
 
-更新日期：2026-11-08。
+更新日期：2026-11-09。
 
 ## 当前状态
 
@@ -249,3 +249,43 @@
   - Playwright 真实无头浏览器（桌面 `1440×900` 与移动端 `390×844`）端到端验证：验证 6 卡片 Bento 实时遥测、UPS 正常市电底置与断电倒计时自动顶置（`top-promoted` / `case_b_ups_countdown`）、24 小时凹槽趋势图渲染、SMART 休眠保护横幅、Docker `miot_central` 系统受保护徽标、深浅色主题切换及移动端 `390px` 视口零横向溢出（`scrollWidth === innerWidth === 390`），控制台零报错。
 - **尚未验证的真机条件**：新构建的 `adapters/devicemanager/ui/` HyperGlass 静态资源尚未推送至 RP05 真机进行小米客户端 WebView 实机回归。
 - **下一项具体工作**：推进 **M5c · 存储、容器、同步与备份工作台切片（`dockerctl`、`pcbackup`、`webdav`、`115sync`、`aliyundrivesync`）**。
+
+### M5c 存储、容器、同步、下载与备份工作台切片（2026-11-09）
+
+- **分支 / PR**：`feat/m5c-workbenches-frontend`（PR #29，基于 `feat/m5b-devicemanager-frontend` 堆叠构建，零触碰 M5b 专有源码文件）
+- **改动行为**：
+  - 新增纯逻辑状态机模块 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 与单元测试 [`frontend/src/lib/m5cWorkbenches.test.ts`](../frontend/src/lib/m5cWorkbenches.test.ts)：
+    - `AdaptivePicker` 纯逻辑：第 II 类 3D 滚轮（`computeWheelViewport`：首尾边缘显示 3 项、居中显示 5 项，`stepWheelIndex`）与移动端草稿缓冲状态机（`openMobilePickerDraft` / `updateMobilePickerDraft` / `cancelMobilePickerDraft` / `confirmMobilePickerDraft`，取消回退、确定提交）。
+    - Type B 任务完成型进度条状态机（`resolveTaskProgressPresentation`）：`0%–99%` 传输中保持主色蓝，`100%` 未经服务端校验确认时保持主色蓝并标注 `已传输 100% · 正在确认`，仅当服务端返回 `serverConfirmedCompleted: true`（`completed`）时转为翡翠绿 `已完成`。
+    - `webdav` 任务表单与目录路由状态机（`createInitialWebdavTaskForm` / `setWebdavDirection` / `setWebdavConnection` / `setWebdavDirectoryPath` / `computeWebdavRouteSummary` / `canSaveWebdavTask`）：切换备份方向动态对调摘要中 `NAS (<路径>)` 与 `<连接名> (<路径>)` 的来源/目的地位置且不清空已选路径；切换远程连接立即清空原连接下的远程目录、更新占位提示并在重选前禁用 `[保存任务]`。
+    - `dockerctl` 容器与镜像纯逻辑（`isProtectedDockerContainer` 识别 `miot_central` 受保护系统核心容器、`sortDockerImages` 支持 `最近拉取 / 最早拉取 / 创建时间`、`DOCKER_RESTART_POLICY_OPTIONS` 双行说明选项）。
+    - `pcbackup` 跨端防呆纯逻辑（`PC_BACKUP_STEP_1_TITLE = "1 · 选择这台电脑上的源目录"`、`resolvePcBackupSourceStepMode` 桌面端本机目录选取 vs 移动端显示跨设备提示 `请在要备份的电脑上打开桌面客户端，选择源目录`）。
+    - `qbittorrent` / `motrix` 下载工作台纯逻辑（`filterDownloadTasks` 四态 1-Tap 筛选 `全部 / 下载中 / 已完成 / 已停止`、`stepSpeedLimitValue` 速率限额步进计算）。
+    - `115sync` / `aliyundrivesync` 云盘同步五态状态机（`startVerifyAppId` / `resolveVerifyAppIdFailure` / `resolveVerifyAppIdSuccess` 先验后存机制、`connectCloudSyncAccount` / `getActiveAccountTasks` 按 `accountId` 严格隔离任务、`getCloudLogoutModalPresentation` / `executeCloudLogoutSuccess` 两级退出登录原地互斥切换文案与按钮及 3 类失败恢复动作、`getCloudExceptionPresentation` 三类异常分流）。
+  - 新增共享原语 [`frontend/src/components/AdaptivePicker.tsx`](../frontend/src/components/AdaptivePicker.tsx)（桌面端锚定毛玻璃浮层 + 视口底部智能向上翻转、移动端底部抽屉仅顶部单操作栏 `取消 | 标题 | 确定`，严禁底部重复按钮栏）与 [`frontend/src/components/FolderBrowserModal.tsx`](../frontend/src/components/FolderBrowserModal.tsx)（支持嵌套于父级任务弹窗之上、`Escape` 仅关闭最顶层目录弹窗并将焦点精确归还触发按钮）。
+  - 新增 7 款 M5c 插件的 HyperGlass 工作台组件与统一宿主：
+    - [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx)（`dockerctl`）
+    - [`frontend/src/workbenches/PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx)（`pcbackup`）
+    - [`frontend/src/workbenches/WebdavWorkbench.tsx`](../frontend/src/workbenches/WebdavWorkbench.tsx)（`webdav`）
+    - [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx)（覆盖 `qbittorrent` 与 `motrix`）及 Motrix 双主题 CSS 变量桥接样式表 [`adapters/motrix/xiaomi-theme.css`](../adapters/motrix/xiaomi-theme.css)
+    - [`frontend/src/workbenches/CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx)（覆盖 `115sync` 与 `aliyundrivesync`）
+    - [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 并在 [`frontend/src/App.tsx`](../frontend/src/App.tsx) 中完成挂载闭环（支持从插件卡片打开、顶栏 `[插件工作台]` 入口及 `?workbench=<id>` 直达参数）。
+- **前后端分离与留待后端专项智能体实现的 API 交接清单**：
+  - 本次 M5c 严格聚焦前端工作台与状态机闭环；对于需要较大规模新建或改造的后端接口，前端已采用确定性状态契约与优雅降级占位，请后端专项智能体按以下契约对接：
+    1. **`115sync` 与 `aliyundrivesync` 后端接口改造**（对照上文“M5 云盘退出登录与重新授权”章节）：
+       - **App ID 先验后存接口（建议 `POST /api/app-id/verify`）**：接收候选 `{ appId: string }`，在内存中向对应网盘开放平台发起设备码预校验；仅验证通过后才持久化更新 `app_id` 并清理旧授权会话；若返回 `invalid_app_id`（映射前端 `此 App ID 不可用，请核对后重新输入`）或 `network_error`（映射前端 `暂时无法验证，请重试`），严禁覆盖磁盘已保存的 `savedAppId` 与当前活跃账号会话。
+       - **按云盘账号（`account_id`）隔离任务、断点与缓存（`GET /api/status`、`GET /api/tasks`、`POST /api/tasks`）**：任务、增量清单、目录缓存与断点记录必须绑定网盘提供商返回的稳定 `account_id`；切换或新登录账号 B 时严禁返回账号 A 的任务记录。
+       - **两级退出登录接口（建议 `POST /api/auth/logout`，请求体 `{ wipeLocalData: boolean }`）**：
+         - `wipeLocalData: false`（默认一级退出）：阻止新调度、暂停当前账号排队/运行中任务并持久化断点进度，随后销毁本机登录令牌（保留 `savedAppId`）；若暂停/保存断点失败则返回 `pause_failed`，保留已连接态供前端触发 `[重试]`。
+         - `wipeLocalData: true`（二级清理退出）：停止当前账号全部任务，删除该账号的任务记录、断点、目录缓存与未完成临时分片，保留已同步完成的本地/云端文件与 `savedAppId`，并在响应或状态接口中提供已完成目录汇总 `completedPaths: Array<{ side: "NAS" | "CLOUD", path: string }>`；若部分清理未完成则返回 `cleanup_incomplete`，保留恢复上下文供前端触发 `[继续清理]`。
+       - **状态异常枚举字段**：在 `GET /api/status` 中区分 `app_id_invalid`（`App ID 已失效`）、`auth_expired`（`授权已失效`）与 `network_unreachable`（`暂时无法连接`）。
+    2. **`pcbackup` 本机目录选择桥接与分块确认状态**：
+       - 桌面端本机文件夹选取调用 `POST ./api/select-folder`（返回 `{ path: string }`）；当分块上传达 `100%` 但服务端尚在合并校验时返回 `status: "confirming", serverConfirmedCompleted: false`，校验落盘完成后返回 `status: "completed", serverConfirmedCompleted: true`。
+    3. **`webdav`、`dockerctl`、`qbittorrent`、`motrix` 后端安全基线收口**：
+       - 对照 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 落实路径规范化与挂载根目录白名单校验、`miot_central` 容器后端拒止停删保护、操作错误原因枚举化返回。
+- **运行的验证与结果**：
+  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 类型检查、42 项前端纯逻辑单元测试（6 个测试套件，含新增的 10 项 `m5cWorkbenches.test.ts` 测试）与生产构建全部通过。
+  - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含 `test_frontend_build_gate.py` 产物哈希一致性门禁）全部通过。
+  - Playwright 真实无头浏览器（桌面 `1440×900` 与移动端 `390×844`）端到端验证：逐一验证 `dockerctl`（`miot_central` 受保护禁用启停、第 III 类双行重启策略选择器、第 II 类桌面毛玻璃浮层与移动端 `390×844` 3D 滚轮底部抽屉排序）、`webdav`（新建任务方向切换动态对调来源/目的地、切换远程连接自动清空远程目录并禁用保存、嵌套 `FolderBrowserModal` 按 `Escape` 仅关闭内层目录弹窗且焦点精确归还 `#webdav-select-remote-dir-btn`）、`qbittorrent` / `motrix`（第 I 类分段筛选、`100% · 正在确认` Type B 进度条、`MiB/s` 步进限速器）、`115sync` / `aliyundrivesync`（两级退出弹窗勾选复选框原地互斥替换文案/按钮与已完成路径清单、`#FFFFFF` 纯白静区二维码、次账号 `还没有同步任务` 严格账号隔离、三类异常分流）以及 `pcbackup`（桌面端源目录选择器 vs 移动端 `390×844` 跨设备提示卡片），桌面与移动端 `390px` 视口均零横向溢出（`scrollWidth === innerWidth === 390`），控制台零报错。
+- **尚未验证的真机条件**：M5c 工作台静态产物尚未推送至 RP05 真机部署目录及真实云盘开放平台账户下进行实机联调。
+- **下一项具体工作**：由后端专项智能体按上文交接契约完成 M5c 后端 API 实现与历史后端代码 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规修正。
