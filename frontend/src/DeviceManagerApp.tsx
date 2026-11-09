@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client';
 import {
   acceptChannelResponse,
+  canStartChannelPoll,
+  completeChannelRequest,
   createPollingSequenceTracker,
   deriveDockerContainerModel,
   deriveDockerHeaderLabel,
@@ -11,7 +13,9 @@ import {
   formatBytes,
   formatRateBps,
   formatUptimeZh,
+  invalidateChannelInFlight,
   issueChannelRequest,
+  shouldReportChannelError,
   type DockerContainerItem,
   type HistoryMetricKey,
   type HistoryPoint,
@@ -136,9 +140,46 @@ export interface DeviceManagerMountContext {
   csrf?: string;
   onReturn?: (() => void) | null;
   shadowHost?: HTMLElement | ShadowRoot | null;
+  initialLive?: LiveSnapshotPayload | null;
+  initialDetails?: DetailsSnapshotPayload | null;
 }
 
-function resolveDeviceManagerBasePath(explicitBase?: string): string {
+export interface DeviceManagerRuntimeEnv {
+  basePath: string;
+  sessionToken: string;
+  csrfToken: string;
+  fetchImpl?: typeof fetch;
+  setIntervalImpl?: (handler: () => void, timeoutMs: number) => unknown;
+  clearIntervalImpl?: (id: unknown) => void;
+  documentLike?: {
+    hidden?: boolean;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  } | null;
+  onLiveUpdate: (
+    updater: (prev: LiveSnapshotPayload | null) => LiveSnapshotPayload | null,
+  ) => void;
+  onDetailsUpdate: (details: DetailsSnapshotPayload) => void;
+  onToast: (message: string) => void;
+  onPageHiddenChange?: (hidden: boolean) => void;
+  onMutatingChange?: (mutating: boolean) => void;
+}
+
+export interface DeviceManagerRuntimeController {
+  start: () => void;
+  stop: () => void;
+  fetchLive: (options?: { force?: boolean }) => Promise<void>;
+  fetchDetails: (options?: { force?: boolean }) => Promise<void>;
+  refreshAll: () => Promise<void>;
+  toggleUpsPolicy: (nextEnabled: boolean) => Promise<void>;
+  getState: () => {
+    active: boolean;
+    mutating: boolean;
+    seqTracker: PollingSequenceState;
+  };
+}
+
+export function resolveDeviceManagerBasePath(explicitBase?: string): string {
   const cleanedExplicit = (explicitBase ?? '').trim();
   if (
     cleanedExplicit &&
@@ -169,7 +210,7 @@ function resolveDeviceManagerBasePath(explicitBase?: string): string {
   return '';
 }
 
-function resolveMetaToken(name: string, fallback?: string): string {
+export function resolveMetaToken(name: string, fallback?: string): string {
   const trimmedFallback = (fallback ?? '').trim();
   if (
     trimmedFallback &&
@@ -187,12 +228,277 @@ function resolveMetaToken(name: string, fallback?: string): string {
   return '';
 }
 
-function buildApiUrl(basePath: string, relPath: string): string {
+export function buildApiUrl(basePath: string, relPath: string): string {
   const cleanRel = relPath.replace(/^\/+/, '');
   if (!basePath) {
     return `./${cleanRel}`;
   }
   return `${basePath.replace(/\/+$/, '')}/${cleanRel}`;
+}
+
+/**
+ * Creates the dual-channel polling + UPS policy mutation runtime coordinator.
+ * Enforces:
+ * 1. Per-channel in-flight backpressure on periodic 2s/15s polling so slow responses
+ *    (>2s) are never starved by overlapping request issuance.
+ * 2. Monotonic sequence acceptance so out-of-order responses never overwrite newer state.
+ * 3. In-flight live GET invalidation when POST /api/ups/policy runs so earlier GET
+ *    snapshots cannot overwrite the mutation response.
+ */
+export function createDeviceManagerRuntimeController(
+  env: DeviceManagerRuntimeEnv,
+): DeviceManagerRuntimeController {
+  const fetchFn =
+    env.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : undefined);
+  const setIntervalFn: (handler: () => void, timeoutMs: number) => unknown =
+    env.setIntervalImpl ??
+    (typeof window !== 'undefined' && typeof window.setInterval === 'function'
+      ? (fn, ms) => window.setInterval(fn, ms)
+      : (fn, ms) => setInterval(fn, ms));
+  const clearIntervalFn: (id: unknown) => void =
+    env.clearIntervalImpl ??
+    (typeof window !== 'undefined' && typeof window.clearInterval === 'function'
+      ? (id) => window.clearInterval(id as number)
+      : (id) => clearInterval(id as ReturnType<typeof setInterval>));
+  const doc =
+    env.documentLike !== undefined
+      ? env.documentLike
+      : typeof document !== 'undefined'
+        ? document
+        : null;
+
+  let seqTracker: PollingSequenceState = createPollingSequenceTracker();
+  let active = true;
+  let mutating = false;
+  let liveTimer: unknown = null;
+  let detailsTimer: unknown = null;
+
+  const buildHeaders = (includeCsrf = false): Record<string, string> => {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (env.sessionToken) {
+      headers['X-DeviceManager-Session'] = env.sessionToken;
+    }
+    if (includeCsrf && env.csrfToken) {
+      headers['X-CSRF-Token'] = env.csrfToken;
+    }
+    return headers;
+  };
+
+  const fetchLive = async (options?: { force?: boolean }): Promise<void> => {
+    if (!active || !fetchFn) {
+      return;
+    }
+    if (!options?.force && !canStartChannelPoll(seqTracker, 'live')) {
+      return;
+    }
+    const issued = issueChannelRequest(seqTracker, 'live');
+    seqTracker = issued.nextState;
+    const reqSeq = issued.requestSeq;
+
+    try {
+      const resp = await fetchFn(buildApiUrl(env.basePath, 'api/live'), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: buildHeaders(false),
+      });
+      const body = (await resp.json().catch(() => null)) as
+        | (LiveSnapshotPayload & { error?: string })
+        | null;
+      if (!active) {
+        return;
+      }
+      if (!resp.ok || !body || body.ok === false) {
+        throw new Error(body?.error || `实时采样请求失败 (${resp.status})`);
+      }
+      const check = acceptChannelResponse(seqTracker, 'live', reqSeq);
+      seqTracker = check.nextState;
+      if (!check.accepted) {
+        return;
+      }
+      env.onLiveUpdate(() => body);
+    } catch (err) {
+      if (active && shouldReportChannelError(seqTracker, 'live', reqSeq)) {
+        const msg = err instanceof Error ? err.message : '读取实时状态失败';
+        env.onToast(msg);
+      }
+    } finally {
+      seqTracker = completeChannelRequest(seqTracker, 'live', reqSeq);
+    }
+  };
+
+  const fetchDetails = async (options?: { force?: boolean }): Promise<void> => {
+    if (!active || !fetchFn) {
+      return;
+    }
+    if (!options?.force && !canStartChannelPoll(seqTracker, 'details')) {
+      return;
+    }
+    const issued = issueChannelRequest(seqTracker, 'details');
+    seqTracker = issued.nextState;
+    const reqSeq = issued.requestSeq;
+
+    try {
+      const resp = await fetchFn(buildApiUrl(env.basePath, 'api/details'), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: buildHeaders(false),
+      });
+      const body = (await resp.json().catch(() => null)) as
+        | (DetailsSnapshotPayload & { error?: string })
+        | null;
+      if (!active) {
+        return;
+      }
+      if (!resp.ok || !body || body.ok === false) {
+        throw new Error(body?.error || `详情采样请求失败 (${resp.status})`);
+      }
+      const check = acceptChannelResponse(seqTracker, 'details', reqSeq);
+      seqTracker = check.nextState;
+      if (!check.accepted) {
+        return;
+      }
+      env.onDetailsUpdate(body);
+    } catch (err) {
+      if (active && shouldReportChannelError(seqTracker, 'details', reqSeq)) {
+        const msg = err instanceof Error ? err.message : '读取硬件与容器详情失败';
+        env.onToast(msg);
+      }
+    } finally {
+      seqTracker = completeChannelRequest(seqTracker, 'details', reqSeq);
+    }
+  };
+
+  const refreshAll = async (): Promise<void> => {
+    await Promise.all([fetchLive({ force: true }), fetchDetails({ force: true })]);
+  };
+
+  const toggleUpsPolicy = async (nextEnabled: boolean): Promise<void> => {
+    if (!active || mutating || !fetchFn) {
+      return;
+    }
+    mutating = true;
+    env.onMutatingChange?.(true);
+    // Invalidate any in-flight live GET issued before the policy mutation started
+    seqTracker = invalidateChannelInFlight(seqTracker, 'live');
+
+    try {
+      const resp = await fetchFn(buildApiUrl(env.basePath, 'api/ups/policy'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          ...buildHeaders(true),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      const body = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        ups?: UpsSnapshot;
+        error?: string;
+      } | null;
+      if (!active) {
+        return;
+      }
+      if (!resp.ok || !body?.ok || !body.ups) {
+        throw new Error(body?.error || `设置 UPS 保护策略失败 (${resp.status})`);
+      }
+      // Invalidate any live GET issued while POST was in flight so stale snapshots cannot overwrite
+      seqTracker = invalidateChannelInFlight(seqTracker, 'live');
+      const updatedUps = body.ups;
+      env.onLiveUpdate((prev) =>
+        prev ? { ...prev, ups: updatedUps } : { ok: true, ups: updatedUps },
+      );
+      env.onToast(
+        nextEnabled
+          ? '已开启 UPS 断电 5 分钟自动安全关机保护'
+          : '已关闭 UPS 自动关机保护（已清除倒计时）',
+      );
+      void fetchLive({ force: true });
+    } catch (err) {
+      if (active) {
+        env.onToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
+      }
+    } finally {
+      mutating = false;
+      if (active) {
+        env.onMutatingChange?.(false);
+      }
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (!active) {
+      return;
+    }
+    const hidden = Boolean(doc?.hidden);
+    env.onPageHiddenChange?.(hidden);
+    if (!hidden) {
+      void fetchLive();
+      void fetchDetails();
+    }
+  };
+
+  const clearTimers = () => {
+    if (liveTimer !== null) {
+      clearIntervalFn(liveTimer);
+      liveTimer = null;
+    }
+    if (detailsTimer !== null) {
+      clearIntervalFn(detailsTimer);
+      detailsTimer = null;
+    }
+  };
+
+  const start = () => {
+    clearTimers();
+    active = true;
+    const hidden = Boolean(doc?.hidden);
+    env.onPageHiddenChange?.(hidden);
+    if (!hidden) {
+      void fetchLive();
+      void fetchDetails();
+    }
+    liveTimer = setIntervalFn(() => {
+      if (active && !doc?.hidden) {
+        void fetchLive();
+      }
+    }, 2000);
+    detailsTimer = setIntervalFn(() => {
+      if (active && !doc?.hidden) {
+        void fetchDetails();
+      }
+    }, 15000);
+    doc?.addEventListener?.('visibilitychange', onVisibilityChange);
+  };
+
+  const stop = () => {
+    active = false;
+    clearTimers();
+    doc?.removeEventListener?.('visibilitychange', onVisibilityChange);
+    seqTracker = invalidateChannelInFlight(
+      invalidateChannelInFlight(seqTracker, 'live'),
+      'details',
+    );
+  };
+
+  return {
+    start,
+    stop,
+    fetchLive,
+    fetchDetails,
+    refreshAll,
+    toggleUpsPolicy,
+    getState: () => ({
+      active,
+      mutating,
+      seqTracker,
+    }),
+  };
 }
 
 export const DeviceManagerWorkbench: React.FC<{
@@ -212,8 +518,12 @@ export const DeviceManagerWorkbench: React.FC<{
     [context?.csrf],
   );
 
-  const [live, setLive] = useState<LiveSnapshotPayload | null>(null);
-  const [details, setDetails] = useState<DetailsSnapshotPayload | null>(null);
+  const [live, setLive] = useState<LiveSnapshotPayload | null>(
+    () => context?.initialLive ?? null,
+  );
+  const [details, setDetails] = useState<DetailsSnapshotPayload | null>(
+    () => context?.initialDetails ?? null,
+  );
   const [activeMetric, setActiveMetric] = useState<HistoryMetricKey>('cpuPercent');
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [upsMutating, setUpsMutating] = useState<boolean>(false);
@@ -222,8 +532,7 @@ export const DeviceManagerWorkbench: React.FC<{
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
 
-  // Dual-Channel Monotonic Request Sequence Tracker (SECURITY_ARCHITECTURE.md §3.4)
-  const seqTrackerRef = useRef<PollingSequenceState>(createPollingSequenceTracker());
+  const controllerRef = useRef<DeviceManagerRuntimeController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   // Sync resolved theme to ShadowRoot host element when embedded in Hub Store
@@ -264,163 +573,48 @@ export const DeviceManagerWorkbench: React.FC<{
     };
   }, []);
 
-  const buildHeaders = useCallback(
-    (includeCsrf = false): Record<string, string> => {
-      const headers: Record<string, string> = {
-        Accept: 'application/json',
-      };
-      if (sessionToken) {
-        headers['X-DeviceManager-Session'] = sessionToken;
+  // Dual-Channel Polling Lifecycle (2s /api/live, 15s /api/details) + visibilitychange pause
+  useEffect(() => {
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath,
+      sessionToken,
+      csrfToken,
+      onLiveUpdate: (updater) => setLive(updater),
+      onDetailsUpdate: (nextDetails) => setDetails(nextDetails),
+      onToast: showToast,
+      onPageHiddenChange: setPageHidden,
+      onMutatingChange: setUpsMutating,
+    });
+    controllerRef.current = ctrl;
+    ctrl.start();
+    return () => {
+      ctrl.stop();
+      if (controllerRef.current === ctrl) {
+        controllerRef.current = null;
       }
-      if (includeCsrf && csrfToken) {
-        headers['X-CSRF-Token'] = csrfToken;
-      }
-      return headers;
-    },
-    [csrfToken, sessionToken],
-  );
-
-  const fetchLive = useCallback(async () => {
-    const issued = issueChannelRequest(seqTrackerRef.current, 'live');
-    seqTrackerRef.current = issued.nextState;
-    const reqSeq = issued.requestSeq;
-
-    try {
-      const resp = await fetch(buildApiUrl(basePath, 'api/live'), {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: buildHeaders(false),
-      });
-      const body = (await resp.json().catch(() => null)) as
-        | (LiveSnapshotPayload & { error?: string })
-        | null;
-      if (!resp.ok || !body || body.ok === false) {
-        throw new Error(body?.error || `实时采样请求失败 (${resp.status})`);
-      }
-      const check = acceptChannelResponse(seqTrackerRef.current, 'live', reqSeq);
-      if (!check.accepted) {
-        return;
-      }
-      seqTrackerRef.current = check.nextState;
-      setLive(body);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '读取实时状态失败';
-      showToast(msg);
-    }
-  }, [basePath, buildHeaders, showToast]);
-
-  const fetchDetails = useCallback(async () => {
-    const issued = issueChannelRequest(seqTrackerRef.current, 'details');
-    seqTrackerRef.current = issued.nextState;
-    const reqSeq = issued.requestSeq;
-
-    try {
-      const resp = await fetch(buildApiUrl(basePath, 'api/details'), {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: buildHeaders(false),
-      });
-      const body = (await resp.json().catch(() => null)) as
-        | (DetailsSnapshotPayload & { error?: string })
-        | null;
-      if (!resp.ok || !body || body.ok === false) {
-        throw new Error(body?.error || `详情采样请求失败 (${resp.status})`);
-      }
-      const check = acceptChannelResponse(seqTrackerRef.current, 'details', reqSeq);
-      if (!check.accepted) {
-        return;
-      }
-      seqTrackerRef.current = check.nextState;
-      setDetails(body);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '读取硬件与容器详情失败';
-      showToast(msg);
-    }
-  }, [basePath, buildHeaders, showToast]);
+    };
+  }, [basePath, csrfToken, sessionToken, showToast]);
 
   const handleManualRefresh = useCallback(async () => {
+    if (!controllerRef.current) {
+      return;
+    }
     setRefreshing(true);
     try {
-      await Promise.all([fetchLive(), fetchDetails()]);
+      await controllerRef.current.refreshAll();
     } finally {
       setRefreshing(false);
     }
-  }, [fetchDetails, fetchLive]);
-
-  // Dual-Channel Polling Lifecycle (2s /api/live, 15s /api/details) + visibilitychange pause
-  useEffect(() => {
-    void fetchLive();
-    void fetchDetails();
-
-    const liveTimer = window.setInterval(() => {
-      if (!document.hidden) {
-        void fetchLive();
-      }
-    }, 2000);
-
-    const detailsTimer = window.setInterval(() => {
-      if (!document.hidden) {
-        void fetchDetails();
-      }
-    }, 15000);
-
-    const onVisibilityChange = () => {
-      const hidden = Boolean(document.hidden);
-      setPageHidden(hidden);
-      if (!hidden) {
-        void fetchLive();
-        void fetchDetails();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      window.clearInterval(liveTimer);
-      window.clearInterval(detailsTimer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [fetchDetails, fetchLive]);
+  }, []);
 
   const handleToggleUpsPolicy = useCallback(
     async (nextEnabled: boolean) => {
-      if (upsMutating) {
+      if (!controllerRef.current || upsMutating) {
         return;
       }
-      setUpsMutating(true);
-      try {
-        const resp = await fetch(buildApiUrl(basePath, 'api/ups/policy'), {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers: {
-            ...buildHeaders(true),
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ enabled: nextEnabled }),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          ups?: UpsSnapshot;
-          error?: string;
-        } | null;
-        if (!resp.ok || !body?.ok || !body.ups) {
-          throw new Error(body?.error || `设置 UPS 保护策略失败 (${resp.status})`);
-        }
-        setLive((prev) => (prev ? { ...prev, ups: body.ups } : { ok: true, ups: body.ups }));
-        showToast(
-          nextEnabled
-            ? '已开启 UPS 断电 5 分钟自动安全关机保护'
-            : '已关闭 UPS 自动关机保护（已清除倒计时）',
-        );
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
-      } finally {
-        setUpsMutating(false);
-      }
+      await controllerRef.current.toggleUpsPolicy(nextEnabled);
     },
-    [basePath, buildHeaders, showToast, upsMutating],
+    [upsMutating],
   );
 
   const upsModel = useMemo(() => deriveUpsPanelModel(live?.ups), [live?.ups]);
