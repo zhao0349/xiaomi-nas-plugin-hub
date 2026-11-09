@@ -872,4 +872,135 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.match(htmlPartial, /UPS 状态未完整确认/);
     assert.doesNotMatch(htmlPartial, /市电供电正常/);
   });
+
+  it('reconciles authoritative state via forced GET and unlocks mutating when POST /api/ups/policy times out, and aborts all concurrent forced GETs on stop()', async () => {
+    const stateBox: { live: LiveSnapshotPayload | null } = {
+      live: {
+        ok: true,
+        ups: {
+          available: true,
+          state: 'ADAPTER',
+          health: 'HEALTH',
+          policyEnabled: false,
+          shutdownAfterSec: 300,
+        },
+      },
+    };
+    const toasts: string[] = [];
+    const mutatingTransitions: boolean[] = [];
+    const timeouts = new Map<number, { fn: () => void; ms: number }>();
+    let nextTimeoutId = 1;
+    let postCallCount = 0;
+    let postSignalAborted = false;
+    let reconcileGetResolvers: Array<(payload: LiveSnapshotPayload) => void> = [];
+    const liveAbortSignals: AbortSignal[] = [];
+
+    const controller = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-token-3',
+      csrfToken: 'csrf-token-3',
+      liveTimeoutMs: 5000,
+      policyTimeoutMs: 4000,
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      setTimeoutImpl: (fn, ms) => {
+        const id = nextTimeoutId++;
+        timeouts.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeoutImpl: (id) => {
+        timeouts.delete(id as number);
+      },
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/ups/policy') && init?.method === 'POST') {
+          postCallCount += 1;
+          init.signal?.addEventListener('abort', () => {
+            postSignalAborted = true;
+          });
+          // Simulate hung POST where server already committed policyEnabled=true before response stalled
+          return new Promise<Response>(() => {});
+        }
+        if (url.endsWith('/api/live')) {
+          if (init?.signal) {
+            liveAbortSignals.push(init.signal);
+          }
+          return new Promise<Response>((resolve) => {
+            reconcileGetResolvers.push((payload) => {
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => payload,
+              } as Response);
+            });
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch,
+      onLiveUpdate: (updater) => {
+        stateBox.live = updater(stateBox.live);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (msg) => {
+        toasts.push(msg);
+      },
+      onMutatingChange: (m) => {
+        mutatingTransitions.push(m);
+      },
+    });
+
+    const togglePromise = controller.toggleUpsPolicy(true);
+    assert.equal(controller.getState().mutating, true, 'mutating must be true while POST is in flight');
+    assert.deepEqual(mutatingTransitions, [true]);
+
+    // Concurrent second toggle while mutating is true must be ignored (no duplicate POST)
+    await controller.toggleUpsPolicy(false);
+    assert.equal(postCallCount, 1, 'Second toggle while mutating must not issue another POST');
+
+    // Trigger the 4000ms policy timeout watchdog
+    const policyTimerEntry = [...timeouts.entries()].find(([, v]) => v.ms === 4000);
+    assert.notEqual(policyTimerEntry, undefined, 'POST /api/ups/policy must arm a timeout watchdog');
+    policyTimerEntry?.[1].fn();
+    await togglePromise;
+
+    assert.equal(postSignalAborted, true, 'Hung POST /api/ups/policy must be aborted on timeout');
+    assert.equal(controller.getState().mutating, false, 'mutating lock must be released after timeout');
+    assert.deepEqual(mutatingTransitions, [true, false]);
+    assert.equal(postCallCount, 1, 'POST /api/ups/policy must never be automatically retried');
+    assert.ok(
+      toasts.some((msg) => msg.includes('待确认')),
+      'Timeout must notify user that policy state is being reconciled with server',
+    );
+    assert.equal(
+      reconcileGetResolvers.length,
+      1,
+      'Timeout recovery must automatically trigger forced GET /api/live reconciliation',
+    );
+
+    // Resolve the reconciliation GET with the server-committed policyEnabled=true state
+    reconcileGetResolvers[0]({
+      ok: true,
+      ups: {
+        available: true,
+        state: 'ADAPTER',
+        health: 'HEALTH',
+        policyEnabled: true,
+        shutdownAfterSec: 300,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      stateBox.live?.ups?.policyEnabled,
+      true,
+      'Reconciled GET /api/live must sync UI with server-committed policyEnabled=true',
+    );
+
+    // Issue two concurrent forced live GETs and verify stop() aborts both
+    void controller.fetchLive({ force: true });
+    void controller.fetchLive({ force: true });
+    assert.equal(liveAbortSignals.length, 3);
+    controller.stop();
+    assert.equal(liveAbortSignals[1].aborted, true, 'First concurrent forced GET must be aborted on stop()');
+    assert.equal(liveAbortSignals[2].aborted, true, 'Second concurrent forced GET must be aborted on stop()');
+  });
 });

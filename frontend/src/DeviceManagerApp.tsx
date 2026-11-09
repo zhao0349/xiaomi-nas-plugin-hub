@@ -155,6 +155,7 @@ export interface DeviceManagerRuntimeEnv {
   clearTimeoutImpl?: (id: unknown) => void;
   liveTimeoutMs?: number;
   detailsTimeoutMs?: number;
+  policyTimeoutMs?: number;
   documentLike?: {
     hidden?: boolean;
     addEventListener?: (type: string, listener: () => void) => void;
@@ -285,6 +286,7 @@ export function createDeviceManagerRuntimeController(
       : (id) => clearTimeout(id as ReturnType<typeof setTimeout>));
   const liveTimeoutMs = env.liveTimeoutMs ?? 8000;
   const detailsTimeoutMs = env.detailsTimeoutMs ?? 20000;
+  const policyTimeoutMs = env.policyTimeoutMs ?? 8000;
   const doc =
     env.documentLike !== undefined
       ? env.documentLike
@@ -297,10 +299,11 @@ export function createDeviceManagerRuntimeController(
   let mutating = false;
   let liveTimer: unknown = null;
   let detailsTimer: unknown = null;
-  const inFlightControls: Record<'live' | 'details', InFlightRequestControl | null> = {
-    live: null,
-    details: null,
+  const inFlightControls: Record<'live' | 'details', Map<number, InFlightRequestControl>> = {
+    live: new Map<number, InFlightRequestControl>(),
+    details: new Map<number, InFlightRequestControl>(),
   };
+  let activePolicyControl: InFlightRequestControl | null = null;
 
   const buildHeaders = (includeCsrf = false): Record<string, string> => {
     const headers: Record<string, string> = {
@@ -315,23 +318,38 @@ export function createDeviceManagerRuntimeController(
     return headers;
   };
 
-  const abortChannelInFlight = (channel: 'live' | 'details', expectedAbort = true) => {
-    const current = inFlightControls[channel];
-    if (!current) {
-      return;
-    }
-    current.expectedAbort = expectedAbort;
-    if (current.timeoutId !== null) {
-      clearTimeoutFn(current.timeoutId);
-      current.timeoutId = null;
+  const abortSingleControl = (control: InFlightRequestControl, expectedAbort: boolean) => {
+    control.expectedAbort = expectedAbort;
+    if (control.timeoutId !== null) {
+      clearTimeoutFn(control.timeoutId);
+      control.timeoutId = null;
     }
     try {
-      current.controller?.abort();
+      control.controller?.abort();
     } catch {
       // Ignore abort errors
     }
-    current.cancelWait?.(new Error(expectedAbort ? 'Request cancelled' : 'Request timed out'));
-    inFlightControls[channel] = null;
+    control.cancelWait?.(new Error(expectedAbort ? 'Request cancelled' : 'Request timed out'));
+  };
+
+  const abortChannelInFlight = (channel: 'live' | 'details', expectedAbort = true) => {
+    const controls = inFlightControls[channel];
+    if (controls.size === 0) {
+      return;
+    }
+    for (const control of controls.values()) {
+      abortSingleControl(control, expectedAbort);
+    }
+    controls.clear();
+  };
+
+  const abortPolicyInFlight = (expectedAbort = true) => {
+    if (!activePolicyControl) {
+      return;
+    }
+    const current = activePolicyControl;
+    activePolicyControl = null;
+    abortSingleControl(current, expectedAbort);
   };
 
   const runChannelGet = async <T extends { ok?: boolean; error?: string }>(
@@ -365,7 +383,7 @@ export function createDeviceManagerRuntimeController(
       expectedAbort: false,
       cancelWait: null,
     };
-    inFlightControls[channel] = control;
+    inFlightControls[channel].set(reqSeq, control);
 
     try {
       const result = await new Promise<{ status: number; ok: boolean; body: T | null }>(
@@ -425,9 +443,7 @@ export function createDeviceManagerRuntimeController(
         clearTimeoutFn(control.timeoutId);
         control.timeoutId = null;
       }
-      if (inFlightControls[channel]?.reqSeq === reqSeq) {
-        inFlightControls[channel] = null;
-      }
+      inFlightControls[channel].delete(reqSeq);
       seqTracker = completeChannelRequest(seqTracker, channel, reqSeq);
     }
   };
@@ -468,32 +484,72 @@ export function createDeviceManagerRuntimeController(
     abortChannelInFlight('live', true);
     seqTracker = invalidateChannelInFlight(seqTracker, 'live');
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const policyControl: InFlightRequestControl = {
+      reqSeq: 0,
+      controller,
+      timeoutId: null,
+      expectedAbort: false,
+      cancelWait: null,
+    };
+    activePolicyControl = policyControl;
+
     try {
-      const resp = await fetchFn(buildApiUrl(env.basePath, 'api/ups/policy'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: {
-          ...buildHeaders(true),
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ enabled: nextEnabled }),
+      const result = await new Promise<{
+        status: number;
+        ok: boolean;
+        body: {
+          ok?: boolean;
+          ups?: UpsSnapshot;
+          error?: string;
+        } | null;
+      }>((resolve, reject) => {
+        policyControl.cancelWait = reject;
+        policyControl.timeoutId = setTimeoutFn(() => {
+          if (policyControl.timeoutId !== null) {
+            clearTimeoutFn(policyControl.timeoutId);
+            policyControl.timeoutId = null;
+          }
+          try {
+            controller?.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          reject(new Error('UPS 策略提交结果待确认，正在同步服务端状态…'));
+        }, policyTimeoutMs);
+
+        fetchFn(buildApiUrl(env.basePath, 'api/ups/policy'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            ...buildHeaders(true),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ enabled: nextEnabled }),
+          signal: controller?.signal,
+        })
+          .then(async (resp) => {
+            const body = (await resp.json().catch(() => null)) as {
+              ok?: boolean;
+              ups?: UpsSnapshot;
+              error?: string;
+            } | null;
+            resolve({ status: resp.status, ok: resp.ok, body });
+          })
+          .catch(reject);
       });
-      const body = (await resp.json().catch(() => null)) as {
-        ok?: boolean;
-        ups?: UpsSnapshot;
-        error?: string;
-      } | null;
-      if (!active) {
+
+      if (!active || policyControl.expectedAbort) {
         return;
       }
-      if (!resp.ok || !body?.ok || !body.ups) {
-        throw new Error(body?.error || `设置 UPS 保护策略失败 (${resp.status})`);
+      if (!result.ok || !result.body?.ok || !result.body.ups) {
+        throw new Error(result.body?.error || `设置 UPS 保护策略失败 (${result.status})`);
       }
       // Abort and invalidate any live GET issued while POST was in flight so stale snapshots cannot overwrite
       abortChannelInFlight('live', true);
       seqTracker = invalidateChannelInFlight(seqTracker, 'live');
-      const updatedUps = body.ups;
+      const updatedUps = result.body.ups;
       env.onLiveUpdate((prev) =>
         prev ? { ...prev, ups: updatedUps } : { ok: true, ups: updatedUps },
       );
@@ -504,10 +560,21 @@ export function createDeviceManagerRuntimeController(
       );
       void fetchLive({ force: true });
     } catch (err) {
-      if (active) {
+      abortChannelInFlight('live', true);
+      seqTracker = invalidateChannelInFlight(seqTracker, 'live');
+      if (active && !policyControl.expectedAbort) {
         env.onToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
+        // Reconcile authoritative state from server without re-POSTing
+        void fetchLive({ force: true });
       }
     } finally {
+      if (policyControl.timeoutId !== null) {
+        clearTimeoutFn(policyControl.timeoutId);
+        policyControl.timeoutId = null;
+      }
+      if (activePolicyControl === policyControl) {
+        activePolicyControl = null;
+      }
       mutating = false;
       if (active) {
         env.onMutatingChange?.(false);
@@ -566,6 +633,7 @@ export function createDeviceManagerRuntimeController(
     doc?.removeEventListener?.('visibilitychange', onVisibilityChange);
     abortChannelInFlight('live', true);
     abortChannelInFlight('details', true);
+    abortPolicyInFlight(true);
     seqTracker = invalidateChannelInFlight(
       invalidateChannelInFlight(seqTracker, 'live'),
       'details',

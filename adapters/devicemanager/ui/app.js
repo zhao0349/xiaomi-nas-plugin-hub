@@ -19,6 +19,7 @@
   var DETAILS_POLL_MS = 15000;
   var LIVE_TIMEOUT_MS = context.liveTimeoutMs || 8000;
   var DETAILS_TIMEOUT_MS = context.detailsTimeoutMs || 20000;
+  var POLICY_TIMEOUT_MS = context.policyTimeoutMs || 8000;
   var HISTORY_MAX_GAP_MS = 180000;
   var liveTimer = null;
   var detailsTimer = null;
@@ -26,11 +27,15 @@
   var liveAcceptedSeq = 0;
   var liveInFlightSeq = null;
   var liveInvalidatedSeq = 0;
-  var liveInFlightControl = null;
+  var liveInFlightControls = [];
   var detailsIssuedSeq = 0;
   var detailsAcceptedSeq = 0;
   var detailsInFlightSeq = null;
-  var detailsInFlightControl = null;
+  var detailsInFlightControls = [];
+  var upsMutating = false;
+  var upsMutationSeq = 0;
+  var lastRenderedUpsPolicy = false;
+  var upsPostControl = null;
 
   function scheduleTimeout(fn, ms) {
     if (window && typeof window.setTimeout === "function") {
@@ -295,9 +300,11 @@
   }
 
   function renderUps(ups) {
+    lastRenderedUpsPolicy = Boolean(ups.policyEnabled);
     var toggle = $("upsPolicyToggle");
     if (toggle) {
       toggle.checked = Boolean(ups.policyEnabled);
+      toggle.disabled = Boolean(upsMutating);
     }
     $("upsPolicyState").textContent = ups.policyEnabled
       ? "已启用（连续 UPS 供电 300 秒关机）"
@@ -628,32 +635,47 @@
       .join("");
   }
 
-  function abortLiveInFlight(expectedAbort) {
-    if (!liveInFlightControl) return;
-    liveInFlightControl.expectedAbort = Boolean(expectedAbort);
-    cancelTimeout(liveInFlightControl.timeoutId);
-    liveInFlightControl.timeoutId = null;
+  function abortSingleControl(control, expectedAbort) {
+    if (!control) return;
+    control.expectedAbort = Boolean(expectedAbort);
+    cancelTimeout(control.timeoutId);
+    control.timeoutId = null;
     try {
-      if (liveInFlightControl.controller) liveInFlightControl.controller.abort();
+      if (control.controller) control.controller.abort();
     } catch (_e) {}
-    if (liveInFlightControl.cancelWait) {
-      liveInFlightControl.cancelWait(new Error(expectedAbort ? "cancelled" : "timeout"));
+    if (control.cancelWait) {
+      control.cancelWait(new Error(expectedAbort ? "cancelled" : "timeout"));
     }
-    liveInFlightControl = null;
+  }
+
+  function removeControlFromList(list, control) {
+    var idx = list.indexOf(control);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    }
+  }
+
+  function abortLiveInFlight(expectedAbort) {
+    var list = liveInFlightControls.slice();
+    liveInFlightControls = [];
+    for (var i = 0; i < list.length; i++) {
+      abortSingleControl(list[i], expectedAbort);
+    }
   }
 
   function abortDetailsInFlight(expectedAbort) {
-    if (!detailsInFlightControl) return;
-    detailsInFlightControl.expectedAbort = Boolean(expectedAbort);
-    cancelTimeout(detailsInFlightControl.timeoutId);
-    detailsInFlightControl.timeoutId = null;
-    try {
-      if (detailsInFlightControl.controller) detailsInFlightControl.controller.abort();
-    } catch (_e) {}
-    if (detailsInFlightControl.cancelWait) {
-      detailsInFlightControl.cancelWait(new Error(expectedAbort ? "cancelled" : "timeout"));
+    var list = detailsInFlightControls.slice();
+    detailsInFlightControls = [];
+    for (var i = 0; i < list.length; i++) {
+      abortSingleControl(list[i], expectedAbort);
     }
-    detailsInFlightControl = null;
+  }
+
+  function abortUpsPostInFlight(expectedAbort) {
+    if (!upsPostControl) return;
+    var current = upsPostControl;
+    upsPostControl = null;
+    abortSingleControl(current, expectedAbort);
   }
 
   function fetchLive(force) {
@@ -668,7 +690,7 @@
       expectedAbort: false,
       cancelWait: null,
     };
-    liveInFlightControl = control;
+    liveInFlightControls.push(control);
 
     return new Promise(function (resolve, reject) {
       control.cancelWait = reject;
@@ -699,7 +721,7 @@
       .then(function (result) {
         cancelTimeout(control.timeoutId);
         control.timeoutId = null;
-        if (liveInFlightControl === control) liveInFlightControl = null;
+        removeControlFromList(liveInFlightControls, control);
         if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
         if (!active || control.expectedAbort || reqSeq <= liveAcceptedSeq || reqSeq <= liveInvalidatedSeq) {
           return;
@@ -717,7 +739,7 @@
       .catch(function () {
         cancelTimeout(control.timeoutId);
         control.timeoutId = null;
-        if (liveInFlightControl === control) liveInFlightControl = null;
+        removeControlFromList(liveInFlightControls, control);
         if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
         if (!active || control.expectedAbort || reqSeq !== liveIssuedSeq || reqSeq <= liveInvalidatedSeq) {
           return;
@@ -738,7 +760,7 @@
       expectedAbort: false,
       cancelWait: null,
     };
-    detailsInFlightControl = control;
+    detailsInFlightControls.push(control);
 
     return new Promise(function (resolve, reject) {
       control.cancelWait = reject;
@@ -769,7 +791,7 @@
       .then(function (result) {
         cancelTimeout(control.timeoutId);
         control.timeoutId = null;
-        if (detailsInFlightControl === control) detailsInFlightControl = null;
+        removeControlFromList(detailsInFlightControls, control);
         if (detailsInFlightSeq === reqSeq) detailsInFlightSeq = null;
         if (!active || control.expectedAbort || reqSeq <= detailsAcceptedSeq) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
@@ -784,36 +806,84 @@
       .catch(function () {
         cancelTimeout(control.timeoutId);
         control.timeoutId = null;
-        if (detailsInFlightControl === control) detailsInFlightControl = null;
+        removeControlFromList(detailsInFlightControls, control);
         if (detailsInFlightSeq === reqSeq) detailsInFlightSeq = null;
       });
   }
 
   function toggleUpsPolicy(enabled) {
+    var toggle = $("upsPolicyToggle");
+    if (!active) return Promise.resolve();
+    if (upsMutating) {
+      if (toggle) {
+        toggle.checked = lastRenderedUpsPolicy;
+      }
+      return Promise.resolve();
+    }
+    upsMutating = true;
+    var mutationSeq = ++upsMutationSeq;
+    if (toggle) {
+      toggle.disabled = true;
+    }
+
     abortLiveInFlight(true);
     liveInvalidatedSeq = liveIssuedSeq;
     liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
     liveInFlightSeq = null;
-    fetch(resolveApiUrl("ups/policy"), {
-      method: "POST",
-      headers: Object.assign(authHeaders(true), {
-        "Content-Type": "application/json",
-      }),
-      body: JSON.stringify({ enabled: Boolean(enabled) }),
-      credentials: "same-origin",
+
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var control = {
+      reqSeq: mutationSeq,
+      controller: controller,
+      timeoutId: null,
+      expectedAbort: false,
+      timedOut: false,
+      cancelWait: null,
+    };
+    upsPostControl = control;
+
+    return new Promise(function (resolve, reject) {
+      control.cancelWait = reject;
+      control.timeoutId = scheduleTimeout(function () {
+        control.timeoutId = null;
+        control.timedOut = true;
+        try {
+          if (controller) controller.abort();
+        } catch (_e) {}
+        reject(new Error("UPS 策略提交结果待确认，正在同步服务端状态…"));
+      }, POLICY_TIMEOUT_MS);
+
+      var fetchOpts = {
+        method: "POST",
+        headers: Object.assign(authHeaders(true), {
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+        credentials: "same-origin",
+      };
+      if (controller) fetchOpts.signal = controller.signal;
+
+      fetch(resolveApiUrl("ups/policy"), fetchOpts)
+        .then(function (res) {
+          return res.json().then(function (body) {
+            resolve({ status: res.status, body: body });
+          });
+        })
+        .catch(reject);
     })
-      .then(function (res) {
-        return res.json().then(function (body) {
-          return { status: res.status, body: body };
-        });
-      })
       .then(function (result) {
-        if (!active) return;
+        cancelTimeout(control.timeoutId);
+        control.timeoutId = null;
+        if (upsPostControl === control) upsPostControl = null;
+        upsMutating = false;
+        if (toggle) toggle.disabled = false;
+        if (!active || control.expectedAbort || mutationSeq !== upsMutationSeq) return;
         if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
           abortLiveInFlight(true);
           liveInvalidatedSeq = liveIssuedSeq;
           liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
           liveInFlightSeq = null;
+          showError("");
           renderUps(result.body.ups);
           fetchLive(true);
         } else {
@@ -821,9 +891,23 @@
           fetchLive(true);
         }
       })
-      .catch(function () {
-        if (!active) return;
-        showError("无法提交 UPS 策略更改");
+      .catch(function (err) {
+        cancelTimeout(control.timeoutId);
+        control.timeoutId = null;
+        if (upsPostControl === control) upsPostControl = null;
+        upsMutating = false;
+        if (toggle) toggle.disabled = false;
+        if (!active || control.expectedAbort || mutationSeq !== upsMutationSeq) return;
+        abortLiveInFlight(true);
+        liveInvalidatedSeq = liveIssuedSeq;
+        liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
+        liveInFlightSeq = null;
+        showError(
+          control.timedOut && err && err.message
+            ? err.message
+            : "UPS 策略提交结果待确认，正在同步服务端状态…"
+        );
+        fetchLive(true);
       });
   }
 
@@ -894,6 +978,7 @@
     stopPolling();
     abortLiveInFlight(true);
     abortDetailsInFlight(true);
+    abortUpsPostInFlight(true);
     document.removeEventListener('visibilitychange', onVisibilityChange);
   };
   }
