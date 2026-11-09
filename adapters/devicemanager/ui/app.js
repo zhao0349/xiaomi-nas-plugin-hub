@@ -3,12 +3,19 @@
 
   function mount(root, context) {
   context = context || {};
+  if (typeof globalThis.__HyperGlassDeviceManagerMount === "function") {
+    return globalThis.__HyperGlassDeviceManagerMount(root, context);
+  }
   var active = true;
 
   var LIVE_POLL_MS = 2000;
   var DETAILS_POLL_MS = 15000;
   var liveTimer = null;
   var detailsTimer = null;
+  var liveIssuedSeq = 0;
+  var liveAcceptedSeq = 0;
+  var detailsIssuedSeq = 0;
+  var detailsAcceptedSeq = 0;
   var currentHistoryMetric = "cpuPercent";
   var latestHistoryPoints = [];
 
@@ -497,6 +504,7 @@
   }
 
   function fetchLive() {
+    var reqSeq = ++liveIssuedSeq;
     return fetch(resolveApiUrl("live"), {
       method: "GET",
       headers: authHeaders(false),
@@ -509,11 +517,12 @@
         });
       })
       .then(function (result) {
-        if (!active) return;
+        if (!active || reqSeq < liveIssuedSeq || reqSeq <= liveAcceptedSeq) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
           showError((result.body && result.body.error) || "实时状态读取失败");
           return;
         }
+        liveAcceptedSeq = reqSeq;
         showError("");
         renderLive(result.body);
       })
@@ -524,6 +533,7 @@
   }
 
   function fetchDetails() {
+    var reqSeq = ++detailsIssuedSeq;
     return fetch(resolveApiUrl("details"), {
       method: "GET",
       headers: authHeaders(false),
@@ -536,10 +546,11 @@
         });
       })
       .then(function (result) {
-        if (!active) return;
+        if (!active || reqSeq < detailsIssuedSeq || reqSeq <= detailsAcceptedSeq) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
           return;
         }
+        detailsAcceptedSeq = reqSeq;
         renderDrives(result.body.drives);
         renderDocker(result.body.docker);
         latestHistoryPoints = (result.body.history && result.body.history.points) || [];

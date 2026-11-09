@@ -1,6 +1,6 @@
 # 开发交接
 
-**当前优先事项（2026-11-08）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片** 及 **Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘**。下一项具体工作为按安全基线开展存量模块合规量尺（Gap List）与推进 **M5b · 监控工作台切片（`devicemanager` UI 重写与图表/安全抽屉闭环）**。
+**当前优先事项（2026-11-08）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**、**Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘** 及 **M5b · 监控工作台切片（`adapters/devicemanager/ui/` HyperGlass 重写与共享图表/三语义进度条原语闭环）**。下一项具体工作为推进 **M5c · 存储、容器、同步与备份工作台切片**，并在 M5b/M5c 完成后由后端专项智能体统一开展历史后端代码的 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规量尺与收口。
 
 更新日期：2026-11-08。
 
@@ -226,3 +226,26 @@
   - `python3 -X utf8 -m unittest discover -s tests -v` 全量单元与集成测试通过。
 - **尚未验证的真机条件**：本批次为纯架构规范文档落盘（第一步“锁定尺子”），各存量模块的实际合规差距（Gap List）与固件 `DEV_TYPE` 等标记为 `[EVIDENCE_PENDING]` 的底层证据将在第二步“全面量尺”及实机阶段逐项核验。
 - **下一项具体工作**：按 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) §4.2 开展存量模块安全合规量尺（Gap List）并推进 **M5b · 监控工作台切片**。
+
+### M5b 监控工作台切片与共享图表/进度条原语闭环（2026-11-08）
+
+- **分支 / PR**：`feat/m5b-devicemanager-frontend`（PR #27）
+- **改动行为**：
+  - 新增纯逻辑与状态派生模块 [`frontend/src/lib/deviceManagerState.ts`](../frontend/src/lib/deviceManagerState.ts) 及单元测试 [`frontend/src/lib/deviceManagerState.test.ts`](../frontend/src/lib/deviceManagerState.test.ts)：
+    - 双通道单调递增请求序号追踪器（`createPollingSequenceTracker` / `issueChannelRequest` / `acceptChannelResponse`），严格按通道请求序号丢弃乱序旧响应，不依赖 `sampledAtMs` 墙钟比较（消除 NTP/手动时钟回拨导致前端界面冻结风险，符合 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) §3.4）。
+    - 三语义进度条状态模型（`deriveProgressBarModel`）：覆盖容量/负载型（`< 75%` 常规、`75%–89%` 琥珀预警、`>= 90%` 绯红告警 + 文字标签）、任务完成度型（`0%–99%` 主色蓝、`100%` 未经服务端确认保持主色蓝并标注 `已传输 100% · 正在确认`、仅服务端确认 `completed` 转翡翠绿 `已完成`）与 UPS 关机倒计时型（按 `elapsedSec / shutdownAfterSec` 从左向右填充，始终采用高显著度红橙渐变并显示 `预计 MM 分 SS 秒 后安全关机` 与 `已等待 MM 分 SS 秒 / 阈值 05 分 00 秒`）。
+    - UPS 三维正交状态模型（`deriveUpsPanelModel`）：解耦供电来源（`ADAPTER | UPS`）、硬件健康（`HEALTH | UNHEALTH`）与保护策略开关（`policyEnabled`），在 `state === "UPS"` 或 `health === "UNHEALTH"` 时自动将 UPS 面板动态顶置（Top-Promotion）至 6 卡片概览区上方，并明确说明关闭策略开关后立即清除倒计时且后续断电不再自动关机。
+    - 分区缓存新鲜度时间戳、SMART `standby: true` 磁盘休眠保护提示（`休眠中 · 本次未读取 SMART（未唤醒磁盘）`）、`miot_central` 系统核心容器受保护徽标与 24 小时交互趋势图几何计算及跨轮询锁定采样点对账（`deriveChartGeometry` / `reconcileSelectedPoint`）。
+  - 新增共享原语 [`frontend/src/components/ProgressBar.tsx`](../frontend/src/components/ProgressBar.tsx)、[`frontend/src/components/InteractiveChart.tsx`](../frontend/src/components/InteractiveChart.tsx)（外层毛玻璃卡片 + 内层 `--surface-recessed` 高对比度凹槽画布、支持鼠标悬停十字准星与移动端点击锁定采样点、`touch-action: pan-y` 保留纵向滚动、轮询刷新不重置选中点），并在 [`frontend/src/components/HyperGlassIcon.tsx`](../frontend/src/components/HyperGlassIcon.tsx) 中补齐硬件与遥测自绘双色调 SVG 图标。
+  - 新增 [`frontend/src/DeviceManagerApp.tsx`](../frontend/src/DeviceManagerApp.tsx) 与独立入口 [`frontend/src/devicemanager-main.tsx`](../frontend/src/devicemanager-main.tsx)，更新 [`vite.config.mts`](../vite.config.mts)、[`adapters/devicemanager/ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`app.js`](../adapters/devicemanager/ui/app.js)、[`standalone.js`](../adapters/devicemanager/ui/standalone.js)、[`theme-init.js`](../adapters/devicemanager/ui/theme-init.js)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`assets/devicemanager.js`](../adapters/devicemanager/ui/assets/devicemanager.js)）与 [`tests/test_frontend_build_gate.py`](../tests/test_frontend_build_gate.py)，使 `npm run build` 同时生成 `hub/web/` 与 `adapters/devicemanager/ui/` 两个完全独立的静态资源闭包，同时支持独立路由（`/plugin/<uid>/devicemanager/`）与插件中心 `#managedPluginView` Shadow DOM 挂载及清理。
+- **前后端分离与后端交接说明**：
+  - **M5b 后端契约核对**：现有 [`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py) 的 `GET /api/live`、`GET /api/details`、`POST /api/ups/policy` 与嵌套静态资源解析（`_resolve_static` 支持 `ui/assets/devicemanager.js`、`ui/theme-init.js`、`ui/styles.css`）已完整满足 M5b 前端全部数据与安全头（`script-src 'self'; style-src 'self'`）需求，无需大规模后端改造。
+  - **留待后端专项智能体跟进的事项**（按计划在 M5b、M5c 前端完成后统一处理）：
+    1. 历史代码安全基线合规修正：对照 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 对 M5a 及更早阶段遗留的后端/脚本模块开展系统性量尺与修正。
+    2. M5c 各业务插件后端配合项：`115sync` / `aliyundrivesync` 的按云盘账号隔离任务/断点及两级退出登录 API（见上文“M5 云盘退出登录与重新授权”章节）、`dockerctl` 预设应用目录与容器操作错误原因枚举、`webdav` 与 `pcbackup` 路径/操作意图白名单校验。
+- **运行的验证与结果**：
+  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 类型检查、24 项前端纯逻辑单元测试（5 个测试套件）与双端静态闭包生产构建全部通过。
+  - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含扩展后的 `test_frontend_build_gate.py`、`test_devicemanager_monitoring.py`、`test_native_entry.py` 及 `tests/device_manager_view.cjs`）全部通过。
+  - Playwright 真实无头浏览器（桌面 `1440×900` 与移动端 `390×844`）端到端验证：验证 6 卡片 Bento 实时遥测、UPS 正常市电底置与断电倒计时自动顶置（`top-promoted` / `case_b_ups_countdown`）、24 小时凹槽趋势图渲染、SMART 休眠保护横幅、Docker `miot_central` 系统受保护徽标、深浅色主题切换及移动端 `390px` 视口零横向溢出（`scrollWidth === innerWidth === 390`），控制台零报错。
+- **尚未验证的真机条件**：新构建的 `adapters/devicemanager/ui/` HyperGlass 静态资源尚未推送至 RP05 真机进行小米客户端 WebView 实机回归。
+- **下一项具体工作**：推进 **M5c · 存储、容器、同步与备份工作台切片（`dockerctl`、`pcbackup`、`webdav`、`115sync`、`aliyundrivesync`）**。

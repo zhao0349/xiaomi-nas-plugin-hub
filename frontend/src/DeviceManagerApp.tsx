@@ -1,0 +1,1166 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import {
+  acceptChannelResponse,
+  createPollingSequenceTracker,
+  deriveDockerContainerModel,
+  deriveDockerHeaderLabel,
+  deriveDrivesHeaderLabel,
+  deriveSmartDriveModel,
+  deriveUpsPanelModel,
+  formatBytes,
+  formatRateBps,
+  formatUptimeZh,
+  issueChannelRequest,
+  type DockerContainerItem,
+  type HistoryMetricKey,
+  type HistoryPoint,
+  type PollingSequenceState,
+  type SmartDriveItem,
+  type UpsSnapshot,
+} from './lib/deviceManagerState';
+import { HyperGlassIcon } from './components/HyperGlassIcon';
+import { InteractiveChart } from './components/InteractiveChart';
+import { ProgressBar } from './components/ProgressBar';
+import { ThemeProvider, ThemeSwitch, useTheme } from './components/ThemeProvider';
+
+export interface LiveSnapshotPayload {
+  ok?: boolean;
+  sampledAtMs?: number;
+  updatedAt?: string;
+  hostname?: string;
+  platform?: string;
+  kernel?: string;
+  uptimeSec?: number | null;
+  cpu?: {
+    percent: number | null;
+    source?: string;
+    cores?: number;
+    load?: {
+      load1: number;
+      load5: number;
+      load15: number;
+    } | null;
+  };
+  memory?: {
+    available?: boolean;
+    percent: number | null;
+    totalBytes: number | null;
+    usedBytes: number | null;
+    availBytes?: number | null;
+    cachedBytes?: number | null;
+    swapTotalBytes?: number | null;
+    swapUsedBytes?: number | null;
+    swapPercent?: number | null;
+  };
+  storage?: {
+    mount?: string;
+    percent: number | null;
+    totalBytes: number | null;
+    usedBytes: number | null;
+    freeBytes: number | null;
+    source?: string;
+  };
+  network?: {
+    interfaces?: string[];
+    rxBps: number | null;
+    txBps: number | null;
+    unit?: string;
+    source?: string;
+  };
+  diskIo?: {
+    devices?: string[];
+    readBps: number | null;
+    writeBps: number | null;
+    unit?: string;
+    source?: string;
+  };
+  sensors?: {
+    temperatures?: Array<{
+      id: string;
+      label: string;
+      celsius: number;
+      source?: string;
+    }>;
+    fans?: Array<{
+      id: string;
+      label: string;
+      rpm: number;
+      source?: string;
+    }>;
+    summary?: {
+      maxCelsius: number | null;
+      avgCelsius: number | null;
+      tempCount?: number;
+      fanCount?: number;
+    };
+  };
+  ups?: UpsSnapshot;
+}
+
+export interface DetailsSnapshotPayload {
+  ok?: boolean;
+  sampledAtMs?: number;
+  drives?: {
+    available: boolean;
+    cachedAtMs: number | null;
+    ttlSec: number;
+    standbyProtected?: boolean;
+    items: SmartDriveItem[];
+  };
+  docker?: {
+    available: boolean;
+    cachedAtMs: number | null;
+    statsTtlSec: number;
+    serviceActive: boolean;
+    version: string | null;
+    error: string | null;
+    counts?: {
+      total: number;
+      running: number;
+      exited: number;
+      other: number;
+    };
+    containers: DockerContainerItem[];
+  };
+  history?: {
+    intervalSec: number;
+    maxPoints: number;
+    points: HistoryPoint[];
+  };
+}
+
+export interface DeviceManagerMountContext {
+  basePath?: string;
+  session?: string;
+  csrf?: string;
+  onReturn?: (() => void) | null;
+  shadowHost?: HTMLElement | ShadowRoot | null;
+}
+
+function resolveDeviceManagerBasePath(explicitBase?: string): string {
+  const cleanedExplicit = (explicitBase ?? '').trim();
+  if (
+    cleanedExplicit &&
+    cleanedExplicit !== '__COMMUNITY_BASE_PATH__' &&
+    !cleanedExplicit.startsWith('__')
+  ) {
+    return cleanedExplicit.replace(/\/+$/, '');
+  }
+  if (typeof document !== 'undefined') {
+    const metaVal =
+      document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ??
+      '';
+    if (metaVal && metaVal !== '__COMMUNITY_BASE_PATH__' && !metaVal.startsWith('__')) {
+      return metaVal.replace(/\/+$/, '');
+    }
+  }
+  if (typeof window !== 'undefined') {
+    const pathname = (window.location.pathname || '').replace(/^\/[A-Za-z]:(?=\/)/, '');
+    const appSubRoute = pathname.match(/^(\/plugin\/[^/]+\/pluginhub\/apps\/[^/]+)/);
+    if (appSubRoute) {
+      return appSubRoute[1];
+    }
+    const directRoute = pathname.match(/^(\/plugin\/[^/]+\/[^/]+)/);
+    if (directRoute) {
+      return directRoute[1];
+    }
+  }
+  return '';
+}
+
+function resolveMetaToken(name: string, fallback?: string): string {
+  const trimmedFallback = (fallback ?? '').trim();
+  if (
+    trimmedFallback &&
+    trimmedFallback !== '__CSRF_TOKEN__' &&
+    trimmedFallback !== '__SESSION_TOKEN__'
+  ) {
+    return trimmedFallback;
+  }
+  if (typeof document !== 'undefined') {
+    const val = document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content?.trim() ?? '';
+    if (val && val !== '__CSRF_TOKEN__' && val !== '__SESSION_TOKEN__') {
+      return val;
+    }
+  }
+  return '';
+}
+
+function buildApiUrl(basePath: string, relPath: string): string {
+  const cleanRel = relPath.replace(/^\/+/, '');
+  if (!basePath) {
+    return `./${cleanRel}`;
+  }
+  return `${basePath.replace(/\/+$/, '')}/${cleanRel}`;
+}
+
+export const DeviceManagerWorkbench: React.FC<{
+  context?: DeviceManagerMountContext;
+}> = ({ context }) => {
+  const { resolvedTheme } = useTheme();
+  const basePath = useMemo(
+    () => resolveDeviceManagerBasePath(context?.basePath),
+    [context?.basePath],
+  );
+  const sessionToken = useMemo(
+    () => resolveMetaToken('session-token', context?.session),
+    [context?.session],
+  );
+  const csrfToken = useMemo(
+    () => resolveMetaToken('csrf-token', context?.csrf),
+    [context?.csrf],
+  );
+
+  const [live, setLive] = useState<LiveSnapshotPayload | null>(null);
+  const [details, setDetails] = useState<DetailsSnapshotPayload | null>(null);
+  const [activeMetric, setActiveMetric] = useState<HistoryMetricKey>('cpuPercent');
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [upsMutating, setUpsMutating] = useState<boolean>(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [pageHidden, setPageHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? Boolean(document.hidden) : false,
+  );
+
+  // Dual-Channel Monotonic Request Sequence Tracker (SECURITY_ARCHITECTURE.md §3.4)
+  const seqTrackerRef = useRef<PollingSequenceState>(createPollingSequenceTracker());
+  const toastTimerRef = useRef<number | null>(null);
+
+  // Sync resolved theme to ShadowRoot host element when embedded in Hub Store
+  useEffect(() => {
+    const shadowTarget = context?.shadowHost;
+    if (!shadowTarget) {
+      return;
+    }
+    const hostEl =
+      'host' in shadowTarget && shadowTarget.host instanceof HTMLElement
+        ? shadowTarget.host
+        : shadowTarget instanceof HTMLElement
+          ? shadowTarget
+          : null;
+    if (hostEl) {
+      hostEl.setAttribute('data-theme', resolvedTheme);
+    }
+  }, [context?.shadowHost, resolvedTheme]);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    if (typeof window !== 'undefined') {
+      toastTimerRef.current = window.setTimeout(() => {
+        setToastMessage(null);
+        toastTimerRef.current = null;
+      }, 6500);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const buildHeaders = useCallback(
+    (includeCsrf = false): Record<string, string> => {
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+      };
+      if (sessionToken) {
+        headers['X-DeviceManager-Session'] = sessionToken;
+      }
+      if (includeCsrf && csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken;
+      }
+      return headers;
+    },
+    [csrfToken, sessionToken],
+  );
+
+  const fetchLive = useCallback(async () => {
+    const issued = issueChannelRequest(seqTrackerRef.current, 'live');
+    seqTrackerRef.current = issued.nextState;
+    const reqSeq = issued.requestSeq;
+
+    try {
+      const resp = await fetch(buildApiUrl(basePath, 'api/live'), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: buildHeaders(false),
+      });
+      const body = (await resp.json().catch(() => null)) as
+        | (LiveSnapshotPayload & { error?: string })
+        | null;
+      if (!resp.ok || !body || body.ok === false) {
+        throw new Error(body?.error || `实时采样请求失败 (${resp.status})`);
+      }
+      const check = acceptChannelResponse(seqTrackerRef.current, 'live', reqSeq);
+      if (!check.accepted) {
+        return;
+      }
+      seqTrackerRef.current = check.nextState;
+      setLive(body);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '读取实时状态失败';
+      showToast(msg);
+    }
+  }, [basePath, buildHeaders, showToast]);
+
+  const fetchDetails = useCallback(async () => {
+    const issued = issueChannelRequest(seqTrackerRef.current, 'details');
+    seqTrackerRef.current = issued.nextState;
+    const reqSeq = issued.requestSeq;
+
+    try {
+      const resp = await fetch(buildApiUrl(basePath, 'api/details'), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: buildHeaders(false),
+      });
+      const body = (await resp.json().catch(() => null)) as
+        | (DetailsSnapshotPayload & { error?: string })
+        | null;
+      if (!resp.ok || !body || body.ok === false) {
+        throw new Error(body?.error || `详情采样请求失败 (${resp.status})`);
+      }
+      const check = acceptChannelResponse(seqTrackerRef.current, 'details', reqSeq);
+      if (!check.accepted) {
+        return;
+      }
+      seqTrackerRef.current = check.nextState;
+      setDetails(body);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '读取硬件与容器详情失败';
+      showToast(msg);
+    }
+  }, [basePath, buildHeaders, showToast]);
+
+  const handleManualRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([fetchLive(), fetchDetails()]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [fetchDetails, fetchLive]);
+
+  // Dual-Channel Polling Lifecycle (2s /api/live, 15s /api/details) + visibilitychange pause
+  useEffect(() => {
+    void fetchLive();
+    void fetchDetails();
+
+    const liveTimer = window.setInterval(() => {
+      if (!document.hidden) {
+        void fetchLive();
+      }
+    }, 2000);
+
+    const detailsTimer = window.setInterval(() => {
+      if (!document.hidden) {
+        void fetchDetails();
+      }
+    }, 15000);
+
+    const onVisibilityChange = () => {
+      const hidden = Boolean(document.hidden);
+      setPageHidden(hidden);
+      if (!hidden) {
+        void fetchLive();
+        void fetchDetails();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(liveTimer);
+      window.clearInterval(detailsTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [fetchDetails, fetchLive]);
+
+  const handleToggleUpsPolicy = useCallback(
+    async (nextEnabled: boolean) => {
+      if (upsMutating) {
+        return;
+      }
+      setUpsMutating(true);
+      try {
+        const resp = await fetch(buildApiUrl(basePath, 'api/ups/policy'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            ...buildHeaders(true),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ enabled: nextEnabled }),
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          ups?: UpsSnapshot;
+          error?: string;
+        } | null;
+        if (!resp.ok || !body?.ok || !body.ups) {
+          throw new Error(body?.error || `设置 UPS 保护策略失败 (${resp.status})`);
+        }
+        setLive((prev) => (prev ? { ...prev, ups: body.ups } : { ok: true, ups: body.ups }));
+        showToast(
+          nextEnabled
+            ? '已开启 UPS 断电 5 分钟自动安全关机保护'
+            : '已关闭 UPS 自动关机保护（已清除倒计时）',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
+      } finally {
+        setUpsMutating(false);
+      }
+    },
+    [basePath, buildHeaders, showToast, upsMutating],
+  );
+
+  const upsModel = useMemo(() => deriveUpsPanelModel(live?.ups), [live?.ups]);
+
+  const driveModels = useMemo(
+    () => (details?.drives?.items ?? []).map(deriveSmartDriveModel),
+    [details?.drives?.items],
+  );
+
+  const containerModels = useMemo(
+    () => (details?.docker?.containers ?? []).map(deriveDockerContainerModel),
+    [details?.docker?.containers],
+  );
+
+  const drivesHeaderLabel = useMemo(
+    () => deriveDrivesHeaderLabel(details?.drives?.cachedAtMs, details?.drives?.ttlSec ?? 300),
+    [details?.drives?.cachedAtMs, details?.drives?.ttlSec],
+  );
+
+  const dockerHeaderLabel = useMemo(
+    () =>
+      deriveDockerHeaderLabel(
+        details?.docker?.cachedAtMs,
+        details?.docker?.statsTtlSec ?? 10,
+      ),
+    [details?.docker?.cachedAtMs, details?.docker?.statsTtlSec],
+  );
+
+  const cpuPercent = live?.cpu?.percent ?? null;
+  const memPercent = live?.memory?.percent ?? null;
+  const storagePercent = live?.storage?.percent ?? null;
+
+  const cpuSubText = useMemo(() => {
+    if (!live?.cpu) {
+      return '正在采集核心与负载指标…';
+    }
+    const parts: string[] = [`${live.cpu.cores ?? '--'} 核心`];
+    if (live.cpu.load) {
+      parts.push(
+        `平均负载 ${live.cpu.load.load1} / ${live.cpu.load.load5} / ${live.cpu.load.load15}`,
+      );
+    }
+    return parts.join(' · ');
+  }, [live?.cpu]);
+
+  const memSubText = useMemo(() => {
+    const mem = live?.memory;
+    if (!mem || mem.available === false) {
+      return '内存容量数据不可用';
+    }
+    const base = `已用 ${formatBytes(mem.usedBytes)} / 总计 ${formatBytes(mem.totalBytes)}`;
+    if (mem.swapTotalBytes && mem.swapTotalBytes > 0) {
+      return `${base} · Swap ${formatBytes(mem.swapUsedBytes)}/${formatBytes(mem.swapTotalBytes)}`;
+    }
+    return base;
+  }, [live?.memory]);
+
+  const storageSubText = useMemo(() => {
+    const st = live?.storage;
+    if (!st || st.percent === null) {
+      return '存储池路径未挂载或不可读';
+    }
+    return `${st.mount || '/nas/pool0'} · 已用 ${formatBytes(st.usedBytes)} / 可用 ${formatBytes(st.freeBytes)}`;
+  }, [live?.storage]);
+
+  const netValueText = useMemo(() => {
+    const net = live?.network;
+    if (!net || (net.rxBps === null && net.txBps === null)) {
+      return '不可用';
+    }
+    return `↓ ${formatRateBps(net.rxBps)} · ↑ ${formatRateBps(net.txBps)}`;
+  }, [live?.network]);
+
+  const netSubText = useMemo(() => {
+    const ifaces = live?.network?.interfaces ?? [];
+    return ifaces.length > 0 ? `活动网卡：${ifaces.join(', ')}` : '未检测到活动物理网卡';
+  }, [live?.network?.interfaces]);
+
+  const diskIoValueText = useMemo(() => {
+    const dio = live?.diskIo;
+    if (!dio || (dio.readBps === null && dio.writeBps === null)) {
+      return '不可用';
+    }
+    return `读 ${formatRateBps(dio.readBps)} · 写 ${formatRateBps(dio.writeBps)}`;
+  }, [live?.diskIo]);
+
+  const diskIoSubText = useMemo(() => {
+    const devs = live?.diskIo?.devices ?? [];
+    return devs.length > 0 ? `监控块设备：${devs.join(', ')}` : '未检测到块设备统计';
+  }, [live?.diskIo?.devices]);
+
+  const thermalSummary = live?.sensors?.summary;
+  const maxTempText =
+    thermalSummary?.maxCelsius !== null && thermalSummary?.maxCelsius !== undefined
+      ? `${thermalSummary.maxCelsius.toFixed(1)}°C`
+      : '--°C';
+  const avgTempText =
+    thermalSummary?.avgCelsius !== null && thermalSummary?.avgCelsius !== undefined
+      ? `${thermalSummary.avgCelsius.toFixed(1)}°C`
+      : '--°C';
+
+  const renderUpsSection = (placement: 'top-promoted' | 'normal') => (
+    <section
+      id="upsPanel"
+      data-placement={placement}
+      data-case={upsModel.caseKind}
+      className={`hg-dm-panel hg-ups-panel hg-ups-tone-${upsModel.tone}${
+        upsModel.promotedToTop ? ' is-promoted' : ''
+      }`}
+      aria-label="UPS 断电保护与电源监控"
+    >
+      <div className="hg-dm-panel-head">
+        <div className="hg-dm-panel-title-wrap">
+          <span className={`hg-dm-section-icon hg-tone-${upsModel.tone}`} aria-hidden="true">
+            <HyperGlassIcon name="ups-power" size={18} />
+          </span>
+          <div>
+            <h2 className="hg-dm-panel-title">UPS 断电保护（连续 5 分钟自动安全关机）</h2>
+            <p className="hg-dm-panel-kicker">
+              三维正交状态解耦：供电来源 (ADAPTER / UPS) · 硬件健康 (HEALTH / UNHEALTH) · 自动关机策略
+            </p>
+          </div>
+        </div>
+        <span
+          id="upsBadge"
+          className={`hg-dm-status-pill hg-pill-${upsModel.tone} tabular-nums`}
+        >
+          {upsModel.badgeLabel}
+        </span>
+      </div>
+
+      <div className="hg-ups-body">
+        <div className="hg-ups-status-col">
+          <div id="upsPowerState" className="hg-ups-headline tabular-nums">
+            {upsModel.headline}
+          </div>
+          <div id="upsTimerState" className="hg-ups-desc">
+            {upsModel.description}
+          </div>
+
+          {/* 3-Dimension Orthogonal Telemetry Chips */}
+          <div className="hg-ups-dimensions">
+            <div className="hg-ups-dim-item">
+              <span className="hg-ups-dim-label">供电状态</span>
+              <strong className="hg-ups-dim-val tabular-nums">{upsModel.supplyText}</strong>
+            </div>
+            <div className="hg-ups-dim-item">
+              <span className="hg-ups-dim-label">电源健康</span>
+              <strong className="hg-ups-dim-val tabular-nums">{upsModel.healthText}</strong>
+            </div>
+            <div className="hg-ups-dim-item">
+              <span className="hg-ups-dim-label">关机策略</span>
+              <strong className="hg-ups-dim-val tabular-nums">{upsModel.policyText}</strong>
+            </div>
+          </div>
+
+          {/* Type C Countdown ProgressBar when on UPS battery + Policy enabled */}
+          {upsModel.countdownBar && (
+            <div className="hg-ups-countdown-box">
+              <ProgressBar
+                model={upsModel.countdownBar}
+                ariaLabel="UPS 安全关机倒计时进度"
+                showHeader
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Policy Toggle Control Card */}
+        <div className="hg-ups-control-col">
+          <label className="hg-ups-switch-label" htmlFor="upsPolicyToggle">
+            <div className="hg-ups-switch-copy">
+              <span className="hg-ups-switch-title">
+                自动关机保护（连续电池供电 300 秒关机）
+              </span>
+              <span className="hg-ups-switch-note">{upsModel.policyOffNotice}</span>
+            </div>
+            <span className="hg-ups-switch-control">
+              <input
+                id="upsPolicyToggle"
+                type="checkbox"
+                className="hg-ups-checkbox"
+                checked={upsModel.toggleChecked}
+                disabled={upsModel.toggleDisabled || upsMutating}
+                onChange={(e) => void handleToggleUpsPolicy(e.target.checked)}
+              />
+              <span className="hg-ups-slider" aria-hidden="true" />
+            </span>
+          </label>
+        </div>
+      </div>
+    </section>
+  );
+
+  return (
+    <div
+      className="hg-app-shell hg-dm-workbench"
+      data-page-hidden={pageHidden ? 'true' : 'false'}
+    >
+      {/* Top Bar (3-Zone Contract: Brand + Return — Host & Freshness Summary — Theme + Refresh) */}
+      <header className="hg-topbar">
+        <div className="hg-topbar-inner">
+          <div className="hg-brand-zone">
+            {typeof context?.onReturn === 'function' && (
+              <button
+                id="returnToMarket"
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-return"
+                onClick={() => context.onReturn?.()}
+              >
+                <HyperGlassIcon name="arrow-left" size={15} />
+                <span>返回插件市场</span>
+              </button>
+            )}
+            <span className="hg-brand-logo" aria-hidden="true">
+              <HyperGlassIcon name="cpu-chip" size={20} />
+            </span>
+            <div>
+              <h1 className="hg-brand-title">小米 NAS 设备管家</h1>
+            </div>
+          </div>
+
+          <div id="hostMeta" className="hg-topbar-meta tabular-nums" aria-live="polite">
+            <span>主机 {live?.hostname || 'Xiaomi-NAS'}</span>
+            <span className="hg-topbar-sep" aria-hidden="true">·</span>
+            <span>内核 {live?.kernel || 'Linux'}</span>
+            <span className="hg-topbar-sep" aria-hidden="true">·</span>
+            <span>已运行 {formatUptimeZh(live?.uptimeSec)}</span>
+            <span className="hg-topbar-sep" aria-hidden="true">·</span>
+            <span id="updatedAtBadge" className="hg-dm-freshness-tag">
+              {live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
+            </span>
+          </div>
+
+          <div className="hg-topbar-actions">
+            <ThemeSwitch />
+            <button
+              id="refreshBtn"
+              type="button"
+              className="hg-btn hg-btn-glass hg-btn-refresh"
+              aria-label={refreshing ? '正在刷新全部监控数据' : '刷新全部监控数据'}
+              disabled={refreshing}
+              onClick={() => void handleManualRefresh()}
+            >
+              <HyperGlassIcon
+                name={refreshing ? 'spinner' : 'refresh'}
+                size={15}
+                className={refreshing ? 'hg-spin' : ''}
+              />
+              <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新全部'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="hg-main hg-dm-main">
+        {/* Dynamic Top-Promotion: Render UPS Panel ABOVE overview grid when on battery or UNHEALTH */}
+        {upsModel.promotedToTop && renderUpsSection('top-promoted')}
+
+        {/* 6-Card Core Telemetry Bento Grid (UI_UX_DESIGN.md §7.2) */}
+        <section className="hg-dm-bento-grid" aria-label="核心硬件与系统遥测概览">
+          {/* Card 1: CPU */}
+          <article className="hg-dm-metric-card">
+            <div className="hg-dm-card-head">
+              <span className="hg-dm-card-label">CPU 处理器负载</span>
+              <span className="hg-dm-card-icon" aria-hidden="true">
+                <HyperGlassIcon name="cpu-chip" size={18} />
+              </span>
+            </div>
+            <div id="cpuValue" className="hg-dm-card-value tabular-nums">
+              {cpuPercent !== null ? `${cpuPercent.toFixed(1)}%` : '不可用'}
+            </div>
+            <div id="cpuSub" className="hg-dm-card-sub tabular-nums">
+              {cpuSubText}
+            </div>
+            <ProgressBar
+              barId="cpuBar"
+              spec={{ kind: 'capacity', percent: cpuPercent }}
+              ariaLabel="CPU 处理器负载百分比"
+            />
+          </article>
+
+          {/* Card 2: Memory */}
+          <article className="hg-dm-metric-card">
+            <div className="hg-dm-card-head">
+              <span className="hg-dm-card-label">系统内存与 Swap</span>
+              <span className="hg-dm-card-icon" aria-hidden="true">
+                <HyperGlassIcon name="memory-dimm" size={18} />
+              </span>
+            </div>
+            <div id="memValue" className="hg-dm-card-value tabular-nums">
+              {memPercent !== null ? `${memPercent.toFixed(1)}%` : '不可用'}
+            </div>
+            <div id="memSub" className="hg-dm-card-sub tabular-nums">
+              {memSubText}
+            </div>
+            <ProgressBar
+              barId="memBar"
+              spec={{ kind: 'capacity', percent: memPercent }}
+              ariaLabel="系统内存占用百分比"
+            />
+          </article>
+
+          {/* Card 3: Storage Pool */}
+          <article className="hg-dm-metric-card">
+            <div className="hg-dm-card-head">
+              <span className="hg-dm-card-label">存储池容量</span>
+              <span className="hg-dm-card-icon" aria-hidden="true">
+                <HyperGlassIcon name="storage-pool" size={18} />
+              </span>
+            </div>
+            <div id="storageValue" className="hg-dm-card-value tabular-nums">
+              {storagePercent !== null ? `${storagePercent.toFixed(1)}%` : '不可用'}
+            </div>
+            <div id="storageSub" className="hg-dm-card-sub tabular-nums">
+              {storageSubText}
+            </div>
+            <ProgressBar
+              barId="storageBar"
+              spec={{ kind: 'capacity', percent: storagePercent }}
+              ariaLabel="存储池容量占用百分比"
+            />
+          </article>
+
+          {/* Card 4: Network Throughput */}
+          <article className="hg-dm-metric-card">
+            <div className="hg-dm-card-head">
+              <span className="hg-dm-card-label">双工网络吞吐</span>
+              <span className="hg-dm-card-icon" aria-hidden="true">
+                <HyperGlassIcon name="net-duplex" size={18} />
+              </span>
+            </div>
+            <div id="netValue" className="hg-dm-card-value hg-dm-card-value-sm tabular-nums">
+              {netValueText}
+            </div>
+            <div id="netSub" className="hg-dm-card-sub tabular-nums">
+              {netSubText}
+            </div>
+          </article>
+
+          {/* Card 5: Disk I/O Throughput */}
+          <article className="hg-dm-metric-card">
+            <div className="hg-dm-card-head">
+              <span className="hg-dm-card-label">磁盘 I/O 吞吐</span>
+              <span className="hg-dm-card-icon" aria-hidden="true">
+                <HyperGlassIcon name="disk-io" size={18} />
+              </span>
+            </div>
+            <div id="diskIoValue" className="hg-dm-card-value hg-dm-card-value-sm tabular-nums">
+              {diskIoValueText}
+            </div>
+            <div id="diskIoSub" className="hg-dm-card-sub tabular-nums">
+              {diskIoSubText}
+            </div>
+          </article>
+
+          {/* Card 6: Thermal & System Summary */}
+          <article className="hg-dm-metric-card">
+            <div className="hg-dm-card-head">
+              <span className="hg-dm-card-label">硬件温控与运行状态</span>
+              <span className="hg-dm-card-icon" aria-hidden="true">
+                <HyperGlassIcon name="thermometer" size={18} />
+              </span>
+            </div>
+            <div id="sysSummaryValue" className="hg-dm-card-value hg-dm-card-value-sm tabular-nums">
+              {live?.uptimeSec !== undefined && live?.uptimeSec !== null
+                ? `运行 ${formatUptimeZh(live.uptimeSec)}`
+                : '运行状态正常'}
+            </div>
+            <div id="sysSummarySub" className="hg-dm-card-sub tabular-nums">
+              最高温度 {maxTempText} · 平均 {avgTempText} · 风扇{' '}
+              {live?.sensors?.fans?.length ?? 0} 路
+            </div>
+          </article>
+        </section>
+
+        {/* Normal State: Render UPS Panel BELOW overview grid when on AC Adapter and HEALTH */}
+        {!upsModel.promotedToTop && renderUpsSection('normal')}
+
+        {/* 24-Hour Historical Trend Interactive Chart */}
+        <section className="hg-dm-panel" aria-label="24 小时历史趋势">
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon" aria-hidden="true">
+                <HyperGlassIcon name="plugin-monitoring" size={18} />
+              </span>
+              <div>
+                <h2 className="hg-dm-panel-title">24 小时历史趋势</h2>
+                <p className="hg-dm-panel-kicker">
+                  内嵌高对比度凹槽画布 · 支持鼠标悬停十字准星与触控点击锁定采样点
+                </p>
+              </div>
+            </div>
+            <span id="historyMeta" className="hg-dm-cache-tag tabular-nums">
+              每分钟记录 1 个采样点（最多保留 {details?.history?.maxPoints ?? 1440} 点）
+            </span>
+          </div>
+
+          <InteractiveChart
+            points={details?.history?.points ?? []}
+            activeMetric={activeMetric}
+            onMetricChange={setActiveMetric}
+            intervalSec={details?.history?.intervalSec ?? 60}
+            maxPoints={details?.history?.maxPoints ?? 1440}
+          />
+        </section>
+
+        {/* SMART Physical Drives & Standby Protection */}
+        <section className="hg-dm-panel" aria-label="物理硬盘与 SMART 健康">
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon" aria-hidden="true">
+                <HyperGlassIcon name="drive-smart" size={18} />
+              </span>
+              <div>
+                <h2 className="hg-dm-panel-title">物理硬盘与 SMART 健康（休眠保护）</h2>
+                <p className="hg-dm-panel-kicker">
+                  使用 smartctl -n standby,0 采样，严格保护处于低功耗待机休眠中的机械硬盘
+                </p>
+              </div>
+            </div>
+            <span id="drivesMeta" className="hg-dm-cache-tag tabular-nums">
+              {drivesHeaderLabel}
+            </span>
+          </div>
+
+          <div id="drivesList" className="hg-dm-drives-grid">
+            {driveModels.length === 0 ? (
+              <div className="hg-dm-empty-box">
+                {details?.drives?.available === false
+                  ? '未检测到物理磁盘或当前环境不支持 lsblk / smartctl'
+                  : '正在读取物理磁盘 SMART 状态…'}
+              </div>
+            ) : (
+              driveModels.map((drv) => (
+                <article
+                  key={drv.device}
+                  className={`hg-dm-drive-card${drv.standby ? ' is-standby' : ''}`}
+                >
+                  <div className="hg-dm-drive-head">
+                    <div className="hg-dm-drive-title-group">
+                      <span className="hg-dm-drive-dev tabular-nums">{drv.device}</span>
+                      <strong className="hg-dm-drive-model">{drv.model}</strong>
+                    </div>
+                    <span className={`hg-dm-status-pill hg-pill-${drv.badgeTone}`}>
+                      {drv.standby && <HyperGlassIcon name="standby-moon" size={13} />}
+                      <span>{drv.badgeLabel}</span>
+                    </span>
+                  </div>
+
+                  <div className="hg-dm-drive-meta tabular-nums">
+                    <span>{drv.capacityText}</span>
+                    <span>·</span>
+                    <span>{drv.mediaTypeText}</span>
+                    <span>·</span>
+                    <span>{drv.serialText}</span>
+                  </div>
+
+                  {drv.standbyNotice ? (
+                    <div className="hg-dm-standby-banner">
+                      <HyperGlassIcon name="standby-moon" size={15} />
+                      <span>{drv.standbyNotice}</span>
+                    </div>
+                  ) : (
+                    <div className="hg-dm-drive-stats tabular-nums">
+                      <div className="hg-dm-drive-stat">
+                        <span>盘体温度</span>
+                        <strong>{drv.temperatureText}</strong>
+                      </div>
+                      <div className="hg-dm-drive-stat">
+                        <span>通电时长</span>
+                        <strong>{drv.powerOnHoursText}</strong>
+                      </div>
+                      <div className="hg-dm-drive-stat">
+                        <span>重映射扇区</span>
+                        <strong className={drv.hasSectorWarning ? 'hg-tone-warn' : ''}>
+                          {drv.reallocatedText}
+                        </strong>
+                      </div>
+                      <div className="hg-dm-drive-stat">
+                        <span>待映射/不可纠错</span>
+                        <strong className={drv.hasSectorWarning ? 'hg-tone-warn' : ''}>
+                          {drv.pendingText} / {drv.uncorrectableText}
+                        </strong>
+                      </div>
+                      <div className="hg-dm-drive-stat">
+                        <span>CRC 通信错误</span>
+                        <strong>{drv.crcErrorsText}</strong>
+                      </div>
+                    </div>
+                  )}
+                </article>
+              ))
+            )}
+          </div>
+        </section>
+
+        {/* Hardware Temperatures & Cooling Fans */}
+        <section className="hg-dm-panel" aria-label="硬件温度与风扇转速">
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon" aria-hidden="true">
+                <HyperGlassIcon name="cooling-fan" size={18} />
+              </span>
+              <div>
+                <h2 className="hg-dm-panel-title">硬件温度与风扇转速</h2>
+                <p className="hg-dm-panel-kicker">
+                  实时读取 sysfs thermal_zone 与 hwmon 传感器通道
+                </p>
+              </div>
+            </div>
+            <span id="sensorBadge" className="hg-dm-cache-tag tabular-nums">
+              最高 {maxTempText} · 平均 {avgTempText}
+            </span>
+          </div>
+
+          <div className="hg-dm-sensor-columns">
+            <div>
+              <h3 className="hg-dm-subhead">
+                <HyperGlassIcon name="thermometer" size={15} />
+                <span>温度探头 ({live?.sensors?.temperatures?.length ?? 0})</span>
+              </h3>
+              <div id="tempList" className="hg-dm-sensor-list">
+                {(live?.sensors?.temperatures ?? []).length === 0 ? (
+                  <div className="hg-dm-empty-box">未检测到温度传感器通道</div>
+                ) : (
+                  (live?.sensors?.temperatures ?? []).map((t) => {
+                    const warn = t.celsius >= 70 && t.celsius < 85;
+                    const danger = t.celsius >= 85;
+                    const toneClass = danger
+                      ? 'hg-tone-danger'
+                      : warn
+                        ? 'hg-tone-warn'
+                        : 'hg-tone-ok';
+                    return (
+                      <div key={t.id} className="hg-dm-sensor-chip">
+                        <span className="hg-dm-sensor-label">{t.label || t.id}</span>
+                        <strong className={`hg-dm-sensor-val tabular-nums ${toneClass}`}>
+                          {t.celsius.toFixed(1)}°C
+                        </strong>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div>
+              <h3 className="hg-dm-subhead">
+                <HyperGlassIcon name="cooling-fan" size={15} />
+                <span>散热风扇 ({live?.sensors?.fans?.length ?? 0})</span>
+              </h3>
+              <div id="fanList" className="hg-dm-sensor-list">
+                {(live?.sensors?.fans ?? []).length === 0 ? (
+                  <div className="hg-dm-empty-box">未检测到转速传感器或风扇处于被动散热模式</div>
+                ) : (
+                  (live?.sensors?.fans ?? []).map((f) => (
+                    <div key={f.id} className="hg-dm-sensor-chip">
+                      <span className="hg-dm-sensor-label">{f.label || f.id}</span>
+                      <strong className="hg-dm-sensor-val tabular-nums">{f.rpm} RPM</strong>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Docker Container Status & Resource Overview */}
+        <section className="hg-dm-panel" aria-label="Docker 容器状态与资源占用">
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon" aria-hidden="true">
+                <HyperGlassIcon name="plugin-container" size={18} />
+              </span>
+              <div>
+                <h2 className="hg-dm-panel-title">Docker 容器状态与资源占用</h2>
+                <p className="hg-dm-panel-kicker">
+                  只读展示容器运行状态与实时资源开销，自动识别受保护的 miot_central 系统核心容器
+                </p>
+              </div>
+            </div>
+            <span id="dockerMeta" className="hg-dm-cache-tag tabular-nums">
+              {dockerHeaderLabel}
+            </span>
+          </div>
+
+          <div id="dockerSummary" className="hg-dm-docker-summary tabular-nums">
+            {details?.docker?.available === false ? (
+              <span>
+                Docker 状态不可用：{details.docker.error || '守护进程未运行或无访问权限'}
+              </span>
+            ) : (
+              <>
+                <span>引擎版本：{details?.docker?.version || 'Docker Engine'}</span>
+                <span>·</span>
+                <span>总计 {details?.docker?.counts?.total ?? containerModels.length} 个容器</span>
+                <span>·</span>
+                <span className="hg-tone-ok">
+                  运行中 {details?.docker?.counts?.running ?? 0}
+                </span>
+                <span>·</span>
+                <span>已停止 {details?.docker?.counts?.exited ?? 0}</span>
+              </>
+            )}
+          </div>
+
+          <div id="dockerList" className="hg-dm-docker-list">
+            {containerModels.length === 0 ? (
+              <div className="hg-dm-empty-box">
+                {details?.docker?.available === false
+                  ? '当前未读取到容器列表'
+                  : '当前没有创建的 Docker 容器'}
+              </div>
+            ) : (
+              containerModels.map((cnt) => (
+                <article
+                  key={cnt.id}
+                  className={`hg-dm-docker-row${cnt.isProtectedSystem ? ' is-system' : ''}`}
+                >
+                  <div className="hg-dm-docker-main">
+                    <div className="hg-dm-docker-title-row">
+                      <strong className="hg-dm-docker-name">{cnt.name}</strong>
+                      <span className={`hg-dm-status-pill hg-pill-${cnt.stateTone}`}>
+                        {cnt.stateLabel}
+                      </span>
+                      {cnt.systemBadgeLabel && (
+                        <span className="hg-dm-status-pill hg-pill-system">
+                          <HyperGlassIcon name="shield-check" size={13} />
+                          <span>{cnt.systemBadgeLabel}</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="hg-dm-docker-meta tabular-nums">
+                      <span>镜像：{cnt.image}</span>
+                      <span>·</span>
+                      <span>状态：{cnt.statusText}</span>
+                      {cnt.portsText && cnt.portsText !== '无端口映射' && (
+                        <>
+                          <span>·</span>
+                          <span>端口：{cnt.portsText}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {cnt.statsSummary ? (
+                    <div className="hg-dm-docker-stats tabular-nums">
+                      <div className="hg-dm-docker-stat-cell">
+                        <span>CPU</span>
+                        <strong>{cnt.statsSummary.cpu}</strong>
+                      </div>
+                      <div className="hg-dm-docker-stat-cell">
+                        <span>内存</span>
+                        <strong>{cnt.statsSummary.memory}</strong>
+                      </div>
+                      <div className="hg-dm-docker-stat-cell">
+                        <span>I/O 流量</span>
+                        <strong>{cnt.statsSummary.io}</strong>
+                      </div>
+                      <div className="hg-dm-docker-stat-cell">
+                        <span>PIDs</span>
+                        <strong>{cnt.statsSummary.pids}</strong>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="hg-dm-docker-stopped-note">
+                      容器未运行 · 不采集实时 CPU/内存开销
+                    </div>
+                  )}
+                </article>
+              ))
+            )}
+          </div>
+        </section>
+      </main>
+
+      <div
+        id="toastBanner"
+        className={`hg-toast-banner toast-banner${toastMessage ? ' visible' : ''}`}
+        hidden={!toastMessage}
+        role="status"
+        aria-live="polite"
+      >
+        <HyperGlassIcon name="shield-check" size={18} />
+        <span>{toastMessage}</span>
+      </div>
+    </div>
+  );
+};
+
+export const DeviceManagerApp: React.FC<{
+  context?: DeviceManagerMountContext;
+}> = ({ context }) => (
+  <ThemeProvider>
+    <DeviceManagerWorkbench context={context} />
+  </ThemeProvider>
+);
+
+/**
+ * Mounts the React HyperGlass DeviceManagerApp inside either the standalone document
+ * or an embedded ShadowRoot (such as Hub Store `#managedPluginView`), returning a
+ * deterministic `stop()` cleanup function.
+ */
+export function mountHyperGlassDeviceManager(
+  root: Document | ShadowRoot | HTMLElement,
+  context: DeviceManagerMountContext = {},
+): () => void {
+  const container =
+    root instanceof HTMLElement
+      ? root
+      : (root.querySelector('.dm-shell') as HTMLElement | null);
+
+  if (!container) {
+    return () => {};
+  }
+
+  const shadowHost =
+    typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot ? root : null;
+
+  const reactRoot: Root = createRoot(container);
+  reactRoot.render(
+    <React.StrictMode>
+      <DeviceManagerApp context={{ ...context, shadowHost }} />
+    </React.StrictMode>,
+  );
+
+  return () => {
+    reactRoot.unmount();
+  };
+}
+
+export function registerGlobalDeviceManagerMount(): void {
+  if (typeof globalThis !== 'undefined') {
+    (
+      globalThis as unknown as {
+        __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
+      }
+    ).__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
+  }
+}
+
+export default DeviceManagerApp;
