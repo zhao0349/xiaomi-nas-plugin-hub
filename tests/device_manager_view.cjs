@@ -649,6 +649,27 @@ async function verifyContainedOpening() {
   assert.equal(serverSeqByClient.size, 2, 'Fallback mount() must generate a unique per-mount clientId');
   stopRemount2();
 
+  // Mount #3 in fallback app.js: pre-seed clientId seq=5 so seq=1 hits HTTP 409 (applied=false)
+  serverSeqByClient.set('legacy-stale-client', 5);
+  const remountRoot3 = makeRoot();
+  const stopRemount3 = remountCtx.DeviceManagerUI.mount(remountRoot3, {
+    basePath: '/plugin/10001/devicemanager',
+    session: 'sess-same-cookie',
+    csrf: 'csrf-same-cookie',
+    clientId: 'legacy-stale-client',
+  });
+  await new Promise(r => setImmediate(r));
+  const toggle3 = remountRoot3.querySelector('#upsPolicyToggle');
+  assert.equal(toggle3.checked, false);
+  toggle3.checked = true;
+  toggle3.events.change({ target: toggle3 });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(remountServerPolicy, false, '409 stale request must not mutate server policy');
+  assert.equal(toggle3.checked, false, '409 reconciliation GET must restore toggle to server false');
+  assert.match(remountRoot3.querySelector('#upsPolicyState').textContent, /已关闭/);
+  stopRemount3();
+
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 

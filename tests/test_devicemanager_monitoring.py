@@ -868,7 +868,9 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
                 good_csrf_req = Request(
                     f"{base}/api/ups/policy",
-                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    data=json.dumps(
+                        {"enabled": True, "clientId": "http-client-1", "clientSeq": 2}
+                    ).encode("utf-8"),
                     headers={
                         "Content-Type": "application/json",
                         "X-DeviceManager-Session": sess_token,
@@ -879,7 +881,29 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 with open_url(good_csrf_req, timeout=5) as resp:
                     res_data = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(res_data["ok"])
+                    self.assertTrue(res_data["applied"])
                     self.assertTrue(res_data["ups"]["policyEnabled"])
+
+                stale_seq_req = Request(
+                    f"{base}/api/ups/policy",
+                    data=json.dumps(
+                        {"enabled": False, "clientId": "http-client-1", "clientSeq": 1}
+                    ).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DeviceManager-Session": sess_token,
+                        "X-CSRF-Token": csrf_token,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    open_url(stale_seq_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 409)
+                err_payload = json.loads(ctx.exception.read().decode("utf-8"))
+                ctx.exception.close()
+                self.assertFalse(err_payload["ok"])
+                self.assertFalse(err_payload["applied"])
+                self.assertTrue(err_payload["ups"]["policyEnabled"])
             finally:
                 server.shutdown()
                 server.server_close()
