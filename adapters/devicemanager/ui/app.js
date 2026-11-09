@@ -34,8 +34,10 @@
   var detailsInFlightControls = [];
   var upsMutating = false;
   var upsMutationSeq = 0;
+  var upsSyncState = "idle";
   var lastRenderedUpsPolicy = false;
   var upsPostControl = null;
+  var clientId = context.clientId || "dm-fallback-client";
 
   function scheduleTimeout(fn, ms) {
     if (window && typeof window.setTimeout === "function") {
@@ -306,9 +308,15 @@
       toggle.checked = Boolean(ups.policyEnabled);
       toggle.disabled = Boolean(upsMutating);
     }
-    $("upsPolicyState").textContent = ups.policyEnabled
-      ? "已启用（连续 UPS 供电 300 秒关机）"
-      : "已关闭（仅监控状态，不自动关机）";
+    if (upsSyncState === "reconciling") {
+      $("upsPolicyState").textContent = "策略提交结果待确认，正在向服务端对账…";
+    } else if (upsSyncState === "unconfirmed") {
+      $("upsPolicyState").textContent = "策略状态未确认（对账失败，请点击立即刷新重新同步）";
+    } else {
+      $("upsPolicyState").textContent = ups.policyEnabled
+        ? "已启用（连续 UPS 供电 300 秒关机）"
+        : "已关闭（仅监控状态，不自动关机）";
+    }
 
     var badge = $("upsBadge");
     if (!ups.available) {
@@ -679,7 +687,7 @@
   }
 
   function fetchLive(force) {
-    if (!force && liveInFlightSeq !== null) return Promise.resolve();
+    if (!force && liveInFlightSeq !== null) return Promise.resolve(false);
     var reqSeq = ++liveIssuedSeq;
     liveInFlightSeq = reqSeq;
     var controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -724,17 +732,21 @@
         removeControlFromList(liveInFlightControls, control);
         if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
         if (!active || control.expectedAbort || reqSeq <= liveAcceptedSeq || reqSeq <= liveInvalidatedSeq) {
-          return;
+          return false;
         }
         if (result.status !== 200 || !result.body || !result.body.ok) {
           if (reqSeq === liveIssuedSeq) {
             showError((result.body && result.body.error) || "实时状态读取失败");
           }
-          return;
+          return false;
         }
         liveAcceptedSeq = reqSeq;
+        if (upsSyncState === "unconfirmed" || upsSyncState === "reconciling") {
+          upsSyncState = "idle";
+        }
         showError("");
         renderLive(result.body);
+        return true;
       })
       .catch(function () {
         cancelTimeout(control.timeoutId);
@@ -742,9 +754,10 @@
         removeControlFromList(liveInFlightControls, control);
         if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
         if (!active || control.expectedAbort || reqSeq !== liveIssuedSeq || reqSeq <= liveInvalidatedSeq) {
-          return;
+          return false;
         }
         showError("无法连接设备管家本地服务");
+        return false;
       });
   }
 
@@ -821,9 +834,13 @@
       return Promise.resolve();
     }
     upsMutating = true;
+    upsSyncState = "submitting";
     var mutationSeq = ++upsMutationSeq;
     if (toggle) {
       toggle.disabled = true;
+    }
+    if ($("upsPolicyState")) {
+      $("upsPolicyState").textContent = "正在提交策略变更…";
     }
 
     abortLiveInFlight(true);
@@ -858,7 +875,11 @@
         headers: Object.assign(authHeaders(true), {
           "Content-Type": "application/json",
         }),
-        body: JSON.stringify({ enabled: Boolean(enabled) }),
+        body: JSON.stringify({
+          enabled: Boolean(enabled),
+          clientId: metaContent("session-token") || clientId,
+          clientSeq: mutationSeq,
+        }),
         credentials: "same-origin",
       };
       if (controller) fetchOpts.signal = controller.signal;
@@ -875,39 +896,83 @@
         cancelTimeout(control.timeoutId);
         control.timeoutId = null;
         if (upsPostControl === control) upsPostControl = null;
-        upsMutating = false;
-        if (toggle) toggle.disabled = false;
-        if (!active || control.expectedAbort || mutationSeq !== upsMutationSeq) return;
+        if (!active || control.expectedAbort || mutationSeq !== upsMutationSeq) {
+          upsMutating = false;
+          if (toggle) toggle.disabled = false;
+          return;
+        }
         if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
           abortLiveInFlight(true);
           liveInvalidatedSeq = liveIssuedSeq;
           liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
           liveInFlightSeq = null;
+          upsMutating = false;
+          upsSyncState = "idle";
+          if (toggle) toggle.disabled = false;
           showError("");
           renderUps(result.body.ups);
           fetchLive(true);
-        } else {
-          showError((result.body && result.body.error) || "更新 UPS 策略失败");
-          fetchLive(true);
+          return;
         }
+        var errMsg = (result.body && result.body.error) || "更新 UPS 策略失败";
+        upsSyncState = "reconciling";
+        if ($("upsPolicyState")) {
+          $("upsPolicyState").textContent = "策略提交结果待确认，正在向服务端对账…";
+        }
+        showError(errMsg);
+        return fetchLive(true).then(function (reconciled) {
+          upsMutating = false;
+          if (toggle) toggle.disabled = false;
+          if (!active || mutationSeq !== upsMutationSeq) return;
+          if (reconciled) {
+            upsSyncState = "idle";
+          } else {
+            upsSyncState = "unconfirmed";
+            if (toggle) toggle.checked = lastRenderedUpsPolicy;
+            if ($("upsPolicyState")) {
+              $("upsPolicyState").textContent = "策略状态未确认（对账失败，请点击立即刷新重新同步）";
+            }
+            showError("UPS 策略状态未确认，请点击「立即刷新」重新同步服务端状态");
+          }
+        });
       })
       .catch(function (err) {
         cancelTimeout(control.timeoutId);
         control.timeoutId = null;
         if (upsPostControl === control) upsPostControl = null;
-        upsMutating = false;
-        if (toggle) toggle.disabled = false;
-        if (!active || control.expectedAbort || mutationSeq !== upsMutationSeq) return;
+        if (!active || control.expectedAbort || mutationSeq !== upsMutationSeq) {
+          upsMutating = false;
+          if (toggle) toggle.disabled = false;
+          return;
+        }
         abortLiveInFlight(true);
         liveInvalidatedSeq = liveIssuedSeq;
         liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
         liveInFlightSeq = null;
+        upsSyncState = "reconciling";
+        if ($("upsPolicyState")) {
+          $("upsPolicyState").textContent = "策略提交结果待确认，正在向服务端对账…";
+        }
         showError(
           control.timedOut && err && err.message
             ? err.message
             : "UPS 策略提交结果待确认，正在同步服务端状态…"
         );
-        fetchLive(true);
+        return fetchLive(true).then(function (reconciled) {
+          upsMutating = false;
+          if (toggle) toggle.disabled = false;
+          if (!active || mutationSeq !== upsMutationSeq) return;
+          if (reconciled) {
+            upsSyncState = "idle";
+          } else {
+            upsSyncState = "unconfirmed";
+            if (toggle) toggle.checked = lastRenderedUpsPolicy;
+            if ($("upsPolicyState")) {
+              $("upsPolicyState").textContent = "策略状态未确认（对账失败，请点击立即刷新重新同步）";
+            }
+            showError("UPS 策略状态未确认，请点击「立即刷新」重新同步服务端状态");
+          }
+        });
       });
   }
 

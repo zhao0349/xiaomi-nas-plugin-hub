@@ -553,6 +553,7 @@ class UpsMonitor:
         self._last_shutdown_attempt: float | None = None
         self._last_state: str | None = None
         self._last_health: str | None = None
+        self._client_seqs: dict[str, int] = {}
         self._load_timer()
 
     def _default_poweroff(self) -> None:
@@ -638,12 +639,33 @@ class UpsMonitor:
         health = out_health.strip().upper() if rc_health == 0 and out_health.strip() else None
         return state, health
 
-    def set_policy(self, enabled: bool) -> dict[str, Any]:
+    def set_policy(
+        self,
+        enabled: bool,
+        *,
+        client_id: str | None = None,
+        client_seq: int | None = None,
+    ) -> dict[str, Any]:
+        target_enabled = bool(enabled)
         with self._lock:
-            self._policy_enabled = bool(enabled)
-            self._save_policy(self._policy_enabled)
-            if not self._policy_enabled:
-                self._reset_timer_locked()
+            stale = False
+            if client_seq is not None and client_seq > 0:
+                key = (client_id or "default").strip() or "default"
+                last_seq = self._client_seqs.get(key, 0)
+                if client_seq <= last_seq:
+                    stale = True
+            if not stale:
+                self._save_policy(target_enabled)
+                if client_seq is not None and client_seq > 0:
+                    key = (client_id or "default").strip() or "default"
+                    self._client_seqs[key] = client_seq
+                    if len(self._client_seqs) > 64:
+                        oldest_key = next(iter(self._client_seqs))
+                        if oldest_key != key:
+                            self._client_seqs.pop(oldest_key, None)
+                self._policy_enabled = target_enabled
+                if not self._policy_enabled:
+                    self._reset_timer_locked()
         return self.snapshot()
 
     def tick(self) -> dict[str, Any]:
@@ -1728,10 +1750,34 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
                 raise ValueError("Field 'enabled' must be a boolean")
-            ups_state = self.dm_server.backend.ups.set_policy(body["enabled"])
+            raw_seq = body.get("clientSeq")
+            if raw_seq is not None and (
+                not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
+            ):
+                raise ValueError("Field 'clientSeq' must be a positive integer")
+            raw_client_id = body.get("clientId")
+            if raw_client_id is not None and (
+                not isinstance(raw_client_id, str) or len(raw_client_id) > 128
+            ):
+                raise ValueError("Field 'clientId' must be a string up to 128 chars")
+            effective_client_id = (
+                raw_client_id
+                or self.headers.get("X-DeviceManager-Session", "")
+                or "default"
+            )
+            ups_state = self.dm_server.backend.ups.set_policy(
+                body["enabled"],
+                client_id=effective_client_id,
+                client_seq=raw_seq,
+            )
             self._send_json(HTTPStatus.OK, {"ok": True, "ups": ups_state})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except OSError:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
+            )
 
 
 def start_background_workers(

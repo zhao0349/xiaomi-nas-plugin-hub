@@ -1302,5 +1302,72 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             self.assertTrue(ups_timer_file.is_file())
 
 
+    def test_ups_policy_persist_failure_does_not_mutate_memory_and_client_seq_ignores_late_post(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            clock = FakeClock(boottime=500.0)
+            ups = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=lambda cmd, timeout=5.0: (
+                    (0, "UPS\n", "")
+                    if cmd == ["uci", "-q", "get", "system.ups.state"]
+                    else (0, "HEALTH\n", "")
+                ),
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-persist-test",
+                shutdown_executor=lambda: None,
+            )
+            self.assertFalse(ups.snapshot()["policyEnabled"])
+
+            # 1. Cross-Layer Finding B: If _atomic_write_json raises OSError, memory state must NOT flip
+            with mock.patch.object(
+                dm, "_atomic_write_json", side_effect=OSError("Read-only file system")
+            ):
+                with self.assertRaises(OSError):
+                    ups.set_policy(True, client_id="client-1", client_seq=1)
+
+            self.assertFalse(
+                ups.snapshot()["policyEnabled"],
+                "Memory policyEnabled must remain False when persistence fails",
+            )
+            self.assertFalse((state_dir / "config.json").exists())
+
+            # 2. New Finding A: Out-of-order arrival (POST B with seq=2 executes before delayed POST A with seq=1)
+            snap_b = ups.set_policy(False, client_id="client-1", client_seq=2)
+            self.assertFalse(snap_b["policyEnabled"])
+            self.assertFalse(
+                json.loads((state_dir / "config.json").read_text(encoding="utf-8"))[
+                    "upsAutoShutdown"
+                ]
+            )
+
+            # Delayed POST A (enabled=True, client_seq=1) arrives later -> must be ignored
+            snap_late_a = ups.set_policy(True, client_id="client-1", client_seq=1)
+            self.assertFalse(
+                snap_late_a["policyEnabled"],
+                "Late-arriving POST A (seq=1 < seq=2) must not overwrite newer POST B",
+            )
+            self.assertFalse(
+                json.loads((state_dir / "config.json").read_text(encoding="utf-8"))[
+                    "upsAutoShutdown"
+                ]
+            )
+
+            # Next newer request (seq=3) applies normally
+            snap_c = ups.set_policy(True, client_id="client-1", client_seq=3)
+            self.assertTrue(snap_c["policyEnabled"])
+            self.assertTrue(
+                json.loads((state_dir / "config.json").read_text(encoding="utf-8"))[
+                    "upsAutoShutdown"
+                ]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

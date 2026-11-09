@@ -393,12 +393,14 @@ async function verifyContainedOpening() {
   assert.equal(timeoutRoot.querySelector('#upsBadge').textContent, '供电正常');
   stopTimeoutUi();
 
-  // Verify single-flight UPS policy guard, disabled toggle lock, and POST timeout reconciliation in fallback app.js
+  // Verify single-flight UPS policy guard, disabled toggle lock during reconciliation GET, and POST timeout reconciliation in fallback app.js
   const postWatchdogs = new Map();
   let postCalls = 0;
   let postAborted = 0;
   let liveCallsAfterPostTimeout = 0;
   let serverCommittedPolicy = false;
+  let pendingReconcileResolver = null;
+  const postBodies = [];
   const policyCtx = vm.createContext({
     AbortController,
     document: { hidden: false, addEventListener() {}, removeEventListener() {} },
@@ -418,8 +420,10 @@ async function verifyContainedOpening() {
     fetch(url, options) {
       if (url.endsWith('/api/ups/policy') && options && options.method === 'POST') {
         postCalls++;
+        const parsed = JSON.parse(options.body);
+        postBodies.push(parsed);
         // Server commits policy before network response hangs
-        serverCommittedPolicy = JSON.parse(options.body).enabled;
+        serverCommittedPolicy = parsed.enabled;
         return new Promise(() => {
           if (options.signal) {
             options.signal.addEventListener('abort', () => {
@@ -431,6 +435,9 @@ async function verifyContainedOpening() {
       if (url.endsWith('/api/live')) {
         if (postAborted > 0) {
           liveCallsAfterPostTimeout++;
+          return new Promise(resolve => {
+            pendingReconcileResolver = resolve;
+          });
         }
         return Promise.resolve({
           status: 200,
@@ -478,6 +485,7 @@ async function verifyContainedOpening() {
   upsToggleEl.checked = true;
   upsToggleEl.events.change({ target: upsToggleEl });
   assert.equal(postCalls, 1);
+  assert.equal(postBodies[0].clientSeq, 1);
   assert.equal(upsToggleEl.disabled, true, 'Toggle must be disabled while POST /api/ups/policy is in flight');
 
   // Rapid 2nd click while 1st POST is still in flight: must be blocked & reverted to lastRenderedUpsPolicy
@@ -490,16 +498,48 @@ async function verifyContainedOpening() {
   assert.notEqual(policyDog, undefined, 'Fallback app.js must register a policyTimeoutMs watchdog');
   policyDog.fn();
   await new Promise(r => setImmediate(r));
-  await new Promise(r => setImmediate(r));
 
   assert.equal(postAborted, 1, 'Hung POST /api/ups/policy must be aborted on timeout');
-  assert.equal(upsToggleEl.disabled, false, 'Toggle must be unlocked after POST timeout');
-  assert.equal(postCalls, 1, 'POST must not be auto-retried on timeout');
   assert.equal(liveCallsAfterPostTimeout, 1, 'Timeout handler must trigger fetchLive(true) to reconcile state');
+  // CRITICAL Round 4 check: While reconciliation GET is still in flight, toggle MUST remain disabled!
+  assert.equal(upsToggleEl.disabled, true, 'Toggle must remain disabled until reconciliation GET completes');
+  assert.match(policyRoot.querySelector('#upsPolicyState').textContent, /正在向服务端对账/);
+  upsToggleEl.checked = false;
+  upsToggleEl.events.change({ target: upsToggleEl });
+  assert.equal(postCalls, 1, 'Toggling during in-flight reconciliation GET must be blocked');
+
+  // Now resolve the reconciliation GET
+  pendingReconcileResolver({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      updatedAt: '12:09:10',
+      hostname: 'reconciled-nas',
+      cpu: {},
+      memory: {},
+      storage: {},
+      network: {},
+      diskIo: {},
+      sensors: {},
+      ups: {
+        available: true,
+        state: 'ADAPTER',
+        health: 'HEALTH',
+        policyEnabled: serverCommittedPolicy,
+        shutdownAfterSec: 300,
+      },
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(upsToggleEl.disabled, false, 'Toggle must be unlocked after reconciliation GET completes');
+  assert.equal(postCalls, 1, 'POST must not be auto-retried on timeout');
   assert.equal(upsToggleEl.checked, true, 'Reconciled live snapshot must update toggle to server-committed state');
   assert.match(policyRoot.querySelector('#upsPolicyState').textContent, /已启用/);
   stopPolicyUi();
 
-  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation, timer.active=false, partial UCI, and segmented chart checks passed');
+  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, timer.active=false, partial UCI, and segmented chart checks passed');
 }
+
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });

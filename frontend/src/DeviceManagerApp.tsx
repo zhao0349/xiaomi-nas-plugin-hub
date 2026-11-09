@@ -134,6 +134,8 @@ export interface DetailsSnapshotPayload {
   };
 }
 
+export type UpsPolicySyncState = 'idle' | 'submitting' | 'reconciling' | 'unconfirmed';
+
 export interface DeviceManagerMountContext {
   basePath?: string;
   session?: string;
@@ -142,12 +144,14 @@ export interface DeviceManagerMountContext {
   shadowHost?: HTMLElement | ShadowRoot | null;
   initialLive?: LiveSnapshotPayload | null;
   initialDetails?: DetailsSnapshotPayload | null;
+  initialPolicySyncState?: UpsPolicySyncState;
 }
 
 export interface DeviceManagerRuntimeEnv {
   basePath: string;
   sessionToken: string;
   csrfToken: string;
+  clientId?: string;
   fetchImpl?: typeof fetch;
   setIntervalImpl?: (handler: () => void, timeoutMs: number) => unknown;
   clearIntervalImpl?: (id: unknown) => void;
@@ -168,18 +172,20 @@ export interface DeviceManagerRuntimeEnv {
   onToast: (message: string) => void;
   onPageHiddenChange?: (hidden: boolean) => void;
   onMutatingChange?: (mutating: boolean) => void;
+  onPolicySyncStateChange?: (state: UpsPolicySyncState) => void;
 }
 
 export interface DeviceManagerRuntimeController {
   start: () => void;
   stop: () => void;
-  fetchLive: (options?: { force?: boolean }) => Promise<void>;
-  fetchDetails: (options?: { force?: boolean }) => Promise<void>;
+  fetchLive: (options?: { force?: boolean }) => Promise<boolean>;
+  fetchDetails: (options?: { force?: boolean }) => Promise<boolean>;
   refreshAll: () => Promise<void>;
   toggleUpsPolicy: (nextEnabled: boolean) => Promise<void>;
   getState: () => {
     active: boolean;
     mutating: boolean;
+    policySyncState: UpsPolicySyncState;
     seqTracker: PollingSequenceState;
   };
 }
@@ -297,6 +303,9 @@ export function createDeviceManagerRuntimeController(
   let seqTracker: PollingSequenceState = createPollingSequenceTracker();
   let active = true;
   let mutating = false;
+  let policySyncState: UpsPolicySyncState = 'idle';
+  let policyMutationSeq = 0;
+  const clientId = (env.clientId || env.sessionToken || 'dm-web-client').trim() || 'dm-web-client';
   let liveTimer: unknown = null;
   let detailsTimer: unknown = null;
   const inFlightControls: Record<'live' | 'details', Map<number, InFlightRequestControl>> = {
@@ -304,6 +313,13 @@ export function createDeviceManagerRuntimeController(
     details: new Map<number, InFlightRequestControl>(),
   };
   let activePolicyControl: InFlightRequestControl | null = null;
+
+  const setPolicySync = (next: UpsPolicySyncState) => {
+    policySyncState = next;
+    if (active) {
+      env.onPolicySyncStateChange?.(next);
+    }
+  };
 
   const buildHeaders = (includeCsrf = false): Record<string, string> => {
     const headers: Record<string, string> = {
@@ -359,22 +375,16 @@ export function createDeviceManagerRuntimeController(
     defaultErrorPrefix: string,
     onSuccess: (payload: T) => void,
     options?: { force?: boolean },
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     if (!active || !fetchFn) {
-      return;
+      return false;
     }
     if (!options?.force && !canStartChannelPoll(seqTracker, channel)) {
-      return;
-    }
-    if (options?.force && !canStartChannelPoll(seqTracker, channel)) {
-      // If a forced refresh supersedes an older stuck request, leave old request running
-      // only if desired, or allow both to race monotonically; do not mark old as expectedAbort
-      // unless explicitly invalidated, so fast-completing #1 can still populate UI if #2 is slow.
+      return false;
     }
     const issued = issueChannelRequest(seqTracker, channel);
     seqTracker = issued.nextState;
     const reqSeq = issued.requestSeq;
-
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const control: InFlightRequestControl = {
       reqSeq,
@@ -418,7 +428,7 @@ export function createDeviceManagerRuntimeController(
       );
 
       if (!active || control.expectedAbort) {
-        return;
+        return false;
       }
       if (!result.ok || !result.body || result.body.ok === false) {
         throw new Error(result.body?.error || `${defaultErrorPrefix} (${result.status})`);
@@ -426,9 +436,13 @@ export function createDeviceManagerRuntimeController(
       const check = acceptChannelResponse(seqTracker, channel, reqSeq);
       seqTracker = check.nextState;
       if (!check.accepted) {
-        return;
+        return false;
       }
       onSuccess(result.body);
+      if (channel === 'live' && policySyncState === 'unconfirmed') {
+        setPolicySync('idle');
+      }
+      return true;
     } catch (err) {
       if (
         active &&
@@ -438,6 +452,7 @@ export function createDeviceManagerRuntimeController(
         const msg = err instanceof Error ? err.message : defaultErrorPrefix;
         env.onToast(msg);
       }
+      return false;
     } finally {
       if (control.timeoutId !== null) {
         clearTimeoutFn(control.timeoutId);
@@ -448,8 +463,8 @@ export function createDeviceManagerRuntimeController(
     }
   };
 
-  const fetchLive = async (options?: { force?: boolean }): Promise<void> => {
-    await runChannelGet<LiveSnapshotPayload & { error?: string }>(
+  const fetchLive = async (options?: { force?: boolean }): Promise<boolean> => {
+    return runChannelGet<LiveSnapshotPayload & { error?: string }>(
       'live',
       'api/live',
       liveTimeoutMs,
@@ -459,8 +474,8 @@ export function createDeviceManagerRuntimeController(
     );
   };
 
-  const fetchDetails = async (options?: { force?: boolean }): Promise<void> => {
-    await runChannelGet<DetailsSnapshotPayload & { error?: string }>(
+  const fetchDetails = async (options?: { force?: boolean }): Promise<boolean> => {
+    return runChannelGet<DetailsSnapshotPayload & { error?: string }>(
       'details',
       'api/details',
       detailsTimeoutMs,
@@ -478,15 +493,17 @@ export function createDeviceManagerRuntimeController(
     if (!active || mutating || !fetchFn) {
       return;
     }
+    const mutationSeq = ++policyMutationSeq;
     mutating = true;
     env.onMutatingChange?.(true);
+    setPolicySync('submitting');
     // Abort and invalidate any in-flight live GET issued before the policy mutation started
     abortChannelInFlight('live', true);
     seqTracker = invalidateChannelInFlight(seqTracker, 'live');
 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const policyControl: InFlightRequestControl = {
-      reqSeq: 0,
+      reqSeq: mutationSeq,
       controller,
       timeoutId: null,
       expectedAbort: false,
@@ -526,7 +543,11 @@ export function createDeviceManagerRuntimeController(
             ...buildHeaders(true),
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ enabled: nextEnabled }),
+          body: JSON.stringify({
+            enabled: nextEnabled,
+            clientId,
+            clientSeq: mutationSeq,
+          }),
           signal: controller?.signal,
         })
           .then(async (resp) => {
@@ -553,6 +574,7 @@ export function createDeviceManagerRuntimeController(
       env.onLiveUpdate((prev) =>
         prev ? { ...prev, ups: updatedUps } : { ok: true, ups: updatedUps },
       );
+      setPolicySync('idle');
       env.onToast(
         nextEnabled
           ? '已开启 UPS 断电 5 分钟自动安全关机保护'
@@ -563,9 +585,13 @@ export function createDeviceManagerRuntimeController(
       abortChannelInFlight('live', true);
       seqTracker = invalidateChannelInFlight(seqTracker, 'live');
       if (active && !policyControl.expectedAbort) {
+        setPolicySync('reconciling');
         env.onToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
-        // Reconcile authoritative state from server without re-POSTing
-        void fetchLive({ force: true });
+        // Keep mutating=true while awaiting reconciliation GET so no conflicting POST can race
+        const reconciled = await fetchLive({ force: true });
+        if (active && !policyControl.expectedAbort) {
+          setPolicySync(reconciled ? 'idle' : 'unconfirmed');
+        }
       }
     } finally {
       if (policyControl.timeoutId !== null) {
@@ -650,6 +676,7 @@ export function createDeviceManagerRuntimeController(
     getState: () => ({
       active,
       mutating,
+      policySyncState,
       seqTracker,
     }),
   };
@@ -681,6 +708,9 @@ export const DeviceManagerWorkbench: React.FC<{
   const [activeMetric, setActiveMetric] = useState<HistoryMetricKey>('cpuPercent');
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [upsMutating, setUpsMutating] = useState<boolean>(false);
+  const [upsPolicySyncState, setUpsPolicySyncState] = useState<UpsPolicySyncState>(
+    () => context?.initialPolicySyncState ?? 'idle',
+  );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
@@ -738,6 +768,7 @@ export const DeviceManagerWorkbench: React.FC<{
       onToast: showToast,
       onPageHiddenChange: setPageHidden,
       onMutatingChange: setUpsMutating,
+      onPolicySyncStateChange: setUpsPolicySyncState,
     });
     controllerRef.current = ctrl;
     ctrl.start();
@@ -944,7 +975,15 @@ export const DeviceManagerWorkbench: React.FC<{
               <span className="hg-ups-switch-title">
                 自动关机保护（连续电池供电 300 秒关机）
               </span>
-              <span className="hg-ups-switch-note">{upsModel.policyOffNotice}</span>
+              <span className="hg-ups-switch-note">
+                {upsPolicySyncState === 'submitting'
+                  ? '正在提交策略变更…'
+                  : upsPolicySyncState === 'reconciling'
+                    ? '策略提交结果待确认，正在向服务端对账…'
+                    : upsPolicySyncState === 'unconfirmed'
+                      ? '策略状态待确认（对账失败，请点击下方重新同步确认服务端生效状态）'
+                      : upsModel.policyOffNotice}
+              </span>
             </div>
             <span className="hg-ups-switch-control">
               <input
@@ -958,6 +997,19 @@ export const DeviceManagerWorkbench: React.FC<{
               <span className="hg-ups-slider" aria-hidden="true" />
             </span>
           </label>
+          {upsPolicySyncState === 'unconfirmed' && (
+            <div id="upsSyncUnconfirmedBanner" className="hg-ups-unconfirmed-banner" role="alert">
+              <span>上次策略提交结果未确认（对账请求失败），请同步服务端最新策略状态。</span>
+              <button
+                id="upsResyncBtn"
+                type="button"
+                className="hg-btn hg-btn-glass"
+                onClick={() => void controllerRef.current?.fetchLive({ force: true })}
+              >
+                重新同步状态
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </section>
