@@ -241,7 +241,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
         <div className="hg-dm-panel-head">
           <div className="hg-dm-panel-title-wrap">
             <span className="hg-dm-section-icon">
-              <HyperGlassIcon name="download" size={18} />
+              <HyperGlassIcon name="plugin-download" size={18} />
             </span>
             <div>
               <h3 className="hg-dm-panel-title">

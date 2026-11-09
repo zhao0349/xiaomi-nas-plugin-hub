@@ -22,6 +22,8 @@ import { SegmentedControl, type SegmentedOption } from './components/SegmentedCo
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard } from './components/PluginCard';
 import { registerGlobalDeviceManagerMount } from './DeviceManagerApp';
+import { isM5cPluginId, type ManagedM5cPluginId } from './lib/m5cWorkbenches';
+import { M5cWorkbenchHost } from './workbenches/M5cWorkbenchHost';
 
 registerGlobalDeviceManagerMount();
 
@@ -110,6 +112,13 @@ const HubStoreScreen: React.FC = () => {
   const [modalState, setModalState] = useState<ModalStackState<UninstallModalPayload>>(
     () => createModalStackState<UninstallModalPayload>(),
   );
+  const [activeM5cPlugin, setActiveM5cPlugin] = useState<ManagedM5cPluginId | null>(() => {
+    if (typeof window === 'undefined') {
+      return null;
+    }
+    const param = new URLSearchParams(window.location.search).get('workbench');
+    return isM5cPluginId(param) ? param : null;
+  });
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -384,6 +393,10 @@ const HubStoreScreen: React.FC = () => {
 
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
+      if (isM5cPluginId(pkg.id)) {
+        setActiveM5cPlugin(pkg.id);
+        return;
+      }
       if (!pkg.entryUrl) {
         return;
       }
@@ -440,6 +453,16 @@ const HubStoreScreen: React.FC = () => {
     topModalEntry?.payload?.pkg && busyByPluginId[topModalEntry.payload.pkg.id],
   );
 
+  if (activeM5cPlugin) {
+    return (
+      <M5cWorkbenchHost
+        activePluginId={activeM5cPlugin}
+        onSelectPluginId={setActiveM5cPlugin}
+        onReturnToMarket={() => setActiveM5cPlugin(null)}
+      />
+    );
+  }
+
   return (
     <div className="hg-app-shell">
       {/* Sticky Top Bar (3-Zone Contract: Brand Wordmark — Metadata Summary — Theme & Refresh Actions) */}
@@ -467,8 +490,17 @@ const HubStoreScreen: React.FC = () => {
             </span>
           </div>
 
-          {/* Zone 3: Theme Switch + Refresh Action */}
+          {/* Zone 3: Theme Switch + M5c Workbenches Entry + Refresh Action */}
           <div className="hg-topbar-actions">
+            <button
+              type="button"
+              className="hg-btn hg-btn-glass hg-btn-sm"
+              onClick={() => setActiveM5cPlugin('dockerctl')}
+              data-testid="open-m5c-workbenches-btn"
+            >
+              <HyperGlassIcon name="docker-box" size={14} />
+              <span>插件工作台</span>
+            </button>
             <ThemeSwitch />
             <button
               id="refreshBtn"
