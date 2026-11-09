@@ -1209,5 +1209,44 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.ok(toasts[toasts.length - 1]?.includes('已关闭'));
     assert.equal(serverClientSeqs.size, 2, 'Two mounts must register two distinct clientIds');
     ctrl2.stop();
+
+    // Mount #3: explicitly trigger HTTP 409 (applied=false) by pre-seeding clientId seq=5
+    serverClientSeqs.set('stale-client-id', 5);
+    const toastsBefore409 = toasts.length;
+    let liveReconcileCount409 = 0;
+    const ctrl3 = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-cookie-reused',
+      csrfToken: 'csrf-cookie-reused',
+      clientId: 'stale-client-id',
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith('/api/live')) {
+          liveReconcileCount409 += 1;
+        }
+        return sharedFetch(input, init);
+      }) as typeof fetch,
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      onLiveUpdate: (u) => {
+        stateBox.live = u(stateBox.live);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (m) => toasts.push(m),
+    });
+
+    // Attempt to enable (true) while server has serverPolicyEnabled=false and rejects seq=1 <= 5 with 409
+    await ctrl3.toggleUpsPolicy(true);
+    const newToasts = toasts.slice(toastsBefore409);
+    assert.ok(
+      !newToasts.some((msg) => msg.includes('已开启')),
+      '409 applied=false response must NEVER emit a false success toast',
+    );
+    assert.ok(
+      newToasts.some((msg) => msg.includes('忽略过期的乱序 UPS 策略请求')),
+      '409 applied=false response must surface rejection error message',
+    );
+    assert.equal(liveReconcileCount409, 1, '409 rejection must trigger forced GET /api/live reconciliation');
+    assert.equal(stateBox.live?.ups?.policyEnabled, false, 'State must remain synced with server false');
+    ctrl3.stop();
   });
 });

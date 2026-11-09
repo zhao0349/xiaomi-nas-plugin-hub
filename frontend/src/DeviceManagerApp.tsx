@@ -304,6 +304,9 @@ export function createDeviceManagerRuntimeController(
   let active = true;
   let mutating = false;
   let policySyncState: UpsPolicySyncState = 'idle';
+  // Per-controller instance ID + monotonic sequence prevents a delayed POST from
+  // this same mount instance from overwriting a subsequent toggle after timeout,
+  // without colliding across remounts/reloads (cross-instance global ordering is out of scope).
   let policyMutationSeq = 0;
   const clientId =
     (env.clientId ?? '').trim() ||

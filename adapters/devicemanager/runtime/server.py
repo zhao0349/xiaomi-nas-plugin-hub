@@ -646,6 +646,14 @@ class UpsMonitor:
         client_id: str | None = None,
         client_seq: int | None = None,
     ) -> dict[str, Any]:
+        """Persist and update UPS auto-shutdown policy.
+
+        Ordering scope: (client_id, client_seq) enforces monotonic ordering
+        within the same mounted UI instance so a timed-out in-flight request
+        cannot overwrite a newer toggle from that instance. It does not aim to
+        provide cross-instance/multi-tab global linearizability (which would
+        require a server-side revision/CAS token if mandated in the future).
+        """
         target_enabled = bool(enabled)
         with self._lock:
             stale = False
