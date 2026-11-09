@@ -123,8 +123,14 @@ export const DockerWorkbench: React.FC = () => {
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  // Probe live backend /api/containers if mounted under plugin CGI/proxy; fallback gracefully
+  // Probe live backend /api/overview only when mounted under standalone /dockerctl route
   useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !window.location.pathname.toLowerCase().includes('/dockerctl')
+    ) {
+      return;
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 3500);
     fetch('./api/overview', {
