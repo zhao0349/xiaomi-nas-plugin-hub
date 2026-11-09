@@ -174,7 +174,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({ provider
             <div className="hg-dm-panel-head">
               <div className="hg-dm-panel-title-wrap">
                 <span className="hg-dm-section-icon">
-                  <HyperGlassIcon name="cloud-sync" size={18} />
+                  <HyperGlassIcon name="plugin-backup" size={18} />
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
@@ -317,7 +317,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({ provider
             <div className="hg-dm-panel-head">
               <div className="hg-dm-panel-title-wrap">
                 <span className="hg-dm-section-icon">
-                  <HyperGlassIcon name="qr" size={18} />
+                  <HyperGlassIcon name="qr-code" size={18} />
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title" data-testid="cloudsync-connect-heading">
@@ -439,7 +439,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({ provider
             <div className="hg-dm-panel-head">
               <div className="hg-dm-panel-title-wrap">
                 <span className="hg-dm-section-icon">
-                  <HyperGlassIcon name="cloud-sync" size={18} />
+                  <HyperGlassIcon name="plugin-backup" size={18} />
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
@@ -541,7 +541,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({ provider
                 <div className="hg-dm-panel-head">
                   <div className="hg-dm-panel-title-wrap">
                     <span className="hg-dm-section-icon">
-                      <HyperGlassIcon name="shield" size={18} />
+                      <HyperGlassIcon name="shield-check" size={18} />
                     </span>
                     <div>
                       <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
@@ -720,7 +720,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({ provider
                   className={`hg-checkbox-box ${state.logoutWipeLocalData ? 'is-checked' : ''}`}
                 >
                   {state.logoutWipeLocalData ? (
-                    <HyperGlassIcon name="check" size={13} />
+                    <HyperGlassIcon name="check-circle" size={13} />
                   ) : null}
                 </span>
                 <span className="hg-checkbox-label">
