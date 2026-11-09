@@ -1,0 +1,89 @@
+/**
+ * Xiaomi NAS Plugin Hub — HyperGlass 2.0 Theme Bridge for Motrix
+ * Aligns Motrix Web UI light/dark CSS tokens with UI_UX_DESIGN.md §1.2 & §7.3.
+ */
+
+:root,
+:root[data-theme="light"] {
+  --bg-canvas: #F3F5F9;
+  --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(13, 108, 242, 0.08), transparent 55%);
+  --surface-glass-1: rgba(255, 255, 255, 0.72);
+  --surface-glass-2: rgba(255, 255, 255, 0.86);
+  --surface-glass-3: rgba(255, 255, 255, 0.94);
+  --surface-recessed: rgba(15, 23, 42, 0.045);
+  --border-glass-outer: rgba(15, 23, 42, 0.065);
+  --border-glass-highlight: rgba(255, 255, 255, 0.85);
+  --text-primary: #111622;
+  --text-secondary: #525E73;
+  --text-muted: #8793A8;
+  --accent-primary: #0D6CF2;
+  --accent-primary-hover: #0958CA;
+  --accent-primary-soft: rgba(13, 108, 242, 0.10);
+  --status-success: #10B981;
+  --status-warning: #F59E0B;
+  --status-danger: #EF4444;
+  --shadow-glass-card: 0 10px 30px -8px rgba(15, 23, 42, 0.055), 0 2px 6px rgba(15, 23, 42, 0.025);
+
+  /* Motrix / Element-UI bridge variables */
+  --el-color-primary: var(--accent-primary);
+  --el-bg-color: var(--bg-canvas);
+  --el-bg-color-overlay: var(--surface-glass-2);
+  --el-text-color-primary: var(--text-primary);
+  --el-text-color-regular: var(--text-secondary);
+  --el-border-color-light: var(--border-glass-outer);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-canvas: #0B0E14;
+    --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(56, 139, 253, 0.14), transparent 55%);
+    --surface-glass-1: rgba(22, 28, 40, 0.68);
+    --surface-glass-2: rgba(28, 36, 52, 0.82);
+    --surface-glass-3: rgba(34, 43, 62, 0.92);
+    --surface-recessed: rgba(0, 0, 0, 0.28);
+    --border-glass-outer: rgba(255, 255, 255, 0.075);
+    --border-glass-highlight: rgba(255, 255, 255, 0.11);
+    --text-primary: #F2F5FA;
+    --text-secondary: #9BA6BA;
+    --text-muted: #636F85;
+    --accent-primary: #3B82F6;
+    --accent-primary-hover: #60A5FA;
+    --accent-primary-soft: rgba(59, 130, 246, 0.16);
+    --status-success: #34D399;
+    --status-warning: #FBBF24;
+    --status-danger: #F87171;
+    --shadow-glass-card: 0 14px 36px -8px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg-canvas: #0B0E14;
+  --bg-ambient-glow: radial-gradient(circle at 18% 0%, rgba(56, 139, 253, 0.14), transparent 55%);
+  --surface-glass-1: rgba(22, 28, 40, 0.68);
+  --surface-glass-2: rgba(28, 36, 52, 0.82);
+  --surface-glass-3: rgba(34, 43, 62, 0.92);
+  --surface-recessed: rgba(0, 0, 0, 0.28);
+  --border-glass-outer: rgba(255, 255, 255, 0.075);
+  --border-glass-highlight: rgba(255, 255, 255, 0.11);
+  --text-primary: #F2F5FA;
+  --text-secondary: #9BA6BA;
+  --text-muted: #636F85;
+  --accent-primary: #3B82F6;
+  --accent-primary-hover: #60A5FA;
+  --accent-primary-soft: rgba(59, 130, 246, 0.16);
+  --status-success: #34D399;
+  --status-warning: #FBBF24;
+  --status-danger: #F87171;
+  --shadow-glass-card: 0 14px 36px -8px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.motrix-hyperglass-card {
+  background: var(--surface-glass-1);
+  border: 1px solid var(--border-glass-outer);
+  box-shadow: inset 0 1px 0 0 var(--border-glass-highlight), var(--shadow-glass-card);
+  border-radius: 18px;
+}
+
+.motrix-tabular-metrics {
+  font-variant-numeric: tabular-nums;
+}

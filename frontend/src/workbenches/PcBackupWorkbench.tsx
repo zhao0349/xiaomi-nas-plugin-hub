@@ -148,7 +148,6 @@ export const PcBackupWorkbench: React.FC = () => {
             data-testid="pcbackup-mobile-guidance-card"
             style={{
               padding: '18px 16px',
-              borderLeft: '3px solid var(--accent-primary)',
             }}
           >
             <strong style={{ display: 'block', marginBottom: 4, color: 'var(--text-primary)' }}>
