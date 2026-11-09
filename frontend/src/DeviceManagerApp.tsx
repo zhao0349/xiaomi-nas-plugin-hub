@@ -151,6 +151,10 @@ export interface DeviceManagerRuntimeEnv {
   fetchImpl?: typeof fetch;
   setIntervalImpl?: (handler: () => void, timeoutMs: number) => unknown;
   clearIntervalImpl?: (id: unknown) => void;
+  setTimeoutImpl?: (handler: () => void, timeoutMs: number) => unknown;
+  clearTimeoutImpl?: (id: unknown) => void;
+  liveTimeoutMs?: number;
+  detailsTimeoutMs?: number;
   documentLike?: {
     hidden?: boolean;
     addEventListener?: (type: string, listener: () => void) => void;
@@ -236,14 +240,23 @@ export function buildApiUrl(basePath: string, relPath: string): string {
   return `${basePath.replace(/\/+$/, '')}/${cleanRel}`;
 }
 
+interface InFlightRequestControl {
+  reqSeq: number;
+  controller: AbortController | null;
+  timeoutId: unknown;
+  expectedAbort: boolean;
+  cancelWait: ((reason: Error) => void) | null;
+}
+
 /**
  * Creates the dual-channel polling + UPS policy mutation runtime coordinator.
  * Enforces:
  * 1. Per-channel in-flight backpressure on periodic 2s/15s polling so slow responses
  *    (>2s) are never starved by overlapping request issuance.
- * 2. Monotonic sequence acceptance so out-of-order responses never overwrite newer state.
- * 3. In-flight live GET invalidation when POST /api/ups/policy runs so earlier GET
- *    snapshots cannot overwrite the mutation response.
+ * 2. Per-request AbortController + timeout watchdog (covering both headers and body read)
+ *    so a hung connection releases `inFlightSeq` and automatically recovers on the next tick.
+ * 3. Monotonic sequence acceptance so out-of-order responses never overwrite newer state.
+ * 4. In-flight live GET invalidation & abort when POST /api/ups/policy runs or stop() is called.
  */
 export function createDeviceManagerRuntimeController(
   env: DeviceManagerRuntimeEnv,
@@ -260,6 +273,18 @@ export function createDeviceManagerRuntimeController(
     (typeof window !== 'undefined' && typeof window.clearInterval === 'function'
       ? (id) => window.clearInterval(id as number)
       : (id) => clearInterval(id as ReturnType<typeof setInterval>));
+  const setTimeoutFn: (handler: () => void, timeoutMs: number) => unknown =
+    env.setTimeoutImpl ??
+    (typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? (fn, ms) => window.setTimeout(fn, ms)
+      : (fn, ms) => setTimeout(fn, ms));
+  const clearTimeoutFn: (id: unknown) => void =
+    env.clearTimeoutImpl ??
+    (typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+      ? (id) => window.clearTimeout(id as number)
+      : (id) => clearTimeout(id as ReturnType<typeof setTimeout>));
+  const liveTimeoutMs = env.liveTimeoutMs ?? 8000;
+  const detailsTimeoutMs = env.detailsTimeoutMs ?? 20000;
   const doc =
     env.documentLike !== undefined
       ? env.documentLike
@@ -272,6 +297,10 @@ export function createDeviceManagerRuntimeController(
   let mutating = false;
   let liveTimer: unknown = null;
   let detailsTimer: unknown = null;
+  const inFlightControls: Record<'live' | 'details', InFlightRequestControl | null> = {
+    live: null,
+    details: null,
+  };
 
   const buildHeaders = (includeCsrf = false): Record<string, string> => {
     const headers: Record<string, string> = {
@@ -286,90 +315,143 @@ export function createDeviceManagerRuntimeController(
     return headers;
   };
 
-  const fetchLive = async (options?: { force?: boolean }): Promise<void> => {
+  const abortChannelInFlight = (channel: 'live' | 'details', expectedAbort = true) => {
+    const current = inFlightControls[channel];
+    if (!current) {
+      return;
+    }
+    current.expectedAbort = expectedAbort;
+    if (current.timeoutId !== null) {
+      clearTimeoutFn(current.timeoutId);
+      current.timeoutId = null;
+    }
+    try {
+      current.controller?.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    current.cancelWait?.(new Error(expectedAbort ? 'Request cancelled' : 'Request timed out'));
+    inFlightControls[channel] = null;
+  };
+
+  const runChannelGet = async <T extends { ok?: boolean; error?: string }>(
+    channel: 'live' | 'details',
+    relPath: string,
+    timeoutMs: number,
+    defaultErrorPrefix: string,
+    onSuccess: (payload: T) => void,
+    options?: { force?: boolean },
+  ): Promise<void> => {
     if (!active || !fetchFn) {
       return;
     }
-    if (!options?.force && !canStartChannelPoll(seqTracker, 'live')) {
+    if (!options?.force && !canStartChannelPoll(seqTracker, channel)) {
       return;
     }
-    const issued = issueChannelRequest(seqTracker, 'live');
+    if (options?.force && !canStartChannelPoll(seqTracker, channel)) {
+      // If a forced refresh supersedes an older stuck request, leave old request running
+      // only if desired, or allow both to race monotonically; do not mark old as expectedAbort
+      // unless explicitly invalidated, so fast-completing #1 can still populate UI if #2 is slow.
+    }
+    const issued = issueChannelRequest(seqTracker, channel);
     seqTracker = issued.nextState;
     const reqSeq = issued.requestSeq;
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const control: InFlightRequestControl = {
+      reqSeq,
+      controller,
+      timeoutId: null,
+      expectedAbort: false,
+      cancelWait: null,
+    };
+    inFlightControls[channel] = control;
+
     try {
-      const resp = await fetchFn(buildApiUrl(env.basePath, 'api/live'), {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: buildHeaders(false),
-      });
-      const body = (await resp.json().catch(() => null)) as
-        | (LiveSnapshotPayload & { error?: string })
-        | null;
-      if (!active) {
+      const result = await new Promise<{ status: number; ok: boolean; body: T | null }>(
+        (resolve, reject) => {
+          control.cancelWait = reject;
+          control.timeoutId = setTimeoutFn(() => {
+            if (control.timeoutId !== null) {
+              clearTimeoutFn(control.timeoutId);
+              control.timeoutId = null;
+            }
+            try {
+              controller?.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            reject(new Error(`${defaultErrorPrefix}超时`));
+          }, timeoutMs);
+
+          fetchFn(buildApiUrl(env.basePath, relPath), {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: buildHeaders(false),
+            signal: controller?.signal,
+          })
+            .then(async (resp) => {
+              const body = (await resp.json().catch(() => null)) as T | null;
+              resolve({ status: resp.status, ok: resp.ok, body });
+            })
+            .catch(reject);
+        },
+      );
+
+      if (!active || control.expectedAbort) {
         return;
       }
-      if (!resp.ok || !body || body.ok === false) {
-        throw new Error(body?.error || `实时采样请求失败 (${resp.status})`);
+      if (!result.ok || !result.body || result.body.ok === false) {
+        throw new Error(result.body?.error || `${defaultErrorPrefix} (${result.status})`);
       }
-      const check = acceptChannelResponse(seqTracker, 'live', reqSeq);
+      const check = acceptChannelResponse(seqTracker, channel, reqSeq);
       seqTracker = check.nextState;
       if (!check.accepted) {
         return;
       }
-      env.onLiveUpdate(() => body);
+      onSuccess(result.body);
     } catch (err) {
-      if (active && shouldReportChannelError(seqTracker, 'live', reqSeq)) {
-        const msg = err instanceof Error ? err.message : '读取实时状态失败';
+      if (
+        active &&
+        !control.expectedAbort &&
+        shouldReportChannelError(seqTracker, channel, reqSeq)
+      ) {
+        const msg = err instanceof Error ? err.message : defaultErrorPrefix;
         env.onToast(msg);
       }
     } finally {
-      seqTracker = completeChannelRequest(seqTracker, 'live', reqSeq);
+      if (control.timeoutId !== null) {
+        clearTimeoutFn(control.timeoutId);
+        control.timeoutId = null;
+      }
+      if (inFlightControls[channel]?.reqSeq === reqSeq) {
+        inFlightControls[channel] = null;
+      }
+      seqTracker = completeChannelRequest(seqTracker, channel, reqSeq);
     }
   };
 
-  const fetchDetails = async (options?: { force?: boolean }): Promise<void> => {
-    if (!active || !fetchFn) {
-      return;
-    }
-    if (!options?.force && !canStartChannelPoll(seqTracker, 'details')) {
-      return;
-    }
-    const issued = issueChannelRequest(seqTracker, 'details');
-    seqTracker = issued.nextState;
-    const reqSeq = issued.requestSeq;
+  const fetchLive = async (options?: { force?: boolean }): Promise<void> => {
+    await runChannelGet<LiveSnapshotPayload & { error?: string }>(
+      'live',
+      'api/live',
+      liveTimeoutMs,
+      '实时采样请求失败',
+      (body) => env.onLiveUpdate(() => body),
+      options,
+    );
+  };
 
-    try {
-      const resp = await fetchFn(buildApiUrl(env.basePath, 'api/details'), {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: buildHeaders(false),
-      });
-      const body = (await resp.json().catch(() => null)) as
-        | (DetailsSnapshotPayload & { error?: string })
-        | null;
-      if (!active) {
-        return;
-      }
-      if (!resp.ok || !body || body.ok === false) {
-        throw new Error(body?.error || `详情采样请求失败 (${resp.status})`);
-      }
-      const check = acceptChannelResponse(seqTracker, 'details', reqSeq);
-      seqTracker = check.nextState;
-      if (!check.accepted) {
-        return;
-      }
-      env.onDetailsUpdate(body);
-    } catch (err) {
-      if (active && shouldReportChannelError(seqTracker, 'details', reqSeq)) {
-        const msg = err instanceof Error ? err.message : '读取硬件与容器详情失败';
-        env.onToast(msg);
-      }
-    } finally {
-      seqTracker = completeChannelRequest(seqTracker, 'details', reqSeq);
-    }
+  const fetchDetails = async (options?: { force?: boolean }): Promise<void> => {
+    await runChannelGet<DetailsSnapshotPayload & { error?: string }>(
+      'details',
+      'api/details',
+      detailsTimeoutMs,
+      '详情采样请求失败',
+      (body) => env.onDetailsUpdate(body),
+      options,
+    );
   };
 
   const refreshAll = async (): Promise<void> => {
@@ -382,7 +464,8 @@ export function createDeviceManagerRuntimeController(
     }
     mutating = true;
     env.onMutatingChange?.(true);
-    // Invalidate any in-flight live GET issued before the policy mutation started
+    // Abort and invalidate any in-flight live GET issued before the policy mutation started
+    abortChannelInFlight('live', true);
     seqTracker = invalidateChannelInFlight(seqTracker, 'live');
 
     try {
@@ -407,7 +490,8 @@ export function createDeviceManagerRuntimeController(
       if (!resp.ok || !body?.ok || !body.ups) {
         throw new Error(body?.error || `设置 UPS 保护策略失败 (${resp.status})`);
       }
-      // Invalidate any live GET issued while POST was in flight so stale snapshots cannot overwrite
+      // Abort and invalidate any live GET issued while POST was in flight so stale snapshots cannot overwrite
+      abortChannelInFlight('live', true);
       seqTracker = invalidateChannelInFlight(seqTracker, 'live');
       const updatedUps = body.ups;
       env.onLiveUpdate((prev) =>
@@ -480,6 +564,8 @@ export function createDeviceManagerRuntimeController(
     active = false;
     clearTimers();
     doc?.removeEventListener?.('visibilitychange', onVisibilityChange);
+    abortChannelInFlight('live', true);
+    abortChannelInFlight('details', true);
     seqTracker = invalidateChannelInFlight(
       invalidateChannelInFlight(seqTracker, 'live'),
       'details',

@@ -17,15 +17,43 @@
 
   var LIVE_POLL_MS = 2000;
   var DETAILS_POLL_MS = 15000;
+  var LIVE_TIMEOUT_MS = context.liveTimeoutMs || 8000;
+  var DETAILS_TIMEOUT_MS = context.detailsTimeoutMs || 20000;
+  var HISTORY_MAX_GAP_MS = 180000;
   var liveTimer = null;
   var detailsTimer = null;
   var liveIssuedSeq = 0;
   var liveAcceptedSeq = 0;
   var liveInFlightSeq = null;
   var liveInvalidatedSeq = 0;
+  var liveInFlightControl = null;
   var detailsIssuedSeq = 0;
   var detailsAcceptedSeq = 0;
   var detailsInFlightSeq = null;
+  var detailsInFlightControl = null;
+
+  function scheduleTimeout(fn, ms) {
+    if (window && typeof window.setTimeout === "function") {
+      return window.setTimeout(fn, ms);
+    }
+    if (typeof setTimeout === "function") {
+      var timer = setTimeout(fn, ms);
+      if (timer && typeof timer.unref === "function") {
+        timer.unref();
+      }
+      return timer;
+    }
+    return null;
+  }
+
+  function cancelTimeout(id) {
+    if (id == null) return;
+    if (window && typeof window.clearTimeout === "function") {
+      window.clearTimeout(id);
+    } else if (typeof clearTimeout === "function") {
+      clearTimeout(id);
+    }
+  }
   var currentHistoryMetric = "cpuPercent";
   var latestHistoryPoints = [];
 
@@ -335,36 +363,104 @@
 
   function renderHistoryChart() {
     var box = $("historyBox");
-    var pts = (latestHistoryPoints || []).filter(function (p) {
-      return p && p[currentHistoryMetric] != null && !isNaN(p[currentHistoryMetric]);
-    });
-    if (!pts.length) {
+    var rawPoints = latestHistoryPoints || [];
+    var valid = [];
+    var allTimestamps = [];
+    var sawMissingSinceLastValid = false;
+
+    for (var i = 0; i < rawPoints.length; i++) {
+      var pt = rawPoints[i];
+      if (!pt) continue;
+      var atNum = Number(pt.at);
+      var hasValidAt = isFinite(atNum) && atNum > 0;
+      if (hasValidAt) {
+        allTimestamps.push(atNum);
+      }
+      var rawVal = pt[currentHistoryMetric];
+      var hasValue = rawVal != null && !isNaN(Number(rawVal));
+      if (!hasValue) {
+        if (valid.length > 0) {
+          sawMissingSinceLastValid = true;
+        }
+        continue;
+      }
+      var prev = valid.length > 0 ? valid[valid.length - 1] : null;
+      var timeGapExceeded =
+        prev !== null &&
+        hasValidAt &&
+        isFinite(prev.at) &&
+        prev.at > 0 &&
+        (atNum - prev.at > HISTORY_MAX_GAP_MS || atNum < prev.at);
+      valid.push({
+        at: atNum,
+        value: Number(rawVal),
+        hasGapBefore: prev !== null && (sawMissingSinceLastValid || timeGapExceeded),
+      });
+      sawMissingSinceLastValid = false;
+    }
+
+    if (!valid.length) {
       box.innerHTML = '<p class="dm-empty">暂无历史采样点（后台每 60 秒自动记录一次）</p>';
       return;
     }
-    var values = pts.map(function (p) {
-      return Number(p[currentHistoryMetric]);
+    var values = valid.map(function (item) {
+      return item.value;
     });
     var minVal = Math.min.apply(null, values);
     var maxVal = Math.max.apply(null, values);
     var span = maxVal - minVal || 1;
     var w = 720;
     var h = 120;
-    var firstAt = Number(pts[0].at) || 0;
-    var lastAt = Number(pts[pts.length - 1].at) || 0;
-    var timeSpan = lastAt - firstAt;
-    var coords = pts
-      .map(function (pt, idx) {
-        var v = Number(pt[currentHistoryMetric]);
-        var ratioX =
-          pts.length === 1
-            ? 0.5
-            : timeSpan > 0 && pt.at != null
-            ? Math.max(0, Math.min(1, (Number(pt.at) - firstAt) / timeSpan))
-            : idx / (pts.length - 1);
-        var x = pts.length === 1 ? w / 2 : ratioX * (w - 20) + 10;
-        var y = h - 14 - ((v - minVal) / span) * (h - 28);
-        return x.toFixed(1) + "," + y.toFixed(1);
+    var domainStartAt =
+      allTimestamps.length > 0 ? Math.min.apply(null, allTimestamps) : valid[0].at;
+    var domainEndAt =
+      allTimestamps.length > 0
+        ? Math.max.apply(null, allTimestamps)
+        : valid[valid.length - 1].at;
+    var timeSpan = domainEndAt - domainStartAt;
+    var useTimeAxis = isFinite(timeSpan) && timeSpan > 0;
+
+    var plotted = valid.map(function (item, idx) {
+      var ratioX =
+        valid.length === 1 && !useTimeAxis
+          ? 0.5
+          : useTimeAxis && isFinite(item.at) && item.at > 0
+          ? Math.max(0, Math.min(1, (item.at - domainStartAt) / timeSpan))
+          : valid.length === 1
+          ? 0.5
+          : idx / (valid.length - 1);
+      var x = (valid.length === 1 && !useTimeAxis ? w / 2 : ratioX * (w - 20) + 10).toFixed(1);
+      var y = (h - 14 - ((item.value - minVal) / span) * (h - 28)).toFixed(1);
+      return { x: x, y: y, hasGapBefore: item.hasGapBefore };
+    });
+
+    var segments = [];
+    for (var j = 0; j < plotted.length; j++) {
+      if (j === 0 || plotted[j].hasGapBefore) {
+        segments.push([plotted[j]]);
+      } else {
+        segments[segments.length - 1].push(plotted[j]);
+      }
+    }
+
+    var linePath = segments
+      .map(function (seg) {
+        if (seg.length === 1) {
+          return "M " + seg[0].x + " " + seg[0].y + " L " + seg[0].x + " " + seg[0].y;
+        }
+        return (
+          "M " +
+          seg[0].x +
+          " " +
+          seg[0].y +
+          " " +
+          seg
+            .slice(1)
+            .map(function (p) {
+              return "L " + p.x + " " + p.y;
+            })
+            .join(" ")
+        );
       })
       .join(" ");
 
@@ -378,7 +474,7 @@
 
     box.innerHTML =
       '<div class="dm-row-sub" style="margin-bottom:6px">共 ' +
-      pts.length +
+      valid.length +
       " 个采样点 · 最新值 " +
       esc(unitLabel) +
       "</div>" +
@@ -387,8 +483,8 @@
       " " +
       h +
       '" preserveAspectRatio="none">' +
-      '<polyline fill="none" stroke="#ff6900" stroke-width="2.5" points="' +
-      coords +
+      '<path fill="none" stroke="#ff6900" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="' +
+      linePath +
       '" />' +
       "</svg>";
   }
@@ -532,24 +628,82 @@
       .join("");
   }
 
+  function abortLiveInFlight(expectedAbort) {
+    if (!liveInFlightControl) return;
+    liveInFlightControl.expectedAbort = Boolean(expectedAbort);
+    cancelTimeout(liveInFlightControl.timeoutId);
+    liveInFlightControl.timeoutId = null;
+    try {
+      if (liveInFlightControl.controller) liveInFlightControl.controller.abort();
+    } catch (_e) {}
+    if (liveInFlightControl.cancelWait) {
+      liveInFlightControl.cancelWait(new Error(expectedAbort ? "cancelled" : "timeout"));
+    }
+    liveInFlightControl = null;
+  }
+
+  function abortDetailsInFlight(expectedAbort) {
+    if (!detailsInFlightControl) return;
+    detailsInFlightControl.expectedAbort = Boolean(expectedAbort);
+    cancelTimeout(detailsInFlightControl.timeoutId);
+    detailsInFlightControl.timeoutId = null;
+    try {
+      if (detailsInFlightControl.controller) detailsInFlightControl.controller.abort();
+    } catch (_e) {}
+    if (detailsInFlightControl.cancelWait) {
+      detailsInFlightControl.cancelWait(new Error(expectedAbort ? "cancelled" : "timeout"));
+    }
+    detailsInFlightControl = null;
+  }
+
   function fetchLive(force) {
     if (!force && liveInFlightSeq !== null) return Promise.resolve();
     var reqSeq = ++liveIssuedSeq;
     liveInFlightSeq = reqSeq;
-    return fetch(resolveApiUrl("live"), {
-      method: "GET",
-      headers: authHeaders(false),
-      cache: "no-store",
-      credentials: "same-origin",
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var control = {
+      reqSeq: reqSeq,
+      controller: controller,
+      timeoutId: null,
+      expectedAbort: false,
+      cancelWait: null,
+    };
+    liveInFlightControl = control;
+
+    return new Promise(function (resolve, reject) {
+      control.cancelWait = reject;
+      control.timeoutId = scheduleTimeout(function () {
+        control.timeoutId = null;
+        try {
+          if (controller) controller.abort();
+        } catch (_e) {}
+        reject(new Error("实时状态采样超时"));
+      }, LIVE_TIMEOUT_MS);
+
+      var fetchOpts = {
+        method: "GET",
+        headers: authHeaders(false),
+        cache: "no-store",
+        credentials: "same-origin",
+      };
+      if (controller) fetchOpts.signal = controller.signal;
+
+      fetch(resolveApiUrl("live"), fetchOpts)
+        .then(function (res) {
+          return res.json().then(function (body) {
+            resolve({ status: res.status, body: body });
+          });
+        })
+        .catch(reject);
     })
-      .then(function (res) {
-        return res.json().then(function (body) {
-          return { status: res.status, body: body };
-        });
-      })
       .then(function (result) {
+        cancelTimeout(control.timeoutId);
+        control.timeoutId = null;
+        if (liveInFlightControl === control) liveInFlightControl = null;
         if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
-        if (!active || reqSeq <= liveAcceptedSeq || reqSeq <= liveInvalidatedSeq) return;
+        if (!active || control.expectedAbort || reqSeq <= liveAcceptedSeq || reqSeq <= liveInvalidatedSeq) {
+          return;
+        }
         if (result.status !== 200 || !result.body || !result.body.ok) {
           if (reqSeq === liveIssuedSeq) {
             showError((result.body && result.body.error) || "实时状态读取失败");
@@ -561,8 +715,13 @@
         renderLive(result.body);
       })
       .catch(function () {
+        cancelTimeout(control.timeoutId);
+        control.timeoutId = null;
+        if (liveInFlightControl === control) liveInFlightControl = null;
         if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
-        if (!active || reqSeq !== liveIssuedSeq || reqSeq <= liveInvalidatedSeq) return;
+        if (!active || control.expectedAbort || reqSeq !== liveIssuedSeq || reqSeq <= liveInvalidatedSeq) {
+          return;
+        }
         showError("无法连接设备管家本地服务");
       });
   }
@@ -571,20 +730,48 @@
     if (!force && detailsInFlightSeq !== null) return Promise.resolve();
     var reqSeq = ++detailsIssuedSeq;
     detailsInFlightSeq = reqSeq;
-    return fetch(resolveApiUrl("details"), {
-      method: "GET",
-      headers: authHeaders(false),
-      cache: "no-store",
-      credentials: "same-origin",
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var control = {
+      reqSeq: reqSeq,
+      controller: controller,
+      timeoutId: null,
+      expectedAbort: false,
+      cancelWait: null,
+    };
+    detailsInFlightControl = control;
+
+    return new Promise(function (resolve, reject) {
+      control.cancelWait = reject;
+      control.timeoutId = scheduleTimeout(function () {
+        control.timeoutId = null;
+        try {
+          if (controller) controller.abort();
+        } catch (_e) {}
+        reject(new Error("详情采样超时"));
+      }, DETAILS_TIMEOUT_MS);
+
+      var fetchOpts = {
+        method: "GET",
+        headers: authHeaders(false),
+        cache: "no-store",
+        credentials: "same-origin",
+      };
+      if (controller) fetchOpts.signal = controller.signal;
+
+      fetch(resolveApiUrl("details"), fetchOpts)
+        .then(function (res) {
+          return res.json().then(function (body) {
+            resolve({ status: res.status, body: body });
+          });
+        })
+        .catch(reject);
     })
-      .then(function (res) {
-        return res.json().then(function (body) {
-          return { status: res.status, body: body };
-        });
-      })
       .then(function (result) {
+        cancelTimeout(control.timeoutId);
+        control.timeoutId = null;
+        if (detailsInFlightControl === control) detailsInFlightControl = null;
         if (detailsInFlightSeq === reqSeq) detailsInFlightSeq = null;
-        if (!active || reqSeq <= detailsAcceptedSeq) return;
+        if (!active || control.expectedAbort || reqSeq <= detailsAcceptedSeq) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
           return;
         }
@@ -595,11 +782,15 @@
         renderHistoryChart();
       })
       .catch(function () {
+        cancelTimeout(control.timeoutId);
+        control.timeoutId = null;
+        if (detailsInFlightControl === control) detailsInFlightControl = null;
         if (detailsInFlightSeq === reqSeq) detailsInFlightSeq = null;
       });
   }
 
   function toggleUpsPolicy(enabled) {
+    abortLiveInFlight(true);
     liveInvalidatedSeq = liveIssuedSeq;
     liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
     liveInFlightSeq = null;
@@ -619,6 +810,7 @@
       .then(function (result) {
         if (!active) return;
         if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
+          abortLiveInFlight(true);
           liveInvalidatedSeq = liveIssuedSeq;
           liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
           liveInFlightSeq = null;
@@ -700,6 +892,8 @@
   return function () {
     active = false;
     stopPolling();
+    abortLiveInFlight(true);
+    abortDetailsInFlight(true);
     document.removeEventListener('visibilitychange', onVisibilityChange);
   };
   }
