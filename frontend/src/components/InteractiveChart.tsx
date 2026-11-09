@@ -192,16 +192,27 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
               </g>
             ))}
 
-            {/* Area Fill & Primary Metric Curve */}
+            {/* Area Fill & Primary Metric Curve (Segmented across missing-data gaps) */}
             <path d={geometry.areaPath} fill={`url(#area-${gradientId})`} />
-            <polyline
+            <path
+              d={geometry.linePath}
               fill="none"
               stroke="var(--accent-primary)"
               strokeWidth="2.25"
               strokeLinecap="round"
               strokeLinejoin="round"
-              points={geometry.polylinePoints}
             />
+            {geometry.segments
+              .filter((seg) => seg.length === 1)
+              .map((seg) => (
+                <circle
+                  key={seg[0].at}
+                  cx={seg[0].x}
+                  cy={seg[0].y}
+                  r="3"
+                  fill="var(--accent-primary)"
+                />
+              ))}
 
             {/* Crosshair & Active Sample Point Indicator */}
             {activePoint && (

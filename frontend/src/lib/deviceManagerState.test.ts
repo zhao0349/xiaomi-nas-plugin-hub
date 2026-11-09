@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   acceptChannelResponse,
+  canStartChannelPoll,
+  completeChannelRequest,
   createPollingSequenceTracker,
   deriveChartGeometry,
   deriveDockerContainerModel,
@@ -11,13 +15,21 @@ import {
   deriveSmartDriveModel,
   deriveUpsPanelModel,
   findNearestPointByX,
+  invalidateChannelInFlight,
   issueChannelRequest,
   reconcileSelectedPoint,
+  shouldReportChannelError,
   type HistoryPoint,
 } from './deviceManagerState.ts';
+import {
+  createDeviceManagerRuntimeController,
+  DeviceManagerApp,
+  type DetailsSnapshotPayload,
+  type LiveSnapshotPayload,
+} from '../DeviceManagerApp.tsx';
 
 describe('PollingSequenceTracker (SECURITY_ARCHITECTURE.md §3.4)', () => {
-  it('accepts strictly latest sequence per channel and rejects out-of-order responses regardless of wall-clock rollback', () => {
+  it('accepts strictly monotonic sequence per channel and rejects out-of-order responses regardless of wall-clock rollback', () => {
     let tracker = createPollingSequenceTracker();
     const req1 = issueChannelRequest(tracker, 'live');
     tracker = req1.nextState;
@@ -38,6 +50,46 @@ describe('PollingSequenceTracker (SECURITY_ARCHITECTURE.md §3.4)', () => {
     tracker = detailsReq1.nextState;
     const detailsRes1 = acceptChannelResponse(tracker, 'details', detailsReq1.requestSeq);
     assert.equal(detailsRes1.accepted, true);
+  });
+
+  it('does not starve slow in-flight responses when a newer request was issued but not yet accepted, and enforces per-channel in-flight backpressure', () => {
+    let tracker = createPollingSequenceTracker();
+    assert.equal(canStartChannelPoll(tracker, 'live'), true);
+
+    const req1 = issueChannelRequest(tracker, 'live');
+    tracker = req1.nextState;
+    // While req1 is in flight, periodic poll backpressure blocks duplicate overlapping issue
+    assert.equal(canStartChannelPoll(tracker, 'live'), false);
+
+    // Even if a forced refresh issues req2 while req1 is still in flight,
+    // req1 completing first must be accepted so the UI never starves
+    const req2 = issueChannelRequest(tracker, 'live');
+    tracker = req2.nextState;
+
+    const res1 = acceptChannelResponse(tracker, 'live', req1.requestSeq);
+    assert.equal(res1.accepted, true);
+    tracker = res1.nextState;
+
+    const res2 = acceptChannelResponse(tracker, 'live', req2.requestSeq);
+    assert.equal(res2.accepted, true);
+    tracker = res2.nextState;
+    assert.equal(canStartChannelPoll(tracker, 'live'), true);
+  });
+
+  it('invalidates in-flight GET requests when a POST mutation occurs and suppresses stale error toasts', () => {
+    let tracker = createPollingSequenceTracker();
+    const req1 = issueChannelRequest(tracker, 'live');
+    tracker = req1.nextState;
+    assert.equal(shouldReportChannelError(tracker, 'live', req1.requestSeq), true);
+
+    // Mutation invalidates all in-flight live GETs
+    tracker = invalidateChannelInFlight(tracker, 'live');
+    assert.equal(shouldReportChannelError(tracker, 'live', req1.requestSeq), false);
+
+    const res1 = acceptChannelResponse(tracker, 'live', req1.requestSeq);
+    assert.equal(res1.accepted, false);
+    tracker = completeChannelRequest(tracker, 'live', req1.requestSeq);
+    assert.equal(canStartChannelPoll(tracker, 'live'), true);
   });
 });
 
@@ -122,7 +174,7 @@ describe('deriveUpsPanelModel (UI_UX_DESIGN.md §7.2 3D orthogonal state)', () =
     assert.match(model.headline, /自动关机保护未开启/);
   });
 
-  it('Case B: promotes to top with danger tone and Type C countdown bar when UPS battery active and policy enabled', () => {
+  it('Case B (active timer): promotes to top with danger tone and Type C countdown bar when UPS battery active, policy enabled, and timer.active is true', () => {
     const model = deriveUpsPanelModel({
       available: true,
       state: 'UPS',
@@ -132,7 +184,7 @@ describe('deriveUpsPanelModel (UI_UX_DESIGN.md §7.2 3D orthogonal state)', () =
       timer: {
         active: true,
         elapsedSec: 60,
-        remainingSec: 240,
+        remainingSec: 215,
         startedAt: 1700000000,
       },
     });
@@ -140,8 +192,31 @@ describe('deriveUpsPanelModel (UI_UX_DESIGN.md §7.2 3D orthogonal state)', () =
     assert.equal(model.promotedToTop, true);
     assert.equal(model.tone, 'danger');
     assert.notEqual(model.countdownBar, null);
-    assert.equal(model.countdownBar?.valueLabel, '预计 04 分 00 秒 后安全关机');
+    // Uses authoritative remainingSec (215s = 03:35) from server timer
+    assert.equal(model.countdownBar?.valueLabel, '预计 03 分 35 秒 后安全关机');
+    assert.match(model.headline, /预计 03 分 35 秒 后安全关机/);
     assert.match(model.policyOffNotice, /关闭后将立即清除当前关机倒计时/);
+  });
+
+  it('Case B (pending timer): does NOT fabricate countdown bar when state=UPS and policyEnabled=true but timer.active is false', () => {
+    const model = deriveUpsPanelModel({
+      available: true,
+      state: 'UPS',
+      health: 'HEALTH',
+      policyEnabled: true,
+      shutdownAfterSec: 300,
+      timer: {
+        active: false,
+        elapsedSec: 0,
+        remainingSec: null,
+        startedAt: null,
+      },
+    });
+    assert.equal(model.caseKind, 'case_b_ups_pending_timer');
+    assert.equal(model.promotedToTop, true);
+    assert.equal(model.tone, 'warn');
+    assert.equal(model.countdownBar, null);
+    assert.match(model.headline, /等待后端确认计时/);
   });
 
   it('Case C: promotes to top with danger tone when ADAPTER power is normal but UPS hardware health is UNHEALTH', () => {
@@ -157,6 +232,57 @@ describe('deriveUpsPanelModel (UI_UX_DESIGN.md §7.2 3D orthogonal state)', () =
     assert.equal(model.tone, 'danger');
     assert.equal(model.countdownBar, null);
     assert.match(model.headline, /当前仍为适配器供电/);
+  });
+
+  it('Partial / unconfirmed UCI states: does not render green normal_adapter or claim ADAPTER when state or health is null/unknown', () => {
+    const missingStateHealthy = deriveUpsPanelModel({
+      available: true,
+      state: null,
+      health: 'HEALTH',
+      policyEnabled: false,
+      shutdownAfterSec: 300,
+    });
+    assert.equal(missingStateHealthy.caseKind, 'unconfirmed_state');
+    assert.equal(missingStateHealthy.tone, 'warn');
+    assert.equal(missingStateHealthy.supplyText, '未知');
+    assert.equal(missingStateHealthy.healthText, '正常 (HEALTH)');
+    assert.doesNotMatch(missingStateHealthy.headline, /适配器（市电）/);
+
+    const adapterMissingHealth = deriveUpsPanelModel({
+      available: true,
+      state: 'ADAPTER',
+      health: null,
+      policyEnabled: true,
+      shutdownAfterSec: 300,
+    });
+    assert.equal(adapterMissingHealth.caseKind, 'unconfirmed_state');
+    assert.equal(adapterMissingHealth.tone, 'warn');
+    assert.equal(adapterMissingHealth.supplyText, '市电适配器 (ADAPTER)');
+    assert.equal(adapterMissingHealth.healthText, '未知');
+
+    const missingStateUnhealthy = deriveUpsPanelModel({
+      available: true,
+      state: null,
+      health: 'UNHEALTH',
+      policyEnabled: true,
+      shutdownAfterSec: 300,
+    });
+    assert.equal(missingStateUnhealthy.caseKind, 'case_c_adapter_unhealth');
+    assert.equal(missingStateUnhealthy.promotedToTop, true);
+    assert.equal(missingStateUnhealthy.supplyText, '未知');
+    assert.match(missingStateUnhealthy.headline, /当前供电来源未确认/);
+    assert.doesNotMatch(missingStateUnhealthy.headline, /当前仍为适配器供电/);
+
+    const unknownEnum = deriveUpsPanelModel({
+      available: true,
+      state: 'BYPASS_MODE',
+      health: 'DEGRADED',
+      policyEnabled: false,
+      shutdownAfterSec: 300,
+    });
+    assert.equal(unknownEnum.caseKind, 'unconfirmed_state');
+    assert.equal(unknownEnum.supplyText, '未知 (BYPASS_MODE)');
+    assert.equal(unknownEnum.healthText, '未知 (DEGRADED)');
   });
 });
 
@@ -262,6 +388,7 @@ describe('InteractiveChart geometry & pinned point preservation across polling',
   it('computes SVG coordinates, grid lines, and preserves pinned point when new polling points arrive', () => {
     const geom1 = deriveChartGeometry(samplePoints, 'cpuPercent', 760, 240);
     assert.equal(geom1.plottedPoints.length, 3);
+    assert.equal(geom1.segments.length, 1);
     assert.equal(geom1.gridLines.length, 5);
 
     const pinnedAt = samplePoints[1].at;
@@ -286,5 +413,358 @@ describe('InteractiveChart geometry & pinned point preservation across polling',
     const nearest = findNearestPointByX(geom2.plottedPoints, geom2.plottedPoints[1].x + 2);
     assert.notEqual(nearest, null);
     assert.equal(nearest?.at, pinnedAt);
+  });
+
+  it('scales X axis by actual timestamp and breaks segments across outages or null metric samples', () => {
+    const t0 = 1700000000000;
+    const gappedPoints: HistoryPoint[] = [
+      {
+        at: t0,
+        cpuPercent: 20,
+        memoryPercent: 40,
+        storagePercent: 50,
+        maxTempCelsius: 40,
+        networkBps: 1000,
+        diskIoBps: 1000,
+      },
+      {
+        at: t0 + 60_000, // +1 min
+        cpuPercent: 25,
+        memoryPercent: 41,
+        storagePercent: 50,
+        maxTempCelsius: 41,
+        networkBps: 1200,
+        diskIoBps: 1100,
+      },
+      {
+        at: t0 + 120_000, // +2 min: explicit null sample for maxTempCelsius
+        cpuPercent: 28,
+        memoryPercent: 42,
+        storagePercent: 50,
+        maxTempCelsius: null,
+        networkBps: 1300,
+        diskIoBps: 1200,
+      },
+      {
+        at: t0 + 180_000, // +3 min: resumes after null sample
+        cpuPercent: 30,
+        memoryPercent: 42,
+        storagePercent: 50,
+        maxTempCelsius: 44,
+        networkBps: 1400,
+        diskIoBps: 1300,
+      },
+      {
+        at: t0 + 7_200_000, // +120 min (2-hour outage gap)
+        cpuPercent: 60,
+        memoryPercent: 55,
+        storagePercent: 51,
+        maxTempCelsius: 52,
+        networkBps: 5000,
+        diskIoBps: 4000,
+      },
+    ];
+
+    const tempGeom = deriveChartGeometry(gappedPoints, 'maxTempCelsius', 760, 240);
+    // 4 valid points across 3 disconnected segments: [t0, t0+1m], [t0+3m], [t0+120m]
+    assert.equal(tempGeom.plottedPoints.length, 4);
+    assert.equal(tempGeom.segments.length, 3);
+    assert.equal(tempGeom.segments[0].length, 2);
+    assert.equal(tempGeom.segments[1].length, 1);
+    assert.equal(tempGeom.segments[2].length, 1);
+
+    // Verify X coordinate is proportional to timestamp, not point index:
+    // t0+1m is 1/120th of the 2-hour window, so its X must be very close to padLeft (56),
+    // nowhere near padLeft + 0.33 * plotW (~283).
+    assert.equal(tempGeom.plottedPoints[0].x, 56);
+    assert.ok(
+      tempGeom.plottedPoints[1].x < 70,
+      `Expected t0+1m X (${tempGeom.plottedPoints[1].x}) to reflect 1/120 of 2h span (< 70)`,
+    );
+    assert.equal(tempGeom.plottedPoints[3].x, 740);
+
+    // Line path contains 3 separate 'M ' move commands for the 3 segments
+    const moveCommands = tempGeom.linePath.match(/M /g) ?? [];
+    assert.equal(moveCommands.length, 3);
+  });
+});
+
+describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET↔POST Interleaving, SSR DOM)', () => {
+  it('handles slow 3s requests under 2s polling without starvation and cleans up timers/listeners on stop()', async () => {
+    const intervals = new Map<number, { fn: () => void; ms: number }>();
+    const listeners = new Map<string, () => void>();
+    let nextTimerId = 1;
+    const pendingLiveResolvers: Array<(payload: LiveSnapshotPayload) => void> = [];
+    const liveUpdates: LiveSnapshotPayload[] = [];
+    const toasts: string[] = [];
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/pluginhub/apps/devicemanager',
+      sessionToken: 'sess-1',
+      csrfToken: 'csrf-1',
+      setIntervalImpl: (fn, ms) => {
+        const id = nextTimerId++;
+        intervals.set(id, { fn, ms });
+        return id;
+      },
+      clearIntervalImpl: (id) => {
+        intervals.delete(id as number);
+      },
+      documentLike: {
+        hidden: false,
+        addEventListener: (type, fn) => listeners.set(type, fn),
+        removeEventListener: (type) => listeners.delete(type),
+      },
+      fetchImpl: (async (url: string) => {
+        if (url.endsWith('/api/live')) {
+          const body = await new Promise<LiveSnapshotPayload>((resolve) => {
+            pendingLiveResolvers.push(resolve);
+          });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => body,
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, sampledAtMs: 1000 }),
+        } as Response;
+      }) as typeof fetch,
+      onLiveUpdate: (updater) => {
+        const next = updater(liveUpdates[liveUpdates.length - 1] ?? null);
+        if (next) liveUpdates.push(next);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (msg) => toasts.push(msg),
+    });
+
+    // t = 0s: start() issues live request #1
+    ctrl.start();
+    assert.equal(intervals.size, 2);
+    assert.equal(listeners.size, 1);
+    assert.equal(pendingLiveResolvers.length, 1);
+
+    // t = 2s: 2s interval fires while request #1 is still in flight (3s latency)
+    const liveInterval = [...intervals.values()].find((item) => item.ms === 2000)!;
+    liveInterval.fn();
+    // Backpressure must skip issuing a duplicate overlapping request
+    assert.equal(pendingLiveResolvers.length, 1);
+
+    // t = 3s: request #1 completes and MUST be accepted (no starvation)
+    pendingLiveResolvers[0]({ ok: true, updatedAt: '12:00:03' });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(liveUpdates.length, 1);
+    assert.equal(liveUpdates[0].updatedAt, '12:00:03');
+
+    // t = 4s: next 2s interval fires and issues request #2 now that #1 settled
+    liveInterval.fn();
+    assert.equal(pendingLiveResolvers.length, 2);
+    pendingLiveResolvers[1]({ ok: true, updatedAt: '12:00:05' });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(liveUpdates.length, 2);
+    assert.equal(liveUpdates[1].updatedAt, '12:00:05');
+    assert.equal(toasts.length, 0);
+
+    // stop() cleans up intervals and visibilitychange listener
+    ctrl.stop();
+    assert.equal(intervals.size, 0);
+    assert.equal(listeners.size, 0);
+  });
+
+  it('prevents an earlier in-flight GET /api/live from overwriting a newer POST /api/ups/policy response', async () => {
+    let resolveStaleGet!: (val: LiveSnapshotPayload) => void;
+    let resolvePost!: (val: { ok: boolean; ups: LiveSnapshotPayload['ups'] }) => void;
+    let resolveFollowUpGet!: (val: LiveSnapshotPayload) => void;
+    let liveCallCount = 0;
+
+    const stateBox: { live: LiveSnapshotPayload | null } = { live: null };
+    const toasts: string[] = [];
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/pluginhub/apps/devicemanager',
+      sessionToken: 'sess-1',
+      csrfToken: 'csrf-1',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/api/ups/policy') && init?.method === 'POST') {
+          const body = await new Promise<{ ok: boolean; ups: LiveSnapshotPayload['ups'] }>(
+            (resolve) => {
+              resolvePost = resolve;
+            },
+          );
+          return {
+            ok: true,
+            status: 200,
+            json: async () => body,
+          } as Response;
+        }
+        if (url.endsWith('/api/live')) {
+          liveCallCount += 1;
+          if (liveCallCount === 1) {
+            const body = await new Promise<LiveSnapshotPayload>((resolve) => {
+              resolveStaleGet = resolve;
+            });
+            return { ok: true, status: 200, json: async () => body } as Response;
+          }
+          const body = await new Promise<LiveSnapshotPayload>((resolve) => {
+            resolveFollowUpGet = resolve;
+          });
+          return { ok: true, status: 200, json: async () => body } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch,
+      onLiveUpdate: (updater) => {
+        stateBox.live = updater(stateBox.live);
+      },
+      onDetailsUpdate: () => {},
+      onToast: (msg) => toasts.push(msg),
+    });
+
+    // 1. Start GET /api/live #1 (which will return stale policyEnabled: false)
+    const get1Promise = ctrl.fetchLive();
+
+    // 2. While GET #1 is in flight, user enables UPS policy via POST /api/ups/policy
+    const postPromise = ctrl.toggleUpsPolicy(true);
+
+    // 3. POST succeeds first with policyEnabled=true, timer.active=false (snapshot before next tick)
+    resolvePost({
+      ok: true,
+      ups: {
+        available: true,
+        state: 'UPS',
+        health: 'HEALTH',
+        policyEnabled: true,
+        shutdownAfterSec: 300,
+        timer: { active: false, elapsedSec: 0, remainingSec: null, startedAt: null },
+      },
+    });
+    await postPromise;
+
+    assert.equal(stateBox.live?.ups?.policyEnabled, true);
+    const pendingModel = deriveUpsPanelModel(stateBox.live?.ups);
+    assert.equal(pendingModel.caseKind, 'case_b_ups_pending_timer');
+    assert.equal(pendingModel.countdownBar, null);
+
+    // 4. Stale GET #1 finishes AFTER POST with old policyEnabled=false — MUST be ignored!
+    resolveStaleGet({
+      ok: true,
+      ups: {
+        available: true,
+        state: 'UPS',
+        health: 'HEALTH',
+        policyEnabled: false,
+        shutdownAfterSec: 300,
+        timer: { active: false, elapsedSec: 0, remainingSec: null, startedAt: null },
+      },
+    });
+    await get1Promise;
+    assert.equal(
+      stateBox.live?.ups?.policyEnabled,
+      true,
+      'Stale pre-mutation GET /api/live must not overwrite POST /api/ups/policy state',
+    );
+
+    // 5. Follow-up GET #2 triggered after POST returns backend-confirmed timer.active=true
+    resolveFollowUpGet({
+      ok: true,
+      ups: {
+        available: true,
+        state: 'UPS',
+        health: 'HEALTH',
+        policyEnabled: true,
+        shutdownAfterSec: 300,
+        timer: { active: true, elapsedSec: 15, remainingSec: 285, startedAt: 1700000000 },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const activeModel = deriveUpsPanelModel(stateBox.live?.ups);
+    assert.equal(activeModel.caseKind, 'case_b_ups_countdown');
+    assert.notEqual(activeModel.countdownBar, null);
+    assert.equal(activeModel.countdownBar?.valueLabel, '预计 04 分 45 秒 后安全关机');
+  });
+
+  it('renders DeviceManagerApp markup accurately for pending UPS timer, partial UCI state, and segmented 24h chart', () => {
+    const pendingTimerLive: LiveSnapshotPayload = {
+      ok: true,
+      updatedAt: '14:32:08',
+      ups: {
+        available: true,
+        state: 'UPS',
+        health: 'HEALTH',
+        policyEnabled: true,
+        shutdownAfterSec: 300,
+        timer: { active: false, elapsedSec: 0, remainingSec: null, startedAt: null },
+      },
+    };
+    const gappedDetails: DetailsSnapshotPayload = {
+      ok: true,
+      history: {
+        intervalSec: 60,
+        maxPoints: 1440,
+        points: [
+          {
+            at: 1700000000000,
+            cpuPercent: 15,
+            memoryPercent: 40,
+            storagePercent: 50,
+            maxTempCelsius: 40,
+            networkBps: 1000,
+            diskIoBps: 1000,
+          },
+          {
+            at: 1700000060000,
+            cpuPercent: 20,
+            memoryPercent: 41,
+            storagePercent: 50,
+            maxTempCelsius: 41,
+            networkBps: 1000,
+            diskIoBps: 1000,
+          },
+          {
+            at: 1700007200000, // 2h gap
+            cpuPercent: 55,
+            memoryPercent: 48,
+            storagePercent: 50,
+            maxTempCelsius: 46,
+            networkBps: 2000,
+            diskIoBps: 2000,
+          },
+        ],
+      },
+    };
+
+    const htmlPending = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: pendingTimerLive,
+          initialDetails: gappedDetails,
+        },
+      }),
+    );
+    assert.match(htmlPending, /id="upsPanel" data-placement="top-promoted" data-case="case_b_ups_pending_timer"/);
+    assert.match(htmlPending, /等待后端确认计时/);
+    assert.doesNotMatch(htmlPending, /id="upsCountdownBar"/);
+
+    const partialUciLive: LiveSnapshotPayload = {
+      ok: true,
+      updatedAt: '14:35:00',
+      ups: {
+        available: true,
+        state: null,
+        health: 'HEALTH',
+        policyEnabled: false,
+        shutdownAfterSec: 300,
+      },
+    };
+    const htmlPartial = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: partialUciLive,
+        },
+      }),
+    );
+    assert.match(htmlPartial, /UPS 状态未完整确认/);
+    assert.doesNotMatch(htmlPartial, /市电供电正常/);
   });
 });

@@ -3,7 +3,14 @@
 
   function mount(root, context) {
   context = context || {};
-  if (typeof globalThis.__HyperGlassDeviceManagerMount === "function") {
+  if (
+    typeof globalThis.__HyperGlassDeviceManagerMount === "function" &&
+    typeof HTMLElement !== "undefined" &&
+    (root instanceof HTMLElement ||
+      (root &&
+        typeof root.querySelector === "function" &&
+        root.querySelector(".dm-shell") instanceof HTMLElement))
+  ) {
     return globalThis.__HyperGlassDeviceManagerMount(root, context);
   }
   var active = true;
@@ -14,8 +21,11 @@
   var detailsTimer = null;
   var liveIssuedSeq = 0;
   var liveAcceptedSeq = 0;
+  var liveInFlightSeq = null;
+  var liveInvalidatedSeq = 0;
   var detailsIssuedSeq = 0;
   var detailsAcceptedSeq = 0;
+  var detailsInFlightSeq = null;
   var currentHistoryMetric = "cpuPercent";
   var latestHistoryPoints = [];
 
@@ -294,21 +304,30 @@
     } else if (ups.state === "UPS") {
       badge.className = "dm-pill warn";
       badge.textContent = "后备供电中";
-    } else {
+    } else if (ups.state === "ADAPTER" && ups.health === "HEALTH") {
       badge.className = "dm-pill ok";
       badge.textContent = "供电正常";
+    } else {
+      badge.className = "dm-pill warn";
+      badge.textContent = "状态未确认";
     }
 
     var timer = ups.timer || {};
     if (!ups.policyEnabled) {
       $("upsCountdown").textContent = "自动关机未启用";
     } else if (ups.state === "UPS" && timer.active) {
+      var rem =
+        timer.remainingSec != null && !isNaN(timer.remainingSec)
+          ? Number(timer.remainingSec)
+          : Math.max(0, (Number(ups.shutdownAfterSec) || 300) - Number(timer.elapsedSec || 0));
       $("upsCountdown").textContent =
         "已持续 " +
         fmtDuration(timer.elapsedSec) +
         " · 剩余 " +
-        fmtDuration(timer.remainingSec) +
+        fmtDuration(rem) +
         " 后关机";
+    } else if (ups.state === "UPS" && !timer.active) {
+      $("upsCountdown").textContent = "已开启保护（等待后端确认启动计时）";
     } else {
       $("upsCountdown").textContent = "待机（连续后备供电 5 分钟触发）";
     }
@@ -331,9 +350,19 @@
     var span = maxVal - minVal || 1;
     var w = 720;
     var h = 120;
-    var coords = values
-      .map(function (v, idx) {
-        var x = values.length === 1 ? w / 2 : (idx / (values.length - 1)) * (w - 20) + 10;
+    var firstAt = Number(pts[0].at) || 0;
+    var lastAt = Number(pts[pts.length - 1].at) || 0;
+    var timeSpan = lastAt - firstAt;
+    var coords = pts
+      .map(function (pt, idx) {
+        var v = Number(pt[currentHistoryMetric]);
+        var ratioX =
+          pts.length === 1
+            ? 0.5
+            : timeSpan > 0 && pt.at != null
+            ? Math.max(0, Math.min(1, (Number(pt.at) - firstAt) / timeSpan))
+            : idx / (pts.length - 1);
+        var x = pts.length === 1 ? w / 2 : ratioX * (w - 20) + 10;
         var y = h - 14 - ((v - minVal) / span) * (h - 28);
         return x.toFixed(1) + "," + y.toFixed(1);
       })
@@ -503,8 +532,10 @@
       .join("");
   }
 
-  function fetchLive() {
+  function fetchLive(force) {
+    if (!force && liveInFlightSeq !== null) return Promise.resolve();
     var reqSeq = ++liveIssuedSeq;
+    liveInFlightSeq = reqSeq;
     return fetch(resolveApiUrl("live"), {
       method: "GET",
       headers: authHeaders(false),
@@ -517,9 +548,12 @@
         });
       })
       .then(function (result) {
-        if (!active || reqSeq < liveIssuedSeq || reqSeq <= liveAcceptedSeq) return;
+        if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
+        if (!active || reqSeq <= liveAcceptedSeq || reqSeq <= liveInvalidatedSeq) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
-          showError((result.body && result.body.error) || "实时状态读取失败");
+          if (reqSeq === liveIssuedSeq) {
+            showError((result.body && result.body.error) || "实时状态读取失败");
+          }
           return;
         }
         liveAcceptedSeq = reqSeq;
@@ -527,13 +561,16 @@
         renderLive(result.body);
       })
       .catch(function () {
-        if (!active) return;
+        if (liveInFlightSeq === reqSeq) liveInFlightSeq = null;
+        if (!active || reqSeq !== liveIssuedSeq || reqSeq <= liveInvalidatedSeq) return;
         showError("无法连接设备管家本地服务");
       });
   }
 
-  function fetchDetails() {
+  function fetchDetails(force) {
+    if (!force && detailsInFlightSeq !== null) return Promise.resolve();
     var reqSeq = ++detailsIssuedSeq;
+    detailsInFlightSeq = reqSeq;
     return fetch(resolveApiUrl("details"), {
       method: "GET",
       headers: authHeaders(false),
@@ -546,7 +583,8 @@
         });
       })
       .then(function (result) {
-        if (!active || reqSeq < detailsIssuedSeq || reqSeq <= detailsAcceptedSeq) return;
+        if (detailsInFlightSeq === reqSeq) detailsInFlightSeq = null;
+        if (!active || reqSeq <= detailsAcceptedSeq) return;
         if (result.status !== 200 || !result.body || !result.body.ok) {
           return;
         }
@@ -556,10 +594,15 @@
         latestHistoryPoints = (result.body.history && result.body.history.points) || [];
         renderHistoryChart();
       })
-      .catch(function () {});
+      .catch(function () {
+        if (detailsInFlightSeq === reqSeq) detailsInFlightSeq = null;
+      });
   }
 
   function toggleUpsPolicy(enabled) {
+    liveInvalidatedSeq = liveIssuedSeq;
+    liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
+    liveInFlightSeq = null;
     fetch(resolveApiUrl("ups/policy"), {
       method: "POST",
       headers: Object.assign(authHeaders(true), {
@@ -576,10 +619,14 @@
       .then(function (result) {
         if (!active) return;
         if (result.status === 200 && result.body && result.body.ok && result.body.ups) {
+          liveInvalidatedSeq = liveIssuedSeq;
+          liveAcceptedSeq = Math.max(liveAcceptedSeq, liveIssuedSeq);
+          liveInFlightSeq = null;
           renderUps(result.body.ups);
+          fetchLive(true);
         } else {
           showError((result.body && result.body.error) || "更新 UPS 策略失败");
-          fetchLive();
+          fetchLive(true);
         }
       })
       .catch(function () {
@@ -597,10 +644,14 @@
     }
     $("pollBadge").textContent = "实时采样中 (2s)";
     $("pollBadge").className = "dm-badge-live";
-    fetchLive();
-    fetchDetails();
-    liveTimer = window.setInterval(fetchLive, LIVE_POLL_MS);
-    detailsTimer = window.setInterval(fetchDetails, DETAILS_POLL_MS);
+    fetchLive(true);
+    fetchDetails(true);
+    liveTimer = window.setInterval(function () {
+      fetchLive(false);
+    }, LIVE_POLL_MS);
+    detailsTimer = window.setInterval(function () {
+      fetchDetails(false);
+    }, DETAILS_POLL_MS);
   }
 
   function stopPolling() {
@@ -626,8 +677,8 @@
   document.addEventListener("visibilitychange", onVisibilityChange);
 
   $("refreshBtn").addEventListener("click", function () {
-    fetchLive();
-    fetchDetails();
+    fetchLive(true);
+    fetchDetails(true);
   });
 
   $("upsPolicyToggle").addEventListener("change", function (e) {

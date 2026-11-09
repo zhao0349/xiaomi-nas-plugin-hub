@@ -1,21 +1,43 @@
 export type PollingChannel = 'live' | 'details';
 
+export interface PollingChannelState {
+  latestIssuedSeq: number;
+  latestAcceptedSeq: number;
+  inFlightSeq: number | null;
+  invalidatedSeq: number;
+}
+
 export interface PollingSequenceState {
-  live: {
-    latestIssuedSeq: number;
-    latestAcceptedSeq: number;
-  };
-  details: {
-    latestIssuedSeq: number;
-    latestAcceptedSeq: number;
-  };
+  live: PollingChannelState;
+  details: PollingChannelState;
 }
 
 export function createPollingSequenceTracker(): PollingSequenceState {
   return {
-    live: { latestIssuedSeq: 0, latestAcceptedSeq: 0 },
-    details: { latestIssuedSeq: 0, latestAcceptedSeq: 0 },
+    live: {
+      latestIssuedSeq: 0,
+      latestAcceptedSeq: 0,
+      inFlightSeq: null,
+      invalidatedSeq: 0,
+    },
+    details: {
+      latestIssuedSeq: 0,
+      latestAcceptedSeq: 0,
+      inFlightSeq: null,
+      invalidatedSeq: 0,
+    },
   };
+}
+
+/**
+ * Checks whether a periodic poll can be started on `channel` without overlapping
+ * an already in-flight request (per-channel backpressure).
+ */
+export function canStartChannelPoll(
+  state: PollingSequenceState,
+  channel: PollingChannel,
+): boolean {
+  return state[channel].inFlightSeq === null;
 }
 
 export function issueChannelRequest(
@@ -31,6 +53,7 @@ export function issueChannelRequest(
       [channel]: {
         ...current,
         latestIssuedSeq: requestSeq,
+        inFlightSeq: requestSeq,
       },
     },
   };
@@ -39,8 +62,11 @@ export function issueChannelRequest(
 /**
  * Validates whether an incoming polling response should be applied.
  * Per SECURITY_ARCHITECTURE.md §3.4 & UI_UX_DESIGN.md §7.2:
- * Uses strictly monotonic per-channel request sequence IDs rather than
- * comparing wall-clock `sampledAtMs` (which can stall if NTP/clock rolls back).
+ * - Uses strictly monotonic per-channel request sequence IDs (`responseSeq > latestAcceptedSeq`)
+ *   so out-of-order responses never overwrite newer accepted state, regardless of NTP/clock rollback.
+ * - Rejects responses invalidated by a concurrent mutation (`responseSeq <= invalidatedSeq`).
+ * - Does not discard an older in-flight response merely because a newer request was issued before
+ *   any newer response has been accepted, preventing polling starvation when latency > interval.
  */
 export function acceptChannelResponse(
   state: PollingSequenceState,
@@ -48,8 +74,25 @@ export function acceptChannelResponse(
   responseSeq: number,
 ): { accepted: boolean; nextState: PollingSequenceState } {
   const current = state[channel];
-  if (responseSeq < current.latestIssuedSeq || responseSeq <= current.latestAcceptedSeq) {
-    return { accepted: false, nextState: state };
+  if (
+    responseSeq <= 0 ||
+    responseSeq > current.latestIssuedSeq ||
+    responseSeq <= current.latestAcceptedSeq ||
+    responseSeq <= current.invalidatedSeq
+  ) {
+    return {
+      accepted: false,
+      nextState:
+        current.inFlightSeq === responseSeq
+          ? {
+              ...state,
+              [channel]: {
+                ...current,
+                inFlightSeq: null,
+              },
+            }
+          : state,
+    };
   }
   return {
     accepted: true,
@@ -58,9 +101,70 @@ export function acceptChannelResponse(
       [channel]: {
         ...current,
         latestAcceptedSeq: responseSeq,
+        inFlightSeq: current.inFlightSeq === responseSeq ? null : current.inFlightSeq,
       },
     },
   };
+}
+
+/**
+ * Marks a channel request as settled (cleaning up inFlightSeq on completion or failure).
+ */
+export function completeChannelRequest(
+  state: PollingSequenceState,
+  channel: PollingChannel,
+  requestSeq: number,
+): PollingSequenceState {
+  const current = state[channel];
+  if (current.inFlightSeq !== requestSeq) {
+    return state;
+  }
+  return {
+    ...state,
+    [channel]: {
+      ...current,
+      inFlightSeq: null,
+    },
+  };
+}
+
+/**
+ * Invalidates all currently issued/in-flight GET requests on `channel` (e.g., when
+ * a POST mutation such as `/api/ups/policy` is submitted or succeeds) so that an earlier
+ * in-flight GET snapshot can never overwrite the newer mutation state.
+ */
+export function invalidateChannelInFlight(
+  state: PollingSequenceState,
+  channel: PollingChannel,
+): PollingSequenceState {
+  const current = state[channel];
+  const floor = Math.max(current.latestAcceptedSeq, current.latestIssuedSeq);
+  return {
+    ...state,
+    [channel]: {
+      ...current,
+      latestAcceptedSeq: floor,
+      invalidatedSeq: floor,
+      inFlightSeq: null,
+    },
+  };
+}
+
+/**
+ * Returns true only if `requestSeq` is still the latest active request on `channel`
+ * and has not been superseded by a newer accepted response or invalidated by a mutation.
+ */
+export function shouldReportChannelError(
+  state: PollingSequenceState,
+  channel: PollingChannel,
+  requestSeq: number,
+): boolean {
+  const current = state[channel];
+  return (
+    requestSeq === current.latestIssuedSeq &&
+    requestSeq > current.latestAcceptedSeq &&
+    requestSeq > current.invalidatedSeq
+  );
 }
 
 export function clampPercent(value: number | null | undefined): number {
@@ -81,7 +185,7 @@ export function formatBytes(bytes: number | null | undefined): string {
     val /= 1024;
     idx += 1;
   }
-  return `${val.toFixed(val >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`;
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(idx >= 3 ? 2 : 1)} ${units[idx]}`;
 }
 
 export function formatRateBps(bps: number | null | undefined): string {
@@ -91,21 +195,11 @@ export function formatRateBps(bps: number | null | undefined): string {
   return `${formatBytes(bps)}/s`;
 }
 
-export function formatDurationMmSs(seconds: number | null | undefined): string {
-  if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) {
-    return '-- 分 -- 秒';
+export function formatUptimeZh(uptimeSec: number | null | undefined): string {
+  if (uptimeSec === null || uptimeSec === undefined || Number.isNaN(Number(uptimeSec))) {
+    return '不可用';
   }
-  const total = Math.max(0, Math.floor(Number(seconds)));
-  const mm = String(Math.floor(total / 60)).padStart(2, '0');
-  const ss = String(total % 60).padStart(2, '0');
-  return `${mm} 分 ${ss} 秒`;
-}
-
-export function formatUptimeZh(seconds: number | null | undefined): string {
-  if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) {
-    return '运行时间未知';
-  }
-  const total = Math.max(0, Math.floor(Number(seconds)));
+  const total = Math.max(0, Math.floor(Number(uptimeSec)));
   const days = Math.floor(total / 86400);
   const hours = Math.floor((total % 86400) / 3600);
   const mins = Math.floor((total % 3600) / 60);
@@ -118,9 +212,19 @@ export function formatUptimeZh(seconds: number | null | undefined): string {
   return `${mins} 分钟`;
 }
 
+export function formatDurationMmSs(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) {
+    return '00 分 00 秒';
+  }
+  const clean = Math.max(0, Math.floor(Number(sec)));
+  const mm = String(Math.floor(clean / 60)).padStart(2, '0');
+  const ss = String(clean % 60).padStart(2, '0');
+  return `${mm} 分 ${ss} 秒`;
+}
+
 export function formatWallClockTime(
   ms: number | null | undefined,
-  includeSeconds = false,
+  includeSeconds = true,
 ): string {
   if (ms === null || ms === undefined || Number.isNaN(Number(ms)) || Number(ms) <= 0) {
     return includeSeconds ? '--:--:--' : '--:--';
@@ -151,6 +255,7 @@ export type ProgressBarSpec =
       kind: 'ups-countdown';
       elapsedSec: number;
       shutdownAfterSec: number;
+      remainingSec?: number | null;
     };
 
 export type ProgressBarTone =
@@ -279,8 +384,17 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
 
   // Type C: 'ups-countdown'
   const threshold = Math.max(1, Math.floor(Number(spec.shutdownAfterSec) || 300));
-  const elapsed = Math.max(0, Math.floor(Number(spec.elapsedSec) || 0));
-  const remaining = Math.max(0, threshold - elapsed);
+  const rawElapsed = Math.max(0, Math.floor(Number(spec.elapsedSec) || 0));
+  const hasExplicitRemaining =
+    spec.remainingSec !== null &&
+    spec.remainingSec !== undefined &&
+    !Number.isNaN(Number(spec.remainingSec));
+  const remaining = hasExplicitRemaining
+    ? Math.max(0, Math.floor(Number(spec.remainingSec)))
+    : Math.max(0, threshold - rawElapsed);
+  const elapsed = hasExplicitRemaining
+    ? Math.max(rawElapsed, Math.max(0, threshold - remaining))
+    : rawElapsed;
   const fillPercent = clampPercent((elapsed / threshold) * 100);
 
   return {
@@ -313,7 +427,9 @@ export interface UpsSnapshot {
 export type UpsCaseKind =
   | 'unavailable'
   | 'normal_adapter'
+  | 'unconfirmed_state'
   | 'case_a_ups_no_policy'
+  | 'case_b_ups_pending_timer'
   | 'case_b_ups_countdown'
   | 'case_c_adapter_unhealth';
 
@@ -336,7 +452,8 @@ export interface UpsPanelModel {
 /**
  * UPS 3-Dimension Orthogonal State Decoupling & Dynamic Top-Promotion (UI_UX_DESIGN.md §7.2):
  * Decouples supply `state` (ADAPTER | UPS), hardware `health` (HEALTH | UNHEALTH),
- * and user `policyEnabled` (true | false).
+ * and user `policyEnabled` (true | false), and strictly requires `timer.active === true`
+ * before rendering an active shutdown countdown bar.
  */
 export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPanelModel {
   const policyOffNotice =
@@ -360,38 +477,55 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPan
     };
   }
 
-  const stateUpper = (ups.state || '').toUpperCase();
-  const healthUpper = (ups.health || '').toUpperCase();
+  const stateUpper = (ups.state || '').trim().toUpperCase();
+  const healthUpper = (ups.health || '').trim().toUpperCase();
   const isOnBattery = stateUpper === 'UPS';
+  const isOnAdapter = stateUpper === 'ADAPTER';
+  const isHealthy = healthUpper === 'HEALTH';
   const isUnhealthy = healthUpper === 'UNHEALTH';
   const policyEnabled = Boolean(ups.policyEnabled);
-  const shutdownAfterSec = ups.shutdownAfterSec || 300;
-  const elapsedSec = ups.timer?.elapsedSec ?? 0;
-  const remainingSec =
-    ups.timer?.remainingSec ?? Math.max(0, shutdownAfterSec - elapsedSec);
+  const shutdownAfterSec =
+    ups.shutdownAfterSec && ups.shutdownAfterSec > 0 ? ups.shutdownAfterSec : 300;
+  const timerActive = Boolean(ups.timer?.active);
+  const rawElapsedSec = Math.max(0, Math.floor(Number(ups.timer?.elapsedSec ?? 0)));
+  const hasServerRemaining =
+    ups.timer?.remainingSec !== null &&
+    ups.timer?.remainingSec !== undefined &&
+    !Number.isNaN(Number(ups.timer.remainingSec));
+  const remainingSec = hasServerRemaining
+    ? Math.max(0, Math.floor(Number(ups.timer!.remainingSec)))
+    : Math.max(0, shutdownAfterSec - rawElapsedSec);
+  const elapsedSec = hasServerRemaining
+    ? Math.max(rawElapsedSec, Math.max(0, shutdownAfterSec - remainingSec))
+    : rawElapsedSec;
 
   const supplyText = isOnBattery
     ? 'UPS 电池供电 (UPS)'
-    : stateUpper === 'ADAPTER'
+    : isOnAdapter
       ? '市电适配器 (ADAPTER)'
-      : stateUpper || '未知';
+      : stateUpper
+        ? `未知 (${stateUpper})`
+        : '未知';
 
   const healthText = isUnhealthy
     ? '异常 (UNHEALTH)'
-    : healthUpper === 'HEALTH'
+    : isHealthy
       ? '正常 (HEALTH)'
-      : healthUpper || '正常';
+      : healthUpper
+        ? `未知 (${healthUpper})`
+        : '未知';
 
   const policyText = policyEnabled
     ? `已开启（${shutdownAfterSec} 秒安全关机）`
     : '未开启（仅监控不关机）';
 
-  // Case B: Battery power + Policy enabled -> Active countdown (crimson danger, top-promoted)
-  if (isOnBattery && policyEnabled) {
+  // Case B (Active Countdown): Battery power + Policy enabled + Backend timer.active confirmed
+  if (isOnBattery && policyEnabled && timerActive) {
     const countdownBar = deriveProgressBarModel({
       kind: 'ups-countdown',
       elapsedSec,
       shutdownAfterSec,
+      remainingSec,
     });
     const healthSuffix = isUnhealthy ? ' · 检测到电池健康异常 (UNHEALTH)' : '';
     return {
@@ -411,6 +545,27 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPan
     };
   }
 
+  // Case B (Pending Timer Confirmation): Battery power + Policy enabled, but backend timer.active is false
+  // (e.g., immediately after POST /api/ups/policy returns snapshot() before the next UpsMonitor.tick())
+  if (isOnBattery && policyEnabled && !timerActive) {
+    const healthSuffix = isUnhealthy ? ' · 检测到电池健康异常 (UNHEALTH)' : '';
+    return {
+      caseKind: 'case_b_ups_pending_timer',
+      promotedToTop: true,
+      tone: isUnhealthy ? 'danger' : 'warn',
+      badgeLabel: '等待后端启动计时',
+      headline: `市电已中断（UPS 电池供电中） · 自动关机保护已开启（等待后端确认计时）${healthSuffix}`,
+      description: `自动关机保护策略已开启，正在等待后端 UPS 守护进程下一轮采样确认并启动 ${shutdownAfterSec} 秒安全关机计时（未确认前不显示倒计时进度条）。`,
+      policyOffNotice,
+      supplyText,
+      healthText,
+      policyText,
+      countdownBar: null,
+      toggleDisabled: false,
+      toggleChecked: true,
+    };
+  }
+
   // Case A: Battery power + Policy disabled -> Warn (or Danger if also UNHEALTH), top-promoted, no fake countdown
   if (isOnBattery && !policyEnabled) {
     const tone = isUnhealthy ? 'danger' : 'warn';
@@ -422,7 +577,7 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPan
       badgeLabel: 'UPS 电池供电中',
       headline: `市电已中断（UPS 电池供电中） · 自动关机保护未开启${healthNote}`,
       description:
-        '当前仅监控供电状态，不会触发自动关机；开启右侧自动关机保护开关后，将立即按连续电池供电 300 秒阈值启动安全关机保护。',
+        '当前仅监控供电状态，不会触发自动关机；开启右侧自动关机保护开关后，将由后端确认并按连续电池供电 300 秒阈值启动安全关机保护。',
       policyOffNotice,
       supplyText,
       healthText,
@@ -433,16 +588,22 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPan
     };
   }
 
-  // Case C: Adapter power + Hardware UNHEALTH -> Danger alert, top-promoted, explicitly notes AC power is active
+  // Case C: Hardware UNHEALTH while not on UPS battery -> Danger alert, top-promoted
+  // Only assert AC adapter power when `state === 'ADAPTER'` is explicitly confirmed.
   if (isUnhealthy) {
+    const headline = isOnAdapter
+      ? '检测到 UPS 电源健康异常 (UNHEALTH) · 当前仍为适配器供电'
+      : '检测到 UPS 电源健康异常 (UNHEALTH) · 当前供电来源未确认';
+    const description = isOnAdapter
+      ? '当前由市电适配器正常供电，未触发自动关机倒计时；请检查 UPS 电池健康状态、老化告警或数据通信连接。'
+      : '固件报告 UPS 硬件健康异常（UNHEALTH），且当前供电来源（system.ups.state）未确认，未进入关机倒计时；请检查 UPS 通信与连接状态。';
     return {
       caseKind: 'case_c_adapter_unhealth',
       promotedToTop: true,
       tone: 'danger',
       badgeLabel: 'UPS 硬件健康告警',
-      headline: '检测到 UPS 电源健康异常 (UNHEALTH) · 当前仍为适配器供电',
-      description:
-        '当前由市电适配器正常供电，未触发自动关机倒计时；请检查 UPS 电池健康状态、老化告警或数据通信连接。',
+      headline,
+      description,
       policyOffNotice,
       supplyText,
       healthText,
@@ -453,16 +614,36 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPan
     };
   }
 
-  // Normal state: Adapter power + Healthy -> Below the 6-card overview grid
+  // Normal state: Strictly requires confirmed `state === 'ADAPTER'` AND `health === 'HEALTH'`
+  if (isOnAdapter && isHealthy) {
+    return {
+      caseKind: 'normal_adapter',
+      promotedToTop: false,
+      tone: 'ok',
+      badgeLabel: '市电供电正常',
+      headline: '当前供电：适配器（市电） · 电源健康：正常',
+      description: policyEnabled
+        ? `自动关机保护已就绪：当市电中断且连续由 UPS 电池供电满 ${shutdownAfterSec} 秒时，系统将自动安全关机。`
+        : '当前已关闭自动关机保护：市电中断时仅显示供电告警，不会自动执行关机。',
+      policyOffNotice,
+      supplyText,
+      healthText,
+      policyText,
+      countdownBar: null,
+      toggleDisabled: false,
+      toggleChecked: policyEnabled,
+    };
+  }
+
+  // Partial or unrecognized UCI state/health: Do not fabricate green "市电供电正常"
   return {
-    caseKind: 'normal_adapter',
+    caseKind: 'unconfirmed_state',
     promotedToTop: false,
-    tone: 'ok',
-    badgeLabel: '市电供电正常',
-    headline: '当前供电：适配器（市电） · 电源健康：正常',
-    description: policyEnabled
-      ? `自动关机保护已就绪：当市电中断且连续由 UPS 电池供电满 ${shutdownAfterSec} 秒时，系统将自动安全关机。`
-      : '当前已关闭自动关机保护：市电中断时仅显示供电告警，不会自动执行关机。',
+    tone: 'warn',
+    badgeLabel: 'UPS 状态未完整确认',
+    headline: 'UPS 状态未完整确认 · 暂无法判定市电供电与健康状态正常',
+    description:
+      '固件 UCI 仅返回部分或未识别的 system.ups 状态字段，未同时满足 ADAPTER 与 HEALTH 确认条件；请核对 UPS 数据连接。',
     policyOffNotice,
     supplyText,
     healthText,
@@ -509,37 +690,23 @@ export interface SmartDriveViewModel {
   hasSectorWarning: boolean;
 }
 
-export function deriveDrivesHeaderLabel(
-  cachedAtMs: number | null | undefined,
-  ttlSec = 300,
-): string {
-  const mins = Math.max(1, Math.round(ttlSec / 60));
-  if (!cachedAtMs) {
-    return `SMART 缓存待读取（${mins} 分钟缓存）`;
-  }
-  return `SMART 上次读取 ${formatWallClockTime(cachedAtMs, false)}（${mins} 分钟缓存）`;
-}
-
-export function deriveDockerHeaderLabel(
-  cachedAtMs: number | null | undefined,
-  statsTtlSec = 10,
-): string {
-  const secs = Math.max(1, Math.round(statsTtlSec));
-  if (!cachedAtMs) {
-    return `资源统计待读取（${secs} 秒缓存）`;
-  }
-  return `资源统计上次读取 ${formatWallClockTime(cachedAtMs, true)}（${secs} 秒缓存）`;
-}
-
+/**
+ * SMART Drive ViewModel with Standby Non-Wake Protection (UI_UX_DESIGN.md §7.2):
+ * When `standby === true`, renders neutral `--status-standby` badge + crescent moon
+ * and explicit notice that SMART was skipped to avoid waking the sleeping disk.
+ */
 export function deriveSmartDriveModel(drive: SmartDriveItem): SmartDriveViewModel {
-  const capacityText = formatBytes(drive.capacityBytes);
-  const serialText = drive.serial ? `SN: ${drive.serial}` : '序列号未上报';
   const mediaTypeText =
     drive.rotationRate === 0
-      ? 'SSD 固态介质'
-      : typeof drive.rotationRate === 'number' && drive.rotationRate > 0
-        ? `${drive.rotationRate} RPM 机械盘`
-        : '物理块设备';
+      ? 'SSD / NVMe 固态存储'
+      : drive.rotationRate && drive.rotationRate > 0
+        ? `${drive.rotationRate} RPM 机械硬盘`
+        : drive.device.includes('nvme')
+          ? 'NVMe 固态存储'
+          : '物理块设备';
+
+  const capacityText = formatBytes(drive.capacityBytes);
+  const serialText = drive.serial ? `S/N: ${drive.serial}` : 'S/N: 未知';
 
   if (drive.standby) {
     return {
@@ -804,6 +971,8 @@ export interface ChartGeometry {
   padTop: number;
   padBottom: number;
   plottedPoints: PlottedHistoryPoint[];
+  segments: PlottedHistoryPoint[][];
+  linePath: string;
   polylinePoints: string;
   areaPath: string;
   gridLines: ChartGridLine[];
@@ -812,11 +981,19 @@ export interface ChartGeometry {
   latestPoint: PlottedHistoryPoint | null;
 }
 
+/**
+ * Computes 24-hour SVG chart geometry:
+ * - Positions X coordinates proportionally by actual timestamp `(at - domainStartAt) / (domainEndAt - domainStartAt)`
+ *   so sampling outages or uneven intervals are accurately represented on the horizontal time axis.
+ * - Splits the curve and gradient area fill into contiguous `segments` whenever a metric sample is `null`
+ *   or when the timestamp gap between adjacent samples exceeds `maxGapMs` (default 180s for 60s sampling).
+ */
 export function deriveChartGeometry(
   points: ReadonlyArray<HistoryPoint>,
   metricKey: HistoryMetricKey,
   width = 760,
   height = 240,
+  maxGapMs = 180_000,
 ): ChartGeometry {
   const metric = getHistoryMetricMeta(metricKey);
   const padLeft = 56;
@@ -826,16 +1003,44 @@ export function deriveChartGeometry(
   const plotW = Math.max(1, width - padLeft - padRight);
   const plotH = Math.max(1, height - padTop - padBottom);
 
-  const valid = points
-    .map((pt) => {
-      const raw = pt[metricKey];
-      return {
-        at: pt.at,
-        value:
-          raw !== null && raw !== undefined && !Number.isNaN(Number(raw)) ? Number(raw) : null,
-      };
-    })
-    .filter((item): item is { at: number; value: number } => item.value !== null);
+  interface ValidSampleEntry {
+    at: number;
+    value: number;
+    hasGapBefore: boolean;
+  }
+
+  const valid: ValidSampleEntry[] = [];
+  const allValidTimestamps: number[] = [];
+  let sawMissingSinceLastValid = false;
+
+  for (const pt of points) {
+    const atNum = Number(pt.at);
+    const hasValidAt = Number.isFinite(atNum) && atNum > 0;
+    if (hasValidAt) {
+      allValidTimestamps.push(atNum);
+    }
+    const raw = pt[metricKey];
+    const hasValue = raw !== null && raw !== undefined && !Number.isNaN(Number(raw));
+    if (!hasValue) {
+      if (valid.length > 0) {
+        sawMissingSinceLastValid = true;
+      }
+      continue;
+    }
+    const prev = valid.length > 0 ? valid[valid.length - 1] : null;
+    const timeGapExceeded =
+      prev !== null &&
+      hasValidAt &&
+      Number.isFinite(prev.at) &&
+      prev.at > 0 &&
+      (atNum - prev.at > maxGapMs || atNum < prev.at);
+    valid.push({
+      at: atNum,
+      value: Number(raw),
+      hasGapBefore: prev !== null && (sawMissingSinceLastValid || timeGapExceeded),
+    });
+    sawMissingSinceLastValid = false;
+  }
 
   if (valid.length === 0) {
     return {
@@ -847,6 +1052,8 @@ export function deriveChartGeometry(
       padTop,
       padBottom,
       plottedPoints: [],
+      segments: [],
+      linePath: '',
       polylinePoints: '',
       areaPath: '',
       gridLines: [],
@@ -866,8 +1073,24 @@ export function deriveChartGeometry(
       : rawMax * 1.1;
   const span = Math.max(1e-6, maxBound - minBound);
 
+  const domainStartAt =
+    allValidTimestamps.length > 0 ? Math.min(...allValidTimestamps) : valid[0].at;
+  const domainEndAt =
+    allValidTimestamps.length > 0
+      ? Math.max(...allValidTimestamps)
+      : valid[valid.length - 1].at;
+  const timeSpanMs = domainEndAt - domainStartAt;
+  const useTimestampAxis = Number.isFinite(timeSpanMs) && timeSpanMs > 0;
+
   const plottedPoints: PlottedHistoryPoint[] = valid.map((item, idx) => {
-    const ratioX = valid.length === 1 ? 0.5 : idx / (valid.length - 1);
+    const ratioX =
+      valid.length === 1 && !useTimestampAxis
+        ? 0.5
+        : useTimestampAxis && Number.isFinite(item.at) && item.at > 0
+          ? Math.max(0, Math.min(1, (item.at - domainStartAt) / timeSpanMs))
+          : valid.length === 1
+            ? 0.5
+            : idx / (valid.length - 1);
     const ratioY = Math.max(0, Math.min(1, (item.value - minBound) / span));
     const x = Number((padLeft + ratioX * plotW).toFixed(1));
     const y = Number((padTop + plotH - ratioY * plotH).toFixed(1));
@@ -882,15 +1105,48 @@ export function deriveChartGeometry(
     };
   });
 
+  const segments: PlottedHistoryPoint[][] = [];
+  for (let i = 0; i < plottedPoints.length; i += 1) {
+    if (i === 0 || valid[i].hasGapBefore) {
+      segments.push([plottedPoints[i]]);
+    } else {
+      segments[segments.length - 1].push(plottedPoints[i]);
+    }
+  }
+
   const polylinePoints = plottedPoints.map((pt) => `${pt.x},${pt.y}`).join(' ');
   const baselineY = Number((padTop + plotH).toFixed(1));
+
+  const linePath = segments
+    .map((seg) => {
+      if (seg.length === 1) {
+        return `M ${seg[0].x} ${seg[0].y} L ${seg[0].x} ${seg[0].y}`;
+      }
+      return `M ${seg[0].x} ${seg[0].y} ${seg
+        .slice(1)
+        .map((pt) => `L ${pt.x} ${pt.y}`)
+        .join(' ')}`;
+    })
+    .join(' ');
+
   const firstPt = plottedPoints[0];
   const lastPt = plottedPoints[plottedPoints.length - 1];
-  const lineCommands = plottedPoints.map((pt) => `L ${pt.x} ${pt.y}`).join(' ');
   const areaPath =
-    plottedPoints.length === 1
+    plottedPoints.length === 1 && !useTimestampAxis
       ? `M ${padLeft} ${firstPt.y} L ${width - padRight} ${firstPt.y} L ${width - padRight} ${baselineY} L ${padLeft} ${baselineY} Z`
-      : `M ${firstPt.x} ${baselineY} ${lineCommands} L ${lastPt.x} ${baselineY} Z`;
+      : segments
+          .map((seg) => {
+            if (seg.length === 1) {
+              const x0 = Math.max(padLeft, Number((seg[0].x - 1).toFixed(1)));
+              const x1 = Math.min(width - padRight, Number((seg[0].x + 1).toFixed(1)));
+              return `M ${x0} ${baselineY} L ${x0} ${seg[0].y} L ${x1} ${seg[0].y} L ${x1} ${baselineY} Z`;
+            }
+            const segFirst = seg[0];
+            const segLast = seg[seg.length - 1];
+            const cmds = seg.map((pt) => `L ${pt.x} ${pt.y}`).join(' ');
+            return `M ${segFirst.x} ${baselineY} ${cmds} L ${segLast.x} ${baselineY} Z`;
+          })
+          .join(' ');
 
   const steps = 4;
   const gridLines: ChartGridLine[] = [];
@@ -914,6 +1170,8 @@ export function deriveChartGeometry(
     padTop,
     padBottom,
     plottedPoints,
+    segments,
+    linePath,
     polylinePoints,
     areaPath,
     gridLines,
@@ -978,4 +1236,26 @@ export function findNearestPointByX(
     }
   }
   return best;
+}
+
+export function deriveDrivesHeaderLabel(
+  cachedAtMs: number | null | undefined,
+  ttlSec = 300,
+): string {
+  const mins = Math.max(1, Math.round(ttlSec / 60));
+  if (!cachedAtMs || cachedAtMs <= 0) {
+    return `SMART 采样（${mins} 分钟缓存）`;
+  }
+  return `SMART 上次读取 ${formatWallClockTime(cachedAtMs, false)}（${mins} 分钟缓存）`;
+}
+
+export function deriveDockerHeaderLabel(
+  cachedAtMs: number | null | undefined,
+  statsTtlSec = 10,
+): string {
+  const secs = Math.max(1, Math.round(statsTtlSec));
+  if (!cachedAtMs || cachedAtMs <= 0) {
+    return `资源统计（${secs} 秒缓存）`;
+  }
+  return `资源统计上次读取 ${formatWallClockTime(cachedAtMs, true)}（${secs} 秒缓存）`;
 }

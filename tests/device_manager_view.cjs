@@ -26,7 +26,7 @@ function makeRoot() {
   return {
     querySelector(selector) {
       if (!elements.has(selector)) elements.set(selector, {
-        events: {}, addEventListener(name, handler) { this.events[name] = handler; },
+        style: {}, events: {}, addEventListener(name, handler) { this.events[name] = handler; },
       });
       return elements.get(selector);
     },
@@ -131,5 +131,147 @@ async function verifyContainedOpening() {
   }
   assert.equal(scriptsLoaded, 1);
   console.log('Full contained opening and return work with the Electron ShadowRoot append limitation');
+
+  // Verify slow-poll backpressure, GET<->POST UPS interleaving, timer.active=false, and partial UCI states
+  const timerCallbacks = new Map();
+  let customFetch = () => new Promise(() => {});
+  const interleaveContext = vm.createContext({
+    document: {
+      hidden: false,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/devicemanager/index.html' }),
+      setInterval(fn, ms) {
+        const id = ++nextTimer;
+        timerCallbacks.set(id, { fn, ms });
+        return id;
+      },
+      clearInterval(id) {
+        timerCallbacks.delete(id);
+      },
+    },
+    fetch(url, options) {
+      return customFetch(url, options);
+    },
+  });
+  vm.runInContext(fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8'), interleaveContext);
+
+  const liveResolvers = [];
+  let postResolver = null;
+  const fetchLog = [];
+  customFetch = (url, options) => {
+    fetchLog.push({ url, method: (options && options.method) || 'GET' });
+    if (url.endsWith('/api/ups/policy')) {
+      return new Promise(resolve => {
+        postResolver = resolve;
+      });
+    }
+    if (url.endsWith('/api/live')) {
+      return new Promise(resolve => {
+        liveResolvers.push(resolve);
+      });
+    }
+    return new Promise(() => {});
+  };
+
+  const uiRoot = makeRoot();
+  const stopUi = interleaveContext.DeviceManagerUI.mount(uiRoot, {
+    basePath: '/plugin/10001/devicemanager',
+    session: 'sess-1',
+    csrf: 'csrf-1',
+  });
+
+  // Initial mount fires 1 live GET and 1 details GET
+  assert.equal(liveResolvers.length, 1);
+  const liveInterval = [...timerCallbacks.values()].find(t => t.ms === 2000);
+  // Firing the 2s interval while live GET #1 is still in flight must NOT issue overlapping live GET
+  liveInterval.fn();
+  assert.equal(liveResolvers.length, 1, 'in-flight backpressure must prevent overlapping 2s live GETs');
+
+  // Trigger UPS policy POST while GET #1 is still in flight
+  uiRoot.querySelector('#upsPolicyToggle').events.change({ target: { checked: true } });
+  assert.notEqual(postResolver, null);
+
+  // Resolve POST with state=UPS, policyEnabled=true, timer.active=false (snapshot before next tick)
+  postResolver({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      ups: {
+        available: true,
+        state: 'UPS',
+        health: 'HEALTH',
+        policyEnabled: true,
+        shutdownAfterSec: 300,
+        timer: { active: false, elapsedSec: 0, remainingSec: null },
+      },
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(uiRoot.querySelector('#upsPolicyToggle').checked, true);
+  assert.equal(
+    uiRoot.querySelector('#upsCountdown').textContent,
+    '已开启保护（等待后端确认启动计时）'
+  );
+
+  // Now resolve stale GET #1 (issued before POST) with policyEnabled=false and partial UCI state=null, health=HEALTH
+  liveResolvers[0]({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      updatedAt: '12:00:00',
+      cpu: {},
+      memory: {},
+      storage: {},
+      network: {},
+      diskIo: {},
+      sensors: {},
+      ups: {
+        available: true,
+        state: null,
+        health: 'HEALTH',
+        policyEnabled: false,
+        shutdownAfterSec: 300,
+        timer: { active: false, elapsedSec: 0, remainingSec: null },
+      },
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(
+    uiRoot.querySelector('#upsPolicyToggle').checked,
+    true,
+    'stale pre-POST GET must not overwrite POST policyEnabled state'
+  );
+
+  // Resolve post-mutation forced GET #2 with partial UCI (state=null, health=HEALTH) to verify non-green badge
+  assert.equal(liveResolvers.length, 2);
+  liveResolvers[1]({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      updatedAt: '12:00:02',
+      cpu: {},
+      memory: {},
+      storage: {},
+      network: {},
+      diskIo: {},
+      sensors: {},
+      ups: {
+        available: true,
+        state: null,
+        health: 'HEALTH',
+        policyEnabled: true,
+        shutdownAfterSec: 300,
+        timer: { active: false, elapsedSec: 0, remainingSec: null },
+      },
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(uiRoot.querySelector('#upsBadge').textContent, '状态未确认');
+  assert.equal(uiRoot.querySelector('#upsBadge').className, 'dm-pill warn');
+  stopUi();
+  console.log('Slow-poll backpressure, GET<->POST UPS interleaving, timer.active=false, and partial UCI checks passed');
 }
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });
