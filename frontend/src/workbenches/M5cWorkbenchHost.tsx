@@ -214,40 +214,49 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
           })}
         </nav>
 
-        {/* Active Workbench View */}
+        {/* Active Workbench View (keyed by pluginId + executionMode to strictly isolate demo vs live state) */}
         {activePluginId === 'dockerctl' ? (
-          <DockerWorkbench executionMode={executionMode} />
+          <DockerWorkbench
+            key={`dockerctl-${executionMode}`}
+            executionMode={executionMode}
+          />
         ) : null}
         {activePluginId === 'pcbackup' ? (
-          <PcBackupWorkbench executionMode={executionMode} />
+          <PcBackupWorkbench
+            key={`pcbackup-${executionMode}`}
+            executionMode={executionMode}
+          />
         ) : null}
         {activePluginId === 'webdav' ? (
-          <WebdavWorkbench executionMode={executionMode} />
+          <WebdavWorkbench
+            key={`webdav-${executionMode}`}
+            executionMode={executionMode}
+          />
         ) : null}
         {activePluginId === 'qbittorrent' ? (
           <DownloadWorkbench
-            key="qbittorrent"
+            key={`qbittorrent-${executionMode}`}
             providerId="qbittorrent"
             executionMode={executionMode}
           />
         ) : null}
         {activePluginId === 'motrix' ? (
           <DownloadWorkbench
-            key="motrix"
+            key={`motrix-${executionMode}`}
             providerId="motrix"
             executionMode={executionMode}
           />
         ) : null}
         {activePluginId === '115sync' ? (
           <CloudSyncWorkbench
-            key="115sync"
+            key={`115sync-${executionMode}`}
             providerId="115sync"
             executionMode={executionMode}
           />
         ) : null}
         {activePluginId === 'aliyundrivesync' ? (
           <CloudSyncWorkbench
-            key="aliyundrivesync"
+            key={`aliyundrivesync-${executionMode}`}
             providerId="aliyundrivesync"
             executionMode={executionMode}
           />

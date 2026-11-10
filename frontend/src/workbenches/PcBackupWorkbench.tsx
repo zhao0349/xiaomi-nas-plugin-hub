@@ -63,7 +63,16 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const [nasTargetPath, setNasTargetPath] = useState<string>('/MiShare/Photos');
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
-  const [jobs, setJobs] = useState<PcBackupJobItem[]>(SEED_PC_JOBS);
+  const [jobs, setJobs] = useState<PcBackupJobItem[]>(() =>
+    executionMode === 'demo' ? SEED_PC_JOBS : [],
+  );
+
+  useEffect(() => {
+    setJobs(executionMode === 'demo' ? SEED_PC_JOBS : []);
+    setLocalPcPath('');
+    setBridgeError(null);
+    setNotice(null);
+  }, [executionMode]);
   const [notice, setNotice] = useState<string | null>(null);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
 
@@ -342,6 +351,11 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         </div>
 
         <div className="hg-dm-docker-list" data-testid="pcbackup-jobs-list">
+          {jobs.length === 0 ? (
+            <div className="hg-modal-info-box" data-testid="pcbackup-live-empty-state">
+              尚未获取到服务端 PC 增量备份任务快照（真实设备模式下不展示模拟已完成任务）。
+            </div>
+          ) : null}
           {jobs.map((job) => {
             const progress = resolveTaskProgressPresentation(
               job.percent,

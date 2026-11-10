@@ -516,3 +516,17 @@ test('Plugin open routing matrix: host bridge x preview/demo/live priority', () 
     { target: 'toast_fallback' },
   );
 });
+
+test('Live mode initial CloudSync state is strictly unconfigured with zero fake accounts or completed tasks', () => {
+  const live115 = createInitialCloudSyncState('115sync', 'live');
+  assert.equal(live115.phase, 'unconfigured');
+  assert.equal(live115.savedAppId, '');
+  assert.equal(live115.activeAccount, null);
+  assert.deepEqual(live115.knownAccounts, {});
+  assert.deepEqual(getActiveAccountTasks(live115), []);
+
+  const demo115 = createInitialCloudSyncState('115sync', 'demo');
+  assert.equal(demo115.phase, 'connected');
+  assert.ok(demo115.activeAccount !== null);
+  assert.equal(getActiveAccountTasks(demo115).length, 2);
+});

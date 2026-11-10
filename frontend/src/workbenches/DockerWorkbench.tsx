@@ -401,6 +401,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {/* Tab 1: Containers */}
         {activeTab === 'containers' ? (
           <div className="hg-dm-docker-list" data-testid="docker-containers-list">
+            {containers.length === 0 ? (
+              <div className="hg-modal-info-box" data-testid="docker-live-empty-state">
+                尚未获取到真实 Docker 守护进程容器快照（真实设备模式下不展示任何演示容器或伪运行状态）。
+              </div>
+            ) : null}
             {containers.map((container) => {
               const isProtected =
                 Boolean(container.protectedSystem) ||
