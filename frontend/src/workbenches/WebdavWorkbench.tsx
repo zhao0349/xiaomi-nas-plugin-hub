@@ -38,13 +38,17 @@ interface SavedWebdavTask {
 export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   executionMode = 'live',
 }) => {
+  const availableConnections = useMemo(
+    () => (executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
+    [executionMode],
+  );
   const [httpsEnabled, setHttpsEnabled] = useState(() => executionMode === 'demo');
   const [readOnlyGuest, setReadOnlyGuest] = useState(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
-    createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS),
+    createInitialWebdavTaskForm(executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
   );
   const seedTasks: SavedWebdavTask[] = [
     {
@@ -66,6 +70,10 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     setSavedTasks(executionMode === 'demo' ? seedTasks : []);
     setHttpsEnabled(executionMode === 'demo');
     setReadOnlyGuest(false);
+    setFormState(
+      createInitialWebdavTaskForm(executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
+    );
+    setFolderPickerTarget(null);
     setNotice(null);
   }, [executionMode]);
 
@@ -100,24 +108,33 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   // Category III Dual-line options for remote WebDAV connections (Name + Full URL)
   const connectionPickerOptions = useMemo<AdaptivePickerOption<string>[]>(
     () =>
-      SEED_WEBDAV_CONNECTIONS.map((conn) => ({
-        value: conn.id,
-        label: conn.name,
-        description: conn.url,
-      })),
-    [],
+      availableConnections.length > 0
+        ? availableConnections.map((conn) => ({
+            value: conn.id,
+            label: conn.name,
+            description: conn.url,
+          }))
+        : [
+            {
+              value: '',
+              label: '未读取到远程 WebDAV 连接（待连接）',
+              description: '真实设备模式下不填充演示连接节点',
+            },
+          ],
+    [availableConnections],
   );
 
   const activeConnection = useMemo(
     () =>
-      SEED_WEBDAV_CONNECTIONS.find((c) => c.id === formState.connectionId) ??
-      SEED_WEBDAV_CONNECTIONS[0],
-    [formState.connectionId],
+      availableConnections.find((c) => c.id === formState.connectionId) ??
+      availableConnections[0] ??
+      null,
+    [availableConnections, formState.connectionId],
   );
 
   const routeSummary = useMemo(
-    () => computeWebdavRouteSummary(formState, SEED_WEBDAV_CONNECTIONS),
-    [formState],
+    () => computeWebdavRouteSummary(formState, availableConnections),
+    [availableConnections, formState],
   );
 
   const canSave = useMemo(() => canSaveWebdavTask(formState), [formState]);
@@ -208,9 +225,22 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         <div className="hg-wb-grid-2">
           <label className="hg-ups-switch-label">
             <div className="hg-ups-switch-copy">
-              <span className="hg-ups-switch-title">启用 HTTPS 加密访问 (端口 5006)</span>
+              <span className="hg-ups-switch-title">
+                启用 HTTPS 加密访问 (端口 5006)
+                {executionMode === 'live' ? (
+                  <span
+                    className="hg-dm-status-pill hg-pill-warn"
+                    style={{ marginLeft: 8 }}
+                    data-testid="webdav-https-config-status"
+                  >
+                    未读取 · 待连接
+                  </span>
+                ) : null}
+              </span>
               <span className="hg-ups-switch-note">
-                强制 TLS 1.3 传输加密，挂载地址：https://xiaomi-nas.local:5006/dav
+                {executionMode === 'live'
+                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 默认挂载地址：https://xiaomi-nas.local:5006/dav'
+                  : '强制 TLS 1.3 传输加密，挂载地址：https://xiaomi-nas.local:5006/dav'}
               </span>
             </div>
             <span className="hg-ups-switch-control">
@@ -227,9 +257,22 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
 
           <label className="hg-ups-switch-label">
             <div className="hg-ups-switch-copy">
-              <span className="hg-ups-switch-title">家庭访客只读沙箱权限</span>
+              <span className="hg-ups-switch-title">
+                家庭访客只读沙箱权限
+                {executionMode === 'live' ? (
+                  <span
+                    className="hg-dm-status-pill hg-pill-warn"
+                    style={{ marginLeft: 8 }}
+                    data-testid="webdav-guest-config-status"
+                  >
+                    未读取 · 待连接
+                  </span>
+                ) : null}
+              </span>
               <span className="hg-ups-switch-note">
-                限制 guest 账号仅可读取 /MiShare/MediaLibrary，禁止删除与覆写
+                {executionMode === 'live'
+                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可读取 /MiShare/MediaLibrary'
+                  : '限制 guest 账号仅可读取 /MiShare/MediaLibrary，禁止删除与覆写'}
               </span>
             </div>
             <span className="hg-ups-switch-control">
@@ -381,6 +424,14 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 </div>
 
                 {/* Category III AdaptivePicker: Remote Connection (Name + Full URL) */}
+                {availableConnections.length === 0 ? (
+                  <div
+                    className="hg-modal-info-box"
+                    data-testid="webdav-live-no-connections-notice"
+                  >
+                    尚未从服务端读取已配置的远程 WebDAV 连接节点（真实设备模式下不展示预设演示连接）。
+                  </div>
+                ) : null}
                 <AdaptivePicker
                   label="远程连接"
                   sheetTitle="选择远程 WebDAV 连接"
@@ -389,7 +440,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                   value={formState.connectionId}
                   onChange={(nextConnId) =>
                     setFormState((prev) =>
-                      setWebdavConnection(prev, nextConnId, SEED_WEBDAV_CONNECTIONS),
+                      setWebdavConnection(prev, nextConnId, availableConnections),
                     )
                   }
                   testId="webdav-connection-picker"
@@ -425,7 +476,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 {/* Remote Directory Selector Row (Reset on connection switch) */}
                 <div>
                   <label className="hg-field-label" htmlFor="webdav-remote-path-input">
-                    远程目录 ({activeConnection.name})
+                    远程目录 ({activeConnection ? activeConnection.name : '待连接远程节点'})
                   </label>
                   <div className="hg-folder-new-row">
                     <input
@@ -441,7 +492,12 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                       id="webdav-select-remote-dir-btn"
                       type="button"
                       className="hg-btn"
-                      onClick={() => setFolderPickerTarget('remote')}
+                      disabled={!activeConnection}
+                      onClick={() => {
+                        if (activeConnection) {
+                          setFolderPickerTarget('remote');
+                        }
+                      }}
                       data-testid="webdav-select-remote-dir-btn"
                     >
                       选择目录…
@@ -509,28 +565,30 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       ) : null}
 
       {/* Child Modal: Nested FolderBrowserModal on top of WebDAV Task Modal */}
-      {taskModalOpen && folderPickerTarget !== null ? (
+      {taskModalOpen &&
+      folderPickerTarget !== null &&
+      (folderPickerTarget === 'nas' || activeConnection !== null) ? (
         <FolderBrowserModal
           modalId="webdav-nested-folder-browser"
           title={
             folderPickerTarget === 'nas'
               ? '选择 NAS 目录'
-              : `选择「${activeConnection.name}」目录`
+              : `选择「${activeConnection?.name ?? '远程连接'}」目录`
           }
           storageLabel={
             folderPickerTarget === 'nas'
               ? '小米 NAS 本地存储池'
-              : `${activeConnection.name} (${activeConnection.url})`
+              : `${activeConnection?.name ?? '远程连接'} (${activeConnection?.url ?? ''})`
           }
           directories={
             folderPickerTarget === 'nas'
               ? DEFAULT_NAS_DIRECTORIES
-              : activeConnection.directories
+              : (activeConnection?.directories ?? [])
           }
           initialPath={
             folderPickerTarget === 'nas'
               ? formState.nasPath
-              : formState.remotePath || activeConnection.directories[0] || '/'
+              : formState.remotePath || activeConnection?.directories[0] || '/'
           }
           triggerElementId={
             folderPickerTarget === 'nas'

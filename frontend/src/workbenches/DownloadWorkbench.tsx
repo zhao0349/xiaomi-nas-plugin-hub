@@ -391,7 +391,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 −
               </button>
               <span className="hg-stepper-val" data-testid="download-limit-value">
-                {downloadLimitMib} MiB/s
+                {executionMode === 'demo' ? `${downloadLimitMib} MiB/s` : '未读取'}
               </span>
               <button
                 type="button"
@@ -418,7 +418,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 −
               </button>
               <span className="hg-stepper-val" data-testid="upload-limit-value">
-                {uploadLimitMib} MiB/s
+                {executionMode === 'demo' ? `${uploadLimitMib} MiB/s` : '未读取'}
               </span>
               <button
                 type="button"
