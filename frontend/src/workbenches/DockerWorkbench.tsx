@@ -11,12 +11,19 @@ import {
   type DockerRestartPolicy,
   formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
+  resolveDockerContainersEmptyState,
   sortDockerImages,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
 
+export interface DockerLiveSnapshotSeed {
+  containers: DockerContainerItem[];
+  images?: DockerImageItem[];
+}
+
 export interface DockerWorkbenchProps {
   executionMode?: WorkbenchExecutionMode;
+  initialLiveSnapshot?: DockerLiveSnapshotSeed | null;
 }
 
 const SEED_CONTAINERS: DockerContainerItem[] = [
@@ -118,19 +125,28 @@ services:
 
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   executionMode = 'live',
+  initialLiveSnapshot = null,
 }) => {
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
-  const [containers, setContainers] = useState<DockerContainerItem[]>(() =>
-    executionMode === 'demo' ? SEED_CONTAINERS : [],
-  );
+  const [containers, setContainers] = useState<DockerContainerItem[]>(() => {
+    if (executionMode === 'demo') {
+      return SEED_CONTAINERS;
+    }
+    return initialLiveSnapshot ? initialLiveSnapshot.containers : [];
+  });
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [imageSort, setImageSort] = useState<DockerImageSortOrder>('pulled_desc');
-  const [images, setImages] = useState<DockerImageItem[]>(() =>
-    executionMode === 'demo' ? SEED_IMAGES : [],
+  const [images, setImages] = useState<DockerImageItem[]>(() => {
+    if (executionMode === 'demo') {
+      return SEED_IMAGES;
+    }
+    return initialLiveSnapshot?.images ?? [];
+  });
+  const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(() =>
+    executionMode === 'live' && initialLiveSnapshot !== null,
   );
-  const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(false);
   const [pullInput, setPullInput] = useState('');
   const [composeModalOpen, setComposeModalOpen] = useState(false);
   const [composeYaml, setComposeYaml] = useState(DEFAULT_COMPOSE_YAML);
@@ -157,12 +173,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   });
 
   useEffect(() => {
-    setContainers(executionMode === 'demo' ? SEED_CONTAINERS : []);
-    setImages(executionMode === 'demo' ? SEED_IMAGES : []);
-    setLiveSnapshotLoaded(false);
+    setContainers(
+      executionMode === 'demo'
+        ? SEED_CONTAINERS
+        : initialLiveSnapshot
+          ? initialLiveSnapshot.containers
+          : [],
+    );
+    setImages(
+      executionMode === 'demo'
+        ? SEED_IMAGES
+        : (initialLiveSnapshot?.images ?? []),
+    );
+    setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
     setSelectedIds([]);
     setStatusNotice(null);
-  }, [executionMode]);
+  }, [executionMode, initialLiveSnapshot]);
 
   // Probe live backend /api/overview only in live mode under standalone /dockerctl route
   useEffect(() => {
@@ -434,11 +460,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {/* Tab 1: Containers */}
         {activeTab === 'containers' ? (
           <div className="hg-dm-docker-list" data-testid="docker-containers-list">
-            {containers.length === 0 ? (
-              <div className="hg-modal-info-box" data-testid="docker-live-empty-state">
-                尚未获取到真实 Docker 守护进程容器快照（真实设备模式下不展示任何演示容器或伪运行状态）。
-              </div>
-            ) : null}
+            {containers.length === 0 ? (() => {
+              const emptyPresentation = resolveDockerContainersEmptyState(
+                executionMode,
+                liveSnapshotLoaded,
+              );
+              return (
+                <div className="hg-modal-info-box" data-testid={emptyPresentation.testId}>
+                  {emptyPresentation.message}
+                </div>
+              );
+            })() : null}
             {containers.map((container) => {
               const isProtected =
                 Boolean(container.protectedSystem) ||

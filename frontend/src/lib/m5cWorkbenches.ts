@@ -517,6 +517,31 @@ export function isProtectedDockerContainer(containerName: string): boolean {
   return normalized === 'miot_central';
 }
 
+export interface DockerContainersEmptyStatePresentation {
+  state: 'unverified_snapshot' | 'verified_empty';
+  testId: 'docker-live-empty-state' | 'docker-live-verified-empty-containers';
+  message: string;
+}
+
+export function resolveDockerContainersEmptyState(
+  executionMode: WorkbenchExecutionMode,
+  liveSnapshotLoaded: boolean,
+): DockerContainersEmptyStatePresentation {
+  if (executionMode === 'demo' || liveSnapshotLoaded) {
+    return {
+      state: 'verified_empty',
+      testId: 'docker-live-verified-empty-containers',
+      message: '已连接 Docker 守护进程 · 当前暂无容器实例（0 个容器）。',
+    };
+  }
+  return {
+    state: 'unverified_snapshot',
+    testId: 'docker-live-empty-state',
+    message:
+      '尚未获取到真实 Docker 守护进程容器快照（真实设备模式下不展示任何演示容器或伪运行状态）。',
+  };
+}
+
 export function sortDockerImages(
   images: readonly DockerImageItem[],
   sortOrder: DockerImageSortOrder,
