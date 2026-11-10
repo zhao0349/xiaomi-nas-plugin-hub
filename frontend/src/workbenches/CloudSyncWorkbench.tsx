@@ -213,7 +213,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setState((prev) => {
       const result = executeCloudLogoutRecoveryAction(prev, actionType, {
         executionMode,
-        serverConfirmedLoggedOut: false,
+        reconciliationStatus: executionMode === 'demo' ? 'confirmed_connected' : 'unavailable',
       });
       setNotice(result.notice);
       return result.state;

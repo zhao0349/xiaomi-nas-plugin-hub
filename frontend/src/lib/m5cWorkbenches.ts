@@ -1199,12 +1199,18 @@ export type CloudLogoutRecoveryActionType =
   | 'continue_cleanup'
   | 'retry_logout';
 
+export type CloudLogoutReconciliationStatus =
+  | 'confirmed_connected'
+  | 'confirmed_logged_out'
+  | 'unavailable';
+
 export interface CloudLogoutRecoveryExecutionResult {
   state: CloudSyncState;
   notice: string;
   outcome:
     | 'reconciled_still_connected'
     | 'reconciled_logged_out'
+    | 'reconciliation_unavailable'
     | 'cleanup_completed_demo'
     | 'logout_completed_demo'
     | 'blocked_backend_unconfirmed';
@@ -1212,21 +1218,31 @@ export interface CloudLogoutRecoveryExecutionResult {
 
 /**
  * Handles the 3 distinct recovery actions in the CloudSync logout modal (`refresh_status`,
- * `continue_cleanup`, `retry_logout`) so that `timeout_unknown -> ↻ 刷新状态` reconciles status
- * instead of unconditionally executing logout or wiping the current account's task list.
+ * `continue_cleanup`, `retry_logout`). Distinguishes 3 reconciliation outcomes for `refresh_status`:
+ * `confirmed_connected`, `confirmed_logged_out`, and `unavailable` (when live backend status
+ * cannot be verified, keeping `timeout_unknown` instead of falsely claiming reconciliation succeeded).
  */
 export function executeCloudLogoutRecoveryAction(
   state: CloudSyncState,
   actionType: CloudLogoutRecoveryActionType,
   options: {
     executionMode: WorkbenchExecutionMode;
+    reconciliationStatus?: CloudLogoutReconciliationStatus;
     serverConfirmedLoggedOut?: boolean;
   },
 ): CloudLogoutRecoveryExecutionResult {
   const providerMeta = CLOUD_SYNC_PROVIDERS[state.providerId];
 
   if (actionType === 'refresh_status') {
-    if (options.serverConfirmedLoggedOut === true) {
+    const effectiveStatus: CloudLogoutReconciliationStatus =
+      options.reconciliationStatus ??
+      (options.serverConfirmedLoggedOut === true
+        ? 'confirmed_logged_out'
+        : options.executionMode === 'demo'
+          ? 'confirmed_connected'
+          : 'unavailable');
+
+    if (effectiveStatus === 'confirmed_logged_out') {
       return {
         state: executeCloudLogoutSuccess(state),
         notice: `已向服务端刷新状态：确认${providerMeta.providerName}账号已完成退出。`,
@@ -1234,8 +1250,19 @@ export function executeCloudLogoutRecoveryAction(
       };
     }
 
-    // Default / unconfirmed when backend has not confirmed logout:
-    // MUST keep current account connected and MUST NOT wipe tasks even if logoutWipeLocalData is true.
+    if (effectiveStatus === 'unavailable') {
+      return {
+        state: {
+          ...state,
+          logoutBusy: false,
+          logoutFailure: 'timeout_unknown',
+        },
+        notice: `当前处于真实设备模式，${providerMeta.providerName}账号状态查询接口不可达，尚未核实服务端是否已完成退出；已保留当前未知状态与本地任务记录，请勿视为已完成对账。`,
+        outcome: 'reconciliation_unavailable',
+      };
+    }
+
+    // effectiveStatus === 'confirmed_connected'
     return {
       state: {
         ...state,
@@ -1246,7 +1273,7 @@ export function executeCloudLogoutRecoveryAction(
       notice:
         options.executionMode === 'demo'
           ? `[演示模拟] 已刷新${providerMeta.providerName}账号状态：确认上次超时请求未生效，账号仍保持已连接，原同步任务与断点完整保留。`
-          : `已刷新${providerMeta.providerName}账号状态：服务端未确认退出完成，当前账号仍保持已连接且本地任务未被清理。`,
+          : `已向服务端完成状态对账：确认${providerMeta.providerName}账号仍保持已连接，本地任务与断点完整保留。`,
       outcome: 'reconciled_still_connected',
     };
   }
