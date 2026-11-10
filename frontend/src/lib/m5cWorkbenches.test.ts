@@ -26,6 +26,7 @@ import {
   inferDownloadTaskName,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
+  resolveDockerContainersEmptyState,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
@@ -693,6 +694,23 @@ test('DockerWorkbench SSR component render: live mode renders empty state and un
   assert.ok(!liveHtml.includes('immich-server'));
   assert.ok(!liveHtml.includes('2.47 GB'));
   assert.ok(!liveHtml.includes('2 栈 · 3 网络'));
+
+  // Three-state verification: when server confirms an empty container list ({ containers: [] }),
+  // Bento shows 0 / 0 and container list shows verified empty state instead of "尚未获取到快照"
+  const verifiedEmptyPresentation = resolveDockerContainersEmptyState('live', true);
+  assert.equal(verifiedEmptyPresentation.state, 'verified_empty');
+  assert.equal(verifiedEmptyPresentation.testId, 'docker-live-verified-empty-containers');
+
+  const verifiedEmptyHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: { containers: [] },
+    }),
+  );
+  assert.ok(verifiedEmptyHtml.includes('data-testid="docker-live-verified-empty-containers"'));
+  assert.ok(verifiedEmptyHtml.includes('已连接 Docker 守护进程 · 当前暂无容器实例（0 个容器）'));
+  assert.ok(!verifiedEmptyHtml.includes('尚未获取到真实 Docker 守护进程容器快照'));
+  assert.ok(verifiedEmptyHtml.includes('0 / 0'));
 
   const demoHtml = renderToStaticMarkup(
     React.createElement(DockerWorkbench, { executionMode: 'demo' }),
