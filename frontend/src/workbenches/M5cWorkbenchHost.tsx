@@ -1,7 +1,11 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
 import { ThemeSwitch } from '../components/ThemeProvider';
-import { type ManagedM5cPluginId } from '../lib/m5cWorkbenches';
+import {
+  resolveInitialWorkbenchExecutionMode,
+  type ManagedM5cPluginId,
+  type WorkbenchExecutionMode,
+} from '../lib/m5cWorkbenches';
 import { CloudSyncWorkbench } from './CloudSyncWorkbench';
 import { DockerWorkbench } from './DockerWorkbench';
 import { DownloadWorkbench } from './DownloadWorkbench';
@@ -70,20 +74,42 @@ export const M5C_WORKBENCH_TABS: readonly M5cWorkbenchTabMeta[] = [
 
 export interface M5cWorkbenchHostProps {
   activePluginId: ManagedM5cPluginId;
+  isHubPreview?: boolean;
+  initialExecutionMode?: WorkbenchExecutionMode;
   onSelectPluginId: (pluginId: ManagedM5cPluginId) => void;
   onReturnToMarket: () => void;
 }
 
 export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
   activePluginId,
+  isHubPreview = false,
+  initialExecutionMode,
   onSelectPluginId,
   onReturnToMarket,
 }) => {
+  const [executionMode, setExecutionMode] = useState<WorkbenchExecutionMode>(() =>
+    initialExecutionMode ??
+    resolveInitialWorkbenchExecutionMode({
+      isHubPreview,
+      search: typeof window !== 'undefined' ? window.location.search : '',
+    }),
+  );
+
+  useEffect(() => {
+    if (isHubPreview && initialExecutionMode === undefined) {
+      setExecutionMode('demo');
+    }
+  }, [initialExecutionMode, isHubPreview]);
+
   const currentMeta =
     M5C_WORKBENCH_TABS.find((item) => item.id === activePluginId) ?? M5C_WORKBENCH_TABS[0];
 
   return (
-    <div className="hg-app-shell" data-testid="m5c-workbench-host">
+    <div
+      className="hg-app-shell"
+      data-testid="m5c-workbench-host"
+      data-execution-mode={executionMode}
+    >
       {/* Sticky Topbar matching HyperGlass 3-Zone Contract */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -111,6 +137,12 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
               ·
             </span>
             <span className="hg-tabular-nums">受管端口 {currentMeta.port}</span>
+            <span className="hg-topbar-sep" aria-hidden="true">
+              ·
+            </span>
+            <span data-testid="m5c-topbar-mode-label">
+              {executionMode === 'demo' ? '交互演示沙箱（非真实设备状态）' : '真实设备模式'}
+            </span>
           </div>
 
           <div className="hg-topbar-actions">
@@ -120,6 +152,45 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
       </header>
 
       <main className="hg-main">
+        {/* Explicit Runtime Mode Boundary Banner (PR #29 Review Item 1) */}
+        <div
+          className={executionMode === 'demo' ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+          role="region"
+          aria-label="工作台运行模式边界说明"
+          data-testid="m5c-execution-mode-banner"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            marginBottom: 14,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <strong data-testid="m5c-execution-mode-heading">
+              {executionMode === 'demo'
+                ? '交互演示模式 · 非真实 NAS 设备状态'
+                : '真实设备模式 · 严格按服务端响应更新状态'}
+            </strong>
+            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              {executionMode === 'demo'
+                ? '当前界面处于前端状态机演示沙箱，所有操作仅在浏览器内存中模拟流转，不会实际执行文件备份、账号清理、容器部署或真实扫码授权。'
+                : '当前禁止前端静默回退到假成功状态；当对应插件后端 API 尚未就绪或不可达时，所有写操作将明确提示未完成并保持原状态不变。'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm hg-btn-glass"
+            onClick={() =>
+              setExecutionMode((prev) => (prev === 'live' ? 'demo' : 'live'))
+            }
+            data-testid="m5c-toggle-execution-mode-btn"
+          >
+            {executionMode === 'demo' ? '切换至真实设备模式' : '切换至交互演示沙箱'}
+          </button>
+        </div>
+
         {/* Workbench Switcher Strip for M5c Plugins */}
         <nav
           className="hg-m5c-switcher-bar"
@@ -144,22 +215,45 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
         </nav>
 
         {/* Active Workbench View */}
-        {activePluginId === 'dockerctl' ? <DockerWorkbench /> : null}
-        {activePluginId === 'pcbackup' ? <PcBackupWorkbench /> : null}
-        {activePluginId === 'webdav' ? <WebdavWorkbench /> : null}
+        {activePluginId === 'dockerctl' ? (
+          <DockerWorkbench executionMode={executionMode} />
+        ) : null}
+        {activePluginId === 'pcbackup' ? (
+          <PcBackupWorkbench executionMode={executionMode} />
+        ) : null}
+        {activePluginId === 'webdav' ? (
+          <WebdavWorkbench executionMode={executionMode} />
+        ) : null}
         {activePluginId === 'qbittorrent' ? (
-          <DownloadWorkbench key="qbittorrent" providerId="qbittorrent" />
+          <DownloadWorkbench
+            key="qbittorrent"
+            providerId="qbittorrent"
+            executionMode={executionMode}
+          />
         ) : null}
         {activePluginId === 'motrix' ? (
-          <DownloadWorkbench key="motrix" providerId="motrix" />
+          <DownloadWorkbench
+            key="motrix"
+            providerId="motrix"
+            executionMode={executionMode}
+          />
         ) : null}
         {activePluginId === '115sync' ? (
-          <CloudSyncWorkbench key="115sync" providerId="115sync" />
+          <CloudSyncWorkbench
+            key="115sync"
+            providerId="115sync"
+            executionMode={executionMode}
+          />
         ) : null}
         {activePluginId === 'aliyundrivesync' ? (
-          <CloudSyncWorkbench key="aliyundrivesync" providerId="aliyundrivesync" />
+          <CloudSyncWorkbench
+            key="aliyundrivesync"
+            providerId="aliyundrivesync"
+            executionMode={executionMode}
+          />
         ) : null}
       </main>
     </div>
   );
 };
+

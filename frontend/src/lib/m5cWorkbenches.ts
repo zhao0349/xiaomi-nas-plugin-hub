@@ -21,6 +21,44 @@ export function isM5cPluginId(id: string | null | undefined): id is ManagedM5cPl
   return Boolean(id && (M5C_PLUGIN_IDS as readonly string[]).includes(id));
 }
 
+export type WorkbenchExecutionMode = 'live' | 'demo';
+
+export function resolveInitialWorkbenchExecutionMode(options: {
+  isHubPreview?: boolean;
+  search?: string;
+}): WorkbenchExecutionMode {
+  if (options.isHubPreview) {
+    return 'demo';
+  }
+  const rawSearch = (options.search ?? '').trim();
+  if (rawSearch) {
+    const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch : `?${rawSearch}`);
+    const demoFlag = params.get('demo')?.trim().toLowerCase();
+    const modeFlag = params.get('mode')?.trim().toLowerCase();
+    if (demoFlag === '1' || demoFlag === 'true' || modeFlag === 'demo') {
+      return 'demo';
+    }
+  }
+  return 'live';
+}
+
+export function formatWorkbenchMutationFeedback(
+  mode: WorkbenchExecutionMode,
+  actionLabel: string,
+  demoSuccessDetail: string,
+): { allowedInFrontend: boolean; message: string } {
+  if (mode === 'live') {
+    return {
+      allowedInFrontend: false,
+      message: `当前处于真实设备模式，「${actionLabel}」需由 NAS 后端服务确认执行；当前后端接口不可达或尚未就绪，已拒绝在前端伪造成功状态。`,
+    };
+  }
+  return {
+    allowedInFrontend: true,
+    message: `[演示模拟] ${demoSuccessDetail}（仅前端交互沙箱演示，未修改真实 NAS 或云端数据）`,
+  };
+}
+
 // ============================================================================
 // 1. AdaptivePicker Pure Logic (Category II Wheel & Category III Dual-Line)
 // ============================================================================
@@ -137,17 +175,10 @@ export function resolveTaskProgressPresentation(
   serverConfirmedCompleted: boolean,
   status: TaskProgressStatus = 'transferring',
 ): TaskProgressPresentation {
-  const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(rawPercent) ? rawPercent : 0)));
-
-  if (serverConfirmedCompleted || status === 'completed') {
-    return {
-      percent: 100,
-      widthPercent: 100,
-      tone: 'success',
-      statusText: '已完成',
-      isIndeterminateConfirm: false,
-    };
-  }
+  const clamped = Math.max(
+    0,
+    Math.min(100, Math.round(Number.isFinite(rawPercent) ? rawPercent : 0)),
+  );
 
   if (status === 'error') {
     return {
@@ -169,7 +200,19 @@ export function resolveTaskProgressPresentation(
     };
   }
 
-  if (clamped >= 100 || status === 'confirming') {
+  // Single source of truth: ONLY turn emerald green when serverConfirmedCompleted === true.
+  // Even if status === 'completed', if serverConfirmedCompleted is false, stay in blue confirming state.
+  if (serverConfirmedCompleted === true) {
+    return {
+      percent: 100,
+      widthPercent: 100,
+      tone: 'success',
+      statusText: '已完成',
+      isIndeterminateConfirm: false,
+    };
+  }
+
+  if (clamped >= 100 || status === 'confirming' || status === 'completed') {
     return {
       percent: 100,
       widthPercent: 100,
@@ -467,6 +510,41 @@ export function resolvePcBackupSourceStepMode(isMobileOrTouchViewport: boolean):
   return isMobileOrTouchViewport ? 'mobile_cross_device_notice' : 'desktop_local_picker';
 }
 
+export interface PcBackupFolderBridgeOutcome {
+  ok: boolean;
+  selectedPath: string;
+  error: string | null;
+  notice: string | null;
+}
+
+/**
+ * Resolves the local PC companion folder-selection bridge response without ever fabricating
+ * a fake directory path when the bridge fails or is unreachable.
+ */
+export function resolvePcBackupFolderBridgeOutcome(response: {
+  ok: boolean;
+  path?: string | null;
+  bridgeSource?: 'native_host' | 'local_companion';
+}): PcBackupFolderBridgeOutcome {
+  const cleanedPath = typeof response.path === 'string' ? response.path.trim() : '';
+  if (response.ok && cleanedPath.length > 0) {
+    return {
+      ok: true,
+      selectedPath: cleanedPath,
+      error: null,
+      notice: `已从这台电脑选择源目录：${cleanedPath}`,
+    };
+  }
+
+  return {
+    ok: false,
+    selectedPath: '',
+    error:
+      '未能连接这台电脑上的 PC 备份桌面伴侣桥接（127.0.0.1 本机目录选择服务不可达）。请确认已在这台电脑启动桌面客户端，勿将 NAS 服务端路径当作本机源目录。',
+    notice: null,
+  };
+}
+
 export interface PcBackupJobItem {
   id: string;
   pcName: string;
@@ -529,6 +607,61 @@ export function stepSpeedLimitValue(
 ): number {
   const next = Math.round(currentValue + stepDelta);
   return Math.max(min, Math.min(max, next));
+}
+
+/**
+ * Fault-tolerant URI component decoder that never throws URIError on malformed `%`
+ * (such as `100%-complete.zip`) or truncated/invalid UTF-8 escape sequences (`%E0%A4%A`),
+ * while still decoding valid percent-encoded UTF-8 sequences in the same string.
+ */
+export function safeDecodeUriComponent(raw: string): string {
+  if (!raw) {
+    return '';
+  }
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+  }
+}
+
+export function inferDownloadTaskName(rawInput: string, fallbackIndex = 1): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return `新建下载任务-${fallbackIndex}`;
+  }
+
+  if (trimmed.toLowerCase().startsWith('magnet:?')) {
+    const queryPart = trimmed.slice(trimmed.indexOf('?') + 1);
+    for (const pair of queryPart.split('&')) {
+      const eqIdx = pair.indexOf('=');
+      const key = (eqIdx >= 0 ? pair.slice(0, eqIdx) : pair).toLowerCase();
+      if (key === 'dn') {
+        const rawDn = eqIdx >= 0 ? pair.slice(eqIdx + 1) : '';
+        const decodedDn = safeDecodeUriComponent(rawDn.replace(/\+/g, '%20')).trim();
+        if (decodedDn) {
+          return decodedDn;
+        }
+      }
+    }
+  }
+
+  const withoutHashOrQuery = trimmed.split('#')[0].split('?')[0];
+  const withoutScheme = withoutHashOrQuery.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/, '');
+  const segments = withoutScheme.split('/').filter(Boolean);
+  const lastSegment = segments.pop() ?? '';
+  const decodedSegment = safeDecodeUriComponent(lastSegment).trim();
+  if (decodedSegment) {
+    return decodedSegment;
+  }
+
+  return `新建下载任务-${fallbackIndex}`;
 }
 
 // ============================================================================
@@ -999,3 +1132,135 @@ export function getCloudExceptionPresentation(
     primaryAction: 'retry_connect',
   };
 }
+
+export type CloudLogoutRecoveryActionType =
+  | 'refresh_status'
+  | 'continue_cleanup'
+  | 'retry_logout';
+
+export interface CloudLogoutRecoveryExecutionResult {
+  state: CloudSyncState;
+  notice: string;
+  outcome:
+    | 'reconciled_still_connected'
+    | 'reconciled_logged_out'
+    | 'cleanup_completed_demo'
+    | 'logout_completed_demo'
+    | 'blocked_backend_unconfirmed';
+}
+
+/**
+ * Handles the 3 distinct recovery actions in the CloudSync logout modal (`refresh_status`,
+ * `continue_cleanup`, `retry_logout`) so that `timeout_unknown -> ↻ 刷新状态` reconciles status
+ * instead of unconditionally executing logout or wiping the current account's task list.
+ */
+export function executeCloudLogoutRecoveryAction(
+  state: CloudSyncState,
+  actionType: CloudLogoutRecoveryActionType,
+  options: {
+    executionMode: WorkbenchExecutionMode;
+    serverConfirmedLoggedOut?: boolean;
+  },
+): CloudLogoutRecoveryExecutionResult {
+  const providerMeta = CLOUD_SYNC_PROVIDERS[state.providerId];
+
+  if (actionType === 'refresh_status') {
+    if (options.serverConfirmedLoggedOut === true) {
+      return {
+        state: executeCloudLogoutSuccess(state),
+        notice: `已向服务端刷新状态：确认${providerMeta.providerName}账号已完成退出。`,
+        outcome: 'reconciled_logged_out',
+      };
+    }
+
+    // Default / unconfirmed when backend has not confirmed logout:
+    // MUST keep current account connected and MUST NOT wipe tasks even if logoutWipeLocalData is true.
+    return {
+      state: {
+        ...state,
+        phase: 'connected',
+        logoutBusy: false,
+        logoutFailure: null,
+      },
+      notice:
+        options.executionMode === 'demo'
+          ? `[演示模拟] 已刷新${providerMeta.providerName}账号状态：确认上次超时请求未生效，账号仍保持已连接，原同步任务与断点完整保留。`
+          : `已刷新${providerMeta.providerName}账号状态：服务端未确认退出完成，当前账号仍保持已连接且本地任务未被清理。`,
+      outcome: 'reconciled_still_connected',
+    };
+  }
+
+  if (actionType === 'continue_cleanup') {
+    if (options.executionMode === 'live' && options.serverConfirmedLoggedOut !== true) {
+      return {
+        state: {
+          ...state,
+          logoutBusy: false,
+          logoutFailure: 'cleanup_incomplete',
+        },
+        notice:
+          '当前处于真实设备模式，后端清理接口尚未确认残留分片清理完成，已保持原账号状态供继续重试。',
+        outcome: 'blocked_backend_unconfirmed',
+      };
+    }
+
+    return {
+      state: executeCloudLogoutSuccess({
+        ...state,
+        logoutWipeLocalData: true,
+      }),
+      notice: `[演示模拟] 已继续清理此账号的残留缓存与未完成分片，并退出${providerMeta.providerName}账号（非真实设备状态）。`,
+      outcome: 'cleanup_completed_demo',
+    };
+  }
+
+  // actionType === 'retry_logout' (from pause_failed)
+  if (options.executionMode === 'live' && options.serverConfirmedLoggedOut !== true) {
+    return {
+      state: {
+        ...state,
+        logoutBusy: false,
+        logoutFailure: 'pause_failed',
+      },
+      notice:
+        '当前处于真实设备模式，后端暂停任务并保存断点接口尚未就绪，账号仍保持已连接状态。',
+      outcome: 'blocked_backend_unconfirmed',
+    };
+  }
+
+  return {
+    state: executeCloudLogoutSuccess({
+      ...state,
+      logoutWipeLocalData: false,
+    }),
+    notice: `[演示模拟] 已重试暂停同步任务并保存断点进度，${providerMeta.providerName}账号已退出（非真实设备状态）。`,
+    outcome: 'logout_completed_demo',
+  };
+}
+
+// ============================================================================
+// 8. Transient Modal / Sheet Layer Stack Pure Helpers (Point 6 Escape & Focus)
+// ============================================================================
+
+export function pushTransientModalLayer(
+  stack: readonly string[],
+  layerId: string,
+): string[] {
+  const filtered = stack.filter((id) => id !== layerId);
+  return [...filtered, layerId];
+}
+
+export function removeTransientModalLayer(
+  stack: readonly string[],
+  layerId: string,
+): string[] {
+  return stack.filter((id) => id !== layerId);
+}
+
+export function isTopTransientModalLayer(
+  stack: readonly string[],
+  layerId: string,
+): boolean {
+  return stack.length > 0 && stack[stack.length - 1] === layerId;
+}
+

@@ -4,14 +4,21 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import {
   DEFAULT_NAS_DIRECTORIES,
+  formatWorkbenchMutationFeedback,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
+  resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupSourceStepMode,
   resolveTaskProgressPresentation,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
+  type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
+
+export interface PcBackupWorkbenchProps {
+  executionMode?: WorkbenchExecutionMode;
+}
 
 const SEED_PC_JOBS: PcBackupJobItem[] = [
   {
@@ -32,7 +39,7 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
   {
     id: 'pc-job-2',
     pcName: 'Desktop-Workstation-RTX',
-    sourcePath: 'D:\\ LightroomCatalog\\2026_RAW',
+    sourcePath: 'D:\\LightroomCatalog\\2026_RAW',
     nasTargetPath: '/MiShare/Photos/Lightroom_RAW',
     scheduleLabel: '每 24 小时增量同步',
     addedFiles: 128,
@@ -46,18 +53,19 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
   },
 ];
 
-export const PcBackupWorkbench: React.FC = () => {
+export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
+  executionMode = 'live',
+}) => {
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 640 : false,
   );
-  const [localPcPath, setLocalPcPath] = useState<string>(
-    'C:\\Users\\Xiaomi\\Pictures\\CameraRoll',
-  );
+  const [localPcPath, setLocalPcPath] = useState<string>('');
   const [nasTargetPath, setNasTargetPath] = useState<string>('/MiShare/Photos');
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [jobs, setJobs] = useState<PcBackupJobItem[]>(SEED_PC_JOBS);
   const [notice, setNotice] = useState<string | null>(null);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
 
   useEffect(() => {
     const handleResize = () => {
@@ -75,32 +83,62 @@ export const PcBackupWorkbench: React.FC = () => {
         method: 'POST',
         headers: { Accept: 'application/json' },
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && typeof data.path === 'string' && data.path.trim()) {
-          setLocalPcPath(data.path.trim());
-          setNotice(`已从本机桌面桥接选择文件夹：${data.path.trim()}`);
-          return;
-        }
+      let path: string | null = null;
+      try {
+        const payload = (await res.json()) as { path?: unknown };
+        path = typeof payload?.path === 'string' ? payload.path : null;
+      } catch {
+        path = null;
       }
+      const outcome = resolvePcBackupFolderBridgeOutcome({ ok: res.ok, path });
+      if (outcome.ok) {
+        setLocalPcPath(outcome.selectedPath);
+        setBridgeError(null);
+        setNotice(outcome.notice);
+        return;
+      }
+      setBridgeError(outcome.error);
+      setNotice(null);
     } catch {
-      // Fallback when desktop companion bridge is not running locally
+      const outcome = resolvePcBackupFolderBridgeOutcome({ ok: false, path: null });
+      setBridgeError(outcome.error);
+      setNotice(null);
+    }
+  };
+
+  const handleFillDemoSourcePath = () => {
+    if (executionMode !== 'demo') {
+      return;
     }
     const samplePath = 'D:\\CreativeWorkspace\\2026_Design_Source';
     setLocalPcPath(samplePath);
-    setNotice(`已选择这台电脑上的源目录：${samplePath}`);
+    setBridgeError(null);
+    setNotice(
+      `[演示模拟] 已填充沙箱演练源目录：${samplePath}（非真实本机桥接返回）`,
+    );
   };
 
   const handleCreateJob = () => {
-    if (!localPcPath.trim() || !nasTargetPath.trim()) {
+    const trimmedSource = localPcPath.trim();
+    const trimmedTarget = nasTargetPath.trim();
+    if (!trimmedSource || !trimmedTarget) {
+      return;
+    }
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      '启动 PC 增量备份任务',
+      `已创建 PC 备份任务：${trimmedSource} → NAS (${trimmedTarget})`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setNotice(feedback.message);
       return;
     }
     const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === schedule);
     const newJob: PcBackupJobItem = {
       id: `pc-job-${Date.now()}`,
       pcName: 'Current-PC-Client',
-      sourcePath: localPcPath.trim(),
-      nasTargetPath: nasTargetPath.trim(),
+      sourcePath: trimmedSource,
+      nasTargetPath: trimmedTarget,
       scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
       addedFiles: 19,
       modifiedFiles: 4,
@@ -112,7 +150,7 @@ export const PcBackupWorkbench: React.FC = () => {
       lastSyncAt: '正在传输增量分块 (95%)…',
     };
     setJobs((prev) => [newJob, ...prev]);
-    setNotice(`已创建 PC 备份任务：${localPcPath} → NAS (${nasTargetPath})`);
+    setNotice(feedback.message);
   };
 
   return (
@@ -120,6 +158,19 @@ export const PcBackupWorkbench: React.FC = () => {
       {notice ? (
         <div className="hg-modal-info-box" role="status" data-testid="pcbackup-notice">
           {notice}
+        </div>
+      ) : null}
+
+      {bridgeError ? (
+        <div
+          className="hg-modal-danger-box"
+          role="alert"
+          data-testid="pcbackup-bridge-error"
+        >
+          <strong style={{ display: 'block', marginBottom: 4 }}>
+            本机文件夹选择桥接失败（未伪造本地路径）
+          </strong>
+          <span>{bridgeError}</span>
         </div>
       ) : null}
 
@@ -162,27 +213,48 @@ export const PcBackupWorkbench: React.FC = () => {
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
+                if (executionMode !== 'demo') {
+                  setBridgeError(
+                    '浏览器安全沙箱无法从拖拽事件直接读取本机完整绝对路径；请启动本机 PC 助手桥接或手动输入源目录绝对路径。',
+                  );
+                  return;
+                }
                 setLocalPcPath('D:\\DroppedFolder\\ProjectAssets');
-                setNotice('已通过拖拽载入这台电脑上的文件夹：D:\\DroppedFolder\\ProjectAssets');
+                setBridgeError(null);
+                setNotice(
+                  '[演示模拟] 已通过沙箱拖拽填充示例文件夹：D:\\DroppedFolder\\ProjectAssets',
+                );
               }}
               data-testid="pcbackup-dropzone"
             >
               <HyperGlassIcon name="folder-plus" size={26} />
               <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
-                拖入这台电脑上的文件夹
+                通过本机 PC 助手桥接选择文件夹
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                或通过本机文件对话窗直接选取源路径
+                调用本机客户端桥接（./api/select-folder）唤起系统原生目录选择器；未连接本机桥接时绝不伪造路径
               </div>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                onClick={handleSelectNativePcFolder}
-                data-testid="pcbackup-select-local-folder-btn"
-              >
-                <HyperGlassIcon name="folder" size={15} />
-                <span>选择本机文件夹</span>
-              </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-primary"
+                  onClick={handleSelectNativePcFolder}
+                  data-testid="pcbackup-select-local-folder-btn"
+                >
+                  <HyperGlassIcon name="folder" size={15} />
+                  <span>选择本机文件夹</span>
+                </button>
+                {executionMode === 'demo' ? (
+                  <button
+                    type="button"
+                    className="hg-btn"
+                    onClick={handleFillDemoSourcePath}
+                    data-testid="pcbackup-fill-demo-path-btn"
+                  >
+                    <span>填充演示源目录（仅沙箱演练）</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             <div className="hg-workbench-stack" style={{ justifyContent: 'space-between' }}>
@@ -194,8 +266,15 @@ export const PcBackupWorkbench: React.FC = () => {
                   id="pcbackup-source-input"
                   type="text"
                   className="hg-input hg-tabular-nums"
+                  placeholder="请点击左侧「选择本机文件夹」或手动输入本机绝对路径（如 D:\Work）"
                   value={localPcPath}
-                  onChange={(e) => setLocalPcPath(e.target.value)}
+                  onChange={(e) => {
+                    setLocalPcPath(e.target.value);
+                    if (e.target.value.trim()) {
+                      setBridgeError(null);
+                    }
+                  }}
+                  data-testid="pcbackup-source-input"
                 />
               </div>
 
@@ -233,6 +312,7 @@ export const PcBackupWorkbench: React.FC = () => {
                 <button
                   type="button"
                   className="hg-btn hg-btn-primary"
+                  disabled={!localPcPath.trim() || !nasTargetPath.trim()}
                   onClick={handleCreateJob}
                   data-testid="pcbackup-create-job-btn"
                 >

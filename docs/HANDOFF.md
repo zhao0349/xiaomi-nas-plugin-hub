@@ -289,3 +289,26 @@
   - Playwright 真实无头浏览器（桌面 `1440×900` 与移动端 `390×844`）端到端验证：逐一验证 `dockerctl`（`miot_central` 受保护禁用启停、第 III 类双行重启策略选择器、第 II 类桌面毛玻璃浮层与移动端 `390×844` 3D 滚轮底部抽屉排序）、`webdav`（新建任务方向切换动态对调来源/目的地、切换远程连接自动清空远程目录并禁用保存、嵌套 `FolderBrowserModal` 按 `Escape` 仅关闭内层目录弹窗且焦点精确归还 `#webdav-select-remote-dir-btn`）、`qbittorrent` / `motrix`（第 I 类分段筛选、`100% · 正在确认` Type B 进度条、`MiB/s` 步进限速器）、`115sync` / `aliyundrivesync`（两级退出弹窗勾选复选框原地互斥替换文案/按钮与已完成路径清单、`#FFFFFF` 纯白静区二维码、次账号 `还没有同步任务` 严格账号隔离、三类异常分流）以及 `pcbackup`（桌面端源目录选择器 vs 移动端 `390×844` 跨设备提示卡片），桌面与移动端 `390px` 视口均零横向溢出（`scrollWidth === innerWidth === 390`），控制台零报错。
 - **尚未验证的真机条件**：M5c 工作台静态产物尚未推送至 RP05 真机部署目录及真实云盘开放平台账户下进行实机联调。
 - **下一项具体工作**：由后端专项智能体按上文交接契约完成 M5c 后端 API 实现与历史后端代码 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规修正。
+
+
+### 2026-04-12 — M5c 工作台 PR #29 评审意见收口与 #27 合并冲突解决
+
+- **完成内容**：
+  - **合并冲突解决（与 PR #27 `feat/m5b-devicemanager-frontend` 对齐）**：将 `origin/feat/m5b-devicemanager-frontend` 最新修订（含 `DeviceManagerRuntimeController` 慢轮询防饥饿、GET/POST 乱序防护与客户端实例标识隔离）合并入 `feat/m5c-workbenches-frontend`，重新编译生成 `hub/web/assets/hub-store.js` 与 `adapters/devicemanager/ui/assets/devicemanager.js` 并通过 `test_frontend_build_gate.py` 产物哈希门禁。
+  - **显式运行模式边界（`WorkbenchExecutionMode: "live" | "demo"`，回应评审 [P1] #1）**：
+    - 在 [`frontend/src/App.tsx`](../frontend/src/App.tsx) 中修复插件打开分流：非预览态下优先调用宿主注入的 `window.openManagedPlugin` 打开真实受管插件入口；仅在 Hub 预览模式（`isPreview === true`）、显式 `?demo=1` / `?mode=demo` 参数或未注入宿主桥接时进入本地 M5c 工作台宿主。
+    - 在 [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 与 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中建立 `live`（真实设备模式）与 `demo`（交互演示沙箱）双模式边界：在 `live` 模式下当对应后端写接口尚未就绪或不可达时，所有写操作（App ID 验证保存、扫码登录/退出清理、容器启停/策略变更/镜像拉取/Compose 部署、PC 增量备份任务创建、WebDAV 任务保存、下载任务新增/暂停/完成确认）均明确拒绝在前端伪造成功状态并给出阻断提示；在 `demo` 模式下展示醒目横幅 `交互演示模式 · 非真实 NAS 设备状态`，所有演示流转均带 `[演示模拟]` 前缀，并在云盘二维码下方标注 `演示示意图形 · 非真实开放平台授权二维码`。
+  - **云盘退出登录超时恢复语义修复（回应评审 [P1] #2）**：
+    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增纯函数 `executeCloudLogoutRecoveryAction`，并在 [`frontend/src/workbenches/CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx) 中将恢复按钮 `[data-testid="cloudsync-logout-recovery-action-btn"]` 与主确认按钮解耦：当 `logoutFailure === "timeout_unknown"` 时点击 `[↻ 刷新状态]`（`refresh_status`）仅执行状态对账并关闭超时警告，严格保留当前账号已连接态及该账号下的全部任务记录（即使此前勾选了 `同时清理本机同步记录与缓存` 亦绝不误删任务或强制登出）；仅 `continue_cleanup` 与 `retry_logout` 在对应恢复分支下执行清理或重试退出。
+  - **PC 增量备份本机目录桥接防伪造（回应评审 [P1] #3）**：
+    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `resolvePcBackupFolderBridgeOutcome`，并在 [`frontend/src/workbenches/PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx) 中将初始 `localPcPath` 置空（`""`）：当调用 `./api/select-folder` 失败、超时或返回非 2xx/空路径时，前端立即展示桥接不可达错误卡片 `[data-testid="pcbackup-bridge-error"]`，绝不回退填入示例路径 `D:\CreativeWorkspace\2026_Design_Source`，且在未选择有效源目录时保持 `[启动增量备份任务]` 按钮禁用；仅在 `demo` 沙箱模式下提供显式按钮 `[填充演示源目录（仅沙箱演练）]`。
+  - **Type B 任务完成型进度条单一权威判据收口（回应评审 [P2] #4）**：
+    - 修正 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中 `resolveTaskProgressPresentation`：移除 `|| status === "completed"` 短路条件，仅当 `serverConfirmedCompleted === true` 且 `percent >= 100` 时才返回翡翠绿 `tone: "success"` 与 `已完成`；即便传入 `status === "completed"` 但 `serverConfirmedCompleted === false`，仍严格保持科技蓝 `已传输 100% · 正在确认`。同时在 `DownloadWorkbench.tsx` 的 `live` 模式下隐藏前端伪造确认按钮。
+  - **下载链接任务名容错解码（回应评审 [P2] #5）**：
+    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `safeDecodeUriComponent` 与 `inferDownloadTaskName` 并在 [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 中替换裸 `decodeURIComponent`：对含裸 `%`（如 `https://example.org/100%-complete.zip`）或截断 UTF-8 序列（如 `%E0%A4%A`）的链接安全回退保留原字符并正常解码其余合法百分号序列，彻底消除 `URIError` 崩溃。
+  - **全量弹窗与移动端底部抽屉的键盘 `Escape` 栈式关闭及焦点环管理（回应评审 [P2] #6）**：
+    - 新增 [`frontend/src/components/useModalKeyboardFocus.ts`](../frontend/src/components/useModalKeyboardFocus.ts) 并在 `CloudSyncWorkbench`、`WebdavWorkbench`、`DownloadWorkbench`、`DockerWorkbench`、`FolderBrowserModal` 与 `AdaptivePicker` 移动端底部抽屉中统一接入：基于 `pushTransientModalLayer` / `isTopTransientModalLayer` 维护全局瞬态浮层栈，按 `Escape` 仅关闭当前最顶层弹窗/抽屉（如先关闭内层 `FolderBrowserModal` 并将焦点归还 `#webdav-select-nas-dir-btn` / `#download-choose-folder-btn`，再次按 `Escape` 才关闭外层任务弹窗并归还触发按钮焦点），同时提供初始焦点进入与 `Tab` / `Shift+Tab` 焦点环锁定。
+- **运行的验证与结果**：
+  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 零错误，47 项前端单元测试（6 个测试套件，含针对上述 6 项评审意见新增的专项回归断言）与生产构建全部通过。
+  - `python3 -X utf8 -m unittest discover -s tests -v`：41 项 Python 单元与集成测试（含 `test_frontend_build_gate.py` 产物哈希门禁）全部通过。
+  - Playwright 真实浏览器（`1440×900` 桌面端与 `390×844` 移动端）回归验证：逐一实测 `pcbackup` 桥接失败零伪造路径且禁用提交、`115sync` 超时态点击 `↻ 刷新状态` 保持已连接且 4 条任务完整保留、`qbittorrent` 输入 `https://example.org/100%-complete.zip` 正常创建 `100%-complete.zip` 任务、`webdav` 与 `qbittorrent` 双层嵌套弹窗连续按 `Escape` 逐层关闭且焦点精确归还触发按钮、移动端 `390×844` `AdaptivePicker` 底部抽屉 `Escape` 关闭，控制台零未捕获异常。
