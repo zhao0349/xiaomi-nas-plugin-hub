@@ -1,13 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
 import {
   type AdaptivePickerOption,
   canSaveWebdavTask,
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
   DEFAULT_NAS_DIRECTORIES,
+  formatWorkbenchMutationFeedback,
   SEED_WEBDAV_CONNECTIONS,
   setWebdavConnection,
   setWebdavDirection,
@@ -15,7 +17,12 @@ import {
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavDirection,
   type WebdavTaskFormState,
+  type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
+
+export interface WebdavWorkbenchProps {
+  executionMode?: WorkbenchExecutionMode;
+}
 
 interface SavedWebdavTask {
   id: string;
@@ -28,11 +35,14 @@ interface SavedWebdavTask {
   routeSummaryText: string;
 }
 
-export const WebdavWorkbench: React.FC = () => {
+export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
+  executionMode = 'live',
+}) => {
   const [httpsEnabled, setHttpsEnabled] = useState(true);
   const [readOnlyGuest, setReadOnlyGuest] = useState(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
     createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS),
   );
@@ -48,6 +58,8 @@ export const WebdavWorkbench: React.FC = () => {
       routeSummaryText: 'NAS (/MiShare/Photos) → 家庭备份盘 (/Backup/Photos)',
     },
   ]);
+
+  const parentTaskDialogRef = useRef<HTMLDivElement | null>(null);
 
   // Category III Dual-line options for remote WebDAV connections (Name + Full URL)
   const connectionPickerOptions = useMemo<AdaptivePickerOption<string>[]>(
@@ -82,8 +94,26 @@ export const WebdavWorkbench: React.FC = () => {
     setTaskModalOpen(false);
   };
 
+  useModalKeyboardFocus({
+    layerId: 'webdav-parent-task-modal',
+    isOpen: taskModalOpen,
+    dialogRef: parentTaskDialogRef,
+    triggerElementId: 'webdav-open-task-modal-btn',
+    onCancel: handleCloseParentTaskModal,
+  });
+
   const handleSaveTask = () => {
     if (!canSave) {
+      return;
+    }
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `保存 WebDAV 同步任务「${formState.name.trim()}」`,
+      `已保存 WebDAV 同步任务「${formState.name.trim()}」`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setTaskModalOpen(false);
+      setNotice(feedback.message);
       return;
     }
     const scheduleLabel =
@@ -101,10 +131,17 @@ export const WebdavWorkbench: React.FC = () => {
     };
     setSavedTasks((prev) => [nextTask, ...prev]);
     setTaskModalOpen(false);
+    setNotice(feedback.message);
   };
 
   return (
     <div className="hg-workbench-stack" data-testid="webdav-workbench">
+      {notice ? (
+        <div className="hg-modal-info-box" role="status" data-testid="webdav-workbench-notice">
+          {notice}
+        </div>
+      ) : null}
+
       {/* HTTPS WebDAV Server & Multi-User Access Control */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
@@ -216,10 +253,12 @@ export const WebdavWorkbench: React.FC = () => {
           data-testid="webdav-task-modal-overlay"
         >
           <div
+            ref={parentTaskDialogRef}
             className="hg-modal-dialog hg-modal-wide"
             role="dialog"
             aria-modal={folderPickerTarget === null ? 'true' : undefined}
             aria-labelledby="webdav-task-modal-title"
+            tabIndex={-1}
             data-testid="webdav-task-modal"
           >
             {/* Zone 1: Sticky Header */}

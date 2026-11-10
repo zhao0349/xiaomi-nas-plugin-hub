@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
 import {
   DOCKER_IMAGE_SORT_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
@@ -8,9 +9,15 @@ import {
   type DockerImageItem,
   type DockerImageSortOrder,
   type DockerRestartPolicy,
+  formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
   sortDockerImages,
+  type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
+
+export interface DockerWorkbenchProps {
+  executionMode?: WorkbenchExecutionMode;
+}
 
 const SEED_CONTAINERS: DockerContainerItem[] = [
   {
@@ -109,7 +116,9 @@ services:
       - /MiShare/MediaLibrary:/media:ro
 `;
 
-export const DockerWorkbench: React.FC = () => {
+export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
+  executionMode = 'live',
+}) => {
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
@@ -122,6 +131,25 @@ export const DockerWorkbench: React.FC = () => {
   const [composeYaml, setComposeYaml] = useState(DEFAULT_COMPOSE_YAML);
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const logsDialogRef = useRef<HTMLDivElement | null>(null);
+  const composeDialogRef = useRef<HTMLDivElement | null>(null);
+
+  useModalKeyboardFocus({
+    layerId: 'docker-logs-modal',
+    isOpen: logContainer !== null,
+    dialogRef: logsDialogRef,
+    triggerElementId: logContainer ? `docker-logs-btn-${logContainer.name}` : undefined,
+    onCancel: () => setLogContainer(null),
+  });
+
+  useModalKeyboardFocus({
+    layerId: 'docker-compose-modal',
+    isOpen: composeModalOpen,
+    dialogRef: composeDialogRef,
+    triggerElementId: 'docker-open-compose-modal-btn',
+    onCancel: () => setComposeModalOpen(false),
+  });
 
   // Probe live backend /api/overview only when mounted under standalone /dockerctl route
   useEffect(() => {
@@ -181,11 +209,20 @@ export const DockerWorkbench: React.FC = () => {
   };
 
   const handleRestartPolicyChange = (id: string, nextPolicy: DockerRestartPolicy) => {
+    const target = containers.find((c) => c.id === id);
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `更新容器「${target?.name ?? id}」重启策略`,
+      `已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setStatusNotice(feedback.message);
+      return;
+    }
     setContainers((prev) =>
       prev.map((item) => (item.id === id ? { ...item, restartPolicy: nextPolicy } : item)),
     );
-    const target = containers.find((c) => c.id === id);
-    setStatusNotice(`已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`);
+    setStatusNotice(feedback.message);
   };
 
   const handleToggleContainerState = (container: DockerContainerItem) => {
@@ -194,6 +231,16 @@ export const DockerWorkbench: React.FC = () => {
       return;
     }
     const nextState = container.state === 'running' ? 'exited' : 'running';
+    const actionVerb = nextState === 'running' ? '启动' : '停止';
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `${actionVerb}容器「${container.name}」`,
+      `已${actionVerb}容器「${container.name}」`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setStatusNotice(feedback.message);
+      return;
+    }
     setContainers((prev) =>
       prev.map((item) =>
         item.id === container.id
@@ -206,11 +253,7 @@ export const DockerWorkbench: React.FC = () => {
           : item,
       ),
     );
-    setStatusNotice(
-      nextState === 'running'
-        ? `已启动容器「${container.name}」`
-        : `已停止容器「${container.name}」`,
-    );
+    setStatusNotice(feedback.message);
   };
 
   const handlePullImage = () => {
@@ -219,6 +262,15 @@ export const DockerWorkbench: React.FC = () => {
       return;
     }
     const [repo, tag = 'latest'] = trimmed.split(':');
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `拉取镜像 ${repo}:${tag}`,
+      `已加入镜像拉取队列并就绪：${repo}:${tag}`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setStatusNotice(feedback.message);
+      return;
+    }
     const now = Date.now();
     const newImg: DockerImageItem = {
       id: `sha256:${now.toString(16).slice(-6)}`,
@@ -233,7 +285,19 @@ export const DockerWorkbench: React.FC = () => {
     };
     setImages((prev) => [newImg, ...prev]);
     setPullInput('');
-    setStatusNotice(`已加入镜像拉取队列并就绪：${repo}:${tag}`);
+    setStatusNotice(feedback.message);
+  };
+
+  const handleDeployCompose = (fromModal: boolean) => {
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      '验证并部署 Compose 编排栈 media-stack',
+      '已验证 Compose 语法并下发 docker compose up -d (media-stack)',
+    );
+    if (fromModal) {
+      setComposeModalOpen(false);
+    }
+    setStatusNotice(feedback.message);
   };
 
   return (
@@ -310,6 +374,7 @@ export const DockerWorkbench: React.FC = () => {
 
           {activeTab === 'containers' ? (
             <button
+              id="docker-open-compose-modal-btn"
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => setComposeModalOpen(true)}
@@ -415,6 +480,7 @@ export const DockerWorkbench: React.FC = () => {
 
                   <div className="hg-card-btn-pair">
                     <button
+                      id={`docker-logs-btn-${container.name}`}
                       type="button"
                       className="hg-btn"
                       onClick={() => setLogContainer(container)}
@@ -516,7 +582,7 @@ export const DockerWorkbench: React.FC = () => {
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                onClick={() => setStatusNotice('已验证 Compose 语法并下发 docker compose up -d')}
+                onClick={() => handleDeployCompose(false)}
               >
                 <HyperGlassIcon name="check-circle" size={15} />
                 <span>验证并部署 Compose</span>
@@ -573,10 +639,12 @@ export const DockerWorkbench: React.FC = () => {
           data-testid="docker-logs-modal"
         >
           <div
+            ref={logsDialogRef}
             className="hg-modal-dialog hg-modal-wide"
             role="dialog"
             aria-modal="true"
             aria-label={`${logContainer.name} 容器日志`}
+            tabIndex={-1}
           >
             <div className="hg-modal-header">
               <div>
@@ -622,10 +690,12 @@ export const DockerWorkbench: React.FC = () => {
           data-testid="docker-compose-modal"
         >
           <div
+            ref={composeDialogRef}
             className="hg-modal-dialog hg-modal-wide"
             role="dialog"
             aria-modal="true"
             aria-label="Compose 编排部署"
+            tabIndex={-1}
           >
             <div className="hg-modal-header">
               <div>
@@ -660,10 +730,7 @@ export const DockerWorkbench: React.FC = () => {
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                onClick={() => {
-                  setComposeModalOpen(false);
-                  setStatusNotice('已保存并部署 Compose 编排栈 media-stack');
-                }}
+                onClick={() => handleDeployCompose(true)}
               >
                 验证并部署
               </button>

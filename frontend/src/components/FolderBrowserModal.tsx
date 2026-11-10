@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
 export interface FolderBrowserModalProps {
   modalId: string;
@@ -24,6 +25,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const [selectedPath, setSelectedPath] = useState<string>(
     initialPath.trim() || directories[0] || '/MiShare',
   );
@@ -35,17 +37,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     setSelectedPath(initialPath.trim() || directories[0] || '/MiShare');
   }, [directories, initialPath]);
 
-  const restoreTriggerFocus = () => {
-    if (!triggerElementId || typeof document === 'undefined') {
-      return;
-    }
-    window.requestAnimationFrame(() => {
-      const el = document.getElementById(triggerElementId);
-      if (el && typeof el.focus === 'function') {
-        el.focus();
-      }
-    });
-  };
+  const { restoreTriggerFocus } = useModalKeyboardFocus({
+    layerId: modalId,
+    isOpen: isTopModal,
+    dialogRef,
+    triggerElementId,
+    onCancel,
+  });
 
   const handleCancel = () => {
     onCancel();
@@ -59,21 +57,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     onConfirm(selectedPath);
     restoreTriggerFocus();
   };
-
-  useEffect(() => {
-    if (!isTopModal) {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        handleCancel();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isTopModal, triggerElementId]);
 
   const handleAddSubfolder = () => {
     const cleaned = customSubfolder.trim().replace(/^\/+|\/+$/g, '');
@@ -101,6 +84,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       data-testid="folder-browser-overlay"
     >
       <div
+        ref={dialogRef}
         className="hg-modal-dialog hg-folder-browser-dialog"
         role="dialog"
         aria-modal="true"

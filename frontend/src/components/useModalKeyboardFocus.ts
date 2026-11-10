@@ -1,0 +1,130 @@
+import React, { useCallback, useEffect, useRef } from 'react';
+import { cycleFocusIndex } from '../lib/modalStack';
+import {
+  isTopTransientModalLayer,
+  pushTransientModalLayer,
+  removeTransientModalLayer,
+} from '../lib/m5cWorkbenches';
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+let activeTransientModalStack: string[] = [];
+
+export interface UseModalKeyboardFocusOptions {
+  layerId: string;
+  isOpen: boolean;
+  dialogRef: React.RefObject<HTMLElement | null>;
+  triggerElementId?: string;
+  triggerRef?: React.RefObject<HTMLElement | null>;
+  disabled?: boolean;
+  onCancel: () => void;
+}
+
+export function useModalKeyboardFocus({
+  layerId,
+  isOpen,
+  dialogRef,
+  triggerElementId,
+  triggerRef,
+  disabled = false,
+  onCancel,
+}: UseModalKeyboardFocusOptions): {
+  restoreTriggerFocus: () => void;
+} {
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const previousActiveElementRef = useRef<HTMLElement | null>(null);
+
+  const restoreTriggerFocus = useCallback(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    const targetById = triggerElementId ? document.getElementById(triggerElementId) : null;
+    const targetEl = targetById ?? triggerRef?.current ?? previousActiveElementRef.current;
+    if (!targetEl || typeof targetEl.focus !== 'function') {
+      return;
+    }
+    targetEl.focus();
+    window.requestAnimationFrame(() => {
+      if (document.body.contains(targetEl)) {
+        targetEl.focus();
+      }
+    });
+  }, [triggerElementId, triggerRef]);
+
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+
+    previousActiveElementRef.current = document.activeElement as HTMLElement | null;
+    activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
+
+    // Move focus into the newly opened modal/sheet on initial open
+    const focusTimer = window.requestAnimationFrame(() => {
+      const container = dialogRef.current;
+      if (!container) {
+        return;
+      }
+      if (container.contains(document.activeElement)) {
+        return;
+      }
+      const preferred = container.querySelector<HTMLElement>('[data-autofocus="true"]');
+      if (preferred) {
+        preferred.focus();
+        return;
+      }
+      const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      } else {
+        container.focus();
+      }
+    });
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isTopTransientModalLayer(activeTransientModalStack, layerId)) {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!disabledRef.current) {
+          onCancelRef.current();
+          restoreTriggerFocus();
+        }
+        return;
+      }
+
+      if (event.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const activeEl = document.activeElement as HTMLElement | null;
+        const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
+        const nextIndex = cycleFocusIndex(currentIndex, focusables.length, event.shiftKey);
+        if (nextIndex >= 0) {
+          event.preventDefault();
+          focusables[nextIndex].focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(focusTimer);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      activeTransientModalStack = removeTransientModalLayer(activeTransientModalStack, layerId);
+    };
+  }, [dialogRef, isOpen, layerId, restoreTriggerFocus]);
+
+  return { restoreTriggerFocus };
+}

@@ -11,21 +11,30 @@ import {
   createInitialCloudSyncState,
   createInitialWebdavTaskForm,
   DOCKER_RESTART_POLICY_OPTIONS,
+  executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   filterDownloadTasks,
+  formatWorkbenchMutationFeedback,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  inferDownloadTaskName,
   isProtectedDockerContainer,
+  isTopTransientModalLayer,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
+  pushTransientModalLayer,
+  removeTransientModalLayer,
+  resolveInitialWorkbenchExecutionMode,
+  resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupSourceStepMode,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   resolveVerifyAppIdSuccess,
+  safeDecodeUriComponent,
   SEED_WEBDAV_CONNECTIONS,
   setCloudLogoutWipeOption,
   setWebdavConnection,
@@ -79,7 +88,7 @@ test('AdaptivePicker mobile draft state discards on cancel and commits on confir
   assert.equal(confirmed.committedValue, '24h');
 });
 
-test('Type B Task Completion ProgressBar stays blue at 95% and 100% confirming, turns green only when confirmed', () => {
+test('Type B Task Completion ProgressBar stays blue at 95% and 100% confirming, turns green only when serverConfirmedCompleted is true', () => {
   const p95 = resolveTaskProgressPresentation(95, false, 'transferring');
   assert.equal(p95.tone, 'primary');
   assert.equal(p95.statusText, '95%');
@@ -89,9 +98,16 @@ test('Type B Task Completion ProgressBar stays blue at 95% and 100% confirming, 
   assert.equal(p100Unconfirmed.statusText, '已传输 100% · 正在确认');
   assert.equal(p100Unconfirmed.isIndeterminateConfirm, true);
 
+  // Conflict guard (PR #29 Review Item 4): status='completed' with serverConfirmedCompleted=false MUST NOT turn green
+  const pConflictUnconfirmed = resolveTaskProgressPresentation(100, false, 'completed');
+  assert.equal(pConflictUnconfirmed.tone, 'primary');
+  assert.equal(pConflictUnconfirmed.statusText, '已传输 100% · 正在确认');
+  assert.equal(pConflictUnconfirmed.isIndeterminateConfirm, true);
+
   const pCompleted = resolveTaskProgressPresentation(100, true, 'completed');
   assert.equal(pCompleted.tone, 'success');
   assert.equal(pCompleted.statusText, '已完成');
+  assert.equal(pCompleted.isIndeterminateConfirm, false);
 });
 
 test('WebDAV task form direction toggle swaps route summary endpoints while connection change resets remote path', () => {
@@ -170,7 +186,7 @@ test('Docker workbench image sorting, restart policy dual-line options, and miot
   assert.equal(sortDockerImages(images, 'created_desc')[0].id, '1');
 });
 
-test('PCBackup Step 1 title and cross-device mobile guidance vs desktop local folder picker', () => {
+test('PCBackup Step 1 title, cross-device mobile guidance, and folder bridge failure guard', () => {
   assert.equal(PC_BACKUP_STEP_1_TITLE, '1 · 选择这台电脑上的源目录');
   assert.equal(
     PC_BACKUP_MOBILE_GUIDANCE_TEXT,
@@ -178,9 +194,29 @@ test('PCBackup Step 1 title and cross-device mobile guidance vs desktop local fo
   );
   assert.equal(resolvePcBackupSourceStepMode(false), 'desktop_local_picker');
   assert.equal(resolvePcBackupSourceStepMode(true), 'mobile_cross_device_notice');
+
+  // PR #29 Review Item 3: Bridge failure must never fabricate a selected folder path
+  const failedBridge = resolvePcBackupFolderBridgeOutcome({ ok: false, path: null });
+  assert.equal(failedBridge.ok, false);
+  assert.equal(failedBridge.selectedPath, '');
+  assert.ok(failedBridge.error && failedBridge.error.includes('未能连接这台电脑上的 PC 备份桌面伴侣桥接'));
+  assert.equal(failedBridge.notice, null);
+
+  const emptyPathBridge = resolvePcBackupFolderBridgeOutcome({ ok: true, path: '   ' });
+  assert.equal(emptyPathBridge.ok, false);
+  assert.equal(emptyPathBridge.selectedPath, '');
+
+  const validBridge = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: 'E:\\WorkProjects\\2026_RAW',
+    bridgeSource: 'local_companion',
+  });
+  assert.equal(validBridge.ok, true);
+  assert.equal(validBridge.selectedPath, 'E:\\WorkProjects\\2026_RAW');
+  assert.equal(validBridge.error, null);
 });
 
-test('qBittorrent task status filter correctly filters 4 categories', () => {
+test('qBittorrent task status filter and fault-tolerant download task name parser (malformed percent & invalid UTF-8)', () => {
   const tasks = [
     {
       id: 't1',
@@ -215,6 +251,24 @@ test('qBittorrent task status filter correctly filters 4 categories', () => {
   assert.equal(filterDownloadTasks(tasks, 'downloading').length, 1);
   assert.equal(filterDownloadTasks(tasks, 'completed').length, 1);
   assert.equal(filterDownloadTasks(tasks, 'stopped').length, 0);
+
+  // PR #29 Review Item 5: Malformed percent and invalid UTF-8 escape sequences never throw URIError
+  assert.equal(
+    inferDownloadTaskName('https://example.org/100%-complete.zip', 3),
+    '100%-complete.zip',
+  );
+  assert.equal(
+    inferDownloadTaskName('https://example.org/releases/Ubuntu%2024.04%20100%-ready%ZZ.iso?mirror=cn', 4),
+    'Ubuntu 24.04 100%-ready%ZZ.iso',
+  );
+  assert.equal(
+    inferDownloadTaskName(
+      'magnet:?xt=urn:btih:0123456789abcdef&dn=Arch%E0%A4%ALinux+2026%20100%.iso&tr=udp%3A%2F%2Ftracker',
+      5,
+    ),
+    'Arch%E0%A4%ALinux 2026 100%.iso',
+  );
+  assert.equal(safeDecodeUriComponent('100%-complete%20build%E0%A4%A.tar.gz'), '100%-complete build%E0%A4%A.tar.gz');
 });
 
 test('Cloud Sync App ID verify-before-save preserves saved config on failure and requires QR after success', () => {
@@ -278,6 +332,87 @@ test('Cloud Sync dual-level logout modal switches copy and button in-place and i
   assert.equal(getActiveAccountTasks(state)[1].status, 'paused');
 });
 
+test('Cloud Sync logout recovery actions: refresh_status never logs out or wipes tasks on timeout_unknown', () => {
+  let state = createInitialCloudSyncState('115sync');
+  state = openCloudLogoutModal(state);
+  state = setCloudLogoutWipeOption(state, true);
+  state = { ...state, logoutFailure: 'timeout_unknown' };
+
+  // 1. timeout_unknown -> refresh_status with wipe checked MUST keep account connected and preserve tasks
+  const refreshed = executeCloudLogoutRecoveryAction(state, 'refresh_status', {
+    executionMode: 'demo',
+    serverConfirmedLoggedOut: false,
+  });
+  assert.equal(refreshed.outcome, 'reconciled_still_connected');
+  assert.equal(refreshed.state.phase, 'connected');
+  assert.equal(refreshed.state.activeAccount?.accountId, '115-acct-main');
+  assert.equal(getActiveAccountTasks(refreshed.state).length, 2);
+  assert.equal(refreshed.state.logoutFailure, null);
+
+  // 2. cleanup_incomplete -> continue_cleanup in live mode blocks fake completion when backend unconfirmed
+  const incompleteState = { ...state, logoutFailure: 'cleanup_incomplete' as const };
+  const liveCleanup = executeCloudLogoutRecoveryAction(incompleteState, 'continue_cleanup', {
+    executionMode: 'live',
+  });
+  assert.equal(liveCleanup.outcome, 'blocked_backend_unconfirmed');
+  assert.equal(liveCleanup.state.phase, 'connected');
+  assert.equal(getActiveAccountTasks(liveCleanup.state).length, 2);
+
+  // In demo mode, continue_cleanup completes Level 2 cleanup logout with explicit [演示模拟] notice
+  const demoCleanup = executeCloudLogoutRecoveryAction(incompleteState, 'continue_cleanup', {
+    executionMode: 'demo',
+  });
+  assert.equal(demoCleanup.outcome, 'cleanup_completed_demo');
+  assert.equal(demoCleanup.state.phase, 'qr_connecting');
+  assert.equal(demoCleanup.state.tasksByAccountId['115-acct-main'].length, 0);
+  assert.ok(demoCleanup.notice.startsWith('[演示模拟]'));
+
+  // 3. pause_failed -> retry_logout in live mode blocks fake logout; in demo mode pauses tasks and logs out
+  let pauseFailState = createInitialCloudSyncState('115sync');
+  pauseFailState = {
+    ...openCloudLogoutModal(pauseFailState),
+    logoutWipeLocalData: false,
+    logoutFailure: 'pause_failed',
+  };
+  const liveRetry = executeCloudLogoutRecoveryAction(pauseFailState, 'retry_logout', {
+    executionMode: 'live',
+  });
+  assert.equal(liveRetry.outcome, 'blocked_backend_unconfirmed');
+  assert.equal(liveRetry.state.phase, 'connected');
+
+  const demoRetry = executeCloudLogoutRecoveryAction(pauseFailState, 'retry_logout', {
+    executionMode: 'demo',
+  });
+  assert.equal(demoRetry.outcome, 'logout_completed_demo');
+  assert.equal(demoRetry.state.phase, 'qr_connecting');
+  assert.equal(demoRetry.state.tasksByAccountId['115-acct-main'].length, 2);
+  assert.equal(demoRetry.state.tasksByAccountId['115-acct-main'][1].status, 'paused');
+});
+
+test('Workbench execution mode boundary and transient modal stack Escape order', () => {
+  assert.equal(resolveInitialWorkbenchExecutionMode({ isHubPreview: false, search: '?workbench=dockerctl' }), 'live');
+  assert.equal(resolveInitialWorkbenchExecutionMode({ isHubPreview: true, search: '' }), 'demo');
+  assert.equal(resolveInitialWorkbenchExecutionMode({ isHubPreview: false, search: '?workbench=115sync&demo=1' }), 'demo');
+  assert.equal(resolveInitialWorkbenchExecutionMode({ isHubPreview: false, search: '?mode=demo' }), 'demo');
+
+  const liveMutation = formatWorkbenchMutationFeedback('live', '容器重启', '已重启容器');
+  assert.equal(liveMutation.allowedInFrontend, false);
+  assert.ok(liveMutation.message.includes('真实设备模式'));
+
+  const demoMutation = formatWorkbenchMutationFeedback('demo', '容器重启', '已重启容器');
+  assert.equal(demoMutation.allowedInFrontend, true);
+  assert.ok(demoMutation.message.startsWith('[演示模拟]'));
+
+  let stack: string[] = [];
+  stack = pushTransientModalLayer(stack, 'webdav-task-modal');
+  stack = pushTransientModalLayer(stack, 'webdav-nested-folder-browser');
+  assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), false);
+  assert.equal(isTopTransientModalLayer(stack, 'webdav-nested-folder-browser'), true);
+
+  stack = removeTransientModalLayer(stack, 'webdav-nested-folder-browser');
+  assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), true);
+});
+
 test('Cloud Sync exception routing maps 3 failure modes to exact single primary actions', () => {
   const e1 = getCloudExceptionPresentation('aliyundrivesync', 'app_id_invalid', '小米家庭云盘');
   assert.equal(e1.badgeText, 'App ID 已失效');
@@ -291,3 +426,4 @@ test('Cloud Sync exception routing maps 3 failure modes to exact single primary 
   assert.equal(e3.badgeText, '暂时无法连接');
   assert.equal(e3.primaryButtonLabel, '↻ 重试');
 });
+

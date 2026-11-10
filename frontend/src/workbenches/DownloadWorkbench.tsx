@@ -1,18 +1,23 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
+  formatWorkbenchMutationFeedback,
+  inferDownloadTaskName,
   resolveTaskProgressPresentation,
   stepSpeedLimitValue,
+  type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
 
 export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
+  executionMode?: WorkbenchExecutionMode;
 }
 
 const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
@@ -133,7 +138,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   },
 ];
 
-export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId }) => {
+export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
+  providerId,
+  executionMode = 'live',
+}) => {
   const isQb = providerId === 'qbittorrent';
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>(() =>
@@ -151,9 +159,33 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
   const [savePath, setSavePath] = useState<string>('/MiShare/MediaLibrary');
   const [notice, setNotice] = useState<string | null>(null);
 
+  const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
+
+  useModalKeyboardFocus({
+    layerId: `download-new-task-modal-${providerId}`,
+    isOpen: newTaskModalOpen,
+    dialogRef: newTaskDialogRef,
+    triggerElementId: 'download-open-new-task-btn',
+    onCancel: () => setNewTaskModalOpen(false),
+  });
+
   const visibleTasks = filterDownloadTasks(tasks, filter);
 
   const handleTogglePauseResume = (taskId: string) => {
+    const target = tasks.find((t) => t.id === taskId);
+    if (!target) {
+      return;
+    }
+    const actionText = target.category === 'stopped' ? '继续任务' : '暂停任务';
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `${actionText}「${target.name}」`,
+      `已${actionText}「${target.name}」`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setNotice(feedback.message);
+      return;
+    }
     setTasks((prev) =>
       prev.map((item) => {
         if (item.id !== taskId) {
@@ -178,9 +210,20 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
         };
       }),
     );
+    setNotice(feedback.message);
   };
 
   const handleConfirmVerify = (taskId: string) => {
+    const target = tasks.find((t) => t.id === taskId);
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `确认任务「${target?.name ?? taskId}」服务端落盘校验`,
+      '已模拟服务端分片落盘校验完成，任务状态已更新为已完成。',
+    );
+    if (!feedback.allowedInFrontend) {
+      setNotice(feedback.message);
+      return;
+    }
     setTasks((prev) =>
       prev.map((item) =>
         item.id === taskId
@@ -196,7 +239,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
           : item,
       ),
     );
-    setNotice('分片落盘校验已完成，任务状态已更新为已完成。');
+    setNotice(feedback.message);
   };
 
   const handleAddDownloadTask = () => {
@@ -204,14 +247,21 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
     if (!trimmed) {
       return;
     }
-    const inferredName =
-      trimmed.split('dn=')[1]?.split('&')[0] ||
-      trimmed.split('/').filter(Boolean).pop() ||
-      `新建下载任务-${tasks.length + 1}`;
+    const safeName = inferDownloadTaskName(trimmed, tasks.length + 1);
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `新建下载任务「${safeName}」`,
+      `已添加下载任务「${safeName}」至 ${savePath}`,
+    );
+    if (!feedback.allowedInFrontend) {
+      setNewTaskModalOpen(false);
+      setNotice(feedback.message);
+      return;
+    }
 
     const created: DownloadTaskItem = {
       id: `${providerId}-task-${Date.now()}`,
-      name: decodeURIComponent(inferredName),
+      name: safeName,
       sizeText: '1.92 GiB',
       downloadSpeedText: '31.5 MiB/s',
       uploadSpeedText: isQb ? '2.4 MiB/s' : '0 B/s',
@@ -225,7 +275,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
     };
     setTasks((prev) => [created, ...prev]);
     setNewTaskModalOpen(false);
-    setNotice(`已添加下载任务「${created.name}」至 ${savePath}`);
+    setNotice(feedback.message);
   };
 
   return (
@@ -256,6 +306,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
           </div>
 
           <button
+            id="download-open-new-task-btn"
             type="button"
             className="hg-btn hg-btn-primary"
             onClick={() => setNewTaskModalOpen(true)}
@@ -383,14 +434,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
                     >
                       {progress.statusText}
                     </span>
-                    {progress.isIndeterminateConfirm ? (
+                    {progress.isIndeterminateConfirm && executionMode === 'demo' ? (
                       <button
                         type="button"
                         className="hg-btn hg-btn-sm"
                         onClick={() => handleConfirmVerify(task.id)}
                         data-testid={`download-confirm-verify-${task.id}`}
                       >
-                        完成校验
+                        模拟服务端确认
                       </button>
                     ) : null}
                     {!task.serverConfirmedCompleted ? (
@@ -446,11 +497,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({ providerId
         <div
           className="hg-modal-backdrop"
           role="dialog"
-          aria-modal="true"
+          aria-modal={folderModalOpen ? undefined : 'true'}
           aria-labelledby="download-new-task-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !folderModalOpen) {
+              setNewTaskModalOpen(false);
+            }
+          }}
           data-testid="download-new-task-modal"
         >
-          <div className="hg-modal-dialog">
+          <div ref={newTaskDialogRef} className="hg-modal-dialog" tabIndex={-1}>
             <div className="hg-modal-header">
               <h3 id="download-new-task-modal-title" className="hg-modal-title">
                 新建{isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务

@@ -9,6 +9,7 @@ import {
   updateMobilePickerDraft,
 } from '../lib/m5cWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
 export interface AdaptivePickerProps<T extends string = string> {
   id?: string;
@@ -57,6 +58,7 @@ export function AdaptivePicker<T extends string = string>({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
   const touchStartYRef = useRef<number | null>(null);
 
   const [desktopOpen, setDesktopOpen] = useState(false);
@@ -167,16 +169,26 @@ export function AdaptivePicker<T extends string = string>({
     }
   };
 
+  const { restoreTriggerFocus } = useModalKeyboardFocus({
+    layerId: `picker-sheet-${triggerId}`,
+    isOpen: isMobile && mobileDraft.isOpen,
+    dialogRef: sheetRef,
+    triggerRef,
+    onCancel: () => {
+      setMobileDraft((prev) => cancelMobilePickerDraft(prev));
+    },
+  });
+
   const handleMobileCancel = () => {
     setMobileDraft((prev) => cancelMobilePickerDraft(prev));
-    triggerRef.current?.focus();
+    restoreTriggerFocus();
   };
 
   const handleMobileConfirm = () => {
     const confirmed = confirmMobilePickerDraft(mobileDraft);
     setMobileDraft(confirmed);
     onChange(confirmed.committedValue);
-    triggerRef.current?.focus();
+    restoreTriggerFocus();
   };
 
   const handleWheelStep = (delta: number) => {
@@ -278,6 +290,7 @@ export function AdaptivePicker<T extends string = string>({
           data-testid={testId ? `${testId}-sheet-backdrop` : undefined}
         >
           <div
+            ref={sheetRef}
             className="hg-picker-sheet"
             role="dialog"
             aria-modal="true"
@@ -289,6 +302,7 @@ export function AdaptivePicker<T extends string = string>({
               <button
                 type="button"
                 className="hg-picker-sheet-action is-cancel"
+                data-autofocus="true"
                 onClick={handleMobileCancel}
                 data-testid={testId ? `${testId}-sheet-cancel` : undefined}
               >

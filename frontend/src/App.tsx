@@ -393,6 +393,10 @@ const HubStoreScreen: React.FC = () => {
 
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
+      if (!isPreview && pkg.entryUrl && typeof window.openManagedPlugin === 'function') {
+        await window.openManagedPlugin(pkg);
+        return;
+      }
       if (isM5cPluginId(pkg.id)) {
         setActiveM5cPlugin(pkg.id);
         return;
@@ -406,7 +410,7 @@ const HubStoreScreen: React.FC = () => {
       }
       showToast(`正在打开 ${pkg.name}`);
     },
-    [showToast],
+    [isPreview, showToast],
   );
 
   const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
@@ -457,6 +461,7 @@ const HubStoreScreen: React.FC = () => {
     return (
       <M5cWorkbenchHost
         activePluginId={activeM5cPlugin}
+        isHubPreview={isPreview}
         onSelectPluginId={setActiveM5cPlugin}
         onReturnToMarket={() => setActiveM5cPlugin(null)}
       />
@@ -499,7 +504,7 @@ const HubStoreScreen: React.FC = () => {
               data-testid="open-m5c-workbenches-btn"
             >
               <HyperGlassIcon name="docker-box" size={14} />
-              <span>插件工作台</span>
+              <span>工作台预览</span>
             </button>
             <ThemeSwitch />
             <button
