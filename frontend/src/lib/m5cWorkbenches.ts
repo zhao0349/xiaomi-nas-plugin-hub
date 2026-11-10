@@ -576,6 +576,33 @@ export function resolvePcBackupFolderBridgeTarget(options?: {
   };
 }
 
+export const PC_BACKUP_COMPANION_TOKEN_HEADER = 'X-PCBackup-Companion-Token' as const;
+
+export function resolvePcBackupCompanionToken(sources?: {
+  inputToken?: string | null;
+  windowToken?: string | null;
+  metaToken?: string | null;
+}): string | null {
+  const candidates = [sources?.inputToken, sources?.windowToken, sources?.metaToken];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+export function buildPcBackupCompanionRequestHeaders(
+  companionToken?: string | null,
+): Record<string, string> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  const trimmed = typeof companionToken === 'string' ? companionToken.trim() : '';
+  if (trimmed.length > 0) {
+    headers[PC_BACKUP_COMPANION_TOKEN_HEADER] = trimmed;
+  }
+  return headers;
+}
+
 export interface PcBackupFolderBridgeOutcome {
   ok: boolean;
   selectedPath: string;
@@ -585,15 +612,41 @@ export interface PcBackupFolderBridgeOutcome {
 
 /**
  * Resolves the local PC companion folder-selection bridge response without ever fabricating
- * a fake directory path when the bridge fails, is unreachable, or reports a NAS-side scope.
+ * a fake directory path when the bridge fails, is unreachable, lacks companion authentication,
+ * or does not explicitly prove deviceScope === "local_pc" (fail-closed).
  */
 export function resolvePcBackupFolderBridgeOutcome(response: {
   ok: boolean;
   path?: string | null;
   deviceScope?: 'local_pc' | 'nas' | string | null;
   bridgeSource?: 'native_host' | 'local_companion';
+  status?: number | null;
+  companionToken?: string | null;
 }): PcBackupFolderBridgeOutcome {
   const cleanedPath = typeof response.path === 'string' ? response.path.trim() : '';
+  const hasCompanionToken =
+    typeof response.companionToken === 'string' && response.companionToken.trim().length > 0;
+
+  if (response.bridgeSource === 'local_companion' && !hasCompanionToken) {
+    return {
+      ok: false,
+      selectedPath: '',
+      error:
+        '尚未提供本机伴侣配对令牌（X-PCBackup-Companion-Token）。请先输入桌面伴侣状态栏显示的配对码，或在小米桌面客户端内直接打开本工作台。',
+      notice: null,
+    };
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    return {
+      ok: false,
+      selectedPath: '',
+      error:
+        'PC 本机伴侣桥接拒绝了配对令牌或 Origin 校验（HTTP 401/403）。请核对本机伴侣配对码后重试。',
+      notice: null,
+    };
+  }
+
   if (response.deviceScope === 'nas') {
     return {
       ok: false,
@@ -603,7 +656,17 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
       notice: null,
     };
   }
+
   if (response.ok && cleanedPath.length > 0) {
+    if (response.deviceScope !== 'local_pc') {
+      return {
+        ok: false,
+        selectedPath: '',
+        error:
+          '目录选择响应缺少有效的本机归属标识（需显式返回 deviceScope="local_pc"），已按 fail-closed 策略拒绝采用该路径。',
+        notice: null,
+      };
+    }
     return {
       ok: true,
       selectedPath: cleanedPath,
