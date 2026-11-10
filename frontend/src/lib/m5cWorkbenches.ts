@@ -23,23 +23,61 @@ export function isM5cPluginId(id: string | null | undefined): id is ManagedM5cPl
 
 export type WorkbenchExecutionMode = 'live' | 'demo';
 
+export function isExplicitDemoSearch(search?: string): boolean {
+  const rawSearch = (search ?? '').trim();
+  if (!rawSearch) {
+    return false;
+  }
+  const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch : `?${rawSearch}`);
+  const demoFlag = params.get('demo')?.trim().toLowerCase();
+  const modeFlag = (params.get('mode') ?? params.get('workbench_mode') ?? '').trim().toLowerCase();
+  return demoFlag === '1' || demoFlag === 'true' || modeFlag === 'demo';
+}
+
 export function resolveInitialWorkbenchExecutionMode(options: {
   isHubPreview?: boolean;
   search?: string;
 }): WorkbenchExecutionMode {
-  if (options.isHubPreview) {
+  if (options.isHubPreview || isExplicitDemoSearch(options.search)) {
     return 'demo';
   }
-  const rawSearch = (options.search ?? '').trim();
-  if (rawSearch) {
-    const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch : `?${rawSearch}`);
-    const demoFlag = params.get('demo')?.trim().toLowerCase();
-    const modeFlag = params.get('mode')?.trim().toLowerCase();
-    if (demoFlag === '1' || demoFlag === 'true' || modeFlag === 'demo') {
-      return 'demo';
-    }
-  }
   return 'live';
+}
+
+export type PluginOpenRouteDecision =
+  | { target: 'm5c_workbench'; pluginId: ManagedM5cPluginId; executionMode: WorkbenchExecutionMode }
+  | { target: 'host_bridge' }
+  | { target: 'toast_fallback' }
+  | { target: 'noop' };
+
+export function resolvePluginOpenRoute(options: {
+  pluginId: string;
+  entryUrl?: string | null;
+  isPreview: boolean;
+  hasHostBridge: boolean;
+  search?: string;
+}): PluginOpenRouteDecision {
+  const explicitDemo = isExplicitDemoSearch(options.search);
+  const hasEntryUrl = Boolean(options.entryUrl && options.entryUrl.trim());
+
+  if (isM5cPluginId(options.pluginId)) {
+    if (!options.isPreview && !explicitDemo && options.hasHostBridge && hasEntryUrl) {
+      return { target: 'host_bridge' };
+    }
+    return {
+      target: 'm5c_workbench',
+      pluginId: options.pluginId,
+      executionMode: options.isPreview || explicitDemo ? 'demo' : 'live',
+    };
+  }
+
+  if (!hasEntryUrl) {
+    return { target: 'noop' };
+  }
+  if (options.hasHostBridge) {
+    return { target: 'host_bridge' };
+  }
+  return { target: 'toast_fallback' };
 }
 
 export function formatWorkbenchMutationFeedback(
