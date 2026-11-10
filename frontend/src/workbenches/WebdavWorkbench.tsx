@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -46,7 +46,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
     createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS),
   );
-  const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>([
+  const seedTasks: SavedWebdavTask[] = [
     {
       id: 'webdav-task-seed-1',
       name: '家庭相册夜间同步',
@@ -57,7 +57,15 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       scheduleLabel: '每 6 小时',
       routeSummaryText: 'NAS (/MiShare/Photos) → 家庭备份盘 (/Backup/Photos)',
     },
-  ]);
+  ];
+  const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>(() =>
+    executionMode === 'demo' ? seedTasks : [],
+  );
+
+  useEffect(() => {
+    setSavedTasks(executionMode === 'demo' ? seedTasks : []);
+    setNotice(null);
+  }, [executionMode]);
 
   const parentTaskDialogRef = useRef<HTMLDivElement | null>(null);
 
@@ -216,6 +224,11 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         </div>
 
         <div className="hg-dm-docker-list" data-testid="webdav-saved-tasks">
+          {savedTasks.length === 0 ? (
+            <div className="hg-modal-info-box" data-testid="webdav-live-empty-state">
+              尚未获取到服务端已保存的 WebDAV 同步任务快照（真实设备模式下不展示模拟任务）。
+            </div>
+          ) : null}
           {savedTasks.map((task) => (
             <div
               key={task.id}

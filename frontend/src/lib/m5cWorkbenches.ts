@@ -804,7 +804,30 @@ export interface CloudSyncState {
   logoutFailure: CloudSyncLogoutFailureType | null;
 }
 
-export function createInitialCloudSyncState(providerId: CloudSyncProviderId): CloudSyncState {
+export function createInitialCloudSyncState(
+  providerId: CloudSyncProviderId,
+  executionMode: WorkbenchExecutionMode = 'demo',
+): CloudSyncState {
+  if (executionMode === 'live') {
+    return {
+      providerId,
+      phase: 'unconfigured',
+      savedAppId: '',
+      appIdInput: '',
+      isVerifyingAppId: false,
+      appIdVerifyError: null,
+      qrExpired: false,
+      qrCodeToken: '',
+      activeAccount: null,
+      knownAccounts: {},
+      tasksByAccountId: {},
+      exceptionType: null,
+      logoutModalOpen: false,
+      logoutWipeLocalData: false,
+      logoutBusy: false,
+      logoutFailure: null,
+    };
+  }
   const is115 = providerId === '115sync';
   const defaultAccountId = is115 ? '115-acct-main' : 'ali-acct-main';
   const secondaryAccountId = is115 ? '115-acct-studio' : 'ali-acct-studio';

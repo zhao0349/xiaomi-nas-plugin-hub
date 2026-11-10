@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
@@ -145,8 +145,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const isQb = providerId === 'qbittorrent';
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>(() =>
-    isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS,
+    executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : [],
   );
+
+  useEffect(() => {
+    setTasks(executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : []);
+    setNotice(null);
+  }, [executionMode, isQb]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
@@ -402,6 +407,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
+          {visibleTasks.length === 0 ? (
+            <div className="hg-modal-info-box" data-testid="download-live-empty-state">
+              {executionMode === 'live'
+                ? '尚未获取到真实下载引擎任务快照（真实设备模式下不展示任何模拟下载或已完成任务）。'
+                : '当前筛选条件下暂无下载任务。'}
+            </div>
+          ) : null}
           {visibleTasks.map((task) => {
             const progress = resolveTaskProgressPresentation(
               task.percent,

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -51,9 +51,13 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   executionMode = 'live',
 }) => {
   const providerMeta = CLOUD_SYNC_PROVIDERS[providerId];
-  const [state, setState] = useState<CloudSyncState>(() => createInitialCloudSyncState(providerId));
+  const [state, setState] = useState<CloudSyncState>(() =>
+    createInitialCloudSyncState(providerId, executionMode),
+  );
   const [guideExpanded, setGuideExpanded] = useState<boolean>(false);
-  const [hadPreviousConnection, setHadPreviousConnection] = useState<boolean>(true);
+  const [hadPreviousConnection, setHadPreviousConnection] = useState<boolean>(
+    () => executionMode === 'demo',
+  );
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskName, setNewTaskName] = useState<string>(`${providerMeta.providerName}增量同步`);
   const [newTaskDirection, setNewTaskDirection] = useState<WebdavDirection>('upload');
@@ -62,6 +66,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'cloud' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setState(createInitialCloudSyncState(providerId, executionMode));
+    setHadPreviousConnection(executionMode === 'demo');
+    setNewTaskModalOpen(false);
+    setFolderPickerTarget(null);
+    setNotice(null);
+  }, [providerId, executionMode]);
 
   const logoutDialogRef = useRef<HTMLDivElement | null>(null);
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
@@ -322,7 +334,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             <div className="hg-workbench-stack" style={{ gap: 12 }}>
               <div>
                 <label className="hg-field-label" htmlFor={`appid-input-${providerId}`}>
-                  App ID（当前已保存：<span className="hg-tabular-nums">{state.savedAppId}</span>）
+                  App ID（当前已保存：<span className="hg-tabular-nums">{state.savedAppId || '未配置（真实设备模式待接入服务端状态）'}</span>）
                 </label>
                 <input
                   id={`appid-input-${providerId}`}
