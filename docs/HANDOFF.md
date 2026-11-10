@@ -330,7 +330,14 @@
     - 在 `frontend/src/lib/m5cWorkbenches.ts` 中新增 `isExplicitDemoSearch` 与 `resolvePluginOpenRoute` 并接入 `frontend/src/App.tsx` 的 `handleOpenPlugin`：当 URL 显式携带 `?demo=1`、`?demo=true` 或 `?mode=demo` 时，即便宿主环境存在 `window.openManagedPlugin`，点击 M5c 插件卡片也优先进入 Hub 内 M5c 演示沙箱；并补充 `hasHostBridge × isPreview × demo/live` 全矩阵单元测试。
   - **`[P2/后端交接]` E. PC 增量备份本机目录选择桥接的目标 Origin 与设备归属契约**：
     - 前端在 `resolvePcBackupFolderBridgeTarget` 中移除发往 NAS 同源的相对路径 `./api/select-folder`，改为优先调用桌面客户端 WebView 注入的 `window.xiaomiPcBackupBridge.selectFolder()` IPC，次选请求用户电脑本机环回地址 `http://127.0.0.1:19303/api/select-folder`（Chromium 将 `http://127.0.0.1` 视为 Secure Context），并在 `resolvePcBackupFolderBridgeOutcome` 中校验 `deviceScope !== "nas"`，从源头杜绝向远端 NAS origin 发起“选本机目录”请求。
-    - **桌面伴侣桥接交接契约**：PC 桌面伴侣进程监听本机 `127.0.0.1:19303`，对 `POST /api/select-folder` 校验 `Origin` 白名单、Private Network Access 预检头（`Access-Control-Allow-Private-Network: true`）与一次性配对令牌，返回 `{ "ok": true, "path": "<PC 本地绝对路径>", "deviceScope": "local_pc" }`；NAS 端 `pcbackup` 服务不得实现或代理 `/api/select-folder` 以免返回 NAS 路径。
+    - **桌面伴侣桥接交接契约（含 CORS `OPTIONS` 预检与 PNA 响应头规范，回应 F2）**：
+      - PC 桌面伴侣进程仅绑定本机环回 `127.0.0.1:19303`（校验 `Host: 127.0.0.1:19303`）；
+      - 由于跨源请求携带自定义头 `X-PCBackup-Companion-Token`，浏览器会先发起 `OPTIONS /api/select-folder` 预检请求。伴侣端处理 `OPTIONS` 预检时**不要求携带业务配对令牌**，在校验 `Origin` 属于受信任 NAS 局域网/管理端白名单后，必须返回：
+        - `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>`（禁止使用 `*`，并附带 `Vary: Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network`）
+        - `Access-Control-Allow-Methods: POST, OPTIONS`
+        - `Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`
+        - `Access-Control-Allow-Private-Network: true`（响应 Chromium PNA 预检 `Access-Control-Request-Private-Network: true`）
+      - 实际 `POST /api/select-folder` 请求阶段同时校验 `Origin` 白名单、`Host` 与请求头 `X-PCBackup-Companion-Token`（不匹配返回 `401/403`），验证通过并由用户在原生目录窗口选定后返回 `{ "ok": true, "path": "<PC 本地绝对路径>", "deviceScope": "local_pc" }`；NAS 端 `pcbackup` 服务不得实现或代理 `/api/select-folder`。
   - **PR #29 阶段交付定义与后续每插件独立静态资源闭包切换清单（回应补充架构审查）**：
     - **当前阶段边界**：目前 `scripts/build_catalog.py` 中仅 `devicemanager`（M5b）属于 `LOCAL_PLUGIN_IDS`（从 `adapters/devicemanager/ui/` 打包）；其余 7 款 M5c 插件（`MINAS_PLUGIN_IDS` 与 `MARKET_PLUGIN_IDS`）在后端契约完成前仍由 `scripts/build_catalog.py` 从 `upstreams.lock.json` 锁定的外部上游仓库提取原 `ui/` 与 CGI 运行时打包，并通过 `.github/workflows/ci.yml` 的离线目录构建与恢复门禁。因此 PR #29 定位为 **M5c 声明式工作台组件、纯函数状态机与共享原语（`AdaptivePicker`、`FolderBrowserModal`）前端切片**（挂载于 Hub 工作台宿主）。
     - **后续前后端合流与每插件独立包闭包验收事项**：待 M5c 后端专项完成上述各插件 API 后，依次为 7 款插件在 `vite.config.mts` 中配置独立构建入口输出至 `adapters/<id>/ui/`，将 `adapters/<id>/spec.json` 切换为本地静态闭包，更新 `test_frontend_build_gate.py` 与 `.bundle.zip` 离线安装恢复断言，并评估将 M5c 专有 CSS 从 `adapters/devicemanager/ui/styles.css` 拆分按入口按需加载。
@@ -351,6 +358,20 @@
   - **`[P2]` E3. 文档交接契约前后统一与第一方插件全量重写架构记录（对齐仓库所有者指令 `#issuecomment-6756436081`）**：
     - 统一修订本文档历史交接章节与 [`docs/UI_UX_DESIGN.md`](UI_UX_DESIGN.md) 中的 `pcbackup` 目录选择桥接描述，消除旧 `./api/select-folder` 表述冲突。
     - **第一方全量重写定位与统一导航层级（Owner 架构决策）**：
-      1. 鉴于外部上游开发者未就开源协议授权作出回应，本仓库对全部 7 款业务插件（`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）采取**本仓库第一方原生重写（Clean-room First-Party Implementation）**策略：外部上游仅作为功能需求参考，前后端实现均由本仓库独立编写，并在重写过程中修复上游已知缺陷、交互短板与缺失能力。
+      1. 鉴于外部上游开发者未就开源协议授权作出回应，本仓库对全部 7 款业务插件（`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）采取**本仓库第一方独立原创重写（First-Party Original Rewrite）**策略：外部上游仅作为功能与用户需求参考，前后端代码、UI 资源与配置模板均由本仓库独立原创编写，并在重写过程中修复上游已知缺陷、交互短板与缺失能力。
       2. **标准启动与返回层级**：用户体验链路统一为 **`小米官方插件市场 / 局域网入口 → 本仓库插件市场 (hub/web/) → 各类第一方插件工作台`**，并在各插件工作台顶栏提供显式的 **`[← 返回插件市场]`** 上一层导航入口。
+
+### 2026-04-12 — M5c 工作台 PR #29 第四轮复审（F1/F2）收口与版本兼容性边界约定
+
+- **完成内容**：
+  - **`[P2]` F1. `DockerWorkbench` 真实设备模式 (`live`) 三态容器列表语义区分（未获取快照 vs 服务端确认零容器 vs 非空列表）**：
+    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `resolveDockerContainersEmptyState(executionMode, liveSnapshotLoaded)` 并在 [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx) 中接入：
+      - 当 `!liveSnapshotLoaded`（尚未获取到守护进程快照）时，渲染 `data-testid="docker-live-empty-state"`（`尚未获取到真实 Docker 守护进程容器快照…`），顶部 Bento 显示 `待连接`；
+      - 当 `liveSnapshotLoaded && containers.length === 0`（服务端已成功返回 `{ containers: [] }` 空列表）时，渲染 `data-testid="docker-live-verified-empty-containers"`（`已连接 Docker 守护进程 · 当前暂无容器实例（0 个容器）。`），与顶部 Bento 的 `0 / 0` 精确对齐；
+    - 在 [`frontend/src/lib/m5cWorkbenches.test.ts`](../frontend/src/lib/m5cWorkbenches.test.ts) 中新增对 `initialLiveSnapshot={{ containers: [] }}` 的组件级 SSR 渲染断言。
+  - **`[P2]` F2. PC 伴侣环回接口 CORS `OPTIONS` 预检与 `Access-Control-Allow-Headers` 交接规范补齐**：
+    - 在上文 PC 桌面伴侣交接章节中完整明确了 `OPTIONS /api/select-folder` 预检响应头（`Access-Control-Allow-Origin`、`Vary`、`Access-Control-Allow-Methods: POST, OPTIONS`、`Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`、`Access-Control-Allow-Private-Network: true`）与预检免业务 Token、正式 `POST` 强校验 Token/Origin/Host 的分阶段契约。
+  - **兼容性与数据迁移边界全局工程约定（对齐仓库所有者指令 `#issuecomment-6757097230`）**：
+    1. **不考虑对外部上游插件的任何版本兼容或旧数据迁移**：本仓库第一方插件为独立原创重写，上游仓库仅作功能参考，与上游任何现有版本之间均不存在升降级关系，后续开发无需考虑上游旧配置、旧任务或旧断点的兼容迁移。
+    2. **首发正式 `release` / `pre-release` 前不考虑中间态兼容与迁移**：当前仓库处于私有开发阶段，未完备代码不会部署至真机自用或对外分发；在发布首个正式 `release` / `pre-release` 前无需考虑任何中间状态的数据迁移。后续发布正式版本后，也仅需维护自上一个 `release` / `pre-release` 起的兼容性与迁移流程，绝不为开发过程中的中间提交编写迁移逻辑。
 
