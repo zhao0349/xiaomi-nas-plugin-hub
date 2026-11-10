@@ -1,3 +1,6 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -614,4 +617,23 @@ test('PCBackup bridge target resolves to desktop IPC or explicit 127.0.0.1 loopb
   assert.equal(nasScopeRejected.ok, false);
   assert.equal(nasScopeRejected.selectedPath, '');
   assert.ok(nasScopeRejected.error?.includes('deviceScope="nas"'));
+});
+
+test('DockerWorkbench SSR component render: live mode renders empty state and unverified Bento summary without seed containers', () => {
+  const liveHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, { executionMode: 'live' }),
+  );
+  assert.ok(liveHtml.includes('data-testid="docker-live-empty-state"'));
+  assert.ok(liveHtml.includes('尚未连接 Docker 守护进程接口'));
+  assert.ok(!liveHtml.includes('jellyfin-hw'));
+  assert.ok(!liveHtml.includes('immich-server'));
+  assert.ok(!liveHtml.includes('2.47 GB'));
+  assert.ok(!liveHtml.includes('2 栈 · 3 网络'));
+
+  const demoHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, { executionMode: 'demo' }),
+  );
+  assert.ok(demoHtml.includes('data-testid="docker-container-row-miot_central"'));
+  assert.ok(demoHtml.includes('jellyfin-hw'));
+  assert.ok(demoHtml.includes('immich-server'));
 });
