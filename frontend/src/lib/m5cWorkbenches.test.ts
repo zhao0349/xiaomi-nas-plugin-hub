@@ -37,7 +37,10 @@ import {
   resolveCreateSubfolderAttempt,
   resolveInitialWorkbenchExecutionMode,
   resolvePluginOpenRoute,
+  buildPcBackupCompanionRequestHeaders,
   PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
+  PC_BACKUP_COMPANION_TOKEN_HEADER,
+  resolvePcBackupCompanionToken,
   resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupFolderBridgeTarget,
   resolvePcBackupSourceStepMode,
@@ -216,10 +219,22 @@ test('PCBackup Step 1 title, cross-device mobile guidance, and folder bridge fai
   assert.equal(emptyPathBridge.ok, false);
   assert.equal(emptyPathBridge.selectedPath, '');
 
+  // Missing deviceScope must fail-closed even when ok=true and path is non-empty
+  const missingScopeBridge = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: 'E:\\WorkProjects\\2026_RAW',
+    bridgeSource: 'native_host',
+  });
+  assert.equal(missingScopeBridge.ok, false);
+  assert.equal(missingScopeBridge.selectedPath, '');
+  assert.ok(missingScopeBridge.error?.includes('deviceScope="local_pc"'));
+
   const validBridge = resolvePcBackupFolderBridgeOutcome({
     ok: true,
     path: 'E:\\WorkProjects\\2026_RAW',
+    deviceScope: 'local_pc',
     bridgeSource: 'local_companion',
+    companionToken: 'pair-token-2026',
   });
   assert.equal(validBridge.ok, true);
   assert.equal(validBridge.selectedPath, 'E:\\WorkProjects\\2026_RAW');
@@ -600,7 +615,7 @@ test('Cloud Sync timeout_unknown refresh_status distinguishes confirmed_connecte
   assert.equal(liveLoggedOut.state.phase, 'qr_connecting');
 });
 
-test('PCBackup bridge target resolves to desktop IPC or explicit 127.0.0.1 loopback origin and rejects NAS deviceScope', () => {
+test('PCBackup bridge target enforces fail-closed deviceScope==="local_pc" and companion token headers', () => {
   const ipcTarget = resolvePcBackupFolderBridgeTarget({ hasDesktopIpcBridge: true });
   assert.deepEqual(ipcTarget, { mode: 'desktop_ipc', endpointUrl: null });
 
@@ -611,14 +626,61 @@ test('PCBackup bridge target resolves to desktop IPC or explicit 127.0.0.1 loopb
   });
   assert.ok(loopbackTarget.endpointUrl?.startsWith('http://127.0.0.1:19303/'));
 
+  // Companion token resolution & header builder
+  assert.equal(
+    resolvePcBackupCompanionToken({ inputToken: '  ', windowToken: 'win-tok-1', metaToken: 'meta-tok' }),
+    'win-tok-1',
+  );
+  const headersWithToken = buildPcBackupCompanionRequestHeaders('pair-abc-123');
+  assert.equal(headersWithToken[PC_BACKUP_COMPANION_TOKEN_HEADER], 'pair-abc-123');
+  assert.equal(headersWithToken.Accept, 'application/json');
+
+  // Missing companion token on local_companion loopback must fail-closed
+  const missingTokenRejected = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: 'D:\\Photos',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: '',
+  });
+  assert.equal(missingTokenRejected.ok, false);
+  assert.ok(missingTokenRejected.error?.includes('X-PCBackup-Companion-Token'));
+
+  // HTTP 401/403 from companion must fail-closed with auth rejection message
+  const unauthorizedRejected = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    status: 401,
+    path: 'D:\\Photos',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'bad-token',
+  });
+  assert.equal(unauthorizedRejected.ok, false);
+  assert.ok(unauthorizedRejected.error?.includes('401/403'));
+
+  // NAS deviceScope rejected
   const nasScopeRejected = resolvePcBackupFolderBridgeOutcome({
     ok: true,
     path: '/MiShare/Photos',
     deviceScope: 'nas',
+    bridgeSource: 'native_host',
   });
   assert.equal(nasScopeRejected.ok, false);
   assert.equal(nasScopeRejected.selectedPath, '');
   assert.ok(nasScopeRejected.error?.includes('deviceScope="nas"'));
+
+  // Unknown or null deviceScope rejected (fail-closed)
+  for (const invalidScope of [null, undefined, '', 'unknown_host']) {
+    const res = resolvePcBackupFolderBridgeOutcome({
+      ok: true,
+      path: 'C:\\Users\\Xiaomi\\Desktop',
+      deviceScope: invalidScope,
+      bridgeSource: 'native_host',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.selectedPath, '');
+    assert.ok(res.error?.includes('deviceScope="local_pc"'));
+  }
 });
 
 test('DockerWorkbench SSR component render: live mode renders empty state and unverified Bento summary without seed containers', () => {

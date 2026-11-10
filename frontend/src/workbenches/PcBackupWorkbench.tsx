@@ -3,11 +3,13 @@ import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import {
+  buildPcBackupCompanionRequestHeaders,
   DEFAULT_NAS_DIRECTORIES,
   formatWorkbenchMutationFeedback,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
+  resolvePcBackupCompanionToken,
   resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupFolderBridgeTarget,
   resolvePcBackupSourceStepMode,
@@ -19,6 +21,7 @@ import {
 
 declare global {
   interface Window {
+    __PCBACKUP_COMPANION_TOKEN__?: string;
     xiaomiPcBackupBridge?: {
       selectFolder?: () => Promise<{
         ok?: boolean;
@@ -27,6 +30,14 @@ declare global {
       }>;
     };
   }
+}
+
+function readMetaCompanionToken(): string | null {
+  if (typeof document === 'undefined') {
+    return null;
+  }
+  const meta = document.querySelector('meta[name="pcbackup-companion-token"]');
+  return meta ? meta.getAttribute('content') : null;
 }
 
 export interface PcBackupWorkbenchProps {
@@ -73,6 +84,12 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     typeof window !== 'undefined' ? window.innerWidth < 640 : false,
   );
   const [localPcPath, setLocalPcPath] = useState<string>('');
+  const [companionToken, setCompanionToken] = useState<string>(() =>
+    resolvePcBackupCompanionToken({
+      windowToken: typeof window !== 'undefined' ? window.__PCBACKUP_COMPANION_TOKEN__ : null,
+      metaToken: readMetaCompanionToken(),
+    }) ?? '',
+  );
   const [nasTargetPath, setNasTargetPath] = useState<string>('/MiShare/Photos');
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
@@ -116,7 +133,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         const outcome = resolvePcBackupFolderBridgeOutcome({
           ok: ipcResult?.ok !== false,
           path: typeof ipcResult?.path === 'string' ? ipcResult.path : null,
-          deviceScope: typeof ipcResult?.deviceScope === 'string' ? ipcResult.deviceScope : 'local_pc',
+          deviceScope: typeof ipcResult?.deviceScope === 'string' ? ipcResult.deviceScope : null,
           bridgeSource: 'native_host',
         });
         if (outcome.ok) {
@@ -130,9 +147,26 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         return;
       }
 
+      const resolvedToken = resolvePcBackupCompanionToken({
+        inputToken: companionToken,
+        windowToken: typeof window !== 'undefined' ? window.__PCBACKUP_COMPANION_TOKEN__ : null,
+        metaToken: readMetaCompanionToken(),
+      });
+      if (!resolvedToken) {
+        const missingTokenOutcome = resolvePcBackupFolderBridgeOutcome({
+          ok: false,
+          path: null,
+          bridgeSource: 'local_companion',
+          companionToken: null,
+        });
+        setBridgeError(missingTokenOutcome.error);
+        setNotice(null);
+        return;
+      }
+
       const res = await fetch(bridgeTarget.endpointUrl, {
         method: 'POST',
-        headers: { Accept: 'application/json' },
+        headers: buildPcBackupCompanionRequestHeaders(resolvedToken),
       });
       let path: string | null = null;
       let deviceScope: string | null = null;
@@ -148,6 +182,8 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         path,
         deviceScope,
         bridgeSource: 'local_companion',
+        status: res.status,
+        companionToken: resolvedToken,
       });
       if (outcome.ok) {
         setLocalPcPath(outcome.selectedPath);
@@ -316,6 +352,21 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
             </div>
 
             <div className="hg-workbench-stack" style={{ justifyContent: 'space-between' }}>
+              <div>
+                <label className="hg-field-label" htmlFor="pcbackup-companion-token-input">
+                  本机伴侣配对码 (X-PCBackup-Companion-Token · 浏览器回环桥接鉴权)
+                </label>
+                <input
+                  id="pcbackup-companion-token-input"
+                  type="password"
+                  className="hg-input hg-tabular-nums"
+                  placeholder="在小米桌面客户端内免填；浏览器访问请输入本机托盘伴侣配对码"
+                  value={companionToken}
+                  onChange={(e) => setCompanionToken(e.target.value)}
+                  data-testid="pcbackup-companion-token-input"
+                />
+              </div>
+
               <div>
                 <label className="hg-field-label" htmlFor="pcbackup-source-input">
                   这台电脑上的源目录路径
