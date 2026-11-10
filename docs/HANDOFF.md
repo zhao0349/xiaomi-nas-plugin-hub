@@ -312,3 +312,25 @@
   - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 零错误，47 项前端单元测试（6 个测试套件，含针对上述 6 项评审意见新增的专项回归断言）与生产构建全部通过。
   - `python3 -X utf8 -m unittest discover -s tests -v`：41 项 Python 单元与集成测试（含 `test_frontend_build_gate.py` 产物哈希门禁）全部通过。
   - Playwright 真实浏览器（`1440×900` 桌面端与 `390×844` 移动端）回归验证：逐一实测 `pcbackup` 桥接失败零伪造路径且禁用提交、`115sync` 超时态点击 `↻ 刷新状态` 保持已连接且 4 条任务完整保留、`qbittorrent` 输入 `https://example.org/100%-complete.zip` 正常创建 `100%-complete.zip` 任务、`webdav` 与 `qbittorrent` 双层嵌套弹窗连续按 `Escape` 逐层关闭且焦点精确归还触发按钮、移动端 `390×844` `AdaptivePicker` 底部抽屉 `Escape` 关闭，控制台零未捕获异常。
+
+
+### 2026-04-12 — M5c 工作台 PR #29 第二轮复审（A–E）收口与架构交付边界说明
+
+- **完成内容**：
+  - **`[P1]` A. 真实设备模式 (`live`) 零演示种子数据与 `demo ↔ live` 状态严格隔离**：
+    - `createInitialCloudSyncState(providerId, executionMode)` 在 `executionMode === "live"` 时返回纯净的 `phase: "unconfigured"` 初始态（`savedAppId: ""`、`activeAccount: null`、`knownAccounts: {}`、`tasksByAccountId: {}`），绝不渲染模拟已连接账号、虚构容量或伪完成任务。
+    - `DockerWorkbench`、`DownloadWorkbench`、`WebdavWorkbench` 与 `PcBackupWorkbench` 在 `live` 模式下均初始化为空列表并展示真实空态提示（`*-live-empty-state`），仅在 `demo` 模式下加载演练种子数据。
+    - `M5cWorkbenchHost` 对所有子工作台按 `${pluginId}-${executionMode}` 绑定 React `key` 并在各工作台内监听 `executionMode` 切换重置状态，杜绝 `demo → live` 切换时残留演示状态。
+  - **`[P1]` B. 收口全量可变控件与故障演练触发器的 `live / demo` 门禁**：
+    - `WebdavWorkbench` 的「启用 HTTPS 加密访问」与「家庭访客只读沙箱权限」开关、`DownloadWorkbench` 的全局下载/上传限速 `-/+` 步进器以及 `FolderBrowserModal` 的「新建子目录」（`resolveCreateSubfolderAttempt`）在 `live` 模式下均接入统一门禁 `formatWorkbenchMutationFeedback`，未连接后端接口时拒绝在前端假生效并展示明确告警。
+    - `CloudSyncWorkbench` 的 3 项状态巡检演练按钮、App ID 错误模拟按钮、二维码过期模拟按钮及退出弹窗的 3 项异常恢复演练按钮均严格限定在 `executionMode === "demo"` 下渲染与触发。
+  - **`[P2]` C. `timeout_unknown → ↻ 刷新状态` 三态对账语义（禁止将“未确认已退出”伪装为“已确认仍在线”）**：
+    - 在 `executeCloudLogoutRecoveryAction` 中引入 `CloudLogoutReconciliationStatus`（`"confirmed_connected" | "confirmed_logged_out" | "unavailable"`）：`live` 模式下当状态查询接口不可达/无回执时默认走 `"unavailable"`，返回 `outcome: "reconciliation_unavailable"`，**保留 `logoutFailure: "timeout_unknown"` 与本地任务记录不变**，并明确提示“账号状态查询接口不可达，尚未核实服务端是否已完成退出”；仅在收到服务端权威回执或处于 `demo` 沙箱时才解除超时未知态。
+  - **`[P2]` D. 显式 `?demo=1` / `?mode=demo` 在宿主桥接存在时的打开优先级**：
+    - 在 `frontend/src/lib/m5cWorkbenches.ts` 中新增 `isExplicitDemoSearch` 与 `resolvePluginOpenRoute` 并接入 `frontend/src/App.tsx` 的 `handleOpenPlugin`：当 URL 显式携带 `?demo=1`、`?demo=true` 或 `?mode=demo` 时，即便宿主环境存在 `window.openManagedPlugin`，点击 M5c 插件卡片也优先进入 Hub 内 M5c 演示沙箱；并补充 `hasHostBridge × isPreview × demo/live` 全矩阵单元测试。
+  - **`[P2/后端交接]` E. PC 增量备份本机目录选择桥接的目标 Origin 与设备归属契约**：
+    - 前端在 `resolvePcBackupFolderBridgeTarget` 中移除发往 NAS 同源的相对路径 `./api/select-folder`，改为优先调用桌面客户端 WebView 注入的 `window.xiaomiPcBackupBridge.selectFolder()` IPC，次选请求用户电脑本机环回地址 `http://127.0.0.1:19303/api/select-folder`（Chromium 将 `http://127.0.0.1` 视为 Secure Context），并在 `resolvePcBackupFolderBridgeOutcome` 中校验 `deviceScope !== "nas"`，从源头杜绝向远端 NAS origin 发起“选本机目录”请求。
+    - **桌面伴侣桥接交接契约**：PC 桌面伴侣进程监听本机 `127.0.0.1:19303`，对 `POST /api/select-folder` 校验 `Origin` 白名单、Private Network Access 预检头（`Access-Control-Allow-Private-Network: true`）与一次性配对令牌，返回 `{ "ok": true, "path": "<PC 本地绝对路径>", "deviceScope": "local_pc" }`；NAS 端 `pcbackup` 服务不得实现或代理 `/api/select-folder` 以免返回 NAS 路径。
+  - **PR #29 阶段交付定义与后续每插件独立静态资源闭包切换清单（回应补充架构审查）**：
+    - **当前阶段边界**：目前 `scripts/build_catalog.py` 中仅 `devicemanager`（M5b）属于 `LOCAL_PLUGIN_IDS`（从 `adapters/devicemanager/ui/` 打包）；其余 7 款 M5c 插件（`MINAS_PLUGIN_IDS` 与 `MARKET_PLUGIN_IDS`）在后端契约完成前仍由 `scripts/build_catalog.py` 从 `upstreams.lock.json` 锁定的外部上游仓库提取原 `ui/` 与 CGI 运行时打包，并通过 `.github/workflows/ci.yml` 的离线目录构建与恢复门禁。因此 PR #29 定位为 **M5c 声明式工作台组件、纯函数状态机与共享原语（`AdaptivePicker`、`FolderBrowserModal`）前端切片**（挂载于 Hub 工作台宿主）。
+    - **后续前后端合流与每插件独立包闭包验收事项**：待 M5c 后端专项完成上述各插件 API 后，依次为 7 款插件在 `vite.config.mts` 中配置独立构建入口输出至 `adapters/<id>/ui/`，将 `adapters/<id>/spec.json` 切换为本地静态闭包，更新 `test_frontend_build_gate.py` 与 `.bundle.zip` 离线安装恢复断言，并评估将 M5c 专有 CSS 从 `adapters/devicemanager/ui/styles.css` 拆分按入口按需加载。

@@ -32,7 +32,9 @@ import {
   resolveCreateSubfolderAttempt,
   resolveInitialWorkbenchExecutionMode,
   resolvePluginOpenRoute,
+  PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
   resolvePcBackupFolderBridgeOutcome,
+  resolvePcBackupFolderBridgeTarget,
   resolvePcBackupSourceStepMode,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
@@ -591,4 +593,25 @@ test('Cloud Sync timeout_unknown refresh_status distinguishes confirmed_connecte
   });
   assert.equal(liveLoggedOut.outcome, 'reconciled_logged_out');
   assert.equal(liveLoggedOut.state.phase, 'qr_connecting');
+});
+
+test('PCBackup bridge target resolves to desktop IPC or explicit 127.0.0.1 loopback origin and rejects NAS deviceScope', () => {
+  const ipcTarget = resolvePcBackupFolderBridgeTarget({ hasDesktopIpcBridge: true });
+  assert.deepEqual(ipcTarget, { mode: 'desktop_ipc', endpointUrl: null });
+
+  const loopbackTarget = resolvePcBackupFolderBridgeTarget({ hasDesktopIpcBridge: false });
+  assert.deepEqual(loopbackTarget, {
+    mode: 'loopback_http',
+    endpointUrl: PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
+  });
+  assert.ok(loopbackTarget.endpointUrl?.startsWith('http://127.0.0.1:19303/'));
+
+  const nasScopeRejected = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '/MiShare/Photos',
+    deviceScope: 'nas',
+  });
+  assert.equal(nasScopeRejected.ok, false);
+  assert.equal(nasScopeRejected.selectedPath, '');
+  assert.ok(nasScopeRejected.error?.includes('deviceScope="nas"'));
 });

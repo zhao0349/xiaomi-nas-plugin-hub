@@ -548,6 +548,34 @@ export function resolvePcBackupSourceStepMode(isMobileOrTouchViewport: boolean):
   return isMobileOrTouchViewport ? 'mobile_cross_device_notice' : 'desktop_local_picker';
 }
 
+export const PC_BACKUP_COMPANION_LOOPBACK_ORIGIN = 'http://127.0.0.1:19303';
+export const PC_BACKUP_COMPANION_SELECT_FOLDER_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/api/select-folder`;
+
+export type PcBackupBridgeTarget =
+  | { mode: 'desktop_ipc'; endpointUrl: null }
+  | { mode: 'loopback_http'; endpointUrl: string };
+
+/**
+ * Explicitly resolves the PC folder selection target to either the injected desktop IPC bridge
+ * (`window.xiaomiPcBackupBridge.selectFolder`) or the local PC loopback companion endpoint
+ * (`http://127.0.0.1:19303/api/select-folder`), never sending a relative URL to the NAS origin.
+ */
+export function resolvePcBackupFolderBridgeTarget(options?: {
+  hasDesktopIpcBridge?: boolean;
+  customLoopbackOrigin?: string;
+}): PcBackupBridgeTarget {
+  if (options?.hasDesktopIpcBridge) {
+    return { mode: 'desktop_ipc', endpointUrl: null };
+  }
+  const baseOrigin = (options?.customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
+    .trim()
+    .replace(/\/+$/, '');
+  return {
+    mode: 'loopback_http',
+    endpointUrl: `${baseOrigin}/api/select-folder`,
+  };
+}
+
 export interface PcBackupFolderBridgeOutcome {
   ok: boolean;
   selectedPath: string;
@@ -557,14 +585,24 @@ export interface PcBackupFolderBridgeOutcome {
 
 /**
  * Resolves the local PC companion folder-selection bridge response without ever fabricating
- * a fake directory path when the bridge fails or is unreachable.
+ * a fake directory path when the bridge fails, is unreachable, or reports a NAS-side scope.
  */
 export function resolvePcBackupFolderBridgeOutcome(response: {
   ok: boolean;
   path?: string | null;
+  deviceScope?: 'local_pc' | 'nas' | string | null;
   bridgeSource?: 'native_host' | 'local_companion';
 }): PcBackupFolderBridgeOutcome {
   const cleanedPath = typeof response.path === 'string' ? response.path.trim() : '';
+  if (response.deviceScope === 'nas') {
+    return {
+      ok: false,
+      selectedPath: '',
+      error:
+        '检测到目录选择响应来自远端 NAS（deviceScope="nas"）而非这台电脑的本机伴侣服务，已拒绝将该路径作为本机源目录。',
+      notice: null,
+    };
+  }
   if (response.ok && cleanedPath.length > 0) {
     return {
       ok: true,
@@ -578,7 +616,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     ok: false,
     selectedPath: '',
     error:
-      '未能连接这台电脑上的 PC 备份桌面伴侣桥接（127.0.0.1 本机目录选择服务不可达）。请确认已在这台电脑启动桌面客户端，勿将 NAS 服务端路径当作本机源目录。',
+      '未能连接这台电脑上的 PC 备份桌面伴侣桥接（http://127.0.0.1:19303/api/select-folder 或宿主 IPC 不可达）。请确认已在这台电脑启动桌面客户端，勿将 NAS 服务端路径当作本机源目录。',
     notice: null,
   };
 }

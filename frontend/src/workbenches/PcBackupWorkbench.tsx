@@ -9,12 +9,25 @@ import {
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
   resolvePcBackupFolderBridgeOutcome,
+  resolvePcBackupFolderBridgeTarget,
   resolvePcBackupSourceStepMode,
   resolveTaskProgressPresentation,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
+
+declare global {
+  interface Window {
+    xiaomiPcBackupBridge?: {
+      selectFolder?: () => Promise<{
+        ok?: boolean;
+        path?: string | null;
+        deviceScope?: string | null;
+      }>;
+    };
+  }
+}
 
 export interface PcBackupWorkbenchProps {
   executionMode?: WorkbenchExecutionMode;
@@ -87,19 +100,55 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const step1Mode = resolvePcBackupSourceStepMode(isMobileViewport);
 
   const handleSelectNativePcFolder = async () => {
+    const hasDesktopIpc =
+      typeof window !== 'undefined' &&
+      typeof window.xiaomiPcBackupBridge?.selectFolder === 'function';
+    const bridgeTarget = resolvePcBackupFolderBridgeTarget({
+      hasDesktopIpcBridge: hasDesktopIpc,
+    });
+
     try {
-      const res = await fetch('./api/select-folder', {
+      if (bridgeTarget.mode === 'desktop_ipc') {
+        if (!window.xiaomiPcBackupBridge?.selectFolder) {
+          return;
+        }
+        const ipcResult = await window.xiaomiPcBackupBridge.selectFolder();
+        const outcome = resolvePcBackupFolderBridgeOutcome({
+          ok: ipcResult?.ok !== false,
+          path: typeof ipcResult?.path === 'string' ? ipcResult.path : null,
+          deviceScope: typeof ipcResult?.deviceScope === 'string' ? ipcResult.deviceScope : 'local_pc',
+          bridgeSource: 'native_host',
+        });
+        if (outcome.ok) {
+          setLocalPcPath(outcome.selectedPath);
+          setBridgeError(null);
+          setNotice(outcome.notice);
+          return;
+        }
+        setBridgeError(outcome.error);
+        setNotice(null);
+        return;
+      }
+
+      const res = await fetch(bridgeTarget.endpointUrl, {
         method: 'POST',
         headers: { Accept: 'application/json' },
       });
       let path: string | null = null;
+      let deviceScope: string | null = null;
       try {
-        const payload = (await res.json()) as { path?: unknown };
+        const payload = (await res.json()) as { path?: unknown; deviceScope?: unknown };
         path = typeof payload?.path === 'string' ? payload.path : null;
+        deviceScope = typeof payload?.deviceScope === 'string' ? payload.deviceScope : null;
       } catch {
         path = null;
       }
-      const outcome = resolvePcBackupFolderBridgeOutcome({ ok: res.ok, path });
+      const outcome = resolvePcBackupFolderBridgeOutcome({
+        ok: res.ok,
+        path,
+        deviceScope,
+        bridgeSource: 'local_companion',
+      });
       if (outcome.ok) {
         setLocalPcPath(outcome.selectedPath);
         setBridgeError(null);
@@ -241,7 +290,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                 通过本机 PC 助手桥接选择文件夹
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                调用本机客户端桥接（./api/select-folder）唤起系统原生目录选择器；未连接本机桥接时绝不伪造路径
+                调用本机客户端桥接（127.0.0.1:19303/api/select-folder 或桌面宿主 IPC）唤起这台电脑的原生目录选择器；未连接本机桥接时绝不伪造路径
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
                 <button
