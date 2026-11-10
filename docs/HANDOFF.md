@@ -280,7 +280,7 @@
          - `wipeLocalData: true`（二级清理退出）：停止当前账号全部任务，删除该账号的任务记录、断点、目录缓存与未完成临时分片，保留已同步完成的本地/云端文件与 `savedAppId`，并在响应或状态接口中提供已完成目录汇总 `completedPaths: Array<{ side: "NAS" | "CLOUD", path: string }>`；若部分清理未完成则返回 `cleanup_incomplete`，保留恢复上下文供前端触发 `[继续清理]`。
        - **状态异常枚举字段**：在 `GET /api/status` 中区分 `app_id_invalid`（`App ID 已失效`）、`auth_expired`（`授权已失效`）与 `network_unreachable`（`暂时无法连接`）。
     2. **`pcbackup` 本机目录选择桥接与分块确认状态**：
-       - 桌面端本机文件夹选取调用 `POST ./api/select-folder`（返回 `{ path: string }`）；当分块上传达 `100%` 但服务端尚在合并校验时返回 `status: "confirming", serverConfirmedCompleted: false`，校验落盘完成后返回 `status: "completed", serverConfirmedCompleted: true`。
+       - 桌面端本机文件夹选取**严禁调用发往远端 NAS 同源的相对路径 `./api/select-folder`**，改为优先调用小米桌面客户端宿主注入的 `window.xiaomiPcBackupBridge.selectFolder()` IPC，次选请求这台电脑本机环回伴侣服务 `POST http://127.0.0.1:19303/api/select-folder`（必须携带请求头 `X-PCBackup-Companion-Token: <本机伴侣配对码>`，且响应必须显式返回 `{ ok: true, path: string, deviceScope: "local_pc" }`；对缺失/未知 `deviceScope`、`deviceScope: "nas"` 或 `401/403` 严格执行 fail-closed 拒绝）；当分块上传达 `100%` 但服务端尚在合并校验时返回 `status: "confirming", serverConfirmedCompleted: false`，校验落盘完成后返回 `status: "completed", serverConfirmedCompleted: true`。
     3. **`webdav`、`dockerctl`、`qbittorrent`、`motrix` 后端安全基线收口**：
        - 对照 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 落实路径规范化与挂载根目录白名单校验、`miot_central` 容器后端拒止停删保护、操作错误原因枚举化返回。
 - **运行的验证与结果**：
@@ -300,8 +300,8 @@
     - 在 [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 与 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中建立 `live`（真实设备模式）与 `demo`（交互演示沙箱）双模式边界：在 `live` 模式下当对应后端写接口尚未就绪或不可达时，所有写操作（App ID 验证保存、扫码登录/退出清理、容器启停/策略变更/镜像拉取/Compose 部署、PC 增量备份任务创建、WebDAV 任务保存、下载任务新增/暂停/完成确认）均明确拒绝在前端伪造成功状态并给出阻断提示；在 `demo` 模式下展示醒目横幅 `交互演示模式 · 非真实 NAS 设备状态`，所有演示流转均带 `[演示模拟]` 前缀，并在云盘二维码下方标注 `演示示意图形 · 非真实开放平台授权二维码`。
   - **云盘退出登录超时恢复语义修复（回应评审 [P1] #2）**：
     - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增纯函数 `executeCloudLogoutRecoveryAction`，并在 [`frontend/src/workbenches/CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx) 中将恢复按钮 `[data-testid="cloudsync-logout-recovery-action-btn"]` 与主确认按钮解耦：当 `logoutFailure === "timeout_unknown"` 时点击 `[↻ 刷新状态]`（`refresh_status`）仅执行状态对账并关闭超时警告，严格保留当前账号已连接态及该账号下的全部任务记录（即使此前勾选了 `同时清理本机同步记录与缓存` 亦绝不误删任务或强制登出）；仅 `continue_cleanup` 与 `retry_logout` 在对应恢复分支下执行清理或重试退出。
-  - **PC 增量备份本机目录桥接防伪造（回应评审 [P1] #3）**：
-    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `resolvePcBackupFolderBridgeOutcome`，并在 [`frontend/src/workbenches/PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx) 中将初始 `localPcPath` 置空（`""`）：当调用 `./api/select-folder` 失败、超时或返回非 2xx/空路径时，前端立即展示桥接不可达错误卡片 `[data-testid="pcbackup-bridge-error"]`，绝不回退填入示例路径 `D:\CreativeWorkspace\2026_Design_Source`，且在未选择有效源目录时保持 `[启动增量备份任务]` 按钮禁用；仅在 `demo` 沙箱模式下提供显式按钮 `[填充演示源目录（仅沙箱演练）]`。
+  - **PC 增量备份本机目录桥接防伪造（回应评审 [P1] #3，后续已收口为桌面宿主 IPC / 本机 `127.0.0.1:19303` 环回桥接）**：
+    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `resolvePcBackupFolderBridgeOutcome`，并在 [`frontend/src/workbenches/PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx) 中将初始 `localPcPath` 置空（`""`）：当本机桥接（`window.xiaomiPcBackupBridge.selectFolder()` 或 `http://127.0.0.1:19303/api/select-folder`）失败、超时、缺少配对令牌或未显式返回 `deviceScope === "local_pc"` 时，前端立即展示桥接错误卡片 `[data-testid="pcbackup-bridge-error"]`，绝不回退填入示例路径 `D:\CreativeWorkspace\2026_Design_Source`，且在未选择有效源目录时保持 `[启动增量备份任务]` 按钮禁用；仅在 `demo` 沙箱模式下提供显式按钮 `[填充演示源目录（仅沙箱演练）]`。
   - **Type B 任务完成型进度条单一权威判据收口（回应评审 [P2] #4）**：
     - 修正 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中 `resolveTaskProgressPresentation`：移除 `|| status === "completed"` 短路条件，仅当 `serverConfirmedCompleted === true` 且 `percent >= 100` 时才返回翡翠绿 `tone: "success"` 与 `已完成`；即便传入 `status === "completed"` 但 `serverConfirmedCompleted === false`，仍严格保持科技蓝 `已传输 100% · 正在确认`。同时在 `DownloadWorkbench.tsx` 的 `live` 模式下隐藏前端伪造确认按钮。
   - **下载链接任务名容错解码（回应评审 [P2] #5）**：
@@ -334,3 +334,23 @@
   - **PR #29 阶段交付定义与后续每插件独立静态资源闭包切换清单（回应补充架构审查）**：
     - **当前阶段边界**：目前 `scripts/build_catalog.py` 中仅 `devicemanager`（M5b）属于 `LOCAL_PLUGIN_IDS`（从 `adapters/devicemanager/ui/` 打包）；其余 7 款 M5c 插件（`MINAS_PLUGIN_IDS` 与 `MARKET_PLUGIN_IDS`）在后端契约完成前仍由 `scripts/build_catalog.py` 从 `upstreams.lock.json` 锁定的外部上游仓库提取原 `ui/` 与 CGI 运行时打包，并通过 `.github/workflows/ci.yml` 的离线目录构建与恢复门禁。因此 PR #29 定位为 **M5c 声明式工作台组件、纯函数状态机与共享原语（`AdaptivePicker`、`FolderBrowserModal`）前端切片**（挂载于 Hub 工作台宿主）。
     - **后续前后端合流与每插件独立包闭包验收事项**：待 M5c 后端专项完成上述各插件 API 后，依次为 7 款插件在 `vite.config.mts` 中配置独立构建入口输出至 `adapters/<id>/ui/`，将 `adapters/<id>/spec.json` 切换为本地静态闭包，更新 `test_frontend_build_gate.py` 与 `.bundle.zip` 离线安装恢复断言，并评估将 M5c 专有 CSS 从 `adapters/devicemanager/ui/styles.css` 拆分按入口按需加载。
+
+### 2026-04-12 — M5c 工作台 PR #29 第三轮复审（A1/A2/E1/E2/E3）收口与第一方全量重写架构定位
+
+- **完成内容**：
+  - **`[P1]` A1. `DockerWorkbench` 真实设备模式 (`live`) 状态隔离、Bento 概览去伪造与组件级 SSR 渲染回归测试**：
+    - 修复 [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx) 的 `containers` 与 `images` 初始 `useState` 及 `useEffect`：仅当 `executionMode === "demo"` 时加载 `SEED_CONTAINERS` 与 `SEED_IMAGES`；`live` 模式下严格初始化为空数组 `[]`。
+    - 修复 `DockerWorkbench` 顶部 4 张 Bento 概览卡：在 `live` 模式下（尚未接入 Docker Engine 查询接口前），将运行中容器、受保护核心容器、本地镜像占用与 Compose 编排栈统一展示为 `待连接` 与未核实说明，不再显示硬编码 `2.47 GB` 或 `2 栈 · 3 网络`。
+    - 在 [`frontend/src/lib/m5cWorkbenches.test.ts`](../frontend/src/lib/m5cWorkbenches.test.ts) 中新增基于 `renderToStaticMarkup` 的组件级渲染测试，直接断言 `<DockerWorkbench executionMode="live" />` 实际渲染 DOM 不含任何种子容器或伪造统计。
+  - **`[P2]` A2. `DownloadWorkbench` 与 `WebdavWorkbench` 未核实配置状态显式标注与远程预设连接隔离**：
+    - `DownloadWorkbench` 在 `live` 模式下将全局下载/上传限速显示为 `未读取`（而非未从服务端读取的本地常量 `80/20 MiB/s` 或 `120/30 MiB/s`）。
+    - `WebdavWorkbench` 在 `live` 模式下为「启用 HTTPS 加密访问」与「家庭访客只读沙箱权限」开关显式渲染 `未读取 · 待连接` 徽标与说明；同时将新建任务弹窗的可用远程连接列表在 `live` 下收口为空列表 `[]`（不再把 `SEED_WEBDAV_CONNECTIONS` 中的 `家庭备份盘` / `工作盘` / `异地灾备节点` 暴露为真实设备连接选项），并在 `m5cWorkbenches.test.ts` 中补充对应的组件级 SSR 渲染测试。
+  - **`[P2]` E1 & E2. `pcbackup` 本机目录桥接 `deviceScope === "local_pc"` 严格 fail-closed 校验与 `X-PCBackup-Companion-Token` 配对鉴权契约**：
+    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中收紧 `resolvePcBackupFolderBridgeOutcome`：仅当响应显式满足 `deviceScope === "local_pc"` 时才允许采用返回路径；任何缺失（`undefined`/`null`/`""`）、未知值或 `"nas"` 均按 fail-closed 拒绝并返回明确错误提示。同步移除 `PcBackupWorkbench.tsx` 对桌面宿主 IPC 响应的 `local_pc` 默认兜底。
+    - 完整定义并实现浏览器环回桥接配对令牌契约：新增 `PC_BACKUP_COMPANION_TOKEN_HEADER`（`X-PCBackup-Companion-Token`）、`resolvePcBackupCompanionToken`（按手动输入配对码 → `window.__PCBACKUP_COMPANION_TOKEN__` → `<meta name="pcbackup-companion-token">` 优先级解析）与 `buildPcBackupCompanionRequestHeaders`；在 `PcBackupWorkbench.tsx` 第一步提供配对码输入框（桌面客户端 IPC 免填，浏览器访问时必填），未提供配对码或收到伴侣服务 `401/403` 时直接阻断并提示，杜绝裸调 `127.0.0.1:19303`。
+  - **`[P2]` E3. 文档交接契约前后统一与第一方插件全量重写架构记录（对齐仓库所有者指令 `#issuecomment-6756436081`）**：
+    - 统一修订本文档历史交接章节与 [`docs/UI_UX_DESIGN.md`](UI_UX_DESIGN.md) 中的 `pcbackup` 目录选择桥接描述，消除旧 `./api/select-folder` 表述冲突。
+    - **第一方全量重写定位与统一导航层级（Owner 架构决策）**：
+      1. 鉴于外部上游开发者未就开源协议授权作出回应，本仓库对全部 7 款业务插件（`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）采取**本仓库第一方原生重写（Clean-room First-Party Implementation）**策略：外部上游仅作为功能需求参考，前后端实现均由本仓库独立编写，并在重写过程中修复上游已知缺陷、交互短板与缺失能力。
+      2. **标准启动与返回层级**：用户体验链路统一为 **`小米官方插件市场 / 局域网入口 → 本仓库插件市场 (hub/web/) → 各类第一方插件工作台`**，并在各插件工作台顶栏提供显式的 **`[← 返回插件市场]`** 上一层导航入口。
+
