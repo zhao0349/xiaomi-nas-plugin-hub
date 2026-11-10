@@ -557,3 +557,38 @@ test('FolderBrowserModal subfolder creation guard rejects fake directory creatio
   assert.equal(demoAttempt.selectedPath, '/MiShare/Photos/2026_RAW');
   assert.ok(demoAttempt.message?.startsWith('[演示模拟]'));
 });
+
+test('Cloud Sync timeout_unknown refresh_status distinguishes confirmed_connected, confirmed_logged_out, and unavailable in live mode', () => {
+  let state = createInitialCloudSyncState('115sync', 'demo');
+  state = openCloudLogoutModal(state);
+  state = setCloudLogoutWipeOption(state, true);
+  state = { ...state, logoutFailure: 'timeout_unknown' };
+
+  // 1. Live mode without authoritative backend response -> reconciliation_unavailable, keeps timeout_unknown and tasks intact
+  const liveUnavail = executeCloudLogoutRecoveryAction(state, 'refresh_status', {
+    executionMode: 'live',
+  });
+  assert.equal(liveUnavail.outcome, 'reconciliation_unavailable');
+  assert.equal(liveUnavail.state.logoutFailure, 'timeout_unknown');
+  assert.equal(liveUnavail.state.phase, 'connected');
+  assert.equal(getActiveAccountTasks(liveUnavail.state).length, 2);
+  assert.ok(liveUnavail.notice.includes('尚未核实'));
+
+  // 2. Explicit confirmed_connected receipt in live mode -> clears timeout_unknown and keeps tasks
+  const liveConnected = executeCloudLogoutRecoveryAction(state, 'refresh_status', {
+    executionMode: 'live',
+    reconciliationStatus: 'confirmed_connected',
+  });
+  assert.equal(liveConnected.outcome, 'reconciled_still_connected');
+  assert.equal(liveConnected.state.logoutFailure, null);
+  assert.equal(liveConnected.state.phase, 'connected');
+  assert.equal(getActiveAccountTasks(liveConnected.state).length, 2);
+
+  // 3. Explicit confirmed_logged_out receipt -> transitions to qr_connecting
+  const liveLoggedOut = executeCloudLogoutRecoveryAction(state, 'refresh_status', {
+    executionMode: 'live',
+    reconciliationStatus: 'confirmed_logged_out',
+  });
+  assert.equal(liveLoggedOut.outcome, 'reconciled_logged_out');
+  assert.equal(liveLoggedOut.state.phase, 'qr_connecting');
+});
