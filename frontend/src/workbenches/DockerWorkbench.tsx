@@ -122,10 +122,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
-  const [containers, setContainers] = useState<DockerContainerItem[]>(SEED_CONTAINERS);
+  const [containers, setContainers] = useState<DockerContainerItem[]>(() =>
+    executionMode === 'demo' ? SEED_CONTAINERS : [],
+  );
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [imageSort, setImageSort] = useState<DockerImageSortOrder>('pulled_desc');
-  const [images, setImages] = useState<DockerImageItem[]>(SEED_IMAGES);
+  const [images, setImages] = useState<DockerImageItem[]>(() =>
+    executionMode === 'demo' ? SEED_IMAGES : [],
+  );
+  const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(false);
   const [pullInput, setPullInput] = useState('');
   const [composeModalOpen, setComposeModalOpen] = useState(false);
   const [composeYaml, setComposeYaml] = useState(DEFAULT_COMPOSE_YAML);
@@ -151,9 +156,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     onCancel: () => setComposeModalOpen(false),
   });
 
-  // Probe live backend /api/overview only when mounted under standalone /dockerctl route
+  useEffect(() => {
+    setContainers(executionMode === 'demo' ? SEED_CONTAINERS : []);
+    setImages(executionMode === 'demo' ? SEED_IMAGES : []);
+    setLiveSnapshotLoaded(false);
+    setSelectedIds([]);
+    setStatusNotice(null);
+  }, [executionMode]);
+
+  // Probe live backend /api/overview only in live mode under standalone /dockerctl route
   useEffect(() => {
     if (
+      executionMode !== 'live' ||
       typeof window === 'undefined' ||
       !window.location.pathname.toLowerCase().includes('/dockerctl')
     ) {
@@ -167,7 +181,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data && Array.isArray(data.containers) && data.containers.length > 0) {
+        if (data && Array.isArray(data.containers)) {
+          setLiveSnapshotLoaded(true);
           setContainers(
             data.containers.map((raw: Record<string, unknown>, idx: number) => {
               const name = String(raw.name ?? `container-${idx}`);
@@ -188,14 +203,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
       })
       .catch(() => {
-        // Keep deterministic HyperGlass seed data when running in preview or offline mode
+        // In live mode, keep empty state and never fall back to seed data
       })
       .finally(() => window.clearTimeout(timer));
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, []);
+  }, [executionMode]);
 
   const sortedImages = useMemo(
     () => sortDockerImages(images, imageSort),
@@ -303,7 +318,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   return (
     <div className="hg-workbench-stack" data-testid="docker-workbench">
       {/* Top Summary Bento */}
-      <section className="hg-dm-bento-grid">
+      <section className="hg-dm-bento-grid" data-testid="docker-bento-summary">
         <article className="hg-dm-metric-card">
           <div className="hg-dm-card-head">
             <span className="hg-dm-card-label">运行中容器</span>
@@ -311,10 +326,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <HyperGlassIcon name="docker-box" size={17} />
             </span>
           </div>
-          <div className="hg-dm-card-value hg-tabular-nums">
-            {containers.filter((c) => c.state === 'running').length} / {containers.length}
+          <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-containers-val">
+            {executionMode === 'demo' || liveSnapshotLoaded
+              ? `${containers.filter((c) => c.state === 'running').length} / ${containers.length}`
+              : '未获取'}
           </div>
-          <div className="hg-dm-card-sub">含受保护核心容器 miot_central</div>
+          <div className="hg-dm-card-sub">
+            {executionMode === 'demo' || liveSnapshotLoaded
+              ? '受保护核心容器 miot_central 禁停保护已启用'
+              : '尚未获取守护进程容器快照'}
+          </div>
         </article>
 
         <article className="hg-dm-metric-card">
@@ -324,8 +345,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <HyperGlassIcon name="image-layers" size={17} />
             </span>
           </div>
-          <div className="hg-dm-card-value hg-tabular-nums">{images.length} 个</div>
-          <div className="hg-dm-card-sub">总占用空间 2.47 GB · 支持增量复用</div>
+          <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-images-val">
+            {executionMode === 'demo' ? `${images.length} 个` : '未获取'}
+          </div>
+          <div className="hg-dm-card-sub">
+            {executionMode === 'demo'
+              ? '演示占用空间 2.47 GB · 支持增量复用'
+              : '尚未获取本地镜像层快照'}
+          </div>
         </article>
 
         <article className="hg-dm-metric-card">
@@ -335,8 +362,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <HyperGlassIcon name="compose-topology" size={17} />
             </span>
           </div>
-          <div className="hg-dm-card-value hg-tabular-nums">2 栈 · 3 网络</div>
-          <div className="hg-dm-card-sub">守护进程套接字状态正常</div>
+          <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-compose-val">
+            {executionMode === 'demo' ? '2 栈 · 3 网络' : '未获取'}
+          </div>
+          <div className="hg-dm-card-sub">
+            {executionMode === 'demo'
+              ? '演示沙箱拓扑状态'
+              : '尚未连接 Docker 守护进程接口'}
+          </div>
         </article>
       </section>
 
@@ -537,6 +570,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </div>
 
             <div className="hg-dm-docker-list">
+              {sortedImages.length === 0 ? (
+                <div className="hg-modal-info-box" data-testid="docker-images-live-empty-state">
+                  尚未获取到真实 Docker 本地镜像快照（真实设备模式下不展示任何演示镜像）。
+                </div>
+              ) : null}
               {sortedImages.map((img) => (
                 <div
                   key={img.id}
@@ -605,6 +643,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
         {/* Tab 4: Volumes & Networks */}
         {activeTab === 'volumes' ? (
+          executionMode === 'live' ? (
+            <div className="hg-modal-info-box" data-testid="docker-volumes-live-empty-state">
+              尚未获取到真实 Docker 存储卷与网络拓扑快照（真实设备模式下不展示任何演示存储卷或虚拟网络数据）。
+            </div>
+          ) : (
           <div className="hg-wb-grid-2" data-testid="docker-volumes-view">
             <div className="hg-dm-drive-card">
               <div className="hg-dm-drive-head">
@@ -628,6 +671,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </div>
             </div>
           </div>
+          )
         ) : null}
       </section>
 
