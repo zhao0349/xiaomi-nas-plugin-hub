@@ -29,6 +29,7 @@ import {
   pushTransientModalLayer,
   removeTransientModalLayer,
   isExplicitDemoSearch,
+  resolveCreateSubfolderAttempt,
   resolveInitialWorkbenchExecutionMode,
   resolvePluginOpenRoute,
   resolvePcBackupFolderBridgeOutcome,
@@ -529,4 +530,30 @@ test('Live mode initial CloudSync state is strictly unconfigured with zero fake 
   assert.equal(demo115.phase, 'connected');
   assert.ok(demo115.activeAccount !== null);
   assert.equal(getActiveAccountTasks(demo115).length, 2);
+});
+
+test('FolderBrowserModal subfolder creation guard rejects fake directory creation in live mode and allows sandbox creation in demo mode', () => {
+  const dirs = ['/MiShare', '/MiShare/Photos'];
+
+  const liveAttempt = resolveCreateSubfolderAttempt({
+    executionMode: 'live',
+    currentPath: '/MiShare/Photos',
+    customSubfolder: '2026_RAW',
+    availableDirs: dirs,
+  });
+  assert.equal(liveAttempt.allowed, false);
+  assert.deepEqual(liveAttempt.nextDirectories, dirs);
+  assert.equal(liveAttempt.selectedPath, '/MiShare/Photos');
+  assert.ok(liveAttempt.message?.includes('真实设备模式'));
+
+  const demoAttempt = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/MiShare/Photos',
+    customSubfolder: '2026_RAW',
+    availableDirs: dirs,
+  });
+  assert.equal(demoAttempt.allowed, true);
+  assert.deepEqual(demoAttempt.nextDirectories, ['/MiShare', '/MiShare/Photos', '/MiShare/Photos/2026_RAW']);
+  assert.equal(demoAttempt.selectedPath, '/MiShare/Photos/2026_RAW');
+  assert.ok(demoAttempt.message?.startsWith('[演示模拟]'));
 });

@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
+import {
+  resolveCreateSubfolderAttempt,
+  type WorkbenchExecutionMode,
+} from '../lib/m5cWorkbenches';
 
 export interface FolderBrowserModalProps {
   modalId: string;
@@ -10,6 +14,7 @@ export interface FolderBrowserModalProps {
   initialPath: string;
   triggerElementId?: string;
   isTopModal?: boolean;
+  executionMode?: WorkbenchExecutionMode;
   onCancel: () => void;
   onConfirm: (selectedPath: string) => void;
 }
@@ -22,6 +27,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   initialPath,
   triggerElementId,
   isTopModal = true,
+  executionMode = 'demo',
   onCancel,
   onConfirm,
 }) => {
@@ -31,6 +37,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   );
   const [customSubfolder, setCustomSubfolder] = useState<string>('');
   const [availableDirs, setAvailableDirs] = useState<string[]>(() => [...directories]);
+  const [subfolderNotice, setSubfolderNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setAvailableDirs([...directories]);
@@ -59,16 +66,20 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   };
 
   const handleAddSubfolder = () => {
-    const cleaned = customSubfolder.trim().replace(/^\/+|\/+$/g, '');
-    if (!cleaned) {
+    const attempt = resolveCreateSubfolderAttempt({
+      executionMode,
+      currentPath: selectedPath,
+      customSubfolder,
+      availableDirs,
+    });
+    if (attempt.message) {
+      setSubfolderNotice(attempt.message);
+    }
+    if (!attempt.allowed) {
       return;
     }
-    const base = selectedPath.replace(/\/+$/, '') || '';
-    const nextPath = `${base}/${cleaned}`;
-    if (!availableDirs.includes(nextPath)) {
-      setAvailableDirs((prev) => [...prev, nextPath]);
-    }
-    setSelectedPath(nextPath);
+    setAvailableDirs(attempt.nextDirectories);
+    setSelectedPath(attempt.selectedPath);
     setCustomSubfolder('');
   };
 
@@ -143,6 +154,16 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               );
             })}
           </div>
+
+          {subfolderNotice ? (
+            <div
+              className={executionMode === 'live' ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+              role="status"
+              data-testid="folder-browser-subfolder-notice"
+            >
+              {subfolderNotice}
+            </div>
+          ) : null}
 
           <div className="hg-folder-new-row">
             <input

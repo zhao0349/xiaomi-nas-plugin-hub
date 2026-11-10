@@ -141,6 +141,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   };
 
   const handleTriggerException = (exceptionType: CloudSyncExceptionType) => {
+    if (executionMode !== 'demo') {
+      return;
+    }
     setState((prev) => ({
       ...prev,
       phase: 'exception',
@@ -218,6 +221,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   };
 
   const handleSimulateLogoutFailure = (failureType: CloudSyncLogoutFailureType) => {
+    if (executionMode !== 'demo') {
+      return;
+    }
     setState((prev) => ({
       ...prev,
       logoutBusy: false,
@@ -393,29 +399,31 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   ) : null}
                 </div>
 
-                {/* Quick verification test triggers for invalid vs network error */}
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
-                    onClick={() =>
-                      setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'))
-                    }
-                    data-testid="cloudsync-sim-invalid-appid-btn"
-                  >
-                    模拟无效 App ID
-                  </button>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
-                    onClick={() =>
-                      setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'))
-                    }
-                    data-testid="cloudsync-sim-neterr-appid-btn"
-                  >
-                    模拟验证网络异常
-                  </button>
-                </div>
+                {/* Quick verification test triggers for invalid vs network error (Demo only) */}
+                {executionMode === 'demo' ? (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      onClick={() =>
+                        setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'))
+                      }
+                      data-testid="cloudsync-sim-invalid-appid-btn"
+                    >
+                      模拟无效 App ID
+                    </button>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      onClick={() =>
+                        setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'))
+                      }
+                      data-testid="cloudsync-sim-neterr-appid-btn"
+                    >
+                      模拟验证网络异常
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </div>
           </div>
@@ -621,33 +629,39 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 paddingTop: 4,
               }}
             >
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>状态巡检演练：</span>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => handleTriggerException('app_id_invalid')}
-                  data-testid="cloudsync-trigger-exc-appid"
-                >
-                  App ID 已失效
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => handleTriggerException('auth_expired')}
-                  data-testid="cloudsync-trigger-exc-auth"
-                >
-                  授权已失效
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => handleTriggerException('network_unreachable')}
-                  data-testid="cloudsync-trigger-exc-network"
-                >
-                  暂时无法连接
-                </button>
-              </div>
+              {executionMode === 'demo' ? (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>状态巡检演练：</span>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => handleTriggerException('app_id_invalid')}
+                    data-testid="cloudsync-trigger-exc-appid"
+                  >
+                    App ID 已失效
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => handleTriggerException('auth_expired')}
+                    data-testid="cloudsync-trigger-exc-auth"
+                  >
+                    授权已失效
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => handleTriggerException('network_unreachable')}
+                    data-testid="cloudsync-trigger-exc-network"
+                  >
+                    暂时无法连接
+                  </button>
+                </div>
+              ) : (
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  真实设备模式下已隐藏故障注入演练控件
+                </span>
+              )}
 
               <button
                 id="cloudsync-open-new-task-btn"
@@ -930,34 +944,36 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </div>
               ) : null}
 
-              {/* Simulation bar for verifying the 3 logout failure recovery paths */}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>异常恢复演练：</span>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => handleSimulateLogoutFailure('timeout_unknown')}
-                  data-testid="cloudsync-sim-logout-timeout"
-                >
-                  模拟请求超时
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => handleSimulateLogoutFailure('cleanup_incomplete')}
-                  data-testid="cloudsync-sim-logout-incomplete"
-                >
-                  模拟清理未完
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => handleSimulateLogoutFailure('pause_failed')}
-                  data-testid="cloudsync-sim-logout-pause-fail"
-                >
-                  模拟暂停失败
-                </button>
-              </div>
+              {/* Simulation bar for verifying the 3 logout failure recovery paths (Demo only) */}
+              {executionMode === 'demo' ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>异常恢复演练：</span>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => handleSimulateLogoutFailure('timeout_unknown')}
+                    data-testid="cloudsync-sim-logout-timeout"
+                  >
+                    模拟请求超时
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => handleSimulateLogoutFailure('cleanup_incomplete')}
+                    data-testid="cloudsync-sim-logout-incomplete"
+                  >
+                    模拟清理未完
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => handleSimulateLogoutFailure('pause_failed')}
+                    data-testid="cloudsync-sim-logout-pause-fail"
+                  >
+                    模拟暂停失败
+                  </button>
+                </div>
+              ) : null}
             </div>
 
             {/* Footer: Only Primary Action Button on Right (Cancel via top-right [✕] or Escape) */}
@@ -1152,6 +1168,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               ? 'cloudsync-choose-nas-btn'
               : 'cloudsync-choose-cloud-btn'
           }
+          executionMode={executionMode}
           onCancel={() => setFolderPickerTarget(null)}
           onConfirm={(selected) => {
             if (folderPickerTarget === 'nas') {

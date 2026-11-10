@@ -1325,3 +1325,54 @@ export function isTopTransientModalLayer(
   return stack.length > 0 && stack[stack.length - 1] === layerId;
 }
 
+export interface CreateSubfolderAttemptResult {
+  allowed: boolean;
+  nextPath: string | null;
+  nextDirectories: string[];
+  selectedPath: string;
+  message: string | null;
+}
+
+export function resolveCreateSubfolderAttempt(options: {
+  executionMode: WorkbenchExecutionMode;
+  currentPath: string;
+  customSubfolder: string;
+  availableDirs: readonly string[];
+}): CreateSubfolderAttemptResult {
+  const cleaned = options.customSubfolder.trim().replace(/^\/+|\/+$/g, '');
+  if (!cleaned) {
+    return {
+      allowed: false,
+      nextPath: null,
+      nextDirectories: [...options.availableDirs],
+      selectedPath: options.currentPath,
+      message: null,
+    };
+  }
+  const base = options.currentPath.replace(/\/+$/, '') || '';
+  const nextPath = `${base}/${cleaned}`;
+  const feedback = formatWorkbenchMutationFeedback(
+    options.executionMode,
+    `新建子目录「${nextPath}」`,
+    `已在沙箱目录列表中创建子目录：${nextPath}`,
+  );
+  if (!feedback.allowedInFrontend) {
+    return {
+      allowed: false,
+      nextPath,
+      nextDirectories: [...options.availableDirs],
+      selectedPath: options.currentPath,
+      message: feedback.message,
+    };
+  }
+  const nextDirectories = options.availableDirs.includes(nextPath)
+    ? [...options.availableDirs]
+    : [...options.availableDirs, nextPath];
+  return {
+    allowed: true,
+    nextPath,
+    nextDirectories,
+    selectedPath: nextPath,
+    message: feedback.message,
+  };
+}
