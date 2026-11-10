@@ -176,6 +176,34 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const visibleTasks = filterDownloadTasks(tasks, filter);
 
+  const handleStepDownloadLimit = (delta: number) => {
+    const nextVal = stepSpeedLimitValue(downloadLimitMib, delta, 5, 500);
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `调整全局下载限速至 ${nextVal} MiB/s`,
+      `已将全局下载限速调整为 ${nextVal} MiB/s`,
+    );
+    setNotice(feedback.message);
+    if (!feedback.allowedInFrontend) {
+      return;
+    }
+    setDownloadLimitMib(nextVal);
+  };
+
+  const handleStepUploadLimit = (delta: number) => {
+    const nextVal = stepSpeedLimitValue(uploadLimitMib, delta, 1, 200);
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      `调整全局上传限速至 ${nextVal} MiB/s`,
+      `已将全局上传限速调整为 ${nextVal} MiB/s`,
+    );
+    setNotice(feedback.message);
+    if (!feedback.allowedInFrontend) {
+      return;
+    }
+    setUploadLimitMib(nextVal);
+  };
+
   const handleTogglePauseResume = (taskId: string) => {
     const target = tasks.find((t) => t.id === taskId);
     if (!target) {
@@ -357,7 +385,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-stepper-btn"
                 aria-label="降低下载限速"
-                onClick={() => setDownloadLimitMib((v) => stepSpeedLimitValue(v, -10, 5, 500))}
+                onClick={() => handleStepDownloadLimit(-10)}
                 data-testid="download-limit-dec-btn"
               >
                 −
@@ -369,7 +397,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-stepper-btn"
                 aria-label="提高下载限速"
-                onClick={() => setDownloadLimitMib((v) => stepSpeedLimitValue(v, 10, 5, 500))}
+                onClick={() => handleStepDownloadLimit(10)}
                 data-testid="download-limit-inc-btn"
               >
                 +
@@ -384,7 +412,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-stepper-btn"
                 aria-label="降低上传限速"
-                onClick={() => setUploadLimitMib((v) => stepSpeedLimitValue(v, -5, 1, 200))}
+                onClick={() => handleStepUploadLimit(-5)}
                 data-testid="upload-limit-dec-btn"
               >
                 −
@@ -396,7 +424,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-stepper-btn"
                 aria-label="提高上传限速"
-                onClick={() => setUploadLimitMib((v) => stepSpeedLimitValue(v, 5, 1, 200))}
+                onClick={() => handleStepUploadLimit(5)}
                 data-testid="upload-limit-inc-btn"
               >
                 +
@@ -601,6 +629,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           directories={DEFAULT_NAS_DIRECTORIES}
           initialPath={savePath}
           triggerElementId="download-choose-folder-btn"
+          executionMode={executionMode}
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setSavePath(selected);

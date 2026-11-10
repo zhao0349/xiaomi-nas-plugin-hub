@@ -436,6 +436,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           directories={DEFAULT_NAS_DIRECTORIES}
           initialPath={nasTargetPath}
           triggerElementId="pcbackup-choose-nas-btn"
+          executionMode={executionMode}
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setNasTargetPath(selected);

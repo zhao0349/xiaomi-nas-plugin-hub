@@ -38,7 +38,7 @@ interface SavedWebdavTask {
 export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   executionMode = 'live',
 }) => {
-  const [httpsEnabled, setHttpsEnabled] = useState(true);
+  const [httpsEnabled, setHttpsEnabled] = useState(() => executionMode === 'demo');
   const [readOnlyGuest, setReadOnlyGuest] = useState(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
@@ -64,8 +64,36 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
 
   useEffect(() => {
     setSavedTasks(executionMode === 'demo' ? seedTasks : []);
+    setHttpsEnabled(executionMode === 'demo');
+    setReadOnlyGuest(false);
     setNotice(null);
   }, [executionMode]);
+
+  const handleToggleHttps = (nextValue: boolean) => {
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      '切换 WebDAV HTTPS 加密访问 (端口 5006)',
+      `已${nextValue ? '启用' : '关闭'} WebDAV HTTPS 加密访问`,
+    );
+    setNotice(feedback.message);
+    if (!feedback.allowedInFrontend) {
+      return;
+    }
+    setHttpsEnabled(nextValue);
+  };
+
+  const handleToggleReadOnlyGuest = (nextValue: boolean) => {
+    const feedback = formatWorkbenchMutationFeedback(
+      executionMode,
+      '切换 WebDAV 家庭访客只读沙箱权限',
+      `已${nextValue ? '启用' : '关闭'}家庭访客只读沙箱权限`,
+    );
+    setNotice(feedback.message);
+    if (!feedback.allowedInFrontend) {
+      return;
+    }
+    setReadOnlyGuest(nextValue);
+  };
 
   const parentTaskDialogRef = useRef<HTMLDivElement | null>(null);
 
@@ -190,7 +218,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={httpsEnabled}
-                onChange={(e) => setHttpsEnabled(e.target.checked)}
+                onChange={(e) => handleToggleHttps(e.target.checked)}
+                data-testid="webdav-https-checkbox"
               />
               <span className="hg-ups-slider" />
             </span>
@@ -208,7 +237,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={readOnlyGuest}
-                onChange={(e) => setReadOnlyGuest(e.target.checked)}
+                onChange={(e) => handleToggleReadOnlyGuest(e.target.checked)}
+                data-testid="webdav-readonly-guest-checkbox"
               />
               <span className="hg-ups-slider" />
             </span>
@@ -508,6 +538,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               : 'webdav-select-remote-dir-btn'
           }
           isTopModal={true}
+          executionMode={executionMode}
           onCancel={() => setFolderPickerTarget(null)}
           onConfirm={(selectedPath) => {
             const target = folderPickerTarget;
