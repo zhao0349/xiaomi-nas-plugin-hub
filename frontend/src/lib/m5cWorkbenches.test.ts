@@ -1,6 +1,8 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
+import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
+import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -637,3 +639,37 @@ test('DockerWorkbench SSR component render: live mode renders empty state and un
   assert.ok(demoHtml.includes('jellyfin-hw'));
   assert.ok(demoHtml.includes('immich-server'));
 });
+
+test('DownloadWorkbench and WebdavWorkbench SSR component render: live mode hides unverified speed limits, switches, and seed connections', () => {
+  const qbLiveHtml = renderToStaticMarkup(
+    React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'live' }),
+  );
+  assert.ok(qbLiveHtml.includes('data-testid="download-live-empty-state"'));
+  assert.ok(qbLiveHtml.includes('>未读取<'));
+  assert.ok(!qbLiveHtml.includes('80 MiB/s'));
+  assert.ok(!qbLiveHtml.includes('20 MiB/s'));
+  assert.ok(!qbLiveHtml.includes('Ubuntu-24.04.2-live-server-arm64.iso'));
+
+  const qbDemoHtml = renderToStaticMarkup(
+    React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'demo' }),
+  );
+  assert.ok(qbDemoHtml.includes('80 MiB/s'));
+  assert.ok(qbDemoHtml.includes('20 MiB/s'));
+  assert.ok(qbDemoHtml.includes('Ubuntu-24.04.2-live-server-arm64.iso'));
+
+  const webdavLiveHtml = renderToStaticMarkup(
+    React.createElement(WebdavWorkbench, { executionMode: 'live' }),
+  );
+  assert.ok(webdavLiveHtml.includes('data-testid="webdav-live-empty-state"'));
+  assert.ok(webdavLiveHtml.includes('data-testid="webdav-https-config-status"'));
+  assert.ok(webdavLiveHtml.includes('data-testid="webdav-guest-config-status"'));
+  assert.ok(webdavLiveHtml.includes('未读取 · 待连接'));
+  assert.ok(!webdavLiveHtml.includes('家庭相册夜间同步'));
+
+  // Verify live WebDAV form state with empty connections list does not expose seed connections
+  const liveForm = createInitialWebdavTaskForm([]);
+  assert.equal(liveForm.connectionId, '');
+  assert.equal(liveForm.remotePath, '');
+  assert.equal(canSaveWebdavTask(liveForm), false);
+});
+
