@@ -28,7 +28,9 @@ import {
   PC_BACKUP_STEP_1_TITLE,
   pushTransientModalLayer,
   removeTransientModalLayer,
+  isExplicitDemoSearch,
   resolveInitialWorkbenchExecutionMode,
+  resolvePluginOpenRoute,
   resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupSourceStepMode,
   resolveTaskProgressPresentation,
@@ -427,3 +429,90 @@ test('Cloud Sync exception routing maps 3 failure modes to exact single primary 
   assert.equal(e3.primaryButtonLabel, '↻ 重试');
 });
 
+test('Plugin open routing matrix: host bridge x preview/demo/live priority', () => {
+  assert.equal(isExplicitDemoSearch('?demo=1'), true);
+  assert.equal(isExplicitDemoSearch('?mode=demo'), true);
+  assert.equal(isExplicitDemoSearch('?workbench=115sync&demo=true'), true);
+  assert.equal(isExplicitDemoSearch('?mode=live'), false);
+  assert.equal(isExplicitDemoSearch(''), false);
+
+  // 1. Non-preview + host bridge present + no demo query -> opens real managed plugin via host_bridge
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: '115sync',
+      entryUrl: '/plugin/u10001/115sync/',
+      isPreview: false,
+      hasHostBridge: true,
+      search: '',
+    }),
+    { target: 'host_bridge' },
+  );
+
+  // 2. Non-preview + host bridge present + explicit ?demo=1 or ?mode=demo -> opens M5c workbench in demo mode
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: '115sync',
+      entryUrl: '/plugin/u10001/115sync/',
+      isPreview: false,
+      hasHostBridge: true,
+      search: '?demo=1',
+    }),
+    { target: 'm5c_workbench', pluginId: '115sync', executionMode: 'demo' },
+  );
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: 'dockerctl',
+      entryUrl: '/plugin/u10001/dockerctl/',
+      isPreview: false,
+      hasHostBridge: true,
+      search: '?mode=demo',
+    }),
+    { target: 'm5c_workbench', pluginId: 'dockerctl', executionMode: 'demo' },
+  );
+
+  // 3. Preview mode + host bridge present -> opens M5c workbench in demo mode
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: 'webdav',
+      entryUrl: '/plugin/u10001/webdav/',
+      isPreview: true,
+      hasHostBridge: true,
+      search: '',
+    }),
+    { target: 'm5c_workbench', pluginId: 'webdav', executionMode: 'demo' },
+  );
+
+  // 4. Non-preview + no host bridge -> opens M5c workbench in live mode (or demo if ?demo=1)
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: 'qbittorrent',
+      entryUrl: '/plugin/u10001/qbittorrent/',
+      isPreview: false,
+      hasHostBridge: false,
+      search: '',
+    }),
+    { target: 'm5c_workbench', pluginId: 'qbittorrent', executionMode: 'live' },
+  );
+
+  // 5. Non-M5c plugin (e.g. devicemanager) routes to host_bridge or toast_fallback
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: 'devicemanager',
+      entryUrl: '/plugin/u10001/devicemanager/',
+      isPreview: false,
+      hasHostBridge: true,
+      search: '?demo=1',
+    }),
+    { target: 'host_bridge' },
+  );
+  assert.deepEqual(
+    resolvePluginOpenRoute({
+      pluginId: 'devicemanager',
+      entryUrl: '/plugin/u10001/devicemanager/',
+      isPreview: false,
+      hasHostBridge: false,
+      search: '',
+    }),
+    { target: 'toast_fallback' },
+  );
+});

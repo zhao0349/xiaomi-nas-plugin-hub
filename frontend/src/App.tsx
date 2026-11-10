@@ -22,7 +22,7 @@ import { SegmentedControl, type SegmentedOption } from './components/SegmentedCo
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard } from './components/PluginCard';
 import { registerGlobalDeviceManagerMount } from './DeviceManagerApp';
-import { isM5cPluginId, type ManagedM5cPluginId } from './lib/m5cWorkbenches';
+import { isM5cPluginId, resolvePluginOpenRoute, type ManagedM5cPluginId } from './lib/m5cWorkbenches';
 import { M5cWorkbenchHost } from './workbenches/M5cWorkbenchHost';
 
 registerGlobalDeviceManagerMount();
@@ -393,22 +393,24 @@ const HubStoreScreen: React.FC = () => {
 
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
-      if (!isPreview && pkg.entryUrl && typeof window.openManagedPlugin === 'function') {
+      const route = resolvePluginOpenRoute({
+        pluginId: pkg.id,
+        entryUrl: pkg.entryUrl,
+        isPreview,
+        hasHostBridge: typeof window !== 'undefined' && typeof window.openManagedPlugin === 'function',
+        search: typeof window !== 'undefined' ? window.location.search : '',
+      });
+      if (route.target === 'm5c_workbench') {
+        setActiveM5cPlugin(route.pluginId);
+        return;
+      }
+      if (route.target === 'host_bridge' && typeof window.openManagedPlugin === 'function') {
         await window.openManagedPlugin(pkg);
         return;
       }
-      if (isM5cPluginId(pkg.id)) {
-        setActiveM5cPlugin(pkg.id);
-        return;
+      if (route.target === 'toast_fallback') {
+        showToast(`正在打开 ${pkg.name}`);
       }
-      if (!pkg.entryUrl) {
-        return;
-      }
-      if (typeof window.openManagedPlugin === 'function') {
-        await window.openManagedPlugin(pkg);
-        return;
-      }
-      showToast(`正在打开 ${pkg.name}`);
     },
     [isPreview, showToast],
   );
