@@ -337,7 +337,9 @@
         - `Access-Control-Allow-Methods: POST, OPTIONS`
         - `Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`
         - `Access-Control-Allow-Private-Network: true`（响应 Chromium PNA 预检 `Access-Control-Request-Private-Network: true`）
-      - 实际 `POST /api/select-folder` 请求阶段同时校验 `Origin` 白名单、`Host` 与请求头 `X-PCBackup-Companion-Token`（不匹配返回 `401/403`），验证通过并由用户在原生目录窗口选定后返回 `{ "ok": true, "path": "<PC 本地绝对路径>", "deviceScope": "local_pc" }`；NAS 端 `pcbackup` 服务不得实现或代理 `/api/select-folder`。
+      - 实际 `POST /api/select-folder` 请求阶段同时强校验 `Origin` 白名单、`Host: 127.0.0.1:19303` 与请求头 `X-PCBackup-Companion-Token`：
+        - **正式 `POST` 响应同样必须携带 CORS 响应头（回应 F2a）**：凡 `Origin` 命中受信任白名单的正式 `POST` 响应（无论 `200 OK` 成功响应还是 Token 校验失败的 `401/403` 响应），均必须与 `OPTIONS` 预检保持一致，回显 `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>` 并设置 `Vary: Origin`，确保浏览器 CORS 引挚允许前端 `fetch()` 读取状态码（如精准识别 `401/403` 配对码错误）与 JSON 响应体 `{ "ok": true, "path": "<PC 本地绝对路径>", "deviceScope": "local_pc" }`；对未命中白名单的非法 `Origin` 则直接拒绝且不返回 `Access-Control-Allow-Origin`；
+        - NAS 端 `pcbackup` 服务不得实现或代理 `/api/select-folder`。
   - **PR #29 阶段交付定义与后续每插件独立静态资源闭包切换清单（回应补充架构审查）**：
     - **当前阶段边界**：目前 `scripts/build_catalog.py` 中仅 `devicemanager`（M5b）属于 `LOCAL_PLUGIN_IDS`（从 `adapters/devicemanager/ui/` 打包）；其余 7 款 M5c 插件（`MINAS_PLUGIN_IDS` 与 `MARKET_PLUGIN_IDS`）在后端契约完成前仍由 `scripts/build_catalog.py` 从 `upstreams.lock.json` 锁定的外部上游仓库提取原 `ui/` 与 CGI 运行时打包，并通过 `.github/workflows/ci.yml` 的离线目录构建与恢复门禁。因此 PR #29 定位为 **M5c 声明式工作台组件、纯函数状态机与共享原语（`AdaptivePicker`、`FolderBrowserModal`）前端切片**（挂载于 Hub 工作台宿主）。
     - **后续前后端合流与每插件独立包闭包验收事项**：待 M5c 后端专项完成上述各插件 API 后，依次为 7 款插件在 `vite.config.mts` 中配置独立构建入口输出至 `adapters/<id>/ui/`，将 `adapters/<id>/spec.json` 切换为本地静态闭包，更新 `test_frontend_build_gate.py` 与 `.bundle.zip` 离线安装恢复断言，并评估将 M5c 专有 CSS 从 `adapters/devicemanager/ui/styles.css` 拆分按入口按需加载。
@@ -373,5 +375,13 @@
     - 在上文 PC 桌面伴侣交接章节中完整明确了 `OPTIONS /api/select-folder` 预检响应头（`Access-Control-Allow-Origin`、`Vary`、`Access-Control-Allow-Methods: POST, OPTIONS`、`Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`、`Access-Control-Allow-Private-Network: true`）与预检免业务 Token、正式 `POST` 强校验 Token/Origin/Host 的分阶段契约。
   - **兼容性与数据迁移边界全局工程约定（对齐仓库所有者指令 `#issuecomment-6757097230`）**：
     1. **不考虑对外部上游插件的任何版本兼容或旧数据迁移**：本仓库第一方插件为独立原创重写，上游仓库仅作功能参考，与上游任何现有版本之间均不存在升降级关系，后续开发无需考虑上游旧配置、旧任务或旧断点的兼容迁移。
-    2. **首发正式 `release` / `pre-release` 前不考虑中间态兼容与迁移**：当前仓库处于私有开发阶段，未完备代码不会部署至真机自用或对外分发；在发布首个正式 `release` / `pre-release` 前无需考虑任何中间状态的数据迁移。后续发布正式版本后，也仅需维护自上一个 `release` / `pre-release` 起的兼容性与迁移流程，绝不为开发过程中的中间提交编写迁移逻辑。
+    2. **首发正式 `release` / `pre-release` 前不考虑中间态兼容与迁移（正式发布后实行单跳逐版本升级约束）**：当前仓库处于私有开发阶段，未完备代码不会部署至真机自用或对外分发；在发布首个正式 `release` / `pre-release` 前无需考虑任何中间状态的数据迁移。后续发布正式版本后，仅需维护**自紧邻的上一个正式 `release` / `pre-release` 起**的兼容性与迁移流程（更新器与发行说明将明确要求用户按正式版本逐版升级或仅允许从指定的紧邻前序版本升级，不支持跨多版本跳级），绝不为开发过程中的中间提交编写迁移逻辑。
+
+### 2026-04-12 — M5c 工作台 PR #29 第五轮复审（F2a）收口与逐版本升级策略补充
+
+- **完成内容**：
+  - **`[P2]` F2a. PC 伴侣环回接口正式 `POST` 响应（含 `2xx` 与 `401/403`）CORS `Access-Control-Allow-Origin` 回显契约补齐**：
+    - 在上文 PC 桌面伴侣交接章节中明确：不仅 `OPTIONS` 预检需要返回 `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>` 与 `Vary: Origin`，所有来自白名单 `Origin` 的正式 `POST /api/select-folder` 响应（含 `2xx` 成功及 Token 校验失败的 `401/403` 错误响应）同样必须回显匹配的 `Access-Control-Allow-Origin` 与 `Vary: Origin`，确保浏览器允许前端读取 `res.status`（区分 `401/403` 配对码拒绝与网络不可达）及响应 JSON；非白名单 `Origin` 一律不返回 ACAO 头并直接拒绝。
+  - **发布后单跳逐版本升级边界补充**：
+    - 在兼容性与数据迁移边界约定中补充明确：正式发布后仅支持从紧邻的上一个 `release` / `pre-release` 逐版本升级，更新器与文档明确约束不允许跨多个已发布版本跳级升级。
 
