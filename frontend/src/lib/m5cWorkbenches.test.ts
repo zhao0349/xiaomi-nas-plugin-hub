@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
+import { M5C_WORKBENCH_TABS } from '../workbenches/M5cWorkbenchHost.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -787,6 +788,17 @@ test('index.css defines all M5c workbench interactive class selectors and valid 
     '--shadow-glass-card',
   ]) {
     assert.ok(!indexCss.includes(undefinedVar), `Expected index.css not to reference ${undefinedVar}`);
+  }
+});
+
+test('M5C_WORKBENCH_TABS managed ports match adapters/<id>/spec.json 1:1', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const adaptersRoot = path.resolve(currentDir, '../../../adapters');
+
+  for (const tab of M5C_WORKBENCH_TABS) {
+    const specPath = path.join(adaptersRoot, tab.id, 'spec.json');
+    const spec = JSON.parse(fs.readFileSync(specPath, 'utf8')) as { id: string; port: number };
+    assert.equal(tab.port, spec.port, `Port mismatch for ${tab.id}: expected ${spec.port}, got ${tab.port}`);
   }
 });
 
