@@ -136,7 +136,8 @@ textarea {
   -webkit-appearance: none;
 }
 
-.tabular-nums {
+.tabular-nums,
+.hg-tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
@@ -363,7 +364,8 @@ textarea {
  * Category I Segmented Control (§2.2)
  * ============================================================================ */
 
-.hg-segmented {
+.hg-segmented,
+.hg-segmented-group {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -376,7 +378,8 @@ textarea {
   max-width: 100%;
 }
 
-.hg-segmented-item {
+.hg-segmented-item,
+.hg-segmented-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -394,16 +397,21 @@ textarea {
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, color 150ms ease;
 }
 
-.hg-segmented-item:hover {
+.hg-segmented-item:hover,
+.hg-segmented-btn:hover {
   color: var(--text-primary);
 }
 
-.hg-segmented-item:focus-visible {
+.hg-segmented-item:focus-visible,
+.hg-segmented-btn:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
 }
 
-.hg-segmented-item.is-selected {
+.hg-segmented-item.is-selected,
+.hg-segmented-item.is-active,
+.hg-segmented-btn.is-selected,
+.hg-segmented-btn.is-active {
   background: var(--surface-glass-2);
   color: var(--text-primary);
   font-weight: 600;
@@ -779,14 +787,23 @@ textarea {
   border-color: rgba(220, 38, 38, 0.32);
 }
 
-.hg-btn-danger-solid {
+.hg-btn-sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  border-radius: 8px;
+}
+
+.hg-btn-danger-solid,
+.hg-btn-danger {
   background: #DC2626;
   color: #FFFFFF;
   border-color: rgba(255, 255, 255, 0.18);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 12px rgba(220, 38, 38, 0.26);
 }
 
-.hg-btn-danger-solid:hover:not(:disabled) {
+.hg-btn-danger-solid:hover:not(:disabled),
+.hg-btn-danger:hover:not(:disabled) {
   background: #B91C1C;
 }
 
@@ -870,6 +887,13 @@ textarea {
   height: 34px;
   padding: 0;
   border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
 }
 
 .hg-modal-body {
@@ -900,6 +924,16 @@ textarea {
   border: 1px solid var(--border-hairline);
   font-size: 13px;
   color: var(--text-secondary);
+}
+
+.hg-modal-danger-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--status-danger-bg);
+  border: 1px solid rgba(220, 38, 38, 0.32);
+  font-size: 13px;
+  color: var(--status-danger-text);
 }
 
 /* ============================================================================
@@ -2485,6 +2519,68 @@ textarea {
   box-shadow: var(--focus-ring);
 }
 
+.hg-checkbox-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hg-checkbox-row:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.hg-checkbox-box {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border-hairline);
+  background: var(--surface-glass-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 700;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.hg-checkbox-box.is-checked {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+
+.hg-checkbox-label {
+  flex: 1 1 auto;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.hg-completed-path-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
 /* M5c Workbench Shared Layout & Cards */
 .hg-workbench-stack {
   display: flex;
@@ -2572,14 +2668,24 @@ textarea {
   text-align: center;
 }
 
-.hg-Stepper-control {
+.hg-Stepper-control,
+.hg-stepper-box {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 6px;
+  padding: 4px 8px;
   border-radius: 10px;
   background: var(--surface-recessed);
   border: 1px solid var(--border-hairline);
+}
+
+.hg-stepper-val {
+  min-width: 72px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
 }
 
 .hg-stepper-btn {
@@ -2603,7 +2709,8 @@ textarea {
 }
 
 @media (max-width: 640px) {
-  .hg-check-box {
+  .hg-check-box,
+  .hg-checkbox-box {
     width: 22px;
     height: 22px;
     border-radius: 6px;
@@ -2634,8 +2741,8 @@ html {
   margin-bottom: 18px;
   border-radius: 16px;
   background: var(--surface-glass-1);
-  border: 1px solid var(--border-glass-outer);
-  box-shadow: inset 0 1px 0 0 var(--border-glass-highlight), var(--shadow-glass-card);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 0 var(--border-specular), var(--shadow-card);
   scroll-margin-top: 128px;
 }
 

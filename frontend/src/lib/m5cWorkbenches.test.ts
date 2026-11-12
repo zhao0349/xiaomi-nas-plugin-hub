@@ -4,6 +4,9 @@ import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
@@ -751,5 +754,39 @@ test('DownloadWorkbench and WebdavWorkbench SSR component render: live mode hide
   assert.equal(liveForm.connectionId, '');
   assert.equal(liveForm.remotePath, '');
   assert.equal(canSaveWebdavTask(liveForm), false);
+});
+
+test('index.css defines all M5c workbench interactive class selectors and valid HyperGlass CSS tokens', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const indexCss = fs.readFileSync(path.resolve(currentDir, '../index.css'), 'utf8');
+
+  for (const requiredSelector of [
+    '.hg-btn-danger',
+    '.hg-btn-sm',
+    '.hg-modal-danger-box',
+    '.hg-segmented-group',
+    '.hg-segmented-btn',
+    '.hg-segmented-item.is-active',
+    '.hg-segmented-btn.is-active',
+    '.hg-checkbox-row',
+    '.hg-checkbox-box',
+    '.hg-checkbox-box.is-checked',
+    '.hg-checkbox-label',
+    '.hg-completed-path-list',
+    '.hg-stepper-box',
+    '.hg-stepper-val',
+    '.hg-tabular-nums',
+    '.hg-modal-close-btn',
+  ]) {
+    assert.ok(indexCss.includes(requiredSelector), `Expected index.css to include ${requiredSelector}`);
+  }
+
+  for (const undefinedVar of [
+    '--border-glass-outer',
+    '--border-glass-highlight',
+    '--shadow-glass-card',
+  ]) {
+    assert.ok(!indexCss.includes(undefinedVar), `Expected index.css not to reference ${undefinedVar}`);
+  }
 });
 
