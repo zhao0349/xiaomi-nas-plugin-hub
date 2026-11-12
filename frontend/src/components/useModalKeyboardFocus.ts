@@ -42,25 +42,36 @@ export function useModalKeyboardFocus({
     if (typeof window === 'undefined' || typeof document === 'undefined') {
       return;
     }
-    const targetById = triggerElementId ? document.getElementById(triggerElementId) : null;
+    const rootNode = dialogRef.current?.getRootNode?.() as
+      | (Document & { getElementById?: (id: string) => HTMLElement | null })
+      | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+      | undefined;
+    const targetById = triggerElementId
+      ? (rootNode?.getElementById?.(triggerElementId) ?? document.getElementById(triggerElementId))
+      : null;
     const targetEl = targetById ?? triggerRef?.current ?? previousActiveElementRef.current;
     if (!targetEl || typeof targetEl.focus !== 'function') {
       return;
     }
     targetEl.focus();
     window.requestAnimationFrame(() => {
-      if (document.body.contains(targetEl)) {
+      if (targetEl.isConnected) {
         targetEl.focus();
       }
     });
-  }, [triggerElementId, triggerRef]);
+  }, [dialogRef, triggerElementId, triggerRef]);
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined' || typeof document === 'undefined') {
       return;
     }
 
-    previousActiveElementRef.current = document.activeElement as HTMLElement | null;
+    const initialRoot = dialogRef.current?.getRootNode?.() as
+      | (Document | ShadowRoot)
+      | undefined;
+    previousActiveElementRef.current =
+      ((initialRoot && 'activeElement' in initialRoot ? initialRoot.activeElement : null) ??
+        document.activeElement) as HTMLElement | null;
     activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
 
     // Move focus into the newly opened modal/sheet on initial open
@@ -108,7 +119,12 @@ export function useModalKeyboardFocus({
           event.preventDefault();
           return;
         }
-        const activeEl = document.activeElement as HTMLElement | null;
+        const currentRoot = dialogRef.current.getRootNode?.() as
+          | (Document | ShadowRoot)
+          | undefined;
+        const activeEl =
+          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+            document.activeElement) as HTMLElement | null;
         const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
         const nextIndex = cycleFocusIndex(currentIndex, focusables.length, event.shiftKey);
         if (nextIndex >= 0) {

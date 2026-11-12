@@ -561,14 +561,16 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     </button>
                   );
                 })}
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
-                  onClick={() => setState((prev) => ({ ...prev, qrExpired: true }))}
-                  data-testid="cloudsync-expire-qr-btn"
-                >
-                  模拟二维码过期
-                </button>
+                {executionMode === 'demo' ? (
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    onClick={() => setState((prev) => ({ ...prev, qrExpired: true }))}
+                    data-testid="cloudsync-expire-qr-btn"
+                  >
+                    模拟二维码过期
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>

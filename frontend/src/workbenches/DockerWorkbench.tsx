@@ -156,7 +156,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const logsDialogRef = useRef<HTMLDivElement | null>(null);
   const composeDialogRef = useRef<HTMLDivElement | null>(null);
 
-  useModalKeyboardFocus({
+  const { restoreTriggerFocus: restoreLogsTriggerFocus } = useModalKeyboardFocus({
     layerId: 'docker-logs-modal',
     isOpen: logContainer !== null,
     dialogRef: logsDialogRef,
@@ -164,13 +164,23 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     onCancel: () => setLogContainer(null),
   });
 
-  useModalKeyboardFocus({
+  const { restoreTriggerFocus: restoreComposeTriggerFocus } = useModalKeyboardFocus({
     layerId: 'docker-compose-modal',
     isOpen: composeModalOpen,
     dialogRef: composeDialogRef,
     triggerElementId: 'docker-open-compose-modal-btn',
     onCancel: () => setComposeModalOpen(false),
   });
+
+  const handleCloseLogsModal = () => {
+    setLogContainer(null);
+    restoreLogsTriggerFocus();
+  };
+
+  const handleCloseComposeModal = () => {
+    setComposeModalOpen(false);
+    restoreComposeTriggerFocus();
+  };
 
   useEffect(() => {
     setContainers(
@@ -714,7 +724,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
-              setLogContainer(null);
+              handleCloseLogsModal();
             }
           }}
           data-testid="docker-logs-modal"
@@ -736,7 +746,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 type="button"
                 className="hg-modal-close"
                 aria-label="关闭日志弹窗"
-                onClick={() => setLogContainer(null)}
+                onClick={handleCloseLogsModal}
               >
                 <HyperGlassIcon name="close" size={16} />
               </button>
@@ -750,7 +760,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </pre>
             </div>
             <div className="hg-modal-footer">
-              <button type="button" className="hg-btn" onClick={() => setLogContainer(null)}>
+              <button type="button" className="hg-btn" onClick={handleCloseLogsModal}>
                 关闭
               </button>
             </div>
@@ -765,7 +775,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
-              setComposeModalOpen(false);
+              handleCloseComposeModal();
             }
           }}
           data-testid="docker-compose-modal"
@@ -787,7 +797,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 type="button"
                 className="hg-modal-close"
                 aria-label="关闭 Compose 弹窗"
-                onClick={() => setComposeModalOpen(false)}
+                onClick={handleCloseComposeModal}
               >
                 <HyperGlassIcon name="close" size={16} />
               </button>
@@ -804,7 +814,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn"
-                onClick={() => setComposeModalOpen(false)}
+                onClick={handleCloseComposeModal}
               >
                 取消
               </button>
