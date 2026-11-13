@@ -23,6 +23,13 @@ SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
 
+DEFAULT_MAX_BODY_BYTES = 65536
+ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
+    ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
+    ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
+    ('dockerctl', '/api/compose'): 128 * 1024,
+}
+
 # Only `devicemanager` currently ships a packaged systemd runtime bound to its dedicated Unix socket;
 # the 7 M5c plugins activate their pre-allocated isolated socket bridge only once their installed
 # package manifest sets `"firstPartySocketBridge": true` (see docs/HANDOFF.md staged packaging).
@@ -154,6 +161,7 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     socket_path = SOCKET
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
     cookie_name = 'xiaomi_plugin_hub_session'
+    app_id: str | None = None
     if subpath.startswith('/apps/'):
         child = re.fullmatch(r'/apps/([a-z0-9-]+)(/.*)?', subpath)
         if not child or child[1] not in MANAGED_APP_BRIDGES:
@@ -182,7 +190,8 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
     length = int(env.get('CONTENT_LENGTH') or 0)
-    if length < 0 or length > 65536:
+    max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else DEFAULT_MAX_BODY_BYTES
+    if length < 0 or length > max_body:
         return 413, [], b'Request too large'
     headers = {'X-Xiaomi-Authenticated-User': account}
     cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))

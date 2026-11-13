@@ -175,6 +175,50 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(body_active, b'{"ok":true}')
             self.assertEqual(connection.call_args.kwargs['socket_path'], '/run/xiaomi-pcbackup/http.sock')
 
+    def test_route_aware_post_body_limits_allow_pcbackup_chunks_while_capping_other_routes(self):
+        import base64
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            (state_dir / 'pcbackup.json').write_text(json.dumps({
+                'managed': True,
+                'userId': 'u10001',
+                'manifest': {'id': 'pcbackup', 'firstPartySocketBridge': True},
+            }))
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.getheaders.return_value = [('Content-Type', 'application/json')]
+            response.read.return_value = b'{"ok":true}'
+
+            # 1. Base64-encoded 64 KiB raw chunk (> 87 KB JSON body) succeeds on `/apps/pcbackup/api/jobs/chunk`
+            chunk_payload = json.dumps({
+                'jobId': 'job-1',
+                'sessionId': 'sess-1',
+                'relPath': 'photo.raw',
+                'offset': 0,
+                'dataBase64': base64.b64encode(b'X' * 65536).decode('ascii'),
+            }).encode('utf-8')
+            self.assertGreater(len(chunk_payload), 65536)
+            status_chunk, _, _ = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/apps/pcbackup/api/jobs/chunk',
+                'REQUEST_METHOD': 'POST',
+                'CONTENT_LENGTH': str(len(chunk_payload)),
+                'CONTENT_TYPE': 'application/json',
+            }, io.BytesIO(chunk_payload), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status_chunk, 200)
+
+            # 2. Other routes keep the strict 65,536-byte ceiling (returning 413 before opening socket)
+            connection.reset_mock()
+            status_other, _, _ = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/apps/pcbackup/api/jobs',
+                'REQUEST_METHOD': 'POST',
+                'CONTENT_LENGTH': str(len(chunk_payload)),
+                'CONTENT_TYPE': 'application/json',
+            }, io.BytesIO(chunk_payload), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status_other, 413)
+            connection.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
