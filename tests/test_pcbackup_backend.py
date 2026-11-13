@@ -8,11 +8,13 @@ import http.client
 import json
 import tempfile
 import threading
+import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+from hub.security import SecurityBoundaryError
 from hub.services.pcbackup_companion import PcBackupCompanionServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 
@@ -364,6 +366,89 @@ class PcBackupBackendTest(unittest.TestCase):
         finally:
             comp.shutdown()
             comp.server_close()
+
+    def test_streaming_commit_uses_bounded_memory_without_loading_batch_into_ram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            backend = PcBackupBackend(
+                state_dir=root / "stream-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="Render-PC",
+                source_path=r"E:\LargeAssets",
+                nas_target_path="/MiShare/LargeBackup",
+                schedule="manual",
+            )
+            job_id = job["id"]
+
+            # Prepare 3 files totaling ~6 MiB + 1 zero-byte marker file
+            unit_chunk = b"0123456789abcdef" * 4096  # 64 KiB
+            per_file_chunks = 32  # 2 MiB per file -> 6 MiB total across 3 files
+            per_file_size = len(unit_chunk) * per_file_chunks
+            h = hashlib.sha256()
+            for _ in range(per_file_chunks):
+                h.update(unit_chunk)
+            expected_sha = h.hexdigest()
+
+            manifest = [
+                {"relPath": f"assets/pack-{i}.bin", "size": per_file_size, "sha256": expected_sha}
+                for i in range(3)
+            ] + [
+                {"relPath": "assets/empty.marker", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+            ]
+            plan = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            sess_id = plan["sessionId"]
+
+            for i in range(3):
+                rel = f"assets/pack-{i}.bin"
+                for c_idx in range(per_file_chunks):
+                    backend.upload_chunk(
+                        job_id=job_id,
+                        session_id=sess_id,
+                        rel_path=rel,
+                        offset=c_idx * len(unit_chunk),
+                        chunk_bytes=unit_chunk,
+                    )
+
+            # Measure Python heap peak during `commit_incremental_sync` -> must stay bounded (<< 6 MiB batch size!)
+            tracemalloc.start()
+            try:
+                res = backend.commit_incremental_sync(job_id=job_id, session_id=sess_id)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            self.assertTrue(res["job"]["serverConfirmedCompleted"])
+            # Previously allocated >= 6 MiB (12+ MiB with copies); bounded 64 KiB streaming stays well under 1 MiB!
+            self.assertLess(peak_bytes, 1024 * 1024, f"Streaming commit allocated too much RAM: {peak_bytes} B")
+
+            target_dir = pool_mount / "u10001" / "MiShare" / "LargeBackup" / "assets"
+            for i in range(3):
+                self.assertEqual((target_dir / f"pack-{i}.bin").stat().st_size, per_file_size)
+            self.assertEqual((target_dir / "empty.marker").stat().st_size, 0)
+
+            # Also verify corrupted .part checksum fails BEFORE modifying any NAS target file
+            bad_plan = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[
+                    {"relPath": "assets/pack-0.bin", "size": 16, "sha256": "a" * 64},
+                ],
+            )
+            backend.upload_chunk(
+                job_id=job_id,
+                session_id=bad_plan["sessionId"],
+                rel_path="assets/pack-0.bin",
+                offset=0,
+                chunk_bytes=b"corrupted-16byte",
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_csum:
+                backend.commit_incremental_sync(job_id=job_id, session_id=bad_plan["sessionId"])
+            self.assertEqual(ctx_csum.exception.code, "CHECKSUM_MISMATCH")
+            # Original 2 MiB file on NAS remains completely intact!
+            self.assertEqual((target_dir / "pack-0.bin").stat().st_size, per_file_size)
 
 
 if __name__ == "__main__":

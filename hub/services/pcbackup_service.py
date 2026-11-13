@@ -86,6 +86,7 @@ class PcBackupBackend:
     """Zero-trust incremental backup engine running on the Xiaomi NAS."""
 
     MAX_CHUNK_BYTES = 8 * 1024 * 1024
+    STREAM_BUFFER_BYTES = 65536
 
     def __init__(
         self,
@@ -396,6 +397,121 @@ class PcBackupBackend:
         resolved_parent.relative_to(root_dir.resolve())
         return leaf
 
+    @classmethod
+    def _stream_verify_part_file(cls, part_file: Path, expected_size: int) -> str:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_BINARY"):
+            flags |= getattr(os, "O_BINARY")
+        if part_file.is_symlink() or not part_file.exists():
+            raise SecurityBoundaryError(
+                "INCOMPLETE_UPLOAD",
+                "分片暂存文件缺失或存在非法符号链接",
+                int(HTTPStatus.CONFLICT),
+            )
+        fd = os.open(part_file, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise SecurityBoundaryError("NON_REGULAR_STAGING_FILE", "分片暂存目标不是常规文件")
+            if int(fst.st_size) != expected_size:
+                raise SecurityBoundaryError(
+                    "INCOMPLETE_UPLOAD",
+                    f"分片暂存文件大小 ({fst.st_size} B) 与预期 ({expected_size} B) 不一致",
+                    int(HTTPStatus.CONFLICT),
+                )
+            hasher = hashlib.sha256()
+            remaining = expected_size
+            while remaining > 0:
+                chunk = os.read(fd, min(cls.STREAM_BUFFER_BYTES, remaining))
+                if not chunk:
+                    raise SecurityBoundaryError(
+                        "INCOMPLETE_UPLOAD",
+                        "分片暂存文件读取提前结束",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                hasher.update(chunk)
+                remaining -= len(chunk)
+            return hasher.hexdigest()
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _stream_atomic_replace(
+        cls,
+        part_file: Path | None,
+        dest_file: Path,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None:
+        tmp_dest = dest_file.parent / f".{dest_file.name}.tmp.{secrets.token_hex(8)}"
+        wflags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        rflags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_BINARY"):
+            wflags |= getattr(os, "O_BINARY")
+            rflags |= getattr(os, "O_BINARY")
+
+        wfd = os.open(tmp_dest, wflags, 0o644)
+        try:
+            hasher = hashlib.sha256()
+            copied = 0
+            if part_file is not None and expected_size > 0:
+                rfd = os.open(part_file, rflags)
+                try:
+                    fst = os.fstat(rfd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise SecurityBoundaryError("NON_REGULAR_STAGING_FILE", "分片暂存目标不是常规文件")
+                    while True:
+                        buf = os.read(rfd, cls.STREAM_BUFFER_BYTES)
+                        if not buf:
+                            break
+                        hasher.update(buf)
+                        view = memoryview(buf)
+                        written = 0
+                        while written < len(view):
+                            n = os.write(wfd, view[written:])
+                            if n <= 0:
+                                raise OSError("short stream write")
+                            written += n
+                        copied += len(buf)
+                finally:
+                    os.close(rfd)
+            if copied != expected_size or hasher.hexdigest() != expected_sha256:
+                raise SecurityBoundaryError(
+                    "CHECKSUM_MISMATCH",
+                    "落盘阶段流式完整性复核未通过",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            os.fsync(wfd)
+        except Exception:
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+            tmp_dest.unlink(missing_ok=True)
+            raise
+        os.close(wfd)
+        try:
+            if dest_file.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+            os.replace(tmp_dest, dest_file)
+        except Exception:
+            tmp_dest.unlink(missing_ok=True)
+            raise
+
     def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
         with self._lock:
             sess = (self._state.get("sessions") or {}).get(session_id)
@@ -410,36 +526,38 @@ class PcBackupBackend:
             host_target_root.mkdir(parents=True, exist_ok=True)
             staging_dir = Path(sess["stagingDir"])
 
-            # 1. Verify completeness & SHA-256 of every uploaded file before mutating NAS target
-            staged_files: list[tuple[str, bytes]] = []
+            # 1. Stream-verify completeness & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
+            staged_plan: list[tuple[str, Path | None, int, str]] = []
             for rel in sess["uploadPaths"]:
                 expected = sess["targetManifest"][rel]
                 expected_size = int(expected["size"])
+                expected_sha = str(expected["sha256"])
                 if int(sess["uploadedOffsets"].get(rel, -1)) != expected_size:
                     raise SecurityBoundaryError(
                         "INCOMPLETE_UPLOAD",
                         f"文件 {rel} 尚未传输完毕，无法确认完成",
                         int(HTTPStatus.CONFLICT),
                     )
+                self._verify_safe_subpath(host_target_root, rel)
                 if expected_size == 0:
-                    data = b""
+                    part_file: Path | None = None
+                    actual_sha = hashlib.sha256(b"").hexdigest()
                 else:
                     part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
                     part_file = staging_dir / f"{part_key}.part"
-                    data = read_regular_file_bytes(part_file, max_bytes=max(1, expected_size))
-                actual_sha = hashlib.sha256(data).hexdigest()
-                if actual_sha != expected["sha256"]:
+                    actual_sha = self._stream_verify_part_file(part_file, expected_size)
+                if actual_sha != expected_sha:
                     raise SecurityBoundaryError(
                         "CHECKSUM_MISMATCH",
                         f"文件 {rel} 的 SHA-256 完整性校验未通过",
                         int(HTTPStatus.BAD_REQUEST),
                     )
-                staged_files.append((rel, data))
+                staged_plan.append((rel, part_file, expected_size, expected_sha))
 
-            # 2. Atomically write verified added/modified files into the NAS target directory
-            for rel, data in staged_files:
+            # 2. Stream-copy verified `.part` files into sibling atomic temp files and replace into NAS target
+            for rel, part_file, expected_size, expected_sha in staged_plan:
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
-                atomic_write_private_bytes(dest_file, data, mode=0o644)
+                self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
                 # If a previous `.del` tombstone existed for a re-added file, remove the stale tombstone
                 stale_del = dest_file.with_name(dest_file.name + ".del")
                 if stale_del.is_file() and not stale_del.is_symlink():
