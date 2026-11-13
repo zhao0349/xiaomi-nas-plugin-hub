@@ -139,6 +139,42 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(body, b'')
             connection.assert_not_called()
 
+    def test_staged_plugins_require_first_party_socket_bridge_manifest_flag_before_routing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            # Currently packaged upstream/staged `pcbackup` bundle without `firstPartySocketBridge: true` MUST return 404
+            # rather than connecting to an unstarted `/run/xiaomi-pcbackup/http.sock`!
+            (state_dir / 'pcbackup.json').write_text(json.dumps({
+                'managed': True, 'userId': 'u10001', 'manifest': {'id': 'pcbackup'},
+            }))
+            status_legacy, _, _ = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/apps/pcbackup/api/status',
+                'REQUEST_METHOD': 'GET',
+            }, io.BytesIO(), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status_legacy, 404)
+            connection.assert_not_called()
+
+            # Once packaged with `"firstPartySocketBridge": true`, isolated socket routing activates cleanly
+            (state_dir / 'pcbackup.json').write_text(json.dumps({
+                'managed': True,
+                'userId': 'u10001',
+                'manifest': {'id': 'pcbackup', 'firstPartySocketBridge': True},
+            }))
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.getheaders.return_value = [('Content-Type', 'application/json')]
+            response.read.return_value = b'{"ok":true}'
+            status_active, _, body_active = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/apps/pcbackup/api/status',
+                'REQUEST_METHOD': 'GET',
+                'HTTP_X_PCBACKUP_SESSION': 'pcb-tok',
+            }, io.BytesIO(), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status_active, 200)
+            self.assertEqual(body_active, b'{"ok":true}')
+            self.assertEqual(connection.call_args.kwargs['socket_path'], '/run/xiaomi-pcbackup/http.sock')
+
 
 if __name__ == '__main__':
     unittest.main()

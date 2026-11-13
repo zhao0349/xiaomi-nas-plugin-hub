@@ -23,6 +23,11 @@ SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
 
+# Only `devicemanager` currently ships a packaged systemd runtime bound to its dedicated Unix socket;
+# the 7 M5c plugins activate their pre-allocated isolated socket bridge only once their installed
+# package manifest sets `"firstPartySocketBridge": true` (see docs/HANDOFF.md staged packaging).
+DEFAULT_ACTIVE_SOCKET_BRIDGES: frozenset[str] = frozenset({'devicemanager'})
+
 MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
     'devicemanager': (
         'devicemanager',
@@ -159,8 +164,11 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
         if not state_file.is_file():
             return 404, [], b'Plugin is not installed'
         state = json.loads(state_file.read_text(encoding='utf-8'))
-        if not state.get('managed') or state.get('userId') != owner or state.get('manifest', {}).get('id') != app_id:
+        manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
+        if not state.get('managed') or state.get('userId') != owner or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
+        if app_id not in DEFAULT_ACTIVE_SOCKET_BRIDGES and manifest.get('firstPartySocketBridge') is not True:
+            return 404, [], b'Plugin native socket bridge is not active'
         public_prefix += f'/apps/{app_id}'
         backend_prefix = f'/plugin/{owner}/{ui_key}'
         subpath = child[2] or '/'

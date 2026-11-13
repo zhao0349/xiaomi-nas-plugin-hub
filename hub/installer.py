@@ -1426,8 +1426,21 @@ class HubInstaller:
             ui_key = str(pkg.get("uiKey") or pkg_id)
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
-            if self.community_only and pkg_id == 'devicemanager':
-                pkg['entryUrl'] = f'/plugin/{self.uid_num}/pluginhub/apps/devicemanager/index.html#/'
+            if self.community_only:
+                bridge_active = pkg_id == "devicemanager"
+                if not bridge_active:
+                    st_file = self.state_dir / f"{pkg_id}.json"
+                    if st_file.is_file():
+                        try:
+                            st_doc = json.loads(st_file.read_text(encoding="utf-8"))
+                            bridge_active = bool(
+                                isinstance(st_doc.get("manifest"), dict)
+                                and st_doc["manifest"].get("firstPartySocketBridge") is True
+                            )
+                        except (OSError, json.JSONDecodeError):
+                            bridge_active = False
+                if bridge_active:
+                    pkg["entryUrl"] = f"/plugin/{self.uid_num}/pluginhub/apps/{pkg_id}/index.html#/"
 
             item_inv = inv.get(pkg_id)
             if not item_inv:

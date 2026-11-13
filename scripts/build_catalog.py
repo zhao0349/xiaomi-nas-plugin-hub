@@ -130,6 +130,8 @@ def build_plugin_bundle(
         }
         if spec.get("requirements"):
             manifest["requirements"] = spec["requirements"]
+        if "firstPartySocketBridge" in spec:
+            manifest["firstPartySocketBridge"] = bool(spec["firstPartySocketBridge"])
         validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",

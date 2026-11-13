@@ -40,7 +40,7 @@ REQUIRED_MANIFEST_KEYS = {
     "healthPath",
     "registry",
 }
-OPTIONAL_MANIFEST_KEYS = {"requirements"}
+OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge"}
 
 
 def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]]:
@@ -126,6 +126,8 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     if "requirements" in data:
         if not isinstance(data["requirements"], str) or not REQUIREMENTS_RE.fullmatch(data["requirements"]):
             raise SignatureError("Invalid manifest requirements path")
+    if "firstPartySocketBridge" in data and type(data["firstPartySocketBridge"]) is not bool:
+        raise SignatureError("Invalid manifest firstPartySocketBridge flag")
     if not isinstance(data["registry"], dict):
         raise SignatureError("Invalid manifest registry object")
     return data
