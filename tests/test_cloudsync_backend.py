@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -70,6 +72,7 @@ class StubCloudGateway:
         resume_offset_bytes: int,
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None = None,
     ) -> dict[str, Any]:
         # Hold in-flight until cancelled/logged out in isolation stub tests
         for _ in range(25):
@@ -470,18 +473,27 @@ class CloudSyncBackendTest(unittest.TestCase):
                 api_srv.shutdown()
                 api_srv.server_close()
 
-    def test_real_resumable_transfer_worker_and_periodic_scheduler_with_http_gateway(self) -> None:
+    def test_real_115_open_protocol_resumable_upload_download_and_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            uploaded_chunks: dict[tuple[str, str], bytearray] = {}
-            committed_uploads: list[dict[str, Any]] = []
-            download_payload = b"A" * 65536 + b"B" * 40000  # 105,536 bytes (2 chunks)
-            download_sha = hashlib.sha256(download_payload).hexdigest()
-            range_headers_seen: list[str] = []
+            pkce_challenges: dict[str, str] = {}
+            folders_by_path: dict[str, str] = {"/": "0", "/CloudBackup/Docs": "cid-docs-1"}
+            folder_seq = [100]
+            oss_parts: dict[tuple[str, int], bytes] = {}
+            oss_completed_objects: dict[str, bytes] = {}
+            oss_part_put_history: list[tuple[str, int]] = []
+            sign_challenged_files: set[str] = set()
+            fail_upload_part2_once = [True]
+            fail_oss_callback_with_200_error = [False]
             fail_download_after_first_chunk = [True]
+            range_headers_seen: list[str] = []
 
-            class FakeCloudApiHandler(BaseHTTPRequestHandler):
+            download_payload = b"A" * 65536 + b"B" * 40000  # 105,536 B
+            download_sha1 = hashlib.sha1(download_payload).hexdigest().upper()
+            server_addr_holder: list[str] = []
+
+            class Fake115OpenHandler(BaseHTTPRequestHandler):
                 def log_message(self, fmt: str, *args: Any) -> None:
                     return
 
@@ -497,111 +509,340 @@ class CloudSyncBackendTest(unittest.TestCase):
                     parsed = urllib.parse.urlsplit(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
                     if parsed.path == "/open/user/info":
-                        self._send_json_bytes(
-                            200,
-                            {"state": True, "code": 0, "message": "", "data": {"user_id": "115-real-owner"}},
-                        )
-                        return
-                    if parsed.path == "/open/ufile/files":
+                        if self.headers.get("Authorization") != "Bearer real-115-token-xyz":
+                            self._send_json_bytes(401, {"state": False, "code": 40140125, "message": "bad token"})
+                            return
                         self._send_json_bytes(
                             200,
                             {
                                 "state": True,
                                 "code": 0,
-                                "count": 1,
-                                "data": [
-                                    {
-                                        "name": "remote-archive.bin",
-                                        "size": len(download_payload),
-                                        "sha256": download_sha,
-                                    }
-                                ],
+                                "message": "",
+                                "data": {
+                                    "user_id": "115-real-owner",
+                                    "user_name": "实机验证账号",
+                                    "rt_space_info": {
+                                        "all_use": {"size": 1024, "size_format": "1.0 KB"},
+                                        "all_total": {"size": 1099511627776, "size_format": "1.0 TB"},
+                                    },
+                                },
                             },
                         )
                         return
-                    if parsed.path == "/open/ufile/download":
+                    if parsed.path == "/open/upload/get_token":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "message": "",
+                                "data": {
+                                    "endpoint": server_addr_holder[0],
+                                    "AccessKeyId": "STS.testAk115",
+                                    "AccessKeySecret": "testSkSecret115",
+                                    "SecurityToken": "sts-tok-115",
+                                    "expiration": "2026-12-31T00:00:00Z",
+                                },
+                            },
+                        )
+                        return
+                    if parsed.path == "/open/ufile/files":
+                        cid = (qs.get("cid") or [""])[0]
+                        if cid == "cid-docs-1":
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "state": True,
+                                    "code": 0,
+                                    "count": 1,
+                                    "data": [
+                                        {
+                                            "fid": "fid-doc-bin-1",
+                                            "fc": "1",
+                                            "fn": "remote-archive.bin",
+                                            "fs": len(download_payload),
+                                            "pc": "pick-doc-bin-1",
+                                            "sha1": download_sha1,
+                                            "fta": "1",
+                                        }
+                                    ],
+                                },
+                            )
+                            return
+                        self._send_json_bytes(200, {"state": True, "code": 0, "count": 0, "data": []})
+                        return
+                    if parsed.path == "/cdn/115/fid-doc-bin-1":
+                        # 115 CDN requires matching User-Agent from `ufile/downurl`
+                        if not self.headers.get("User-Agent"):
+                            self._send_json_bytes(403, {"error": "ua_mismatch"})
+                            return
                         rng = self.headers.get("Range", "")
                         range_headers_seen.append(rng)
                         if rng.startswith("bytes="):
                             start_idx = int(rng.split("=", 1)[1].split("-", 1)[0])
                             slice_bytes = download_payload[start_idx:]
                             self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
                             self.send_header("Content-Length", str(len(slice_bytes)))
                             self.end_headers()
                             self.wfile.write(slice_bytes)
                             return
                         if fail_download_after_first_chunk[0]:
-                            # Send only first 64 KiB chunk on a 200 response with incomplete length so verify catches partial download!
                             first_chunk = download_payload[:65536]
                             self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
                             self.send_header("Content-Length", str(len(first_chunk)))
                             self.end_headers()
                             self.wfile.write(first_chunk)
                             return
                         self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
                         self.send_header("Content-Length", str(len(download_payload)))
                         self.end_headers()
                         self.wfile.write(download_payload)
                         return
-                    self._send_json_bytes(404, {"error": "not_found"})
+                    self._send_json_bytes(404, {"state": False, "code": 404, "message": "not_found"})
 
                 def do_PUT(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
                     length = int(self.headers.get("Content-Length", "0"))
                     chunk = self.rfile.read(length)
-                    cpath = urllib.parse.unquote(self.headers.get("X-Cloud-Path", ""))
-                    rel = urllib.parse.unquote(self.headers.get("X-File-Relpath", ""))
-                    crange = self.headers.get("Content-Range", "")
-                    start_pos = int(crange.split(" ", 1)[1].split("-", 1)[0])
-                    buf = uploaded_chunks.setdefault((cpath, rel), bytearray())
-                    if len(buf) < start_pos:
-                        buf.extend(b"\x00" * (start_pos - len(buf)))
-                    buf[start_pos : start_pos + len(chunk)] = chunk
-                    self._send_json_bytes(200, {"state": True, "code": 0, "data": {"accepted": len(chunk)}})
+                    # Verify OSS V1 signature header + STS token header
+                    auth_hdr = self.headers.get("Authorization", "")
+                    if not auth_hdr.startswith("OSS STS.testAk115:") or self.headers.get("x-oss-security-token") != "sts-tok-115":
+                        self._send_json_bytes(403, {"error": "oss_signature_denied"})
+                        return
+                    part_num = int((qs.get("partNumber") or ["1"])[0])
+                    upload_id = (qs.get("uploadId") or [""])[0]
+                    if part_num == 2 and fail_upload_part2_once[0]:
+                        fail_upload_part2_once[0] = False
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    oss_parts[(upload_id, part_num)] = chunk
+                    oss_part_put_history.append((upload_id, part_num))
+                    etag = f'"{hashlib.md5(chunk).hexdigest()}"'
+                    self.send_response(200)
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
 
                 def do_POST(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
                     length = int(self.headers.get("Content-Length", "0"))
-                    raw = self.rfile.read(length).decode("utf-8")
-                    if self.path == "/open/authDeviceCode":
+                    raw_bytes = self.rfile.read(length)
+                    raw = raw_bytes.decode("utf-8", errors="replace")
+                    form = {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+
+                    if parsed.path == "/open/authDeviceCode":
+                        uid = "115-qr-uid-001"
+                        pkce_challenges[uid] = form.get("code_challenge", "")
                         self._send_json_bytes(
                             200,
                             {
+                                "state": 1,
                                 "code": 0,
                                 "data": {
-                                    "uid": "real-qr-001",
+                                    "uid": uid,
+                                    "time": 1700000000,
+                                    "sign": "sig-001",
                                     "qrcode": "https://qrcode.115.com/scan/real",
                                     "expires_in": 300,
                                 },
                             },
                         )
                         return
-                    if self.path == "/open/deviceCodeToToken":
+                    if parsed.path == "/open/deviceCodeToToken":
+                        uid = form.get("uid", "")
+                        verifier = form.get("code_verifier", "")
+                        expected_chal = pkce_challenges.get(uid, "")
+                        actual_chal = base64.b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+                        if not expected_chal or actual_chal != expected_chal:
+                            self._send_json_bytes(400, {"state": 0, "code": 40140120, "message": "pkce mismatch"})
+                            return
+                        # Authentic 115 `deviceCodeToToken` returns token inside `data` without `user_id` -> adapter fetches `/open/user/info`!
                         self._send_json_bytes(
                             200,
                             {
-                                "access_token": "real-oauth-token-xyz",
-                                "refresh_token": "real-refresh-xyz",
-                                "user_id": "115-real-owner",
-                                "user_name": "实机验证账号",
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "access_token": "real-115-token-xyz",
+                                    "refresh_token": "real-115-refresh-xyz",
+                                    "expires_in": 7200,
+                                },
                             },
                         )
                         return
-                    if self.path == "/open/upload/complete":
-                        committed_uploads.append(json.loads(raw))
-                        self._send_json_bytes(200, {"state": True, "code": 0, "data": {"file_id": "fid-1"}})
+                    if parsed.path == "/open/folder/get_info":
+                        p = form.get("path", "")
+                        if p in folders_by_path:
+                            self._send_json_bytes(
+                                200,
+                                {"state": True, "code": 0, "data": {"file_id": folders_by_path[p], "file_category": "0"}},
+                            )
+                        else:
+                            self._send_json_bytes(200, {"state": True, "code": 0, "data": []})
                         return
-                    self._send_json_bytes(404, {"error": "not_found"})
+                    if parsed.path == "/open/folder/add":
+                        pid = form.get("pid", "0")
+                        fname = form.get("file_name", "")
+                        parent_path = next((k for k, v in folders_by_path.items() if v == pid), "/")
+                        full_p = f"{parent_path.rstrip('/')}/{fname}"
+                        folder_seq[0] += 1
+                        new_cid = f"cid-{folder_seq[0]}"
+                        folders_by_path[full_p] = new_cid
+                        self._send_json_bytes(
+                            200,
+                            {"state": True, "code": 0, "data": {"file_id": new_cid, "file_name": fname}},
+                        )
+                        return
+                    if parsed.path == "/open/upload/init":
+                        fname = form.get("file_name", "")
+                        fsize = int(form.get("file_size") or "0")
+                        target = form.get("target", "")
+                        assert target.startswith("U_1_")
+                        # Exercise 115 `status=6` secondary range SHA-1 challenge on files >= 64 bytes!
+                        if fsize >= 64 and fname not in sign_challenged_files and not form.get("sign_val"):
+                            sign_challenged_files.add(fname)
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "state": True,
+                                    "code": 0,
+                                    "data": {
+                                        "status": 6,
+                                        "sign_key": "sign-key-77",
+                                        "sign_check": "0-31",
+                                    },
+                                },
+                            )
+                            return
+                        obj_key = f"115obj/{target}/{fname}"
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {
+                                    "status": 1,
+                                    "pick_code": f"pc-{fname}",
+                                    "bucket": "115-oss-bucket",
+                                    "object": obj_key,
+                                    "callback": {
+                                        "callback": json.dumps({"callbackUrl": "https://proapi.115.com/cb"}),
+                                        "callback_var": json.dumps({"x:pick_code": f"pc-{fname}"}),
+                                    },
+                                },
+                            },
+                        )
+                        return
+                    if parsed.path == "/open/upload/resume":
+                        target = form.get("target", "")
+                        pc = form.get("pick_code", "")
+                        fname = pc.removeprefix("pc-")
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {
+                                    "pick_code": pc,
+                                    "target": target,
+                                    "bucket": "115-oss-bucket",
+                                    "object": f"115obj/{target}/{fname}",
+                                    "callback": [
+                                        {
+                                            "callback": json.dumps({"callbackUrl": "https://proapi.115.com/cb"}),
+                                            "callback_var": json.dumps({"x:pick_code": pc}),
+                                        }
+                                    ],
+                                },
+                            },
+                        )
+                        return
+                    if parsed.path == "/open/ufile/downurl":
+                        pc = form.get("pick_code", "")
+                        if pc == "pick-doc-bin-1":
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "state": True,
+                                    "code": 0,
+                                    "data": {
+                                        "fid-doc-bin-1": {
+                                            "file_name": "remote-archive.bin",
+                                            "file_size": len(download_payload),
+                                            "pick_code": pc,
+                                            "sha1": download_sha1,
+                                            "url": {"url": f"{server_addr_holder[0]}/cdn/115/fid-doc-bin-1"},
+                                        }
+                                    },
+                                },
+                            )
+                            return
+                    if parsed.path.startswith("/115-oss-bucket/"):
+                        obj_key = urllib.parse.unquote(parsed.path.removeprefix("/115-oss-bucket/"))
+                        if "uploads" in qs or parsed.query == "uploads":
+                            up_id = f"oss-up-{len(oss_completed_objects) + 1}"
+                            xml_out = (
+                                '<?xml version="1.0" encoding="UTF-8"?>'
+                                '<InitiateMultipartUploadResult xmlns="http://doc.oss-cn-hangzhou.aliyuncs.com">'
+                                f"<Bucket>115-oss-bucket</Bucket><Key>{obj_key}</Key><UploadId>{up_id}</UploadId>"
+                                "</InitiateMultipartUploadResult>"
+                            ).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/xml")
+                            self.send_header("Content-Length", str(len(xml_out)))
+                            self.end_headers()
+                            self.wfile.write(xml_out)
+                            return
+                        if "uploadId" in qs:
+                            # Require OSS callback headers on CompleteMultipartUpload!
+                            if not self.headers.get("x-oss-callback") or not self.headers.get("x-oss-callback-var"):
+                                self._send_json_bytes(400, {"state": False, "code": 400, "message": "missing callback"})
+                                return
+                            up_id = qs["uploadId"][0]
+                            if fail_oss_callback_with_200_error[0]:
+                                self._send_json_bytes(
+                                    200,
+                                    {"state": False, "code": 40100000, "message": "authorization rejected"},
+                                )
+                                return
+                            xml_root = ET.fromstring(raw)
+                            assembled = bytearray()
+                            for p_el in xml_root.findall("Part"):
+                                pn = int(p_el.findtext("PartNumber") or "0")
+                                assembled.extend(oss_parts[(up_id, pn)])
+                            oss_completed_objects[obj_key] = bytes(assembled)
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "state": True,
+                                    "code": 0,
+                                    "message": "",
+                                    "data": {"file_id": f"fid-{obj_key}", "sha1": hashlib.sha1(assembled).hexdigest().upper()},
+                                },
+                            )
+                            return
+                    self._send_json_bytes(404, {"state": False, "code": 404, "message": "not_found"})
 
-            cloud_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCloudApiHandler)
+            cloud_srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake115OpenHandler)
+            server_addr_holder.append(f"http://127.0.0.1:{cloud_srv.server_address[1]}")
             threading.Thread(target=cloud_srv.serve_forever, daemon=True).start()
             now_ref = [1_700_000_000.0]
             backend = CloudSyncBackend(
                 provider_id="115sync",
-                state_dir=root / "real-sync-state",
+                state_dir=root / "real-115-state",
                 pool_mount=pool_mount,
                 owner_id="u10001",
                 gateway=RealHttpCloudProviderGateway(
                     timeout_sec=5.0,
-                    api_base_overrides={"115sync": f"http://127.0.0.1:{cloud_srv.server_address[1]}"},
+                    api_base_overrides={"115sync": server_addr_holder[0]},
+                    upload_part_bytes=65536,
                 ),
                 wall_clock=lambda: now_ref[0],
                 start_workers=True,
@@ -609,16 +850,18 @@ class CloudSyncBackendTest(unittest.TestCase):
             )
             try:
                 backend.verify_and_save_app_id("115-real-appid-01")
-                backend.poll_qr_session()
+                st_auth = backend.poll_qr_session()
+                self.assertEqual(st_auth["activeAccount"]["accountId"], "115-real-owner")
+                self.assertEqual(st_auth["activeAccount"]["quotaUsedText"], "1.0 KB")
 
-                # 1. Real multi-chunk upload via `run_now` on background worker thread
+                # 1. Multipart 115 + OSS upload: fails on Part 2 once -> saves checkpoint -> `resume` calls `/open/upload/resume` and uploads ONLY Part 2!
                 photos_host = pool_mount / "u10001" / "MiShare" / "Photos"
                 photos_host.mkdir(parents=True, exist_ok=True)
-                local_photo_bytes = b"P" * 70000 + b"Q" * 25000  # > 64 KiB -> 2 chunks
+                local_photo_bytes = b"P" * 65536 + b"Q" * 29464  # 95,000 B -> 2 parts (65536 + 29464)
                 (photos_host / "vacation.raw").write_bytes(local_photo_bytes)
 
                 up_task = backend.create_task(
-                    name="真实分块上传",
+                    name="115真实OSS分块上传",
                     direction="upload",
                     nas_path="/MiShare/Photos",
                     cloud_path="/CloudBackup/Photos",
@@ -629,17 +872,49 @@ class CloudSyncBackendTest(unittest.TestCase):
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     cur_up = next(t for t in backend.get_status()["tasks"] if t["id"] == up_task["id"])
+                    if cur_up["status"] == "paused" and cur_up["checkpointOffsetBytes"] == 65536:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(cur_up["status"], "paused")
+                self.assertEqual(cur_up["checkpointOffsetBytes"], 65536)
+                self.assertEqual([pn for _, pn in oss_part_put_history], [1])
+
+                # Resume upload: First verify HTTP 200 OSS callback business error fails closed & keeps upload session!
+                fail_oss_callback_with_200_error[0] = True
+                backend.check_connection_health()
+                backend.mutate_task(task_id=up_task["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    st_cb_err = backend.get_status()
+                    cur_up = next(t for t in st_cb_err["tasks"] if t["id"] == up_task["id"])
+                    if cur_up["status"] == "paused" and st_cb_err["exceptionType"] == "auth_expired":
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(cur_up["serverConfirmedCompleted"])
+                self.assertEqual(cur_up["status"], "paused")
+                self.assertEqual(st_cb_err["exceptionType"], "auth_expired")
+
+                # Clear callback error and resume again -> Parts 1 & 2 are ALREADY uploaded, so 0 duplicate PUTs occur and callback finalizes!
+                fail_oss_callback_with_200_error[0] = False
+                backend.check_connection_health()
+                backend.mutate_task(task_id=up_task["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_up = next(t for t in backend.get_status()["tasks"] if t["id"] == up_task["id"])
                     if cur_up["serverConfirmedCompleted"]:
                         break
                     time.sleep(0.05)
                 self.assertTrue(cur_up["serverConfirmedCompleted"])
-                self.assertEqual(cur_up["status"], "completed")
-                self.assertEqual(bytes(uploaded_chunks[("/CloudBackup/Photos", "vacation.raw")]), local_photo_bytes)
-                self.assertEqual(len(committed_uploads), 1)
+                self.assertEqual([pn for _, pn in oss_part_put_history], [1, 2])
+                photos_cid = folders_by_path["/CloudBackup/Photos"]
+                self.assertEqual(
+                    oss_completed_objects[f"115obj/U_1_{photos_cid}/vacation.raw"],
+                    local_photo_bytes,
+                )
 
-                # 2. Real resumable download: drops at 65,536 B -> saves checkpoint -> `resume` fetches Range: bytes=65536-!
+                # 2. Authentic 115 download (`folder/get_info` -> `ufile/files` -> `ufile/downurl` -> CDN Range GET + SHA-1 verify)
                 dl_task = backend.create_task(
-                    name="真实断点下载",
+                    name="115真实断点下载",
                     direction="download",
                     nas_path="/MiShare/Documents",
                     cloud_path="/CloudBackup/Docs",
@@ -649,19 +924,16 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
-                    st_dl = backend.get_status()
-                    cur_dl = next(t for t in st_dl["tasks"] if t["id"] == dl_task["id"])
+                    cur_dl = next(t for t in backend.get_status()["tasks"] if t["id"] == dl_task["id"])
                     if cur_dl["status"] == "paused" and cur_dl["checkpointOffsetBytes"] == 65536:
                         break
                     time.sleep(0.05)
                 self.assertEqual(cur_dl["status"], "paused")
                 self.assertEqual(cur_dl["checkpointOffsetBytes"], 65536)
 
-                # Clear network error & resume from 65,536 B checkpoint!
                 fail_download_after_first_chunk[0] = False
                 backend.check_connection_health()
                 backend.mutate_task(task_id=dl_task["id"], action="resume")
-
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     cur_dl = next(t for t in backend.get_status()["tasks"] if t["id"] == dl_task["id"])
@@ -673,7 +945,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 downloaded_file = pool_mount / "u10001" / "MiShare" / "Documents" / "remote-archive.bin"
                 self.assertEqual(downloaded_file.read_bytes(), download_payload)
 
-                # 3. Periodic scheduler (`1h` schedule): advancing wall_clock triggers automatic background execution!
+                # 3. Periodic scheduler (`1h`) dispatches real 115 OSS upload automatically when clock advances
                 sched_host = pool_mount / "u10001" / "MiShare" / "ScheduledSet"
                 sched_host.mkdir(parents=True, exist_ok=True)
                 (sched_host / "hourly-note.txt").write_bytes(b"scheduled-sync-payload")
@@ -684,12 +956,11 @@ class CloudSyncBackendTest(unittest.TestCase):
                     cloud_path="/CloudBackup/Hourly",
                     schedule="1h",
                 )
-                # Not due yet -> stays queued
                 time.sleep(0.15)
-                cur_sched = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
-                self.assertEqual(cur_sched["status"], "queued")
-
-                # Advance clock past 1 hour -> background scheduler thread automatically dispatches & completes!
+                self.assertEqual(
+                    next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])["status"],
+                    "queued",
+                )
                 now_ref[0] += 3605.0
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
@@ -698,14 +969,326 @@ class CloudSyncBackendTest(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertTrue(cur_sched["serverConfirmedCompleted"])
+                hourly_cid = folders_by_path["/CloudBackup/Hourly"]
                 self.assertEqual(
-                    bytes(uploaded_chunks[("/CloudBackup/Hourly", "hourly-note.txt")]),
+                    oss_completed_objects[f"115obj/U_1_{hourly_cid}/hourly-note.txt"],
                     b"scheduled-sync-payload",
                 )
             finally:
                 backend.close()
                 cloud_srv.shutdown()
                 cloud_srv.server_close()
+
+    def test_real_aliyundrive_open_protocol_resumable_upload_and_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            ali_folders: dict[tuple[str, str], str] = {("root", "AliBackup"): "fld-ali-backup", ("fld-ali-backup", "Docs"): "fld-ali-docs"}
+            ali_folder_seq = [500]
+            ali_uploads: dict[str, dict[str, Any]] = {}
+            ali_completed_files: dict[str, bytes] = {}
+            ali_put_history: list[tuple[str, int]] = []
+            fail_ali_part2_once = [True]
+            ali_range_seen: list[str] = []
+
+            doc_page1_bytes = b"M" * 65536 + b"N" * 12000  # 77,536 B
+            doc_page2_bytes = b"Z" * 1024
+            server_url_ref: list[str] = []
+
+            class FakeAliyunDriveOpenHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json_bytes(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/oauth/authorize/ali-sid-001/status":
+                        self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "ali-auth-code-77"})
+                        return
+                    if parsed.path.startswith("/oss-alipan/download/"):
+                        fid = parsed.path.rsplit("/", 1)[-1]
+                        # Presigned OSS download URLs MUST NOT carry OpenAPI Bearer token
+                        if self.headers.get("Authorization"):
+                            self._send_json_bytes(403, {"code": "InvalidArgument", "message": "unexpected auth header"})
+                            return
+                        blob = doc_page1_bytes if fid == "ali-doc-1" else doc_page2_bytes
+                        rng = self.headers.get("Range", "")
+                        ali_range_seen.append(rng)
+                        if rng.startswith("bytes="):
+                            start_idx = int(rng.split("=", 1)[1].split("-", 1)[0])
+                            slice_b = blob[start_idx:]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(slice_b)))
+                            self.end_headers()
+                            self.wfile.write(slice_b)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(blob)))
+                        self.end_headers()
+                        self.wfile.write(blob)
+                        return
+                    self._send_json_bytes(404, {"code": "NotFound", "message": "not found"})
+
+                def do_PUT(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    chunk = self.rfile.read(length)
+                    # Presigned OSS upload URLs MUST NOT leak OpenAPI Bearer token
+                    if self.headers.get("Authorization"):
+                        self._send_json_bytes(403, {"code": "InvalidArgument", "message": "unexpected auth header"})
+                        return
+                    parts = parsed.path.strip("/").split("/")
+                    # /oss-alipan/upload/<upload_id>/<part_num>
+                    up_id, p_num = parts[2], int(parts[3])
+                    if p_num == 2 and fail_ali_part2_once[0]:
+                        fail_ali_part2_once[0] = False
+                        self.send_response(502)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    ali_uploads[up_id]["parts"][p_num] = chunk
+                    ali_put_history.append((up_id, p_num))
+                    self.send_response(200)
+                    self.send_header("ETag", f'"{hashlib.md5(chunk).hexdigest()}"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "sid": "ali-sid-001",
+                                "qrCodeUrl": "https://openapi.alipan.com/qr/ali-sid-001",
+                                "expires_in": 300,
+                            },
+                        )
+                        return
+                    if self.path == "/oauth/access_token":
+                        assert body.get("code") == "ali-auth-code-77"
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "access_token": "ali-real-access-tok",
+                                "refresh_token": "ali-real-refresh-tok",
+                                "expires_in": 7200,
+                            },
+                        )
+                        return
+
+                    if self.headers.get("Authorization") != "Bearer ali-real-access-tok":
+                        self._send_json_bytes(401, {"code": "AccessTokenInvalid", "message": "invalid token"})
+                        return
+
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "user_id": "ali-real-owner",
+                                "nick_name": "阿里云盘实测机主",
+                                "default_drive_id": "drv-1001",
+                            },
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        assert body.get("drive_id") == "drv-1001"
+                        if body.get("file_path") == "/AliBackup/Docs":
+                            self._send_json_bytes(200, {"file_id": "fld-ali-docs", "type": "folder", "name": "Docs"})
+                        else:
+                            self._send_json_bytes(400, {"code": "NotFound.File", "message": "not found"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        assert body.get("drive_id") == "drv-1001"
+                        if body.get("type") == "folder":
+                            key = (body["parent_file_id"], body["name"])
+                            if key not in ali_folders:
+                                ali_folder_seq[0] += 1
+                                ali_folders[key] = f"fld-{ali_folder_seq[0]}"
+                            self._send_json_bytes(200, {"file_id": ali_folders[key], "type": "folder"})
+                            return
+                        up_id = f"ali-up-{len(ali_uploads) + 1}"
+                        fid = f"ali-file-{len(ali_uploads) + 1}"
+                        ali_uploads[up_id] = {"file_id": fid, "name": body["name"], "parts": {}}
+                        p_list = [
+                            {
+                                "part_number": p["part_number"],
+                                "upload_url": f"{server_url_ref[0]}/oss-alipan/upload/{up_id}/{p['part_number']}",
+                            }
+                            for p in body.get("part_info_list") or []
+                        ]
+                        self._send_json_bytes(
+                            200,
+                            {"file_id": fid, "upload_id": up_id, "part_info_list": p_list},
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getUploadUrl":
+                        up_id = body["upload_id"]
+                        p_list = [
+                            {
+                                "part_number": p["part_number"],
+                                "upload_url": f"{server_url_ref[0]}/oss-alipan/upload/{up_id}/{p['part_number']}",
+                            }
+                            for p in body.get("part_info_list") or []
+                        ]
+                        self._send_json_bytes(200, {"file_id": body["file_id"], "upload_id": up_id, "part_info_list": p_list})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/complete":
+                        up_rec = ali_uploads[body["upload_id"]]
+                        joined = b"".join(b for _, b in sorted(up_rec["parts"].items()))
+                        ali_completed_files[up_rec["name"]] = joined
+                        self._send_json_bytes(200, {"file_id": body["file_id"], "name": up_rec["name"], "size": len(joined)})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        assert body.get("drive_id") == "drv-1001"
+                        assert body.get("parent_file_id") == "fld-ali-docs"
+                        if not body.get("marker"):
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "items": [
+                                        {
+                                            "file_id": "ali-doc-1",
+                                            "parent_file_id": "fld-ali-docs",
+                                            "name": "alpha.bin",
+                                            "type": "file",
+                                            "size": len(doc_page1_bytes),
+                                            "content_hash": hashlib.sha1(doc_page1_bytes).hexdigest(),
+                                            "content_hash_name": "sha1",
+                                        }
+                                    ],
+                                    "next_marker": "page-2",
+                                },
+                            )
+                        else:
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "items": [
+                                        {
+                                            "file_id": "ali-doc-2",
+                                            "parent_file_id": "fld-ali-docs",
+                                            "name": "beta.bin",
+                                            "type": "file",
+                                            "size": len(doc_page2_bytes),
+                                            "content_hash": hashlib.sha1(doc_page2_bytes).hexdigest(),
+                                            "content_hash_name": "sha1",
+                                        }
+                                    ],
+                                    "next_marker": "",
+                                },
+                            )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        fid = body["file_id"]
+                        self._send_json_bytes(200, {"url": f"{server_url_ref[0]}/oss-alipan/download/{fid}"})
+                        return
+                    self._send_json_bytes(404, {"code": "NotFound", "message": "unknown endpoint"})
+
+            ali_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeAliyunDriveOpenHandler)
+            server_url_ref.append(f"http://127.0.0.1:{ali_srv.server_address[1]}")
+            threading.Thread(target=ali_srv.serve_forever, daemon=True).start()
+            backend = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=root / "real-ali-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=5.0,
+                    api_base_overrides={"aliyundrivesync": server_url_ref[0]},
+                    upload_part_bytes=65536,
+                ),
+                start_workers=True,
+                scheduler_poll_sec=0.5,
+            )
+            try:
+                backend.verify_and_save_app_id("ali-real-appid-01")
+                st_conn = backend.poll_qr_session()
+                self.assertEqual(st_conn["activeAccount"]["accountId"], "ali-real-owner")
+
+                # 1. Resumable AliyunDrive multipart upload (`create` -> `PUT` Part 1 -> Part 2 fails -> `getUploadUrl` Part 2 -> `complete`)
+                up_dir = pool_mount / "u10001" / "MiShare" / "Photos"
+                up_dir.mkdir(parents=True, exist_ok=True)
+                ali_payload = b"U" * 65536 + b"V" * 18000
+                (up_dir / "alipan-movie.mp4").write_bytes(ali_payload)
+                up_task = backend.create_task(
+                    name="阿里云盘分片续传上传",
+                    direction="upload",
+                    nas_path="/MiShare/Photos",
+                    cloud_path="/AliBackup/Movies",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=up_task["id"], action="run_now")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_up = next(t for t in backend.get_status()["tasks"] if t["id"] == up_task["id"])
+                    if cur_up["status"] == "paused" and cur_up["checkpointOffsetBytes"] == 65536:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(cur_up["status"], "paused")
+                self.assertEqual([pn for _, pn in ali_put_history], [1])
+
+                backend.check_connection_health()
+                backend.mutate_task(task_id=up_task["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_up = next(t for t in backend.get_status()["tasks"] if t["id"] == up_task["id"])
+                    if cur_up["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_up["serverConfirmedCompleted"])
+                # Part 1 was NOT re-uploaded on resume; `getUploadUrl` refreshed Part 2 URL and completed!
+                self.assertEqual([pn for _, pn in ali_put_history], [1, 2])
+                self.assertEqual(ali_completed_files["alipan-movie.mp4"], ali_payload)
+
+                # 2. Paginated AliyunDrive download (`get_by_path` -> 2-page `openFile/list` -> `getDownloadUrl` -> Range resume)
+                dl_task = backend.create_task(
+                    name="阿里云盘分页断点下载",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/AliBackup/Docs",
+                    schedule="manual",
+                )
+                # Pre-create a 65,536-byte partial file + checkpoint to verify Range resume on `alpha.bin`
+                backend.create_tracked_partial_artifact(
+                    task_id=dl_task["id"],
+                    filename="alpha.bin",
+                    content=doc_page1_bytes[:65536],
+                    in_nas_dir=True,
+                )
+                backend.update_worker_progress(
+                    worker_epoch=backend.current_epoch(),
+                    account_id="ali-real-owner",
+                    task_id=dl_task["id"],
+                    percent=40,
+                    offset_bytes=65536,
+                )
+                backend.mutate_task(task_id=dl_task["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_dl = next(t for t in backend.get_status()["tasks"] if t["id"] == dl_task["id"])
+                    if cur_dl["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_dl["serverConfirmedCompleted"])
+                self.assertIn("bytes=65536-", ali_range_seen)
+                docs_host = pool_mount / "u10001" / "MiShare" / "Documents"
+                self.assertEqual((docs_host / "alpha.bin").read_bytes(), doc_page1_bytes)
+                self.assertEqual((docs_host / "beta.bin").read_bytes(), doc_page2_bytes)
+            finally:
+                backend.close()
+                ali_srv.shutdown()
+                ali_srv.server_close()
 
     def test_stale_qr_poll_discarded_after_concurrent_app_id_switch_or_qr_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -23,7 +23,11 @@ Implements the authoritative contracts from docs/HANDOFF.md and docs/SECURITY_AR
 from __future__ import annotations
 
 import argparse
+import base64
+import email.utils
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
@@ -35,6 +39,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -220,6 +225,7 @@ class CloudProviderGateway(Protocol):
         resume_offset_bytes: int,
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None = None,
     ) -> dict[str, Any]:
         """Execute a real resumable upload or download batch with 64 KiB streaming buffers."""
 
@@ -252,8 +258,1304 @@ def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, in
     return collected
 
 
+PRE_HASH_115_BYTES = 128 * 1024
+DEFAULT_115_PART_BYTES = 20 * 1024 * 1024
+DEFAULT_ALIPAN_PART_BYTES = 4 * 1024 * 1024
+PROVIDER_USER_AGENT = "XiaomiNASPluginHub/1.0"
+
+
+class _BoundedFileSliceReader:
+    """Streams `[start_offset, start_offset + length)` from a file in <= 64 KiB chunks with O(1) memory."""
+
+    def __init__(self, file_path: Path, start_offset: int, length: int) -> None:
+        self._fh = file_path.open("rb")
+        self._fh.seek(start_offset)
+        self._remaining = max(0, int(length))
+
+    def __len__(self) -> int:
+        return self._remaining
+
+    def read(self, amt: int = TRANSFER_CHUNK_BYTES) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        want = TRANSFER_CHUNK_BYTES if amt is None or amt < 0 else min(int(amt), TRANSFER_CHUNK_BYTES)
+        want = min(want, self._remaining)
+        chunk = self._fh.read(want)
+        if not chunk:
+            self._remaining = 0
+            return b""
+        self._remaining -= len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def __enter__(self) -> "_BoundedFileSliceReader":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+def _compute_file_sha1_and_pre128k_upper(file_path: Path) -> tuple[str, str]:
+    full_sha1 = hashlib.sha1()
+    pre_sha1 = hashlib.sha1()
+    pre_remaining = PRE_HASH_115_BYTES
+    with file_path.open("rb") as fh:
+        while True:
+            buf = fh.read(TRANSFER_CHUNK_BYTES)
+            if not buf:
+                break
+            full_sha1.update(buf)
+            if pre_remaining > 0:
+                take = min(len(buf), pre_remaining)
+                pre_sha1.update(buf[:take])
+                pre_remaining -= take
+    return full_sha1.hexdigest().upper(), pre_sha1.hexdigest().upper()
+
+
+def _compute_range_sha1_upper(file_path: Path, start_inclusive: int, end_inclusive: int) -> str:
+    if start_inclusive < 0 or end_inclusive < start_inclusive:
+        raise CloudProviderError("provider_error", "115 二次签名挑战区间非法")
+    length = end_inclusive - start_inclusive + 1
+    digest = hashlib.sha1()
+    with _BoundedFileSliceReader(file_path, start_inclusive, length) as reader:
+        while True:
+            buf = reader.read(TRANSFER_CHUNK_BYTES)
+            if not buf:
+                break
+            digest.update(buf)
+    return digest.hexdigest().upper()
+
+
+def _validate_safe_remote_entry_name(raw_name: str) -> str:
+    cleaned = (raw_name or "").strip()
+    if not cleaned or "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
+        raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", f"远端文件或目录名称非法: {raw_name!r}")
+    return cleaned
+
+
+def _prepare_safe_dest_path(save_root: Path, rel_posix: str) -> Path:
+    rel_obj = Path(rel_posix)
+    if rel_obj.is_absolute() or ".." in rel_obj.parts or not rel_obj.parts:
+        raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "远端文件路径包含越权路径段")
+    walk_dir = save_root
+    for seg in rel_obj.parts[:-1]:
+        walk_dir = walk_dir / seg
+        if walk_dir.exists() or walk_dir.is_symlink():
+            st_dir = os.lstat(walk_dir)
+            if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标子目录包含非法符号链接")
+        else:
+            walk_dir.mkdir(parents=True, exist_ok=True)
+    dest_file = walk_dir / rel_obj.parts[-1]
+    if dest_file.exists() or dest_file.is_symlink():
+        st_dest = os.lstat(dest_file)
+        if stat.S_ISLNK(st_dest.st_mode):
+            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件包含非法符号链接")
+    return dest_file
+
+
+def _stream_download_with_range_and_verify(
+    *,
+    dl_url: str,
+    dl_headers: dict[str, str],
+    dest_file: Path,
+    part_path: Path,
+    expected_size: int,
+    expected_sha1_lower: str,
+    local_start: int,
+    global_cursor: int,
+    total_bytes: int,
+    timeout_sec: float,
+    progress_callback: Callable[[int, int, bool], bool],
+    map_http_error: Callable[[Exception], CloudProviderError],
+) -> dict[str, Any] | None:
+    req_headers = dict(dl_headers)
+    if local_start > 0:
+        req_headers["Range"] = f"bytes={local_start}-"
+    dl_req = urllib.request.Request(dl_url, headers=req_headers, method="GET")
+
+    try:
+        with urllib.request.urlopen(dl_req, timeout=timeout_sec) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            status_code = int(getattr(resp, "status", 200))
+            if status_code not in (200, 206):
+                raise CloudProviderError("network_error", f"下载数据流返回非预期状态码 ({status_code})")
+            # Guard against CDN returning a JSON error envelope with HTTP 200 instead of file bytes
+            if "application/json" in ctype and expected_size > 0:
+                peek = resp.read(8192)
+                try:
+                    err_obj = json.loads(peek.decode("utf-8"))
+                except Exception:
+                    err_obj = None
+                if isinstance(err_obj, dict) and (
+                    err_obj.get("state") is False or err_obj.get("code") or err_obj.get("error")
+                ):
+                    validate_115_api_envelope(err_obj, context="cdn/download")
+                    validate_alipan_api_payload(err_obj, context="cdn/download")
+                # Not a provider error JSON; write peeked bytes and continue streaming
+                write_offset = local_start if status_code == 206 else 0
+                fd = os.open(part_path, os.O_WRONLY | os.O_CREAT, 0o600)
+                with os.fdopen(fd, "r+b") as pfh:
+                    pfh.seek(write_offset)
+                    pfh.truncate(write_offset)
+                    cur_pos = write_offset
+                    if peek:
+                        pfh.write(peek)
+                        cur_pos += len(peek)
+                    while True:
+                        chunk = resp.read(TRANSFER_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        pfh.write(chunk)
+                        cur_pos += len(chunk)
+                        pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
+                        if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
+                            pfh.flush()
+                            return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
+                    pfh.flush()
+            else:
+                write_offset = local_start if status_code == 206 else 0
+                fd = os.open(part_path, os.O_WRONLY | os.O_CREAT, 0o600)
+                with os.fdopen(fd, "r+b") as pfh:
+                    pfh.seek(write_offset)
+                    pfh.truncate(write_offset)
+                    cur_pos = write_offset
+                    while True:
+                        chunk = resp.read(TRANSFER_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        pfh.write(chunk)
+                        cur_pos += len(chunk)
+                        pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
+                        if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
+                            pfh.flush()
+                            return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
+                    pfh.flush()
+    except (SecurityBoundaryError, CloudProviderError):
+        raise
+    except Exception as exc:
+        raise map_http_error(exc) from exc
+
+    verify_sha1 = hashlib.sha1()
+    verified_len = 0
+    with part_path.open("rb") as vfh:
+        while True:
+            vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
+            if not vbuf:
+                break
+            verify_sha1.update(vbuf)
+            verified_len += len(vbuf)
+    if verified_len != expected_size:
+        raise CloudProviderError(
+            "network_error",
+            f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试",
+        )
+    if expected_sha1_lower and verify_sha1.hexdigest().lower() != expected_sha1_lower:
+        raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
+    if dest_file.is_symlink():
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+    os.replace(part_path, dest_file)
+    return None
+
+
+def _build_oss_v1_url_and_headers(
+    *,
+    endpoint: str,
+    bucket: str,
+    object_key: str,
+    subresource: str,
+    method: str,
+    access_key_id: str,
+    access_key_secret: str,
+    security_token: str,
+    content_type: str = "",
+    extra_oss_headers: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str]]:
+    ep_norm = endpoint.strip()
+    if "://" not in ep_norm:
+        ep_norm = f"https://{ep_norm}"
+    parsed = urllib.parse.urlsplit(ep_norm)
+    host_only = (parsed.hostname or "").lower()
+    clean_obj = object_key.lstrip("/")
+    quoted_obj = urllib.parse.quote(clean_obj, safe="/")
+
+    is_ip_or_local = host_only in ("localhost", "ip6-localhost")
+    if not is_ip_or_local:
+        try:
+            ipaddress.ip_address(host_only)
+            is_ip_or_local = True
+        except ValueError:
+            is_ip_or_local = False
+
+    if is_ip_or_local:
+        base_url = f"{parsed.scheme}://{parsed.netloc}/{urllib.parse.quote(bucket, safe='')}/{quoted_obj}"
+    else:
+        base_url = f"{parsed.scheme}://{bucket}.{parsed.netloc}/{quoted_obj}"
+    full_url = f"{base_url}?{subresource}" if subresource else base_url
+
+    date_gmt = email.utils.formatdate(usegmt=True)
+    oss_headers: dict[str, str] = {"x-oss-security-token": security_token}
+    for k, v in (extra_oss_headers or {}).items():
+        if v:
+            oss_headers[k.lower()] = v
+
+    canon_oss = "".join(
+        f"{k.lower()}:{v.strip()}\n" for k, v in sorted(oss_headers.items(), key=lambda kv: kv[0].lower())
+    )
+    canon_res = f"/{bucket}/{clean_obj}" + (f"?{subresource}" if subresource else "")
+    string_to_sign = f"{method.upper()}\n\n{content_type}\n{date_gmt}\n{canon_oss}{canon_res}"
+    sig = base64.b64encode(
+        hmac.new(access_key_secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
+    ).decode("ascii")
+
+    headers: dict[str, str] = {
+        "Date": date_gmt,
+        "Authorization": f"OSS {access_key_id}:{sig}",
+        "User-Agent": PROVIDER_USER_AGENT,
+        **oss_headers,
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    return full_url, headers
+
+
+def _parse_oss_initiate_upload_id(xml_bytes: bytes) -> str:
+    txt = xml_bytes.decode("utf-8", errors="replace")
+    if "<!DOCTYPE" in txt.upper() or "<!ENTITY" in txt.upper():
+        raise CloudProviderError("provider_error", "拒绝解析包含 DTD/实体声明的异常 XML 响应")
+    try:
+        root = ET.fromstring(txt)
+    except Exception as exc:
+        raise CloudProviderError("provider_error", "无法解析 OSS 分片初始化 XML 响应") from exc
+    root_name = root.tag.rsplit("}", 1)[-1]
+    if root_name == "Error":
+        msg = next((el.text for el in root if el.tag.rsplit("}", 1)[-1] == "Message" and el.text), "OSS Error")
+        raise CloudProviderError("provider_error", f"OSS 分片初始化失败：{msg}")
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] == "UploadId" and el.text and el.text.strip():
+            return el.text.strip()
+    raise CloudProviderError("provider_error", "OSS 分片初始化响应缺少 UploadId")
+
+
+class Open115TransferAdapter:
+    """Authentic 115 Open API (`proapi.115.com` + Aliyun OSS callback) transfer implementation."""
+
+    def __init__(
+        self,
+        *,
+        api_base: str,
+        timeout_sec: float,
+        part_bytes: int,
+        map_http_error: Callable[[Exception], CloudProviderError],
+    ) -> None:
+        self.api_base = api_base.rstrip("/")
+        self.timeout_sec = timeout_sec
+        self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
+        self._map_http_error = map_http_error
+
+    def _request_115(
+        self,
+        method: str,
+        route: str,
+        access_token: str,
+        *,
+        query: dict[str, Any] | None = None,
+        form: dict[str, Any] | None = None,
+        allow_empty_list_when_zero_count: bool = False,
+    ) -> tuple[dict[str, Any], Any]:
+        url = f"{self.api_base}{route}"
+        if query:
+            url = f"{url}?{urllib.parse.urlencode(query)}"
+        body = urllib.parse.urlencode(form).encode("utf-8") if form is not None else (b"" if method == "POST" else None)
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "User-Agent": PROVIDER_USER_AGENT,
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw = resp.read(524288)
+        except Exception as exc:
+            raise self._map_http_error(exc) from exc
+        if not raw:
+            raise CloudProviderError("provider_error", f"115 接口 ({route}) 返回空响应")
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise CloudProviderError("provider_error", f"115 接口 ({route}) 返回非法 JSON") from exc
+        data = validate_115_api_envelope(
+            parsed,
+            context=route,
+            allow_empty_list_when_zero_count=allow_empty_list_when_zero_count,
+        )
+        return parsed, data
+
+    def _list_children(self, access_token: str, cid: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        offset = 0
+        limit = 200
+        while True:
+            envelope, data = self._request_115(
+                "GET",
+                "/open/ufile/files",
+                access_token,
+                query={"cid": cid, "limit": str(limit), "offset": str(offset), "show_dir": "1"},
+                allow_empty_list_when_zero_count=True,
+            )
+            if "count" not in envelope:
+                raise CloudProviderError("provider_error", "115 文件列表响应缺少 count 字段")
+            total_count = int(envelope.get("count") or 0)
+            if not isinstance(data, list):
+                raise CloudProviderError("provider_error", "115 文件列表 data 不是数组")
+            for item in data:
+                if isinstance(item, dict):
+                    results.append(item)
+            if not data or len(results) >= total_count:
+                break
+            offset += len(data)
+        return results
+
+    def _resolve_folder_cid(self, access_token: str, cloud_path: str, *, ensure_create: bool) -> str:
+        norm = normalize_cloud_remote_path(cloud_path)
+        if norm == "/":
+            return "0"
+        segments = [s for s in norm.split("/") if s]
+        if not ensure_create:
+            _, info = self._request_115(
+                "POST",
+                "/open/folder/get_info",
+                access_token,
+                form={"path": norm},
+            )
+            if isinstance(info, list):
+                info = info[0] if info else {}
+            if not isinstance(info, dict):
+                raise CloudProviderError("provider_error", "115 目录详情格式非法")
+            cid = str(info.get("file_id") or "").strip()
+            if not cid:
+                raise CloudProviderError("provider_error", f"115 云端目录不存在: {norm}")
+            return cid
+
+        cur_cid = "0"
+        built_segments: list[str] = []
+        for seg in segments:
+            built_segments.append(seg)
+            cur_path = "/" + "/".join(built_segments)
+            found_cid = ""
+            try:
+                _, info = self._request_115(
+                    "POST",
+                    "/open/folder/get_info",
+                    access_token,
+                    form={"path": cur_path},
+                )
+                if isinstance(info, list) and info:
+                    info = info[0]
+                if isinstance(info, dict):
+                    found_cid = str(info.get("file_id") or "").strip()
+            except CloudProviderError as exc:
+                if exc.reason in ("auth_expired", "invalid_app_id"):
+                    raise
+            if not found_cid:
+                children = self._list_children(access_token, cur_cid)
+                for child in children:
+                    if str(child.get("fc") or "") == "0" and str(child.get("fn") or "") == seg:
+                        found_cid = str(child.get("fid") or "").strip()
+                        break
+            if not found_cid:
+                _, mk_data = self._request_115(
+                    "POST",
+                    "/open/folder/add",
+                    access_token,
+                    form={"pid": cur_cid, "file_name": seg},
+                )
+                if not isinstance(mk_data, dict) or not str(mk_data.get("file_id") or "").strip():
+                    raise CloudProviderError("provider_error", f"115 创建云端目录失败: {cur_path}")
+                found_cid = str(mk_data["file_id"]).strip()
+            cur_cid = found_cid
+        return cur_cid
+
+    @staticmethod
+    def _extract_callback_pair(raw_cb: Any) -> tuple[str, str]:
+        cb_obj = raw_cb[0] if isinstance(raw_cb, list) and raw_cb else raw_cb
+        if not isinstance(cb_obj, dict):
+            raise CloudProviderError("provider_error", "115 上传初始化缺少 callback 配置")
+        cb_str = str(cb_obj.get("callback") or "").strip()
+        cb_var_str = str(cb_obj.get("callback_var") or "{}").strip()
+        if not cb_str:
+            raise CloudProviderError("provider_error", "115 上传初始化返回的 callback 为空")
+        return (
+            base64.b64encode(cb_str.encode("utf-8")).decode("ascii"),
+            base64.b64encode(cb_var_str.encode("utf-8")).decode("ascii"),
+        )
+
+    def _get_oss_sts_token(self, access_token: str) -> dict[str, str]:
+        _, tok_data = self._request_115("GET", "/open/upload/get_token", access_token)
+        if not isinstance(tok_data, dict):
+            raise CloudProviderError("provider_error", "115 上传临时凭据响应格式非法")
+        required = ("endpoint", "AccessKeyId", "AccessKeySecret", "SecurityToken")
+        out: dict[str, str] = {}
+        for k in required:
+            val = str(tok_data.get(k) or "").strip()
+            if not val:
+                raise CloudProviderError("provider_error", f"115 上传临时凭据缺少字段 {k}")
+            out[k] = val
+        return out
+
+    def execute_upload(
+        self,
+        *,
+        access_token: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None,
+    ) -> dict[str, Any]:
+        local_entries = _collect_local_regular_files(host_nas_dir)
+        total_bytes = sum(sz for _, _, sz in local_entries)
+        root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=True)
+        folder_cache: dict[str, str] = {"": root_cid}
+        global_cursor = 0
+
+        for rel_posix, file_path, file_size in local_entries:
+            rel_obj = Path(rel_posix)
+            parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
+            if parent_rel not in folder_cache:
+                sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
+                folder_cache[parent_rel] = self._resolve_folder_cid(access_token, sub_cloud, ensure_create=True)
+            target_cid = folder_cache[parent_rel]
+            leaf_name = rel_obj.name
+
+            file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path)
+            session_file = upload_state_factory(f"115-up-{rel_posix}") if upload_state_factory else None
+            saved_sess = read_private_json(session_file, default=None) if (session_file and session_file.is_file()) else None
+
+            # Skip files already fully completed prior to `resume_offset_bytes` when no partial upload session remains
+            if (
+                int(resume_offset_bytes) >= global_cursor + file_size
+                and file_size > 0
+                and not isinstance(saved_sess, dict)
+            ):
+                global_cursor += file_size
+                continue
+
+            pct_start = int(global_cursor * 100 // max(1, total_bytes))
+            if not progress_callback(min(99, pct_start), global_cursor, False):
+                return {"aborted": True, "offsetBytes": global_cursor}
+
+            resuming_multipart = (
+                isinstance(saved_sess, dict)
+                and saved_sess.get("sha1") == file_sha1
+                and int(saved_sess.get("fileSize", -1)) == file_size
+                and saved_sess.get("targetCid") == target_cid
+                and bool(saved_sess.get("uploadId"))
+            )
+
+            if resuming_multipart:
+                assert isinstance(saved_sess, dict)
+                pick_code = str(saved_sess.get("pickCode") or "")
+                _, resume_data = self._request_115(
+                    "POST",
+                    "/open/upload/resume",
+                    access_token,
+                    form={
+                        "file_size": str(file_size),
+                        "target": f"U_1_{target_cid}",
+                        "fileid": file_sha1,
+                        "pick_code": pick_code,
+                    },
+                )
+                if not isinstance(resume_data, dict):
+                    raise CloudProviderError("provider_error", "115 续传初始化响应格式非法")
+                bucket = str(resume_data.get("bucket") or saved_sess.get("bucket") or "").strip()
+                object_key = str(resume_data.get("object") or saved_sess.get("object") or "").strip()
+                cb_b64, cb_var_b64 = self._extract_callback_pair(resume_data.get("callback"))
+                upload_id = str(saved_sess["uploadId"])
+                completed_parts: dict[int, str] = {
+                    int(k): str(v) for k, v in (saved_sess.get("parts") or {}).items()
+                }
+            else:
+                init_form: dict[str, str] = {
+                    "file_name": leaf_name,
+                    "file_size": str(file_size),
+                    "target": f"U_1_{target_cid}",
+                    "fileid": file_sha1,
+                    "preid": pre_sha1,
+                }
+                _, init_data = self._request_115("POST", "/open/upload/init", access_token, form=init_form)
+                if not isinstance(init_data, dict):
+                    raise CloudProviderError("provider_error", "115 上传初始化响应格式非法")
+                init_status = int(init_data.get("status") or 0)
+
+                if init_status in (6, 7, 8):
+                    sign_check = str(init_data.get("sign_check") or "").strip()
+                    sign_key = str(init_data.get("sign_key") or "").strip()
+                    if "-" not in sign_check or not sign_key:
+                        raise CloudProviderError("provider_error", "115 二次签名挑战缺少 sign_check 或 sign_key")
+                    s_raw, e_raw = sign_check.split("-", 1)
+                    sign_val = _compute_range_sha1_upper(file_path, int(s_raw), int(e_raw))
+                    init_form["sign_key"] = sign_key
+                    init_form["sign_val"] = sign_val
+                    _, init_data = self._request_115("POST", "/open/upload/init", access_token, form=init_form)
+                    if not isinstance(init_data, dict):
+                        raise CloudProviderError("provider_error", "115 二次签名上传初始化响应格式非法")
+                    init_status = int(init_data.get("status") or 0)
+
+                if init_status == 2:
+                    # Server-confirmed rapid upload (秒传)
+                    if session_file is not None:
+                        session_file.unlink(missing_ok=True)
+                    global_cursor += file_size
+                    pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_rapid), global_cursor, False):
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                    continue
+
+                if init_status != 1:
+                    raise CloudProviderError("provider_error", f"115 上传初始化返回未知状态 status={init_status}")
+
+                bucket = str(init_data.get("bucket") or "").strip()
+                object_key = str(init_data.get("object") or "").strip()
+                pick_code = str(init_data.get("pick_code") or "").strip()
+                if not bucket or not object_key:
+                    raise CloudProviderError("provider_error", "115 上传初始化缺少 bucket 或 object")
+                cb_b64, cb_var_b64 = self._extract_callback_pair(init_data.get("callback"))
+                upload_id = ""
+                completed_parts = {}
+
+            sts = self._get_oss_sts_token(access_token)
+
+            if file_size == 0:
+                put_url, put_headers = _build_oss_v1_url_and_headers(
+                    endpoint=sts["endpoint"],
+                    bucket=bucket,
+                    object_key=object_key,
+                    subresource="",
+                    method="PUT",
+                    access_key_id=sts["AccessKeyId"],
+                    access_key_secret=sts["AccessKeySecret"],
+                    security_token=sts["SecurityToken"],
+                    content_type="application/octet-stream",
+                    extra_oss_headers={"x-oss-callback": cb_b64, "x-oss-callback-var": cb_var_b64},
+                )
+                put_headers["Content-Length"] = "0"
+                req_zero = urllib.request.Request(put_url, data=b"", headers=put_headers, method="PUT")
+                try:
+                    with urllib.request.urlopen(req_zero, timeout=self.timeout_sec) as resp_zero:
+                        cb_raw = resp_zero.read(65536)
+                    cb_parsed = json.loads(cb_raw.decode("utf-8")) if cb_raw else None
+                    validate_115_api_envelope(cb_parsed, context="oss/callback")
+                except Exception as exc:
+                    raise self._map_http_error(exc) from exc
+                continue
+
+            if not upload_id:
+                init_mp_url, init_mp_headers = _build_oss_v1_url_and_headers(
+                    endpoint=sts["endpoint"],
+                    bucket=bucket,
+                    object_key=object_key,
+                    subresource="uploads",
+                    method="POST",
+                    access_key_id=sts["AccessKeyId"],
+                    access_key_secret=sts["AccessKeySecret"],
+                    security_token=sts["SecurityToken"],
+                )
+                init_mp_headers["Content-Length"] = "0"
+                req_mp = urllib.request.Request(init_mp_url, data=b"", headers=init_mp_headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req_mp, timeout=self.timeout_sec) as resp_mp:
+                        upload_id = _parse_oss_initiate_upload_id(resp_mp.read(65536))
+                except Exception as exc:
+                    raise self._map_http_error(exc) from exc
+                if session_file is not None:
+                    atomic_write_private_json(
+                        session_file,
+                        {
+                            "sha1": file_sha1,
+                            "fileSize": file_size,
+                            "targetCid": target_cid,
+                            "pickCode": pick_code,
+                            "bucket": bucket,
+                            "object": object_key,
+                            "uploadId": upload_id,
+                            "partBytes": self.part_bytes,
+                            "parts": {},
+                        },
+                        mode=0o600,
+                    )
+
+            part_bytes = int(saved_sess.get("partBytes", self.part_bytes)) if isinstance(saved_sess, dict) else self.part_bytes
+            num_parts = (file_size + part_bytes - 1) // part_bytes
+            for part_num in range(1, num_parts + 1):
+                part_offset = (part_num - 1) * part_bytes
+                part_len = min(part_bytes, file_size - part_offset)
+                if part_num in completed_parts:
+                    pct_skip = int((global_cursor + part_offset + part_len) * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_skip), global_cursor + part_offset + part_len, False):
+                        return {"aborted": True, "offsetBytes": global_cursor + part_offset + part_len}
+                    continue
+
+                pct_before = int((global_cursor + part_offset) * 100 // max(1, total_bytes))
+                if not progress_callback(min(99, pct_before), global_cursor + part_offset, False):
+                    return {"aborted": True, "offsetBytes": global_cursor + part_offset}
+
+                subres = f"partNumber={part_num}&uploadId={urllib.parse.quote(upload_id, safe='')}"
+                part_url, part_headers = _build_oss_v1_url_and_headers(
+                    endpoint=sts["endpoint"],
+                    bucket=bucket,
+                    object_key=object_key,
+                    subresource=subres,
+                    method="PUT",
+                    access_key_id=sts["AccessKeyId"],
+                    access_key_secret=sts["AccessKeySecret"],
+                    security_token=sts["SecurityToken"],
+                    content_type="application/octet-stream",
+                )
+                part_headers["Content-Length"] = str(part_len)
+                try:
+                    with _BoundedFileSliceReader(file_path, part_offset, part_len) as slice_reader:
+                        part_req = urllib.request.Request(
+                            part_url,
+                            data=slice_reader,  # type: ignore[arg-type]
+                            headers=part_headers,
+                            method="PUT",
+                        )
+                        with urllib.request.urlopen(part_req, timeout=self.timeout_sec) as resp_part:
+                            etag = str(resp_part.headers.get("ETag") or "").strip()
+                            resp_part.read(4096)
+                except Exception as exc:
+                    raise self._map_http_error(exc) from exc
+
+                if not etag:
+                    raise CloudProviderError("provider_error", f"OSS 分片 {part_num} 响应缺少 ETag")
+                completed_parts[part_num] = etag
+                if session_file is not None:
+                    atomic_write_private_json(
+                        session_file,
+                        {
+                            "sha1": file_sha1,
+                            "fileSize": file_size,
+                            "targetCid": target_cid,
+                            "pickCode": pick_code,
+                            "bucket": bucket,
+                            "object": object_key,
+                            "uploadId": upload_id,
+                            "partBytes": part_bytes,
+                            "parts": {str(k): v for k, v in sorted(completed_parts.items())},
+                        },
+                        mode=0o600,
+                    )
+                done_in_file = part_offset + part_len
+                pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
+                if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
+                    return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
+
+            parts_xml = "".join(
+                f"<Part><PartNumber>{pn}</PartNumber><ETag>{completed_parts[pn]}</ETag></Part>"
+                for pn in range(1, num_parts + 1)
+            )
+            complete_xml = f"<CompleteMultipartUpload>{parts_xml}</CompleteMultipartUpload>".encode("utf-8")
+            comp_url, comp_headers = _build_oss_v1_url_and_headers(
+                endpoint=sts["endpoint"],
+                bucket=bucket,
+                object_key=object_key,
+                subresource=f"uploadId={urllib.parse.quote(upload_id, safe='')}",
+                method="POST",
+                access_key_id=sts["AccessKeyId"],
+                access_key_secret=sts["AccessKeySecret"],
+                security_token=sts["SecurityToken"],
+                content_type="application/xml",
+                extra_oss_headers={"x-oss-callback": cb_b64, "x-oss-callback-var": cb_var_b64},
+            )
+            comp_headers["Content-Length"] = str(len(complete_xml))
+            comp_req = urllib.request.Request(comp_url, data=complete_xml, headers=comp_headers, method="POST")
+            try:
+                with urllib.request.urlopen(comp_req, timeout=self.timeout_sec) as resp_comp:
+                    cb_body = resp_comp.read(65536)
+                cb_json = json.loads(cb_body.decode("utf-8")) if cb_body else None
+                cb_data = validate_115_api_envelope(cb_json, context="oss/callback")
+                if not isinstance(cb_data, dict):
+                    raise CloudProviderError("provider_error", "115 OSS 回调未返回文件元数据对象")
+            except Exception as exc:
+                raise self._map_http_error(exc) from exc
+
+            if session_file is not None:
+                session_file.unlink(missing_ok=True)
+            global_cursor += file_size
+
+        if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        progress_callback(100, total_bytes, True)
+        return {"completed": True, "transferredBytes": total_bytes}
+
+    def execute_download(
+        self,
+        *,
+        access_token: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+    ) -> dict[str, Any]:
+        root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=False)
+        remote_entries: list[dict[str, Any]] = []
+
+        def _walk_115(cid: str, rel_prefix: str) -> None:
+            for item in self._list_children(access_token, cid):
+                name = _validate_safe_remote_entry_name(str(item.get("fn") or ""))
+                rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+                fc = str(item.get("fc") or "").strip()
+                fid = str(item.get("fid") or "").strip()
+                if not fid:
+                    raise CloudProviderError("provider_error", f"115 目录项 ({rel_posix}) 缺少 fid")
+                if fc == "0":
+                    _walk_115(fid, rel_posix)
+                elif fc == "1":
+                    pc = str(item.get("pc") or "").strip()
+                    if not pc:
+                        raise CloudProviderError("provider_error", f"115 文件 ({rel_posix}) 缺少提取码 pc")
+                    remote_entries.append(
+                        {
+                            "fid": fid,
+                            "pickCode": pc,
+                            "relPosix": rel_posix,
+                            "size": max(0, int(item.get("fs") or 0)),
+                            "sha1": str(item.get("sha1") or "").strip().lower(),
+                        }
+                    )
+
+        _walk_115(root_cid, "")
+        remote_entries.sort(key=lambda e: str(e["relPosix"]))
+        total_bytes = sum(int(e["size"]) for e in remote_entries)
+        if not remote_entries:
+            progress_callback(100, 0, True)
+            return {"completed": True, "transferredBytes": 0}
+
+        save_root = host_nas_dir.resolve()
+        save_root.mkdir(parents=True, exist_ok=True)
+        global_cursor = 0
+        for entry in remote_entries:
+            rel_posix = str(entry["relPosix"])
+            f_size = int(entry["size"])
+            dest_file = _prepare_safe_dest_path(save_root, rel_posix)
+
+            desired_in_file = max(0, min(f_size, int(resume_offset_bytes) - global_cursor))
+            if desired_in_file >= f_size and dest_file.is_file() and dest_file.stat().st_size == f_size:
+                global_cursor += f_size
+                continue
+
+            part_path = partial_file_factory(rel_posix)
+            if part_path.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
+            local_start = min(desired_in_file, int(part_path.stat().st_size), f_size) if part_path.is_file() else 0
+
+            pct_init = int((global_cursor + local_start) * 100 // max(1, total_bytes))
+            if not progress_callback(min(99, pct_init), global_cursor + local_start, False):
+                return {"aborted": True, "offsetBytes": global_cursor + local_start}
+
+            _, down_data = self._request_115(
+                "POST",
+                "/open/ufile/downurl",
+                access_token,
+                form={"pick_code": str(entry["pickCode"])},
+            )
+            if not isinstance(down_data, dict) or not down_data:
+                raise CloudProviderError("provider_error", "115 下载链接接口返回空对象")
+            fid_entry = down_data.get(str(entry["fid"])) or next(iter(down_data.values()), None)
+            if not isinstance(fid_entry, dict):
+                raise CloudProviderError("provider_error", "115 下载链接详情格式非法")
+            url_holder = fid_entry.get("url")
+            dl_url = str(url_holder.get("url") if isinstance(url_holder, dict) else (url_holder or "")).strip()
+            if not dl_url:
+                raise CloudProviderError("provider_error", "115 下载链接为空")
+
+            aborted = _stream_download_with_range_and_verify(
+                dl_url=dl_url,
+                dl_headers={"User-Agent": PROVIDER_USER_AGENT},
+                dest_file=dest_file,
+                part_path=part_path,
+                expected_size=f_size,
+                expected_sha1_lower=str(entry["sha1"] or str(fid_entry.get("sha1") or "").lower()),
+                local_start=local_start,
+                global_cursor=global_cursor,
+                total_bytes=total_bytes,
+                timeout_sec=self.timeout_sec,
+                progress_callback=progress_callback,
+                map_http_error=self._map_http_error,
+            )
+            if aborted is not None:
+                return aborted
+            global_cursor += f_size
+
+        if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        progress_callback(100, total_bytes, True)
+        return {"completed": True, "transferredBytes": total_bytes}
+
+
+class AliyunDriveOpenTransferAdapter:
+    """Authentic AliyunDrive Open API (`openapi.alipan.com/adrive/v1.0/...`) transfer implementation."""
+
+    def __init__(
+        self,
+        *,
+        api_base: str,
+        timeout_sec: float,
+        part_bytes: int,
+        map_http_error: Callable[[Exception], CloudProviderError],
+    ) -> None:
+        self.api_base = api_base.rstrip("/")
+        self.timeout_sec = timeout_sec
+        self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
+        self._map_http_error = map_http_error
+
+    def _post_alipan(
+        self,
+        route: str,
+        access_token: str,
+        payload: dict[str, Any],
+        *,
+        required_keys: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{self.api_base}{route}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": PROVIDER_USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw = resp.read(524288)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            try:
+                err_raw = exc.read(16384)
+            finally:
+                exc.close()
+            if err_raw:
+                try:
+                    err_json = json.loads(err_raw.decode("utf-8"))
+                    validate_alipan_api_payload(err_json, context=route)
+                except CloudProviderError:
+                    raise
+                except Exception:
+                    pass
+            if code in (401, 403):
+                raise CloudProviderError("auth_expired", f"阿里云盘授权已失效 (HTTP {code})") from exc
+            raise CloudProviderError("network_error", f"阿里云盘接口响应异常 (HTTP {code})") from exc
+        except Exception as exc:
+            raise self._map_http_error(exc) from exc
+
+        if not raw:
+            raise CloudProviderError("provider_error", f"阿里云盘接口 ({route}) 返回空响应")
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise CloudProviderError("provider_error", f"阿里云盘接口 ({route}) 返回非法 JSON") from exc
+        return validate_alipan_api_payload(parsed, context=route, required_keys=required_keys)
+
+    def get_default_drive_id(self, access_token: str) -> str:
+        info = self._post_alipan(
+            "/adrive/v1.0/user/getDriveInfo",
+            access_token,
+            {},
+            required_keys=("default_drive_id",),
+        )
+        drive_id = str(info.get("default_drive_id") or "").strip()
+        if not drive_id:
+            raise CloudProviderError("provider_error", "阿里云盘未返回有效的 default_drive_id")
+        return drive_id
+
+    def _resolve_folder_id(
+        self,
+        access_token: str,
+        drive_id: str,
+        cloud_path: str,
+        *,
+        ensure_create: bool,
+    ) -> str:
+        norm = normalize_cloud_remote_path(cloud_path)
+        if norm == "/":
+            return "root"
+        if not ensure_create:
+            try:
+                res = self._post_alipan(
+                    "/adrive/v1.0/openFile/get_by_path",
+                    access_token,
+                    {"drive_id": drive_id, "file_path": norm},
+                    required_keys=("file_id", "type"),
+                )
+            except CloudProviderError as exc:
+                if exc.reason == "not_found":
+                    raise CloudProviderError("provider_error", f"阿里云盘目录不存在: {norm}") from exc
+                raise
+            if str(res.get("type") or "") != "folder" or not str(res.get("file_id") or "").strip():
+                raise CloudProviderError("provider_error", f"阿里云盘目标路径不是目录: {norm}")
+            return str(res["file_id"]).strip()
+
+        parent_id = "root"
+        for seg in [s for s in norm.split("/") if s]:
+            created = self._post_alipan(
+                "/adrive/v1.0/openFile/create",
+                access_token,
+                {
+                    "drive_id": drive_id,
+                    "parent_file_id": parent_id,
+                    "name": seg,
+                    "type": "folder",
+                    "check_name_mode": "refuse",
+                },
+                required_keys=("file_id",),
+            )
+            fid = str(created.get("file_id") or "").strip()
+            if not fid:
+                raise CloudProviderError("provider_error", f"阿里云盘目录创建未返回 file_id: {seg}")
+            parent_id = fid
+        return parent_id
+
+    def _get_part_upload_url(
+        self,
+        access_token: str,
+        drive_id: str,
+        file_id: str,
+        upload_id: str,
+        part_number: int,
+    ) -> str:
+        res = self._post_alipan(
+            "/adrive/v1.0/openFile/getUploadUrl",
+            access_token,
+            {
+                "drive_id": drive_id,
+                "file_id": file_id,
+                "upload_id": upload_id,
+                "part_info_list": [{"part_number": part_number}],
+            },
+            required_keys=("part_info_list",),
+        )
+        plist = res.get("part_info_list")
+        if not isinstance(plist, list) or not plist or not isinstance(plist[0], dict):
+            raise CloudProviderError("provider_error", "阿里云盘 getUploadUrl 未返回有效分片地址")
+        upload_url = str(plist[0].get("upload_url") or "").strip()
+        if not upload_url:
+            raise CloudProviderError("provider_error", "阿里云盘分片 upload_url 为空")
+        return upload_url
+
+    def execute_upload(
+        self,
+        *,
+        access_token: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None,
+    ) -> dict[str, Any]:
+        local_entries = _collect_local_regular_files(host_nas_dir)
+        total_bytes = sum(sz for _, _, sz in local_entries)
+        drive_id = self.get_default_drive_id(access_token)
+        root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=True)
+        folder_cache: dict[str, str] = {"": root_folder_id}
+        global_cursor = 0
+
+        for rel_posix, file_path, file_size in local_entries:
+            rel_obj = Path(rel_posix)
+            parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
+            if parent_rel not in folder_cache:
+                sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
+                folder_cache[parent_rel] = self._resolve_folder_id(
+                    access_token, drive_id, sub_cloud, ensure_create=True
+                )
+            parent_folder_id = folder_cache[parent_rel]
+            file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path)
+
+            session_file = upload_state_factory(f"ali-up-{rel_posix}") if upload_state_factory else None
+            saved_sess = read_private_json(session_file, default=None) if (session_file and session_file.is_file()) else None
+
+            if (
+                int(resume_offset_bytes) >= global_cursor + file_size
+                and file_size > 0
+                and not isinstance(saved_sess, dict)
+            ):
+                global_cursor += file_size
+                continue
+
+            pct_start = int(global_cursor * 100 // max(1, total_bytes))
+            if not progress_callback(min(99, pct_start), global_cursor, False):
+                return {"aborted": True, "offsetBytes": global_cursor}
+
+            part_bytes = int(saved_sess.get("partBytes", self.part_bytes)) if isinstance(saved_sess, dict) else self.part_bytes
+            num_parts = max(1, (file_size + part_bytes - 1) // part_bytes) if file_size > 0 else 1
+
+            resuming_file = (
+                isinstance(saved_sess, dict)
+                and saved_sess.get("driveId") == drive_id
+                and saved_sess.get("sha1") == file_sha1
+                and int(saved_sess.get("fileSize", -1)) == file_size
+                and bool(saved_sess.get("fileId"))
+                and bool(saved_sess.get("uploadId"))
+            )
+            part_urls: dict[int, str] = {}
+            if resuming_file:
+                assert isinstance(saved_sess, dict)
+                file_id = str(saved_sess["fileId"])
+                upload_id = str(saved_sess["uploadId"])
+                completed_parts: set[int] = {int(x) for x in (saved_sess.get("completedParts") or [])}
+            else:
+                create_res = self._post_alipan(
+                    "/adrive/v1.0/openFile/create",
+                    access_token,
+                    {
+                        "drive_id": drive_id,
+                        "parent_file_id": parent_folder_id,
+                        "name": rel_obj.name,
+                        "type": "file",
+                        "check_name_mode": "auto_rename",
+                        "size": file_size,
+                        "content_hash": file_sha1.lower(),
+                        "content_hash_name": "sha1",
+                        "part_info_list": [{"part_number": i} for i in range(1, num_parts + 1)],
+                    },
+                    required_keys=("file_id",),
+                )
+                file_id = str(create_res.get("file_id") or "").strip()
+                if not file_id:
+                    raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
+                if create_res.get("rapid_upload") is True or create_res.get("exist") is True:
+                    if session_file is not None:
+                        session_file.unlink(missing_ok=True)
+                    global_cursor += file_size
+                    continue
+
+                upload_id = str(create_res.get("upload_id") or "").strip()
+                if not upload_id:
+                    raise CloudProviderError("provider_error", "阿里云盘创建分片上传未返回 upload_id")
+                for p_item in create_res.get("part_info_list") or []:
+                    if isinstance(p_item, dict) and p_item.get("part_number") and p_item.get("upload_url"):
+                        part_urls[int(p_item["part_number"])] = str(p_item["upload_url"]).strip()
+                completed_parts = set()
+                if session_file is not None:
+                    atomic_write_private_json(
+                        session_file,
+                        {
+                            "driveId": drive_id,
+                            "fileId": file_id,
+                            "uploadId": upload_id,
+                            "sha1": file_sha1,
+                            "fileSize": file_size,
+                            "partBytes": part_bytes,
+                            "completedParts": [],
+                        },
+                        mode=0o600,
+                    )
+
+            for part_num in range(1, num_parts + 1):
+                part_offset = (part_num - 1) * part_bytes
+                part_len = min(part_bytes, file_size - part_offset) if file_size > 0 else 0
+                if part_num in completed_parts:
+                    pct_skip = int((global_cursor + part_offset + part_len) * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_skip), global_cursor + part_offset + part_len, False):
+                        return {"aborted": True, "offsetBytes": global_cursor + part_offset + part_len}
+                    continue
+
+                pct_before = int((global_cursor + part_offset) * 100 // max(1, total_bytes))
+                if not progress_callback(min(99, pct_before), global_cursor + part_offset, False):
+                    return {"aborted": True, "offsetBytes": global_cursor + part_offset}
+
+                upload_url = part_urls.get(part_num) or self._get_part_upload_url(
+                    access_token, drive_id, file_id, upload_id, part_num
+                )
+                put_headers = {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(part_len),
+                    "User-Agent": PROVIDER_USER_AGENT,
+                }
+                try:
+                    with _BoundedFileSliceReader(file_path, part_offset, part_len) as slice_reader:
+                        put_req = urllib.request.Request(
+                            upload_url,
+                            data=slice_reader,  # type: ignore[arg-type]
+                            headers=put_headers,
+                            method="PUT",
+                        )
+                        with urllib.request.urlopen(put_req, timeout=self.timeout_sec) as resp_put:
+                            resp_put.read(4096)
+                except Exception as exc:
+                    raise self._map_http_error(exc) from exc
+
+                completed_parts.add(part_num)
+                if session_file is not None:
+                    atomic_write_private_json(
+                        session_file,
+                        {
+                            "driveId": drive_id,
+                            "fileId": file_id,
+                            "uploadId": upload_id,
+                            "sha1": file_sha1,
+                            "fileSize": file_size,
+                            "partBytes": part_bytes,
+                            "completedParts": sorted(completed_parts),
+                        },
+                        mode=0o600,
+                    )
+                done_in_file = part_offset + part_len
+                pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
+                if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
+                    return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
+
+            comp_res = self._post_alipan(
+                "/adrive/v1.0/openFile/complete",
+                access_token,
+                {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
+                required_keys=("file_id",),
+            )
+            if not str(comp_res.get("file_id") or "").strip():
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
+            if session_file is not None:
+                session_file.unlink(missing_ok=True)
+            global_cursor += file_size
+
+        if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        progress_callback(100, total_bytes, True)
+        return {"completed": True, "transferredBytes": total_bytes}
+
+    def execute_download(
+        self,
+        *,
+        access_token: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+    ) -> dict[str, Any]:
+        drive_id = self.get_default_drive_id(access_token)
+        root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=False)
+        remote_entries: list[dict[str, Any]] = []
+
+        def _walk_alipan(folder_id: str, rel_prefix: str) -> None:
+            marker: str | None = None
+            while True:
+                req_body: dict[str, Any] = {
+                    "drive_id": drive_id,
+                    "parent_file_id": folder_id,
+                    "limit": 200,
+                }
+                if marker:
+                    req_body["marker"] = marker
+                res = self._post_alipan(
+                    "/adrive/v1.0/openFile/list",
+                    access_token,
+                    req_body,
+                    required_keys=("items",),
+                )
+                items = res.get("items")
+                if not isinstance(items, list):
+                    raise CloudProviderError("provider_error", "阿里云盘文件列表 items 不是数组")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = _validate_safe_remote_entry_name(str(item.get("name") or ""))
+                    fid = str(item.get("file_id") or "").strip()
+                    if not fid:
+                        raise CloudProviderError("provider_error", f"阿里云盘目录项 ({name}) 缺少 file_id")
+                    rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+                    item_type = str(item.get("type") or "").strip()
+                    if item_type == "folder":
+                        _walk_alipan(fid, rel_posix)
+                    elif item_type == "file":
+                        hash_name = str(item.get("content_hash_name") or "sha1").lower()
+                        c_hash = str(item.get("content_hash") or "").strip().lower() if hash_name == "sha1" else ""
+                        remote_entries.append(
+                            {
+                                "fileId": fid,
+                                "relPosix": rel_posix,
+                                "size": max(0, int(item.get("size") or 0)),
+                                "sha1": c_hash,
+                            }
+                        )
+                next_marker = str(res.get("next_marker") or "").strip()
+                if not next_marker:
+                    break
+                marker = next_marker
+
+        _walk_alipan(root_folder_id, "")
+        remote_entries.sort(key=lambda e: str(e["relPosix"]))
+        total_bytes = sum(int(e["size"]) for e in remote_entries)
+        if not remote_entries:
+            progress_callback(100, 0, True)
+            return {"completed": True, "transferredBytes": 0}
+
+        save_root = host_nas_dir.resolve()
+        save_root.mkdir(parents=True, exist_ok=True)
+        global_cursor = 0
+        for entry in remote_entries:
+            rel_posix = str(entry["relPosix"])
+            f_size = int(entry["size"])
+            dest_file = _prepare_safe_dest_path(save_root, rel_posix)
+
+            desired_in_file = max(0, min(f_size, int(resume_offset_bytes) - global_cursor))
+            if desired_in_file >= f_size and dest_file.is_file() and dest_file.stat().st_size == f_size:
+                global_cursor += f_size
+                continue
+
+            part_path = partial_file_factory(rel_posix)
+            if part_path.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
+            local_start = min(desired_in_file, int(part_path.stat().st_size), f_size) if part_path.is_file() else 0
+
+            pct_init = int((global_cursor + local_start) * 100 // max(1, total_bytes))
+            if not progress_callback(min(99, pct_init), global_cursor + local_start, False):
+                return {"aborted": True, "offsetBytes": global_cursor + local_start}
+
+            dl_res = self._post_alipan(
+                "/adrive/v1.0/openFile/getDownloadUrl",
+                access_token,
+                {"drive_id": drive_id, "file_id": str(entry["fileId"])},
+                required_keys=("url",),
+            )
+            dl_url = str(dl_res.get("url") or "").strip()
+            if not dl_url:
+                raise CloudProviderError("provider_error", "阿里云盘 getDownloadUrl 返回空 url")
+
+            aborted = _stream_download_with_range_and_verify(
+                dl_url=dl_url,
+                dl_headers={"User-Agent": PROVIDER_USER_AGENT},
+                dest_file=dest_file,
+                part_path=part_path,
+                expected_size=f_size,
+                expected_sha1_lower=str(entry["sha1"]),
+                local_start=local_start,
+                global_cursor=global_cursor,
+                total_bytes=total_bytes,
+                timeout_sec=self.timeout_sec,
+                progress_callback=progress_callback,
+                map_http_error=self._map_http_error,
+            )
+            if aborted is not None:
+                return aborted
+            global_cursor += f_size
+
+        if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        progress_callback(100, total_bytes, True)
+        return {"completed": True, "transferredBytes": total_bytes}
+
+
 class RealHttpCloudProviderGateway:
-    """Production HTTPS gateway calling official 115 / AliyunDrive OAuth & file transfer endpoints.
+    """Production HTTPS gateway calling official 115 Open & AliyunDrive Open OAuth and transfer APIs.
 
     Follows AGENTS.md boundary: never fabricates authorization completion or fake transfers when
     external OAuth credentials or network reachability are absent.
@@ -273,34 +1575,24 @@ class RealHttpCloudProviderGateway:
         "115sync": "https://proapi.115.com",
         "aliyundrivesync": "https://openapi.alipan.com",
     }
-    TRANSFER_ROUTES: dict[str, dict[str, str]] = {
-        "115sync": {
-            "health": "/open/user/info",
-            "list": "/open/ufile/files",
-            "upload_chunk": "/open/upload/chunk",
-            "upload_complete": "/open/upload/complete",
-            "download": "/open/ufile/download",
-        },
-        "aliyundrivesync": {
-            "health": "/adrive/v1.0/user/getDriveInfo",
-            "list": "/adrive/v1.0/openFile/list",
-            "upload_chunk": "/adrive/v1.0/openFile/upload_chunk",
-            "upload_complete": "/adrive/v1.0/openFile/complete",
-            "download": "/adrive/v1.0/openFile/download",
-        },
-    }
 
     def __init__(
         self,
         timeout_sec: float = 8.0,
         api_base_overrides: dict[str, str] | None = None,
+        upload_part_bytes: int | None = None,
     ) -> None:
         self.timeout_sec = timeout_sec
         self.api_base_overrides = {
             k: v.rstrip("/") for k, v in (api_base_overrides or {}).items() if v
         }
+        self.upload_part_bytes = upload_part_bytes
+        self._pkce_verifiers: dict[str, str] = {}
+        self._pkce_lock = threading.Lock()
 
     def _oauth_urls(self, provider_id: str) -> tuple[str, str]:
+        if provider_id not in self.ENDPOINTS:
+            raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
         override = self.api_base_overrides.get(provider_id)
         if override:
             default_auth, default_token = self.ENDPOINTS[provider_id]
@@ -310,6 +1602,8 @@ class RealHttpCloudProviderGateway:
         return self.ENDPOINTS[provider_id]
 
     def _transfer_base(self, provider_id: str) -> str:
+        if provider_id not in self.TRANSFER_BASES:
+            raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
         return self.api_base_overrides.get(provider_id) or self.TRANSFER_BASES[provider_id]
 
     @staticmethod
@@ -330,15 +1624,36 @@ class RealHttpCloudProviderGateway:
 
     def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
         auth_url, _ = self._oauth_urls(provider_id)
-        payload = urllib.parse.urlencode({"client_id": app_id, "scope": "user:base,file:all:read,file:all:write"}).encode(
-            "utf-8"
-        )
-        req = urllib.request.Request(
-            auth_url,
-            data=payload,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-            method="POST",
-        )
+        code_verifier = ""
+        if provider_id == "115sync":
+            code_verifier = secrets.token_urlsafe(32)[:48]
+            code_challenge = base64.b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest()).decode("ascii")
+            payload = urllib.parse.urlencode(
+                {
+                    "client_id": app_id,
+                    "code_challenge": code_challenge,
+                    "code_challenge_method": "sha256",
+                }
+            ).encode("utf-8")
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": PROVIDER_USER_AGENT,
+            }
+        else:
+            payload = json.dumps(
+                {
+                    "client_id": app_id,
+                    "scopes": ["user:base", "file:all:read", "file:all:write"],
+                }
+            ).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": PROVIDER_USER_AGENT,
+            }
+
+        req = urllib.request.Request(auth_url, data=payload, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8"))
@@ -354,6 +1669,8 @@ class RealHttpCloudProviderGateway:
             raise CloudProviderError("network_error", "暂时无法验证，请重试") from exc
 
         if isinstance(data, dict):
+            if data.get("state") is False or (data.get("state") == 0 and "state" in data):
+                raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
             err_code = str(data.get("code") or data.get("error") or "").lower()
             if err_code and err_code not in ("0", "200", "ok"):
                 raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
@@ -361,12 +1678,61 @@ class RealHttpCloudProviderGateway:
             token = str(inner.get("uid") or inner.get("sid") or inner.get("device_code") or "").strip()
             qr_url = str(inner.get("qrcode") or inner.get("qrCodeUrl") or "").strip()
             if token and qr_url:
+                if provider_id == "115sync" and code_verifier:
+                    with self._pkce_lock:
+                        if len(self._pkce_verifiers) >= 64:
+                            self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
+                        self._pkce_verifiers[token] = code_verifier
                 return {
                     "qrCodeToken": token,
                     "qrUrl": qr_url,
                     "expiresInSec": int(inner.get("expires_in") or 300),
                 }
         raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+
+    def _fetch_account_profile(
+        self,
+        provider_id: str,
+        access_token: str,
+        fallback_user_id: str,
+        fallback_user_name: str,
+    ) -> tuple[str, str, str, str]:
+        if provider_id == "115sync":
+            adapter = Open115TransferAdapter(
+                api_base=self._transfer_base("115sync"),
+                timeout_sec=self.timeout_sec,
+                part_bytes=self.upload_part_bytes or DEFAULT_115_PART_BYTES,
+                map_http_error=self._map_http_error,
+            )
+            _, info = adapter._request_115("GET", "/open/user/info", access_token)
+            if not isinstance(info, dict):
+                raise CloudProviderError("provider_error", "115 用户资料响应格式非法")
+            uid = str(info.get("user_id") or fallback_user_id).strip()
+            uname = str(info.get("user_name") or fallback_user_name or uid).strip()
+            space = info.get("rt_space_info") if isinstance(info.get("rt_space_info"), dict) else {}
+            used = str(((space.get("all_use") or {}) if isinstance(space.get("all_use"), dict) else {}).get("size_format") or "已授权")
+            total = str(((space.get("all_total") or {}) if isinstance(space.get("all_total"), dict) else {}).get("size_format") or "云端配额已连接")
+            if not uid:
+                raise CloudProviderError("provider_error", "115 用户资料缺少稳定 user_id")
+            return uid, uname, used, total
+
+        ali_adapter = AliyunDriveOpenTransferAdapter(
+            api_base=self._transfer_base("aliyundrivesync"),
+            timeout_sec=self.timeout_sec,
+            part_bytes=self.upload_part_bytes or DEFAULT_ALIPAN_PART_BYTES,
+            map_http_error=self._map_http_error,
+        )
+        info = ali_adapter._post_alipan(
+            "/adrive/v1.0/user/getDriveInfo",
+            access_token,
+            {},
+            required_keys=("default_drive_id",),
+        )
+        uid = str(info.get("user_id") or fallback_user_id).strip()
+        uname = str(info.get("nick_name") or info.get("name") or fallback_user_name or uid).strip()
+        if not uid:
+            raise CloudProviderError("provider_error", "阿里云盘用户资料缺少稳定 user_id")
+        return uid, uname, "已授权", "云端配额已连接"
 
     def poll_device_auth(
         self,
@@ -375,15 +1741,72 @@ class RealHttpCloudProviderGateway:
         qr_code_token: str,
     ) -> dict[str, Any]:
         _, token_url = self._oauth_urls(provider_id)
-        payload = urllib.parse.urlencode(
-            {"client_id": app_id, "code": qr_code_token, "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            token_url,
-            data=payload,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-            method="POST",
-        )
+        if provider_id == "115sync":
+            with self._pkce_lock:
+                verifier = self._pkce_verifiers.get(qr_code_token, "")
+            form_fields = {"uid": qr_code_token, "client_id": app_id}
+            if verifier:
+                form_fields["code_verifier"] = verifier
+            req = urllib.request.Request(
+                token_url,
+                data=urllib.parse.urlencode(form_fields).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                    "User-Agent": PROVIDER_USER_AGENT,
+                },
+                method="POST",
+            )
+        else:
+            auth_code = ""
+            oauth_base = self.api_base_overrides.get("aliyundrivesync") or "https://openapi.alipan.com"
+            status_url = f"{oauth_base}/oauth/authorize/{urllib.parse.quote(qr_code_token, safe='')}/status"
+            st_req = urllib.request.Request(
+                status_url,
+                headers={"Accept": "application/json", "User-Agent": PROVIDER_USER_AGENT},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(st_req, timeout=self.timeout_sec) as st_resp:
+                    st_data = json.loads(st_resp.read(32768).decode("utf-8"))
+                if isinstance(st_data, dict):
+                    qr_st = str(st_data.get("status") or "").strip()
+                    if qr_st == "QRCodeExpired":
+                        return {"status": "expired"}
+                    if qr_st in ("WaitLogin", "ScanSuccess"):
+                        return {"status": "pending"}
+                    if qr_st == "LoginSuccess":
+                        auth_code = str(st_data.get("authCode") or "").strip()
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                exc.close()
+                if code != 404:
+                    if code in (400, 401):
+                        return {"status": "pending"}
+                    raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+            except Exception as exc:
+                raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+
+            token_body = (
+                {"client_id": app_id, "grant_type": "authorization_code", "code": auth_code}
+                if auth_code
+                else {
+                    "client_id": app_id,
+                    "code": qr_code_token,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                }
+            )
+            req = urllib.request.Request(
+                token_url,
+                data=json.dumps(token_body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": PROVIDER_USER_AGENT,
+                },
+                method="POST",
+            )
+
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8"))
@@ -397,19 +1820,31 @@ class RealHttpCloudProviderGateway:
 
         if isinstance(data, dict):
             status_str = str(data.get("status") or "").lower()
-            if status_str in ("expired", "qrcodeexpired"):
+            code_str = str(data.get("code") or data.get("errno") or "").strip()
+            if status_str in ("expired", "qrcodeexpired") or code_str in ("40140119",):
                 return {"status": "expired"}
-            access_tok = str(data.get("access_token") or "").strip()
-            acct_id = str(data.get("user_id") or "").strip()
-            if access_tok and acct_id:
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            access_tok = str(inner.get("access_token") or data.get("access_token") or "").strip()
+            refresh_tok = str(inner.get("refresh_token") or data.get("refresh_token") or "").strip()
+            if access_tok:
+                raw_uid = str(inner.get("user_id") or data.get("user_id") or "").strip()
+                raw_uname = str(inner.get("user_name") or data.get("user_name") or "").strip()
+                if raw_uid:
+                    acct_id, acct_name, q_used, q_total = raw_uid, (raw_uname or raw_uid), "已授权", "云端配额已连接"
+                else:
+                    acct_id, acct_name, q_used, q_total = self._fetch_account_profile(
+                        provider_id, access_tok, raw_uid, raw_uname
+                    )
+                with self._pkce_lock:
+                    self._pkce_verifiers.pop(qr_code_token, None)
                 return {
                     "status": "authorized",
                     "accountId": acct_id,
-                    "accountName": str(data.get("user_name") or acct_id),
-                    "quotaUsedText": "已授权",
-                    "quotaTotalText": "云端配额已连接",
+                    "accountName": acct_name,
+                    "quotaUsedText": q_used,
+                    "quotaTotalText": q_total,
                     "accessToken": access_tok,
-                    "refreshToken": str(data.get("refresh_token") or ""),
+                    "refreshToken": refresh_tok,
                 }
         return {"status": "pending"}
 
@@ -421,43 +1856,27 @@ class RealHttpCloudProviderGateway:
     ) -> dict[str, Any]:
         if not app_id or not access_token:
             raise CloudProviderError("auth_expired", "登录授权已过期")
-        base = self._transfer_base(provider_id)
-        route = self.TRANSFER_ROUTES[provider_id]["health"]
-        method = "POST" if provider_id == "aliyundrivesync" else "GET"
-        body = b"{}" if method == "POST" else None
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "X-Client-Id": app_id,
-            "Accept": "application/json",
-            "User-Agent": "XiaomiNASPluginHub/1.0",
-        }
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(
-            f"{base}{route}",
-            data=body,
-            headers=headers,
-            method=method,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw = resp.read(32768)
-            parsed = json.loads(raw.decode("utf-8")) if raw else None
-            if provider_id == "115sync":
-                info = validate_115_api_envelope(parsed, context="user/info")
-                if not isinstance(info, dict):
-                    raise CloudProviderError("provider_error", "115 用户健康探针缺少对象负载")
-            else:
-                checked = validate_alipan_api_payload(
-                    parsed,
-                    context="user/getDriveInfo",
-                    required_keys=("default_drive_id",),
-                )
-                if not str(checked.get("default_drive_id") or "").strip():
-                    raise CloudProviderError("provider_error", "阿里云盘健康探针未返回有效 default_drive_id")
-        except Exception as exc:
-            raise self._map_http_error(exc) from exc
-        return {"ok": True}
+        if provider_id == "115sync":
+            adapter_115 = Open115TransferAdapter(
+                api_base=self._transfer_base("115sync"),
+                timeout_sec=self.timeout_sec,
+                part_bytes=self.upload_part_bytes or DEFAULT_115_PART_BYTES,
+                map_http_error=self._map_http_error,
+            )
+            _, info = adapter_115._request_115("GET", "/open/user/info", access_token)
+            if not isinstance(info, dict):
+                raise CloudProviderError("provider_error", "115 用户健康探针缺少对象负载")
+            return {"ok": True}
+        if provider_id == "aliyundrivesync":
+            adapter_ali = AliyunDriveOpenTransferAdapter(
+                api_base=self._transfer_base("aliyundrivesync"),
+                timeout_sec=self.timeout_sec,
+                part_bytes=self.upload_part_bytes or DEFAULT_ALIPAN_PART_BYTES,
+                map_http_error=self._map_http_error,
+            )
+            adapter_ali.get_default_drive_id(access_token)
+            return {"ok": True}
+        raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
 
     def execute_resumable_sync(
         self,
@@ -471,265 +1890,64 @@ class RealHttpCloudProviderGateway:
         resume_offset_bytes: int,
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
+        upload_state_factory: Callable[[str], Path] | None = None,
     ) -> dict[str, Any]:
         if not app_id or not access_token:
             raise CloudProviderError("auth_expired", "登录授权已失效，无法执行同步任务")
-        base = self._transfer_base(provider_id)
-        routes = self.TRANSFER_ROUTES[provider_id]
-        common_headers = {
-            "Authorization": f"Bearer {access_token}",
-            "X-Client-Id": app_id,
-            "Accept": "application/json",
-            "User-Agent": "XiaomiNASPluginHub/1.0",
-        }
-
-        def _validate_step_json(raw_bytes: bytes, *, step_name: str, alipan_required: tuple[str, ...] = ()) -> Any:
-            if not raw_bytes:
-                raise CloudProviderError("provider_error", f"云盘接口 ({step_name}) 返回了空响应体")
-            parsed_step = json.loads(raw_bytes.decode("utf-8"))
-            if provider_id == "115sync":
-                return validate_115_api_envelope(
-                    parsed_step,
-                    context=step_name,
-                    allow_empty_list_when_zero_count=(step_name == "ufile/files"),
-                )
-            return validate_alipan_api_payload(
-                parsed_step,
-                context=step_name,
-                required_keys=alipan_required,
-            )
-
-        if direction == "upload":
-            local_entries = _collect_local_regular_files(host_nas_dir)
-            total_bytes = sum(sz for _, _, sz in local_entries)
-            global_cursor = 0
-            committed_meta: list[dict[str, Any]] = []
-
-            for rel_posix, file_path, file_size in local_entries:
-                local_start = max(0, min(file_size, int(resume_offset_bytes) - global_cursor))
-                hasher = hashlib.sha256()
-                with file_path.open("rb") as fh:
-                    pos = 0
-                    while pos < local_start:
-                        skip_buf = fh.read(min(TRANSFER_CHUNK_BYTES, local_start - pos))
-                        if not skip_buf:
-                            break
-                        hasher.update(skip_buf)
-                        pos += len(skip_buf)
-
-                    while pos < file_size:
-                        pct_before = int((global_cursor + pos) * 100 // max(1, total_bytes))
-                        if not progress_callback(pct_before, global_cursor + pos, False):
-                            return {"aborted": True, "offsetBytes": global_cursor + pos}
-                        chunk = fh.read(TRANSFER_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        hasher.update(chunk)
-                        chunk_req = urllib.request.Request(
-                            f"{base}{routes['upload_chunk']}",
-                            data=chunk,
-                            headers={
-                                **common_headers,
-                                "Content-Type": "application/octet-stream",
-                                "X-Cloud-Path": urllib.parse.quote(cloud_path),
-                                "X-File-Relpath": urllib.parse.quote(rel_posix),
-                                "Content-Range": f"bytes {pos}-{pos + len(chunk) - 1}/{file_size}",
-                            },
-                            method="PUT",
-                        )
-                        try:
-                            with urllib.request.urlopen(chunk_req, timeout=self.timeout_sec) as resp:
-                                raw_chunk = resp.read(16384)
-                            if raw_chunk:
-                                _validate_step_json(raw_chunk, step_name="upload/chunk")
-                        except Exception as exc:
-                            raise self._map_http_error(exc) from exc
-                        pos += len(chunk)
-                        pct_after = int((global_cursor + pos) * 100 // max(1, total_bytes))
-                        if not progress_callback(min(99, pct_after), global_cursor + pos, False):
-                            return {"aborted": True, "offsetBytes": global_cursor + pos}
-
-                committed_meta.append(
-                    {"name": rel_posix, "size": file_size, "sha256": hasher.hexdigest()}
-                )
-                global_cursor += file_size
-
-            if not progress_callback(100, total_bytes, False):
-                return {"aborted": True, "offsetBytes": total_bytes}
-            commit_body = json.dumps(
-                {"cloudPath": cloud_path, "files": committed_meta}, ensure_ascii=False
-            ).encode("utf-8")
-            commit_req = urllib.request.Request(
-                f"{base}{routes['upload_complete']}",
-                data=commit_body,
-                headers={**common_headers, "Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(commit_req, timeout=self.timeout_sec) as resp:
-                    raw_commit_bytes = resp.read(65536)
-                commit_data = _validate_step_json(
-                    raw_commit_bytes,
-                    step_name="upload/complete",
-                    alipan_required=("file_id",),
-                )
-            except Exception as exc:
-                raise self._map_http_error(exc) from exc
-            if provider_id == "115sync" and not isinstance(commit_data, dict):
-                raise CloudProviderError("provider_error", "115 上传完成回执缺少有效文件元数据")
-
-            progress_callback(100, total_bytes, True)
-            return {"completed": True, "transferredBytes": total_bytes}
-
-        # direction == "download"
-        list_url = f"{base}{routes['list']}?path={urllib.parse.quote(cloud_path)}"
-        list_req = urllib.request.Request(list_url, headers=common_headers, method="GET")
-        try:
-            with urllib.request.urlopen(list_req, timeout=self.timeout_sec) as resp:
-                raw_list_bytes = resp.read(262144)
-            validated_list = _validate_step_json(
-                raw_list_bytes,
-                step_name="ufile/files" if provider_id == "115sync" else "openFile/list",
-                alipan_required=("items",),
-            )
-        except Exception as exc:
-            raise self._map_http_error(exc) from exc
+        if direction not in VALID_DIRECTIONS:
+            raise CloudProviderError("provider_error", f"不支持的同步方向: {direction}")
 
         if provider_id == "115sync":
-            if isinstance(validated_list, list):
-                items_raw = validated_list
-            elif isinstance(validated_list, dict) and isinstance(validated_list.get("files"), list):
-                items_raw = validated_list["files"]
-            else:
-                raise CloudProviderError("provider_error", "115 文件列表缺少明确的数组结构")
-        else:
-            if not isinstance(validated_list, dict) or not isinstance(validated_list.get("items"), list):
-                raise CloudProviderError("provider_error", "阿里云盘文件列表缺少明确的 items 数组")
-            items_raw = validated_list["items"]
-        remote_entries: list[dict[str, Any]] = []
-        for item in items_raw:
-            if not isinstance(item, dict):
-                continue
-            rel_name = str(item.get("name") or "").strip().lstrip("/")
-            if not rel_name or "\x00" in rel_name or "\\" in rel_name:
-                raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "远端文件名称非法")
-            rel_p = Path(rel_name)
-            if rel_p.is_absolute() or ".." in rel_p.parts or not rel_p.parts:
-                raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "远端文件路径包含越权路径段")
-            remote_entries.append(
-                {
-                    "relPosix": rel_p.as_posix(),
-                    "size": max(0, int(item.get("size") or 0)),
-                    "sha256": str(item.get("sha256") or "").strip().lower(),
-                    "downloadUrl": str(item.get("downloadUrl") or "").strip(),
-                }
+            adapter_115 = Open115TransferAdapter(
+                api_base=self._transfer_base("115sync"),
+                timeout_sec=self.timeout_sec,
+                part_bytes=self.upload_part_bytes or DEFAULT_115_PART_BYTES,
+                map_http_error=self._map_http_error,
             )
-        remote_entries.sort(key=lambda e: str(e["relPosix"]))
-        total_bytes = sum(int(e["size"]) for e in remote_entries)
-        if not remote_entries:
-            progress_callback(100, 0, True)
-            return {"completed": True, "transferredBytes": 0}
-
-        save_root = host_nas_dir.resolve()
-        save_root.mkdir(parents=True, exist_ok=True)
-        global_cursor = 0
-        for entry in remote_entries:
-            rel_posix = str(entry["relPosix"])
-            f_size = int(entry["size"])
-            expected_sha = str(entry["sha256"])
-            rel_obj = Path(rel_posix)
-
-            walk_dir = save_root
-            for seg in rel_obj.parts[:-1]:
-                walk_dir = walk_dir / seg
-                if walk_dir.exists() or walk_dir.is_symlink():
-                    st_dir = os.lstat(walk_dir)
-                    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-                        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标子目录包含非法符号链接")
-                else:
-                    walk_dir.mkdir(parents=True, exist_ok=True)
-
-            dest_file = walk_dir / rel_obj.parts[-1]
-            if dest_file.exists() or dest_file.is_symlink():
-                st_dest = os.lstat(dest_file)
-                if stat.S_ISLNK(st_dest.st_mode):
-                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件包含非法符号链接")
-
-            desired_in_file = max(0, min(f_size, int(resume_offset_bytes) - global_cursor))
-            if desired_in_file >= f_size and dest_file.is_file() and dest_file.stat().st_size == f_size:
-                global_cursor += f_size
-                continue
-
-            part_path = partial_file_factory(rel_posix)
-            if part_path.is_symlink():
-                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
-            if part_path.is_file():
-                local_start = min(desired_in_file, int(part_path.stat().st_size), f_size)
-            else:
-                local_start = 0
-
-            pct_init = int((global_cursor + local_start) * 100 // max(1, total_bytes))
-            if not progress_callback(min(99, pct_init), global_cursor + local_start, False):
-                return {"aborted": True, "offsetBytes": global_cursor + local_start}
-
-            dl_url = entry["downloadUrl"] or (
-                f"{base}{routes['download']}?cloudPath={urllib.parse.quote(cloud_path)}&file={urllib.parse.quote(rel_posix)}"
-            )
-            dl_headers = dict(common_headers)
-            if local_start > 0:
-                dl_headers["Range"] = f"bytes={local_start}-"
-            dl_req = urllib.request.Request(dl_url, headers=dl_headers, method="GET")
-
-            try:
-                with urllib.request.urlopen(dl_req, timeout=self.timeout_sec) as resp:
-                    write_offset = local_start if getattr(resp, "status", 200) == 206 else 0
-                    fd = os.open(part_path, os.O_WRONLY | os.O_CREAT, 0o600)
-                    with os.fdopen(fd, "r+b") as pfh:
-                        pfh.seek(write_offset)
-                        pfh.truncate(write_offset)
-                        cur_pos = write_offset
-                        while True:
-                            chunk = resp.read(TRANSFER_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            pfh.write(chunk)
-                            cur_pos += len(chunk)
-                            pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
-                            if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
-                                pfh.flush()
-                                return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
-                        pfh.flush()
-            except SecurityBoundaryError:
-                raise
-            except Exception as exc:
-                raise self._map_http_error(exc) from exc
-
-            # Stream-verify downloaded .part file in bounded 64 KiB buffers before atomic replace
-            verify_hasher = hashlib.sha256()
-            verified_len = 0
-            with part_path.open("rb") as vfh:
-                while True:
-                    vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
-                    if not vbuf:
-                        break
-                    verify_hasher.update(vbuf)
-                    verified_len += len(vbuf)
-            if verified_len != f_size:
-                raise CloudProviderError(
-                    "network_error",
-                    f"下载文件大小不完整 ({verified_len}/{f_size} B)，已保留断点供后续重试",
+            if direction == "upload":
+                return adapter_115.execute_upload(
+                    access_token=access_token,
+                    host_nas_dir=host_nas_dir,
+                    cloud_path=cloud_path,
+                    resume_offset_bytes=resume_offset_bytes,
+                    progress_callback=progress_callback,
+                    upload_state_factory=upload_state_factory,
                 )
-            if expected_sha and verify_hasher.hexdigest().lower() != expected_sha:
-                raise CloudProviderError("network_error", "下载文件 SHA-256 校验不一致")
-            if dest_file.is_symlink():
-                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-            os.replace(part_path, dest_file)
-            global_cursor += f_size
+            return adapter_115.execute_download(
+                access_token=access_token,
+                host_nas_dir=host_nas_dir,
+                cloud_path=cloud_path,
+                resume_offset_bytes=resume_offset_bytes,
+                partial_file_factory=partial_file_factory,
+                progress_callback=progress_callback,
+            )
 
-        if not progress_callback(100, total_bytes, False):
-            return {"aborted": True, "offsetBytes": total_bytes}
-        progress_callback(100, total_bytes, True)
-        return {"completed": True, "transferredBytes": total_bytes}
+        if provider_id == "aliyundrivesync":
+            adapter_ali = AliyunDriveOpenTransferAdapter(
+                api_base=self._transfer_base("aliyundrivesync"),
+                timeout_sec=self.timeout_sec,
+                part_bytes=self.upload_part_bytes or DEFAULT_ALIPAN_PART_BYTES,
+                map_http_error=self._map_http_error,
+            )
+            if direction == "upload":
+                return adapter_ali.execute_upload(
+                    access_token=access_token,
+                    host_nas_dir=host_nas_dir,
+                    cloud_path=cloud_path,
+                    resume_offset_bytes=resume_offset_bytes,
+                    progress_callback=progress_callback,
+                    upload_state_factory=upload_state_factory,
+                )
+            return adapter_ali.execute_download(
+                access_token=access_token,
+                host_nas_dir=host_nas_dir,
+                cloud_path=cloud_path,
+                resume_offset_bytes=resume_offset_bytes,
+                partial_file_factory=partial_file_factory,
+                progress_callback=progress_callback,
+            )
+
+        raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
 
 
 def normalize_cloud_remote_path(raw_path: str) -> str:
@@ -1580,6 +2798,27 @@ class CloudSyncBackend:
                     self._persist_locked()
                 return updated
 
+        def _make_upload_state_file(session_key: str) -> Path:
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", session_key)[:80] or "upload"
+            partials_dir = ensure_private_dir(self._account_work_dir(account_id) / "partials", mode=0o700)
+            sess_path = partials_dir / f"{task_id}-{safe_key}.upload-session.json"
+            with self._lock:
+                if (
+                    worker_epoch == int(self._state["sessionEpoch"])
+                    and self._state.get("activeAccountId") == account_id
+                ):
+                    cur_acct = self._state["accounts"].get(account_id)
+                    if isinstance(cur_acct, dict):
+                        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+                        if cur_task is not None and int(cur_task.get("runSeq", 0)) == run_seq:
+                            partials = list(cur_task.get("partialArtifacts") or [])
+                            s_str = str(sess_path)
+                            if s_str not in partials:
+                                partials.append(s_str)
+                                cur_task["partialArtifacts"] = partials
+                                self._persist_locked()
+            return sess_path
+
         try:
             self.gateway.execute_resumable_sync(
                 provider_id=self.provider_id,
@@ -1591,6 +2830,7 @@ class CloudSyncBackend:
                 resume_offset_bytes=resume_offset,
                 partial_file_factory=_make_partial_file,
                 progress_callback=_on_progress,
+                upload_state_factory=_make_upload_state_file,
             )
         except (CloudProviderError, SecurityBoundaryError) as exc:
             with self._lock:
