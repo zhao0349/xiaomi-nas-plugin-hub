@@ -156,6 +156,26 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 ),
                 ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
                 ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
+                (
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}',
+                ),
+                (
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    "services:\n  app:\n    image: alpine\n    cap_add:\n      - $PR30_MISSING\n",
+                ),
+                (
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    "services:\n  app:\n    image: alpine\n    security_opt:\n      - '${OPT:-seccomp:unconfined}'\n",
+                ),
+                (
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    "services:\n  app:\n    image: alpine\n    volumes:\n      - '/MiShare/${ESCAPE:-../../../etc}:/data'\n",
+                ),
+                (
+                    "SECURITY_OPT_DOWNGRADE_DENIED",
+                    "services:\n  app:\n    image: alpine\n    security_opt:\n      - systempaths=unconfined\n",
+                ),
                 ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"),
                 ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /etc:/host-etc:ro\n"),
             ]

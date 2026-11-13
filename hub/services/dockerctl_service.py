@@ -48,7 +48,24 @@ CONTAINER_ID_OR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,255}$")
 STACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-DANGEROUS_CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_RAWIO", "DAC_READ_SEARCH"}
+CAP_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+DANGEROUS_CAPS = {
+    "ALL",
+    "SYS_ADMIN",
+    "SYS_MODULE",
+    "SYS_PTRACE",
+    "SYS_RAWIO",
+    "SYS_BOOT",
+    "DAC_READ_SEARCH",
+    "DAC_OVERRIDE",
+    "BPF",
+    "PERFMON",
+    "MAC_ADMIN",
+    "MAC_OVERRIDE",
+    "LINUX_IMMUTABLE",
+    "SYSLOG",
+    "CHECKPOINT_RESTORE",
+}
 
 CURATED_APP_PRESETS: tuple[dict[str, Any], ...] = (
     {
@@ -598,9 +615,30 @@ def _audit_and_rewrite_service_volume(
     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes 条目必须为字符串或映射对象", int(HTTPStatus.BAD_REQUEST))
 
 
+def _reject_compose_interpolation(node: Any, path: str = "$") -> None:
+    """Reject unescaped Docker Compose `$VAR` / `${...}` interpolation while allowing `$$` literal escapes."""
+    if isinstance(node, str):
+        if "$" in node.replace("$$", ""):
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"安全基线禁止在 Compose 编排字段 ({path}) 中使用环境变量插值 ($VAR / ${{...}})；如需字面量 $ 请使用 $$ 转义",
+            )
+        return
+    if isinstance(node, list):
+        for idx, item in enumerate(node):
+            _reject_compose_interpolation(item, f"{path}[{idx}]")
+        return
+    if isinstance(node, dict):
+        for key, val in node.items():
+            key_str = str(key)
+            _reject_compose_interpolation(key_str, f"{path}.<key>")
+            _reject_compose_interpolation(val, f"{path}.{key_str}")
+
+
 def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> str:
     """Parse Compose YAML/JSON into an AST, enforce zero-trust host boundaries, and emit canonical JSON."""
     doc = parse_compose_document(yaml_text)
+    _reject_compose_interpolation(doc)
 
     unexpected_top = set(doc.keys()) - ALLOWED_COMPOSE_TOP_KEYS
     if unexpected_top:
@@ -674,11 +712,16 @@ def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> 
             )
 
         # 1. Explicit security boundary checks (with deterministic error codes)
-        if _is_yaml_truthy(svc_cfg.get("privileged")):
-            raise SecurityBoundaryError(
-                "PRIVILEGED_CONTAINER_DENIED",
-                "安全基线禁止部署 privileged: true 特权容器",
+        if "privileged" in svc_cfg and svc_cfg.get("privileged") is not None:
+            priv_val = svc_cfg.get("privileged")
+            is_explicit_false = priv_val is False or (
+                isinstance(priv_val, str) and priv_val.strip().lower() in ("false", "no", "off", "0")
             )
+            if not is_explicit_false or _is_yaml_truthy(priv_val):
+                raise SecurityBoundaryError(
+                    "PRIVILEGED_CONTAINER_DENIED",
+                    "安全基线禁止部署 privileged: true 特权容器",
+                )
         for ns_key in ("network_mode", "pid", "ipc", "uts", "userns_mode"):
             if ns_key in svc_cfg:
                 ns_val = str(svc_cfg.get(ns_key) or "").strip().lower()
@@ -701,27 +744,38 @@ def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> 
                 "SYSTEM_MOUNT_DENIED",
                 "安全基线禁止通过 volumes_from 继承其他容器挂载卷",
             )
+        clean_sec_opts: list[str] | None = None
         if "security_opt" in svc_cfg:
             sec_opts = svc_cfg.get("security_opt")
-            opts_list = sec_opts if isinstance(sec_opts, list) else [sec_opts]
-            for opt in opts_list:
-                opt_low = str(opt or "").lower()
-                if "unconfined" in opt_low or "disable" in opt_low or "no-new-privileges:false" in opt_low.replace(" ", ""):
+            if not isinstance(sec_opts, list):
+                raise SecurityBoundaryError("SECURITY_OPT_DOWNGRADE_DENIED", "security_opt 必须为字符串列表")
+            clean_sec_opts = []
+            for opt in sec_opts:
+                if not isinstance(opt, str):
+                    raise SecurityBoundaryError("SECURITY_OPT_DOWNGRADE_DENIED", "security_opt 条目必须为字符串")
+                opt_norm = opt.strip().lower().replace(" ", "")
+                if opt_norm not in ("no-new-privileges:true", "no-new-privileges=true"):
                     raise SecurityBoundaryError(
                         "SECURITY_OPT_DOWNGRADE_DENIED",
-                        "安全基线禁止降级容器 seccomp / apparmor / no-new-privileges 隔离策略",
+                        "安全基线禁止降级或自定义容器 seccomp / apparmor / no-new-privileges 隔离策略",
                     )
+                clean_sec_opts.append("no-new-privileges:true")
+        clean_caps: list[str] | None = None
         if "cap_add" in svc_cfg:
             raw_caps = svc_cfg.get("cap_add")
             if not isinstance(raw_caps, list):
                 raise SecurityBoundaryError("DANGEROUS_CAPABILITY_DENIED", "cap_add 必须为能力列表")
+            clean_caps = []
             for cap in raw_caps:
-                norm_cap = str(cap or "").strip().upper().removeprefix("CAP_")
-                if norm_cap in DANGEROUS_CAPS:
+                if not isinstance(cap, str):
+                    raise SecurityBoundaryError("DANGEROUS_CAPABILITY_DENIED", "cap_add 条目必须为字面量能力名称")
+                norm_cap = cap.strip().upper().removeprefix("CAP_")
+                if not CAP_IDENTIFIER_RE.fullmatch(norm_cap) or norm_cap in DANGEROUS_CAPS:
                     raise SecurityBoundaryError(
                         "DANGEROUS_CAPABILITY_DENIED",
-                        f"安全基线禁止授予高危内核能力 {norm_cap}",
+                        f"安全基线禁止授予高危或非法内核能力 {norm_cap or cap!r}",
                     )
+                clean_caps.append(norm_cap)
 
         # 2. Strict service-level key allowlist (blocks env_file host file reads, build, runtime, cgroup_parent, etc.)
         allowed_with_safe_sec = ALLOWED_COMPOSE_SERVICE_KEYS | {"cap_add", "security_opt", "privileged"}
@@ -744,6 +798,10 @@ def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> 
         clean_svc: dict[str, Any] = dict(svc_cfg)
         clean_svc.pop("privileged", None)
         clean_svc["image"] = img_val
+        if clean_sec_opts is not None:
+            clean_svc["security_opt"] = clean_sec_opts
+        if clean_caps is not None:
+            clean_svc["cap_add"] = clean_caps
 
         if "container_name" in clean_svc:
             cname = str(clean_svc["container_name"] or "").strip()
