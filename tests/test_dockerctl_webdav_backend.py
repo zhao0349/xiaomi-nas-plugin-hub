@@ -1,0 +1,361 @@
+"""Verification for first-party dockerctl and webdav zero-trust backends."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from hub.security import SecurityBoundaryError
+from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+
+
+class DockerCtlAndWebdavBackendTest(unittest.TestCase):
+    def test_dockerctl_miot_central_protection_compose_sandbox_and_error_enums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            now_sec = [1_794_000_000.0]
+            simulated_err: dict[str, str] = {}
+
+            def fake_docker_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                verb = argv[1]
+                if verb == "ps":
+                    rows = [
+                        {
+                            "ID": "99aa88bb77cc66dd",
+                            "Names": "miot_central",
+                            "Image": "registry.mi.com/nas/miot-central:2.4.1",
+                            "State": "running",
+                            "Status": "Up 12 days",
+                            "Ports": "host",
+                        },
+                        {
+                            "ID": "1122334455667788",
+                            "Names": "jellyfin-hw",
+                            "Image": "jellyfin/jellyfin:10.9.11",
+                            "State": "running",
+                            "Status": "Up 2 days",
+                            "Ports": "0.0.0.0:8096->8096/tcp",
+                        },
+                    ]
+                    return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+                if verb == "stats":
+                    rows = [
+                        {"Name": "miot_central", "CPUPerc": "0.85%", "MemUsage": "84MiB / 8GiB"},
+                        {"Name": "jellyfin-hw", "CPUPerc": "3.20%", "MemUsage": "412MiB / 8GiB"},
+                    ]
+                    return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+                if verb == "inspect":
+                    return (
+                        0,
+                        "99aa88bb77cc66dd|always\n1122334455667788|unless-stopped\n",
+                        "",
+                    )
+                if verb == "images":
+                    imgs = [
+                        {
+                            "ID": "sha256:aaaa111122223333",
+                            "Repository": "jellyfin/jellyfin",
+                            "Tag": "10.9.11",
+                            "Size": "1.06GB",
+                            "CreatedAt": "2026-11-05 10:00:00 +0000 UTC",
+                        },
+                        {
+                            "ID": "sha256:bbbb444455556666",
+                            "Repository": "vaultwarden/server",
+                            "Tag": "1.32.0",
+                            "Size": "210MB",
+                            "CreatedAt": "2026-11-01 08:00:00 +0000 UTC",
+                        },
+                    ]
+                    return 0, "\n".join(json.dumps(i) for i in imgs) + "\n", ""
+                if verb in simulated_err:
+                    return 1, "", simulated_err[verb]
+                if verb == "logs":
+                    return 0, "Jellyfin server ready on 8096\n", ""
+                return 0, "ok\n", ""
+
+            backend = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=fake_docker_runner,
+                wall_clock=lambda: now_sec[0],
+            )
+
+            overview = backend.get_overview()
+            miot = next(c for c in overview["containers"] if c["name"] == "miot_central")
+            self.assertTrue(miot["protectedSystem"])
+            self.assertEqual(miot["restartPolicy"], "always")
+
+            # 1. Hard block stop/remove on `miot_central` by name, by container ID, AND inside batch!
+            for bad_targets, act in (
+                (["miot_central"], "stop"),
+                (["/miot_central"], "remove"),
+                (["99aa88bb77cc"], "stop"),
+                (["112233445566", "99aa88bb77cc"], "remove"),
+            ):
+                with self.assertRaises(SecurityBoundaryError) as ctx_prot:
+                    backend.container_action(targets=bad_targets, action=act)
+                self.assertEqual(ctx_prot.exception.code, "PROTECTED_CONTAINER")
+
+            # Normal user container stop succeeds
+            res_stop = backend.container_action(targets=["112233445566"], action="stop")
+            self.assertTrue(res_stop["ok"])
+
+            # 2. Image pull records `pulledAtMs` and sorts `pulled_desc` vs `pulled_asc` vs `created_desc`
+            now_sec[0] = 1_794_500_000.0
+            backend.pull_image(image_ref="vaultwarden/server:1.32.0")
+            imgs_pulled_desc = backend.list_images("pulled_desc")
+            self.assertEqual(imgs_pulled_desc[0]["repository"], "vaultwarden/server")
+            imgs_created_desc = backend.list_images("created_desc")
+            self.assertEqual(imgs_created_desc[0]["repository"], "jellyfin/jellyfin")
+
+            # 3. Compose security gate: block privileged, host network, docker.sock, /etc; allow /MiShare
+            unsafe_yamls = [
+                ("PRIVILEGED_CONTAINER_DENIED", "services:\n  app:\n    image: alpine\n    privileged: true\n"),
+                ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
+                ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
+                ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"),
+                ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /etc:/host-etc:ro\n"),
+            ]
+            for expected_code, bad_yaml in unsafe_yamls:
+                with self.assertRaises(SecurityBoundaryError) as ctx_yml:
+                    backend.deploy_compose_stack(stack_name="bad-stack", yaml_text=bad_yaml)
+                self.assertEqual(ctx_yml.exception.code, expected_code)
+
+            valid_yaml = (
+                "name: media-stack\n"
+                "services:\n"
+                "  jellyfin:\n"
+                "    image: jellyfin/jellyfin:10.9.11\n"
+                "    restart: unless-stopped\n"
+                "    volumes:\n"
+                "      - /MiShare/Docker/jellyfin/config:/config\n"
+            )
+            dep_res = backend.deploy_compose_stack(stack_name="media-stack", yaml_text=valid_yaml)
+            self.assertTrue(dep_res["ok"])
+            saved_compose = (root / "dk-compose" / "media-stack" / "compose.yaml").read_text(encoding="utf-8")
+            self.assertIn((pool_mount / "u10001" / "MiShare" / "Docker" / "jellyfin" / "config").resolve().as_posix(), saved_compose)
+
+            # 4. Structured error reason enums (PORT_CONFLICT, PULL_TIMEOUT, MOUNT_PERMISSION_DENIED)
+            simulated_err["compose"] = "Error starting userland proxy: listen tcp4 0.0.0.0:8096: bind: address already in use"
+            with self.assertRaises(SecurityBoundaryError) as ctx_port:
+                backend.deploy_compose_stack(stack_name="media-stack", yaml_text=valid_yaml)
+            self.assertEqual(ctx_port.exception.code, "PORT_CONFLICT")
+
+            simulated_err["pull"] = "Error response from daemon: Get https://ghcr.io/v2/: net/http: TLS handshake timeout"
+            with self.assertRaises(SecurityBoundaryError) as ctx_to:
+                backend.pull_image(image_ref="ghcr.io/immich-app/immich-server:release")
+            self.assertEqual(ctx_to.exception.code, "PULL_TIMEOUT")
+
+            # 5. HTTP server integration check
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/dockerctl"
+                with urllib.request.urlopen(f"{base}/api/health", timeout=5) as rh:
+                    self.assertEqual(rh.status, 200)
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc"},
+                )
+                with urllib.request.urlopen(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess_tok = html.split('name="sess" content="')[1].split('"')[0]
+                stop_miot = urllib.request.Request(
+                    f"{base}/api/containers/action",
+                    data=json.dumps({"id": "miot_central", "action": "stop"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Dockerctl-Session": sess_tok,
+                        "X-CSRF-Token": csrf,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_http_prot:
+                    urllib.request.urlopen(stop_miot, timeout=5)
+                self.assertEqual(ctx_http_prot.exception.code, 403)
+                err_payload = json.loads(ctx_http_prot.exception.read().decode("utf-8"))
+                ctx_http_prot.exception.close()
+                self.assertEqual(err_payload["errorCode"], "PROTECTED_CONTAINER")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_webdav_zero_secret_echo_ssrf_guard_sandbox_and_rclone_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            rclone_calls: list[tuple[list[str], str, str, str]] = []
+
+            def fake_rclone_runner(
+                _bin: str,
+                args: list[str],
+                *,
+                dav_url: str,
+                username: str,
+                password: str,
+                timeout_sec: float = 60.0,
+            ) -> tuple[int, str, str]:
+                rclone_calls.append((args, dav_url, username, password))
+                if args[0] == "lsf":
+                    return 0, "Backup/\nArchive/\n", ""
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone_runner,
+            )
+            ui_dir = root / "wd-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = WebdavHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/webdav"
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc"},
+                )
+                with urllib.request.urlopen(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess_tok = html.split('name="sess" content="')[1].split('"')[0]
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Webdav-Session": sess_tok,
+                    "X-CSRF-Token": csrf,
+                }
+
+                # 1. SSRF guard blocks loopback, cloud metadata 169.254.169.254, and file:// scheme
+                for bad_url in (
+                    "http://127.0.0.1:8080/dav",
+                    "http://169.254.169.254/latest/meta-data",
+                    "file:///etc/passwd",
+                    "https://user:pass@dav.example.com/files",
+                ):
+                    bad_conn_req = urllib.request.Request(
+                        f"{base}/api/connections",
+                        data=json.dumps({"name": "Bad", "url": bad_url}).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_ssrf:
+                        urllib.request.urlopen(bad_conn_req, timeout=5)
+                    self.assertIn(ctx_ssrf.exception.code, (400, 403))
+                    ctx_ssrf.exception.close()
+
+                # 2. Valid connection stores password in 0600 file and NEVER echoes password in status/list!
+                conn_req = urllib.request.Request(
+                    f"{base}/api/connections",
+                    data=json.dumps(
+                        {
+                            "name": "家庭异地备份盘",
+                            "url": "https://dav.family-cloud.example:5006/webdav",
+                            "username": "backup_admin",
+                            "password": "super-secret-dav-password-2026",
+                        }
+                    ).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(conn_req, timeout=5) as r_conn:
+                    conn_body = r_conn.read().decode("utf-8")
+                    conn_obj = json.loads(conn_body)["connection"]
+                self.assertNotIn("super-secret-dav-password-2026", conn_body)
+                self.assertTrue(conn_obj["hasPassword"])
+                cid = conn_obj["id"]
+
+                # 3. Settings toggle (HTTPS 5006 + readOnlyGuest)
+                set_req = urllib.request.Request(
+                    f"{base}/api/settings",
+                    data=json.dumps({"httpsEnabled": True, "readOnlyGuest": True}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(set_req, timeout=5) as r_set:
+                    settings = json.loads(r_set.read().decode("utf-8"))["settings"]
+                self.assertTrue(settings["readOnlyGuest"])
+
+                # 4. Remote directory listing + task creation + run_now via rclone without password in args!
+                rem_dirs_req = urllib.request.Request(
+                    f"{base}/api/directories?target=remote&connectionId={cid}&parent=/",
+                    headers={"X-Webdav-Session": sess_tok},
+                )
+                with urllib.request.urlopen(rem_dirs_req, timeout=5) as r_rd:
+                    rem_dirs = json.loads(r_rd.read().decode("utf-8"))["directories"]
+                self.assertEqual(rem_dirs, ["/Archive", "/Backup"])
+
+                task_req = urllib.request.Request(
+                    f"{base}/api/tasks",
+                    data=json.dumps(
+                        {
+                            "name": "家庭相册异地备份",
+                            "direction": "upload",
+                            "connectionId": cid,
+                            "nasPath": "/MiShare/Photos",
+                            "remotePath": "/Backup",
+                            "schedule": "6h",
+                        }
+                    ).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(task_req, timeout=5) as r_t:
+                    task_obj = json.loads(r_t.read().decode("utf-8"))["task"]
+                self.assertIn("NAS (/MiShare/Photos) → 家庭异地备份盘 (/Backup)", task_obj["routeSummaryText"])
+
+                run_req = urllib.request.Request(
+                    f"{base}/api/tasks/action",
+                    data=json.dumps({"taskId": task_obj["id"], "action": "run_now"}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(run_req, timeout=5) as r_run:
+                    run_obj = json.loads(r_run.read().decode("utf-8"))["task"]
+                self.assertTrue(run_obj["serverConfirmedCompleted"])
+                self.assertEqual(run_obj["status"], "completed")
+                # Password passed via env/kwarg, NEVER inside rclone CLI args!
+                for cli_args, _, _, _ in rclone_calls:
+                    self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
