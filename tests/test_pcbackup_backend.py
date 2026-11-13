@@ -450,6 +450,85 @@ class PcBackupBackendTest(unittest.TestCase):
             # Original 2 MiB file on NAS remains completely intact!
             self.assertEqual((target_dir / "pack-0.bin").stat().st_size, per_file_size)
 
+    def test_large_10000_file_manifest_and_active_session_reload_across_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "large-manifest-state"
+            pool_mount = root / "nas" / "pool0"
+            empty_sha = hashlib.sha256(b"").hexdigest()
+
+            b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            job = b1.create_job(
+                pc_name="Workstation-10K",
+                source_path=r"D:\Monorepo\DeepTree",
+                nas_target_path="/MiShare/MonorepoBackup",
+                schedule="6h",
+            )
+            job_id = job["id"]
+
+            # Seed 9,998 previously committed entries (> 1.8 MiB JSON, well above old 1 MiB read_private_json limit)
+            prior_entries = {
+                f"packages/module-{i // 100:03d}/nested/component-{i:05d}.tsx": {
+                    "size": 4096,
+                    "sha256": empty_sha,
+                }
+                for i in range(9998)
+            }
+            b1._write_bounded_json(b1._manifest_file(job_id), prior_entries)
+            self.assertGreater(b1._manifest_file(job_id).stat().st_size, 1024 * 1024)
+
+            # Restart #1: reload > 1.4 MiB committed manifest and plan a full 10,000-file incremental sync!
+            b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            new_payload = b"thirty-two-bytes-of-fresh-code!!"
+            new_sha = hashlib.sha256(new_payload).hexdigest()
+            manifest_10k = [
+                {"relPath": rel, "size": meta["size"], "sha256": meta["sha256"]}
+                for rel, meta in prior_entries.items()
+            ] + [
+                {"relPath": "packages/new-feature-a.ts", "size": len(new_payload), "sha256": new_sha},
+                {"relPath": "packages/new-feature-b.ts", "size": 0, "sha256": empty_sha},
+            ]
+            self.assertEqual(len(manifest_10k), 10000)
+
+            plan = b2.plan_incremental_sync(job_id=job_id, files=manifest_10k)
+            sess_id = plan["sessionId"]
+            self.assertEqual(len(plan["unchangedPaths"]), 9998)
+            self.assertEqual(
+                sorted(plan["uploadPaths"]),
+                ["packages/new-feature-a.ts", "packages/new-feature-b.ts"],
+            )
+            self.assertGreater(b2._session_plan_file(sess_id).stat().st_size, 1024 * 1024)
+
+            # Upload first 16 bytes, then Restart #2 mid-session to verify > 1.4 MiB active session reload!
+            b2.upload_chunk(
+                job_id=job_id,
+                session_id=sess_id,
+                rel_path="packages/new-feature-a.ts",
+                offset=0,
+                chunk_bytes=new_payload[:16],
+            )
+            b3 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            b3.upload_chunk(
+                job_id=job_id,
+                session_id=sess_id,
+                rel_path="packages/new-feature-a.ts",
+                offset=16,
+                chunk_bytes=new_payload[16:],
+            )
+            cm = b3.commit_incremental_sync(job_id=job_id, session_id=sess_id)
+            self.assertTrue(cm["job"]["serverConfirmedCompleted"])
+            self.assertGreater(b3._manifest_file(job_id).stat().st_size, 1024 * 1024)
+
+            # Restart #3 after 10,000-file commit -> verify all 10,000 entries reload cleanly!
+            b4 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            plan_after = b4.plan_incremental_sync(job_id=job_id, files=manifest_10k)
+            self.assertEqual(len(plan_after["unchangedPaths"]), 10000)
+            self.assertEqual(plan_after["uploadPaths"], [])
+
+            # Deleting job removes split manifest and session files cleanly
+            b4.mutate_job(job_id=job_id, action="delete")
+            self.assertFalse(b4._manifest_file(job_id).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

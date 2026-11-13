@@ -65,6 +65,7 @@ def validate_backup_rel_path(raw_rel: str) -> str:
     cleaned = raw_rel.strip().replace("\\", "/")
     if (
         not cleaned
+        or len(cleaned) > 512
         or "\x00" in cleaned
         or cleaned.startswith("/")
         or re.match(r"^[A-Za-z]:", cleaned)
@@ -72,7 +73,7 @@ def validate_backup_rel_path(raw_rel: str) -> str:
     ):
         raise SecurityBoundaryError(
             "INVALID_REL_PATH",
-            "备份文件相对路径格式非法或使用了受保护的 .del 后缀",
+            "备份文件相对路径格式非法、超出长度上限或使用了受保护的 .del 后缀",
             int(HTTPStatus.BAD_REQUEST),
         )
     posix = PurePosixPath(cleaned)
@@ -82,11 +83,15 @@ def validate_backup_rel_path(raw_rel: str) -> str:
     return "/".join(parts)
 
 
+SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
 class PcBackupBackend:
     """Zero-trust incremental backup engine running on the Xiaomi NAS."""
 
     MAX_CHUNK_BYTES = 8 * 1024 * 1024
     STREAM_BUFFER_BYTES = 65536
+    MAX_STATE_JSON_BYTES = 16 * 1024 * 1024
 
     def __init__(
         self,
@@ -98,20 +103,97 @@ class PcBackupBackend:
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.staging_root = ensure_private_dir(self.state_dir / "staging", mode=0o700)
+        self.manifests_dir = ensure_private_dir(self.state_dir / "manifests", mode=0o700)
+        self.sessions_dir = ensure_private_dir(self.state_dir / "sessions", mode=0o700)
         self.state_file = self.state_dir / "pcbackup-jobs.json"
         self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
+        self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
+        self._sessions: dict[str, dict[str, Any]] = {}
         self._state = self._load_state()
 
+    @classmethod
+    def _write_bounded_json(cls, path: Path, payload: Any) -> None:
+        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > cls.MAX_STATE_JSON_BYTES:
+            raise SecurityBoundaryError(
+                "MANIFEST_TOO_LARGE",
+                "备份元数据序列化体积超出安全持久化上限",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        atomic_write_private_bytes(path, encoded, mode=0o600)
+
+    @classmethod
+    def _read_bounded_json(cls, path: Path, default: Any = None) -> Any:
+        return read_private_json(path, default=default, max_bytes=cls.MAX_STATE_JSON_BYTES)
+
+    def _manifest_file(self, job_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(job_id):
+            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.manifests_dir / f"{job_id}.json"
+
+    def _session_plan_file(self, session_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.sessions_dir / f"{session_id}-plan.json"
+
+    def _session_offsets_file(self, session_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.sessions_dir / f"{session_id}-offsets.json"
+
     def _load_state(self) -> dict[str, Any]:
-        loaded = read_private_json(self.state_file, default=None)
+        loaded = self._read_bounded_json(self.state_file, default=None)
+        jobs_out: list[dict[str, Any]] = []
+        migrated_legacy = False
+
         if isinstance(loaded, dict) and isinstance(loaded.get("jobs"), list):
-            return loaded
-        return {"jobs": [], "sessions": {}}
+            for raw_job in loaded["jobs"]:
+                if not isinstance(raw_job, dict) or not SAFE_STATE_ID_RE.fullmatch(str(raw_job.get("id") or "")):
+                    continue
+                job_copy = dict(raw_job)
+                jid = str(job_copy["id"])
+                inline_manifest = job_copy.pop("committedManifest", None)
+                m_file = self._manifest_file(jid)
+                if isinstance(inline_manifest, dict) and inline_manifest and not m_file.exists():
+                    self._write_bounded_json(m_file, inline_manifest)
+                    self._manifests[jid] = inline_manifest
+                    migrated_legacy = True
+                else:
+                    disk_m = self._read_bounded_json(m_file, default={})
+                    self._manifests[jid] = disk_m if isinstance(disk_m, dict) else {}
+                jobs_out.append(job_copy)
+
+            legacy_sessions = loaded.get("sessions")
+            if isinstance(legacy_sessions, dict) and legacy_sessions:
+                for sid, sdata in legacy_sessions.items():
+                    if isinstance(sdata, dict) and SAFE_STATE_ID_RE.fullmatch(str(sid)):
+                        offsets = dict(sdata.get("uploadedOffsets") or {})
+                        plan_doc = {k: v for k, v in sdata.items() if k != "uploadedOffsets"}
+                        self._write_bounded_json(self._session_plan_file(sid), plan_doc)
+                        self._write_bounded_json(self._session_offsets_file(sid), offsets)
+                        migrated_legacy = True
+
+        # Load active split sessions from `sessions/`
+        for plan_path in sorted(self.sessions_dir.glob("*-plan.json")):
+            sid = plan_path.name[: -len("-plan.json")]
+            if not SAFE_STATE_ID_RE.fullmatch(sid):
+                continue
+            plan_doc = self._read_bounded_json(plan_path, default=None)
+            if not isinstance(plan_doc, dict):
+                continue
+            offsets_doc = self._read_bounded_json(self._session_offsets_file(sid), default={})
+            plan_doc["uploadedOffsets"] = offsets_doc if isinstance(offsets_doc, dict) else {}
+            self._sessions[sid] = plan_doc
+
+        state_obj = {"jobs": jobs_out}
+        if migrated_legacy:
+            self._write_bounded_json(self.state_file, state_obj)
+        return state_obj
 
     def _persist_locked(self) -> None:
-        atomic_write_private_json(self.state_file, self._state, mode=0o600)
+        self._write_bounded_json(self.state_file, self._state)
 
     @staticmethod
     def _public_job_view(job: dict[str, Any]) -> dict[str, Any]:
@@ -180,8 +262,8 @@ class PcBackupBackend:
                 "serverConfirmedCompleted": False,
                 "status": "queued",
                 "lastSyncAt": "已创建任务 · 等待桌面端提交增量清单",
-                "committedManifest": {},
             }
+            self._manifests[job_id] = {}
             self._state["jobs"].insert(0, job)
             self._persist_locked()
             return self._public_job_view(job)
@@ -195,6 +277,21 @@ class PcBackupBackend:
                 int(HTTPStatus.NOT_FOUND),
             )
         return job
+
+    def _remove_session_artifacts_locked(self, session_id: str) -> None:
+        sess = self._sessions.pop(session_id, None)
+        if isinstance(sess, dict) and sess.get("stagingDir"):
+            staging_dir = Path(str(sess["stagingDir"]))
+            if staging_dir.is_dir() and not staging_dir.is_symlink():
+                for child in staging_dir.iterdir():
+                    child.unlink(missing_ok=True)
+                try:
+                    staging_dir.rmdir()
+                except OSError:
+                    pass
+        if SAFE_STATE_ID_RE.fullmatch(session_id):
+            self._session_plan_file(session_id).unlink(missing_ok=True)
+            self._session_offsets_file(session_id).unlink(missing_ok=True)
 
     def plan_incremental_sync(self, *, job_id: str, files: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(files, list) or len(files) > 10000:
@@ -220,7 +317,7 @@ class PcBackupBackend:
 
         with self._lock:
             job = self._find_job_locked(job_id)
-            committed: dict[str, dict[str, Any]] = dict(job.get("committedManifest") or {})
+            committed: dict[str, dict[str, Any]] = dict(self._manifests.get(job_id) or {})
 
             added_paths: list[str] = []
             modified_paths: list[str] = []
@@ -240,17 +337,20 @@ class PcBackupBackend:
 
             session_id = f"sync-{secrets.token_hex(8)}"
             session_dir = ensure_private_dir(self.staging_root / session_id, mode=0o700)
-            self._state.setdefault("sessions", {})[session_id] = {
+            initial_offsets = {p: 0 for p in upload_paths}
+            plan_doc = {
                 "sessionId": session_id,
                 "jobId": job_id,
                 "stagingDir": str(session_dir),
                 "targetManifest": normalized_manifest,
                 "uploadPaths": upload_paths,
                 "deletedPaths": deleted_paths,
-                "uploadedOffsets": {p: 0 for p in upload_paths},
                 "totalBytes": total_upload_bytes,
                 "createdAt": int(self.wall_clock()),
             }
+            self._write_bounded_json(self._session_plan_file(session_id), plan_doc)
+            self._write_bounded_json(self._session_offsets_file(session_id), initial_offsets)
+            self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
 
             job["addedFiles"] = len(added_paths)
             job["modifiedFiles"] = len(modified_paths)
@@ -297,7 +397,7 @@ class PcBackupBackend:
             )
 
         with self._lock:
-            sess = (self._state.get("sessions") or {}).get(session_id)
+            sess = self._sessions.get(session_id)
             if not isinstance(sess, dict) or sess.get("jobId") != job_id:
                 raise SecurityBoundaryError(
                     "SESSION_NOT_FOUND",
@@ -355,6 +455,7 @@ class PcBackupBackend:
                 os.close(fd)
 
             sess["uploadedOffsets"][norm_rel] = new_offset
+            self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
             transferred = sum(int(v) for v in sess["uploadedOffsets"].values())
             total = int(sess["totalBytes"])
             pct = 100 if total == 0 else min(100, int((transferred * 100) // total))
@@ -514,7 +615,7 @@ class PcBackupBackend:
 
     def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
         with self._lock:
-            sess = (self._state.get("sessions") or {}).get(session_id)
+            sess = self._sessions.get(session_id)
             if not isinstance(sess, dict) or sess.get("jobId") != job_id:
                 raise SecurityBoundaryError(
                     "SESSION_NOT_FOUND",
@@ -570,18 +671,13 @@ class PcBackupBackend:
                     del_target = existing_file.with_name(existing_file.name + ".del")
                     os.replace(existing_file, del_target)
 
-            # 4. Clean staging parts and finalize Type B `serverConfirmedCompleted = True`
-            if staging_dir.is_dir() and not staging_dir.is_symlink():
-                for child in staging_dir.iterdir():
-                    child.unlink(missing_ok=True)
-                try:
-                    staging_dir.rmdir()
-                except OSError:
-                    pass
-            self._state["sessions"].pop(session_id, None)
+            # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
+            target_manifest = dict(sess["targetManifest"])
+            self._write_bounded_json(self._manifest_file(job_id), target_manifest)
+            self._manifests[job_id] = target_manifest
+            self._remove_session_artifacts_locked(session_id)
 
             total = int(sess["totalBytes"])
-            job["committedManifest"] = sess["targetManifest"]
             job["percent"] = 100
             job["serverConfirmedCompleted"] = True
             job["status"] = "completed"
@@ -596,6 +692,11 @@ class PcBackupBackend:
         with self._lock:
             job = self._find_job_locked(job_id)
             if action == "delete":
+                for sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
+                    self._remove_session_artifacts_locked(sid)
+                self._manifests.pop(job_id, None)
+                if SAFE_STATE_ID_RE.fullmatch(job_id):
+                    self._manifest_file(job_id).unlink(missing_ok=True)
                 self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
                 self._persist_locked()
                 return {"ok": True, "deletedJobId": job_id}
@@ -749,7 +850,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/jobs/plan":
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
-            body = self._read_json_object(max_bytes=4 * 1024 * 1024, allowed_keys={"jobId", "files"})
+            body = self._read_json_object(max_bytes=10 * 1024 * 1024, allowed_keys={"jobId", "files"})
             files = body.get("files")
             if not isinstance(files, list):
                 raise SecurityBoundaryError("INVALID_MANIFEST", "files 字段必须为数组", int(HTTPStatus.BAD_REQUEST))
