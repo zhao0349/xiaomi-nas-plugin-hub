@@ -528,7 +528,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _effective_client_ip(self) -> str:
-        if not self.hub_server.dev and self._is_trusted_proxy():
+        srv = getattr(self, "server", None)
+        if srv is not None and not getattr(srv, "dev", False) and self._is_trusted_proxy():
             forwarded = self.headers.get("X-Real-IP", "").strip()
             if forwarded:
                 return forwarded
