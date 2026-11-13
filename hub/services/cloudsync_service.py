@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import email.utils
 import hashlib
 import hmac
@@ -42,7 +43,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, BinaryIO, Callable, Iterator, Protocol
 
 from ..security import (
     DataPoolSandbox,
@@ -179,6 +180,112 @@ def validate_alipan_api_payload(
     return payload
 
 
+class TransferIoGuard:
+    """Coordinates local partial-artifact file descriptors and upload-session writes with session epochs.
+
+    Standalone gateway calls fall back to this permissive base implementation; `CloudSyncBackend`
+    supplies an epoch-locked subclass so `logout_active_account(wipe_local_data=True)` and task
+    deletion never race an open `.part` file handle or recreate `.part` / `.upload-session.json`
+    artifacts after an account has been fenced off.
+    """
+
+    def is_live(self) -> bool:
+        return True
+
+    @contextlib.contextmanager
+    def open_part_writer(
+        self,
+        part_path: Path,
+        dest_file: Path,
+        *,
+        save_root: Path,
+        rel_posix: str,
+    ) -> Iterator[BinaryIO | None]:
+        if not self.is_live():
+            yield None
+            return
+        save_root.mkdir(parents=True, exist_ok=True)
+        _prepare_safe_dest_path(save_root, rel_posix, create_dirs=True)
+        if part_path.is_symlink():
+            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
+        open_flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(part_path, open_flags, 0o600)
+        with os.fdopen(fd, "r+b") as pfh:
+            yield pfh
+
+    def verify_and_commit_part(
+        self,
+        part_path: Path,
+        dest_file: Path,
+        *,
+        expected_size: int,
+        expected_sha1_lower: str,
+    ) -> bool:
+        if not self.is_live():
+            return False
+        verify_sha1 = hashlib.sha1()
+        verified_len = 0
+        with part_path.open("rb") as vfh:
+            while True:
+                if not self.is_live():
+                    return False
+                vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
+                if not vbuf:
+                    break
+                verify_sha1.update(vbuf)
+                verified_len += len(vbuf)
+        if verified_len != expected_size:
+            raise CloudProviderError(
+                "network_error",
+                f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试",
+            )
+        if expected_sha1_lower and verify_sha1.hexdigest().lower() != expected_sha1_lower:
+            raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
+        if not self.is_live():
+            return False
+        if dest_file.is_symlink() or part_path.is_symlink():
+            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+        os.replace(part_path, dest_file)
+        return True
+
+    def read_upload_state(
+        self,
+        session_key: str,
+        *,
+        upload_state_factory: Callable[[str], Path] | None,
+    ) -> dict[str, Any] | None:
+        if not self.is_live() or upload_state_factory is None:
+            return None
+        sess_file = upload_state_factory(session_key)
+        loaded = read_private_json(sess_file, default=None) if sess_file.is_file() else None
+        return loaded if isinstance(loaded, dict) else None
+
+    def save_upload_state(
+        self,
+        session_key: str,
+        payload: dict[str, Any],
+        *,
+        upload_state_factory: Callable[[str], Path] | None,
+    ) -> bool:
+        if not self.is_live():
+            return False
+        if upload_state_factory is not None:
+            sess_file = upload_state_factory(session_key)
+            atomic_write_private_json(sess_file, payload, mode=0o600)
+        return True
+
+    def clear_upload_state(
+        self,
+        session_key: str,
+        *,
+        upload_state_factory: Callable[[str], Path] | None,
+    ) -> None:
+        if not self.is_live() or upload_state_factory is None:
+            return
+        sess_file = upload_state_factory(session_key)
+        sess_file.unlink(missing_ok=True)
+
+
 class CloudProviderGateway(Protocol):
     """Pluggable OAuth device-flow, health probe, and resumable transfer gateway (never fakes OAuth/transfer)."""
 
@@ -226,6 +333,7 @@ class CloudProviderGateway(Protocol):
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
+        io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
         """Execute a real resumable upload or download batch with 64 KiB streaming buffers."""
 
@@ -335,7 +443,7 @@ def _validate_safe_remote_entry_name(raw_name: str) -> str:
     return cleaned
 
 
-def _prepare_safe_dest_path(save_root: Path, rel_posix: str) -> Path:
+def _prepare_safe_dest_path(save_root: Path, rel_posix: str, *, create_dirs: bool = True) -> Path:
     rel_obj = Path(rel_posix)
     if rel_obj.is_absolute() or ".." in rel_obj.parts or not rel_obj.parts:
         raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "远端文件路径包含越权路径段")
@@ -346,7 +454,7 @@ def _prepare_safe_dest_path(save_root: Path, rel_posix: str) -> Path:
             st_dir = os.lstat(walk_dir)
             if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标子目录包含非法符号链接")
-        else:
+        elif create_dirs:
             walk_dir.mkdir(parents=True, exist_ok=True)
     dest_file = walk_dir / rel_obj.parts[-1]
     if dest_file.exists() or dest_file.is_symlink():
@@ -360,6 +468,8 @@ def _stream_download_with_range_and_verify(
     *,
     dl_url: str,
     dl_headers: dict[str, str],
+    save_root: Path,
+    rel_posix: str,
     dest_file: Path,
     part_path: Path,
     expected_size: int,
@@ -370,7 +480,12 @@ def _stream_download_with_range_and_verify(
     timeout_sec: float,
     progress_callback: Callable[[int, int, bool], bool],
     map_http_error: Callable[[Exception], CloudProviderError],
+    io_guard: TransferIoGuard | None = None,
 ) -> dict[str, Any] | None:
+    guard = io_guard or TransferIoGuard()
+    if not guard.is_live():
+        return {"aborted": True, "offsetBytes": global_cursor + local_start}
+
     req_headers = dict(dl_headers)
     if local_start > 0:
         req_headers["Range"] = f"bytes={local_start}-"
@@ -378,15 +493,19 @@ def _stream_download_with_range_and_verify(
 
     try:
         with urllib.request.urlopen(dl_req, timeout=timeout_sec) as resp:
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor + local_start}
             ctype = str(resp.headers.get("Content-Type") or "").lower()
             status_code = int(getattr(resp, "status", 200))
             if status_code not in (200, 206):
                 raise CloudProviderError("network_error", f"下载数据流返回非预期状态码 ({status_code})")
+
+            initial_bytes = b""
             # Guard against CDN returning a JSON error envelope with HTTP 200 instead of file bytes
             if "application/json" in ctype and expected_size > 0:
-                peek = resp.read(8192)
+                initial_bytes = resp.read(8192)
                 try:
-                    err_obj = json.loads(peek.decode("utf-8"))
+                    err_obj = json.loads(initial_bytes.decode("utf-8"))
                 except Exception:
                     err_obj = None
                 if isinstance(err_obj, dict) and (
@@ -394,69 +513,77 @@ def _stream_download_with_range_and_verify(
                 ):
                     validate_115_api_envelope(err_obj, context="cdn/download")
                     validate_alipan_api_payload(err_obj, context="cdn/download")
-                # Not a provider error JSON; write peeked bytes and continue streaming
-                write_offset = local_start if status_code == 206 else 0
-                fd = os.open(part_path, os.O_WRONLY | os.O_CREAT, 0o600)
-                with os.fdopen(fd, "r+b") as pfh:
-                    pfh.seek(write_offset)
-                    pfh.truncate(write_offset)
-                    cur_pos = write_offset
-                    if peek:
-                        pfh.write(peek)
-                        cur_pos += len(peek)
-                    while True:
-                        chunk = resp.read(TRANSFER_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        pfh.write(chunk)
-                        cur_pos += len(chunk)
-                        pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
-                        if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
+
+            write_offset = local_start if status_code == 206 else 0
+            with guard.open_part_writer(
+                part_path,
+                dest_file,
+                save_root=save_root,
+                rel_posix=rel_posix,
+            ) as pfh:
+                if pfh is None:
+                    return {"aborted": True, "offsetBytes": global_cursor + local_start}
+                pfh.seek(write_offset)
+                pfh.truncate(write_offset)
+                cur_pos = write_offset
+                if initial_bytes:
+                    pfh.write(initial_bytes)
+                    cur_pos += len(initial_bytes)
+                    pct_peek = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_peek), global_cursor + cur_pos, False):
+                        pfh.flush()
+                        return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
+
+                sock_io = getattr(getattr(resp, "fp", None), "raw", None)
+                raw_sock = getattr(sock_io, "_sock", None)
+                if raw_sock is not None:
+                    try:
+                        raw_sock.settimeout(min(0.1, max(0.02, timeout_sec)))
+                    except OSError:
+                        pass
+
+                chunk_deadline = time.monotonic() + timeout_sec
+                while True:
+                    if not guard.is_live():
+                        pfh.flush()
+                        return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
+                    try:
+                        chunk = (
+                            resp.read1(TRANSFER_CHUNK_BYTES)
+                            if hasattr(resp, "read1")
+                            else resp.read(TRANSFER_CHUNK_BYTES)
+                        )
+                    except TimeoutError:
+                        if sock_io is not None and hasattr(sock_io, "_timeout_occurred"):
+                            sock_io._timeout_occurred = False
+                        if not guard.is_live():
                             pfh.flush()
                             return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
-                    pfh.flush()
-            else:
-                write_offset = local_start if status_code == 206 else 0
-                fd = os.open(part_path, os.O_WRONLY | os.O_CREAT, 0o600)
-                with os.fdopen(fd, "r+b") as pfh:
-                    pfh.seek(write_offset)
-                    pfh.truncate(write_offset)
-                    cur_pos = write_offset
-                    while True:
-                        chunk = resp.read(TRANSFER_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        pfh.write(chunk)
-                        cur_pos += len(chunk)
-                        pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
-                        if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
-                            pfh.flush()
-                            return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
-                    pfh.flush()
+                        if time.monotonic() >= chunk_deadline:
+                            raise
+                        continue
+                    if not chunk:
+                        break
+                    chunk_deadline = time.monotonic() + timeout_sec
+                    pfh.write(chunk)
+                    cur_pos += len(chunk)
+                    pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
+                        pfh.flush()
+                        return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
+                pfh.flush()
     except (SecurityBoundaryError, CloudProviderError):
         raise
     except Exception as exc:
         raise map_http_error(exc) from exc
 
-    verify_sha1 = hashlib.sha1()
-    verified_len = 0
-    with part_path.open("rb") as vfh:
-        while True:
-            vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
-            if not vbuf:
-                break
-            verify_sha1.update(vbuf)
-            verified_len += len(vbuf)
-    if verified_len != expected_size:
-        raise CloudProviderError(
-            "network_error",
-            f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试",
-        )
-    if expected_sha1_lower and verify_sha1.hexdigest().lower() != expected_sha1_lower:
-        raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
-    if dest_file.is_symlink():
-        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-    os.replace(part_path, dest_file)
+    if not guard.verify_and_commit_part(
+        part_path,
+        dest_file,
+        expected_size=expected_size,
+        expected_sha1_lower=expected_sha1_lower,
+    ):
+        return {"aborted": True, "offsetBytes": global_cursor + local_start}
     return None
 
 
@@ -716,25 +843,33 @@ class Open115TransferAdapter:
         resume_offset_bytes: int,
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
+        io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
+        guard = io_guard or TransferIoGuard()
         local_entries = _collect_local_regular_files(host_nas_dir)
         total_bytes = sum(sz for _, _, sz in local_entries)
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=True)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         folder_cache: dict[str, str] = {"": root_cid}
         global_cursor = 0
 
         for rel_posix, file_path, file_size in local_entries:
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor}
             rel_obj = Path(rel_posix)
             parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
             if parent_rel not in folder_cache:
                 sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
                 folder_cache[parent_rel] = self._resolve_folder_cid(access_token, sub_cloud, ensure_create=True)
+                if not guard.is_live():
+                    return {"aborted": True, "offsetBytes": global_cursor}
             target_cid = folder_cache[parent_rel]
             leaf_name = rel_obj.name
 
             file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path)
-            session_file = upload_state_factory(f"115-up-{rel_posix}") if upload_state_factory else None
-            saved_sess = read_private_json(session_file, default=None) if (session_file and session_file.is_file()) else None
+            sess_key = f"115-up-{rel_posix}"
+            saved_sess = guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
 
             # Skip files already fully completed prior to `resume_offset_bytes` when no partial upload session remains
             if (
@@ -809,8 +944,7 @@ class Open115TransferAdapter:
 
                 if init_status == 2:
                     # Server-confirmed rapid upload (秒传)
-                    if session_file is not None:
-                        session_file.unlink(missing_ok=True)
+                    guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     global_cursor += file_size
                     pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
                     if not progress_callback(min(99, pct_rapid), global_cursor, False):
@@ -873,22 +1007,22 @@ class Open115TransferAdapter:
                         upload_id = _parse_oss_initiate_upload_id(resp_mp.read(65536))
                 except Exception as exc:
                     raise self._map_http_error(exc) from exc
-                if session_file is not None:
-                    atomic_write_private_json(
-                        session_file,
-                        {
-                            "sha1": file_sha1,
-                            "fileSize": file_size,
-                            "targetCid": target_cid,
-                            "pickCode": pick_code,
-                            "bucket": bucket,
-                            "object": object_key,
-                            "uploadId": upload_id,
-                            "partBytes": self.part_bytes,
-                            "parts": {},
-                        },
-                        mode=0o600,
-                    )
+                if not guard.save_upload_state(
+                    sess_key,
+                    {
+                        "sha1": file_sha1,
+                        "fileSize": file_size,
+                        "targetCid": target_cid,
+                        "pickCode": pick_code,
+                        "bucket": bucket,
+                        "object": object_key,
+                        "uploadId": upload_id,
+                        "partBytes": self.part_bytes,
+                        "parts": {},
+                    },
+                    upload_state_factory=upload_state_factory,
+                ):
+                    return {"aborted": True, "offsetBytes": global_cursor}
 
             part_bytes = int(saved_sess.get("partBytes", self.part_bytes)) if isinstance(saved_sess, dict) else self.part_bytes
             num_parts = (file_size + part_bytes - 1) // part_bytes
@@ -935,22 +1069,22 @@ class Open115TransferAdapter:
                 if not etag:
                     raise CloudProviderError("provider_error", f"OSS 分片 {part_num} 响应缺少 ETag")
                 completed_parts[part_num] = etag
-                if session_file is not None:
-                    atomic_write_private_json(
-                        session_file,
-                        {
-                            "sha1": file_sha1,
-                            "fileSize": file_size,
-                            "targetCid": target_cid,
-                            "pickCode": pick_code,
-                            "bucket": bucket,
-                            "object": object_key,
-                            "uploadId": upload_id,
-                            "partBytes": part_bytes,
-                            "parts": {str(k): v for k, v in sorted(completed_parts.items())},
-                        },
-                        mode=0o600,
-                    )
+                if not guard.save_upload_state(
+                    sess_key,
+                    {
+                        "sha1": file_sha1,
+                        "fileSize": file_size,
+                        "targetCid": target_cid,
+                        "pickCode": pick_code,
+                        "bucket": bucket,
+                        "object": object_key,
+                        "uploadId": upload_id,
+                        "partBytes": part_bytes,
+                        "parts": {str(k): v for k, v in sorted(completed_parts.items())},
+                    },
+                    upload_state_factory=upload_state_factory,
+                ):
+                    return {"aborted": True, "offsetBytes": global_cursor + part_offset}
                 done_in_file = part_offset + part_len
                 pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
                 if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
@@ -985,8 +1119,7 @@ class Open115TransferAdapter:
             except Exception as exc:
                 raise self._map_http_error(exc) from exc
 
-            if session_file is not None:
-                session_file.unlink(missing_ok=True)
+            guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             global_cursor += file_size
 
         if not progress_callback(100, total_bytes, False):
@@ -1003,8 +1136,12 @@ class Open115TransferAdapter:
         resume_offset_bytes: int,
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
+        io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
+        guard = io_guard or TransferIoGuard()
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=False)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         remote_entries: list[dict[str, Any]] = []
 
         def _walk_115(cid: str, rel_prefix: str) -> None:
@@ -1032,6 +1169,8 @@ class Open115TransferAdapter:
                     )
 
         _walk_115(root_cid, "")
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         remote_entries.sort(key=lambda e: str(e["relPosix"]))
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
@@ -1039,12 +1178,13 @@ class Open115TransferAdapter:
             return {"completed": True, "transferredBytes": 0}
 
         save_root = host_nas_dir.resolve()
-        save_root.mkdir(parents=True, exist_ok=True)
         global_cursor = 0
         for entry in remote_entries:
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor}
             rel_posix = str(entry["relPosix"])
             f_size = int(entry["size"])
-            dest_file = _prepare_safe_dest_path(save_root, rel_posix)
+            dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
 
             desired_in_file = max(0, min(f_size, int(resume_offset_bytes) - global_cursor))
             if desired_in_file >= f_size and dest_file.is_file() and dest_file.stat().st_size == f_size:
@@ -1066,6 +1206,8 @@ class Open115TransferAdapter:
                 access_token,
                 form={"pick_code": str(entry["pickCode"])},
             )
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor + local_start}
             if not isinstance(down_data, dict) or not down_data:
                 raise CloudProviderError("provider_error", "115 下载链接接口返回空对象")
             fid_entry = down_data.get(str(entry["fid"])) or next(iter(down_data.values()), None)
@@ -1079,6 +1221,8 @@ class Open115TransferAdapter:
             aborted = _stream_download_with_range_and_verify(
                 dl_url=dl_url,
                 dl_headers={"User-Agent": PROVIDER_USER_AGENT},
+                save_root=save_root,
+                rel_posix=rel_posix,
                 dest_file=dest_file,
                 part_path=part_path,
                 expected_size=f_size,
@@ -1089,6 +1233,7 @@ class Open115TransferAdapter:
                 timeout_sec=self.timeout_sec,
                 progress_callback=progress_callback,
                 map_http_error=self._map_http_error,
+                io_guard=guard,
             )
             if aborted is not None:
                 return aborted
@@ -1261,15 +1406,21 @@ class AliyunDriveOpenTransferAdapter:
         resume_offset_bytes: int,
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
+        io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
+        guard = io_guard or TransferIoGuard()
         local_entries = _collect_local_regular_files(host_nas_dir)
         total_bytes = sum(sz for _, _, sz in local_entries)
         drive_id = self.get_default_drive_id(access_token)
         root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=True)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         folder_cache: dict[str, str] = {"": root_folder_id}
         global_cursor = 0
 
         for rel_posix, file_path, file_size in local_entries:
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor}
             rel_obj = Path(rel_posix)
             parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
             if parent_rel not in folder_cache:
@@ -1277,11 +1428,13 @@ class AliyunDriveOpenTransferAdapter:
                 folder_cache[parent_rel] = self._resolve_folder_id(
                     access_token, drive_id, sub_cloud, ensure_create=True
                 )
+                if not guard.is_live():
+                    return {"aborted": True, "offsetBytes": global_cursor}
             parent_folder_id = folder_cache[parent_rel]
             file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path)
 
-            session_file = upload_state_factory(f"ali-up-{rel_posix}") if upload_state_factory else None
-            saved_sess = read_private_json(session_file, default=None) if (session_file and session_file.is_file()) else None
+            sess_key = f"ali-up-{rel_posix}"
+            saved_sess = guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
 
             if (
                 int(resume_offset_bytes) >= global_cursor + file_size
@@ -1333,8 +1486,7 @@ class AliyunDriveOpenTransferAdapter:
                 if not file_id:
                     raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
                 if create_res.get("rapid_upload") is True or create_res.get("exist") is True:
-                    if session_file is not None:
-                        session_file.unlink(missing_ok=True)
+                    guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     global_cursor += file_size
                     continue
 
@@ -1345,20 +1497,20 @@ class AliyunDriveOpenTransferAdapter:
                     if isinstance(p_item, dict) and p_item.get("part_number") and p_item.get("upload_url"):
                         part_urls[int(p_item["part_number"])] = str(p_item["upload_url"]).strip()
                 completed_parts = set()
-                if session_file is not None:
-                    atomic_write_private_json(
-                        session_file,
-                        {
-                            "driveId": drive_id,
-                            "fileId": file_id,
-                            "uploadId": upload_id,
-                            "sha1": file_sha1,
-                            "fileSize": file_size,
-                            "partBytes": part_bytes,
-                            "completedParts": [],
-                        },
-                        mode=0o600,
-                    )
+                if not guard.save_upload_state(
+                    sess_key,
+                    {
+                        "driveId": drive_id,
+                        "fileId": file_id,
+                        "uploadId": upload_id,
+                        "sha1": file_sha1,
+                        "fileSize": file_size,
+                        "partBytes": part_bytes,
+                        "completedParts": [],
+                    },
+                    upload_state_factory=upload_state_factory,
+                ):
+                    return {"aborted": True, "offsetBytes": global_cursor}
 
             for part_num in range(1, num_parts + 1):
                 part_offset = (part_num - 1) * part_bytes
@@ -1395,20 +1547,20 @@ class AliyunDriveOpenTransferAdapter:
                     raise self._map_http_error(exc) from exc
 
                 completed_parts.add(part_num)
-                if session_file is not None:
-                    atomic_write_private_json(
-                        session_file,
-                        {
-                            "driveId": drive_id,
-                            "fileId": file_id,
-                            "uploadId": upload_id,
-                            "sha1": file_sha1,
-                            "fileSize": file_size,
-                            "partBytes": part_bytes,
-                            "completedParts": sorted(completed_parts),
-                        },
-                        mode=0o600,
-                    )
+                if not guard.save_upload_state(
+                    sess_key,
+                    {
+                        "driveId": drive_id,
+                        "fileId": file_id,
+                        "uploadId": upload_id,
+                        "sha1": file_sha1,
+                        "fileSize": file_size,
+                        "partBytes": part_bytes,
+                        "completedParts": sorted(completed_parts),
+                    },
+                    upload_state_factory=upload_state_factory,
+                ):
+                    return {"aborted": True, "offsetBytes": global_cursor + part_offset}
                 done_in_file = part_offset + part_len
                 pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
                 if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
@@ -1422,8 +1574,7 @@ class AliyunDriveOpenTransferAdapter:
             )
             if not str(comp_res.get("file_id") or "").strip():
                 raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
-            if session_file is not None:
-                session_file.unlink(missing_ok=True)
+            guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             global_cursor += file_size
 
         if not progress_callback(100, total_bytes, False):
@@ -1440,9 +1591,13 @@ class AliyunDriveOpenTransferAdapter:
         resume_offset_bytes: int,
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
+        io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
+        guard = io_guard or TransferIoGuard()
         drive_id = self.get_default_drive_id(access_token)
         root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=False)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         remote_entries: list[dict[str, Any]] = []
 
         def _walk_alipan(folder_id: str, rel_prefix: str) -> None:
@@ -1492,6 +1647,8 @@ class AliyunDriveOpenTransferAdapter:
                 marker = next_marker
 
         _walk_alipan(root_folder_id, "")
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         remote_entries.sort(key=lambda e: str(e["relPosix"]))
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
@@ -1499,12 +1656,13 @@ class AliyunDriveOpenTransferAdapter:
             return {"completed": True, "transferredBytes": 0}
 
         save_root = host_nas_dir.resolve()
-        save_root.mkdir(parents=True, exist_ok=True)
         global_cursor = 0
         for entry in remote_entries:
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor}
             rel_posix = str(entry["relPosix"])
             f_size = int(entry["size"])
-            dest_file = _prepare_safe_dest_path(save_root, rel_posix)
+            dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
 
             desired_in_file = max(0, min(f_size, int(resume_offset_bytes) - global_cursor))
             if desired_in_file >= f_size and dest_file.is_file() and dest_file.stat().st_size == f_size:
@@ -1526,6 +1684,8 @@ class AliyunDriveOpenTransferAdapter:
                 {"drive_id": drive_id, "file_id": str(entry["fileId"])},
                 required_keys=("url",),
             )
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor + local_start}
             dl_url = str(dl_res.get("url") or "").strip()
             if not dl_url:
                 raise CloudProviderError("provider_error", "阿里云盘 getDownloadUrl 返回空 url")
@@ -1533,6 +1693,8 @@ class AliyunDriveOpenTransferAdapter:
             aborted = _stream_download_with_range_and_verify(
                 dl_url=dl_url,
                 dl_headers={"User-Agent": PROVIDER_USER_AGENT},
+                save_root=save_root,
+                rel_posix=rel_posix,
                 dest_file=dest_file,
                 part_path=part_path,
                 expected_size=f_size,
@@ -1543,6 +1705,7 @@ class AliyunDriveOpenTransferAdapter:
                 timeout_sec=self.timeout_sec,
                 progress_callback=progress_callback,
                 map_http_error=self._map_http_error,
+                io_guard=guard,
             )
             if aborted is not None:
                 return aborted
@@ -1891,6 +2054,7 @@ class RealHttpCloudProviderGateway:
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
+        io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
         if not app_id or not access_token:
             raise CloudProviderError("auth_expired", "登录授权已失效，无法执行同步任务")
@@ -1912,6 +2076,7 @@ class RealHttpCloudProviderGateway:
                     resume_offset_bytes=resume_offset_bytes,
                     progress_callback=progress_callback,
                     upload_state_factory=upload_state_factory,
+                    io_guard=io_guard,
                 )
             return adapter_115.execute_download(
                 access_token=access_token,
@@ -1920,6 +2085,7 @@ class RealHttpCloudProviderGateway:
                 resume_offset_bytes=resume_offset_bytes,
                 partial_file_factory=partial_file_factory,
                 progress_callback=progress_callback,
+                io_guard=io_guard,
             )
 
         if provider_id == "aliyundrivesync":
@@ -1937,6 +2103,7 @@ class RealHttpCloudProviderGateway:
                     resume_offset_bytes=resume_offset_bytes,
                     progress_callback=progress_callback,
                     upload_state_factory=upload_state_factory,
+                    io_guard=io_guard,
                 )
             return adapter_ali.execute_download(
                 access_token=access_token,
@@ -1945,6 +2112,7 @@ class RealHttpCloudProviderGateway:
                 resume_offset_bytes=resume_offset_bytes,
                 partial_file_factory=partial_file_factory,
                 progress_callback=progress_callback,
+                io_guard=io_guard,
             )
 
         raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
@@ -1966,6 +2134,10 @@ def normalize_cloud_remote_path(raw_path: str) -> str:
     return "/" + "/".join(parts) if parts else "/"
 
 
+class _TransferJobAborted(RuntimeError):
+    """Internal signal raised when an invalidated background job tries to allocate local artifacts."""
+
+
 class CloudSyncBackend:
     """Account-isolated, checkpoint-safe cloud sync backend for 115sync or aliyundrivesync."""
 
@@ -1982,6 +2154,7 @@ class CloudSyncBackend:
         checkpoint_saver_hook: Callable[[str], None] | None = None,
         start_workers: bool = True,
         scheduler_poll_sec: float = 1.0,
+        worker_quiesce_timeout_sec: float = 5.0,
     ) -> None:
         if provider_id not in VALID_PROVIDERS:
             raise ValueError(f"Unsupported cloud sync provider: {provider_id!r}")
@@ -1994,6 +2167,10 @@ class CloudSyncBackend:
         self._artifact_remover = artifact_remover or (lambda p: p.unlink(missing_ok=True))
         self._checkpoint_saver_hook = checkpoint_saver_hook
         self._lock = threading.RLock()
+        self._job_cond = threading.Condition(self._lock)
+        self._active_io_handles: dict[str, int] = {}
+        self._active_task_io_handles: dict[tuple[str, str], int] = {}
+        self._worker_quiesce_timeout_sec = max(0.2, float(worker_quiesce_timeout_sec))
         self._job_queue: list[tuple[int, str, str, int]] = []
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -2025,6 +2202,8 @@ class CloudSyncBackend:
     def close(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        with self._lock:
+            self._job_cond.notify_all()
         cur = threading.current_thread()
         for th in (self._worker_thread, self._scheduler_thread):
             if th is not None and th.is_alive() and th is not cur:
@@ -2717,6 +2896,118 @@ class CloudSyncBackend:
                 self._persist_locked()
             return triggered
 
+    def _is_job_live_locked(
+        self,
+        worker_epoch: int,
+        account_id: str,
+        task_id: str,
+        run_seq: int,
+    ) -> bool:
+        if self._stop_event.is_set():
+            return False
+        if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+            return False
+        cur_acct = self._state["accounts"].get(account_id)
+        if not isinstance(cur_acct, dict) or cur_acct.get("schedulerFrozen") or cur_acct.get("cleanupPendingArtifacts"):
+            return False
+        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+        if cur_task is None or int(cur_task.get("runSeq", 0)) != run_seq:
+            return False
+        if cur_task.get("status") in ("paused", "completed"):
+            return False
+        return True
+
+    def _acquire_io_handle_locked(self, account_id: str, task_id: str) -> None:
+        self._active_io_handles[account_id] = self._active_io_handles.get(account_id, 0) + 1
+        key = (account_id, task_id)
+        self._active_task_io_handles[key] = self._active_task_io_handles.get(key, 0) + 1
+
+    def _release_io_handle(self, account_id: str, task_id: str) -> None:
+        with self._lock:
+            rem_acct = self._active_io_handles.get(account_id, 0) - 1
+            if rem_acct > 0:
+                self._active_io_handles[account_id] = rem_acct
+            else:
+                self._active_io_handles.pop(account_id, None)
+
+            key = (account_id, task_id)
+            rem_task = self._active_task_io_handles.get(key, 0) - 1
+            if rem_task > 0:
+                self._active_task_io_handles[key] = rem_task
+            else:
+                self._active_task_io_handles.pop(key, None)
+
+            self._job_cond.notify_all()
+
+    def _wait_for_account_io_quiescence_locked(self, account_id: str) -> bool:
+        if threading.current_thread() is self._worker_thread:
+            return self._active_io_handles.get(account_id, 0) == 0
+        deadline = time.monotonic() + self._worker_quiesce_timeout_sec
+        while self._active_io_handles.get(account_id, 0) > 0:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            self._job_cond.wait(timeout=min(0.1, rem))
+        return True
+
+    def _wait_for_task_io_quiescence_locked(self, account_id: str, task_id: str) -> bool:
+        key = (account_id, task_id)
+        if threading.current_thread() is self._worker_thread:
+            return self._active_task_io_handles.get(key, 0) == 0
+        deadline = time.monotonic() + self._worker_quiesce_timeout_sec
+        while self._active_task_io_handles.get(key, 0) > 0:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            self._job_cond.wait(timeout=min(0.1, rem))
+        return True
+
+    def _collect_account_wipe_candidates_locked(
+        self,
+        account_id: str,
+        acct: dict[str, Any],
+    ) -> list[str]:
+        candidate_artifacts: list[str] = list(acct.get("cleanupPendingArtifacts") or [])
+        acct_slug = self._account_storage_slug(account_id)
+        part_prefix = f".{self.provider_id}.{acct_slug}."
+
+        for task in acct.get("tasks") or []:
+            for p_str in task.get("partialArtifacts") or []:
+                if isinstance(p_str, str) and p_str not in candidate_artifacts:
+                    candidate_artifacts.append(p_str)
+            nas_path_str = task.get("nasPath")
+            if isinstance(nas_path_str, str):
+                try:
+                    _, host_nas = self.sandbox.normalize_logical_and_host_path(nas_path_str)
+                    if host_nas.is_dir() and not host_nas.is_symlink():
+                        for root_dir, dir_names, file_names in os.walk(host_nas, followlinks=False):
+                            dir_names[:] = [
+                                d for d in dir_names if not os.path.islink(os.path.join(root_dir, d))
+                            ]
+                            for fn in file_names:
+                                if fn.startswith(part_prefix) and fn.endswith(".part"):
+                                    found_p = str(Path(root_dir) / fn)
+                                    if found_p not in candidate_artifacts:
+                                        candidate_artifacts.append(found_p)
+                except SecurityBoundaryError:
+                    pass
+
+        acct_dir = self.state_dir / "accounts" / acct_slug
+        for managed_file in (
+            acct_dir / "checkpoints.json",
+            acct_dir / "dir-cache.json",
+            acct_dir / "incremental-manifest.json",
+            acct_dir / "sync.log",
+        ):
+            if (managed_file.exists() or managed_file.is_symlink()) and str(managed_file) not in candidate_artifacts:
+                candidate_artifacts.append(str(managed_file))
+        partials_dir = acct_dir / "partials"
+        if partials_dir.is_dir() and not partials_dir.is_symlink():
+            for child in partials_dir.iterdir():
+                if str(child) not in candidate_artifacts:
+                    candidate_artifacts.append(str(child))
+        return candidate_artifacts
+
     def _execute_transfer_job(
         self,
         worker_epoch: int,
@@ -2727,16 +3018,10 @@ class CloudSyncBackend:
         if self._stop_event.is_set():
             return
         with self._lock:
-            if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+            if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                 return
-            acct = self._state["accounts"].get(account_id)
-            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
-                return
-            task = next((t for t in acct.get("tasks", []) if t["id"] == task_id), None)
-            if task is None or int(task.get("runSeq", 0)) != run_seq:
-                return
-            if task.get("status") not in ("queued", "transferring", "confirming"):
-                return
+            acct = self._state["accounts"][account_id]
+            task = next(t for t in acct.get("tasks", []) if t["id"] == task_id)
             saved_app_id = str(self._state.get("savedAppId") or "")
             access_token = str(acct.get("accessToken") or "")
             direction = str(task["direction"])
@@ -2745,43 +3030,188 @@ class CloudSyncBackend:
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
 
         _, host_nas_dir = self.sandbox.normalize_logical_and_host_path(nas_path)
-        host_nas_dir.mkdir(parents=True, exist_ok=True)
         acct_slug = self._account_storage_slug(account_id)
+        backend_ref = self
+
+        def _record_partial_locked(artifact_path: Path) -> None:
+            cur_acct = backend_ref._state["accounts"].get(account_id)
+            if not isinstance(cur_acct, dict):
+                return
+            cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+            if cur_task is None or int(cur_task.get("runSeq", 0)) != run_seq:
+                return
+            partials = list(cur_task.get("partialArtifacts") or [])
+            p_str = str(artifact_path)
+            if p_str not in partials:
+                partials.append(p_str)
+                cur_task["partialArtifacts"] = partials
+                backend_ref._persist_locked()
+
+        def _unrecord_partial_locked(artifact_path: Path) -> None:
+            cur_acct = backend_ref._state["accounts"].get(account_id)
+            if not isinstance(cur_acct, dict):
+                return
+            cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+            if cur_task is None or int(cur_task.get("runSeq", 0)) != run_seq:
+                return
+            p_str = str(artifact_path)
+            partials = list(cur_task.get("partialArtifacts") or [])
+            if p_str in partials:
+                cur_task["partialArtifacts"] = [x for x in partials if x != p_str]
+                backend_ref._persist_locked()
+
+        def _upload_session_path_unlocked(session_key: str) -> Path:
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", session_key)[:80] or "upload"
+            return backend_ref.state_dir / "accounts" / acct_slug / "partials" / f"{task_id}-{safe_key}.upload-session.json"
+
+        class _BackendJobIoGuard(TransferIoGuard):
+            def is_live(self) -> bool:
+                with backend_ref._lock:
+                    return backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq)
+
+            @contextlib.contextmanager
+            def open_part_writer(
+                self,
+                part_path: Path,
+                dest_file: Path,
+                *,
+                save_root: Path,
+                rel_posix: str,
+            ) -> Iterator[BinaryIO | None]:
+                pfh: BinaryIO | None = None
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        pfh = None
+                    else:
+                        save_root.mkdir(parents=True, exist_ok=True)
+                        _prepare_safe_dest_path(save_root, rel_posix, create_dirs=True)
+                        if part_path.is_symlink():
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
+                        _record_partial_locked(part_path)
+                        open_flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(part_path, open_flags, 0o600)
+                        pfh = os.fdopen(fd, "r+b")
+                        backend_ref._acquire_io_handle_locked(account_id, task_id)
+
+                if pfh is None:
+                    yield None
+                    return
+                try:
+                    yield pfh
+                finally:
+                    try:
+                        pfh.close()
+                    finally:
+                        backend_ref._release_io_handle(account_id, task_id)
+
+            def verify_and_commit_part(
+                self,
+                part_path: Path,
+                dest_file: Path,
+                *,
+                expected_size: int,
+                expected_sha1_lower: str,
+            ) -> bool:
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return False
+                    backend_ref._acquire_io_handle_locked(account_id, task_id)
+
+                try:
+                    verify_sha1 = hashlib.sha1()
+                    verified_len = 0
+                    with part_path.open("rb") as vfh:
+                        while True:
+                            if not self.is_live():
+                                return False
+                            vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
+                            if not vbuf:
+                                break
+                            verify_sha1.update(vbuf)
+                            verified_len += len(vbuf)
+                    if verified_len != expected_size:
+                        raise CloudProviderError(
+                            "network_error",
+                            f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试",
+                        )
+                    if expected_sha1_lower and verify_sha1.hexdigest().lower() != expected_sha1_lower:
+                        raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
+
+                    with backend_ref._lock:
+                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            return False
+                        if dest_file.is_symlink() or part_path.is_symlink():
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        os.replace(part_path, dest_file)
+                        _unrecord_partial_locked(part_path)
+                        return True
+                finally:
+                    backend_ref._release_io_handle(account_id, task_id)
+
+            def read_upload_state(
+                self,
+                session_key: str,
+                *,
+                upload_state_factory: Callable[[str], Path] | None,
+            ) -> dict[str, Any] | None:
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return None
+                    sess_path = _upload_session_path_unlocked(session_key)
+                    loaded = read_private_json(sess_path, default=None) if sess_path.is_file() else None
+                    return loaded if isinstance(loaded, dict) else None
+
+            def save_upload_state(
+                self,
+                session_key: str,
+                payload: dict[str, Any],
+                *,
+                upload_state_factory: Callable[[str], Path] | None,
+            ) -> bool:
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return False
+                    sess_path = _upload_session_path_unlocked(session_key)
+                    ensure_private_dir(sess_path.parent, mode=0o700)
+                    atomic_write_private_json(sess_path, payload, mode=0o600)
+                    _record_partial_locked(sess_path)
+                    return True
+
+            def clear_upload_state(
+                self,
+                session_key: str,
+                *,
+                upload_state_factory: Callable[[str], Path] | None,
+            ) -> None:
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return
+                    sess_path = _upload_session_path_unlocked(session_key)
+                    try:
+                        backend_ref._artifact_remover(sess_path)
+                    except OSError:
+                        pass
+                    _unrecord_partial_locked(sess_path)
+
+        job_io_guard = _BackendJobIoGuard()
 
         def _make_partial_file(rel_name: str) -> Path:
             safe_rel = re.sub(r"[^A-Za-z0-9._-]", "_", rel_name)[:80] or "chunk"
             part_path = host_nas_dir.resolve() / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_rel}.part"
             with self._lock:
-                if (
-                    worker_epoch == int(self._state["sessionEpoch"])
-                    and self._state.get("activeAccountId") == account_id
-                ):
-                    cur_acct = self._state["accounts"].get(account_id)
-                    if isinstance(cur_acct, dict):
-                        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
-                        if cur_task is not None and int(cur_task.get("runSeq", 0)) == run_seq:
-                            partials = list(cur_task.get("partialArtifacts") or [])
-                            p_str = str(part_path)
-                            if p_str not in partials:
-                                partials.append(p_str)
-                                cur_task["partialArtifacts"] = partials
-                                self._persist_locked()
+                if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                    raise _TransferJobAborted()
+                _record_partial_locked(part_path)
             return part_path
 
         def _on_progress(pct: int, offset_b: int, confirmed: bool) -> bool:
             if self._stop_event.is_set():
                 return False
             with self._lock:
-                if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+                if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                     return False
-                cur_acct = self._state["accounts"].get(account_id)
-                if not isinstance(cur_acct, dict) or cur_acct.get("schedulerFrozen"):
-                    return False
-                cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
-                if cur_task is None or int(cur_task.get("runSeq", 0)) != run_seq:
-                    return False
-                if cur_task.get("status") == "paused":
-                    return False
+                cur_acct = self._state["accounts"][account_id]
+                cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
                 updated = self.update_worker_progress(
                     worker_epoch=worker_epoch,
                     account_id=account_id,
@@ -2799,25 +3229,13 @@ class CloudSyncBackend:
                 return updated
 
         def _make_upload_state_file(session_key: str) -> Path:
-            safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", session_key)[:80] or "upload"
-            partials_dir = ensure_private_dir(self._account_work_dir(account_id) / "partials", mode=0o700)
-            sess_path = partials_dir / f"{task_id}-{safe_key}.upload-session.json"
             with self._lock:
-                if (
-                    worker_epoch == int(self._state["sessionEpoch"])
-                    and self._state.get("activeAccountId") == account_id
-                ):
-                    cur_acct = self._state["accounts"].get(account_id)
-                    if isinstance(cur_acct, dict):
-                        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
-                        if cur_task is not None and int(cur_task.get("runSeq", 0)) == run_seq:
-                            partials = list(cur_task.get("partialArtifacts") or [])
-                            s_str = str(sess_path)
-                            if s_str not in partials:
-                                partials.append(s_str)
-                                cur_task["partialArtifacts"] = partials
-                                self._persist_locked()
-            return sess_path
+                if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                    raise _TransferJobAborted()
+                sess_path = _upload_session_path_unlocked(session_key)
+                ensure_private_dir(sess_path.parent, mode=0o700)
+                _record_partial_locked(sess_path)
+                return sess_path
 
         try:
             self.gateway.execute_resumable_sync(
@@ -2831,27 +3249,27 @@ class CloudSyncBackend:
                 partial_file_factory=_make_partial_file,
                 progress_callback=_on_progress,
                 upload_state_factory=_make_upload_state_file,
+                io_guard=job_io_guard,
             )
+        except _TransferJobAborted:
+            return
         except (CloudProviderError, SecurityBoundaryError) as exc:
             with self._lock:
-                if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+                if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                     return
-                cur_acct = self._state["accounts"].get(account_id)
-                if not isinstance(cur_acct, dict):
-                    return
-                cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
-                if cur_task is not None and int(cur_task.get("runSeq", 0)) == run_seq:
-                    cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
-                    cur_pct = int(cur_task.get("percent", 0))
-                    cur_task["status"] = "paused"
-                    cur_task["lastRunText"] = f"同步中断已保存断点：{exc.message}"
-                    cur_acct.setdefault("checkpoints", {})[task_id] = {
-                        "offsetBytes": cur_offset,
-                        "percent": cur_pct,
-                        "savedAt": int(self.wall_clock()),
-                    }
-                    ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
-                    atomic_write_private_json(ckpt_file, cur_acct["checkpoints"], mode=0o600)
+                cur_acct = self._state["accounts"][account_id]
+                cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
+                cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
+                cur_pct = int(cur_task.get("percent", 0))
+                cur_task["status"] = "paused"
+                cur_task["lastRunText"] = f"同步中断已保存断点：{exc.message}"
+                cur_acct.setdefault("checkpoints", {})[task_id] = {
+                    "offsetBytes": cur_offset,
+                    "percent": cur_pct,
+                    "savedAt": int(self.wall_clock()),
+                }
+                ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
+                atomic_write_private_json(ckpt_file, cur_acct["checkpoints"], mode=0o600)
                 if isinstance(exc, CloudProviderError):
                     self._state["exceptionType"] = {
                         "invalid_app_id": "app_id_invalid",
@@ -2908,12 +3326,22 @@ class CloudSyncBackend:
                 )
             if action == "delete":
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
-                for raw_p in list(task.get("partialArtifacts") or []):
+                task["status"] = "paused"
+                self._job_queue = [
+                    j for j in self._job_queue if not (j[1] == active_id and j[2] == task_id)
+                ]
+                self._wait_for_task_io_quiescence_locked(active_id, task_id)
+                acct = self._state["accounts"].get(active_id)
+                if not isinstance(acct, dict):
+                    return {"ok": True, "deletedTaskId": task_id}
+                cur_tasks: list[dict[str, Any]] = acct.get("tasks", [])
+                cur_task = next((t for t in cur_tasks if t["id"] == task_id), task)
+                for raw_p in list(cur_task.get("partialArtifacts") or []):
                     try:
                         self._artifact_remover(Path(raw_p))
                     except OSError:
                         pass
-                acct["tasks"] = [t for t in tasks if t["id"] != task_id]
+                acct["tasks"] = [t for t in cur_tasks if t["id"] != task_id]
                 acct.get("checkpoints", {}).pop(task_id, None)
                 self._persist_locked()
                 return {"ok": True, "deletedTaskId": task_id}
@@ -2921,6 +3349,9 @@ class CloudSyncBackend:
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 task["lastRunText"] = "已手动暂停 · 断点已保存"
+                self._job_queue = [
+                    j for j in self._job_queue if not (j[1] == active_id and j[2] == task_id)
+                ]
                 acct.setdefault("checkpoints", {})[task_id] = {
                     "offsetBytes": int(task.get("checkpointOffsetBytes", 0)),
                     "percent": int(task.get("percent", 0)),
@@ -2947,14 +3378,13 @@ class CloudSyncBackend:
                 }
 
             acct = self._state["accounts"][active_id]
-            # Fence off any background transfer jobs from writing into state as soon as logout starts
-            acct["schedulerFrozen"] = True
-            self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
-
             if not wipe_local_data:
                 snapshot_before = json.loads(json.dumps(self._state, ensure_ascii=False))
                 try:
                     self._pause_and_checkpoint_account_locked(active_id)
+                    self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+                    self._job_queue = [j for j in self._job_queue if j[1] != active_id]
+                    self._wait_for_account_io_quiescence_locked(active_id)
                     acct["accessToken"] = ""
                     acct["refreshToken"] = ""
                     self._state["activeAccountId"] = None
@@ -2970,30 +3400,39 @@ class CloudSyncBackend:
                     ) from exc
                 return self.get_status()
 
-            # Level 2: Wipe ONLY this account's tasks, checkpoints, caches, manifests, logs, and tracked partials!
+            # Level 2: Fence off all queued & in-flight transfer jobs for this account under lock BEFORE deleting artifacts
+            acct["schedulerFrozen"] = True
+            self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+            for task in acct.get("tasks") or []:
+                task["runSeq"] = int(task.get("runSeq", 0)) + 1
+                if not task.get("serverConfirmedCompleted"):
+                    task["status"] = "paused"
+            self._job_queue = [j for j in self._job_queue if j[1] != active_id]
+
             completed_summary = self._collect_completed_paths(acct)
             acct["completedPaths"] = completed_summary
 
-            candidate_artifacts: list[str] = list(acct.get("cleanupPendingArtifacts") or [])
-            for task in acct.get("tasks") or []:
-                for p_str in task.get("partialArtifacts") or []:
-                    if isinstance(p_str, str) and p_str not in candidate_artifacts:
-                        candidate_artifacts.append(p_str)
-            acct_dir = self._account_work_dir(active_id)
-            for managed_file in (
-                acct_dir / "checkpoints.json",
-                acct_dir / "dir-cache.json",
-                acct_dir / "incremental-manifest.json",
-                acct_dir / "sync.log",
-            ):
-                if (managed_file.exists() or managed_file.is_symlink()) and str(managed_file) not in candidate_artifacts:
-                    candidate_artifacts.append(str(managed_file))
-            partials_dir = acct_dir / "partials"
-            if partials_dir.is_dir() and not partials_dir.is_symlink():
-                for child in partials_dir.iterdir():
-                    if str(child) not in candidate_artifacts:
-                        candidate_artifacts.append(str(child))
+            if not self._wait_for_account_io_quiescence_locked(active_id):
+                pending = self._collect_account_wipe_candidates_locked(active_id, acct)
+                acct["cleanupPendingArtifacts"] = pending or [
+                    str(self.state_dir / "accounts" / self._account_storage_slug(active_id))
+                ]
+                self._persist_locked()
+                return {
+                    "ok": False,
+                    "logoutFailure": "cleanup_incomplete",
+                    "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
+                    "completedPaths": completed_summary,
+                    "remainingArtifactCount": len(acct["cleanupPendingArtifacts"]),
+                }
 
+            if self._state.get("activeAccountId") != active_id:
+                return {
+                    **self.get_status(),
+                    "alreadyLoggedOut": True,
+                }
+
+            candidate_artifacts = self._collect_account_wipe_candidates_locked(active_id, acct)
             failed_artifacts: list[str] = []
             for artifact_str in candidate_artifacts:
                 artifact_path = Path(artifact_str)

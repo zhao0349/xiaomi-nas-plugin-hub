@@ -73,6 +73,7 @@ class StubCloudGateway:
         partial_file_factory: Callable[[str], Path],
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
+        io_guard: Any = None,
     ) -> dict[str, Any]:
         # Hold in-flight until cancelled/logged out in isolation stub tests
         for _ in range(25):
@@ -1527,6 +1528,260 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 err_srv.shutdown()
                 err_srv.server_close()
+
+    def test_logout_wipe_races_with_blocked_and_midstream_transfers_leave_zero_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            state_dir = root / "wipe-race-state"
+            blob = b"R" * 65536 + b"S" * 34464  # 100,000 B
+            blob_sha1 = hashlib.sha1(blob).hexdigest()
+
+            mode_holder = ["block_pre_headers"]  # "block_pre_headers" | "block_mid_stream"
+            pre_headers_entered = threading.Event()
+            pre_headers_release = threading.Event()
+            mid_stream_entered = threading.Event()
+            mid_stream_release = threading.Event()
+            upload_put_entered = threading.Event()
+            upload_put_release = threading.Event()
+            worker_finished_request = threading.Event()
+            srv_url_ref: list[str] = []
+
+            class WipeRaceAlipanHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json_bytes(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/oauth/authorize/race-sid-1/status":
+                        self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "race-code-1"})
+                        return
+                    if parsed.path == "/oss-race/download/file-race-1":
+                        try:
+                            if mode_holder[0] == "block_pre_headers":
+                                pre_headers_entered.set()
+                                pre_headers_release.wait(timeout=5.0)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.end_headers()
+                                self.wfile.write(blob)
+                                self.wfile.flush()
+                                return
+
+                            # "block_mid_stream": send 200 + first 64 KiB so worker opens .part and writes chunk 1,
+                            # then hold connection open before chunk 2 while logout(wipe_local_data=True) runs!
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(blob)))
+                            self.end_headers()
+                            self.wfile.write(blob[:65536])
+                            self.wfile.flush()
+                            mid_stream_entered.set()
+                            mid_stream_release.wait(timeout=5.0)
+                            try:
+                                self.wfile.write(blob[65536:])
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        finally:
+                            worker_finished_request.set()
+                        return
+                    self._send_json_bytes(404, {"code": "NotFound", "message": "not found"})
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > 0:
+                        self.rfile.read(length)
+                    try:
+                        upload_put_entered.set()
+                        upload_put_release.wait(timeout=5.0)
+                        self.send_response(200)
+                        self.send_header("ETag", '"etag-race-1"')
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    finally:
+                        worker_finished_request.set()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json_bytes(
+                            200,
+                            {"sid": "race-sid-1", "qrCodeUrl": "https://example.com/qr", "expires_in": 300},
+                        )
+                        return
+                    if self.path == "/oauth/access_token":
+                        self._send_json_bytes(
+                            200,
+                            {"access_token": "race-tok-1", "refresh_token": "race-ref-1", "expires_in": 7200},
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json_bytes(
+                            200,
+                            {"user_id": "race-acct-1", "nick_name": "竞态测试机主", "default_drive_id": "drv-race"},
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._send_json_bytes(200, {"file_id": "fld-race-docs", "type": "folder", "name": "Docs"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "items": [
+                                    {
+                                        "file_id": "file-race-1",
+                                        "parent_file_id": "fld-race-docs",
+                                        "name": "delayed-stream.bin",
+                                        "type": "file",
+                                        "size": len(blob),
+                                        "content_hash": blob_sha1,
+                                        "content_hash_name": "sha1",
+                                    }
+                                ],
+                                "next_marker": "",
+                            },
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        self._send_json_bytes(200, {"url": f"{srv_url_ref[0]}/oss-race/download/file-race-1"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            self._send_json_bytes(200, {"file_id": "fld-race-up", "type": "folder"})
+                            return
+                        p_list = [
+                            {
+                                "part_number": p["part_number"],
+                                "upload_url": f"{srv_url_ref[0]}/oss-race/upload/up-race-1/{p['part_number']}",
+                            }
+                            for p in body.get("part_info_list") or []
+                        ]
+                        self._send_json_bytes(
+                            200,
+                            {"file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": p_list},
+                        )
+                        return
+                    self._send_json_bytes(404, {"code": "NotFound", "message": "not found"})
+
+            race_srv = ThreadingHTTPServer(("127.0.0.1", 0), WipeRaceAlipanHandler)
+            srv_url_ref.append(f"http://127.0.0.1:{race_srv.server_address[1]}")
+            threading.Thread(target=race_srv.serve_forever, daemon=True).start()
+            backend = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=5.0,
+                    api_base_overrides={"aliyundrivesync": srv_url_ref[0]},
+                    upload_part_bytes=65536,
+                ),
+                start_workers=True,
+                scheduler_poll_sec=0.5,
+            )
+            try:
+                docs_host = pool_mount / "u10001" / "MiShare" / "Documents"
+                photos_host = pool_mount / "u10001" / "MiShare" / "Photos"
+
+                # --- Window A: Worker blocked inside `urlopen` BEFORE response headers arrive ---
+                backend.verify_and_save_app_id("ali-race-app-01")
+                backend.poll_qr_session()
+                dl_task_a = backend.create_task(
+                    name="阻塞响应头下载竞态",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/Race/Docs",
+                    schedule="manual",
+                )
+                mode_holder[0] = "block_pre_headers"
+                worker_finished_request.clear()
+                backend.mutate_task(task_id=dl_task_a["id"], action="run_now")
+                self.assertTrue(pre_headers_entered.wait(timeout=3.0))
+
+                res_wipe_a = backend.logout_active_account(wipe_local_data=True)
+                self.assertTrue(res_wipe_a["ok"])
+                self.assertEqual(res_wipe_a["phase"], "qr_connecting")
+
+                # Release the delayed HTTP 200 response AFTER wipe completed -> stale worker MUST NOT open `.part`!
+                pre_headers_release.set()
+                self.assertTrue(worker_finished_request.wait(timeout=3.0))
+                time.sleep(0.1)
+                self.assertEqual(list(docs_host.glob(".*.part")), [])
+                self.assertFalse((docs_host / "delayed-stream.bin").exists())
+
+                # --- Window B: Worker has `.part` open mid-stream (64 KiB written) when wipe runs ---
+                backend.start_qr_session()
+                backend.poll_qr_session()
+                dl_task_b = backend.create_task(
+                    name="流式中途句柄打开退出竞态",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/Race/Docs",
+                    schedule="manual",
+                )
+                mode_holder[0] = "block_mid_stream"
+                worker_finished_request.clear()
+                backend.mutate_task(task_id=dl_task_b["id"], action="run_now")
+                self.assertTrue(mid_stream_entered.wait(timeout=3.0))
+
+                # Wait until worker physically writes the first 64 KiB into `.part`
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not list(docs_host.glob(".*.part")):
+                    time.sleep(0.02)
+                self.assertEqual(len(list(docs_host.glob(".*.part"))), 1)
+
+                # Call wipe WHILE server is still holding chunk 2 open -> worker aborts read slice, closes `.part`, and wipe deletes it!
+                res_wipe_b = backend.logout_active_account(wipe_local_data=True)
+                self.assertTrue(res_wipe_b["ok"])
+                self.assertEqual(list(docs_host.glob(".*.part")), [])
+                self.assertFalse((docs_host / "delayed-stream.bin").exists())
+                mid_stream_release.set()
+                self.assertTrue(worker_finished_request.wait(timeout=3.0))
+                time.sleep(0.1)
+                self.assertEqual(list(docs_host.glob(".*.part")), [])
+
+                # --- Window C: Upload worker blocked in part PUT `urlopen` MUST NOT recreate `.upload-session.json` ---
+                photos_host.mkdir(parents=True, exist_ok=True)
+                (photos_host / "race-upload.bin").write_bytes(b"U" * 90000)
+                backend.start_qr_session()
+                backend.poll_qr_session()
+                up_task_c = backend.create_task(
+                    name="分片上传会话清理竞态",
+                    direction="upload",
+                    nas_path="/MiShare/Photos",
+                    cloud_path="/Race/Uploads",
+                    schedule="manual",
+                )
+                worker_finished_request.clear()
+                backend.mutate_task(task_id=up_task_c["id"], action="run_now")
+                self.assertTrue(upload_put_entered.wait(timeout=3.0))
+
+                res_wipe_c = backend.logout_active_account(wipe_local_data=True)
+                self.assertTrue(res_wipe_c["ok"])
+                upload_put_release.set()
+                self.assertTrue(worker_finished_request.wait(timeout=3.0))
+                time.sleep(0.1)
+                self.assertEqual(list(state_dir.rglob("*.upload-session.json")), [])
+                self.assertEqual(list(state_dir.rglob("checkpoints.json")), [])
+            finally:
+                pre_headers_release.set()
+                mid_stream_release.set()
+                upload_put_release.set()
+                backend.close()
+                race_srv.shutdown()
+                race_srv.server_close()
 
 
 if __name__ == "__main__":
