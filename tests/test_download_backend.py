@@ -17,7 +17,7 @@ from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atom
 from hub.services.download_service import (
     DownloadBackend,
     DownloadHTTPServer,
-    MotrixJsonRpcDriver,
+    MotrixServerRpcDriver,
     QbittorrentWebApiDriver,
 )
 
@@ -243,7 +243,7 @@ class DownloadBackendTest(unittest.TestCase):
                 provider_id="motrix",
                 state_dir=root / "unreach-mx",
                 pool_mount=pool_mount,
-                driver=MotrixJsonRpcDriver(rpc_url="http://127.0.0.1:1/jsonrpc", timeout_sec=0.5),
+                driver=MotrixServerRpcDriver(api_url="http://127.0.0.1:1", timeout_sec=0.5),
             )
             with self.assertRaises(SecurityBoundaryError) as ctx_mx_down:
                 unreachable_mx.create_task(
@@ -263,38 +263,146 @@ class DownloadBackendTest(unittest.TestCase):
                 unreachable_qb.update_speed_limits(download_limit_mib=100, upload_limit_mib=25)
             self.assertEqual(ctx_qb_down.exception.code, "ENGINE_UNAVAILABLE")
 
-            # 2. MotrixJsonRpcDriver real JSON-RPC roundtrip + JSON-RPC error rejection
-            rpc_calls: list[tuple[str, list[Any]]] = []
-            return_rpc_error = [False]
+            # 2. MotrixServerRpcDriver (`motrix-server:2.0.0-beta.40` `/rpc/command/:channel` & `/rpc/query/:channel`)
+            motrix_calls: list[tuple[str, str, list[Any]]] = []
+            motrix_tasks: dict[str, dict[str, Any]] = {}
+            failure_mode = [""]  # "", "invalid_source", "http_500"
+            expected_bearer = "Bearer motrix-secret-op-token"
 
-            class FakeAria2Handler(BaseHTTPRequestHandler):
+            class FakeMotrixServerHandler(BaseHTTPRequestHandler):
                 def log_message(self, fmt: str, *args: Any) -> None:
                     return
 
-                def do_POST(self) -> None:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
-                    rpc_calls.append((req_obj["method"], req_obj["params"]))
-                    if return_rpc_error[0]:
-                        resp = {"jsonrpc": "2.0", "id": req_obj["id"], "error": {"code": 1, "message": "Unauthorized"}}
-                    elif req_obj["method"] == "aria2.addUri":
-                        resp = {"jsonrpc": "2.0", "id": req_obj["id"], "result": "2089b05ecca3d829"}
-                    else:
-                        resp = {"jsonrpc": "2.0", "id": req_obj["id"], "result": "OK"}
-                    raw = json.dumps(resp).encode("utf-8")
-                    self.send_response(200)
+                def _send_json_bytes(self, status: int, obj: Any) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     self.wfile.write(raw)
 
-            aria2_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeAria2Handler)
-            threading.Thread(target=aria2_srv.serve_forever, daemon=True).start()
+                def do_POST(self) -> None:
+                    raw_path = self.path.split("?", 1)[0]
+                    # Authentic `motrix-server:2.0.0-beta.40` has NO `/jsonrpc` endpoint!
+                    if raw_path == "/jsonrpc":
+                        self._send_json_bytes(404, {"error": "not found"})
+                        return
+                    if self.headers.get("Authorization") != expected_bearer:
+                        self._send_json_bytes(401, {"error": "unauthorized"})
+                        return
+                    if self.headers.get("Origin"):
+                        self._send_json_bytes(403, {"error": "cross-origin forbidden"})
+                        return
+
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    args = list(req_obj.get("args") or [])
+
+                    if raw_path.startswith("/rpc/command/"):
+                        channel = urllib.parse.unquote(raw_path.removeprefix("/rpc/command/"))
+                        motrix_calls.append(("command", channel, args))
+                        if failure_mode[0] == "http_500":
+                            self._send_json_bytes(500, {"error": "Engine supervisor unavailable"})
+                            return
+                        if channel == "command:createTask":
+                            if failure_mode[0] == "invalid_source":
+                                self._send_json_bytes(
+                                    200,
+                                    {
+                                        "outcome": "invalid-source",
+                                        "failure": {"code": "unsupportedScheme"},
+                                    },
+                                )
+                                return
+                            spec = args[0]
+                            tid = f"mtx-id-{len(motrix_tasks) + 1}"
+                            save_dir = spec["saveDir"]
+                            fname = spec.get("filename") or spec.get("displayName") or "download.bin"
+                            motrix_tasks[tid] = {
+                                "id": tid,
+                                "engineTaskId": f"gid-{len(motrix_tasks) + 1}",
+                                "name": fname,
+                                "finalName": fname,
+                                "finalPath": str(Path(save_dir) / fname),
+                                "saveDir": save_dir,
+                                "kind": "bt" if spec["type"] == "bt" else "direct",
+                                "type": spec["type"],
+                                "status": "downloading",
+                                "transitionPhase": "idle",
+                                "totalBytes": 14,
+                                "downloadedBytes": 0,
+                            }
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "outcome": "created",
+                                    "gid": motrix_tasks[tid]["engineTaskId"],
+                                    "taskId": tid,
+                                },
+                            )
+                            return
+                        if channel in ("command:pauseTask", "command:resumeTask"):
+                            self._send_json_bytes(200, {"ok": True})
+                            return
+                        if channel == "command:removeTask":
+                            payload = args[0]
+                            assert isinstance(payload, dict) and payload.get("deleteWithFiles") is False
+                            motrix_tasks.pop(str(payload.get("taskId") or ""), None)
+                            self._send_json_bytes(200, {"ok": True})
+                            return
+                        if channel == "command:updateSettings":
+                            self._send_json_bytes(
+                                200,
+                                {
+                                    "saved": True,
+                                    "requiresRestart": False,
+                                    "changedRestartKeys": [],
+                                    "requiresAppRestart": False,
+                                    "changedAppRestartKeys": [],
+                                },
+                            )
+                            return
+                        self._send_json_bytes(404, {"error": "unknown channel"})
+                        return
+
+                    if raw_path.startswith("/rpc/query/"):
+                        channel = urllib.parse.unquote(raw_path.removeprefix("/rpc/query/"))
+                        motrix_calls.append(("query", channel, args))
+                        tid = str(args[0]) if args else ""
+                        t_rec = motrix_tasks.get(tid)
+                        if channel == "query:getTaskDetail":
+                            self._send_json_bytes(200, t_rec)
+                            return
+                        if channel == "query:getTaskFiles":
+                            if not t_rec:
+                                self._send_json_bytes(200, [])
+                                return
+                            # `get-task-files.ts` returns relative display paths under `task.saveDir`
+                            self._send_json_bytes(
+                                200,
+                                [
+                                    {
+                                        "index": 0,
+                                        "path": t_rec["finalName"],
+                                        "size": t_rec["totalBytes"],
+                                        "selected": True,
+                                        "completedBytes": t_rec["downloadedBytes"],
+                                    }
+                                ],
+                            )
+                            return
+                        self._send_json_bytes(404, {"error": "unknown channel"})
+                        return
+
+                    self._send_json_bytes(404, {"error": "not found"})
+
+            motrix_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeMotrixServerHandler)
+            threading.Thread(target=motrix_srv.serve_forever, daemon=True).start()
             try:
                 tok_file = root / "secrets" / "op.tok"
                 atomic_write_private_bytes(tok_file, b"motrix-secret-op-token\n")
-                mx_driver = MotrixJsonRpcDriver(
-                    rpc_url=f"http://127.0.0.1:{aria2_srv.server_address[1]}/jsonrpc",
+                mx_driver = MotrixServerRpcDriver(
+                    api_url=f"http://127.0.0.1:{motrix_srv.server_address[1]}",
                     operator_token_file=tok_file,
                 )
                 mx_backend = DownloadBackend(
@@ -303,32 +411,81 @@ class DownloadBackendTest(unittest.TestCase):
                     pool_mount=pool_mount,
                     driver=mx_driver,
                 )
-                created = mx_backend.create_task(
+                created_http = mx_backend.create_task(
                     source_uri="https://mirrors.example.com/debian.iso",
                     save_path="/MiShare/MediaLibrary",
                 )
-                mx_backend.mutate_task(task_id=created["id"], action="pause")
-                mx_backend.mutate_task(task_id=created["id"], action="resume")
+                created_bt = mx_backend.create_task(
+                    source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=ArchLinux.iso",
+                    save_path="/MiShare/MediaLibrary",
+                )
+                mx_backend.mutate_task(task_id=created_http["id"], action="pause")
+                mx_backend.mutate_task(task_id=created_http["id"], action="resume")
                 mx_backend.update_speed_limits(download_limit_mib=90, upload_limit_mib=15)
-                mx_backend.mutate_task(task_id=created["id"], action="delete")
-                called_methods = [m for m, _ in rpc_calls]
-                self.assertIn("aria2.addUri", called_methods)
-                self.assertIn("aria2.pause", called_methods)
-                self.assertIn("aria2.unpause", called_methods)
-                self.assertIn("aria2.changeGlobalOption", called_methods)
-                self.assertIn("aria2.forceRemove", called_methods)
 
-                # JSON-RPC error payload MUST raise ENGINE_RPC_ERROR, NEVER fake random GID!
-                return_rpc_error[0] = True
-                with self.assertRaises(SecurityBoundaryError) as ctx_rpc_err:
+                # Mark engine task completed on Motrix Server + write 14-byte payload -> verify_complete via query channels!
+                media_dir = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+                (media_dir / "debian.iso").write_bytes(b"debian-14bytes")
+                motrix_tasks["mtx-id-1"]["status"] = "completed"
+                motrix_tasks["mtx-id-1"]["downloadedBytes"] = 14
+                verified = mx_backend.mutate_task(task_id=created_http["id"], action="verify_complete")["task"]
+                self.assertTrue(verified["serverConfirmedCompleted"])
+
+                mx_backend.mutate_task(task_id=created_http["id"], action="delete")
+                mx_backend.mutate_task(task_id=created_bt["id"], action="delete")
+
+                called_channels = [(kind, ch) for kind, ch, _ in motrix_calls]
+                self.assertIn(("command", "command:createTask"), called_channels)
+                self.assertIn(("command", "command:pauseTask"), called_channels)
+                self.assertIn(("command", "command:resumeTask"), called_channels)
+                self.assertIn(("command", "command:updateSettings"), called_channels)
+                self.assertIn(("query", "query:getTaskDetail"), called_channels)
+                self.assertIn(("query", "query:getTaskFiles"), called_channels)
+                self.assertIn(("command", "command:removeTask"), called_channels)
+
+                # Verify speedLimit payload uses bytes/sec in `speedLimit.base.{download, upload}`
+                speed_call = next(args for _, ch, args in motrix_calls if ch == "command:updateSettings")
+                self.assertEqual(
+                    speed_call[0]["speedLimit"],
+                    {"turtle": "off", "base": {"download": 90 * 1024 * 1024, "upload": 15 * 1024 * 1024}},
+                )
+
+                # Missing/wrong operator token MUST fail closed with ENGINE_RPC_ERROR (HTTP 401)
+                bad_tok_file = root / "secrets" / "wrong.tok"
+                atomic_write_private_bytes(bad_tok_file, b"wrong-token\n")
+                unauth_mx = DownloadBackend(
+                    provider_id="motrix",
+                    state_dir=root / "unauth-mx",
+                    pool_mount=pool_mount,
+                    driver=MotrixServerRpcDriver(
+                        api_url=f"http://127.0.0.1:{motrix_srv.server_address[1]}",
+                        operator_token_file=bad_tok_file,
+                    ),
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_unauth:
+                    unauth_mx.create_task(
+                        source_uri="https://mirrors.example.com/unauth.iso",
+                        save_path="/MiShare/MediaLibrary",
+                    )
+                self.assertEqual(ctx_unauth.exception.code, "ENGINE_RPC_ERROR")
+
+                # `outcome: "invalid-source"` on HTTP 200 MUST raise ENGINE_RPC_ERROR, NEVER fake taskId!
+                failure_mode[0] = "invalid_source"
+                with self.assertRaises(SecurityBoundaryError) as ctx_inv_src:
                     mx_backend.create_task(
                         source_uri="https://mirrors.example.com/fail.iso",
                         save_path="/MiShare/MediaLibrary",
                     )
-                self.assertEqual(ctx_rpc_err.exception.code, "ENGINE_RPC_ERROR")
+                self.assertEqual(ctx_inv_src.exception.code, "ENGINE_RPC_ERROR")
+
+                # HTTP 500 RPC failure MUST raise ENGINE_RPC_ERROR!
+                failure_mode[0] = "http_500"
+                with self.assertRaises(SecurityBoundaryError) as ctx_500:
+                    mx_backend.update_speed_limits(download_limit_mib=60, upload_limit_mib=10)
+                self.assertEqual(ctx_500.exception.code, "ENGINE_RPC_ERROR")
             finally:
-                aria2_srv.shutdown()
-                aria2_srv.server_close()
+                motrix_srv.shutdown()
+                motrix_srv.server_close()
 
             # 3. QbittorrentWebApiDriver real Web API v2 roundtrip + "Fails." rejection
             qb_calls: list[tuple[str, str]] = []
