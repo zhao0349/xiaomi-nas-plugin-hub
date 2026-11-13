@@ -118,9 +118,33 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             imgs_created_desc = backend.list_images("created_desc")
             self.assertEqual(imgs_created_desc[0]["repository"], "jellyfin/jellyfin")
 
-            # 3. Compose security gate: block privileged, host network, docker.sock, /etc; allow /MiShare
+            # 3. Compose AST security gate: block privileged, host network, docker.sock, /etc, JSON/flow/anchors/env_file
             unsafe_yamls = [
                 ("PRIVILEGED_CONTAINER_DENIED", "services:\n  app:\n    image: alpine\n    privileged: true\n"),
+                (
+                    "PRIVILEGED_CONTAINER_DENIED",
+                    '{"services":{"app":{"image":"alpine","privileged":true,"volumes":["/etc:/host-etc"]}}}',
+                ),
+                (
+                    "SYSTEM_MOUNT_DENIED",
+                    '{"services":{"app":{"image":"alpine","volumes":["/etc:/host-etc"]}}}',
+                ),
+                (
+                    "SYSTEM_MOUNT_DENIED",
+                    "services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        source: /etc\n        target: /host-etc\n",
+                ),
+                (
+                    "UNSUPPORTED_COMPOSE_SYNTAX",
+                    "services:\n  app: {image: alpine, privileged: true}\n",
+                ),
+                (
+                    "UNSUPPORTED_COMPOSE_SYNTAX",
+                    "services:\n  app:\n    image: &a alpine\n",
+                ),
+                (
+                    "UNSUPPORTED_COMPOSE_FIELD",
+                    "services:\n  app:\n    image: alpine\n    env_file: /etc/shadow\n",
+                ),
                 ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
                 ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
                 ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"),
@@ -139,10 +163,16 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 "    restart: unless-stopped\n"
                 "    volumes:\n"
                 "      - /MiShare/Docker/jellyfin/config:/config\n"
+                "      - type: bind\n"
+                "        source: /MiShare/MediaLibrary\n"
+                "        target: /media\n"
+                "        read_only: true\n"
             )
             dep_res = backend.deploy_compose_stack(stack_name="media-stack", yaml_text=valid_yaml)
             self.assertTrue(dep_res["ok"])
             saved_compose = (root / "dk-compose" / "media-stack" / "compose.yaml").read_text(encoding="utf-8")
+            parsed_saved = json.loads(saved_compose)
+            self.assertEqual(parsed_saved["services"]["jellyfin"]["image"], "jellyfin/jellyfin:10.9.11")
             self.assertIn((pool_mount / "u10001" / "MiShare" / "Docker" / "jellyfin" / "config").resolve().as_posix(), saved_compose)
 
             # 4. Structured error reason enums (PORT_CONFLICT, PULL_TIMEOUT, MOUNT_PERMISSION_DENIED)

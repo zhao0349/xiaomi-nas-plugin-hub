@@ -156,128 +156,630 @@ def classify_docker_cli_error(stderr: str, default_code: str = "DOCKER_COMMAND_F
     )
 
 
-def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> str:
-    """Audit Compose YAML against container escape vectors and rewrite logical `/MiShare` mounts to host pool paths."""
-    if not isinstance(yaml_text, str) or not yaml_text.strip() or len(yaml_text) > 65536:
+ALLOWED_COMPOSE_TOP_KEYS = {"name", "version", "services", "volumes", "networks"}
+DENIED_SERVICE_SECURITY_KEYS = {
+    "privileged",
+    "network_mode",
+    "pid",
+    "ipc",
+    "uts",
+    "userns_mode",
+    "cap_add",
+    "devices",
+    "security_opt",
+}
+ALLOWED_COMPOSE_SERVICE_KEYS = {
+    "image",
+    "container_name",
+    "restart",
+    "ports",
+    "environment",
+    "volumes",
+    "networks",
+    "command",
+    "entrypoint",
+    "working_dir",
+    "user",
+    "labels",
+    "depends_on",
+    "healthcheck",
+    "expose",
+    "tmpfs",
+    "read_only",
+    "logging",
+    "cap_drop",
+}
+
+
+def _no_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise SecurityBoundaryError(
+                "DUPLICATE_COMPOSE_KEY",
+                f"Compose 配置存在重复键: {k}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        out[k] = v
+    return out
+
+
+def _strip_yaml_inline_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    if in_single or in_double:
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_COMPOSE_SYNTAX",
+            "Compose 字符串引号未闭合",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return line.rstrip()
+
+
+def _split_yaml_mapping_kv(expr: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(expr):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if idx + 1 == len(expr) or expr[idx + 1] == " ":
+                key = expr[:idx].strip()
+                val = expr[idx + 1 :].strip()
+                if not key:
+                    raise SecurityBoundaryError(
+                        "UNSUPPORTED_COMPOSE_SYNTAX",
+                        "Compose 映射键名不能为空",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if key.startswith(("'", '"')) and key.endswith(("'", '"')) and len(key) >= 2:
+                    key = key[1:-1]
+                if key == "<<":
+                    raise SecurityBoundaryError(
+                        "UNSUPPORTED_COMPOSE_SYNTAX",
+                        "安全审计禁止使用 YAML 锚点合并语法 (<<)",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                return key, val
+    return None
+
+
+def _parse_yaml_scalar(raw_val: str) -> Any:
+    if raw_val.startswith('"'):
+        if not raw_val.endswith('"') or len(raw_val) < 2:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "Compose 双引号标量语法无效",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        try:
+            return json.loads(raw_val)
+        except json.JSONDecodeError as exc:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "Compose 双引号标量转义无效",
+                int(HTTPStatus.BAD_REQUEST),
+            ) from exc
+    if raw_val.startswith("'"):
+        if not raw_val.endswith("'") or len(raw_val) < 2:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "Compose 单引号标量语法无效",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        return raw_val[1:-1].replace("''", "'")
+
+    if raw_val.startswith(("&", "*", "!", "|", ">")) or any(c in raw_val for c in ("{", "}", "[", "]")):
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_COMPOSE_SYNTAX",
+            "安全审计禁止在 YAML 中混用流式集合、锚点别名、自定义标签或多行块标量；请使用标准缩进 YAML 或纯 JSON",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    low = raw_val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "~"):
+        return None
+    if re.fullmatch(r"-?[0-9]+", raw_val):
+        return int(raw_val)
+    return raw_val
+
+
+def _parse_strict_yaml_tokens(
+    tokens: list[tuple[int, int, str]],
+    idx: int,
+    expected_min_indent: int,
+) -> tuple[Any, int]:
+    if idx >= len(tokens):
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_COMPOSE_SYNTAX",
+            "Compose 结构意外结束",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    base_indent, _, first_text = tokens[idx]
+    if base_indent < expected_min_indent:
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_COMPOSE_SYNTAX",
+            "Compose 缩进层级无效",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    is_seq = first_text == "-" or first_text.startswith("- ")
+    if is_seq:
+        items: list[Any] = []
+        while idx < len(tokens):
+            ind, _, txt = tokens[idx]
+            if ind < base_indent:
+                break
+            if ind != base_indent or not (txt == "-" or txt.startswith("- ")):
+                raise SecurityBoundaryError(
+                    "UNSUPPORTED_COMPOSE_SYNTAX",
+                    "Compose 列表缩进或项标记不一致",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            rest = txt[1:].strip()
+            idx += 1
+            if not rest:
+                child_val, idx = _parse_strict_yaml_tokens(tokens, idx, base_indent + 1)
+                items.append(child_val)
+                continue
+            inline_kv = _split_yaml_mapping_kv(rest)
+            if inline_kv is not None:
+                k0, v0_raw = inline_kv
+                entry_map: dict[str, Any] = {}
+                item_child_min = base_indent + 1
+                if v0_raw == "":
+                    v0_parsed, idx = _parse_strict_yaml_tokens(tokens, idx, item_child_min)
+                else:
+                    v0_parsed = _parse_yaml_scalar(v0_raw)
+                entry_map[k0] = v0_parsed
+                if idx < len(tokens) and tokens[idx][0] > base_indent:
+                    sibling_indent = tokens[idx][0]
+                    while idx < len(tokens) and tokens[idx][0] >= sibling_indent:
+                        s_ind, _, s_txt = tokens[idx]
+                        if s_ind != sibling_indent:
+                            raise SecurityBoundaryError(
+                                "UNSUPPORTED_COMPOSE_SYNTAX",
+                                "Compose 列表内嵌字典缩进不一致",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        skv = _split_yaml_mapping_kv(s_txt)
+                        if skv is None:
+                            raise SecurityBoundaryError(
+                                "UNSUPPORTED_COMPOSE_SYNTAX",
+                                "Compose 列表内嵌项不是有效键值映射",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        sk, sv_raw = skv
+                        if sk in entry_map:
+                            raise SecurityBoundaryError(
+                                "DUPLICATE_COMPOSE_KEY",
+                                f"Compose 配置存在重复键: {sk}",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        idx += 1
+                        if sv_raw == "":
+                            sv_val, idx = _parse_strict_yaml_tokens(tokens, idx, sibling_indent + 1)
+                        else:
+                            sv_val = _parse_yaml_scalar(sv_raw)
+                        entry_map[sk] = sv_val
+                items.append(entry_map)
+            else:
+                items.append(_parse_yaml_scalar(rest))
+        return items, idx
+
+    mapping: dict[str, Any] = {}
+    while idx < len(tokens):
+        ind, _, txt = tokens[idx]
+        if ind < base_indent:
+            break
+        if ind != base_indent:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "Compose 字典缩进层级不一致",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if txt == "-" or txt.startswith("- "):
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "Compose 同一缩进层级不允许混用字典与列表",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        kv = _split_yaml_mapping_kv(txt)
+        if kv is None:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                f"无法解析的 Compose 映射行: {txt[:48]}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        key, val_raw = kv
+        if key in mapping:
+            raise SecurityBoundaryError(
+                "DUPLICATE_COMPOSE_KEY",
+                f"Compose 配置存在重复键: {key}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        idx += 1
+        if val_raw == "":
+            child_val, idx = _parse_strict_yaml_tokens(tokens, idx, base_indent + 1)
+            mapping[key] = child_val
+        else:
+            mapping[key] = _parse_yaml_scalar(val_raw)
+    return mapping, idx
+
+
+def parse_compose_document(raw_text: str) -> dict[str, Any]:
+    """Parse JSON or strict indented YAML into a pure Python dict AST; fail closed on ambiguous syntax."""
+    if not isinstance(raw_text, str) or not raw_text.strip() or len(raw_text) > 65536:
         raise SecurityBoundaryError(
             "INVALID_COMPOSE_YAML",
             "Compose 编排内容为空或超出 64 KiB 上限",
             int(HTTPStatus.BAD_REQUEST),
         )
-    if "\x00" in yaml_text:
+    if "\x00" in raw_text:
         raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "Compose 内容包含非法空字节", int(HTTPStatus.BAD_REQUEST))
 
-    rewritten_lines: list[str] = []
-    in_volumes_list = False
-    volumes_indent = -1
-    in_cap_add_list = False
-    cap_indent = -1
+    trimmed = raw_text.strip()
+    if trimmed.startswith("{"):
+        try:
+            doc = json.loads(trimmed, object_pairs_hook=_no_duplicate_json_pairs)
+        except SecurityBoundaryError:
+            raise
+        except json.JSONDecodeError as exc:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "JSON 格式的 Compose 内容解析失败",
+                int(HTTPStatus.BAD_REQUEST),
+            ) from exc
+        if not isinstance(doc, dict):
+            raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "Compose 顶层结构必须为映射对象", int(HTTPStatus.BAD_REQUEST))
+        return doc
 
-    for raw_line in yaml_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            rewritten_lines.append(raw_line)
+    tokens: list[tuple[int, int, str]] = []
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        if "\t" in raw_line:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                f"第 {line_no} 行包含 Tab 缩进，请统一使用空格缩进",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned = _strip_yaml_inline_comment(raw_line)
+        if not cleaned.strip():
             continue
+        stripped = cleaned.lstrip(" ")
+        if stripped in ("---", "..."):
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_SYNTAX",
+                "安全审计不支持多文档 YAML 分隔符 (--- / ...)",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        indent = len(cleaned) - len(stripped)
+        tokens.append((indent, line_no, stripped))
 
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if in_volumes_list and indent <= volumes_indent and not stripped.startswith("-"):
-            in_volumes_list = False
-        if in_cap_add_list and indent <= cap_indent and not stripped.startswith("-"):
-            in_cap_add_list = False
+    if not tokens:
+        raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "Compose 内容不包含有效配置", int(HTTPStatus.BAD_REQUEST))
+    parsed, next_idx = _parse_strict_yaml_tokens(tokens, 0, 0)
+    if next_idx != len(tokens) or not isinstance(parsed, dict):
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_COMPOSE_SYNTAX",
+            "Compose 顶层必须为单一映射对象",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return parsed
 
-        low = stripped.lower()
-        if re.match(r"^privileged\s*:\s*true\b", low):
+
+def _is_yaml_truthy(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, str) and val.strip().lower() in ("true", "yes", "on", "1"):
+        return True
+    return False
+
+
+def _audit_and_rewrite_service_volume(
+    vol_entry: Any,
+    declared_named_volumes: set[str],
+    sandbox: DataPoolSandbox,
+) -> str | dict[str, Any]:
+    if isinstance(vol_entry, str):
+        raw_spec = vol_entry.strip()
+        if ":" not in raw_spec:
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "卷挂载必须明确指定宿主机源路径（或已声明命名卷）与容器目标路径",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        # Reject Windows drive-letter style or malformed multi-colon specs
+        parts = raw_spec.split(":")
+        if len(parts) not in (2, 3):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "短语法卷挂载仅支持 source:target[:ro|rw]",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        src_spec = parts[0].strip()
+        dst_spec = parts[1].strip()
+        mode_spec = parts[2].strip() if len(parts) == 3 else ""
+        if not dst_spec.startswith("/"):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "容器内挂载目标路径必须以 / 开头",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if mode_spec and mode_spec not in ("ro", "rw"):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "卷挂载读写模式仅允许 ro 或 rw",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if NAMED_VOLUME_RE.fullmatch(src_spec) and src_spec in declared_named_volumes:
+            return f"{src_spec}:{dst_spec}" + (f":{mode_spec}" if mode_spec else "")
+
+        try:
+            _, host_resolved = sandbox.normalize_logical_and_host_path(src_spec)
+        except SecurityBoundaryError as exc:
+            raise SecurityBoundaryError(
+                "SYSTEM_MOUNT_DENIED",
+                f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
+            ) from exc
+        host_resolved.mkdir(parents=True, exist_ok=True)
+        return f"{host_resolved.as_posix()}:{dst_spec}" + (f":{mode_spec}" if mode_spec else "")
+
+    if isinstance(vol_entry, dict):
+        allowed_vol_keys = {"type", "source", "target", "read_only"}
+        extra_v = set(vol_entry.keys()) - allowed_vol_keys
+        if extra_v:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_FIELD",
+                f"卷定义包含未授权属性: {', '.join(sorted(extra_v))}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        v_type = str(vol_entry.get("type") or "bind").strip().lower()
+        target = str(vol_entry.get("target") or "").strip()
+        if not target.startswith("/"):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "容器内挂载 target 必须以 / 开头",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if v_type == "tmpfs":
+            return {"type": "tmpfs", "target": target}
+        src_raw = str(vol_entry.get("source") or "").strip()
+        if v_type == "volume" and NAMED_VOLUME_RE.fullmatch(src_raw) and src_raw in declared_named_volumes:
+            out_v: dict[str, Any] = {"type": "volume", "source": src_raw, "target": target}
+            if "read_only" in vol_entry:
+                out_v["read_only"] = bool(vol_entry["read_only"])
+            return out_v
+        if v_type not in ("bind", "volume"):
+            raise SecurityBoundaryError("SYSTEM_MOUNT_DENIED", f"禁止使用挂载类型 {v_type}")
+        try:
+            _, host_resolved = sandbox.normalize_logical_and_host_path(src_raw)
+        except SecurityBoundaryError as exc:
+            raise SecurityBoundaryError(
+                "SYSTEM_MOUNT_DENIED",
+                f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
+            ) from exc
+        host_resolved.mkdir(parents=True, exist_ok=True)
+        out_bind: dict[str, Any] = {
+            "type": "bind",
+            "source": host_resolved.as_posix(),
+            "target": target,
+        }
+        if "read_only" in vol_entry:
+            out_bind["read_only"] = bool(vol_entry["read_only"])
+        return out_bind
+
+    raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes 条目必须为字符串或映射对象", int(HTTPStatus.BAD_REQUEST))
+
+
+def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> str:
+    """Parse Compose YAML/JSON into an AST, enforce zero-trust host boundaries, and emit canonical JSON."""
+    doc = parse_compose_document(yaml_text)
+
+    unexpected_top = set(doc.keys()) - ALLOWED_COMPOSE_TOP_KEYS
+    if unexpected_top:
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_COMPOSE_FIELD",
+            f"Compose 顶层包含不允许的指令段: {', '.join(sorted(unexpected_top))}",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    services = doc.get("services")
+    if not isinstance(services, dict) or not services or len(services) > 32:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_YAML",
+            "Compose 必须定义 1 到 32 个 services 服务项",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    sanitized_doc: dict[str, Any] = {}
+    if "name" in doc:
+        if not isinstance(doc["name"], str) or not STACK_NAME_RE.fullmatch(doc["name"].strip().lower()):
+            raise SecurityBoundaryError("INVALID_STACK_NAME", "Compose name 字段格式非法", int(HTTPStatus.BAD_REQUEST))
+        sanitized_doc["name"] = doc["name"].strip().lower()
+
+    declared_named_volumes: set[str] = set()
+    if "volumes" in doc and doc["volumes"] is not None:
+        top_vols = doc["volumes"]
+        if not isinstance(top_vols, dict):
+            raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "顶层 volumes 必须为映射对象", int(HTTPStatus.BAD_REQUEST))
+        clean_top_vols: dict[str, Any] = {}
+        for v_name, v_cfg in top_vols.items():
+            if not NAMED_VOLUME_RE.fullmatch(str(v_name)):
+                raise SecurityBoundaryError("INVALID_VOLUME_SPEC", f"命名卷名称非法: {v_name}", int(HTTPStatus.BAD_REQUEST))
+            if v_cfg is not None:
+                if not isinstance(v_cfg, dict):
+                    raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "命名卷配置必须为空或对象", int(HTTPStatus.BAD_REQUEST))
+                # Block host-path smuggling via local volume `driver_opts: {o: bind, device: /etc}`
+                drv_opts = v_cfg.get("driver_opts")
+                if isinstance(drv_opts, dict) and ("device" in drv_opts or "o" in drv_opts):
+                    dev_path = str(drv_opts.get("device") or "")
+                    try:
+                        _, host_dev = sandbox.normalize_logical_and_host_path(dev_path)
+                    except SecurityBoundaryError as exc:
+                        raise SecurityBoundaryError(
+                            "SYSTEM_MOUNT_DENIED",
+                            "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
+                        ) from exc
+                    host_dev.mkdir(parents=True, exist_ok=True)
+                    v_cfg = {**v_cfg, "driver_opts": {**drv_opts, "device": host_dev.as_posix()}}
+            declared_named_volumes.add(v_name)
+            clean_top_vols[v_name] = v_cfg or {}
+        sanitized_doc["volumes"] = clean_top_vols
+
+    if "networks" in doc and doc["networks"] is not None:
+        top_nets = doc["networks"]
+        if not isinstance(top_nets, dict):
+            raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "顶层 networks 必须为映射对象", int(HTTPStatus.BAD_REQUEST))
+        for n_name, n_cfg in top_nets.items():
+            if isinstance(n_cfg, dict) and str(n_cfg.get("driver") or "").strip().lower() == "host":
+                raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", "禁止在 networks 中声明 host 网络驱动")
+            if isinstance(n_cfg, dict) and str(n_cfg.get("name") or "").strip().lower() == "host":
+                raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", "禁止将外部 host 网络引入容器")
+        sanitized_doc["networks"] = top_nets
+
+    clean_services: dict[str, Any] = {}
+    for svc_name, svc_cfg in services.items():
+        if not CONTAINER_ID_OR_NAME_RE.fullmatch(str(svc_name)) or not isinstance(svc_cfg, dict):
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_YAML",
+                f"服务定义非法: {svc_name}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+        # 1. Explicit security boundary checks (with deterministic error codes)
+        if _is_yaml_truthy(svc_cfg.get("privileged")):
             raise SecurityBoundaryError(
                 "PRIVILEGED_CONTAINER_DENIED",
                 "安全基线禁止部署 privileged: true 特权容器",
             )
-        if re.match(r"^(?:network_mode|pid|ipc|uts|userns_mode)\s*:\s*['\"]?host['\"]?\b", low):
-            raise SecurityBoundaryError(
-                "HOST_NAMESPACE_DENIED",
-                "安全基线禁止容器共享宿主机网络/PID/IPC 命名空间",
-            )
-        if re.match(r"^devices\s*:", low):
+        for ns_key in ("network_mode", "pid", "ipc", "uts", "userns_mode"):
+            if ns_key in svc_cfg:
+                ns_val = str(svc_cfg.get(ns_key) or "").strip().lower()
+                if ns_val == "host" or ns_val.startswith("host:") or ns_val.startswith("container:"):
+                    raise SecurityBoundaryError(
+                        "HOST_NAMESPACE_DENIED",
+                        f"安全基线禁止容器配置 {ns_key}: {ns_val}",
+                    )
+                raise SecurityBoundaryError(
+                    "HOST_NAMESPACE_DENIED",
+                    f"安全基线禁止自定义命名空间模式 ({ns_key})",
+                )
+        if "devices" in svc_cfg:
             raise SecurityBoundaryError(
                 "HOST_DEVICE_DENIED",
                 "安全基线禁止直接透传宿主机硬件设备节点 (devices)",
             )
-        if "unconfined" in low and ("seccomp" in low or "apparmor" in low):
+        if "volumes_from" in svc_cfg:
             raise SecurityBoundaryError(
-                "SECURITY_OPT_DOWNGRADE_DENIED",
-                "安全基线禁止关闭容器 seccomp 或 apparmor 隔离策略",
+                "SYSTEM_MOUNT_DENIED",
+                "安全基线禁止通过 volumes_from 继承其他容器挂载卷",
             )
-        if re.match(r"^container_name\s*:\s*['\"]?/?miot_central['\"]?\s*$", low):
-            raise SecurityBoundaryError(
-                "PROTECTED_CONTAINER",
-                "禁止使用受保护系统核心容器名称 miot_central",
-            )
-
-        if re.match(r"^cap_add\s*:", low):
-            in_cap_add_list = True
-            cap_indent = indent
-            inline_caps = re.findall(r"[A-Za-z_]{3,}", stripped.split(":", 1)[1])
-            for cap in inline_caps:
-                if cap.upper().removeprefix("CAP_") in DANGEROUS_CAPS:
+        if "security_opt" in svc_cfg:
+            sec_opts = svc_cfg.get("security_opt")
+            opts_list = sec_opts if isinstance(sec_opts, list) else [sec_opts]
+            for opt in opts_list:
+                opt_low = str(opt or "").lower()
+                if "unconfined" in opt_low or "disable" in opt_low or "no-new-privileges:false" in opt_low.replace(" ", ""):
+                    raise SecurityBoundaryError(
+                        "SECURITY_OPT_DOWNGRADE_DENIED",
+                        "安全基线禁止降级容器 seccomp / apparmor / no-new-privileges 隔离策略",
+                    )
+        if "cap_add" in svc_cfg:
+            raw_caps = svc_cfg.get("cap_add")
+            if not isinstance(raw_caps, list):
+                raise SecurityBoundaryError("DANGEROUS_CAPABILITY_DENIED", "cap_add 必须为能力列表")
+            for cap in raw_caps:
+                norm_cap = str(cap or "").strip().upper().removeprefix("CAP_")
+                if norm_cap in DANGEROUS_CAPS:
                     raise SecurityBoundaryError(
                         "DANGEROUS_CAPABILITY_DENIED",
-                        f"安全基线禁止授予高危内核能力 {cap.upper()}",
+                        f"安全基线禁止授予高危内核能力 {norm_cap}",
                     )
-            rewritten_lines.append(raw_line)
-            continue
 
-        if in_cap_add_list and stripped.startswith("-"):
-            cap_val = stripped.lstrip("-").strip().strip("'\"").upper().removeprefix("CAP_")
-            if cap_val in DANGEROUS_CAPS:
+        # 2. Strict service-level key allowlist (blocks env_file host file reads, build, runtime, cgroup_parent, etc.)
+        allowed_with_safe_sec = ALLOWED_COMPOSE_SERVICE_KEYS | {"cap_add", "security_opt", "privileged"}
+        unknown_svc_keys = set(svc_cfg.keys()) - allowed_with_safe_sec
+        if unknown_svc_keys:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_COMPOSE_FIELD",
+                f"服务 {svc_name} 包含不允许的编排字段: {', '.join(sorted(unknown_svc_keys))}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+        img_val = str(svc_cfg.get("image") or "").strip()
+        if not IMAGE_REF_RE.fullmatch(img_val) or img_val.startswith("-"):
+            raise SecurityBoundaryError(
+                "INVALID_IMAGE_REF",
+                f"服务 {svc_name} 必须指定合法的镜像引用 (image)",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+        clean_svc: dict[str, Any] = dict(svc_cfg)
+        clean_svc.pop("privileged", None)
+        clean_svc["image"] = img_val
+
+        if "container_name" in clean_svc:
+            cname = str(clean_svc["container_name"] or "").strip()
+            if is_protected_container_name(cname):
                 raise SecurityBoundaryError(
-                    "DANGEROUS_CAPABILITY_DENIED",
-                    f"安全基线禁止授予高危内核能力 {cap_val}",
+                    "PROTECTED_CONTAINER",
+                    "禁止使用受保护系统核心容器名称 miot_central",
                 )
-            rewritten_lines.append(raw_line)
-            continue
+            if not CONTAINER_ID_OR_NAME_RE.fullmatch(cname):
+                raise SecurityBoundaryError("INVALID_CONTAINER_REF", "container_name 格式非法", int(HTTPStatus.BAD_REQUEST))
+            clean_svc["container_name"] = cname
 
-        if re.match(r"^volumes\s*:", low):
-            in_volumes_list = True
-            volumes_indent = indent
-            rewritten_lines.append(raw_line)
-            continue
+        if "restart" in clean_svc:
+            r_raw = clean_svc["restart"]
+            r_str = "no" if r_raw is False else str(r_raw).strip()
+            if r_str not in VALID_RESTART_POLICIES:
+                raise SecurityBoundaryError(
+                    "INVALID_RESTART_POLICY",
+                    f"服务 {svc_name} 的 restart 策略不合法",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            clean_svc["restart"] = r_str
 
-        if re.match(r"^(?:source|device)\s*:", low):
-            key_part, _, val_part = raw_line.partition(":")
-            src_raw = val_part.strip().strip("'\"")
-            if src_raw.startswith(("/", ".", "~")) or "\\" in src_raw or ":" in src_raw:
-                try:
-                    _, host_resolved = sandbox.normalize_logical_and_host_path(src_raw)
-                except SecurityBoundaryError as exc:
-                    raise SecurityBoundaryError(
-                        "SYSTEM_MOUNT_DENIED",
-                        f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
-                    ) from exc
-                host_resolved.mkdir(parents=True, exist_ok=True)
-                rewritten_lines.append(f"{key_part}: \"{host_resolved.as_posix()}\"")
-                continue
+        if "volumes" in clean_svc and clean_svc["volumes"] is not None:
+            raw_vols = clean_svc["volumes"]
+            if not isinstance(raw_vols, list):
+                raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "服务 volumes 必须为列表", int(HTTPStatus.BAD_REQUEST))
+            clean_svc["volumes"] = [
+                _audit_and_rewrite_service_volume(v, declared_named_volumes, sandbox)
+                for v in raw_vols
+            ]
 
-        if in_volumes_list and stripped.startswith("-"):
-            item_raw = stripped[1:].strip().strip("'\"")
-            if ":" in item_raw:
-                parts = item_raw.split(":")
-                src_spec = parts[0].strip()
-                rest_spec = ":".join(parts[1:])
-                if not NAMED_VOLUME_RE.fullmatch(src_spec):
-                    try:
-                        _, host_resolved = sandbox.normalize_logical_and_host_path(src_spec)
-                    except SecurityBoundaryError as exc:
-                        raise SecurityBoundaryError(
-                            "SYSTEM_MOUNT_DENIED",
-                            f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
-                        ) from exc
-                    host_resolved.mkdir(parents=True, exist_ok=True)
-                    prefix_ws = raw_line[: raw_line.index("-")]
-                    rewritten_lines.append(f"{prefix_ws}- \"{host_resolved.as_posix()}:{rest_spec}\"")
-                    continue
+        clean_services[svc_name] = clean_svc
 
-        rewritten_lines.append(raw_line)
-
-    return "\n".join(rewritten_lines) + "\n"
+    sanitized_doc["services"] = clean_services
+    return json.dumps(sanitized_doc, ensure_ascii=False, indent=2) + "\n"
 
 
 def _parse_iso_timestamp_ms(raw_ts: str) -> int:
