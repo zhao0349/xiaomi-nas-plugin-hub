@@ -171,13 +171,22 @@ def _default_statvfs_reader(mount_path: Path) -> tuple[int, int] | None:
 def _ensure_private_dir(dir_path: Path) -> None:
     missing: list[Path] = []
     curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
+    while True:
+        try:
+            lst = os.lstat(curr)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                raise OSError(f"Refusing unsafe state directory: {curr}")
             break
-        curr = curr.parent
+        except FileNotFoundError:
+            missing.append(curr)
+            if curr.parent == curr:
+                break
+            curr = curr.parent
     for new_dir in reversed(missing):
         new_dir.mkdir(mode=0o700, exist_ok=True)
+        lst_new = os.lstat(new_dir)
+        if stat.S_ISLNK(lst_new.st_mode) or not stat.S_ISDIR(lst_new.st_mode):
+            raise OSError(f"Refusing symlinked state directory: {new_dir}")
         try:
             os.chmod(new_dir, 0o700)
         except OSError:
@@ -188,19 +197,88 @@ def _ensure_private_dir(dir_path: Path) -> None:
         pass
 
 
-def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+def _read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OSError(f"Refusing non-regular file: {path}")
+    if os.name != "nt" and lst.st_nlink != 1:
+        raise OSError(f"Refusing hard-linked sensitive file: {path}")
+    if lst.st_size > max_bytes:
+        raise OSError(f"Sensitive file exceeds size bound: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError("Opened descriptor is not a regular file")
+        if os.name != "nt" and (
+            fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev
+        ):
+            raise OSError("File changed during open")
+        data = os.read(fd, max_bytes + 1)
+        if len(data) > max_bytes:
+            raise OSError("Sensitive file exceeds size bound")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
     _ensure_private_dir(path.parent)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
-        os.chmod(tmp_path, mode)
-    except OSError:
+        existing = os.lstat(path)
+        if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
+            raise OSError(f"Refusing to overwrite non-regular target: {path}")
+    except FileNotFoundError:
         pass
-    tmp_path.replace(path)
+    tmp_path = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(tmp_path, flags, mode)
     try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, payload[written:])
+            if n <= 0:
+                raise OSError("Short write")
+            written += n
+        os.fsync(fd)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except Exception:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    try:
+        if os.name == "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        if os.name == "nt":
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, encoded, mode=mode)
 
 
 def _read_text(path: Path) -> str | None:
@@ -1347,11 +1425,13 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
+        health_only: bool = False,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
         self.require_account_header = require_account_header
+        self.health_only = health_only
         self.proxy_token = proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
@@ -1424,20 +1504,18 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
     @staticmethod
     def _load_or_create_secret(key_file: Path) -> bytes:
         try:
-            if key_file.is_file():
-                raw = key_file.read_bytes()
+            if key_file.exists() or key_file.is_symlink():
+                raw = _read_regular_file_bytes(key_file, max_bytes=4096)
                 if len(raw) >= 32:
-                    return raw
+                    return hmac.new(raw, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
         except OSError:
             pass
         secret = secrets.token_bytes(32)
         try:
-            _ensure_private_dir(key_file.parent)
-            key_file.write_bytes(secret)
-            os.chmod(key_file, 0o600)
+            _atomic_write_bytes(key_file, secret, mode=0o600)
         except OSError:
             pass
-        return secret
+        return hmac.new(secret, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
 
 
 class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
@@ -1521,9 +1599,15 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _sign(self, text: str) -> str:
         return hmac.new(self.dm_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
 
+    def _current_channel(self) -> str:
+        if getattr(self.dm_server, "dev", False):
+            return "dev"
+        return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
+
     def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
-        body = f"{expires}.{self.dm_server.user_id}.{secrets.token_urlsafe(24)}"
+        channel = self._current_channel()
+        body = f"{expires}.{self.dm_server.user_id}.{channel}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign(body)}"
         csrf = self._sign(f"csrf:{token}")
         return token, csrf
@@ -1558,16 +1642,21 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _verify_session(self) -> dict[str, Any] | None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            return None
         if not self._is_matching_route_user():
             return None
         if not self.dm_server.dev and not self._is_trusted_proxy():
             return None
         token = self._extract_token()
-        if not token or len(token) > 256:
+        if not token or len(token) > 320:
             return None
         try:
             body, sig = token.rsplit(".", 1)
-            expires_str, token_user, _nonce = body.split(".", 2)
+            parts = body.split(".")
+            if len(parts) != 4:
+                return None
+            expires_str, token_user, channel, _nonce = parts
             expires = int(expires_str)
         except (ValueError, TypeError):
             return None
@@ -1576,6 +1665,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if expires < int(time.time()):
             return None
         if not secrets.compare_digest(self._sign(body), sig):
+            return None
+        if channel != self._current_channel():
             return None
         return {
             "token": token,
@@ -1636,6 +1727,14 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口不提供管理接口"},
+            )
+            return None
         if self._has_conflicting_client_identity():
             if mutate:
                 self._drain_small_request_body()
@@ -1654,8 +1753,16 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             )
             return None
         if mutate:
+            sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+            if sec_site and sec_site not in ("same-origin", "none"):
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "拒绝跨源状态变更请求"},
+                )
+                return None
             csrf_hdr = self.headers.get("X-CSRF-Token", "").strip()
-            if not secrets.compare_digest(str(sess["csrf"]), csrf_hdr):
+            if not csrf_hdr or not secrets.compare_digest(str(sess["csrf"]), csrf_hdr):
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -1721,6 +1828,12 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+            )
+            return
         if sub_path in ("/", "/index.html"):
             self._serve_index(base_prefix)
             return
@@ -1746,6 +1859,13 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
 
     def do_POST(self) -> None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
+            )
+            return
         _base_prefix, sub_path = normalize_plugin_route(self.path)
         if sub_path != "/api/ups/policy":
             self._drain_small_request_body()
@@ -1760,6 +1880,9 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
                 raise ValueError("Field 'enabled' must be a boolean")
+            unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}
+            if unexpected_fields:
+                raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
             raw_seq = body.get("clientSeq")
             if raw_seq is not None and (
                 not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
@@ -1884,7 +2007,7 @@ def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     admin_users = None
     if args.native_access_file:
-        access = json.loads(args.native_access_file.read_text(encoding='utf-8'))
+        access = json.loads(_read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
         if access['user_id'] != args.user_id or not access['allowed_users']:
             raise SystemExit('Native access configuration does not match the service owner')
         admin_users = set(access['allowed_users'])
@@ -1918,6 +2041,7 @@ def main(argv: list[str] | None = None) -> int:
             dev=False,
             user_id=args.user_id,
             trusted_proxy=False,
+            health_only=True,
         )
         health_thread = threading.Thread(
             target=health_srv.serve_forever,

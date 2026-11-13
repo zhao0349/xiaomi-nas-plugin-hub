@@ -1,0 +1,495 @@
+"""Verification suite for docs/SECURITY_ARCHITECTURE.md zero-trust backend primitives."""
+
+from __future__ import annotations
+
+import http.cookiejar
+import json
+import os
+import stat
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import adapters.devicemanager.runtime.server as dm_server
+from hub.installer import HubInstaller
+from hub.security import (
+    BoundedRevocationStore,
+    DataPoolSandbox,
+    GraduatedRiskController,
+    LanAuthManager,
+    LoginRateLimiter,
+    SecurityBoundaryError,
+    ZeroTrustPluginHTTPServer,
+    ZeroTrustPluginRequestHandler,
+    atomic_write_private_json,
+    compute_totp_code,
+    read_regular_file_bytes,
+)
+from hub.server import HubWebServer
+from scripts.build_catalog import build_catalog
+from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+
+class FakeMonotonicClock:
+    def __init__(self, initial: float = 1000.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class SecurityBaselineTest(unittest.TestCase):
+    def test_data_pool_sandbox_anchors_owner_paths_and_blocks_system_and_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_mount = Path(tmp) / "nas" / "pool0"
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
+            defaults = sandbox.ensure_default_directories()
+            self.assertIn("/MiShare/Photos", defaults)
+
+            logical, host_path = sandbox.normalize_logical_and_host_path("/MiShare/Photos/2026")
+            self.assertEqual(logical, "/MiShare/Photos/2026")
+            self.assertTrue(str(host_path).startswith(str(sandbox.owner_root)))
+
+            explicit_logical, _ = sandbox.normalize_logical_and_host_path(
+                "/nas/pool0/u10001/CustomVault"
+            )
+            self.assertEqual(explicit_logical, "/nas/pool0/u10001/CustomVault")
+
+            created = sandbox.create_subdirectory("/MiShare/Documents", "Tax2026")
+            self.assertEqual(created, "/MiShare/Documents/Tax2026")
+            self.assertIn("/MiShare/Documents/Tax2026", sandbox.list_directories("/MiShare/Documents"))
+
+            forbidden_inputs = [
+                "/etc/passwd",
+                "/root/.ssh",
+                "/var/run/docker.sock",
+                "/data/plugin/plugin-hub",
+                "/data/docker/volumes",
+                "/MiShare/../../etc/shadow",
+                "/nas/pool0/u10002/MiShare/Photos",
+                r"D:\Workspace\StudioProjects",
+                "/MiShare/bad\x00name",
+            ]
+            for bad_path in forbidden_inputs:
+                with self.subTest(bad_path=bad_path):
+                    with self.assertRaises(SecurityBoundaryError):
+                        sandbox.normalize_logical_and_host_path(bad_path)
+
+    def test_descriptor_safe_file_io_blocks_symlinks_and_writes_0600(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "private-state"
+            cfg = state_dir / "config.json"
+            atomic_write_private_json(cfg, {"ok": True, "mode": "strict"})
+            raw = read_regular_file_bytes(cfg)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["mode"], "strict")
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
+
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("secret-outside", encoding="utf-8")
+            link_path = state_dir / "symlink-config.json"
+            try:
+                link_path.symlink_to(outside)
+            except OSError:
+                self.skipTest("Symlink creation requires elevated privileges on this Windows host")
+
+            with self.assertRaises(SecurityBoundaryError):
+                read_regular_file_bytes(link_path)
+            with self.assertRaises(SecurityBoundaryError):
+                atomic_write_private_json(link_path, {"overwrite": False})
+
+    def test_uac_optional_totp_respects_unconfigured_choice_and_blocks_silent_downgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = Path(tmp) / "state" / "lan-auth.json"
+            clock = FakeMonotonicClock(initial=1_760_000_000.0)
+            mgr = LanAuthManager(
+                auth_file=auth_file,
+                bootstrap_secret="bootstrap-admin-secret-token-long-enough",
+                wall_clock=clock,
+            )
+
+            # 1. Default unconfigured MFA: owner chooses convenience -> never held hostage
+            status_initial = mgr.public_status()
+            self.assertFalse(status_initial["totpEnabled"])
+            self.assertEqual(status_initial["securityPosture"], "password_only_informed_choice")
+            ok, aal, err = mgr.authenticate_login("bootstrap-admin-secret-token-long-enough")
+            self.assertTrue(ok)
+            self.assertEqual(aal, "aal1")
+            self.assertEqual(err, "")
+            step_up_res = mgr.verify_step_up(
+                candidate_secret="bootstrap-admin-secret-token-long-enough"
+            )
+            self.assertTrue(step_up_res["verified"])
+
+            # 2. Begin TOTP enrollment -> only in memory until verified
+            secret_b32 = mgr.begin_totp_enrollment(
+                current_secret="bootstrap-admin-secret-token-long-enough"
+            )
+            self.assertFalse(mgr.public_status()["totpEnabled"])
+            with self.assertRaises(SecurityBoundaryError):
+                mgr.confirm_totp_enrollment(code="000000")
+            self.assertFalse(mgr.public_status()["totpEnabled"])
+
+            # 3. Confirm valid TOTP -> strict anti-silent-downgrade kicks in
+            valid_code_1 = compute_totp_code(secret_b32, for_time=int(clock()))
+            mgr.confirm_totp_enrollment(code=valid_code_1)
+            self.assertTrue(mgr.public_status()["totpEnabled"])
+
+            # Replay of same 30s TOTP step is rejected
+            ok_replay, _, err_replay = mgr.authenticate_login(
+                "bootstrap-admin-secret-token-long-enough", valid_code_1
+            )
+            self.assertFalse(ok_replay)
+            self.assertEqual(err_replay, "INVALID_TOTP_CODE")
+
+            # Password-only login or password-only disable MUST be rejected (anti-silent-downgrade)
+            ok_pw_only, _, err_pw_only = mgr.authenticate_login(
+                "bootstrap-admin-secret-token-long-enough"
+            )
+            self.assertFalse(ok_pw_only)
+            self.assertEqual(err_pw_only, "MFA_TOTP_REQUIRED")
+            with self.assertRaises(SecurityBoundaryError) as ctx_downgrade:
+                mgr.disable_totp(
+                    current_secret="bootstrap-admin-secret-token-long-enough",
+                    totp_code="",
+                )
+            self.assertEqual(ctx_downgrade.exception.code, "MFA_STEP_UP_REQUIRED")
+
+            # Advance clock to next TOTP window -> login & explicit disable with valid TOTP succeed
+            clock.advance(31.0)
+            valid_code_2 = compute_totp_code(secret_b32, for_time=int(clock()))
+            ok_aal2, aal2, _ = mgr.authenticate_login(
+                "bootstrap-admin-secret-token-long-enough", valid_code_2
+            )
+            self.assertTrue(ok_aal2)
+            self.assertEqual(aal2, "aal2")
+
+            clock.advance(31.0)
+            valid_code_3 = compute_totp_code(secret_b32, for_time=int(clock()))
+            mgr.disable_totp(
+                current_secret="bootstrap-admin-secret-token-long-enough",
+                totp_code=valid_code_3,
+            )
+            self.assertFalse(mgr.public_status()["totpEnabled"])
+
+    def test_graduated_risk_controller_zero_weight_reads_cooldown_and_extreme_freeze(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            freeze_file = Path(tmp) / "state" / "risk-freeze.json"
+            clock = FakeMonotonicClock(initial=500.0)
+            ctrl = GraduatedRiskController(
+                freeze_file=freeze_file,
+                window_sec=60.0,
+                cooldown_score_threshold=15,
+                cooldown_sec=20.0,
+                freeze_score_threshold=30,
+                min_auth_anomalies=2,
+                clock=clock,
+            )
+
+            # 1. Read-only multi-IP/multi-browser polling NEVER accumulates risk score
+            for idx in range(50):
+                ctrl.evaluate_and_record(
+                    source_fingerprint=f"192.168.1.{idx}|Browser-{idx}",
+                    weight=0,
+                    destructive=False,
+                )
+            self.assertFalse(ctrl.is_suspended())
+
+            # 2. Single-source burst triggers Tier-1 short cooldown (429), NOT root lockfile
+            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=8, destructive=True)
+            with self.assertRaises(SecurityBoundaryError) as ctx_cd:
+                ctrl.evaluate_and_record(
+                    source_fingerprint="192.168.1.10|Edge", weight=8, destructive=True
+                )
+            self.assertEqual(ctx_cd.exception.code, "RISK_COOLDOWN_ACTIVE")
+            self.assertEqual(ctx_cd.exception.status, 429)
+            self.assertFalse(ctrl.is_suspended())
+
+            # Cooldown recovers automatically without SSH intervention
+            clock.advance(25.0)
+            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=2, destructive=False)
+
+            # 3. Extreme cross-source destructive burst + auth anomalies triggers Tier-2 0600 freeze
+            clock.advance(70.0)
+            ctrl.record_authenticated_anomaly("192.168.1.10|Edge")
+            ctrl.record_authenticated_anomaly("192.168.1.99|Rogue")
+            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=14, destructive=True)
+            with self.assertRaises(SecurityBoundaryError) as ctx_freeze:
+                ctrl.evaluate_and_record(
+                    source_fingerprint="192.168.1.99|Rogue", weight=18, destructive=True
+                )
+            self.assertEqual(ctx_freeze.exception.code, "RISK_CIRCUIT_BREAKER_SUSPENDED")
+            self.assertEqual(ctx_freeze.exception.status, 423)
+            self.assertTrue(ctrl.is_suspended())
+
+            # Non-destructive / read-only calls remain unaffected even during freeze!
+            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=0, destructive=False)
+
+            # Simulate owner OOB root SSH recovery: setting suspended=false restores mutations immediately
+            atomic_write_private_json(freeze_file, {"suspended": False})
+            self.assertFalse(ctrl.is_suspended())
+            clock.advance(65.0)
+            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=5, destructive=True)
+
+    def test_health_only_tcp_isolation_and_login_rate_limiting_on_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=work / "keys" / "test-cap.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = work / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            installer = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            # 1. HubWebServer in health_only=True mode ONLY serves /healthz
+            health_hub = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                trusted_proxy=False,
+                health_only=True,
+            )
+            t_health = threading.Thread(target=health_hub.serve_forever, daemon=True)
+            t_health.start()
+            try:
+                base_h = f"http://127.0.0.1:{health_hub.server_address[1]}"
+                with urllib.request.urlopen(f"{base_h}/healthz", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                for blocked_url in (f"{base_h}/", f"{base_h}/api/catalog"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_get:
+                        urllib.request.urlopen(blocked_url, timeout=5)
+                    self.assertEqual(ctx_get.exception.code, 403)
+                    ctx_get.exception.close()
+                login_req = urllib.request.Request(
+                    f"{base_h}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_post:
+                    urllib.request.urlopen(login_req, timeout=5)
+                self.assertEqual(ctx_post.exception.code, 403)
+                ctx_post.exception.close()
+            finally:
+                health_hub.shutdown()
+                health_hub.server_close()
+
+            # 2. DeviceManagerHTTPServer in health_only=True mode ONLY serves /healthz
+            dm_backend = dm_server.DeviceMonitorBackend(
+                state_dir=work / "dm-state",
+                pool_mount=work / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+            dm_health = dm_server.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=work / "dm-ui",
+                dev=False,
+                trusted_proxy=False,
+                health_only=True,
+            )
+            t_dm = threading.Thread(target=dm_health.serve_forever, daemon=True)
+            t_dm.start()
+            try:
+                dm_base = f"http://127.0.0.1:{dm_health.server_address[1]}"
+                with urllib.request.urlopen(f"{dm_base}/healthz", timeout=5) as resp_dm:
+                    self.assertEqual(resp_dm.status, 200)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_dm_live:
+                    urllib.request.urlopen(f"{dm_base}/api/live", timeout=5)
+                self.assertEqual(ctx_dm_live.exception.code, 403)
+                ctx_dm_live.exception.close()
+            finally:
+                dm_health.shutdown()
+                dm_health.server_close()
+
+            # 3. Direct LAN login rate limiting & cross-origin Sec-Fetch-Site rejection
+            lan_hub = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                trusted_proxy=False,
+            )
+            t_lan = threading.Thread(target=lan_hub.serve_forever, daemon=True)
+            t_lan.start()
+            try:
+                lan_base = f"http://127.0.0.1:{lan_hub.server_address[1]}"
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+                # Valid login first, then verify cross-site Sec-Fetch-Site is rejected even with valid CSRF
+                ok_req = urllib.request.Request(
+                    f"{lan_base}/api/auth/login",
+                    data=json.dumps(
+                        {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(ok_req, timeout=5) as resp_ok:
+                    login_payload = json.loads(resp_ok.read().decode("utf-8"))
+                sess_tok = login_payload["sessionToken"]
+                csrf = login_payload["csrfToken"]
+
+                cross_site_req = urllib.request.Request(
+                    f"{lan_base}/api/install",
+                    data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Hub-Session": sess_tok,
+                        "X-CSRF-Token": csrf,
+                        "Sec-Fetch-Site": "cross-site",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_cs:
+                    opener.open(cross_site_req, timeout=5)
+                self.assertEqual(ctx_cs.exception.code, 403)
+                ctx_cs.exception.close()
+
+                # Trigger brute-force rate limit (5 failed attempts -> 429)
+                for _ in range(5):
+                    bad_req = urllib.request.Request(
+                        f"{lan_base}/api/auth/login",
+                        data=json.dumps({"userId": "u10001", "token": "wrong-secret"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Real-IP": "192.168.31.88"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                        urllib.request.urlopen(bad_req, timeout=5)
+                    self.assertEqual(ctx_bad.exception.code, 401)
+                    ctx_bad.exception.close()
+
+                sixth_req = urllib.request.Request(
+                    f"{lan_base}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": "wrong-secret"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Real-IP": "192.168.31.88"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_429:
+                    urllib.request.urlopen(sixth_req, timeout=5)
+                self.assertEqual(ctx_429.exception.code, 429)
+                ctx_429.exception.close()
+            finally:
+                lan_hub.shutdown()
+                lan_hub.server_close()
+
+    def test_bounded_revocation_and_zero_trust_base_server_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "zt-state"
+            ui_dir = Path(tmp) / "zt-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            store = BoundedRevocationStore(max_entries=3, backing_file=state_dir / "rev.json")
+            for idx in range(5):
+                store.revoke(f"tok-{idx}", 2_000_000_000 + idx)
+            self.assertFalse(store.is_revoked("tok-0"))
+            self.assertTrue(store.is_revoked("tok-4"))
+
+            class DemoHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=False):
+                            return
+                        self._send_json(200, {"ok": True, "pong": True})
+                        return
+                    super().handle_api_get(base_prefix, sub_path, query)
+
+                def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+                    if sub_path == "/api/echo":
+                        if not self._require_auth(mutate=True):
+                            return
+                        data = self._read_json_object(allowed_keys={"msg"})
+                        self._send_json(200, {"ok": True, "msg": data.get("msg")})
+                        return
+                    super().handle_api_post(base_prefix, sub_path)
+
+            srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                DemoHandler,
+                plugin_id="demo",
+                ui_key="demo",
+                cookie_name="xiaomi_demo_session",
+                session_header_name="X-Demo-Session",
+                state_dir=state_dir,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/demo"
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                    },
+                )
+                with opener.open(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                demo_sess = html.split('name="sess" content="')[1].split('"')[0]
+
+                echo_req = urllib.request.Request(
+                    f"{base}/api/echo",
+                    data=json.dumps({"msg": "hello"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Demo-Session": demo_sess,
+                        "X-CSRF-Token": csrf,
+                    },
+                    method="POST",
+                )
+                with opener.open(echo_req, timeout=5) as r_echo:
+                    self.assertEqual(json.loads(r_echo.read().decode("utf-8"))["msg"], "hello")
+
+                # Extra unexpected JSON field is rejected with 400
+                extra_req = urllib.request.Request(
+                    f"{base}/api/echo",
+                    data=json.dumps({"msg": "hi", "shell": "rm -rf /"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Demo-Session": demo_sess,
+                        "X-CSRF-Token": csrf,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_extra:
+                    opener.open(extra_req, timeout=5)
+                self.assertEqual(ctx_extra.exception.code, 400)
+                ctx_extra.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

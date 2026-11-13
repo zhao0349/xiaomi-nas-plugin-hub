@@ -23,6 +23,57 @@ SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
 
+MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
+    'devicemanager': (
+        'devicemanager',
+        '/run/xiaomi-device-manager/http.sock',
+        ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session'),
+        'xiaomi_devicemanager_session',
+    ),
+    'dockerctl': (
+        'dockerctl',
+        '/run/xiaomi-dockerctl/http.sock',
+        ('HTTP_X_DOCKERCTL_SESSION', 'X-Dockerctl-Session'),
+        'xiaomi_dockerctl_session',
+    ),
+    'pcbackup': (
+        'pcbackup',
+        '/run/xiaomi-pcbackup/http.sock',
+        ('HTTP_X_PCBACKUP_SESSION', 'X-Pcbackup-Session'),
+        'xiaomi_pcbackup_session',
+    ),
+    'motrix': (
+        'motrix',
+        '/run/xiaomi-motrix/http.sock',
+        ('HTTP_X_MOTRIX_SESSION', 'X-Motrix-Session'),
+        'xiaomi_motrix_session',
+    ),
+    'webdav': (
+        'webdav',
+        '/run/xiaomi-webdav/http.sock',
+        ('HTTP_X_WEBDAV_SESSION', 'X-Webdav-Session'),
+        'xiaomi_webdav_session',
+    ),
+    'qbittorrent': (
+        'qbittorrent',
+        '/run/xiaomi-qbittorrent/http.sock',
+        ('HTTP_X_QBITTORRENT_SESSION', 'X-Qbittorrent-Session'),
+        'xiaomi_qbittorrent_session',
+    ),
+    '115sync': (
+        '115sync',
+        '/run/xiaomi-115-sync/http.sock',
+        ('HTTP_X_115SYNC_SESSION', 'X-115sync-Session'),
+        'xiaomi_115sync_session',
+    ),
+    'aliyundrivesync': (
+        'aliyundrivesync',
+        '/run/xiaomi-aliyundrive-sync/http.sock',
+        ('HTTP_X_ALIYUNDRIVESYNC_SESSION', 'X-Aliyundrivesync-Session'),
+        'xiaomi_aliyundrivesync_session',
+    ),
+}
+
 
 def entry_descriptor() -> dict:
     return {
@@ -99,21 +150,23 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
     cookie_name = 'xiaomi_plugin_hub_session'
     if subpath.startswith('/apps/'):
-        child = re.fullmatch(r'/apps/devicemanager(/.*)?', subpath)
-        if not child:
+        child = re.fullmatch(r'/apps/([a-z0-9-]+)(/.*)?', subpath)
+        if not child or child[1] not in MANAGED_APP_BRIDGES:
             return 404, [], b'Not found'
-        state_file = state_dir / 'devicemanager.json'
+        app_id = child[1]
+        ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
+        state_file = state_dir / f'{app_id}.json'
         if not state_file.is_file():
             return 404, [], b'Plugin is not installed'
         state = json.loads(state_file.read_text(encoding='utf-8'))
-        if not state.get('managed') or state.get('userId') != owner or state['manifest']['id'] != 'devicemanager':
+        if not state.get('managed') or state.get('userId') != owner or state.get('manifest', {}).get('id') != app_id:
             return 404, [], b'Plugin is not installed'
-        public_prefix += '/apps/devicemanager'
-        backend_prefix = f'/plugin/{owner}/devicemanager'
-        subpath = child[1] or '/'
-        socket_path = '/run/xiaomi-device-manager/http.sock'
-        session_header = ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session')
-        cookie_name = 'xiaomi_devicemanager_session'
+        public_prefix += f'/apps/{app_id}'
+        backend_prefix = f'/plugin/{owner}/{ui_key}'
+        subpath = child[2] or '/'
+        socket_path = app_sock
+        session_header = app_hdr
+        cookie_name = app_cookie
     if subpath == '/' and not path.endswith('/'):
         loc = path + '/' + (f'?{query}' if query else '')
         return 302, [('Location', loc)], b''
@@ -180,6 +233,10 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         import secrets
         (base / 'admin-token').write_text(secrets.token_urlsafe(48), encoding='ascii')
         (base / 'admin-token').chmod(0o600)
+    if not (base / 'session-signing.key').exists():
+        import secrets
+        (base / 'session-signing.key').write_bytes(secrets.token_bytes(32))
+        (base / 'session-signing.key').chmod(0o600)
     service = (SOURCE / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
     service = service.replace('__NAS_USER_ID__', user_id).replace(
         '--socket-group www-data', '--socket-group www-data --native-access-file /data/plugin/plugin-hub/native-access.json')

@@ -843,6 +843,14 @@ class HubInstaller:
             _mkdir_traversable(hub_pkg_dst, 0o755)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            services_src = HUB_PACKAGE_DIR / "services"
+            if services_src.is_dir():
+                shutil.copytree(
+                    services_src,
+                    hub_pkg_dst / "services",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"),
+                )
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
                 shutil.copytree(web_src, hub_pkg_dst / "web", dirs_exist_ok=True)

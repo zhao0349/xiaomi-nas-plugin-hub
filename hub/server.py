@@ -28,6 +28,16 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 from .installer import HubError, HubInstaller
+from .security import (
+    BoundedRevocationStore,
+    GraduatedRiskController,
+    LanAuthManager,
+    LoginRateLimiter,
+    SecurityBoundaryError,
+    derive_domain_key,
+    load_or_create_plugin_secret,
+    read_regular_file_bytes,
+)
 
 
 HUB_DIR = Path(__file__).resolve().parent
@@ -174,6 +184,9 @@ class HubWebServer(ThreadingHTTPServer):
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
+        health_only: bool = False,
+        session_signing_key: bytes | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -185,13 +198,36 @@ class HubWebServer(ThreadingHTTPServer):
         )
         self.dev = dev
         self.require_account_header = require_account_header
+        self.health_only = health_only
         self.base_path = base_path
         self.proxy_token = proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
-        self.raw_admin_secret = admin_secret
+        effective_state_dir = state_dir
+        if effective_state_dir is None and hasattr(installer, "hub_state_root"):
+            effective_state_dir = installer.hub_state_root
+        self.state_dir = effective_state_dir
+        key_material: str | bytes = (
+            session_signing_key if session_signing_key is not None else admin_secret
+        )
+        self.secret_key = derive_domain_key(key_material, "hub-session-hmac")
+        self.lan_auth = LanAuthManager(
+            auth_file=(effective_state_dir / "lan-auth.json") if effective_state_dir else None,
+            bootstrap_secret=admin_secret,
+        )
+        self.login_limiter = LoginRateLimiter()
         self.revoked_tokens: set[str] = set()
-        self.secret_key = hashlib.sha256(admin_secret.encode("utf-8")).digest()
+        self.revocation_store = BoundedRevocationStore(
+            max_entries=1024,
+            backing_file=(effective_state_dir / "revoked-sessions.json")
+            if effective_state_dir
+            else None,
+        )
+        self.risk_controller = GraduatedRiskController(
+            freeze_file=(effective_state_dir / "risk-freeze.json")
+            if effective_state_dir
+            else None,
+        )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")
@@ -264,6 +300,8 @@ class HubUnixWebServer(HubWebServer):
         proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
+        session_signing_key: bytes | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -276,6 +314,8 @@ class HubUnixWebServer(HubWebServer):
             proxy_token=proxy_token,
             socket_group=socket_group,
             require_account_header=require_account_header,
+            session_signing_key=session_signing_key,
+            state_dir=state_dir,
         )
 
 
@@ -287,8 +327,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return self.server  # type: ignore[return-value]
 
     def address_string(self) -> str:
-        if isinstance(self.client_address, tuple) and self.client_address:
-            return str(self.client_address[0])
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
         return "unix"
 
     def log_message(self, format_str: str, *args: Any) -> None:
@@ -331,9 +372,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _sign_text(self, value: str) -> str:
         return hmac.new(self.hub_server.secret_key, value.encode("ascii"), hashlib.sha256).hexdigest()
 
-    def _issue_session(self) -> tuple[str, str]:
+    def _current_entrypoint_channel(self) -> str:
+        if getattr(self.hub_server, "dev", False):
+            return "dev"
+        return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
+
+    def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
-        body = f"{expires}.{self.hub_server.user_id}.{secrets.token_urlsafe(24)}"
+        channel = self._current_entrypoint_channel()
+        body = f"{expires}.{self.hub_server.user_id}.{channel}.{aal}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")
         return token, csrf
@@ -378,33 +425,47 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     revoked.discard(tok)
             except (ValueError, TypeError):
                 revoked.discard(tok)
+        while len(revoked) > 1024:
+            revoked.pop()
 
     def _verify_session(self) -> dict[str, Any] | None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            return None
         if not self._is_matching_route_user():
             return None
         token = self._extract_session_token()
-        if not token or len(token) > 256:
+        if not token or len(token) > 320:
             return None
         now = int(time.time())
         self._prune_revoked_tokens(now)
         if token in getattr(self.hub_server, "revoked_tokens", set()):
             return None
+        rev_store = getattr(self.hub_server, "revocation_store", None)
+        if rev_store is not None and rev_store.is_revoked(token):
+            return None
         try:
             body, sig = token.rsplit(".", 1)
-            expires_str, token_user, _nonce = body.split(".", 2)
+            parts = body.split(".")
+            if len(parts) != 5:
+                return None
+            expires_str, token_user, channel, aal, _nonce = parts
             expires = int(expires_str)
         except (ValueError, TypeError):
             return None
         if token_user != self.hub_server.user_id:
             return None
-        if expires < now:
+        if expires < int(time.time()):
             return None
         if not secrets.compare_digest(self._sign_text(body), sig):
+            return None
+        if channel != self._current_entrypoint_channel():
             return None
         return {
             "token": token,
             "csrf": self._sign_text(f"csrf:{token}"),
             "expires": expires,
+            "channel": channel,
+            "aal": aal,
         }
 
     def _is_trusted_client(self) -> bool:
@@ -452,7 +513,39 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return not self._is_trusted_client()
         return False
 
-    def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+    def _check_same_origin_headers(self) -> bool:
+        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_site and sec_site not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin", "").strip()
+        host = self.headers.get("Host", "").strip()
+        if origin and host:
+            parsed_origin = urlparse(origin)
+            if parsed_origin.netloc and parsed_origin.netloc.lower() != host.lower():
+                return False
+        return True
+
+    def _source_fingerprint(self) -> str:
+        ip = self.headers.get("X-Real-IP", "").strip() or self.address_string()
+        ua = self.headers.get("User-Agent", "").strip()[:48]
+        return f"{ip}|{ua}"
+
+    def _require_auth(
+        self,
+        mutate: bool = False,
+        *,
+        risk_weight: int = 0,
+        destructive: bool = False,
+    ) -> dict[str, Any] | None:
+        srv = getattr(self, "server", None)
+        if getattr(srv, "health_only", False):
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口不提供管理接口"},
+            )
+            return None
         if self._has_conflicting_client_identity():
             if mutate:
                 self._drain_small_request_body()
@@ -470,13 +563,41 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
             )
             return None
+        risk_ctrl = getattr(srv, "risk_controller", None)
+        src_fp = self._source_fingerprint()
         if mutate:
+            if not self._check_same_origin_headers():
+                if risk_ctrl is not None:
+                    risk_ctrl.record_authenticated_anomaly(src_fp)
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源状态变更请求"},
+                )
+                return None
             provided_csrf = self.headers.get("X-CSRF-Token", "").strip()
-            if not secrets.compare_digest(str(sess["csrf"]), provided_csrf):
+            if not provided_csrf or not secrets.compare_digest(str(sess["csrf"]), provided_csrf):
+                if risk_ctrl is not None:
+                    risk_ctrl.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "error": "安全令牌已失效，请刷新页面后重试"},
+                )
+                return None
+        if risk_ctrl is not None and risk_weight > 0:
+            try:
+                risk_ctrl.evaluate_and_record(
+                    source_fingerprint=src_fp,
+                    weight=risk_weight,
+                    destructive=destructive,
+                )
+            except SecurityBoundaryError as exc:
+                if mutate:
+                    self._drain_small_request_body()
+                self._send_json(
+                    exc.status,
+                    {"ok": False, "errorCode": exc.code, "error": exc.message},
                 )
                 return None
         return sess
@@ -518,9 +639,43 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
+    def _cookie_path_for(self, base_prefix: str) -> str:
+        return (
+            "/"
+            if self.hub_server.dev
+            else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
+        )
+
+    def _read_strict_json_dict(
+        self,
+        *,
+        max_bytes: int = 4096,
+        allowed_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        content_len = int(self.headers.get("Content-Length", "0"))
+        if content_len <= 0 or content_len > max_bytes:
+            raise HubError("Invalid request body length")
+        body = json.loads(self.rfile.read(content_len).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise HubError("Invalid JSON request object")
+        if allowed_keys is not None:
+            extra = set(body.keys()) - allowed_keys
+            if extra:
+                raise HubError(f"Unexpected request fields: {', '.join(sorted(extra))}")
+        return body
+
     def do_GET(self) -> None:
         parsed_raw = urlparse(self.path)
         base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if req_path == "/healthz":
+            self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
+            return
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+            )
+            return
         if base_prefix and parsed_raw.path == base_prefix:
             if self._has_conflicting_client_identity():
                 self._send_json(
@@ -539,9 +694,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path in ("/", "/index.html"):
             self._serve_index_html(base_prefix)
             return
-        if req_path == "/healthz":
-            self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
-            return
         if req_path == "/api/status":
             if not self._require_auth(mutate=False):
                 return
@@ -551,6 +703,18 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "service": "xiaomi-nas-plugin-hub",
                     "mode": "preview" if self.hub_server.dev else "active",
+                },
+            )
+            return
+        if req_path == "/api/auth/security":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    **self.hub_server.lan_auth.public_status(),
+                    "suspended": self.hub_server.risk_controller.is_suspended(),
                 },
             )
             return
@@ -602,6 +766,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self) -> None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
+            )
+            return
         base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path == "/api/auth/login":
             if self._has_conflicting_client_identity():
@@ -611,15 +782,29 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "当前账号无插件中心管理权限"},
                 )
                 return
+            client_bucket = self.headers.get("X-Real-IP", "").strip() or self.address_string()
+            allowed, retry_after = self.hub_server.login_limiter.check_allowed(client_bucket)
+            if not allowed:
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {
+                        "ok": False,
+                        "errorCode": "LOGIN_RATE_LIMITED",
+                        "retryAfterSec": retry_after,
+                        "error": f"登录尝试过于频繁，请等待 {retry_after} 秒后重试",
+                    },
+                )
+                return
             try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-                if content_len <= 0 or content_len > 4096:
-                    raise HubError("Invalid request body length")
-                body = json.loads(self.rfile.read(content_len))
-                if not isinstance(body, dict):
-                    raise HubError("Invalid login request")
+                body = self._read_strict_json_dict(
+                    max_bytes=4096,
+                    allowed_keys={"userId", "token", "totpCode"},
+                )
                 user_id = str(body.get("userId", "")).strip()
                 provided_token = str(body.get("token", "")).strip()
+                totp_raw = body.get("totpCode")
+                totp_code = str(totp_raw).strip() if isinstance(totp_raw, str) else None
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
                 return
@@ -628,18 +813,26 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 or user_id not in self.hub_server.admin_users
                 or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
             ):
+                self.hub_server.login_limiter.record_failure(client_bucket)
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
                 return
-            if not provided_token or not secrets.compare_digest(provided_token, self.hub_server.raw_admin_secret):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "管理令牌校验未通过"})
+            auth_ok, aal, err_code = self.hub_server.lan_auth.authenticate_login(provided_token, totp_code)
+            if not auth_ok:
+                self.hub_server.login_limiter.record_failure(client_bucket)
+                err_msg = (
+                    "已启用 TOTP 双因素保护，请输入 6 位动态验证码"
+                    if err_code in ("MFA_TOTP_REQUIRED", "INVALID_TOTP_CODE")
+                    else "管理令牌校验未通过"
+                )
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "errorCode": err_code, "error": err_msg},
+                )
                 return
-            new_token, csrf = self._issue_session()
+            self.hub_server.login_limiter.record_success(client_bucket)
+            new_token, csrf = self._issue_session(aal=aal)
             secure_flag = "" if self.hub_server.dev else "; Secure"
-            cookie_path = (
-                "/"
-                if self.hub_server.dev
-                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
-            )
+            cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
                 f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
             )
@@ -650,6 +843,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     "userId": self.hub_server.user_id,
                     "sessionToken": new_token,
                     "csrfToken": csrf,
+                    "assurance": aal,
                 },
                 {"Set-Cookie": cookie_hdr},
             )
@@ -658,36 +852,95 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             sess = self._require_auth(mutate=True)
             if not sess:
                 return
-            self._prune_revoked_tokens(int(time.time()))
+            now = int(time.time())
+            self._prune_revoked_tokens(now)
             self.hub_server.revoked_tokens.add(str(sess["token"]))
+            self._prune_revoked_tokens(now)
+            self.hub_server.revocation_store.revoke(
+                str(sess["token"]),
+                int(sess.get("expires", now + SESSION_TTL_SECONDS)),
+            )
             self._drain_small_request_body()
             secure_flag = "" if self.hub_server.dev else "; Secure"
-            cookie_path = (
-                "/"
-                if self.hub_server.dev
-                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
-            )
+            cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
                 f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"
             )
             self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie_hdr})
             return
+        if req_path in (
+            "/api/auth/totp/setup",
+            "/api/auth/totp/confirm",
+            "/api/auth/totp/disable",
+            "/api/auth/password",
+        ):
+            if not self._require_auth(mutate=True, risk_weight=3):
+                return
+            try:
+                if req_path == "/api/auth/totp/setup":
+                    body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                    candidate_b32 = self.hub_server.lan_auth.begin_totp_enrollment(
+                        current_secret=str(body.get("currentToken", "")),
+                        totp_code=str(body["totpCode"]) if body.get("totpCode") else None,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "totpSecretB32": candidate_b32},
+                    )
+                elif req_path == "/api/auth/totp/confirm":
+                    body = self._read_strict_json_dict(allowed_keys={"totpCode"})
+                    self.hub_server.lan_auth.confirm_totp_enrollment(
+                        code=str(body.get("totpCode", "")),
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, **self.hub_server.lan_auth.public_status()},
+                    )
+                elif req_path == "/api/auth/totp/disable":
+                    body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                    self.hub_server.lan_auth.disable_totp(
+                        current_secret=str(body.get("currentToken", "")),
+                        totp_code=str(body.get("totpCode", "")),
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, **self.hub_server.lan_auth.public_status()},
+                    )
+                else:
+                    body = self._read_strict_json_dict(
+                        allowed_keys={"currentToken", "newPassword", "totpCode"}
+                    )
+                    self.hub_server.lan_auth.set_custom_password(
+                        current_secret=str(body.get("currentToken", "")),
+                        new_password=str(body.get("newPassword", "")),
+                        totp_code=str(body["totpCode"]) if body.get("totpCode") else None,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, **self.hub_server.lan_auth.public_status()},
+                    )
+            except SecurityBoundaryError as exc:
+                self._send_json(
+                    exc.status,
+                    {"ok": False, "errorCode": exc.code, "error": exc.message},
+                )
+            except HubError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
         if req_path not in ("/api/install", "/api/uninstall"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        if not self._require_auth(mutate=True):
+        op_weight = 8 if req_path == "/api/uninstall" else 5
+        if not self._require_auth(mutate=True, risk_weight=op_weight, destructive=True):
             return
         if self.hub_server.dev:
             self._drain_small_request_body()
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行安装或卸载"})
             return
         try:
-            content_len = int(self.headers.get("Content-Length", "0"))
-            if content_len <= 0 or content_len > 4096:
-                raise HubError("Invalid request body length")
-            body = json.loads(self.rfile.read(content_len))
-            if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+            body = self._read_strict_json_dict(max_bytes=4096, allowed_keys={"id"})
+            if not isinstance(body.get("id"), str):
                 raise HubError("Request body must provide string field 'id'")
             pkg_id = body["id"].strip()
             if not MUTATION_LOCK.acquire(blocking=False):
@@ -702,8 +955,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, res)
         except HubError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-        except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"操作异常：{exc}"})
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "插件操作执行异常，请稍后重试"},
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -745,7 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     admin_users = None
     if args.native_access_file:
-        access = json.loads(args.native_access_file.read_text(encoding="utf-8"))
+        access = json.loads(read_regular_file_bytes(args.native_access_file, max_bytes=65536).decode("utf-8"))
         if access["user_id"] != args.user_id or not access["allowed_users"]:
             raise SystemExit("Native access configuration does not match the service owner")
         admin_users = set(access["allowed_users"])
@@ -757,12 +1013,16 @@ def main(argv: list[str] | None = None) -> int:
         root=args.root,
         execute_system=not args.dev,
     )
+    session_signing_key: bytes | None = None
     if args.dev:
         secret = "dev-preview-secret-do-not-use-in-production"
     else:
-        secret = args.admin_token_file.read_text(encoding="utf-8").strip()
+        secret = read_regular_file_bytes(args.admin_token_file, max_bytes=4096).decode("utf-8").strip()
         if len(secret) < 20:
             raise SystemExit("Admin token file is too short")
+        session_signing_key = load_or_create_plugin_secret(
+            args.admin_token_file.parent / "session-signing.key"
+        )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
         unix_srv = HubUnixWebServer(
@@ -773,6 +1033,7 @@ def main(argv: list[str] | None = None) -> int:
             socket_group=args.socket_group,
             admin_users=admin_users,
             require_account_header=bool(args.native_access_file),
+            session_signing_key=session_signing_key,
         )
         health_srv = HubWebServer(
             (args.host, args.port),
@@ -780,6 +1041,8 @@ def main(argv: list[str] | None = None) -> int:
             admin_secret=secret,
             dev=False,
             trusted_proxy=False,
+            health_only=True,
+            session_signing_key=session_signing_key,
         )
         health_thread = threading.Thread(
             target=health_srv.serve_forever,
@@ -797,7 +1060,13 @@ def main(argv: list[str] | None = None) -> int:
             health_srv.server_close()
         return 0
 
-    srv = HubWebServer((args.host, args.port), installer=installer, admin_secret=secret, dev=args.dev)
+    srv = HubWebServer(
+        (args.host, args.port),
+        installer=installer,
+        admin_secret=secret,
+        dev=args.dev,
+        session_signing_key=session_signing_key,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

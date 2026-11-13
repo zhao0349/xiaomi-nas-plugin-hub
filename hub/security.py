@@ -1,0 +1,1651 @@
+"""Shared zero-trust backend security primitives for Xiaomi NAS Plugin Hub.
+
+Implements the enforceable engineering controls from docs/SECURITY_ARCHITECTURE.md:
+- Descriptor-verified regular file I/O (O_NOFOLLOW + fstat) and 0600 atomic JSON persistence.
+- Owner-scoped external data pool sandbox (/nas/pool0/<owner>) blocking system partition access.
+- Domain-separated HMAC session signing, bounded/persistent revocation, and entry-bound sessions.
+- Monotonic-clock sliding-window login rate limiting and graduated weighted risk control
+  (cooldown for burst anomalies; rare 0600 lockfile circuit-breaker only on cross-source destructive attacks).
+- User-controlled optional TOTP MFA (UAC principle: unconfigured = informed allow without feature hostage;
+  configured = strict step-up and anti-silent-downgrade protection).
+- Reusable ZeroTrustPluginHTTPServer / ZeroTrustPluginRequestHandler with health_only TCP isolation.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import socket
+import socketserver
+import stat
+import struct
+import threading
+import time
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+from urllib.parse import unquote, urlparse
+
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows
+    grp = None  # type: ignore[assignment]
+
+
+DEFAULT_CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+    "script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'"
+)
+NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+FORBIDDEN_SYSTEM_PREFIXES = (
+    "/etc",
+    "/usr",
+    "/var",
+    "/root",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/tmp",
+    "/boot",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/data/docker",
+    "/data/plugin",
+)
+SAFE_SUBFOLDER_NAME_RE = re.compile(r"^[^/\x00\\]{1,120}$")
+
+
+class SecurityBoundaryError(RuntimeError):
+    """Structured error raised when a request violates a security boundary."""
+
+    def __init__(self, code: str, message: str, status: int = int(HTTPStatus.FORBIDDEN)) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+# ============================================================================
+# 1. Descriptor-Safe File Store & Atomic Persistence (Dimension 4 §1 & §3)
+# ============================================================================
+
+
+def ensure_private_dir(dir_path: Path, mode: int = 0o700) -> Path:
+    """Create and verify a real (non-symlink) directory with private permissions."""
+    missing: list[Path] = []
+    curr = dir_path
+    while True:
+        try:
+            lst = os.lstat(curr)
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError(
+                    "SYMLINK_DIRECTORY_DENIED",
+                    "安全存储目录不允许使用符号链接",
+                )
+            if not stat.S_ISDIR(lst.st_mode):
+                raise SecurityBoundaryError(
+                    "INVALID_STATE_DIRECTORY",
+                    "安全存储目标不是有效目录",
+                )
+            break
+        except FileNotFoundError:
+            missing.append(curr)
+            if curr.parent == curr:
+                break
+            curr = curr.parent
+
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=mode, exist_ok=True)
+        lst_created = os.lstat(new_dir)
+        if stat.S_ISLNK(lst_created.st_mode) or not stat.S_ISDIR(lst_created.st_mode):
+            raise SecurityBoundaryError(
+                "SYMLINK_DIRECTORY_DENIED",
+                "安全存储目录校验未通过",
+            )
+        try:
+            os.chmod(new_dir, mode)
+        except OSError:
+            pass
+
+    try:
+        os.chmod(dir_path, mode)
+    except OSError:
+        pass
+    return dir_path
+
+
+def read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
+    """Safely read a regular non-symlink, non-hardlinked file using O_NOFOLLOW + fstat."""
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise SecurityBoundaryError("NON_REGULAR_FILE", "拒绝读取非常规文件或符号链接")
+    if os.name != "nt" and lst.st_nlink != 1:
+        raise SecurityBoundaryError("HARDLINK_FILE_DENIED", "拒绝读取存在额外硬链接的敏感文件")
+    if lst.st_size > max_bytes:
+        raise SecurityBoundaryError("FILE_TOO_LARGE", "敏感配置文件超出安全读取体积上限")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise SecurityBoundaryError("NON_REGULAR_FILE", "文件描述符不是常规文件")
+        if os.name != "nt" and (
+            fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev
+        ):
+            raise SecurityBoundaryError("TOCTOU_DETECTED", "检测到文件在打开期间发生竞态替换")
+        if fst.st_size > max_bytes:
+            raise SecurityBoundaryError("FILE_TOO_LARGE", "敏感配置文件超出安全读取体积上限")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            buf = os.read(fd, min(65536, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise SecurityBoundaryError("FILE_TOO_LARGE", "敏感配置文件超出安全读取体积上限")
+        return data
+    finally:
+        os.close(fd)
+
+
+def read_private_json(path: Path, default: Any = None, max_bytes: int = 1024 * 1024) -> Any:
+    if not path.exists() and not path.is_symlink():
+        return default
+    raw = read_regular_file_bytes(path, max_bytes=max_bytes)
+    return json.loads(raw.decode("utf-8"))
+
+
+def atomic_write_private_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
+    """Atomically write bytes via O_CREAT|O_EXCL|O_NOFOLLOW temp file + fsync + os.replace."""
+    ensure_private_dir(path.parent, mode=0o700)
+    try:
+        existing = os.lstat(path)
+        if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
+            raise SecurityBoundaryError(
+                "UNSAFE_TARGET_FILE",
+                "拒绝覆盖符号链接或目录目标",
+            )
+    except FileNotFoundError:
+        pass
+
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    tmp_path = path.parent / tmp_name
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(tmp_path, flags, mode)
+    try:
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, payload[written:])
+            if n <= 0:
+                raise OSError("short write while persisting private file")
+            written += n
+        os.fsync(fd)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except Exception:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    try:
+        if os.name == "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        if os.name == "nt":
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_private_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_private_bytes(path, encoded, mode=mode)
+
+
+def load_or_create_plugin_secret(key_file: Path) -> bytes:
+    """Load or create an isolated 32-byte per-plugin HMAC secret key (0600)."""
+    if key_file.exists() or key_file.is_symlink():
+        raw = read_regular_file_bytes(key_file, max_bytes=4096)
+        if len(raw) >= 32:
+            return raw[:64]
+    secret = secrets.token_bytes(32)
+    atomic_write_private_bytes(key_file, secret, mode=0o600)
+    return secret
+
+
+def derive_domain_key(master_material: str | bytes, domain: str) -> bytes:
+    raw = (
+        master_material.encode("utf-8")
+        if isinstance(master_material, str)
+        else bytes(master_material)
+    )
+    return hmac.new(raw, f"xiaomi-nas-plugin-hub:{domain}:v1".encode("utf-8"), hashlib.sha256).digest()
+
+
+# ============================================================================
+# 2. Owner-Scoped External Data Pool Sandbox (Dimension 4 §2)
+# ============================================================================
+
+
+class DataPoolSandbox:
+    """Anchors all user-configurable NAS business directories inside /nas/pool0/<owner>.
+
+    Supports logical paths starting with `/MiShare/...` (mapped to `<pool>/<owner>/MiShare/...`)
+    or explicit `/nas/pool0/<owner>/...` paths, while hard-blocking `..`, NUL bytes, Windows drive
+    letters, symlinks escaping the owner pool, and any host system or plugin partition paths.
+    """
+
+    DEFAULT_LOGICAL_DIRS = (
+        "/MiShare/Photos",
+        "/MiShare/FamilyVideo",
+        "/MiShare/Documents",
+        "/MiShare/WorkArchive",
+        "/MiShare/MediaLibrary",
+    )
+
+    def __init__(self, pool_mount: Path, owner_id: str) -> None:
+        cleaned_owner = owner_id.strip()
+        if not cleaned_owner or not re.fullmatch(r"u?[0-9A-Za-z_-]+", cleaned_owner):
+            raise ValueError(f"Invalid owner_id for DataPoolSandbox: {owner_id!r}")
+        self.owner_id = cleaned_owner if cleaned_owner.startswith("u") else f"u{cleaned_owner}"
+        self.uid_num = self.owner_id.lstrip("u")
+        self.pool_mount = pool_mount.resolve()
+        self.owner_root = (self.pool_mount / self.owner_id).resolve()
+
+    def normalize_logical_and_host_path(self, raw_path: str) -> tuple[str, Path]:
+        """Validate a frontend NAS path and return `(canonical_logical_path, resolved_host_path)`."""
+        if not isinstance(raw_path, str):
+            raise SecurityBoundaryError("INVALID_PATH", "目录路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
+        trimmed = raw_path.strip()
+        if not trimmed or "\x00" in trimmed or "\\" in trimmed:
+            raise SecurityBoundaryError("INVALID_PATH", "目录路径为空或包含非法字符", int(HTTPStatus.BAD_REQUEST))
+        if re.match(r"^[A-Za-z]:", trimmed):
+            raise SecurityBoundaryError(
+                "LOCAL_PC_PATH_ON_NAS",
+                "NAS 存储目录不接受 Windows 盘符路径",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if not trimmed.startswith("/"):
+            raise SecurityBoundaryError("INVALID_PATH", "NAS 目录路径必须以 / 开头", int(HTTPStatus.BAD_REQUEST))
+
+        raw_parts = [seg for seg in trimmed.split("/") if seg != ""]
+        if any(seg in (".", "..") for seg in raw_parts):
+            raise SecurityBoundaryError("PATH_TRAVERSAL_DENIED", "禁止包含路径穿越段 (..)")
+
+        canonical_input = "/" + "/".join(raw_parts)
+        lowered = canonical_input.lower()
+        for sys_prefix in FORBIDDEN_SYSTEM_PREFIXES:
+            if lowered == sys_prefix or lowered.startswith(sys_prefix + "/"):
+                raise SecurityBoundaryError(
+                    "SYSTEM_PARTITION_DENIED",
+                    "禁止访问或挂载宿主机系统分区与受管程序目录",
+                )
+
+        owner_prefixes = (
+            f"/nas/pool0/{self.owner_id}",
+            f"/nas/pool0/{self.uid_num}",
+        )
+        rel_subpath: PurePosixPath | None = None
+        for prefix in owner_prefixes:
+            if canonical_input == prefix:
+                rel_subpath = PurePosixPath(".")
+                break
+            if canonical_input.startswith(prefix + "/"):
+                rel_subpath = PurePosixPath(canonical_input[len(prefix) + 1 :])
+                break
+
+        if rel_subpath is None:
+            if canonical_input.startswith("/nas/pool0/"):
+                raise SecurityBoundaryError(
+                    "CROSS_OWNER_POOL_DENIED",
+                    "禁止跨出当前机主的数据池目录",
+                )
+            if canonical_input == "/MiShare" or canonical_input.startswith("/MiShare/"):
+                rel_subpath = PurePosixPath(canonical_input.lstrip("/"))
+            elif canonical_input == "/data" or canonical_input.startswith("/data/"):
+                raise SecurityBoundaryError(
+                    "SYSTEM_PARTITION_DENIED",
+                    "禁止将业务目录指向宿主机 /data 分区",
+                )
+            else:
+                raise SecurityBoundaryError(
+                    "OUTSIDE_DATA_POOL",
+                    "业务目录必须位于机主外挂数据池（/MiShare/... 或 /nas/pool0/<owner>/...）内",
+                )
+
+        candidate = self.owner_root if str(rel_subpath) == "." else (self.owner_root / Path(rel_subpath.as_posix()))
+        # Walk existing path components without following symlinks outside owner_root
+        self._verify_no_symlink_escape(candidate)
+        resolved = candidate.resolve()
+        try:
+            rel_resolved = resolved.relative_to(self.owner_root)
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "SYMLINK_ESCAPE_DENIED",
+                "检测到目录符号链接越界逃逸出机主数据池",
+            ) from exc
+
+        rel_posix = rel_resolved.as_posix()
+        if rel_posix == ".":
+            logical = f"/nas/pool0/{self.owner_id}"
+        elif rel_posix == "MiShare" or rel_posix.startswith("MiShare/"):
+            logical = f"/{rel_posix}"
+        else:
+            logical = f"/nas/pool0/{self.owner_id}/{rel_posix}"
+        return logical, resolved
+
+    def _verify_no_symlink_escape(self, target: Path) -> None:
+        if not self.owner_root.exists():
+            return
+        try:
+            rel = target.relative_to(self.owner_root)
+        except ValueError as exc:
+            raise SecurityBoundaryError("OUTSIDE_DATA_POOL", "目录越出机主数据池") from exc
+        curr = self.owner_root
+        for part in rel.parts:
+            curr = curr / part
+            try:
+                lst = os.lstat(curr)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError(
+                    "SYMLINK_ESCAPE_DENIED",
+                    "机主业务数据目录不允许通过符号链接跳转",
+                )
+
+    def ensure_default_directories(self) -> list[str]:
+        self.owner_root.mkdir(parents=True, exist_ok=True)
+        out: list[str] = []
+        for logical in self.DEFAULT_LOGICAL_DIRS:
+            norm_logical, host_dir = self.normalize_logical_and_host_path(logical)
+            host_dir.mkdir(parents=True, exist_ok=True)
+            out.append(norm_logical)
+        return out
+
+    def list_directories(self, parent_logical: str = "/MiShare") -> list[str]:
+        self.ensure_default_directories()
+        _, parent_host = self.normalize_logical_and_host_path(parent_logical)
+        discovered: set[str] = set(self.DEFAULT_LOGICAL_DIRS)
+        if parent_host.is_dir():
+            for child in sorted(parent_host.iterdir(), key=lambda p: p.name):
+                try:
+                    lst = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                    continue
+                if child.name.startswith("."):
+                    continue
+                rel = child.resolve().relative_to(self.owner_root).as_posix()
+                if rel == "MiShare" or rel.startswith("MiShare/"):
+                    discovered.add(f"/{rel}")
+                else:
+                    discovered.add(f"/nas/pool0/{self.owner_id}/{rel}")
+        return sorted(discovered)
+
+    def create_subdirectory(self, parent_logical: str, name: str) -> str:
+        cleaned_name = name.strip().strip("/")
+        if (
+            not cleaned_name
+            or cleaned_name in (".", "..")
+            or "/" in cleaned_name
+            or not SAFE_SUBFOLDER_NAME_RE.fullmatch(cleaned_name)
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_SUBFOLDER_NAME",
+                "新建子目录名称无效或包含非法分隔符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        norm_parent, _ = self.normalize_logical_and_host_path(parent_logical)
+        combined = f"{norm_parent.rstrip('/')}/{cleaned_name}"
+        norm_target, host_target = self.normalize_logical_and_host_path(combined)
+        host_target.mkdir(parents=True, exist_ok=True)
+        return norm_target
+
+
+# ============================================================================
+# 3. Monotonic Rate Limiter, Bounded Revocation & Graduated Risk Control
+# ============================================================================
+
+
+class LoginRateLimiter:
+    """Monotonic-clock sliding-window login attempt rate limiter with bounded buckets."""
+
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_sec: float = 60.0,
+        cooldown_sec: float = 30.0,
+        max_buckets: int = 256,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_failures = max_failures
+        self.window_sec = window_sec
+        self.cooldown_sec = cooldown_sec
+        self.max_buckets = max_buckets
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[list[float], float]] = {}
+
+    def check_allowed(self, bucket_key: str) -> tuple[bool, int]:
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None:
+                return True, 0
+            failures, cooldown_until = entry
+            if cooldown_until > now:
+                return False, max(1, int(cooldown_until - now + 0.999))
+            pruned = [ts for ts in failures if (now - ts) <= self.window_sec]
+            if pruned:
+                self._buckets[key] = (pruned, 0.0)
+            else:
+                self._buckets.pop(key, None)
+            return True, 0
+
+    def record_failure(self, bucket_key: str) -> int:
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            failures, cooldown_until = self._buckets.get(key, ([], 0.0))
+            pruned = [ts for ts in failures if (now - ts) <= self.window_sec]
+            pruned.append(now)
+            if len(pruned) >= self.max_failures:
+                cooldown_until = max(cooldown_until, now + self.cooldown_sec)
+            self._buckets.pop(key, None)
+            self._buckets[key] = (pruned, cooldown_until)
+            while len(self._buckets) > self.max_buckets:
+                oldest = next(iter(self._buckets))
+                self._buckets.pop(oldest, None)
+            return max(0, int(cooldown_until - now + 0.999)) if cooldown_until > now else 0
+
+    def record_success(self, bucket_key: str) -> None:
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            self._buckets.pop(key, None)
+
+
+class BoundedRevocationStore:
+    """Bounded, optionally 0600-persisted session token revocation store."""
+
+    def __init__(
+        self,
+        max_entries: int = 1024,
+        backing_file: Path | None = None,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.max_entries = max_entries
+        self.backing_file = backing_file
+        self.wall_clock = wall_clock
+        self._lock = threading.Lock()
+        self._entries: dict[str, int] = {}
+        self._load()
+
+    @staticmethod
+    def _digest(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _load(self) -> None:
+        if self.backing_file is None:
+            return
+        try:
+            raw = read_private_json(self.backing_file, default={})
+            if isinstance(raw, dict):
+                now = int(self.wall_clock())
+                for k, exp in raw.items():
+                    if isinstance(k, str) and isinstance(exp, int) and exp >= now:
+                        self._entries[k] = exp
+        except Exception:
+            pass
+
+    def _persist_locked(self) -> None:
+        if self.backing_file is None:
+            return
+        try:
+            atomic_write_private_json(self.backing_file, self._entries, mode=0o600)
+        except OSError:
+            pass
+
+    def _prune_locked(self, now: int) -> None:
+        expired = [k for k, exp in self._entries.items() if exp < now]
+        for k in expired:
+            self._entries.pop(k, None)
+        if len(self._entries) > self.max_entries:
+            ordered = sorted(self._entries.items(), key=lambda item: item[1])
+            for k, _ in ordered[: len(self._entries) - self.max_entries]:
+                self._entries.pop(k, None)
+
+    def revoke(self, token: str, expires: int) -> None:
+        now = int(self.wall_clock())
+        digest = self._digest(token)
+        with self._lock:
+            self._prune_locked(now)
+            self._entries[digest] = int(expires)
+            self._prune_locked(now)
+            self._persist_locked()
+
+    def is_revoked(self, token: str) -> bool:
+        now = int(self.wall_clock())
+        digest = self._digest(token)
+        with self._lock:
+            self._prune_locked(now)
+            return digest in self._entries
+
+
+class GraduatedRiskController:
+    """Authenticated-owner-only graduated risk scorer (Axiom 2 §3 & Dimension 2 §3).
+
+    - Read-only queries have weight 0 (never penalize owner browsing/polling across IPs/browsers).
+    - Tier 1 (Routine burst): high-risk mutations exceeding `cooldown_score_threshold` within
+      `window_sec` trigger a short automatic cooldown (`cooldown_sec`, HTTP 429) without root lock.
+    - Tier 2 (Extreme attack OOB circuit breaker): ONLY when concurrent destructive bursts come
+      from >= 2 distinct client source fingerprints within `window_sec`, score >= `freeze_score_threshold`,
+      AND >= `min_auth_anomalies` CSRF/step-up failures occur, write `0600` `risk-freeze.json`
+      (`{"suspended": true}`) to freeze destructive mutations while keeping read-only telemetry
+      and background safety state machines (UPS/backup) running uninterrupted. Owner clears by
+      deleting `risk-freeze.json` or setting `"suspended": false` via root SSH.
+    """
+
+    def __init__(
+        self,
+        freeze_file: Path | None = None,
+        window_sec: float = 60.0,
+        cooldown_score_threshold: int = 25,
+        cooldown_sec: float = 30.0,
+        freeze_score_threshold: int = 50,
+        min_auth_anomalies: int = 3,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.freeze_file = freeze_file
+        self.window_sec = window_sec
+        self.cooldown_score_threshold = cooldown_score_threshold
+        self.cooldown_sec = cooldown_sec
+        self.freeze_score_threshold = freeze_score_threshold
+        self.min_auth_anomalies = min_auth_anomalies
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self._lock = threading.Lock()
+        self._events: list[tuple[float, str, int]] = []
+        self._anomalies: list[tuple[float, str]] = []
+        self._cooldown_until: float = 0.0
+
+    def is_suspended(self) -> bool:
+        if self.freeze_file is None:
+            return False
+        try:
+            if not self.freeze_file.exists() and not self.freeze_file.is_symlink():
+                return False
+            data = read_private_json(self.freeze_file, default={})
+            return isinstance(data, dict) and data.get("suspended") is True
+        except SecurityBoundaryError:
+            return True
+        except Exception:
+            return False
+
+    def record_authenticated_anomaly(self, source_fingerprint: str) -> None:
+        now = self.clock()
+        src = (source_fingerprint or "unknown")[:128]
+        with self._lock:
+            self._anomalies = [
+                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.window_sec
+            ]
+            self._anomalies.append((now, src))
+
+    def evaluate_and_record(
+        self,
+        *,
+        source_fingerprint: str,
+        weight: int,
+        destructive: bool = False,
+    ) -> None:
+        """Evaluate authenticated owner operation risk; raises SecurityBoundaryError on block."""
+        if weight <= 0:
+            return
+        if destructive and self.is_suspended():
+            raise SecurityBoundaryError(
+                "RISK_CIRCUIT_BREAKER_SUSPENDED",
+                "检测到极端跨源高频破坏风险，高危变更已熔断保护；只读监控不受影响，机主可通过宿主机 root SSH 将 risk-freeze.json 中 suspended 设为 false 解封",
+                int(HTTPStatus.LOCKED),
+            )
+
+        now = self.clock()
+        src = (source_fingerprint or "unknown")[:128]
+        trigger_freeze = False
+        with self._lock:
+            if self._cooldown_until > now:
+                rem = max(1, int(self._cooldown_until - now + 0.999))
+                raise SecurityBoundaryError(
+                    "RISK_COOLDOWN_ACTIVE",
+                    f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                )
+
+            self._events = [
+                (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
+            ]
+            self._anomalies = [
+                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.window_sec
+            ]
+            self._events.append((now, src, weight))
+
+            total_score = sum(w for _, _, w in self._events)
+            distinct_sources = {s for _, s, w in self._events if w >= 5}
+            if (
+                destructive
+                and self.freeze_file is not None
+                and total_score >= self.freeze_score_threshold
+                and len(distinct_sources) >= 2
+                and len(self._anomalies) >= self.min_auth_anomalies
+            ):
+                trigger_freeze = True
+            elif total_score >= self.cooldown_score_threshold:
+                self._cooldown_until = now + self.cooldown_sec
+                self._events.clear()
+                rem = max(1, int(self.cooldown_sec))
+                raise SecurityBoundaryError(
+                    "RISK_COOLDOWN_ACTIVE",
+                    f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                )
+
+        if trigger_freeze and self.freeze_file is not None:
+            atomic_write_private_json(
+                self.freeze_file,
+                {
+                    "suspended": True,
+                    "triggeredAt": int(self.wall_clock()),
+                    "reason": "concurrent_cross_source_destructive_burst_with_anomalies",
+                },
+                mode=0o600,
+            )
+            raise SecurityBoundaryError(
+                "RISK_CIRCUIT_BREAKER_SUSPENDED",
+                "检测到极端跨源高频破坏特征，已落盘安全熔断锁；机主可通过 root SSH 重置 risk-freeze.json 解封",
+                int(HTTPStatus.LOCKED),
+            )
+
+
+# ============================================================================
+# 4. User-Controlled Security Trade-Off & Optional TOTP MFA (UAC Principle)
+# ============================================================================
+
+
+def generate_totp_secret_base32(num_bytes: int = 20) -> str:
+    return base64.b32encode(secrets.token_bytes(num_bytes)).decode("ascii").rstrip("=")
+
+
+def compute_totp_code(secret_b32: str, for_time: int | None = None, step_sec: int = 30) -> str:
+    normalized = secret_b32.strip().upper().replace(" ", "")
+    padding = "=" * ((8 - (len(normalized) % 8)) % 8)
+    key = base64.b32decode(normalized + padding, casefold=True)
+    ts = int(time.time()) if for_time is None else int(for_time)
+    counter = ts // step_sec
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code_int:06d}"
+
+
+class LanAuthManager:
+    """Separates session HMAC signing keys from LAN credentials and enforces UAC-style optional MFA.
+
+    - Unconfigured MFA (`totpEnabled == False`): owner chooses convenience; step-up and full LAN
+      management succeed with password/bootstrap credential confirmation (never holding features hostage).
+    - Configured MFA (`totpEnabled == True`): strict anti-silent-downgrade; sensitive step-up actions,
+      disabling TOTP, or replacing credentials MUST supply a valid un-replayed TOTP code. A password-only
+      session can NEVER silently turn off or downgrade an enabled TOTP configuration.
+    """
+
+    PBKDF2_ITERATIONS = 200_000
+
+    def __init__(
+        self,
+        auth_file: Path | None,
+        bootstrap_secret: str,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.auth_file = auth_file
+        self._bootstrap_verifier = derive_domain_key(bootstrap_secret, "lan-bootstrap-login")
+        self.wall_clock = wall_clock
+        self._lock = threading.Lock()
+        self._state = self._load_initial_state()
+
+    def _load_initial_state(self) -> dict[str, Any]:
+        default_state: dict[str, Any] = {
+            "passwordHashHex": None,
+            "passwordSaltHex": None,
+            "totpEnabled": False,
+            "totpSecretB32": None,
+            "pendingTotpSecretB32": None,
+            "lastUsedTotpStep": None,
+        }
+        if self.auth_file is None:
+            return default_state
+        try:
+            loaded = read_private_json(self.auth_file, default=None)
+            if isinstance(loaded, dict):
+                merged = dict(default_state)
+                merged.update(loaded)
+                return merged
+        except Exception:
+            pass
+        return default_state
+
+    def _persist_locked(self) -> None:
+        if self.auth_file is None:
+            return
+        to_save = {
+            "passwordHashHex": self._state.get("passwordHashHex"),
+            "passwordSaltHex": self._state.get("passwordSaltHex"),
+            "totpEnabled": bool(self._state.get("totpEnabled")),
+            "totpSecretB32": self._state.get("totpSecretB32"),
+            "lastUsedTotpStep": self._state.get("lastUsedTotpStep"),
+        }
+        atomic_write_private_json(self.auth_file, to_save, mode=0o600)
+
+    def _verify_password_locked(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        pw_hash = self._state.get("passwordHashHex")
+        pw_salt = self._state.get("passwordSaltHex")
+        if isinstance(pw_hash, str) and isinstance(pw_salt, str) and pw_hash and pw_salt:
+            salt_bytes = bytes.fromhex(pw_salt)
+            derived = hashlib.pbkdf2_hmac(
+                "sha256",
+                candidate.encode("utf-8"),
+                salt_bytes,
+                self.PBKDF2_ITERATIONS,
+            ).hex()
+            return secrets.compare_digest(derived, pw_hash)
+        cand_verifier = derive_domain_key(candidate, "lan-bootstrap-login")
+        return secrets.compare_digest(cand_verifier, self._bootstrap_verifier)
+
+    def _verify_totp_locked(self, secret_b32: str, code: str) -> bool:
+        cleaned = (code or "").strip()
+        if not re.fullmatch(r"[0-9]{6}", cleaned):
+            return False
+        now = int(self.wall_clock())
+        current_step = now // 30
+        last_step = self._state.get("lastUsedTotpStep")
+        for delta in (0, -1, 1):
+            step = current_step + delta
+            if isinstance(last_step, int) and step <= last_step:
+                continue
+            expected = compute_totp_code(secret_b32, for_time=step * 30)
+            if secrets.compare_digest(expected, cleaned):
+                self._state["lastUsedTotpStep"] = step
+                self._persist_locked()
+                return True
+        return False
+
+    def public_status(self) -> dict[str, Any]:
+        with self._lock:
+            totp_on = bool(self._state.get("totpEnabled"))
+            has_custom_pw = bool(self._state.get("passwordHashHex"))
+        return {
+            "customPasswordConfigured": has_custom_pw,
+            "totpEnabled": totp_on,
+            "securityPosture": "totp_enforced" if totp_on else "password_only_informed_choice",
+        }
+
+    def authenticate_login(self, candidate_secret: str, totp_code: str | None = None) -> tuple[bool, str, str]:
+        """Verify primary LAN credential (+ TOTP when enabled). Returns `(ok, aal, error_code)`."""
+        with self._lock:
+            if not self._verify_password_locked(candidate_secret):
+                return False, "none", "INVALID_CREDENTIALS"
+            if self._state.get("totpEnabled"):
+                secret_b32 = self._state.get("totpSecretB32")
+                if not isinstance(secret_b32, str) or not totp_code:
+                    return False, "none", "MFA_TOTP_REQUIRED"
+                if not self._verify_totp_locked(secret_b32, totp_code):
+                    return False, "none", "INVALID_TOTP_CODE"
+                return True, "aal2", ""
+            return True, "aal1", ""
+
+    def verify_step_up(
+        self,
+        *,
+        candidate_secret: str | None = None,
+        totp_code: str | None = None,
+        trusted_app_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Verify step-up confirmation respecting the owner's UAC-style MFA choice."""
+        with self._lock:
+            totp_enabled = bool(self._state.get("totpEnabled"))
+            if totp_enabled:
+                secret_b32 = str(self._state.get("totpSecretB32") or "")
+                if not totp_code or not self._verify_totp_locked(secret_b32, totp_code):
+                    raise SecurityBoundaryError(
+                        "MFA_STEP_UP_REQUIRED",
+                        "已启用 TOTP 强化保护，执行此敏感操作需提供有效的 6 位动态验证码",
+                        int(HTTPStatus.FORBIDDEN),
+                    )
+                return {"verified": True, "assurance": "aal2"}
+
+            # MFA not enabled by owner choice: never hold functionality hostage!
+            if trusted_app_owner:
+                return {"verified": True, "assurance": "aal1_app_owner"}
+            if candidate_secret and self._verify_password_locked(candidate_secret):
+                return {"verified": True, "assurance": "aal1_password_confirmed"}
+            raise SecurityBoundaryError(
+                "STEP_UP_CONFIRMATION_REQUIRED",
+                "请确认管理口令以执行此敏感操作",
+                int(HTTPStatus.FORBIDDEN),
+            )
+
+    def set_custom_password(
+        self,
+        *,
+        current_secret: str,
+        new_password: str,
+        totp_code: str | None = None,
+    ) -> None:
+        if not isinstance(new_password, str) or len(new_password.strip()) < 12:
+            raise SecurityBoundaryError(
+                "WEAK_PASSWORD",
+                "新管理口令长度至少需要 12 个字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        with self._lock:
+            if not self._verify_password_locked(current_secret):
+                raise SecurityBoundaryError(
+                    "INVALID_CREDENTIALS",
+                    "当前管理口令验证未通过",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            if self._state.get("totpEnabled"):
+                secret_b32 = str(self._state.get("totpSecretB32") or "")
+                if not totp_code or not self._verify_totp_locked(secret_b32, totp_code):
+                    raise SecurityBoundaryError(
+                        "MFA_STEP_UP_REQUIRED",
+                        "已启用 TOTP 保护，修改管理口令必须同时验证当前 TOTP 动态码",
+                        int(HTTPStatus.FORBIDDEN),
+                    )
+            salt = secrets.token_bytes(16)
+            digest = hashlib.pbkdf2_hmac(
+                "sha256",
+                new_password.encode("utf-8"),
+                salt,
+                self.PBKDF2_ITERATIONS,
+            ).hex()
+            self._state["passwordSaltHex"] = salt.hex()
+            self._state["passwordHashHex"] = digest
+            self._persist_locked()
+
+    def begin_totp_enrollment(self, *, current_secret: str, totp_code: str | None = None) -> str:
+        """Generate an in-memory candidate TOTP secret; does NOT overwrite active MFA until verified."""
+        with self._lock:
+            if not self._verify_password_locked(current_secret):
+                raise SecurityBoundaryError(
+                    "INVALID_CREDENTIALS",
+                    "当前管理口令验证未通过",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            if self._state.get("totpEnabled"):
+                active_b32 = str(self._state.get("totpSecretB32") or "")
+                if not totp_code or not self._verify_totp_locked(active_b32, totp_code):
+                    raise SecurityBoundaryError(
+                        "MFA_STEP_UP_REQUIRED",
+                        "替换已启用的 TOTP 凭据前，必须先通过当前生效的 TOTP 动态码验证",
+                        int(HTTPStatus.FORBIDDEN),
+                    )
+            candidate = generate_totp_secret_base32()
+            self._state["pendingTotpSecretB32"] = candidate
+            return candidate
+
+    def confirm_totp_enrollment(self, *, code: str) -> None:
+        with self._lock:
+            pending = self._state.get("pendingTotpSecretB32")
+            if not isinstance(pending, str) or not pending:
+                raise SecurityBoundaryError(
+                    "NO_PENDING_TOTP",
+                    "当前没有待确认的 TOTP 绑定会话",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if not self._verify_totp_locked(pending, code):
+                raise SecurityBoundaryError(
+                    "INVALID_TOTP_CODE",
+                    "TOTP 动态验证码核验未通过，原安全设置保持不变",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            self._state["totpSecretB32"] = pending
+            self._state["pendingTotpSecretB32"] = None
+            self._state["totpEnabled"] = True
+            self._persist_locked()
+
+    def disable_totp(self, *, current_secret: str, totp_code: str) -> None:
+        """Disable TOTP ONLY after verifying both password and current active TOTP (anti-silent-downgrade)."""
+        with self._lock:
+            if not self._state.get("totpEnabled"):
+                return
+            if not self._verify_password_locked(current_secret):
+                raise SecurityBoundaryError(
+                    "INVALID_CREDENTIALS",
+                    "当前管理口令验证未通过",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            active_b32 = str(self._state.get("totpSecretB32") or "")
+            if not totp_code or not self._verify_totp_locked(active_b32, totp_code):
+                raise SecurityBoundaryError(
+                    "MFA_STEP_UP_REQUIRED",
+                    "禁止静默关闭已启用的 TOTP 保护：必须提供当前有效的 6 位 TOTP 动态码（若遗失请通过宿主机 root SSH 重置）",
+                    int(HTTPStatus.FORBIDDEN),
+                )
+            self._state["totpEnabled"] = False
+            self._state["totpSecretB32"] = None
+            self._state["pendingTotpSecretB32"] = None
+            self._persist_locked()
+
+
+# ============================================================================
+# 5. Unix Socket & Zero-Trust Plugin HTTP Base Server (Dimensions 1, 2, 3, 6, 8)
+# ============================================================================
+
+
+def resolve_socket_gid(socket_group: str | int | None) -> int | None:
+    if socket_group is None:
+        return None
+    if isinstance(socket_group, int):
+        return socket_group
+    group_str = str(socket_group).strip()
+    if not group_str:
+        return None
+    if group_str.isdigit():
+        return int(group_str)
+    if grp is None:
+        raise RuntimeError(f"POSIX group resolution is unavailable for {group_str!r}")
+    try:
+        return grp.getgrnam(group_str).gr_gid
+    except KeyError as exc:
+        raise KeyError(f"Unknown socket group: {group_str!r}") from exc
+
+
+def prepare_unix_socket_path(
+    socket_path: str | Path,
+    socket_group: str | int | None = None,
+    default_dedicated_socket: str | Path | None = None,
+) -> Path:
+    sock_file = Path(socket_path)
+    sock_dir = sock_file.parent
+    gid = resolve_socket_gid(socket_group)
+    dir_mode = 0o700 if socket_group == "" else 0o750
+
+    try:
+        st = os.lstat(sock_file)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISSOCK(st.st_mode):
+        raise FileExistsError(f"Refusing to remove existing non-socket path: {sock_file}")
+
+    missing_dirs: list[Path] = []
+    curr = sock_dir
+    while not curr.exists() and not curr.is_symlink():
+        missing_dirs.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+
+    if missing_dirs:
+        for new_dir in reversed(missing_dirs):
+            new_dir.mkdir(mode=dir_mode, exist_ok=False)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(new_dir, -1, gid)
+            try:
+                os.chmod(new_dir, dir_mode)
+            except OSError:
+                pass
+    elif not sock_dir.is_dir():
+        raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
+    else:
+        runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
+        dedicated_dirs: set[Path] = set()
+        if default_dedicated_socket is not None:
+            dedicated_dirs.add(Path(default_dedicated_socket).parent)
+        if runtime_dir_env:
+            dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
+        if sock_dir in dedicated_dirs:
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(sock_dir, -1, gid)
+            try:
+                os.chmod(sock_dir, dir_mode)
+            except OSError:
+                pass
+
+    if st is not None:
+        sock_file.unlink()
+    return sock_file
+
+
+def is_authorized_admin_dn(
+    dn: str,
+    user_id: str,
+    admin_users: set[str] | None = None,
+) -> bool:
+    uid_num = user_id.lstrip("u")
+    if not uid_num:
+        return False
+    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+        return False
+    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
+        if ou.lower() in NON_ADMIN_ROLES:
+            return False
+    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
+    if not cns:
+        return False
+    valid_exact = {
+        user_id,
+        uid_num,
+        f"nas.{uid_num}",
+        f"nas.{user_id}",
+        f"admin.{uid_num}",
+        f"admin.{user_id}",
+    }
+    valid_prefixes = (
+        f"nas.{uid_num}.",
+        f"nas.{user_id}.",
+        f"admin.{uid_num}.",
+        f"admin.{user_id}.",
+    )
+    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
+
+
+class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
+    """Reusable HTTP/Unix-socket server with per-plugin isolated sessions, CSRF, and health_only gate."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        address: tuple[str, int] | str | Path,
+        handler_cls: type[ZeroTrustPluginRequestHandler],
+        *,
+        plugin_id: str,
+        ui_key: str,
+        cookie_name: str,
+        session_header_name: str,
+        state_dir: Path,
+        ui_dir: Path | None = None,
+        user_id: str = "u10001",
+        admin_users: set[str] | None = None,
+        dev: bool = False,
+        trusted_proxy: bool | None = None,
+        proxy_token: str | None = None,
+        socket_group: str | int | None = None,
+        require_account_header: bool = False,
+        health_only: bool = False,
+        default_dedicated_socket: str | Path | None = None,
+        session_ttl_sec: int = 30 * 24 * 60 * 60,
+    ) -> None:
+        self.plugin_id = plugin_id
+        self.ui_key = ui_key
+        self.cookie_name = cookie_name
+        self.session_header_name = session_header_name
+        self.state_dir = ensure_private_dir(state_dir, mode=0o700)
+        self.ui_dir = ui_dir
+        raw_uid = (user_id or "u10001").strip() or "u10001"
+        self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+        self.uid_num = self.user_id.lstrip("u")
+        self.admin_users = (
+            {str(u) for u in admin_users}
+            if admin_users is not None
+            else {self.user_id, self.uid_num}
+        )
+        self.dev = dev
+        self.proxy_token = proxy_token
+        self.socket_group = socket_group
+        self.require_account_header = require_account_header
+        self.health_only = health_only
+        self.default_dedicated_socket = default_dedicated_socket
+        self.session_ttl_sec = session_ttl_sec
+        self._bound_unix_socket = False
+        self._route_re = re.compile(
+            r"^(?P<prefix>/plugin/(?P<user>[^/]+)/" + re.escape(self.ui_key) + r")(?P<subpath>/.*)?$"
+        )
+
+        raw_key = load_or_create_plugin_secret(self.state_dir / "session.key")
+        self.secret_key = derive_domain_key(raw_key, f"plugin-session:{self.plugin_id}")
+        self.revocations = BoundedRevocationStore(
+            max_entries=512,
+            backing_file=self.state_dir / "revoked-sessions.json",
+        )
+        self.risk_controller = GraduatedRiskController(
+            freeze_file=self.state_dir / "risk-freeze.json",
+        )
+
+        if isinstance(address, (str, Path)):
+            if not hasattr(socket, "AF_UNIX"):
+                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
+            self.is_unix_socket = True
+            self.socket_path: Path | None = Path(address)
+            self.address_family = getattr(socket, "AF_UNIX")
+            self.trusted_proxy = True if trusted_proxy is None else bool(trusted_proxy)
+            bind_addr: Any = str(self.socket_path)
+        else:
+            self.is_unix_socket = False
+            self.socket_path = None
+            self.trusted_proxy = (
+                (bool(dev) or bool(proxy_token))
+                if trusted_proxy is None
+                else bool(trusted_proxy)
+            )
+            bind_addr = address
+        super().__init__(bind_addr, handler_cls)
+
+    def server_bind(self) -> None:
+        if self.is_unix_socket and self.socket_path is not None:
+            gid = resolve_socket_gid(self.socket_group)
+            prepare_unix_socket_path(
+                self.socket_path,
+                socket_group=self.socket_group,
+                default_dedicated_socket=self.default_dedicated_socket,
+            )
+            sock_mode = 0o600 if self.socket_group == "" else 0o660
+            old_umask = os.umask(0o177)
+            try:
+                socketserver.TCPServer.server_bind(self)
+                self._bound_unix_socket = True
+            finally:
+                os.umask(old_umask)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(self.socket_path, -1, gid)
+            try:
+                os.chmod(self.socket_path, sock_mode)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
+        else:
+            super().server_bind()
+
+    def get_request(self) -> tuple[Any, tuple[str, int]]:
+        sock, addr = super().get_request()
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            addr = ("unix", 0)
+        return sock, addr
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.socket_path is not None and self._bound_unix_socket:
+            try:
+                st = os.lstat(self.socket_path)
+                if stat.S_ISSOCK(st.st_mode):
+                    self.socket_path.unlink()
+            except OSError:
+                pass
+
+
+class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
+    """Base HTTP handler enforcing single-owner auth, CSRF, schema checks, and error sanitization."""
+
+    server_version = "XiaomiNASFirstPartyPlugin/1.0"
+    max_json_body_bytes = 16384
+
+    @property
+    def zt_server(self) -> ZeroTrustPluginHTTPServer:
+        return self.server  # type: ignore[return-value]
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix"
+
+    def log_message(self, format_str: str, *args: Any) -> None:
+        return
+
+    def parse_route(self) -> tuple[str, str, str | None]:
+        parsed = urlparse(self.path).path or "/"
+        m = self.zt_server._route_re.match(parsed)
+        if not m:
+            return "", parsed, None
+        return m.group("prefix"), m.group("subpath") or "/", m.group("user")
+
+    def _send_bytes(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", DEFAULT_CSP)
+        for k, v in (extra_headers or {}).items():
+            if k.lower() == "access-control-allow-origin" and v.strip() == "*":
+                raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
+
+    def _drain_small_request_body(self, max_bytes: int = 4096) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if 0 < length <= max_bytes:
+                self.rfile.read(length)
+        except Exception:
+            pass
+
+    def _sign_text(self, text: str) -> str:
+        return hmac.new(self.zt_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def _current_entrypoint_channel(self) -> str:
+        if self.zt_server.dev:
+            return "dev"
+        return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
+
+    def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
+        expires = int(time.time()) + self.zt_server.session_ttl_sec
+        channel = self._current_entrypoint_channel()
+        body = f"{expires}.{self.zt_server.user_id}.{channel}.{aal}.{secrets.token_urlsafe(24)}"
+        token = f"{body}.{self._sign_text(body)}"
+        csrf = self._sign_text(f"csrf:{token}")
+        return token, csrf
+
+    def _extract_session_token(self) -> str | None:
+        hdr = self.headers.get(self.zt_server.session_header_name, "").strip()
+        if hdr:
+            return hdr
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        morsel = cookie.get(self.zt_server.cookie_name)
+        return morsel.value if morsel else None
+
+    def _is_matching_route_user(self) -> bool:
+        _, _, route_user = self.parse_route()
+        if route_user is not None and route_user not in {
+            self.zt_server.user_id,
+            self.zt_server.uid_num,
+        }:
+            return False
+        return (
+            self.zt_server.user_id in self.zt_server.admin_users
+            or self.zt_server.uid_num in self.zt_server.admin_users
+        )
+
+    def _is_trusted_proxy(self) -> bool:
+        if not self.zt_server.trusted_proxy:
+            return False
+        if self.zt_server.proxy_token:
+            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
+            return bool(provided) and secrets.compare_digest(provided, str(self.zt_server.proxy_token))
+        return True
+
+    def _is_trusted_client(self) -> bool:
+        if not self._is_matching_route_user():
+            return False
+        if self.zt_server.dev:
+            return True
+        if not self._is_trusted_proxy():
+            return False
+        account = self.headers.get("X-Xiaomi-Authenticated-User", "").strip()
+        if self.zt_server.require_account_header:
+            return bool(account) and account in self.zt_server.admin_users
+        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
+            return False
+        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
+        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        return is_authorized_admin_dn(dn_hdr, self.zt_server.user_id, self.zt_server.admin_users)
+
+    def _has_conflicting_client_identity(self) -> bool:
+        if not self._is_matching_route_user():
+            return True
+        if self.zt_server.require_account_header or self.headers.get("X-Xiaomi-Authenticated-User"):
+            return not (self._is_trusted_proxy() and self._is_trusted_client())
+        if not self.zt_server.dev and not self._is_trusted_proxy():
+            if (
+                self.headers.get("X-Xiaomi-Client-Verify")
+                or self.headers.get("X-Xiaomi-Client-DN")
+                or self.headers.get("X-Xiaomi-Client-Role")
+                or self.headers.get("X-Xiaomi-Proxy-Token")
+            ):
+                return True
+            return False
+        if (
+            self.headers.get("X-Xiaomi-Client-Verify")
+            or self.headers.get("X-Xiaomi-Client-DN")
+            or self.headers.get("X-Xiaomi-Client-Role")
+        ):
+            return not self._is_trusted_client()
+        return False
+
+    def _verify_session(self) -> dict[str, Any] | None:
+        if self.zt_server.health_only or not self._is_matching_route_user():
+            return None
+        token = self._extract_session_token()
+        if not token or len(token) > 320:
+            return None
+        if self.zt_server.revocations.is_revoked(token):
+            return None
+        try:
+            body, sig = token.rsplit(".", 1)
+            parts = body.split(".")
+            if len(parts) != 5:
+                return None
+            expires_str, token_user, channel, aal, _nonce = parts
+            expires = int(expires_str)
+        except (ValueError, TypeError):
+            return None
+        if token_user != self.zt_server.user_id:
+            return None
+        if expires < int(time.time()):
+            return None
+        if not secrets.compare_digest(self._sign_text(body), sig):
+            return None
+        if channel != self._current_entrypoint_channel():
+            return None
+        return {
+            "token": token,
+            "csrf": self._sign_text(f"csrf:{token}"),
+            "expires": expires,
+            "channel": channel,
+            "aal": aal,
+        }
+
+    def _check_same_origin_mutation_headers(self) -> bool:
+        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_site and sec_site not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin", "").strip()
+        host = self.headers.get("Host", "").strip()
+        if origin and host:
+            parsed_origin = urlparse(origin)
+            if parsed_origin.netloc and parsed_origin.netloc.lower() != host.lower():
+                return False
+        return True
+
+    def _source_fingerprint(self) -> str:
+        ip = self.headers.get("X-Real-IP", "").strip() or self.address_string()
+        ua = self.headers.get("User-Agent", "").strip()[:48]
+        return f"{ip}|{ua}"
+
+    def _require_auth(
+        self,
+        *,
+        mutate: bool = False,
+        risk_weight: int = 0,
+        destructive: bool = False,
+    ) -> dict[str, Any] | None:
+        if self.zt_server.health_only:
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口不提供管理或业务接口"},
+            )
+            return None
+        if self._has_conflicting_client_identity():
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "IDENTITY_FORBIDDEN", "error": "当前账号无此插件管理权限"},
+            )
+            return None
+        sess = self._verify_session()
+        if sess is None:
+            # Allow seamless baseline session bootstrap on trusted proxy read-only calls if index wasn't hit first,
+            # EXCEPT mutations which always require an explicit session + X-CSRF-Token.
+            if not mutate and self._is_trusted_client():
+                tok, csrf = self._issue_session()
+                sess = {"token": tok, "csrf": csrf, "bootstrapped": True}
+            else:
+                if mutate:
+                    self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "errorCode": "UNAUTHORIZED", "error": "未授权访问，请从受信任入口重新打开插件"},
+                )
+                return None
+
+        src_fp = self._source_fingerprint()
+        if mutate:
+            if not self._check_same_origin_mutation_headers():
+                self.zt_server.risk_controller.record_authenticated_anomaly(src_fp)
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源状态变更请求"},
+                )
+                return None
+            provided_csrf = self.headers.get("X-CSRF-Token", "").strip()
+            if not provided_csrf or not secrets.compare_digest(str(sess["csrf"]), provided_csrf):
+                self.zt_server.risk_controller.record_authenticated_anomaly(src_fp)
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "INVALID_CSRF_TOKEN", "error": "安全令牌已失效，请刷新页面后重试"},
+                )
+                return None
+
+        effective_weight = risk_weight if risk_weight > 0 else (5 if destructive else (1 if mutate else 0))
+        if effective_weight > 0:
+            try:
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=src_fp,
+                    weight=effective_weight,
+                    destructive=destructive,
+                )
+            except SecurityBoundaryError as exc:
+                if mutate:
+                    self._drain_small_request_body()
+                self._send_json(
+                    exc.status,
+                    {"ok": False, "errorCode": exc.code, "error": exc.message},
+                )
+                return None
+        return sess
+
+    def _read_json_object(self, *, max_bytes: int | None = None, allowed_keys: set[str] | None = None) -> dict[str, Any]:
+        limit = self.max_json_body_bytes if max_bytes is None else max_bytes
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "请求长度头格式无效",
+                int(HTTPStatus.BAD_REQUEST),
+            ) from exc
+        if length <= 0 or length > limit:
+            raise SecurityBoundaryError(
+                "PAYLOAD_OUT_OF_BOUNDS",
+                f"请求体大小必须介于 1 到 {limit} 字节之间",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        raw = self.rfile.read(length)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SecurityBoundaryError(
+                "INVALID_JSON",
+                "请求体不是有效的 UTF-8 JSON",
+                int(HTTPStatus.BAD_REQUEST),
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise SecurityBoundaryError(
+                "INVALID_JSON_SCHEMA",
+                "JSON 请求体必须为对象",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if allowed_keys is not None:
+            unexpected = set(parsed.keys()) - allowed_keys
+            if unexpected:
+                raise SecurityBoundaryError(
+                    "UNEXPECTED_FIELDS",
+                    f"请求包含未授权字段: {', '.join(sorted(unexpected))}",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+        return parsed
+
+    def _serve_ui_index_or_static(self, base_prefix: str, sub_path: str) -> None:
+        ui_dir = self.zt_server.ui_dir
+        if ui_dir is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        if sub_path in ("/", "/index.html"):
+            if self._has_conflicting_client_identity():
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前账号无此插件管理权限"})
+                return
+            sess = self._verify_session()
+            new_token: str | None = None
+            if sess is None and self._is_trusted_client():
+                new_token, csrf = self._issue_session()
+                sess = {"token": new_token, "csrf": csrf}
+            if sess is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "请从已授权入口打开插件"})
+                return
+            idx_file = ui_dir / "index.html"
+            if not idx_file.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "UI index not found"})
+                return
+            html = idx_file.read_text(encoding="utf-8")
+            html = html.replace("__CSRF_TOKEN__", str(sess["csrf"])).replace(
+                "__SESSION_TOKEN__", str(sess["token"])
+            )
+            headers: dict[str, str] = {}
+            if new_token:
+                cookie_path = (base_prefix + "/") if base_prefix else "/"
+                secure_flag = "" if self.zt_server.dev else "; Secure"
+                headers["Set-Cookie"] = (
+                    f"{self.zt_server.cookie_name}={new_token}; Path={cookie_path}; "
+                    f"HttpOnly; SameSite=Strict{secure_flag}; Max-Age={self.zt_server.session_ttl_sec}"
+                )
+            self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+            return
+
+        candidate = (ui_dir / unquote(sub_path).lstrip("/")).resolve()
+        try:
+            candidate.relative_to(ui_dir.resolve())
+        except ValueError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        if not candidate.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        suffix = candidate.suffix.lower()
+        if suffix in (".js", ".mjs"):
+            mime = "application/javascript; charset=utf-8"
+        elif suffix == ".css":
+            mime = "text/css; charset=utf-8"
+        elif suffix == ".svg":
+            mime = "image/svg+xml"
+        else:
+            mime = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), mime)
+
+    def do_GET(self) -> None:
+        parsed_raw = urlparse(self.path)
+        base_prefix, sub_path, _ = self.parse_route()
+        if sub_path == "/healthz":
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "service": f"xiaomi-{self.zt_server.plugin_id}"},
+            )
+            return
+        if self.zt_server.health_only:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+            )
+            return
+        if base_prefix and parsed_raw.path == base_prefix:
+            if self._has_conflicting_client_identity():
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前账号无此插件管理权限"})
+                return
+            redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
+            self._send_bytes(
+                HTTPStatus.FOUND,
+                b"",
+                "text/plain; charset=utf-8",
+                {"Location": redirect_target},
+            )
+            return
+        try:
+            if sub_path.startswith("/api/"):
+                self.handle_api_get(base_prefix, sub_path, parsed_raw.query)
+                return
+            self._serve_ui_index_or_static(base_prefix, sub_path)
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+            )
+
+    def do_POST(self) -> None:
+        base_prefix, sub_path, _ = self.parse_route()
+        if self.zt_server.health_only:
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
+            )
+            return
+        try:
+            self.handle_api_post(base_prefix, sub_path)
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+            )
+
+    def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+        self._drain_small_request_body()
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
