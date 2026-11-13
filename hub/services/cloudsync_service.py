@@ -1804,10 +1804,13 @@ class RealHttpCloudProviderGateway:
                 "User-Agent": PROVIDER_USER_AGENT,
             }
         else:
+            code_verifier = secrets.token_urlsafe(48)[:64]
             payload = json.dumps(
                 {
                     "client_id": app_id,
                     "scopes": ["user:base", "file:all:read", "file:all:write"],
+                    "code_challenge": code_verifier,
+                    "code_challenge_method": "plain",
                 }
             ).encode("utf-8")
             headers = {
@@ -1841,7 +1844,7 @@ class RealHttpCloudProviderGateway:
             token = str(inner.get("uid") or inner.get("sid") or inner.get("device_code") or "").strip()
             qr_url = str(inner.get("qrcode") or inner.get("qrCodeUrl") or "").strip()
             if token and qr_url:
-                if provider_id == "115sync" and code_verifier:
+                if code_verifier:
                     with self._pkce_lock:
                         if len(self._pkce_verifiers) >= 64:
                             self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
@@ -1920,10 +1923,19 @@ class RealHttpCloudProviderGateway:
                 },
                 method="POST",
             )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    data = json.loads(resp.read(65536).decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code in (400, 401):
+                    return {"status": "pending"}
+                raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+            except Exception as exc:
+                raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
         else:
-            auth_code = ""
             oauth_base = self.api_base_overrides.get("aliyundrivesync") or "https://openapi.alipan.com"
-            status_url = f"{oauth_base}/oauth/authorize/{urllib.parse.quote(qr_code_token, safe='')}/status"
+            status_url = f"{oauth_base}/oauth/qrcode/{urllib.parse.quote(qr_code_token, safe='')}/status"
             st_req = urllib.request.Request(
                 status_url,
                 headers={"Accept": "application/json", "User-Agent": PROVIDER_USER_AGENT},
@@ -1931,34 +1943,58 @@ class RealHttpCloudProviderGateway:
             )
             try:
                 with urllib.request.urlopen(st_req, timeout=self.timeout_sec) as st_resp:
-                    st_data = json.loads(st_resp.read(32768).decode("utf-8"))
-                if isinstance(st_data, dict):
-                    qr_st = str(st_data.get("status") or "").strip()
-                    if qr_st == "QRCodeExpired":
-                        return {"status": "expired"}
-                    if qr_st in ("WaitLogin", "ScanSuccess"):
-                        return {"status": "pending"}
-                    if qr_st == "LoginSuccess":
-                        auth_code = str(st_data.get("authCode") or "").strip()
+                    st_raw = st_resp.read(32768)
+                st_data = json.loads(st_raw.decode("utf-8")) if st_raw else None
             except urllib.error.HTTPError as exc:
-                code = exc.code
-                exc.close()
-                if code != 404:
-                    if code in (400, 401):
-                        return {"status": "pending"}
-                    raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+                http_code = exc.code
+                try:
+                    err_raw = exc.read(16384)
+                finally:
+                    exc.close()
+                err_text = err_raw.decode("utf-8", errors="ignore")
+                err_lower = err_text.lower()
+                if "qrcodeexpired" in err_lower or "invalidresource.qrcode" in err_lower:
+                    with self._pkce_lock:
+                        self._pkce_verifiers.pop(qr_code_token, None)
+                    return {"status": "expired"}
+                if "clientid" in err_lower or "client_id" in err_lower or "invalid_client" in err_lower:
+                    raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入") from exc
+                raise CloudProviderError(
+                    "network_error",
+                    f"阿里云盘扫码状态查询异常 (HTTP {http_code})",
+                ) from exc
             except Exception as exc:
                 raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
 
-            token_body = (
-                {"client_id": app_id, "grant_type": "authorization_code", "code": auth_code}
-                if auth_code
-                else {
-                    "client_id": app_id,
-                    "code": qr_code_token,
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                }
-            )
+            if not isinstance(st_data, dict):
+                raise CloudProviderError("provider_error", "阿里云盘扫码状态接口返回非对象响应")
+            raw_err_code = str(st_data.get("code") or "").strip()
+            raw_qr_status = str(st_data.get("status") or "").strip()
+            if raw_err_code == "QRCodeExpired" or raw_qr_status == "QRCodeExpired":
+                with self._pkce_lock:
+                    self._pkce_verifiers.pop(qr_code_token, None)
+                return {"status": "expired"}
+
+            validate_alipan_api_payload(st_data, context="oauth/qrcode/status", required_keys=("status",))
+            if raw_qr_status in ("WaitLogin", "NotLoggedIn", "ScanSuccess"):
+                return {"status": "pending"}
+            if raw_qr_status != "LoginSuccess":
+                raise CloudProviderError("provider_error", f"阿里云盘扫码状态未知: {raw_qr_status}")
+
+            auth_code = str(st_data.get("authCode") or "").strip()
+            if not auth_code:
+                raise CloudProviderError("provider_error", "阿里云盘扫码确认回执缺少有效的 authCode")
+
+            with self._pkce_lock:
+                ali_verifier = self._pkce_verifiers.get(qr_code_token, "")
+            token_body: dict[str, Any] = {
+                "client_id": app_id,
+                "grant_type": "authorization_code",
+                "code": auth_code,
+            }
+            if ali_verifier:
+                token_body["code_verifier"] = ali_verifier
+
             req = urllib.request.Request(
                 token_url,
                 data=json.dumps(token_body).encode("utf-8"),
@@ -1969,17 +2005,30 @@ class RealHttpCloudProviderGateway:
                 },
                 method="POST",
             )
-
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                data = json.loads(resp.read(65536).decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            exc.close()
-            if exc.code in (400, 401):
-                return {"status": "pending"}
-            raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
-        except Exception as exc:
-            raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    raw_tok = resp.read(65536)
+                data = json.loads(raw_tok.decode("utf-8")) if raw_tok else None
+            except urllib.error.HTTPError as exc:
+                http_code = exc.code
+                try:
+                    err_raw = exc.read(16384)
+                finally:
+                    exc.close()
+                if err_raw:
+                    try:
+                        validate_alipan_api_payload(json.loads(err_raw.decode("utf-8")), context="oauth/access_token")
+                    except CloudProviderError:
+                        raise
+                    except Exception:
+                        pass
+                raise CloudProviderError(
+                    "network_error",
+                    f"阿里云盘授权码换取令牌失败 (HTTP {http_code})",
+                ) from exc
+            except Exception as exc:
+                raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+            validate_alipan_api_payload(data, context="oauth/access_token", required_keys=("access_token",))
 
         if isinstance(data, dict):
             status_str = str(data.get("status") or "").lower()

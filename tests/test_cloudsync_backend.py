@@ -1010,7 +1010,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     parsed = urllib.parse.urlsplit(self.path)
-                    if parsed.path == "/oauth/authorize/ali-sid-001/status":
+                    if parsed.path == "/oauth/qrcode/ali-sid-001/status":
                         self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "ali-auth-code-77"})
                         return
                     if parsed.path.startswith("/oss-alipan/download/"):
@@ -1077,7 +1077,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                         )
                         return
                     if self.path == "/oauth/access_token":
+                        assert body.get("grant_type") == "authorization_code"
                         assert body.get("code") == "ali-auth-code-77"
+                        assert bool(body.get("code_verifier"))
                         self._send_json_bytes(
                             200,
                             {
@@ -1402,6 +1404,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                     return {"unexpected": "no_state_or_items_field"}
 
                 def do_GET(self) -> None:
+                    if self.path == "/oauth/qrcode/qr-biz-err-1/status":
+                        self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "biz-err-auth-code-1"})
+                        return
                     self._send_json_bytes(200, self._business_payload())
 
                 def do_PUT(self) -> None:
@@ -1561,7 +1566,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     parsed = urllib.parse.urlsplit(self.path)
-                    if parsed.path == "/oauth/authorize/race-sid-1/status":
+                    if parsed.path == "/oauth/qrcode/race-sid-1/status":
                         self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "race-code-1"})
                         return
                     if parsed.path == "/oss-race/download/file-race-1":
@@ -1782,6 +1787,159 @@ class CloudSyncBackendTest(unittest.TestCase):
                 backend.close()
                 race_srv.shutdown()
                 race_srv.server_close()
+
+    def test_aliyundrive_qrcode_status_route_wait_expired_and_strict_authcode_exchange(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qr_seq = [0]
+            pkce_by_sid: dict[str, str] = {}
+            status_mode = ["wait_login"]
+            status_paths_seen: list[str] = []
+            token_requests_seen: list[dict[str, Any]] = []
+
+            class AlipanQrFlowHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json_bytes(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    status_paths_seen.append(self.path)
+                    # Real AliyunDrive returns 404 on `/oauth/authorize/<sid>/status`; ONLY `/oauth/qrcode/<sid>/status` exists!
+                    if not self.path.startswith("/oauth/qrcode/") or not self.path.endswith("/status"):
+                        self._send_json_bytes(404, {"code": "NotFound", "message": "not found"})
+                        return
+                    if status_mode[0] == "wait_login":
+                        self._send_json_bytes(200, {"status": "WaitLogin"})
+                        return
+                    if status_mode[0] == "scan_success":
+                        self._send_json_bytes(200, {"status": "ScanSuccess"})
+                        return
+                    if status_mode[0] == "http_400_expired":
+                        self._send_json_bytes(400, {"code": "QRCodeExpired", "message": "qrcode expired"})
+                        return
+                    if status_mode[0] == "http_404_error":
+                        self._send_json_bytes(404, {"code": "NotFound", "message": "route missing"})
+                        return
+                    if status_mode[0] == "login_success_missing_code":
+                        self._send_json_bytes(200, {"status": "LoginSuccess"})
+                        return
+                    self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "real-auth-code-991"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        qr_seq[0] += 1
+                        sid = f"sid-check-{qr_seq[0]}"
+                        pkce_by_sid[sid] = str(body.get("code_challenge") or "")
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "sid": sid,
+                                "qrCodeUrl": f"https://openapi.alipan.com/qr/{sid}",
+                                "expires_in": 300,
+                            },
+                        )
+                        return
+                    if self.path == "/oauth/access_token":
+                        token_requests_seen.append(body)
+                        expected_sid = f"sid-check-{qr_seq[0]}"
+                        if (
+                            body.get("grant_type") != "authorization_code"
+                            or body.get("code") != "real-auth-code-991"
+                            or body.get("code_verifier") != pkce_by_sid[expected_sid]
+                        ):
+                            self._send_json_bytes(400, {"code": "InvalidCode", "message": "invalid grant or verifier"})
+                            return
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "access_token": "ali-qr-verified-tok",
+                                "refresh_token": "ali-qr-verified-ref",
+                                "expires_in": 7200,
+                            },
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "user_id": "ali-qr-user-1",
+                                "nick_name": "扫码路由验证账号",
+                                "default_drive_id": "drv-qr-1",
+                            },
+                        )
+                        return
+                    self._send_json_bytes(404, {"code": "NotFound", "message": "not found"})
+
+            qr_srv = ThreadingHTTPServer(("127.0.0.1", 0), AlipanQrFlowHandler)
+            threading.Thread(target=qr_srv.serve_forever, daemon=True).start()
+            srv_url = f"http://127.0.0.1:{qr_srv.server_address[1]}"
+            backend = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=root / "ali-qr-route-state",
+                pool_mount=root / "nas" / "pool0",
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=3.0,
+                    api_base_overrides={"aliyundrivesync": srv_url},
+                ),
+                start_workers=False,
+            )
+            try:
+                backend.verify_and_save_app_id("ali-qr-app-001")
+
+                # 1. WaitLogin & ScanSuccess query `/oauth/qrcode/<sid>/status` and NEVER hit `/oauth/access_token`
+                status_mode[0] = "wait_login"
+                st1 = backend.poll_qr_session()
+                self.assertEqual(st1["phase"], "qr_connecting")
+                self.assertFalse(st1["qrExpired"])
+                self.assertEqual(status_paths_seen[-1], "/oauth/qrcode/sid-check-1/status")
+                self.assertEqual(token_requests_seen, [])
+
+                status_mode[0] = "scan_success"
+                st2 = backend.poll_qr_session()
+                self.assertEqual(st2["phase"], "qr_connecting")
+                self.assertEqual(token_requests_seen, [])
+
+                # 2. Real AliyunDrive HTTP 400 `QRCodeExpired` marks QR expired cleanly without calling `/oauth/access_token`
+                status_mode[0] = "http_400_expired"
+                st_exp = backend.poll_qr_session()
+                self.assertTrue(st_exp["qrExpired"])
+                self.assertEqual(token_requests_seen, [])
+
+                # 3. Refresh QR (`sid-check-2`), verify HTTP 404 or missing authCode fails closed WITHOUT `device_code` fallback!
+                backend.start_qr_session()
+                status_mode[0] = "http_404_error"
+                with self.assertRaises(SecurityBoundaryError):
+                    backend.poll_qr_session()
+                self.assertEqual(token_requests_seen, [])
+
+                status_mode[0] = "login_success_missing_code"
+                with self.assertRaises(SecurityBoundaryError):
+                    backend.poll_qr_session()
+                self.assertEqual(token_requests_seen, [])
+
+                # 4. LoginSuccess with valid `authCode` exchanges via `grant_type=authorization_code` + PKCE `code_verifier`
+                status_mode[0] = "login_success"
+                st_ok = backend.poll_qr_session()
+                self.assertEqual(st_ok["phase"], "connected")
+                self.assertEqual(st_ok["activeAccount"]["accountId"], "ali-qr-user-1")
+                self.assertEqual(len(token_requests_seen), 1)
+                self.assertEqual(token_requests_seen[0]["grant_type"], "authorization_code")
+                self.assertEqual(token_requests_seen[0]["code"], "real-auth-code-991")
+                self.assertTrue(all(p.startswith("/oauth/qrcode/") for p in status_paths_seen))
+            finally:
+                backend.close()
+                qr_srv.shutdown()
+                qr_srv.server_close()
 
 
 if __name__ == "__main__":
