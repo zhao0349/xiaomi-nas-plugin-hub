@@ -17,12 +17,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from hub.security import SecurityBoundaryError
+from hub.security import SecurityBoundaryError, atomic_write_private_bytes
 from hub.services.cloudsync_service import (
     CloudProviderError,
     CloudSyncBackend,
     CloudSyncHTTPServer,
     RealHttpCloudProviderGateway,
+    TransferIoGuard,
 )
 
 
@@ -2434,6 +2435,281 @@ class CloudSyncBackendTest(unittest.TestCase):
                 backend_ali.close()
                 srv_ali.shutdown()
                 srv_ali.server_close()
+
+    def test_large_over_1mib_transfer_ledger_persists_resumes_and_enforces_symmetric_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger_dir = root / "direct-ledger"
+            ledger_dir.mkdir(parents=True, exist_ok=True)
+
+            def _direct_factory(session_key: str) -> Path:
+                return ledger_dir / f"task-large-{session_key}.upload-session.json"
+
+            # 1. Exact 10,000-photo sharded ledger (> 1.3 MiB persisted bytes across shards) saves & reloads cleanly
+            guard = TransferIoGuard()
+            photo_sha1 = hashlib.sha1(b"photo-sample").hexdigest().upper()
+            ten_thousand_photos = {
+                f"DCIM/2026-11-Autumn-Vacation/Album_{i // 100:03d}/IMG_20261113_{i:06d}_HDR.JPG": {
+                    "size": 4096 + (i % 512),
+                    "sha1": photo_sha1,
+                }
+                for i in range(10000)
+            }
+            self.assertTrue(
+                guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": ten_thousand_photos, "partialFiles": []},
+                    upload_state_factory=_direct_factory,
+                )
+            )
+            persisted_files = list(ledger_dir.glob("*.upload-session.json"))
+            total_persisted_bytes = sum(p.stat().st_size for p in persisted_files)
+            self.assertGreater(total_persisted_bytes, 1_200_000)
+
+            reloaded = guard.read_transfer_ledger(upload_state_factory=_direct_factory)
+            self.assertEqual(reloaded.get("version"), 2)
+            self.assertEqual(len(reloaded["completedFiles"]), 10000)
+            self.assertEqual(reloaded["completedFiles"], ten_thousand_photos)
+
+            # Single > 1 MiB `.upload-session.json` file also saves & reloads symmetrically up to `max_state_bytes`
+            big_single_session = {"parts": {str(i): f'"etag-{i:08d}-{"x" * 96}"' for i in range(1, 9501)}}
+            self.assertTrue(
+                guard.save_upload_state("single-over-1mib", big_single_session, upload_state_factory=_direct_factory)
+            )
+            self.assertGreater(_direct_factory("single-over-1mib").stat().st_size, 1_100_000)
+            self.assertEqual(
+                guard.read_upload_state("single-over-1mib", upload_state_factory=_direct_factory),
+                big_single_session,
+            )
+
+            # Symmetric write-time gate: oversized shard fails closed BEFORE modifying existing persisted ledger
+            small_cap_dir = root / "small-cap-ledger"
+            small_cap_dir.mkdir(parents=True, exist_ok=True)
+            small_guard = TransferIoGuard(max_state_bytes=16384)
+            valid_small = {
+                f"Album/IMG_{i:04d}.JPG": {"size": 128, "sha1": photo_sha1}
+                for i in range(40)
+            }
+            self.assertTrue(
+                small_guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": valid_small},
+                    upload_state_factory=lambda k: small_cap_dir / f"{k}.json",
+                )
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx:
+                small_guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": ten_thousand_photos},
+                    upload_state_factory=lambda k: small_cap_dir / f"{k}.json",
+                )
+            self.assertEqual(ctx.exception.code, "FILE_TOO_LARGE")
+            # Previously saved ledger remains intact and readable!
+            self.assertEqual(
+                small_guard.read_transfer_ledger(
+                    upload_state_factory=lambda k: small_cap_dir / f"{k}.json"
+                )["completedFiles"],
+                valid_small,
+            )
+
+            # 2. End-to-end `CloudSyncBackend` upload pause -> reload > 1 MiB persisted ledger across service restart -> resume
+            pool_mount = root / "nas" / "pool0"
+            sub1 = "2026-11-13-Autumn-Archive-HighDynamicRange-Original-Series"
+            sub2 = "Collection_A_FullFrame_Uncompressed_RAW_Master_Sequence"
+            album_dir = pool_mount / "u10001" / "MiShare" / "LargePhotoAlbum" / sub1 / sub2
+            album_dir.mkdir(parents=True, exist_ok=True)
+
+            sample_payload = b"RAW-PHOTO-16BYTE"
+            sample_sha1 = hashlib.sha1(sample_payload).hexdigest().upper()
+            pre_completed_map: dict[str, dict[str, Any]] = {}
+            rel_prefix = f"{sub1}/{sub2}"
+            # 5,000 files with ~240-byte entries -> persisted ledger strictly > 1.1 MiB (> 1,048,576 B)
+            for idx in range(5000):
+                fname = f"Panorama_DSC_20261113_Frame_{idx:05d}_Original_Master.ARW"
+                (album_dir / fname).write_bytes(sample_payload)
+                pre_completed_map[f"{rel_prefix}/{fname}"] = {"size": len(sample_payload), "sha1": sample_sha1}
+
+            tail_payload = b"TAIL-PENDING-IMG"
+            new_head_payload = b"NEW-INSERTED-IMG"
+            (album_dir / "zzz-tail-pending.arw").write_bytes(tail_payload)
+
+            uploaded_names: list[str] = []
+            uploaded_blobs: dict[str, bytes] = {}
+            up_buffers: dict[str, dict[int, bytes]] = {}
+            up_names: dict[str, str] = {}
+            seq = [0]
+            srv_url = [""]
+
+            tail_create_entered = threading.Event()
+            tail_create_release = threading.Event()
+            block_tail_once = [True]
+
+            class LargeAlbumAliHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/oauth/qrcode/lg-sid/status":
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "lg-code"})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_PUT(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    chunk = self.rfile.read(length) if length > 0 else b""
+                    if parsed.path.startswith("/oss-lg/up/"):
+                        _, _, _, uid, p_str = parsed.path.split("/", 4)
+                        up_buffers.setdefault(uid, {})[int(p_str)] = chunk
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json(200, {"sid": "lg-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/lg", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        self._send_json(200, {"access_token": "lg-tok", "refresh_token": "lg-ref", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json(200, {"user_id": "lg-owner", "nick_name": "大目录续传", "default_drive_id": "drv-lg"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            self._send_json(200, {"file_id": f"fld-{body.get('name')}", "type": "folder"})
+                            return
+                        fname = str(body.get("name") or "")
+                        if fname == "zzz-tail-pending.arw" and block_tail_once[0]:
+                            block_tail_once[0] = False
+                            tail_create_entered.set()
+                            tail_create_release.wait(timeout=5.0)
+                        seq[0] += 1
+                        fid = f"lg-f-{seq[0]}"
+                        uid = f"lg-u-{seq[0]}"
+                        up_names[uid] = fname
+                        plist = [
+                            {"part_number": p["part_number"], "upload_url": f"{srv_url[0]}/oss-lg/up/{uid}/{p['part_number']}"}
+                            for p in body.get("part_info_list", [])
+                        ]
+                        self._send_json(200, {"file_id": fid, "upload_id": uid, "rapid_upload": False, "part_info_list": plist})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/complete":
+                        uid = str(body.get("upload_id") or "")
+                        fname = up_names[uid]
+                        uploaded_names.append(fname)
+                        uploaded_blobs[fname] = b"".join(v for _, v in sorted(up_buffers[uid].items()))
+                        self._send_json(200, {"file_id": body["file_id"], "name": fname})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            lg_srv = ThreadingHTTPServer(("127.0.0.1", 0), LargeAlbumAliHandler)
+            threading.Thread(target=lg_srv.serve_forever, daemon=True).start()
+            srv_url[0] = f"http://127.0.0.1:{lg_srv.server_address[1]}"
+            state_dir = root / "lg-ali-state"
+
+            backend1 = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"aliyundrivesync": srv_url[0]},
+                ),
+                start_workers=False,
+            )
+            try:
+                backend1.verify_and_save_app_id("lg-app-001")
+                backend1.poll_qr_session()
+                lg_task = backend1.create_task(
+                    name="4600张照片超1MiB账本续传",
+                    direction="upload",
+                    nas_path="/MiShare/LargePhotoAlbum",
+                    cloud_path="/AliBackup/LargePhotoAlbum",
+                    schedule="manual",
+                )
+                acct_slug = backend1._account_storage_slug("lg-owner")
+                partials_dir = state_dir / "accounts" / acct_slug / "partials"
+                partials_dir.mkdir(parents=True, exist_ok=True)
+                ledger_file = partials_dir / f"{lg_task['id']}-__transfer_ledger__.upload-session.json"
+                raw_over_1mib = (
+                    json.dumps(
+                        {"direction": "upload", "completedFiles": pre_completed_map, "partialFiles": []},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                self.assertGreater(len(raw_over_1mib), 1_100_000)
+                atomic_write_private_bytes(ledger_file, raw_over_1mib, mode=0o600)
+                backend1.update_worker_progress(
+                    worker_epoch=backend1.current_epoch(),
+                    account_id="lg-owner",
+                    task_id=lg_task["id"],
+                    percent=99,
+                    offset_bytes=5000 * len(sample_payload),
+                )
+                backend1.mutate_task(task_id=lg_task["id"], action="pause")
+            finally:
+                backend1.close()
+
+            # Insert a brand-new head file while paused, then restart `CloudSyncBackend` and resume!
+            (pool_mount / "u10001" / "MiShare" / "LargePhotoAlbum" / "00-inserted-after-pause.arw").write_bytes(
+                new_head_payload
+            )
+            backend2 = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"aliyundrivesync": srv_url[0]},
+                ),
+            )
+            try:
+                # Resume #1: loads > 1.1 MiB v1 ledger, migrates to 16 v2 shards (> 1.1 MiB on disk),
+                # uploads `00-inserted-after-pause.arw`, skips all 4,600 completed files, then pauses on tail!
+                backend2.mutate_task(task_id=lg_task["id"], action="resume")
+                self.assertTrue(tail_create_entered.wait(timeout=8.0))
+                self.assertEqual(uploaded_names, ["00-inserted-after-pause.arw"])
+                shard_files = list(partials_dir.glob(f"{lg_task['id']}-__transfer_ledger*.upload-session.json"))
+                self.assertEqual(len(shard_files), 17)
+                self.assertGreater(sum(p.stat().st_size for p in shard_files), 1_100_000)
+                backend2.mutate_task(task_id=lg_task["id"], action="pause")
+                tail_create_release.set()
+                time.sleep(0.1)
+
+                # Resume #2: reloads the > 1.1 MiB v2 sharded ledger written by `_BackendJobIoGuard`,
+                # skips all 4,601 completed files (`00-inserted` + 4,600 original), and finishes `zzz-tail-pending.arw`!
+                backend2.mutate_task(task_id=lg_task["id"], action="resume")
+                deadline = time.monotonic() + 8.0
+                cur_lg = {}
+                while time.monotonic() < deadline:
+                    cur_lg = next(t for t in backend2.get_status()["tasks"] if t["id"] == lg_task["id"])
+                    if cur_lg["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_lg.get("serverConfirmedCompleted"), f"task stalled: {cur_lg}")
+                self.assertEqual(uploaded_names, ["00-inserted-after-pause.arw", "zzz-tail-pending.arw"])
+                self.assertEqual(uploaded_blobs["00-inserted-after-pause.arw"], new_head_payload)
+                self.assertEqual(uploaded_blobs["zzz-tail-pending.arw"], tail_payload)
+                # All ledger header + 16 shard files cleaned up upon confirmed completion
+                self.assertEqual(list(state_dir.rglob("*.upload-session.json")), [])
+            finally:
+                tail_create_release.set()
+                backend2.close()
+                lg_srv.shutdown()
+                lg_srv.server_close()
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import copy
 import email.utils
 import hashlib
 import hmac
@@ -51,7 +52,6 @@ from ..security import (
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
     atomic_write_private_bytes,
-    atomic_write_private_json,
     ensure_private_dir,
     read_private_json,
     read_regular_file_bytes,
@@ -67,8 +67,39 @@ SCHEDULE_INTERVAL_SECONDS: dict[str, int] = {
     "24h": 86400,
 }
 TRANSFER_CHUNK_BYTES = 65536
+MAX_UPLOAD_STATE_JSON_BYTES = 16 * 1024 * 1024
+MAX_BACKEND_STATE_JSON_BYTES = 16 * 1024 * 1024
+TRANSFER_LEDGER_SHARD_COUNT = 16
 APP_ID_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$")
 SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{1,127}$")
+
+
+def _encode_bounded_private_json(payload: Any, *, max_bytes: int) -> bytes:
+    encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise SecurityBoundaryError(
+            "FILE_TOO_LARGE",
+            "云同步状态元数据序列化体积超出安全读写上限",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return encoded
+
+
+def _write_bounded_private_json(path: Path, payload: Any, *, max_bytes: int) -> None:
+    encoded = _encode_bounded_private_json(payload, max_bytes=max_bytes)
+    atomic_write_private_bytes(path, encoded, mode=0o600)
+
+
+def _read_bounded_private_json(path: Path, *, default: Any = None, max_bytes: int) -> Any:
+    return read_private_json(path, default=default, max_bytes=max_bytes)
+
+
+def _ledger_shard_index(rel_posix: str) -> int:
+    return hashlib.sha1(rel_posix.encode("utf-8")).digest()[0] & 0x0F
+
+
+def _ledger_shard_key(shard_idx: int) -> str:
+    return f"__transfer_ledger_s{shard_idx:02x}__"
 
 
 class CloudProviderError(RuntimeError):
@@ -189,6 +220,9 @@ class TransferIoGuard:
     artifacts after an account has been fenced off.
     """
 
+    def __init__(self, *, max_state_bytes: int = MAX_UPLOAD_STATE_JSON_BYTES) -> None:
+        self.max_state_bytes = max(4096, int(max_state_bytes))
+
     def is_live(self) -> bool:
         return True
 
@@ -257,7 +291,11 @@ class TransferIoGuard:
         if not self.is_live() or upload_state_factory is None:
             return None
         sess_file = upload_state_factory(session_key)
-        loaded = read_private_json(sess_file, default=None) if sess_file.is_file() else None
+        loaded = (
+            _read_bounded_private_json(sess_file, default=None, max_bytes=self.max_state_bytes)
+            if sess_file.is_file()
+            else None
+        )
         return loaded if isinstance(loaded, dict) else None
 
     def save_upload_state(
@@ -269,9 +307,10 @@ class TransferIoGuard:
     ) -> bool:
         if not self.is_live():
             return False
+        _encode_bounded_private_json(payload, max_bytes=self.max_state_bytes)
         if upload_state_factory is not None:
             sess_file = upload_state_factory(session_key)
-            atomic_write_private_json(sess_file, payload, mode=0o600)
+            _write_bounded_private_json(sess_file, payload, max_bytes=self.max_state_bytes)
         return True
 
     def clear_upload_state(
@@ -290,8 +329,34 @@ class TransferIoGuard:
         *,
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> dict[str, Any]:
-        loaded = self.read_upload_state("__transfer_ledger__", upload_state_factory=upload_state_factory)
-        return loaded if isinstance(loaded, dict) else {}
+        header = self.read_upload_state("__transfer_ledger__", upload_state_factory=upload_state_factory)
+        if not isinstance(header, dict) or not header:
+            return {}
+        if header.get("version") == 2 and isinstance(header.get("shards"), list):
+            merged_completed: dict[str, dict[str, Any]] = {}
+            for raw_idx in header.get("shards", []):
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < TRANSFER_LEDGER_SHARD_COUNT:
+                    shard_doc = self.read_upload_state(
+                        _ledger_shard_key(idx),
+                        upload_state_factory=upload_state_factory,
+                    )
+                    if isinstance(shard_doc, dict) and isinstance(shard_doc.get("completedFiles"), dict):
+                        for k, v in shard_doc["completedFiles"].items():
+                            if isinstance(k, str) and isinstance(v, dict):
+                                merged_completed[k] = dict(v)
+            out: dict[str, Any] = {
+                "version": 2,
+                "direction": str(header.get("direction") or ""),
+                "completedFiles": merged_completed,
+            }
+            if "partialFiles" in header:
+                out["partialFiles"] = header["partialFiles"]
+            return out
+        return {**header, "version": 1}
 
     def save_transfer_ledger(
         self,
@@ -299,11 +364,43 @@ class TransferIoGuard:
         *,
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> bool:
-        return self.save_upload_state(
+        raw_completed = payload.get("completedFiles") if isinstance(payload.get("completedFiles"), dict) else {}
+        buckets: list[dict[str, dict[str, Any]]] = [{} for _ in range(TRANSFER_LEDGER_SHARD_COUNT)]
+        for k, v in raw_completed.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                buckets[_ledger_shard_index(k)][k] = dict(v)
+        active_shards = [idx for idx in range(TRANSFER_LEDGER_SHARD_COUNT) if buckets[idx]]
+        header_doc: dict[str, Any] = {
+            "version": 2,
+            "direction": str(payload.get("direction") or ""),
+            "shards": active_shards,
+        }
+        if "partialFiles" in payload:
+            header_doc["partialFiles"] = payload["partialFiles"]
+
+        # Pre-validate all shard & header payloads against `self.max_state_bytes` before writing any file
+        for idx in active_shards:
+            _encode_bounded_private_json({"completedFiles": buckets[idx]}, max_bytes=self.max_state_bytes)
+        _encode_bounded_private_json(header_doc, max_bytes=self.max_state_bytes)
+
+        for idx in active_shards:
+            if not self.save_upload_state(
+                _ledger_shard_key(idx),
+                {"completedFiles": buckets[idx]},
+                upload_state_factory=upload_state_factory,
+            ):
+                return False
+        if not self.save_upload_state(
             "__transfer_ledger__",
-            payload,
+            header_doc,
             upload_state_factory=upload_state_factory,
-        )
+        ):
+            return False
+        active_set = set(active_shards)
+        for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
+            if idx not in active_set:
+                self.clear_upload_state(_ledger_shard_key(idx), upload_state_factory=upload_state_factory)
+        return True
 
     def clear_transfer_ledger(
         self,
@@ -311,6 +408,122 @@ class TransferIoGuard:
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> None:
         self.clear_upload_state("__transfer_ledger__", upload_state_factory=upload_state_factory)
+        for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
+            self.clear_upload_state(_ledger_shard_key(idx), upload_state_factory=upload_state_factory)
+
+
+class _ShardedTransferLedger:
+    """Incremental hash-sharded transfer ledger avoiding full-dictionary rewrite amplification."""
+
+    def __init__(
+        self,
+        *,
+        direction: str,
+        guard: TransferIoGuard,
+        upload_state_factory: Callable[[str], Path] | None,
+        completed_files: dict[str, dict[str, Any]],
+        partial_files: Any,
+    ) -> None:
+        self.direction = direction
+        self.guard = guard
+        self.upload_state_factory = upload_state_factory
+        self.completed_files = completed_files
+        self.partial_files = partial_files
+        self._buckets: list[dict[str, dict[str, Any]]] = [{} for _ in range(TRANSFER_LEDGER_SHARD_COUNT)]
+        for k, v in completed_files.items():
+            self._buckets[_ledger_shard_index(k)][k] = v
+        self._persisted_header: dict[str, Any] | None = None
+
+    def _active_shards(self) -> list[int]:
+        return [idx for idx in range(TRANSFER_LEDGER_SHARD_COUNT) if self._buckets[idx]]
+
+    def _header_doc(self) -> dict[str, Any]:
+        return {
+            "version": 2,
+            "direction": self.direction,
+            "shards": self._active_shards(),
+            "partialFiles": (
+                sorted(self.partial_files)
+                if isinstance(self.partial_files, set)
+                else copy.deepcopy(self.partial_files)
+            ),
+        }
+
+    def flush_all(self) -> bool:
+        active = self._active_shards()
+        hdr = self._header_doc()
+        for idx in active:
+            _encode_bounded_private_json({"completedFiles": self._buckets[idx]}, max_bytes=self.guard.max_state_bytes)
+        _encode_bounded_private_json(hdr, max_bytes=self.guard.max_state_bytes)
+        for idx in active:
+            if not self.guard.save_upload_state(
+                _ledger_shard_key(idx),
+                {"completedFiles": self._buckets[idx]},
+                upload_state_factory=self.upload_state_factory,
+            ):
+                return False
+        if not self.guard.save_upload_state(
+            "__transfer_ledger__",
+            hdr,
+            upload_state_factory=self.upload_state_factory,
+        ):
+            return False
+        self._persisted_header = hdr
+        active_set = set(active)
+        for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
+            if idx not in active_set:
+                self.guard.clear_upload_state(
+                    _ledger_shard_key(idx),
+                    upload_state_factory=self.upload_state_factory,
+                )
+        return True
+
+    def flush_header_if_changed(self) -> bool:
+        hdr = self._header_doc()
+        if hdr == self._persisted_header:
+            return True
+        if not self.guard.save_upload_state(
+            "__transfer_ledger__",
+            hdr,
+            upload_state_factory=self.upload_state_factory,
+        ):
+            return False
+        self._persisted_header = hdr
+        return True
+
+    def record_completed(self, rel_posix: str, record: dict[str, Any]) -> bool:
+        idx = _ledger_shard_index(rel_posix)
+        self.completed_files[rel_posix] = record
+        self._buckets[idx][rel_posix] = record
+        if not self.guard.save_upload_state(
+            _ledger_shard_key(idx),
+            {"completedFiles": self._buckets[idx]},
+            upload_state_factory=self.upload_state_factory,
+        ):
+            return False
+        return self.flush_header_if_changed()
+
+    def remove_completed(self, rel_posix: str) -> bool:
+        if rel_posix not in self.completed_files:
+            return True
+        idx = _ledger_shard_index(rel_posix)
+        self.completed_files.pop(rel_posix, None)
+        self._buckets[idx].pop(rel_posix, None)
+        if self._buckets[idx]:
+            if not self.guard.save_upload_state(
+                _ledger_shard_key(idx),
+                {"completedFiles": self._buckets[idx]},
+                upload_state_factory=self.upload_state_factory,
+            ):
+                return False
+            return self.flush_header_if_changed()
+        if not self.flush_header_if_changed():
+            return False
+        self.guard.clear_upload_state(
+            _ledger_shard_key(idx),
+            upload_state_factory=self.upload_state_factory,
+        )
+        return True
 
 
 class CloudProviderGateway(Protocol):
@@ -894,26 +1107,35 @@ class Open115TransferAdapter:
             for k, v in raw_completed.items()
             if isinstance(k, str) and k in current_paths and isinstance(v, dict)
         }
-        if len(completed_files) != len(raw_completed) or len(active_partials) != len(raw_partials):
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "upload",
-                    "completedFiles": completed_files,
-                    "partialFiles": sorted(active_partials),
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+        ledger_state = _ShardedTransferLedger(
+            direction="upload",
+            guard=guard,
+            upload_state_factory=upload_state_factory,
+            completed_files=completed_files,
+            partial_files=active_partials,
+        )
+        if (
+            len(completed_files) != len(raw_completed)
+            or len(active_partials) != len(raw_partials)
+            or (ledger.get("version") == 1 and completed_files)
+        ):
+            if not ledger_state.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
 
         folder_cache: dict[str, str] = {"": root_cid}
         global_cursor = 0
+        last_skip_pct = -1
 
         for rel_posix, file_path, file_size in local_entries:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor}
             file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path)
             sess_key = f"115-up-{rel_posix}"
-            saved_sess = guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
+            saved_sess = (
+                guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
+                if (rel_posix in active_partials or rel_posix not in completed_files)
+                else None
+            )
 
             # Skip ONLY files whose exact `(rel_posix, size, sha1)` identity was confirmed completed in this task's ledger
             done_rec = completed_files.get(rel_posix)
@@ -924,20 +1146,14 @@ class Open115TransferAdapter:
                 and not isinstance(saved_sess, dict)
             ):
                 global_cursor += file_size
-                pct_done = int(global_cursor * 100 // max(1, total_bytes))
-                if not progress_callback(min(99, pct_done), global_cursor, False):
-                    return {"aborted": True, "offsetBytes": global_cursor}
+                pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                if pct_done != last_skip_pct:
+                    last_skip_pct = pct_done
+                    if not progress_callback(pct_done, global_cursor, False):
+                        return {"aborted": True, "offsetBytes": global_cursor}
                 continue
             if rel_posix in completed_files:
-                completed_files.pop(rel_posix, None)
-                if not guard.save_transfer_ledger(
-                    {
-                        "direction": "upload",
-                        "completedFiles": completed_files,
-                        "partialFiles": sorted(active_partials),
-                    },
-                    upload_state_factory=upload_state_factory,
-                ):
+                if not ledger_state.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
 
             rel_obj = Path(rel_posix)
@@ -1016,15 +1232,7 @@ class Open115TransferAdapter:
                     # Server-confirmed rapid upload (秒传)
                     guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     active_partials.discard(rel_posix)
-                    completed_files[rel_posix] = {"size": file_size, "sha1": file_sha1}
-                    if not guard.save_transfer_ledger(
-                        {
-                            "direction": "upload",
-                            "completedFiles": completed_files,
-                            "partialFiles": sorted(active_partials),
-                        },
-                        upload_state_factory=upload_state_factory,
-                    ):
+                    if not ledger_state.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
                         return {"aborted": True, "offsetBytes": global_cursor}
                     global_cursor += file_size
                     pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
@@ -1070,15 +1278,7 @@ class Open115TransferAdapter:
                     raise self._map_http_error(exc) from exc
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
-                completed_files[rel_posix] = {"size": 0, "sha1": file_sha1}
-                if not guard.save_transfer_ledger(
-                    {
-                        "direction": "upload",
-                        "completedFiles": completed_files,
-                        "partialFiles": sorted(active_partials),
-                    },
-                    upload_state_factory=upload_state_factory,
-                ):
+                if not ledger_state.record_completed(rel_posix, {"size": 0, "sha1": file_sha1}):
                     return {"aborted": True, "offsetBytes": global_cursor}
                 continue
 
@@ -1118,14 +1318,7 @@ class Open115TransferAdapter:
                     return {"aborted": True, "offsetBytes": global_cursor}
                 if rel_posix not in active_partials:
                     active_partials.add(rel_posix)
-                    if not guard.save_transfer_ledger(
-                        {
-                            "direction": "upload",
-                            "completedFiles": completed_files,
-                            "partialFiles": sorted(active_partials),
-                        },
-                        upload_state_factory=upload_state_factory,
-                    ):
+                    if not ledger_state.flush_header_if_changed():
                         return {"aborted": True, "offsetBytes": global_cursor}
 
             part_bytes = int(saved_sess.get("partBytes", self.part_bytes)) if isinstance(saved_sess, dict) else self.part_bytes
@@ -1225,15 +1418,7 @@ class Open115TransferAdapter:
 
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
-            completed_files[rel_posix] = {"size": file_size, "sha1": file_sha1}
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "upload",
-                    "completedFiles": completed_files,
-                    "partialFiles": sorted(active_partials),
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+            if not ledger_state.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += file_size
 
@@ -1309,19 +1494,24 @@ class Open115TransferAdapter:
             for k, v in raw_partials.items()
             if isinstance(k, str) and k in current_remote_paths and isinstance(v, dict)
         }
-        if len(completed_files) != len(raw_completed) or len(partial_files) != len(raw_partials):
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "download",
-                    "completedFiles": completed_files,
-                    "partialFiles": partial_files,
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+        dl_ledger_state = _ShardedTransferLedger(
+            direction="download",
+            guard=guard,
+            upload_state_factory=upload_state_factory,
+            completed_files=completed_files,
+            partial_files=partial_files,
+        )
+        if (
+            len(completed_files) != len(raw_completed)
+            or len(partial_files) != len(raw_partials)
+            or (ledger.get("version") == 1 and completed_files)
+        ):
+            if not dl_ledger_state.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
 
         save_root = host_nas_dir.resolve()
         global_cursor = 0
+        last_skip_pct = -1
         for entry in remote_entries:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor}
@@ -1342,20 +1532,14 @@ class Open115TransferAdapter:
                 and dest_file.stat().st_size == f_size
             ):
                 global_cursor += f_size
-                pct_done = int(global_cursor * 100 // max(1, total_bytes))
-                if not progress_callback(min(99, pct_done), global_cursor, False):
-                    return {"aborted": True, "offsetBytes": global_cursor}
+                pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                if pct_done != last_skip_pct:
+                    last_skip_pct = pct_done
+                    if not progress_callback(pct_done, global_cursor, False):
+                        return {"aborted": True, "offsetBytes": global_cursor}
                 continue
             if rel_posix in completed_files:
-                completed_files.pop(rel_posix, None)
-                if not guard.save_transfer_ledger(
-                    {
-                        "direction": "download",
-                        "completedFiles": completed_files,
-                        "partialFiles": partial_files,
-                    },
-                    upload_state_factory=upload_state_factory,
-                ):
+                if not dl_ledger_state.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
 
             part_path = partial_file_factory(rel_posix)
@@ -1378,14 +1562,7 @@ class Open115TransferAdapter:
                     local_start = part_size
 
             partial_files[rel_posix] = {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1}
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "download",
-                    "completedFiles": completed_files,
-                    "partialFiles": partial_files,
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+            if not dl_ledger_state.flush_header_if_changed():
                 return {"aborted": True, "offsetBytes": global_cursor + local_start}
 
             pct_init = int((global_cursor + local_start) * 100 // max(1, total_bytes))
@@ -1431,14 +1608,9 @@ class Open115TransferAdapter:
             if aborted is not None:
                 return aborted
             partial_files.pop(rel_posix, None)
-            completed_files[rel_posix] = {"fileId": entry_fid, "size": f_size, "sha1": resolved_sha1}
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "download",
-                    "completedFiles": completed_files,
-                    "partialFiles": partial_files,
-                },
-                upload_state_factory=upload_state_factory,
+            if not dl_ledger_state.record_completed(
+                rel_posix,
+                {"fileId": entry_fid, "size": f_size, "sha1": resolved_sha1},
             ):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += f_size
@@ -1636,19 +1808,24 @@ class AliyunDriveOpenTransferAdapter:
             for k, v in raw_completed.items()
             if isinstance(k, str) and k in current_paths and isinstance(v, dict)
         }
-        if len(completed_files) != len(raw_completed) or len(active_partials) != len(raw_partials):
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "upload",
-                    "completedFiles": completed_files,
-                    "partialFiles": sorted(active_partials),
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+        ali_up_ledger = _ShardedTransferLedger(
+            direction="upload",
+            guard=guard,
+            upload_state_factory=upload_state_factory,
+            completed_files=completed_files,
+            partial_files=active_partials,
+        )
+        if (
+            len(completed_files) != len(raw_completed)
+            or len(active_partials) != len(raw_partials)
+            or (ledger.get("version") == 1 and completed_files)
+        ):
+            if not ali_up_ledger.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
 
         folder_cache: dict[str, str] = {"": root_folder_id}
         global_cursor = 0
+        last_skip_pct = -1
 
         for rel_posix, file_path, file_size in local_entries:
             if not guard.is_live():
@@ -1656,7 +1833,11 @@ class AliyunDriveOpenTransferAdapter:
             file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path)
 
             sess_key = f"ali-up-{rel_posix}"
-            saved_sess = guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
+            saved_sess = (
+                guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
+                if (rel_posix in active_partials or rel_posix not in completed_files)
+                else None
+            )
 
             done_rec = completed_files.get(rel_posix)
             if (
@@ -1666,20 +1847,14 @@ class AliyunDriveOpenTransferAdapter:
                 and not isinstance(saved_sess, dict)
             ):
                 global_cursor += file_size
-                pct_done = int(global_cursor * 100 // max(1, total_bytes))
-                if not progress_callback(min(99, pct_done), global_cursor, False):
-                    return {"aborted": True, "offsetBytes": global_cursor}
+                pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                if pct_done != last_skip_pct:
+                    last_skip_pct = pct_done
+                    if not progress_callback(pct_done, global_cursor, False):
+                        return {"aborted": True, "offsetBytes": global_cursor}
                 continue
             if rel_posix in completed_files:
-                completed_files.pop(rel_posix, None)
-                if not guard.save_transfer_ledger(
-                    {
-                        "direction": "upload",
-                        "completedFiles": completed_files,
-                        "partialFiles": sorted(active_partials),
-                    },
-                    upload_state_factory=upload_state_factory,
-                ):
+                if not ali_up_ledger.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
 
             rel_obj = Path(rel_posix)
@@ -1737,15 +1912,7 @@ class AliyunDriveOpenTransferAdapter:
                 if create_res.get("rapid_upload") is True or create_res.get("exist") is True:
                     guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     active_partials.discard(rel_posix)
-                    completed_files[rel_posix] = {"size": file_size, "sha1": file_sha1}
-                    if not guard.save_transfer_ledger(
-                        {
-                            "direction": "upload",
-                            "completedFiles": completed_files,
-                            "partialFiles": sorted(active_partials),
-                        },
-                        upload_state_factory=upload_state_factory,
-                    ):
+                    if not ali_up_ledger.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
                         return {"aborted": True, "offsetBytes": global_cursor}
                     global_cursor += file_size
                     pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
@@ -1776,14 +1943,7 @@ class AliyunDriveOpenTransferAdapter:
                     return {"aborted": True, "offsetBytes": global_cursor}
                 if rel_posix not in active_partials:
                     active_partials.add(rel_posix)
-                    if not guard.save_transfer_ledger(
-                        {
-                            "direction": "upload",
-                            "completedFiles": completed_files,
-                            "partialFiles": sorted(active_partials),
-                        },
-                        upload_state_factory=upload_state_factory,
-                    ):
+                    if not ali_up_ledger.flush_header_if_changed():
                         return {"aborted": True, "offsetBytes": global_cursor}
 
             for part_num in range(1, num_parts + 1):
@@ -1850,15 +2010,7 @@ class AliyunDriveOpenTransferAdapter:
                 raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
-            completed_files[rel_posix] = {"size": file_size, "sha1": file_sha1}
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "upload",
-                    "completedFiles": completed_files,
-                    "partialFiles": sorted(active_partials),
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+            if not ali_up_ledger.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += file_size
 
@@ -1957,19 +2109,24 @@ class AliyunDriveOpenTransferAdapter:
             for k, v in raw_partials.items()
             if isinstance(k, str) and k in current_remote_paths and isinstance(v, dict)
         }
-        if len(completed_files) != len(raw_completed) or len(partial_files) != len(raw_partials):
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "download",
-                    "completedFiles": completed_files,
-                    "partialFiles": partial_files,
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+        ali_dl_ledger = _ShardedTransferLedger(
+            direction="download",
+            guard=guard,
+            upload_state_factory=upload_state_factory,
+            completed_files=completed_files,
+            partial_files=partial_files,
+        )
+        if (
+            len(completed_files) != len(raw_completed)
+            or len(partial_files) != len(raw_partials)
+            or (ledger.get("version") == 1 and completed_files)
+        ):
+            if not ali_dl_ledger.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
 
         save_root = host_nas_dir.resolve()
         global_cursor = 0
+        last_skip_pct = -1
         for entry in remote_entries:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor}
@@ -1990,20 +2147,14 @@ class AliyunDriveOpenTransferAdapter:
                 and dest_file.stat().st_size == f_size
             ):
                 global_cursor += f_size
-                pct_done = int(global_cursor * 100 // max(1, total_bytes))
-                if not progress_callback(min(99, pct_done), global_cursor, False):
-                    return {"aborted": True, "offsetBytes": global_cursor}
+                pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                if pct_done != last_skip_pct:
+                    last_skip_pct = pct_done
+                    if not progress_callback(pct_done, global_cursor, False):
+                        return {"aborted": True, "offsetBytes": global_cursor}
                 continue
             if rel_posix in completed_files:
-                completed_files.pop(rel_posix, None)
-                if not guard.save_transfer_ledger(
-                    {
-                        "direction": "download",
-                        "completedFiles": completed_files,
-                        "partialFiles": partial_files,
-                    },
-                    upload_state_factory=upload_state_factory,
-                ):
+                if not ali_dl_ledger.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
 
             part_path = partial_file_factory(rel_posix)
@@ -2026,14 +2177,7 @@ class AliyunDriveOpenTransferAdapter:
                     local_start = part_size
 
             partial_files[rel_posix] = {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1}
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "download",
-                    "completedFiles": completed_files,
-                    "partialFiles": partial_files,
-                },
-                upload_state_factory=upload_state_factory,
-            ):
+            if not ali_dl_ledger.flush_header_if_changed():
                 return {"aborted": True, "offsetBytes": global_cursor + local_start}
 
             pct_init = int((global_cursor + local_start) * 100 // max(1, total_bytes))
@@ -2072,14 +2216,9 @@ class AliyunDriveOpenTransferAdapter:
             if aborted is not None:
                 return aborted
             partial_files.pop(rel_posix, None)
-            completed_files[rel_posix] = {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1}
-            if not guard.save_transfer_ledger(
-                {
-                    "direction": "download",
-                    "completedFiles": completed_files,
-                    "partialFiles": partial_files,
-                },
-                upload_state_factory=upload_state_factory,
+            if not ali_dl_ledger.record_completed(
+                rel_posix,
+                {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1},
             ):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += f_size
@@ -2657,7 +2796,11 @@ class CloudSyncBackend:
             "accounts": {},
             "quarantinedRecords": [],
         }
-        loaded = read_private_json(self.state_file, default=None)
+        loaded = _read_bounded_private_json(
+            self.state_file,
+            default=None,
+            max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+        )
         if not isinstance(loaded, dict):
             return default_state
 
@@ -2698,7 +2841,11 @@ class CloudSyncBackend:
         return merged
 
     def _persist_locked(self) -> None:
-        atomic_write_private_json(self.state_file, self._state, mode=0o600)
+        _write_bounded_private_json(
+            self.state_file,
+            self._state,
+            max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+        )
 
     def current_epoch(self) -> int:
         with self._lock:
@@ -2833,7 +2980,11 @@ class CloudSyncBackend:
                 task["scheduleSuspendedOnLogout"] = True
         acct["checkpoints"] = checkpoints
         ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
-        atomic_write_private_json(ckpt_file, checkpoints, mode=0o600)
+        _write_bounded_private_json(
+            ckpt_file,
+            checkpoints,
+            max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+        )
 
     def verify_and_save_app_id(self, candidate_app_id: str) -> dict[str, Any]:
         trimmed = (candidate_app_id or "").strip()
@@ -3486,7 +3637,12 @@ class CloudSyncBackend:
                 backend_ref._persist_locked()
 
         def _upload_session_path_unlocked(session_key: str) -> Path:
-            safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", session_key)[:80] or "upload"
+            cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", session_key)
+            if len(session_key) <= 64 and cleaned == session_key:
+                safe_key = cleaned or "upload"
+            else:
+                digest = hashlib.sha1(session_key.encode("utf-8")).hexdigest()[:16]
+                safe_key = f"{(cleaned[:56] or 'upload')}-{digest}"
             return backend_ref.state_dir / "accounts" / acct_slug / "partials" / f"{task_id}-{safe_key}.upload-session.json"
 
         class _BackendJobIoGuard(TransferIoGuard):
@@ -3583,7 +3739,11 @@ class CloudSyncBackend:
                     if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                         return None
                     sess_path = _upload_session_path_unlocked(session_key)
-                    loaded = read_private_json(sess_path, default=None) if sess_path.is_file() else None
+                    loaded = (
+                        _read_bounded_private_json(sess_path, default=None, max_bytes=self.max_state_bytes)
+                        if sess_path.is_file()
+                        else None
+                    )
                     return loaded if isinstance(loaded, dict) else None
 
             def save_upload_state(
@@ -3593,12 +3753,13 @@ class CloudSyncBackend:
                 *,
                 upload_state_factory: Callable[[str], Path] | None,
             ) -> bool:
+                encoded = _encode_bounded_private_json(payload, max_bytes=self.max_state_bytes)
                 with backend_ref._lock:
                     if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                         return False
                     sess_path = _upload_session_path_unlocked(session_key)
                     ensure_private_dir(sess_path.parent, mode=0o700)
-                    atomic_write_private_json(sess_path, payload, mode=0o600)
+                    atomic_write_private_bytes(sess_path, encoded, mode=0o600)
                     _record_partial_locked(sess_path)
                     return True
 
@@ -3694,7 +3855,11 @@ class CloudSyncBackend:
                     "savedAt": int(self.wall_clock()),
                 }
                 ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
-                atomic_write_private_json(ckpt_file, cur_acct["checkpoints"], mode=0o600)
+                _write_bounded_private_json(
+                    ckpt_file,
+                    cur_acct["checkpoints"],
+                    max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+                )
                 if isinstance(exc, CloudProviderError):
                     self._state["exceptionType"] = {
                         "invalid_app_id": "app_id_invalid",
