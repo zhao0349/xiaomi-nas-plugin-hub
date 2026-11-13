@@ -104,6 +104,14 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
     return trimmed
 
 
+def _webdav_origin_id(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return f"{scheme}://{host}:{port}"
+
+
 def normalize_remote_dav_path(raw_path: str) -> str:
     if not isinstance(raw_path, str):
         raise SecurityBoundaryError("INVALID_REMOTE_PATH", "远端目录路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
@@ -207,24 +215,44 @@ class WebdavBackend:
             "tasks": [],
         }
 
-    def _load_secrets(self) -> dict[str, str]:
+    def _load_secrets(self) -> dict[str, Any]:
         loaded = read_private_json(self.secrets_file, default={})
         if isinstance(loaded, dict):
-            return {str(k): str(v) for k, v in loaded.items() if isinstance(k, str)}
+            out: dict[str, Any] = {}
+            for k, v in loaded.items():
+                if not isinstance(k, str):
+                    continue
+                if isinstance(v, dict):
+                    out[k] = {
+                        "origin": str(v.get("origin") or ""),
+                        "password": str(v.get("password") or ""),
+                    }
+                elif isinstance(v, str):
+                    out[k] = v
+            return out
         return {}
+
+    def _resolve_connection_secret_locked(self, conn: dict[str, Any]) -> str:
+        entry = self._secrets.get(conn["id"])
+        if isinstance(entry, dict):
+            if entry.get("origin") == _webdav_origin_id(str(conn.get("url") or "")):
+                return str(entry.get("password") or "")
+            return ""
+        if isinstance(entry, str):
+            return entry
+        return ""
 
     def _persist_locked(self) -> None:
         atomic_write_private_json(self.state_file, self._state, mode=0o600)
         atomic_write_private_json(self.secrets_file, self._secrets, mode=0o600)
 
     def _public_connection_view(self, conn: dict[str, Any]) -> dict[str, Any]:
-        cid = conn["id"]
         return {
-            "id": cid,
+            "id": conn["id"],
             "name": conn["name"],
             "url": conn["url"],
             "username": conn.get("username", ""),
-            "hasPassword": bool(self._secrets.get(cid)),
+            "hasPassword": bool(self._resolve_connection_secret_locked(conn)),
         }
 
     def get_status(self) -> dict[str, Any]:
@@ -276,6 +304,7 @@ class WebdavBackend:
         valid_url = validate_remote_webdav_url(url)
         cleaned_user = (username or "").strip()[:128]
 
+        new_origin = _webdav_origin_id(valid_url)
         with self._lock:
             if connection_id:
                 target = next((c for c in self._state["connections"] if c["id"] == connection_id), None)
@@ -285,11 +314,29 @@ class WebdavBackend:
                         "未找到指定的远程 WebDAV 连接",
                         int(HTTPStatus.NOT_FOUND),
                     )
+                old_origin = _webdav_origin_id(target["url"])
+                old_user = str(target.get("username") or "")
+                had_secret = bool(self._resolve_connection_secret_locked(target))
+                if old_origin != new_origin:
+                    if (had_secret or cleaned_user) and not password:
+                        raise SecurityBoundaryError(
+                            "CREDENTIALS_REENTRY_REQUIRED",
+                            "更改远程 WebDAV 协议、主机或端口时必须重新输入密码，禁止跨站点复用已保存凭据",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    if not password:
+                        self._secrets.pop(connection_id, None)
+                elif old_user != cleaned_user and had_secret and not password:
+                    raise SecurityBoundaryError(
+                        "CREDENTIALS_REENTRY_REQUIRED",
+                        "更改远程 WebDAV 登录用户名时必须重新输入密码",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
                 target["name"] = cleaned_name
                 target["url"] = valid_url
                 target["username"] = cleaned_user
                 if password:
-                    self._secrets[connection_id] = password
+                    self._secrets[connection_id] = {"origin": new_origin, "password": password}
                 self._persist_locked()
                 return self._public_connection_view(target)
 
@@ -302,7 +349,7 @@ class WebdavBackend:
             }
             self._state["connections"].append(conn)
             if password:
-                self._secrets[cid] = password
+                self._secrets[cid] = {"origin": new_origin, "password": password}
             self._persist_locked()
             return self._public_connection_view(conn)
 
@@ -331,7 +378,7 @@ class WebdavBackend:
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "远程连接不存在", int(HTTPStatus.NOT_FOUND))
             dav_url = validate_remote_webdav_url(conn["url"], resolve_dns=True)
             user = str(conn.get("username") or "")
-            pw = self._secrets.get(connection_id, "")
+            pw = self._resolve_connection_secret_locked(conn)
 
         rclone_target = f":webdav:{norm_parent.lstrip('/')}" if norm_parent != "/" else "remote:"
         # Use configured `remote:` env profile
@@ -379,7 +426,7 @@ class WebdavBackend:
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "远程连接不存在", int(HTTPStatus.NOT_FOUND))
             dav_url = validate_remote_webdav_url(conn["url"], resolve_dns=True)
             user = str(conn.get("username") or "")
-            pw = self._secrets.get(connection_id, "")
+            pw = self._resolve_connection_secret_locked(conn)
 
         rc, _, _ = self.rclone_runner(
             self.rclone_bin,
@@ -470,7 +517,7 @@ class WebdavBackend:
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "关联的远程连接已被移除", int(HTTPStatus.CONFLICT))
             dav_url = validate_remote_webdav_url(conn["url"], resolve_dns=True)
             user = str(conn.get("username") or "")
-            pw = self._secrets.get(conn["id"], "")
+            pw = self._resolve_connection_secret_locked(conn)
             _, host_nas_dir = self.sandbox.normalize_logical_and_host_path(task["nasPath"])
             host_nas_dir.mkdir(parents=True, exist_ok=True)
             remote_spec = f"remote:{task['remotePath'].lstrip('/')}"

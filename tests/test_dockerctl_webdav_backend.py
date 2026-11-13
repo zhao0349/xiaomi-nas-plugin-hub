@@ -359,6 +359,53 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 self.assertTrue(conn_obj["hasPassword"])
                 cid = conn_obj["id"]
 
+                # 2b. Origin-bound credential protection: changing host/scheme/port with blank password MUST fail
+                # and MUST NEVER leak the saved secret to a different site!
+                for changed_origin_url in (
+                    "https://attacker-sink.example:5006/webdav",
+                    "http://dav.family-cloud.example:5006/webdav",
+                    "https://dav.family-cloud.example:8443/webdav",
+                ):
+                    hijack_req = urllib.request.Request(
+                        f"{base}/api/connections",
+                        data=json.dumps(
+                            {
+                                "id": cid,
+                                "name": "家庭异地备份盘",
+                                "url": changed_origin_url,
+                                "username": "backup_admin",
+                                "password": "",
+                            }
+                        ).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_hijack:
+                        urllib.request.urlopen(hijack_req, timeout=5)
+                    self.assertEqual(ctx_hijack.exception.code, 400)
+                    hijack_err = json.loads(ctx_hijack.exception.read().decode("utf-8"))
+                    ctx_hijack.exception.close()
+                    self.assertEqual(hijack_err["errorCode"], "CREDENTIALS_REENTRY_REQUIRED")
+
+                # Same-origin subpath edit keeps origin-bound secret intact
+                same_origin_req = urllib.request.Request(
+                    f"{base}/api/connections",
+                    data=json.dumps(
+                        {
+                            "id": cid,
+                            "name": "家庭异地备份盘",
+                            "url": "https://dav.family-cloud.example:5006/webdav",
+                            "username": "backup_admin",
+                            "password": "",
+                        }
+                    ).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(same_origin_req, timeout=5) as r_same:
+                    same_obj = json.loads(r_same.read().decode("utf-8"))["connection"]
+                self.assertTrue(same_obj["hasPassword"])
+
                 # 3. Settings toggle (HTTPS 5006 + readOnlyGuest)
                 set_req = urllib.request.Request(
                     f"{base}/api/settings",
