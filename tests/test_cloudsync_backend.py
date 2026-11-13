@@ -701,6 +701,91 @@ class CloudSyncBackendTest(unittest.TestCase):
                 cloud_srv.shutdown()
                 cloud_srv.server_close()
 
+    def test_stale_qr_poll_discarded_after_concurrent_app_id_switch_or_qr_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entered_poll = threading.Event()
+            release_poll = threading.Event()
+
+            class RacingQrGateway(StubCloudGateway):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.block_token: str | None = None
+
+                def poll_device_auth(self, provider_id: str, app_id: str, qr_code_token: str) -> dict[str, Any]:
+                    if self.block_token and qr_code_token == self.block_token:
+                        entered_poll.set()
+                        release_poll.wait(timeout=5.0)
+                    return super().poll_device_auth(provider_id, app_id, qr_code_token)
+
+            gw = RacingQrGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "race-state",
+                pool_mount=root / "nas" / "pool0",
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                # 1. Start QR session on App ID 1 ("115-open-884210")
+                st1 = backend.verify_and_save_app_id("115-open-884210")
+                old_qr_tok = st1["qrCodeToken"]
+                gw.block_token = old_qr_tok
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "stale-old-app-acct",
+                    "accountName": "旧App账号不应串入新App",
+                    "accessToken": "stale-tok-old-app",
+                    "refreshToken": "stale-ref-old-app",
+                }
+
+                poll_outcome: list[dict[str, Any]] = []
+                t_poll = threading.Thread(target=lambda: poll_outcome.append(backend.poll_qr_session()))
+                t_poll.start()
+                self.assertTrue(entered_poll.wait(timeout=5.0))
+
+                # While Thread 1 is blocked inside unlocked poll_device_auth, user switches App ID to "115-open-999111"!
+                st2 = backend.verify_and_save_app_id("115-open-999111")
+                new_qr_tok = st2["qrCodeToken"]
+                self.assertNotEqual(new_qr_tok, old_qr_tok)
+
+                release_poll.set()
+                t_poll.join(timeout=5.0)
+                self.assertEqual(len(poll_outcome), 1)
+                self.assertEqual(poll_outcome[0]["pollStatus"], "stale")
+
+                # State MUST still reflect App ID 2 in qr_connecting with NO stale account logged in!
+                cur = backend.get_status()
+                self.assertEqual(cur["savedAppId"], "115-open-999111")
+                self.assertEqual(cur["phase"], "qr_connecting")
+                self.assertEqual(cur["qrCodeToken"], new_qr_tok)
+                self.assertIsNone(cur["activeAccount"])
+
+                # 2. Same race when user refreshes QR code (`start_qr_session`) on the SAME App ID!
+                entered_poll.clear()
+                release_poll.clear()
+                gw.block_token = new_qr_tok
+                gw.next_poll_result = {"status": "expired"}
+
+                poll_outcome2: list[dict[str, Any]] = []
+                t_poll2 = threading.Thread(target=lambda: poll_outcome2.append(backend.poll_qr_session()))
+                t_poll2.start()
+                self.assertTrue(entered_poll.wait(timeout=5.0))
+
+                st3 = backend.start_qr_session()
+                refreshed_qr_tok = st3["qrCodeToken"]
+                self.assertNotEqual(refreshed_qr_tok, new_qr_tok)
+
+                release_poll.set()
+                t_poll2.join(timeout=5.0)
+                self.assertEqual(poll_outcome2[0]["pollStatus"], "stale")
+                cur2 = backend.get_status()
+                self.assertEqual(cur2["qrCodeToken"], refreshed_qr_tok)
+                self.assertFalse(cur2["qrExpired"])
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

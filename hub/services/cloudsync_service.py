@@ -923,6 +923,7 @@ class CloudSyncBackend:
 
     def start_qr_session(self) -> dict[str, Any]:
         with self._lock:
+            expected_epoch = int(self._state["sessionEpoch"])
             saved_app_id = str(self._state.get("savedAppId") or "").strip()
         if not saved_app_id:
             raise SecurityBoundaryError(
@@ -934,10 +935,14 @@ class CloudSyncBackend:
             qr_meta = self.gateway.verify_and_start_device_auth(self.provider_id, saved_app_id)
         except CloudProviderError as exc:
             with self._lock:
-                self._state["exceptionType"] = (
-                    "app_id_invalid" if exc.reason == "invalid_app_id" else "network_unreachable"
-                )
-                self._persist_locked()
+                if (
+                    int(self._state["sessionEpoch"]) == expected_epoch
+                    and str(self._state.get("savedAppId") or "").strip() == saved_app_id
+                ):
+                    self._state["exceptionType"] = (
+                        "app_id_invalid" if exc.reason == "invalid_app_id" else "network_unreachable"
+                    )
+                    self._persist_locked()
             status_code = (
                 int(HTTPStatus.BAD_REQUEST)
                 if exc.reason == "invalid_app_id"
@@ -946,6 +951,11 @@ class CloudSyncBackend:
             raise SecurityBoundaryError(exc.reason, exc.message, status_code) from exc
 
         with self._lock:
+            if (
+                int(self._state["sessionEpoch"]) != expected_epoch
+                or str(self._state.get("savedAppId") or "").strip() != saved_app_id
+            ):
+                return self.get_status()
             now = int(self.wall_clock())
             self._state["exceptionType"] = None
             self._state["pendingQr"] = {
@@ -958,8 +968,24 @@ class CloudSyncBackend:
             self._persist_locked()
             return self.get_status()
 
+    def _is_qr_poll_still_current_locked(
+        self,
+        expected_epoch: int,
+        expected_app_id: str,
+        expected_qr_token: str,
+    ) -> bool:
+        cur_pending = self._state.get("pendingQr")
+        return (
+            int(self._state["sessionEpoch"]) == expected_epoch
+            and str(self._state.get("savedAppId") or "").strip() == expected_app_id
+            and isinstance(cur_pending, dict)
+            and str(cur_pending.get("appId") or "") == expected_app_id
+            and str(cur_pending.get("qrCodeToken") or "") == expected_qr_token
+        )
+
     def poll_qr_session(self) -> dict[str, Any]:
         with self._lock:
+            expected_epoch = int(self._state["sessionEpoch"])
             saved_app_id = str(self._state.get("savedAppId") or "").strip()
             pending = self._state.get("pendingQr")
             now = int(self.wall_clock())
@@ -977,6 +1003,8 @@ class CloudSyncBackend:
             poll_res = self.gateway.poll_device_auth(self.provider_id, saved_app_id, qr_token)
         except CloudProviderError as exc:
             with self._lock:
+                if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                    return {**self.get_status(), "pollStatus": "stale"}
                 if exc.reason == "invalid_app_id":
                     self._state["exceptionType"] = "app_id_invalid"
                     self._persist_locked()
@@ -989,12 +1017,17 @@ class CloudSyncBackend:
         status_str = str(poll_res.get("status") or "pending")
         if status_str == "expired":
             with self._lock:
+                if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                    return {**self.get_status(), "pollStatus": "stale"}
                 if isinstance(self._state.get("pendingQr"), dict):
                     self._state["pendingQr"]["expiresAt"] = int(self.wall_clock()) - 1
                     self._persist_locked()
                 return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
         if status_str != "authorized":
-            return {**self.get_status(), "pollStatus": "pending"}
+            with self._lock:
+                if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                    return {**self.get_status(), "pollStatus": "stale"}
+                return {**self.get_status(), "pollStatus": "pending"}
 
         acct_id = str(poll_res.get("accountId") or "").strip()
         if not SAFE_ACCOUNT_ID_RE.fullmatch(acct_id):
@@ -1005,6 +1038,8 @@ class CloudSyncBackend:
             )
 
         with self._lock:
+            if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                return {**self.get_status(), "pollStatus": "stale"}
             existing = self._state["accounts"].get(acct_id)
             if isinstance(existing, dict):
                 existing["accountName"] = str(poll_res.get("accountName") or existing.get("accountName") or acct_id)
@@ -1053,6 +1088,7 @@ class CloudSyncBackend:
 
     def check_connection_health(self) -> dict[str, Any]:
         with self._lock:
+            expected_epoch = int(self._state["sessionEpoch"])
             saved_app_id = str(self._state.get("savedAppId") or "")
             active_id = self._state.get("activeAccountId")
             if not active_id or active_id not in self._state["accounts"]:
@@ -1062,8 +1098,13 @@ class CloudSyncBackend:
         try:
             self.gateway.probe_account_health(self.provider_id, saved_app_id, access_tok)
             with self._lock:
-                self._state["exceptionType"] = None
-                self._persist_locked()
+                if (
+                    int(self._state["sessionEpoch"]) == expected_epoch
+                    and self._state.get("activeAccountId") == active_id
+                    and str(self._state.get("savedAppId") or "") == saved_app_id
+                ):
+                    self._state["exceptionType"] = None
+                    self._persist_locked()
                 return self.get_status()
         except CloudProviderError as exc:
             mapped = {
@@ -1071,8 +1112,13 @@ class CloudSyncBackend:
                 "auth_expired": "auth_expired",
             }.get(exc.reason, "network_unreachable")
             with self._lock:
-                self._state["exceptionType"] = mapped
-                self._persist_locked()
+                if (
+                    int(self._state["sessionEpoch"]) == expected_epoch
+                    and self._state.get("activeAccountId") == active_id
+                    and str(self._state.get("savedAppId") or "") == saved_app_id
+                ):
+                    self._state["exceptionType"] = mapped
+                    self._persist_locked()
                 return self.get_status()
 
     def create_task(
