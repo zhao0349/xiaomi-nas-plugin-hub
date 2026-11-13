@@ -762,7 +762,16 @@ class LanAuthManager:
         self._bootstrap_verifier = derive_domain_key(bootstrap_secret, "lan-bootstrap-login")
         self.wall_clock = wall_clock
         self._lock = threading.Lock()
+        self._corrupted_reason: str | None = None
         self._state = self._load_initial_state()
+
+    def _ensure_healthy_locked(self) -> None:
+        if self._corrupted_reason:
+            raise SecurityBoundaryError(
+                "AUTH_CONFIG_CORRUPTED",
+                self._corrupted_reason,
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
 
     def _load_initial_state(self) -> dict[str, Any]:
         default_state: dict[str, Any] = {
@@ -773,17 +782,54 @@ class LanAuthManager:
             "pendingTotpSecretB32": None,
             "lastUsedTotpStep": None,
         }
-        if self.auth_file is None:
+        if self.auth_file is None or (not self.auth_file.exists() and not self.auth_file.is_symlink()):
             return default_state
+
+        corrupted_msg = (
+            "已存在的认证安全配置文件损坏或格式非法，系统已拒绝回退至初始口令或静默关闭 MFA；"
+            "请通过宿主机 root 检查、从备份恢复或显式重置 lan-auth.json"
+        )
         try:
             loaded = read_private_json(self.auth_file, default=None)
-            if isinstance(loaded, dict):
-                merged = dict(default_state)
-                merged.update(loaded)
-                return merged
+            if not isinstance(loaded, dict):
+                raise ValueError("auth config must be a JSON object")
+
+            pw_hash = loaded.get("passwordHashHex")
+            pw_salt = loaded.get("passwordSaltHex")
+            if (pw_hash is None) != (pw_salt is None):
+                raise ValueError("incomplete password hash/salt pair")
+            if pw_hash is not None:
+                if not isinstance(pw_hash, str) or not isinstance(pw_salt, str):
+                    raise ValueError("invalid password hash/salt types")
+                if len(bytes.fromhex(pw_hash)) < 32 or len(bytes.fromhex(pw_salt)) < 16:
+                    raise ValueError("password hash/salt shorter than minimum")
+
+            totp_on = loaded.get("totpEnabled")
+            if type(totp_on) is not bool:
+                raise ValueError("totpEnabled must be a boolean")
+
+            totp_sec = loaded.get("totpSecretB32")
+            if totp_on:
+                if not isinstance(totp_sec, str) or not totp_sec.strip():
+                    raise ValueError("totpEnabled is true without totpSecretB32")
+                compute_totp_code(totp_sec, for_time=0)
+            elif totp_sec is not None and not isinstance(totp_sec, str):
+                raise ValueError("invalid totpSecretB32 type")
+
+            last_step = loaded.get("lastUsedTotpStep")
+            if last_step is not None and (type(last_step) is not int or last_step < 0):
+                raise ValueError("invalid lastUsedTotpStep")
+
+            merged = dict(default_state)
+            merged["passwordHashHex"] = pw_hash
+            merged["passwordSaltHex"] = pw_salt
+            merged["totpEnabled"] = totp_on
+            merged["totpSecretB32"] = totp_sec
+            merged["lastUsedTotpStep"] = last_step
+            return merged
         except Exception:
-            pass
-        return default_state
+            self._corrupted_reason = corrupted_msg
+            return default_state
 
     def _persist_locked(self) -> None:
         if self.auth_file is None:
@@ -834,6 +880,14 @@ class LanAuthManager:
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
+            if self._corrupted_reason:
+                return {
+                    "customPasswordConfigured": False,
+                    "totpEnabled": True,
+                    "corrupted": True,
+                    "securityPosture": "corrupted_fail_closed",
+                    "error": self._corrupted_reason,
+                }
             totp_on = bool(self._state.get("totpEnabled"))
             has_custom_pw = bool(self._state.get("passwordHashHex"))
         return {
@@ -845,6 +899,8 @@ class LanAuthManager:
     def authenticate_login(self, candidate_secret: str, totp_code: str | None = None) -> tuple[bool, str, str]:
         """Verify primary LAN credential (+ TOTP when enabled). Returns `(ok, aal, error_code)`."""
         with self._lock:
+            if self._corrupted_reason:
+                return False, "none", "AUTH_CONFIG_CORRUPTED"
             if not self._verify_password_locked(candidate_secret):
                 return False, "none", "INVALID_CREDENTIALS"
             if self._state.get("totpEnabled"):
@@ -865,6 +921,7 @@ class LanAuthManager:
     ) -> dict[str, Any]:
         """Verify step-up confirmation respecting the owner's UAC-style MFA choice."""
         with self._lock:
+            self._ensure_healthy_locked()
             totp_enabled = bool(self._state.get("totpEnabled"))
             if totp_enabled:
                 secret_b32 = str(self._state.get("totpSecretB32") or "")
@@ -901,6 +958,7 @@ class LanAuthManager:
                 int(HTTPStatus.BAD_REQUEST),
             )
         with self._lock:
+            self._ensure_healthy_locked()
             if not self._verify_password_locked(current_secret):
                 raise SecurityBoundaryError(
                     "INVALID_CREDENTIALS",
@@ -929,6 +987,7 @@ class LanAuthManager:
     def begin_totp_enrollment(self, *, current_secret: str, totp_code: str | None = None) -> str:
         """Generate an in-memory candidate TOTP secret; does NOT overwrite active MFA until verified."""
         with self._lock:
+            self._ensure_healthy_locked()
             if not self._verify_password_locked(current_secret):
                 raise SecurityBoundaryError(
                     "INVALID_CREDENTIALS",
@@ -949,6 +1008,7 @@ class LanAuthManager:
 
     def confirm_totp_enrollment(self, *, code: str) -> None:
         with self._lock:
+            self._ensure_healthy_locked()
             pending = self._state.get("pendingTotpSecretB32")
             if not isinstance(pending, str) or not pending:
                 raise SecurityBoundaryError(
@@ -970,6 +1030,7 @@ class LanAuthManager:
     def disable_totp(self, *, current_secret: str, totp_code: str) -> None:
         """Disable TOTP ONLY after verifying both password and current active TOTP (anti-silent-downgrade)."""
         with self._lock:
+            self._ensure_healthy_locked()
             if not self._state.get("totpEnabled"):
                 return
             if not self._verify_password_locked(current_secret):

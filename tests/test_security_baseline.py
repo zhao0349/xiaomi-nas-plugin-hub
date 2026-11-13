@@ -667,6 +667,35 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 srv2.server_close()
 
+    def test_corrupted_existing_lan_auth_config_fails_closed_without_disabling_mfa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = Path(tmp) / "lan-auth.json"
+            clock = FakeMonotonicClock(600.0)
+            mgr1 = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
+            totp_b32 = mgr1.begin_totp_enrollment(current_secret="init-bootstrap-secret-2026")
+            mgr1.confirm_totp_enrollment(code=compute_totp_code(totp_b32, for_time=600))
+            self.assertTrue(auth_file.is_file())
+
+            # Truncate / corrupt the existing auth config file on disk
+            auth_file.write_bytes(b"{truncated")
+
+            mgr_corrupted = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
+            ok, _, err_code = mgr_corrupted.authenticate_login("init-bootstrap-secret-2026")
+            self.assertFalse(ok)
+            self.assertEqual(err_code, "AUTH_CONFIG_CORRUPTED")
+            self.assertTrue(mgr_corrupted.public_status().get("corrupted"))
+            with self.assertRaises(SecurityBoundaryError) as ctx:
+                mgr_corrupted.verify_step_up(candidate_secret="init-bootstrap-secret-2026")
+            self.assertEqual(ctx.exception.code, "AUTH_CONFIG_CORRUPTED")
+            self.assertEqual(ctx.exception.status, 503)
+
+            # Schema-corrupted JSON (`totpEnabled: true` without `totpSecretB32`) ALSO fails closed
+            atomic_write_private_json(auth_file, {"totpEnabled": True, "totpSecretB32": ""}, mode=0o600)
+            mgr_schema_bad = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
+            ok2, _, err_code2 = mgr_schema_bad.authenticate_login("init-bootstrap-secret-2026")
+            self.assertFalse(ok2)
+            self.assertEqual(err_code2, "AUTH_CONFIG_CORRUPTED")
+
 
 if __name__ == "__main__":
     unittest.main()

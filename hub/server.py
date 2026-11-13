@@ -821,6 +821,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             auth_ok, aal, err_code = self.hub_server.lan_auth.authenticate_login(provided_token, totp_code)
             if not auth_ok:
                 self.hub_server.login_limiter.record_failure(client_bucket)
+                if err_code == "AUTH_CONFIG_CORRUPTED":
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {
+                            "ok": False,
+                            "errorCode": err_code,
+                            "error": "认证安全配置文件已损坏，系统已拒绝降级登录；请通过宿主机恢复或重置 lan-auth.json",
+                        },
+                    )
+                    return
                 err_msg = (
                     "已启用 TOTP 双因素保护，请输入 6 位动态验证码"
                     if err_code in ("MFA_TOTP_REQUIRED", "INVALID_TOTP_CODE")
