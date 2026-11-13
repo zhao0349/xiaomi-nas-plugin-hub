@@ -211,12 +211,14 @@ class HubInstaller:
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
+        self.security_state_dir = self.hub_root / "security"
         self.ui_cache_dir = self.hub_root / "ui-cache"
         self.migrations_dir = self.hub_root / "migrations"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.security_state_dir.mkdir(parents=True, exist_ok=True)
         self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
         self.migrations_dir.mkdir(parents=True, exist_ok=True)
-        for priv_dir in (self.state_dir, self.ui_cache_dir, self.migrations_dir):
+        for priv_dir in (self.state_dir, self.security_state_dir, self.ui_cache_dir, self.migrations_dir):
             try:
                 os.chmod(priv_dir, 0o700)
             except OSError:

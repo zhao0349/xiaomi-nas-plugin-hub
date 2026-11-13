@@ -9,6 +9,7 @@ import stat
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -557,6 +558,114 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_hub_server_persists_password_totp_revocations_and_freeze_across_restarts_outside_restore_scan(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas_dir = _create_fake_minas_checkout(root / "minas")
+            catalog_dir = root / "catalog"
+            signing_key = root / "keys" / "repo-private.pem"
+            build_catalog(
+                minas_dir=minas_dir,
+                output_dir=catalog_dir,
+                signing_key=signing_key,
+                create_key=True,
+                allow_unverified_source=True,
+            )
+            pub_key = catalog_dir / "repository-public.pem"
+            nas_root = root / "nas-root"
+            bootstrap_secret = "initial-bootstrap-secret-token-long-enough"
+            signing_material = b"fixed-32-byte-session-signing-key!!"
+
+            installer1 = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            srv1 = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer1,
+                admin_secret=bootstrap_secret,
+                dev=False,
+                trusted_proxy=False,
+                session_signing_key=signing_material,
+            )
+            try:
+                self.assertEqual(srv1.state_dir, installer1.security_state_dir)
+                self.assertNotEqual(srv1.state_dir, installer1.state_dir)
+                srv1.lan_auth.set_custom_password(
+                    current_secret=bootstrap_secret,
+                    new_password="NewCustomOwnerPass#2026!",
+                )
+                totp_secret = srv1.lan_auth.begin_totp_enrollment(
+                    current_secret="NewCustomOwnerPass#2026!"
+                )
+                code_step_10 = compute_totp_code(totp_secret, for_time=300)
+                with unittest.mock.patch.object(srv1.lan_auth, "wall_clock", return_value=300.0):
+                    srv1.lan_auth.confirm_totp_enrollment(code=code_step_10)
+                srv1.revocation_store.revoke("revoked-jti-001", 2_000_000_000)
+                for src_idx in range(3):
+                    srv1.risk_controller.record_authenticated_anomaly(f"src-{src_idx}")
+                    for _ in range(5):
+                        try:
+                            srv1.risk_controller.evaluate_and_record(
+                                source_fingerprint=f"src-{src_idx}",
+                                weight=8,
+                                destructive=True,
+                            )
+                        except SecurityBoundaryError:
+                            pass
+                self.assertTrue((installer1.security_state_dir / "risk-freeze.json").is_file())
+            finally:
+                srv1.server_close()
+
+            # Reconstruct fresh HubInstaller & HubWebServer without explicit `state_dir` (exact production path)
+            installer2 = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            # `restore_managed()` scans `state/*.json` for plugin manifests and MUST NOT choke on `security/*.json`
+            self.assertEqual(installer2.restore_managed()["restored"], [])
+
+            srv2 = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer2,
+                admin_secret=bootstrap_secret,
+                dev=False,
+                trusted_proxy=False,
+                session_signing_key=signing_material,
+            )
+            try:
+                self.assertTrue(srv2.lan_auth.public_status()["totpEnabled"])
+                self.assertTrue(srv2.lan_auth.public_status()["customPasswordConfigured"])
+                # Initial bootstrap password MUST no longer authenticate after restart!
+                ok_boot, _, err_boot = srv2.lan_auth.authenticate_login(bootstrap_secret)
+                self.assertFalse(ok_boot)
+                self.assertEqual(err_boot, "INVALID_CREDENTIALS")
+                # Custom password WITHOUT TOTP MUST be rejected!
+                ok_nototp, _, err_nototp = srv2.lan_auth.authenticate_login("NewCustomOwnerPass#2026!")
+                self.assertFalse(ok_nototp)
+                self.assertEqual(err_nototp, "MFA_TOTP_REQUIRED")
+                # Custom password + valid next-step TOTP succeeds
+                with unittest.mock.patch.object(srv2.lan_auth, "wall_clock", return_value=360.0):
+                    ok_valid, aal, _ = srv2.lan_auth.authenticate_login(
+                        "NewCustomOwnerPass#2026!",
+                        compute_totp_code(totp_secret, for_time=360),
+                    )
+                    self.assertTrue(ok_valid)
+                    self.assertEqual(aal, "aal2")
+                # Revoked token and persistent freeze state survive restart
+                self.assertTrue(srv2.revocation_store.is_revoked("revoked-jti-001"))
+                self.assertTrue(srv2.risk_controller.is_suspended())
+            finally:
+                srv2.server_close()
 
 
 if __name__ == "__main__":

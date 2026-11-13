@@ -204,8 +204,10 @@ class HubWebServer(ThreadingHTTPServer):
         self.socket_group = socket_group
         self._bound_unix_socket = False
         effective_state_dir = state_dir
-        if effective_state_dir is None and hasattr(installer, "hub_state_root"):
-            effective_state_dir = installer.hub_state_root
+        if effective_state_dir is None:
+            effective_state_dir = getattr(installer, "security_state_dir", None) or getattr(
+                installer, "hub_state_root", None
+            )
         self.state_dir = effective_state_dir
         key_material: str | bytes = (
             session_signing_key if session_signing_key is not None else admin_secret
