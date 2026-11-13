@@ -2388,8 +2388,13 @@ class CloudSyncBackendTest(unittest.TestCase):
                 backend_ali.mutate_task(task_id=t_ali_dl["id"], action="run_now")
                 self.assertTrue(ali_dl_mid_entered.wait(timeout=4.0))
                 deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline and not list(dl_ali_dir.glob(".*.part")):
+                while time.monotonic() < deadline and not any(
+                    p.is_file() and p.stat().st_size >= 65536 for p in dl_ali_dir.glob(".*.part")
+                ):
                     time.sleep(0.02)
+                self.assertTrue(
+                    any(p.is_file() and p.stat().st_size == 65536 for p in dl_ali_dir.glob(".*.part"))
+                )
                 backend_ali.mutate_task(task_id=t_ali_dl["id"], action="pause")
                 ali_dl_mid_release.set()
                 time.sleep(0.1)

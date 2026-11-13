@@ -593,10 +593,10 @@ def _stream_download_with_range_and_verify(
                         break
                     chunk_deadline = time.monotonic() + timeout_sec
                     pfh.write(chunk)
+                    pfh.flush()
                     cur_pos += len(chunk)
                     pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
                     if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
-                        pfh.flush()
                         return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
                 pfh.flush()
     except (SecurityBoundaryError, CloudProviderError):
