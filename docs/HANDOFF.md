@@ -1,8 +1,8 @@
 # 开发交接
 
-**当前优先事项（2026-11-09）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**、**Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘**、**M5b · 监控工作台切片（`adapters/devicemanager/ui/` HyperGlass 重写与共享图表/三语义进度条原语闭环）** 及 **M5c · 存储、容器、同步、下载与备份工作台切片（PR #29，分支 `feat/m5c-workbenches-frontend`）**。下一项具体工作为由后端专项智能体接手 M5c 后端契约落地与存量后端代码 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规量尺收口，随后进入 **M5d · 全端视觉走查、无障碍审计与性能压测**。
+**当前优先事项（2026-11-13）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**、**Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘**、**M5b · 监控工作台切片（PR #27）**、**M5c · 存储、容器、同步、下载与备份工作台前端切片（PR #29）** 以及 **M5c 第一方后端契约全量落地与存量后端零信任安全基线收口（分支 `feat/m5-backend-closure-and-security`）**。下一项具体工作为将 M5c 前端工作台 `live` 模式 API 调用与 7 款插件独立静态构建入口（`adapters/<id>/ui/`）合流打包，并推进 **M5d · 全端视觉走查、无障碍审计与性能压测**。
 
-更新日期：2026-11-09。
+更新日期：2026-11-13。
 
 ## 当前状态
 
@@ -384,4 +384,27 @@
     - 在上文 PC 桌面伴侣交接章节中明确：不仅 `OPTIONS` 预检需要返回 `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>` 与 `Vary: Origin`，所有来自白名单 `Origin` 的正式 `POST /api/select-folder` 响应（含 `2xx` 成功及 Token 校验失败的 `401/403` 错误响应）同样必须回显匹配的 `Access-Control-Allow-Origin` 与 `Vary: Origin`，确保浏览器允许前端读取 `res.status`（区分 `401/403` 配对码拒绝与网络不可达）及响应 JSON；非白名单 `Origin` 一律不返回 ACAO 头并直接拒绝。
   - **发布后单跳逐版本升级边界补充**：
     - 在兼容性与数据迁移边界约定中补充明确：正式发布后仅支持从紧邻的上一个 `release` / `pre-release` 逐版本升级，更新器与文档明确约束不允许跨多个已发布版本跳级升级。
+
+### M5c 第一方后端契约全量落地与存量后端零信任安全基线收口（2026-11-13）
+
+- **分支**：`feat/m5-backend-closure-and-security`
+- **改动行为**：
+  1. **零信任安全原语与存量后端加固（[`hub/security.py`](../hub/security.py)、[`docs/SECURITY_AUDIT_GAP_LIST.md`](SECURITY_AUDIT_GAP_LIST.md)）**：
+     - 交付描述符级常规文件校验读取（`O_NOFOLLOW` + `fstat` 核验 `S_ISREG`、`st_nlink == 1` 与 inode 一致性）、`O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync` 的 `0600` 原子持久化、机主外挂数据池沙箱 `DataPoolSandbox`（严格锚定 `/nas/pool0/<owner>` 与 `/MiShare/...`，拦截 `..`、符号链接逃逸及宿主机系统分区访问）、单调时钟滑动窗口登录限流 `LoginRateLimiter`、有界且 `0600` 落盘的 `BoundedRevocationStore`、只读零权重的分级加权风控 `GraduatedRiskController`（常规突发短时 `429` 自动冷却；仅跨源并发高危破坏叠加认证异常时落盘 `0600` `risk-freeze.json` 熔断写操作并保持只读遥测与后台安全状态机运行），以及遵循类 UAC 原则的 `LanAuthManager`（领域分离 HMAC 会话签名密钥 vs 200,000 轮 `PBKDF2-HMAC-SHA256` 口令 + 可选 RFC 6238 TOTP 动态码与防静默降级门禁）。
+     - 加固 [`hub/server.py`](../hub/server.py) 与 [`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py)：生产态伴随 TCP 监听启用 `health_only=True` 硬隔离（仅响应健康探针，其余管理与业务路由一律 `403 HEALTH_PORT_ISOLATED`），会话令牌绑定签发入口通道（`app_proxy` vs `lan_direct`），状态变更联合校验 `Sec-Fetch-Site` / `Origin` / `X-CSRF-Token` 与 JSON `allowed_keys` 白名单，脱敏 `500` 错误响应；移除 [`adapters/pcbackup/xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf) 中的通配 `Access-Control-Allow-Origin "*"`；扩展 [`hub/native_entry.py`](../hub/native_entry.py) `MANAGED_APP_BRIDGES` 覆盖全部 8 款受管插件的独立 Unix Socket 与独立会话头桥接，并在 [`hub/installer.py`](../hub/installer.py) 中同步部署 `hub/services/`。
+  2. **第一方 `115sync` 与 `aliyundrivesync` 云盘同步后端（[`hub/services/cloudsync_service.py`](../hub/services/cloudsync_service.py)、[`adapters/115sync/runtime/server.py`](../adapters/115sync/runtime/server.py)、[`adapters/aliyundrivesync/runtime/server.py`](../adapters/aliyundrivesync/runtime/server.py)）**：
+     - 实现 App ID 内存态官方设备授权流先验后存（验证失败或网络异常绝不覆盖原配置或原活跃会话；更换已生效 App ID 前自动暂停传输并保存断点，暂停失败则回滚终止）；按稳定 `(provider_id, account_id)` 命名空间严格隔离任务、断点、增量清单、日志与受管未完成分片，自动隔离无归属历史记录；实现两级退出登录（普通退出冻结调度、递进 `sessionEpoch` 围栏阻断旧作业回写、保存断点供同账号续传；清理退出汇总 `completedPaths`、仅清理归属当前账号的未完成分片与元数据、支持 `cleanup_incomplete` 部分失败保留账号绑定重试，完整保留已完成文件、共享目录与其他账号数据）及三态状态对账接口 `/api/auth/reconcile`。
+  3. **第一方 `pcbackup` NAS 增量引擎与 PC 本机环回伴随服务（[`hub/services/pcbackup_service.py`](../hub/services/pcbackup_service.py)、[`hub/services/pcbackup_companion.py`](../hub/services/pcbackup_companion.py)、[`adapters/pcbackup/runtime/server.py`](../adapters/pcbackup/runtime/server.py)）**：
+     - NAS 端显式禁止 `/api/select-folder`（返回 `403 NAS_SELECT_FOLDER_FORBIDDEN` 与 `deviceScope: "nas"`），实现增量清单比对（未变更自动跳过、PC 已删文件在 NAS 端重命名为 `.del` 墓碑标记）、分片断点续传及类别 B SHA-256 校验落盘确认（`confirming -> completed`）。
+     - PC 桌面环回伴随服务严格绑定 `127.0.0.1:19303`，校验 `Host` 防 DNS 重绑定与受信任 NAS `Origin` 白名单（禁用 `*`），完整落地 F2 `OPTIONS /api/select-folder` 免业务令牌预检（含 PNA `Access-Control-Allow-Private-Network: true` 与 `Access-Control-Allow-Headers`）及 F2a 正式 `POST` 在 `200 OK` 与 `401/403` 配对码拒绝响应上一致回显精确 `Access-Control-Allow-Origin` 与 `deviceScope: "local_pc"`。
+  4. **第一方 `dockerctl`、`webdav`、`qbittorrent` 与 `motrix` 零信任业务后端（[`hub/services/dockerctl_service.py`](../hub/services/dockerctl_service.py)、[`hub/services/webdav_service.py`](../hub/services/webdav_service.py)、[`hub/services/download_service.py`](../hub/services/download_service.py) 及各 `adapters/*/runtime/server.py`）**：
+     - `dockerctl`：全链路参数数组执行（`shell=False`），按容器名与实时容器 ID 双重拦截 `miot_central` 停止/删除（`PROTECTED_CONTAINER`），审计 Compose 编排拦截 `privileged: true`、宿主命名空间共享、高危 `cap_add` 与数据池外宿主机挂载，支持镜像拉取时间（`pulledAtMs`）持久化排序与结构化错误枚举（`PORT_CONFLICT`、`PULL_TIMEOUT`、`MOUNT_PERMISSION_DENIED` 等）。
+     - `webdav`：持久化 HTTPS（5006）与访客只读沙箱开关，独立 `0600` 凭据库零明文回显连接口令并阻断回环/云元数据 SSRF，通过环境变量向 `rclone` 传递混淆口令避免命令行泄露。
+     - `qbittorrent` / `motrix`：下载保存目录锚定 `DataPoolSandbox`，对 `magnet:`（含内嵌 `xs`/`as`/`ws`/`tr` 参数）及 `http(s)://` 实施回环/私有局域网/元数据地址 SSRF 拦截，支持类别 B 落盘文件核验确认、四态过滤与上下行限速持久化。
+- **运行的验证与结果**：
+  - 本地 Windows 11 / Python 3.14 后端与适配器全套单元测试（`test_security_baseline`、`test_cloudsync_backend`、`test_pcbackup_backend`、`test_dockerctl_webdav_backend`、`test_download_backend` 及全部存量 `test_hub_foundation`、`test_devicemanager_monitoring`、`test_dockerctl_adapter`、`test_pcbackup_adapter`、`test_motrix_adapter`、`test_market_plugins`、`test_m4_experience_and_delivery`）：全部通过。
+  - GitHub Actions Ubuntu CI 全量门禁（Markdown 相对链接检查、Node 22 前端构建新鲜度校验、`root`/`www-data` 真实进程身份降权 Unix Socket 隔离验证、全套 Python 单元与 8 插件离线目录构建/安装/恢复集成验证）：全部通过。
+- **尚未验证的真机与外部依赖条件**：
+  - 7 款新第一方后端尚未授权部署至 RP05 真机 systemd / Nginx 环境；`115sync` 与 `aliyundrivesync` 的真实开放平台账号扫码与外网令牌刷新仍待用户授权真实账号后验证（离线与未授权环境下绝不伪造授权成功）。
+- **下一项具体工作**：将 M5c 前端工作台 `live` 模式请求与新第一方后端接口联调合流，切换 7 款插件 `vite.config.mts` 与 `adapters/<id>/spec.json` 为独立本地静态闭包，并进入 **M5d · 全端视觉走查、无障碍审计与性能压测**。
 

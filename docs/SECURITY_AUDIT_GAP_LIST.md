@@ -22,7 +22,7 @@
 
 | 阶段 | 业务插件 | 核心安全控制与业务契约要点 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **Phase 2** | `115sync`<br>`aliyundrivesync` | App ID 内存态先验后存（核验失败不覆盖原配置）；任务与断点按 `(provider, account_id)` 命名空间严格隔离；两级退出登录支持 `wipeNasFiles: false \| true`，返回真实清理成功的 `completedPaths` 与三态部分失败结构化错误；同步目录强制锚定 `DataPoolSandbox`（`/nas/pool0/<owner>`）。 | Phase 2 实施 |
-| **Phase 3** | `pcbackup`（NAS 端 + PC 本地伴随服务） | NAS 端严禁暴露 `/api/select-folder` 或触碰宿主机路径，仅提供分片增量同步与类别 B `confirming -> completed` 完整性确认；PC 本地伴随服务固定回环绑定 `127.0.0.1:19303`，实现 `OPTIONS` 预检、PNA 响应头、`X-PCBackup-Companion-Token` 校验、`2xx` 与 `401/403` 精确回显已白名单 `Origin` 及 `deviceScope: "local_pc"`。 | Phase 3 实施 |
-| **Phase 4** | `dockerctl`<br>`webdav` | `dockerctl` 全链路参数数组调用（`shell=False`），硬拦截 `miot_central` 停止/删除（`PROTECTED_CONTAINER`），禁止 `--privileged`、宿主命名空间共享与数据池外宿主机挂载，返回结构化 `errorCode`（`PORT_CONFLICT` / `PULL_TIMEOUT` / `MOUNT_PERMISSION_DENIED`）；`webdav` 零明文回显连接凭据，挂载与同步目录经 `DataPoolSandbox` 强校验。 | Phase 4 实施 |
-| **Phase 5** | `qbittorrent`<br>`motrix` | 下载保存目录强制锚定 `DataPoolSandbox`；下载 URL 实施协议白名单（`magnet:` / `http:` / `https:`）与内网回环/元数据地址 SSRF 拦截；支持类别 B 落盘完整性确认（`serverConfirmedCompleted`）、四态过滤与上下行限速持久化。 | Phase 5 实施 |
+| **Phase 2** | `115sync`<br>`aliyundrivesync` | App ID 内存态先验后存（核验失败不覆盖原配置）；任务与断点按 `(provider, account_id)` 命名空间严格隔离；两级退出登录支持 `wipeLocalData: false \| true`，返回真实清理成功的 `completedPaths` 与三态部分失败结构化错误；同步目录强制锚定 `DataPoolSandbox`（`/nas/pool0/<owner>`）。 | Phase 2 已闭环 |
+| **Phase 3** | `pcbackup`（NAS 端 + PC 本地伴随服务） | NAS 端严禁暴露 `/api/select-folder` 或触碰宿主机路径，仅提供分片增量同步（未变更自动跳过、PC 删除标记 `.del`）与类别 B `confirming -> completed` 完整性确认；PC 本地伴随服务固定回环绑定 `127.0.0.1:19303`，实现 `OPTIONS` 预检、PNA 响应头、`X-PCBackup-Companion-Token` 校验、`2xx` 与 `401/403` 精确回显已白名单 `Origin` 及 `deviceScope: "local_pc"`。 | Phase 3 已闭环 |
+| **Phase 4** | `dockerctl`<br>`webdav` | `dockerctl` 全链路参数数组调用（`shell=False`），按容器名与 ID 双重拦截 `miot_central` 停止/删除（`PROTECTED_CONTAINER`），禁止 `privileged: true`、宿主命名空间共享与数据池外宿主机挂载，返回结构化 `errorCode`（`PORT_CONFLICT` / `PULL_TIMEOUT` / `MOUNT_PERMISSION_DENIED`）；`webdav` 零明文回显连接凭据、阻断内网/元数据 SSRF，挂载与同步目录经 `DataPoolSandbox` 强校验。 | Phase 4 已闭环 |
+| **Phase 5** | `qbittorrent`<br>`motrix` | 下载保存目录强制锚定 `DataPoolSandbox`；下载 URL 实施协议白名单（`magnet:` / `http:` / `https:`）与回环/内网私有网段/云元数据 SSRF 拦截；支持类别 B 落盘完整性确认（`serverConfirmedCompleted`）、四态过滤与上下行限速持久化。 | Phase 5 已闭环 |
