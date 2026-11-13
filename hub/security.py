@@ -1108,6 +1108,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
+        health_paths: tuple[str, ...] = ("/healthz",),
         default_dedicated_socket: str | Path | None = None,
         session_ttl_sec: int = 30 * 24 * 60 * 60,
     ) -> None:
@@ -1130,6 +1131,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.socket_group = socket_group
         self.require_account_header = require_account_header
         self.health_only = health_only
+        self.health_paths = health_paths
         self.default_dedicated_socket = default_dedicated_socket
         self.session_ttl_sec = session_ttl_sec
         self._bound_unix_socket = False
@@ -1587,7 +1589,9 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_raw = urlparse(self.path)
         base_prefix, sub_path, _ = self.parse_route()
-        if sub_path == "/healthz":
+        if sub_path == "/healthz" or (
+            self.zt_server.health_only and sub_path in self.zt_server.health_paths
+        ):
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "service": f"xiaomi-{self.zt_server.plugin_id}"},
@@ -1596,7 +1600,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if self.zt_server.health_only:
             self._send_json(
                 HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放健康检查路径"},
             )
             return
         if base_prefix and parsed_raw.path == base_prefix:
