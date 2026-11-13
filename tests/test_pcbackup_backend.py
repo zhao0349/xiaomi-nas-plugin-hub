@@ -1,0 +1,370 @@
+"""Verification for first-party pcbackup NAS incremental engine and PC loopback companion (F2/F2a)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from hub.services.pcbackup_companion import PcBackupCompanionServer
+from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+
+
+class PcBackupBackendTest(unittest.TestCase):
+    def test_nas_incremental_sync_chunk_resume_type_b_confirming_and_del_tombstones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            ui_dir = root / "ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            backend = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/pcbackup"
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.pc",
+                    },
+                )
+                with urllib.request.urlopen(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess_tok = html.split('name="sess" content="')[1].split('"')[0]
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-Pcbackup-Session": sess_tok,
+                    "X-CSRF-Token": csrf,
+                }
+
+                # 1. NAS MUST explicitly reject /api/select-folder (403, deviceScope="nas")
+                sel_req = urllib.request.Request(
+                    f"{base}/api/select-folder",
+                    data=b"{}",
+                    headers=headers,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_sel:
+                    urllib.request.urlopen(sel_req, timeout=5)
+                self.assertEqual(ctx_sel.exception.code, 403)
+                sel_err = json.loads(ctx_sel.exception.read().decode("utf-8"))
+                ctx_sel.exception.close()
+                self.assertEqual(sel_err["deviceScope"], "nas")
+
+                # 2. Create backup job (Windows PC source -> NAS /MiShare/WorkArchive)
+                create_req = urllib.request.Request(
+                    f"{base}/api/jobs",
+                    data=json.dumps(
+                        {
+                            "pcName": "Studio-Workstation",
+                            "sourcePath": r"D:\Workspace\StudioProjects",
+                            "nasTargetPath": "/MiShare/WorkArchive",
+                            "schedule": "6h",
+                        }
+                    ).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(create_req, timeout=5) as r_job:
+                    job = json.loads(r_job.read().decode("utf-8"))["job"]
+                job_id = job["id"]
+
+                # 3. Round 1 sync: upload 2 files in chunks, verify Type B `confirming` before commit
+                file_a_bytes = b"alpha-design-doc-v1-content" * 20
+                file_b_bytes = b"beta-old-draft-to-be-deleted"
+                manifest_r1 = [
+                    {
+                        "relPath": "docs/architecture.md",
+                        "size": len(file_a_bytes),
+                        "sha256": hashlib.sha256(file_a_bytes).hexdigest(),
+                    },
+                    {
+                        "relPath": "drafts/legacy.txt",
+                        "size": len(file_b_bytes),
+                        "sha256": hashlib.sha256(file_b_bytes).hexdigest(),
+                    },
+                ]
+                plan_r1_req = urllib.request.Request(
+                    f"{base}/api/jobs/plan",
+                    data=json.dumps({"jobId": job_id, "files": manifest_r1}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(plan_r1_req, timeout=5) as r_p1:
+                    plan_r1 = json.loads(r_p1.read().decode("utf-8"))
+                sess_r1 = plan_r1["sessionId"]
+                self.assertEqual(
+                    sorted(plan_r1["uploadPaths"]),
+                    ["docs/architecture.md", "drafts/legacy.txt"],
+                )
+
+                # Upload file A in 2 resumable chunks + file B in 1 chunk
+                mid = len(file_a_bytes) // 2
+                for rel, offset, chunk in (
+                    ("docs/architecture.md", 0, file_a_bytes[:mid]),
+                    ("docs/architecture.md", mid, file_a_bytes[mid:]),
+                    ("drafts/legacy.txt", 0, file_b_bytes),
+                ):
+                    c_req = urllib.request.Request(
+                        f"{base}/api/jobs/chunk",
+                        data=json.dumps(
+                            {
+                                "jobId": job_id,
+                                "sessionId": sess_r1,
+                                "relPath": rel,
+                                "offset": offset,
+                                "dataBase64": base64.b64encode(chunk).decode("ascii"),
+                            }
+                        ).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(c_req, timeout=5) as r_c:
+                        last_chunk_res = json.loads(r_c.read().decode("utf-8"))
+
+                # At 100% bytes uploaded BEFORE commit: Type B `status="confirming"`, `serverConfirmedCompleted=False`!
+                self.assertEqual(last_chunk_res["job"]["percent"], 100)
+                self.assertEqual(last_chunk_res["job"]["status"], "confirming")
+                self.assertFalse(last_chunk_res["job"]["serverConfirmedCompleted"])
+
+                # Commit Round 1 -> SHA-256 verified -> `status="completed"`, `serverConfirmedCompleted=True`
+                commit_r1_req = urllib.request.Request(
+                    f"{base}/api/jobs/commit",
+                    data=json.dumps({"jobId": job_id, "sessionId": sess_r1}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(commit_r1_req, timeout=5) as r_cm1:
+                    cm1 = json.loads(r_cm1.read().decode("utf-8"))
+                self.assertTrue(cm1["job"]["serverConfirmedCompleted"])
+                self.assertEqual(cm1["job"]["status"], "completed")
+
+                target_root = pool_mount / "u10001" / "MiShare" / "WorkArchive"
+                self.assertEqual((target_root / "docs" / "architecture.md").read_bytes(), file_a_bytes)
+                self.assertEqual((target_root / "drafts" / "legacy.txt").read_bytes(), file_b_bytes)
+
+                # 4. Round 2 incremental sync:
+                # - `docs/architecture.md` unchanged -> skipped automatically!
+                # - `notes/changelog.txt` added -> uploaded
+                # - `drafts/legacy.txt` omitted on PC -> renamed to `drafts/legacy.txt.del` on NAS!
+                file_c_bytes = b"incremental-added-note-v2"
+                manifest_r2 = [
+                    {
+                        "relPath": "docs/architecture.md",
+                        "size": len(file_a_bytes),
+                        "sha256": hashlib.sha256(file_a_bytes).hexdigest(),
+                    },
+                    {
+                        "relPath": "notes/changelog.txt",
+                        "size": len(file_c_bytes),
+                        "sha256": hashlib.sha256(file_c_bytes).hexdigest(),
+                    },
+                ]
+                plan_r2_req = urllib.request.Request(
+                    f"{base}/api/jobs/plan",
+                    data=json.dumps({"jobId": job_id, "files": manifest_r2}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(plan_r2_req, timeout=5) as r_p2:
+                    plan_r2 = json.loads(r_p2.read().decode("utf-8"))
+                self.assertEqual(plan_r2["unchangedPaths"], ["docs/architecture.md"])
+                self.assertEqual(plan_r2["uploadPaths"], ["notes/changelog.txt"])
+                self.assertEqual(plan_r2["deletedPaths"], ["drafts/legacy.txt"])
+
+                sess_r2 = plan_r2["sessionId"]
+                c2_req = urllib.request.Request(
+                    f"{base}/api/jobs/chunk",
+                    data=json.dumps(
+                        {
+                            "jobId": job_id,
+                            "sessionId": sess_r2,
+                            "relPath": "notes/changelog.txt",
+                            "offset": 0,
+                            "dataBase64": base64.b64encode(file_c_bytes).decode("ascii"),
+                        }
+                    ).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                urllib.request.urlopen(c2_req, timeout=5).close()
+                cm2_req = urllib.request.Request(
+                    f"{base}/api/jobs/commit",
+                    data=json.dumps({"jobId": job_id, "sessionId": sess_r2}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                urllib.request.urlopen(cm2_req, timeout=5).close()
+
+                self.assertFalse((target_root / "drafts" / "legacy.txt").exists())
+                self.assertEqual(
+                    (target_root / "drafts" / "legacy.txt.del").read_bytes(),
+                    file_b_bytes,
+                )
+                self.assertEqual((target_root / "notes" / "changelog.txt").read_bytes(), file_c_bytes)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_pc_companion_loopback_cors_pna_preflight_and_f2a_error_echo(self) -> None:
+        # 1. Non-loopback bind & wildcard '*' origin MUST fail closed at server construction
+        with self.assertRaises(ValueError):
+            PcBackupCompanionServer(
+                ("0.0.0.0", 0),
+                companion_token="pair-secret-2026",
+                allowed_origins={"https://192.168.31.100"},
+            )
+        with self.assertRaises(ValueError):
+            PcBackupCompanionServer(
+                ("127.0.0.1", 0),
+                companion_token="pair-secret-2026",
+                allowed_origins={"*"},
+            )
+
+        picked_folder: list[str | None] = [r"D:\Workspace\StudioProjects"]
+        comp = PcBackupCompanionServer(
+            ("127.0.0.1", 0),
+            companion_token="pair-secret-2026",
+            allowed_origins={"https://192.168.31.100", "https://minas.lan:8443"},
+            folder_picker=lambda: picked_folder[0],
+        )
+        port = comp.server_address[1]
+        t = threading.Thread(target=comp.serve_forever, daemon=True)
+        t.start()
+        try:
+            def raw_req(
+                method: str,
+                path: str,
+                headers: dict[str, str],
+            ) -> tuple[int, dict[str, str], bytes]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(method, path, headers=headers)
+                    resp = conn.getresponse()
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    data = resp.read()
+                    return resp.status, hdrs, data
+                finally:
+                    conn.close()
+
+            # 2. F2: OPTIONS preflight WITHOUT token succeeds for allowlisted Origin + PNA headers
+            st_opt, hdr_opt, _ = raw_req(
+                "OPTIONS",
+                "/api/select-folder",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "https://192.168.31.100",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "X-PCBackup-Companion-Token, Accept",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            self.assertEqual(st_opt, 204)
+            self.assertEqual(hdr_opt["access-control-allow-origin"], "https://192.168.31.100")
+            self.assertEqual(hdr_opt["access-control-allow-private-network"], "true")
+            self.assertIn("x-pcbackup-companion-token", hdr_opt["access-control-allow-headers"].lower())
+
+            # 3. Untrusted Origin or DNS-rebinding Host MUST get 403 WITHOUT Access-Control-Allow-Origin
+            st_evil, hdr_evil, _ = raw_req(
+                "POST",
+                "/api/select-folder",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "https://evil.attacker.example",
+                    "X-PCBackup-Companion-Token": "pair-secret-2026",
+                },
+            )
+            self.assertEqual(st_evil, 403)
+            self.assertNotIn("access-control-allow-origin", hdr_evil)
+
+            st_rebind, hdr_rebind, _ = raw_req(
+                "POST",
+                "/api/select-folder",
+                {
+                    "Host": "rebind.attacker.example:19303",
+                    "Origin": "https://192.168.31.100",
+                    "X-PCBackup-Companion-Token": "pair-secret-2026",
+                },
+            )
+            self.assertEqual(st_rebind, 403)
+            self.assertNotIn("access-control-allow-origin", hdr_rebind)
+
+            # 4. F2a: Allowlisted Origin with missing (401) or wrong (403) token MUST still echo ACAO + Vary!
+            st_401, hdr_401, body_401 = raw_req(
+                "POST",
+                "/api/select-folder",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "https://192.168.31.100",
+                },
+            )
+            self.assertEqual(st_401, 401)
+            self.assertEqual(hdr_401["access-control-allow-origin"], "https://192.168.31.100")
+            self.assertEqual(hdr_401["vary"], "Origin")
+            self.assertEqual(json.loads(body_401.decode("utf-8"))["deviceScope"], "local_pc")
+
+            st_403, hdr_403, body_403 = raw_req(
+                "POST",
+                "/api/select-folder",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "https://192.168.31.100",
+                    "X-PCBackup-Companion-Token": "wrong-token",
+                },
+            )
+            self.assertEqual(st_403, 403)
+            self.assertEqual(hdr_403["access-control-allow-origin"], "https://192.168.31.100")
+            self.assertEqual(json.loads(body_403.decode("utf-8"))["errorCode"], "INVALID_COMPANION_TOKEN")
+
+            # 5. Valid Origin + Host + X-PCBackup-Companion-Token -> 200 OK with deviceScope="local_pc"
+            st_200, hdr_200, body_200 = raw_req(
+                "POST",
+                "/api/select-folder",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "https://192.168.31.100",
+                    "X-PCBackup-Companion-Token": "pair-secret-2026",
+                },
+            )
+            self.assertEqual(st_200, 200)
+            self.assertEqual(hdr_200["access-control-allow-origin"], "https://192.168.31.100")
+            payload_200 = json.loads(body_200.decode("utf-8"))
+            self.assertEqual(
+                payload_200,
+                {
+                    "ok": True,
+                    "path": r"D:\Workspace\StudioProjects",
+                    "deviceScope": "local_pc",
+                },
+            )
+        finally:
+            comp.shutdown()
+            comp.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

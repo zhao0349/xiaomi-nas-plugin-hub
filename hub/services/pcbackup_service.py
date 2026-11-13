@@ -1,0 +1,776 @@
+"""First-party zero-trust NAS backend for PC Incremental Backup (`pcbackup`).
+
+Responsibilities (NAS side ONLY):
+- Strictly prohibits `/api/select-folder` on the NAS origin (preventing cross-device path footguns).
+- Anchors `nasTargetPath` inside the owner's external data pool via `DataPoolSandbox`.
+- Implements chunked resumable incremental upload:
+  - Manifest diffing: uploads only added/modified files, skips unchanged files automatically,
+    and renames PC-deleted files on the NAS target to `<filename>.del` tombstones without destructive loss.
+  - Type B completion confirmation: keeps `status="confirming"`, `serverConfirmedCompleted=False` at 100%
+    bytes until SHA-256 verification and atomic target replacement succeed on `POST /api/jobs/commit`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+
+from ..security import (
+    DataPoolSandbox,
+    SecurityBoundaryError,
+    ZeroTrustPluginHTTPServer,
+    ZeroTrustPluginRequestHandler,
+    atomic_write_private_bytes,
+    atomic_write_private_json,
+    ensure_private_dir,
+    read_private_json,
+    read_regular_file_bytes,
+)
+
+
+SCHEDULE_LABELS: dict[str, str] = {
+    "manual": "仅手动触发增量同步",
+    "1h": "每 1 小时增量同步",
+    "6h": "每 6 小时增量同步",
+    "24h": "每日凌晨增量同步",
+}
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def format_bytes_human(num_bytes: int) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def validate_backup_rel_path(raw_rel: str) -> str:
+    if not isinstance(raw_rel, str):
+        raise SecurityBoundaryError("INVALID_REL_PATH", "备份相对路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
+    cleaned = raw_rel.strip().replace("\\", "/")
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or cleaned.startswith("/")
+        or re.match(r"^[A-Za-z]:", cleaned)
+        or cleaned.endswith(".del")
+    ):
+        raise SecurityBoundaryError(
+            "INVALID_REL_PATH",
+            "备份文件相对路径格式非法或使用了受保护的 .del 后缀",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    posix = PurePosixPath(cleaned)
+    parts = posix.parts
+    if not parts or any(seg in ("", ".", "..") for seg in parts):
+        raise SecurityBoundaryError("REL_PATH_TRAVERSAL_DENIED", "备份文件相对路径禁止包含 ..")
+    return "/".join(parts)
+
+
+class PcBackupBackend:
+    """Zero-trust incremental backup engine running on the Xiaomi NAS."""
+
+    MAX_CHUNK_BYTES = 8 * 1024 * 1024
+
+    def __init__(
+        self,
+        *,
+        state_dir: Path,
+        pool_mount: Path,
+        owner_id: str = "u10001",
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.state_dir = ensure_private_dir(state_dir, mode=0o700)
+        self.staging_root = ensure_private_dir(self.state_dir / "staging", mode=0o700)
+        self.state_file = self.state_dir / "pcbackup-jobs.json"
+        self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
+        self.wall_clock = wall_clock
+        self._lock = threading.RLock()
+        self._state = self._load_state()
+
+    def _load_state(self) -> dict[str, Any]:
+        loaded = read_private_json(self.state_file, default=None)
+        if isinstance(loaded, dict) and isinstance(loaded.get("jobs"), list):
+            return loaded
+        return {"jobs": [], "sessions": {}}
+
+    def _persist_locked(self) -> None:
+        atomic_write_private_json(self.state_file, self._state, mode=0o600)
+
+    @staticmethod
+    def _public_job_view(job: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": job["id"],
+            "pcName": job["pcName"],
+            "sourcePath": job["sourcePath"],
+            "nasTargetPath": job["nasTargetPath"],
+            "schedule": job.get("schedule", "6h"),
+            "scheduleLabel": job["scheduleLabel"],
+            "addedFiles": int(job.get("addedFiles", 0)),
+            "modifiedFiles": int(job.get("modifiedFiles", 0)),
+            "unchangedFiles": int(job.get("unchangedFiles", 0)),
+            "deletedMarkedFiles": int(job.get("deletedMarkedFiles", 0)),
+            "transferredBytesText": job.get("transferredBytesText", "0 B / 0 B"),
+            "percent": int(job.get("percent", 0)),
+            "serverConfirmedCompleted": bool(job.get("serverConfirmedCompleted", False)),
+            "status": job.get("status", "queued"),
+            "lastSyncAt": job.get("lastSyncAt", "等待首次增量扫描"),
+        }
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._public_job_view(j) for j in self._state["jobs"]]
+
+    def create_job(
+        self,
+        *,
+        pc_name: str,
+        source_path: str,
+        nas_target_path: str,
+        schedule: str = "6h",
+    ) -> dict[str, Any]:
+        cleaned_pc = (pc_name or "PC-Client").strip()[:80] or "PC-Client"
+        cleaned_src = (source_path or "").strip()
+        if not cleaned_src or len(cleaned_src) > 512 or any(ord(c) < 32 for c in cleaned_src):
+            raise SecurityBoundaryError(
+                "INVALID_SOURCE_PATH",
+                "PC 源目录路径不能为空或包含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if schedule not in SCHEDULE_LABELS:
+            raise SecurityBoundaryError(
+                "INVALID_SCHEDULE",
+                "无效的备份调度周期",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        norm_nas_target, host_target = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+        host_target.mkdir(parents=True, exist_ok=True)
+
+        with self._lock:
+            job_id = f"pc-job-{secrets.token_hex(6)}"
+            job = {
+                "id": job_id,
+                "pcName": cleaned_pc,
+                "sourcePath": cleaned_src,
+                "nasTargetPath": norm_nas_target,
+                "schedule": schedule,
+                "scheduleLabel": SCHEDULE_LABELS[schedule],
+                "addedFiles": 0,
+                "modifiedFiles": 0,
+                "unchangedFiles": 0,
+                "deletedMarkedFiles": 0,
+                "transferredBytesText": "0 B / 0 B",
+                "percent": 0,
+                "serverConfirmedCompleted": False,
+                "status": "queued",
+                "lastSyncAt": "已创建任务 · 等待桌面端提交增量清单",
+                "committedManifest": {},
+            }
+            self._state["jobs"].insert(0, job)
+            self._persist_locked()
+            return self._public_job_view(job)
+
+    def _find_job_locked(self, job_id: str) -> dict[str, Any]:
+        job = next((j for j in self._state["jobs"] if j["id"] == job_id), None)
+        if job is None:
+            raise SecurityBoundaryError(
+                "JOB_NOT_FOUND",
+                "找不到指定的 PC 备份任务",
+                int(HTTPStatus.NOT_FOUND),
+            )
+        return job
+
+    def plan_incremental_sync(self, *, job_id: str, files: list[dict[str, Any]]) -> dict[str, Any]:
+        if not isinstance(files, list) or len(files) > 10000:
+            raise SecurityBoundaryError(
+                "INVALID_MANIFEST",
+                "文件增量清单格式无效或单批条目超出上限",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        normalized_manifest: dict[str, dict[str, Any]] = {}
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise SecurityBoundaryError("INVALID_MANIFEST_ENTRY", "清单条目必须为对象", int(HTTPStatus.BAD_REQUEST))
+            rel = validate_backup_rel_path(str(entry.get("relPath", "")))
+            size = entry.get("size")
+            sha256_hex = str(entry.get("sha256", "")).strip().lower()
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0 or not SHA256_HEX_RE.fullmatch(sha256_hex):
+                raise SecurityBoundaryError(
+                    "INVALID_MANIFEST_ENTRY",
+                    "清单条目必须提供非负整数 size 与 64 位十六进制 sha256",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            normalized_manifest[rel] = {"size": size, "sha256": sha256_hex}
+
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            committed: dict[str, dict[str, Any]] = dict(job.get("committedManifest") or {})
+
+            added_paths: list[str] = []
+            modified_paths: list[str] = []
+            unchanged_paths: list[str] = []
+            for rel, meta in sorted(normalized_manifest.items()):
+                prev = committed.get(rel)
+                if prev is None:
+                    added_paths.append(rel)
+                elif prev.get("sha256") == meta["sha256"] and int(prev.get("size", -1)) == meta["size"]:
+                    unchanged_paths.append(rel)
+                else:
+                    modified_paths.append(rel)
+
+            deleted_paths = sorted(rel for rel in committed if rel not in normalized_manifest)
+            upload_paths = added_paths + modified_paths
+            total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
+
+            session_id = f"sync-{secrets.token_hex(8)}"
+            session_dir = ensure_private_dir(self.staging_root / session_id, mode=0o700)
+            self._state.setdefault("sessions", {})[session_id] = {
+                "sessionId": session_id,
+                "jobId": job_id,
+                "stagingDir": str(session_dir),
+                "targetManifest": normalized_manifest,
+                "uploadPaths": upload_paths,
+                "deletedPaths": deleted_paths,
+                "uploadedOffsets": {p: 0 for p in upload_paths},
+                "totalBytes": total_upload_bytes,
+                "createdAt": int(self.wall_clock()),
+            }
+
+            job["addedFiles"] = len(added_paths)
+            job["modifiedFiles"] = len(modified_paths)
+            job["unchangedFiles"] = len(unchanged_paths)
+            job["deletedMarkedFiles"] = len(deleted_paths)
+            job["serverConfirmedCompleted"] = False
+            if total_upload_bytes == 0:
+                job["percent"] = 100
+                job["status"] = "confirming"
+                job["transferredBytesText"] = "0 B / 0 B"
+                job["lastSyncAt"] = "增量比对完成（无新增字节）· 等待提交确认"
+            else:
+                job["percent"] = 0
+                job["status"] = "transferring"
+                job["transferredBytesText"] = f"0 B / {format_bytes_human(total_upload_bytes)}"
+                job["lastSyncAt"] = "正在传输增量分块 (0%)…"
+            self._persist_locked()
+
+            return {
+                "ok": True,
+                "sessionId": session_id,
+                "uploadPaths": upload_paths,
+                "unchangedPaths": unchanged_paths,
+                "deletedPaths": deleted_paths,
+                "totalUploadBytes": total_upload_bytes,
+                "job": self._public_job_view(job),
+            }
+
+    def upload_chunk(
+        self,
+        *,
+        job_id: str,
+        session_id: str,
+        rel_path: str,
+        offset: int,
+        chunk_bytes: bytes,
+    ) -> dict[str, Any]:
+        norm_rel = validate_backup_rel_path(rel_path)
+        if len(chunk_bytes) > self.MAX_CHUNK_BYTES:
+            raise SecurityBoundaryError(
+                "CHUNK_TOO_LARGE",
+                "单片上传体积超出上限",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+        with self._lock:
+            sess = (self._state.get("sessions") or {}).get(session_id)
+            if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                raise SecurityBoundaryError(
+                    "SESSION_NOT_FOUND",
+                    "未找到对应的增量备份传输会话",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            job = self._find_job_locked(job_id)
+            if norm_rel not in sess["uploadedOffsets"]:
+                raise SecurityBoundaryError(
+                    "UNPLANNED_FILE",
+                    "禁止上传不在本次增量计划中的文件",
+                    int(HTTPStatus.FORBIDDEN),
+                )
+            expected_meta = sess["targetManifest"][norm_rel]
+            current_offset = int(sess["uploadedOffsets"][norm_rel])
+            if offset != current_offset:
+                raise SecurityBoundaryError(
+                    "OFFSET_MISMATCH",
+                    f"断点偏移量不匹配，服务端当前偏移量为 {current_offset}",
+                    int(HTTPStatus.CONFLICT),
+                )
+            new_offset = current_offset + len(chunk_bytes)
+            if new_offset > int(expected_meta["size"]):
+                raise SecurityBoundaryError(
+                    "FILE_SIZE_OVERFLOW",
+                    "分片累计字节数超出清单声明大小",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+
+            staging_dir = ensure_private_dir(Path(sess["stagingDir"]), mode=0o700)
+            part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
+            part_file = staging_dir / f"{part_key}.part"
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            if hasattr(os, "O_BINARY"):
+                flags |= getattr(os, "O_BINARY")
+            fd = os.open(part_file, flags, 0o600)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise SecurityBoundaryError("NON_REGULAR_STAGING_FILE", "分片暂存目标不是常规文件")
+                os.lseek(fd, current_offset, os.SEEK_SET)
+                written = 0
+                while written < len(chunk_bytes):
+                    n = os.write(fd, chunk_bytes[written:])
+                    if n <= 0:
+                        raise OSError("short chunk write")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+            sess["uploadedOffsets"][norm_rel] = new_offset
+            transferred = sum(int(v) for v in sess["uploadedOffsets"].values())
+            total = int(sess["totalBytes"])
+            pct = 100 if total == 0 else min(100, int((transferred * 100) // total))
+            job["percent"] = pct
+            job["serverConfirmedCompleted"] = False
+            job["transferredBytesText"] = f"{format_bytes_human(transferred)} / {format_bytes_human(total)}"
+            if transferred >= total:
+                # Type B semantic: 100% uploaded stays `confirming` until commit verifies SHA-256 & replaces!
+                job["status"] = "confirming"
+                job["lastSyncAt"] = "分块上传已完成 · 等待服务端完整性校验与落盘确认"
+            else:
+                job["status"] = "transferring"
+                job["lastSyncAt"] = f"正在传输增量分块 ({pct}%)…"
+            self._persist_locked()
+            return {
+                "ok": True,
+                "relPath": norm_rel,
+                "nextOffset": new_offset,
+                "job": self._public_job_view(job),
+            }
+
+    @staticmethod
+    def _verify_safe_subpath(root_dir: Path, rel_posix: str) -> Path:
+        parts = PurePosixPath(rel_posix).parts
+        curr = root_dir
+        for seg in parts[:-1]:
+            curr = curr / seg
+            if curr.exists() or curr.is_symlink():
+                lst = os.lstat(curr)
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+            else:
+                curr.mkdir(parents=True, exist_ok=True)
+        leaf = curr / parts[-1]
+        if leaf.exists() or leaf.is_symlink():
+            lst_leaf = os.lstat(leaf)
+            if stat.S_ISLNK(lst_leaf.st_mode) or stat.S_ISDIR(lst_leaf.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接或目录")
+        resolved_parent = curr.resolve()
+        resolved_parent.relative_to(root_dir.resolve())
+        return leaf
+
+    def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            sess = (self._state.get("sessions") or {}).get(session_id)
+            if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                raise SecurityBoundaryError(
+                    "SESSION_NOT_FOUND",
+                    "未找到待提交的增量备份会话",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            job = self._find_job_locked(job_id)
+            _, host_target_root = self.sandbox.normalize_logical_and_host_path(job["nasTargetPath"])
+            host_target_root.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(sess["stagingDir"])
+
+            # 1. Verify completeness & SHA-256 of every uploaded file before mutating NAS target
+            staged_files: list[tuple[str, bytes]] = []
+            for rel in sess["uploadPaths"]:
+                expected = sess["targetManifest"][rel]
+                expected_size = int(expected["size"])
+                if int(sess["uploadedOffsets"].get(rel, -1)) != expected_size:
+                    raise SecurityBoundaryError(
+                        "INCOMPLETE_UPLOAD",
+                        f"文件 {rel} 尚未传输完毕，无法确认完成",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                if expected_size == 0:
+                    data = b""
+                else:
+                    part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
+                    part_file = staging_dir / f"{part_key}.part"
+                    data = read_regular_file_bytes(part_file, max_bytes=max(1, expected_size))
+                actual_sha = hashlib.sha256(data).hexdigest()
+                if actual_sha != expected["sha256"]:
+                    raise SecurityBoundaryError(
+                        "CHECKSUM_MISMATCH",
+                        f"文件 {rel} 的 SHA-256 完整性校验未通过",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                staged_files.append((rel, data))
+
+            # 2. Atomically write verified added/modified files into the NAS target directory
+            for rel, data in staged_files:
+                dest_file = self._verify_safe_subpath(host_target_root, rel)
+                atomic_write_private_bytes(dest_file, data, mode=0o644)
+                # If a previous `.del` tombstone existed for a re-added file, remove the stale tombstone
+                stale_del = dest_file.with_name(dest_file.name + ".del")
+                if stale_del.is_file() and not stale_del.is_symlink():
+                    stale_del.unlink(missing_ok=True)
+
+            # 3. Mark PC-deleted files on NAS as `<filename>.del` tombstones (never destructively deleting!)
+            for del_rel in sess["deletedPaths"]:
+                existing_file = self._verify_safe_subpath(host_target_root, del_rel)
+                if existing_file.is_file() and not existing_file.is_symlink():
+                    del_target = existing_file.with_name(existing_file.name + ".del")
+                    os.replace(existing_file, del_target)
+
+            # 4. Clean staging parts and finalize Type B `serverConfirmedCompleted = True`
+            if staging_dir.is_dir() and not staging_dir.is_symlink():
+                for child in staging_dir.iterdir():
+                    child.unlink(missing_ok=True)
+                try:
+                    staging_dir.rmdir()
+                except OSError:
+                    pass
+            self._state["sessions"].pop(session_id, None)
+
+            total = int(sess["totalBytes"])
+            job["committedManifest"] = sess["targetManifest"]
+            job["percent"] = 100
+            job["serverConfirmedCompleted"] = True
+            job["status"] = "completed"
+            job["transferredBytesText"] = f"{format_bytes_human(total)} / {format_bytes_human(total)}"
+            job["lastSyncAt"] = "刚刚完成 · 增量落盘与 SHA-256 校验通过"
+            self._persist_locked()
+            return {"ok": True, "job": self._public_job_view(job)}
+
+    def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:
+        if action not in ("pause", "resume", "delete"):
+            raise SecurityBoundaryError("INVALID_ACTION", "不支持的任务操作", int(HTTPStatus.BAD_REQUEST))
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            if action == "delete":
+                self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
+                self._persist_locked()
+                return {"ok": True, "deletedJobId": job_id}
+            if action == "pause":
+                job["status"] = "paused"
+                job["lastSyncAt"] = "已暂停 · 保留分片断点"
+            else:
+                if not job.get("serverConfirmedCompleted"):
+                    job["status"] = "transferring"
+                    job["lastSyncAt"] = f"已恢复增量传输 ({job.get('percent', 0)}%)…"
+            self._persist_locked()
+            return {"ok": True, "job": self._public_job_view(job)}
+
+
+class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
+    """Zero-trust HTTP/Unix-socket server for NAS-side pcbackup."""
+
+    def __init__(
+        self,
+        address: tuple[str, int] | str | Path,
+        *,
+        backend: PcBackupBackend,
+        ui_dir: Path | None = None,
+        user_id: str = "u10001",
+        admin_users: set[str] | None = None,
+        dev: bool = False,
+        trusted_proxy: bool | None = None,
+        proxy_token: str | None = None,
+        socket_group: str | int | None = None,
+        require_account_header: bool = False,
+        health_only: bool = False,
+        default_dedicated_socket: str | Path | None = "/run/xiaomi-pcbackup/http.sock",
+    ) -> None:
+        self.backend = backend
+        super().__init__(
+            address,
+            PcBackupRequestHandler,
+            plugin_id="pcbackup",
+            ui_key="pcbackup",
+            cookie_name="xiaomi_pcbackup_session",
+            session_header_name="X-Pcbackup-Session",
+            state_dir=backend.state_dir,
+            ui_dir=ui_dir,
+            user_id=user_id,
+            admin_users=admin_users,
+            dev=dev,
+            trusted_proxy=trusted_proxy,
+            proxy_token=proxy_token,
+            socket_group=socket_group,
+            require_account_header=require_account_header,
+            health_only=health_only,
+            health_paths=("/healthz", "/api/health"),
+            default_dedicated_socket=default_dedicated_socket,
+        )
+
+
+class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
+    max_json_body_bytes = 12 * 1024 * 1024
+
+    @property
+    def pb_server(self) -> PcBackupHTTPServer:
+        return self.server  # type: ignore[return-value]
+
+    def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+        if sub_path == "/api/health":
+            self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-pcbackup"})
+            return
+        if sub_path == "/api/select-folder":
+            # Explicitly forbidden on NAS side (docs/HANDOFF.md line 342)
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "deviceScope": "nas",
+                    "errorCode": "NAS_SELECT_FOLDER_FORBIDDEN",
+                    "error": "NAS 服务端禁止提供本机源目录选择接口，请连接本机 127.0.0.1:19303 桌面伴侣桥接",
+                },
+            )
+            return
+        if sub_path in ("/api/status", "/api/jobs"):
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "jobs": self.pb_server.backend.list_jobs(),
+                    "directories": self.pb_server.backend.sandbox.list_directories("/MiShare"),
+                },
+            )
+            return
+        if sub_path == "/api/directories":
+            if not self._require_auth(mutate=False):
+                return
+            params = urllib.parse.parse_qs(query)
+            parent = params.get("parent", ["/MiShare"])[0]
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "directories": self.pb_server.backend.sandbox.list_directories(parent)},
+            )
+            return
+        super().handle_api_get(base_prefix, sub_path, query)
+
+    def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+        if sub_path == "/api/select-folder":
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "deviceScope": "nas",
+                    "errorCode": "NAS_SELECT_FOLDER_FORBIDDEN",
+                    "error": "NAS 服务端禁止实现或代理 /api/select-folder",
+                },
+            )
+            return
+        if sub_path == "/api/directories/mkdir":
+            if not self._require_auth(mutate=True, risk_weight=2):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"parentPath", "name"})
+            created = self.pb_server.backend.sandbox.create_subdirectory(
+                str(body.get("parentPath", "/MiShare")),
+                str(body.get("name", "")),
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "path": created,
+                    "directories": self.pb_server.backend.sandbox.list_directories(
+                        str(body.get("parentPath", "/MiShare"))
+                    ),
+                },
+            )
+            return
+        if sub_path == "/api/jobs":
+            if not self._require_auth(mutate=True, risk_weight=2):
+                return
+            body = self._read_json_object(
+                max_bytes=8192,
+                allowed_keys={"pcName", "sourcePath", "nasTargetPath", "schedule"},
+            )
+            job = self.pb_server.backend.create_job(
+                pc_name=str(body.get("pcName", "PC-Client")),
+                source_path=str(body.get("sourcePath", "")),
+                nas_target_path=str(body.get("nasTargetPath", "")),
+                schedule=str(body.get("schedule", "6h")),
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
+            return
+        if sub_path == "/api/jobs/plan":
+            if not self._require_auth(mutate=True, risk_weight=2):
+                return
+            body = self._read_json_object(max_bytes=4 * 1024 * 1024, allowed_keys={"jobId", "files"})
+            files = body.get("files")
+            if not isinstance(files, list):
+                raise SecurityBoundaryError("INVALID_MANIFEST", "files 字段必须为数组", int(HTTPStatus.BAD_REQUEST))
+            res = self.pb_server.backend.plan_incremental_sync(
+                job_id=str(body.get("jobId", "")),
+                files=files,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/chunk":
+            if not self._require_auth(mutate=True, risk_weight=1):
+                return
+            body = self._read_json_object(
+                allowed_keys={"jobId", "sessionId", "relPath", "offset", "dataBase64"}
+            )
+            offset = body.get("offset")
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                raise SecurityBoundaryError("INVALID_OFFSET", "offset 必须为非负整数", int(HTTPStatus.BAD_REQUEST))
+            try:
+                raw_chunk = base64.b64decode(str(body.get("dataBase64", "")), validate=True)
+            except Exception as exc:
+                raise SecurityBoundaryError(
+                    "INVALID_BASE64",
+                    "dataBase64 不是有效的 Base64 编码",
+                    int(HTTPStatus.BAD_REQUEST),
+                ) from exc
+            res = self.pb_server.backend.upload_chunk(
+                job_id=str(body.get("jobId", "")),
+                session_id=str(body.get("sessionId", "")),
+                rel_path=str(body.get("relPath", "")),
+                offset=offset,
+                chunk_bytes=raw_chunk,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/commit":
+            if not self._require_auth(mutate=True, risk_weight=2):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "sessionId"})
+            res = self.pb_server.backend.commit_incremental_sync(
+                job_id=str(body.get("jobId", "")),
+                session_id=str(body.get("sessionId", "")),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/action":
+            if not self._require_auth(mutate=True, risk_weight=3):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "action"})
+            res = self.pb_server.backend.mutate_job(
+                job_id=str(body.get("jobId", "")),
+                action=str(body.get("action", "")),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        super().handle_api_post(base_prefix, sub_path)
+
+
+def run_pcbackup_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party PC Backup Service")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "9303")))
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-pcbackup/http.sock"))
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "www-data"))
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(os.environ.get("PCBACKUP_DATA", "/data/backup/plugins/pcbackup/state")),
+    )
+    parser.add_argument(
+        "--ui-dir",
+        type=Path,
+        default=Path(os.environ.get("STATIC_DIR", "/data/plugin/pcbackup/current/ui")),
+    )
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")))
+    parser.add_argument("--user-id", default=os.environ.get("PLUG_USER", os.environ.get("NAS_USER_ID", "u10001")))
+    parser.add_argument("--native-access-file", type=Path, default=os.environ.get("NATIVE_ACCESS_FILE"))
+    parser.add_argument("--dev", action="store_true")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+
+    admin_users = None
+    if args.native_access_file:
+        access = json.loads(read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
+        if access.get("user_id") != args.user_id or not access.get("allowed_users"):
+            raise SystemExit("Native access configuration does not match service owner")
+        admin_users = set(access["allowed_users"])
+
+    backend = PcBackupBackend(
+        state_dir=args.state_dir,
+        pool_mount=args.pool_mount,
+        owner_id=args.user_id,
+    )
+
+    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+        unix_srv = PcBackupHTTPServer(
+            args.unix_socket,
+            backend=backend,
+            ui_dir=args.ui_dir,
+            user_id=args.user_id,
+            admin_users=admin_users,
+            dev=False,
+            trusted_proxy=True,
+            socket_group=args.socket_group,
+            require_account_header=bool(args.native_access_file),
+        )
+        health_srv = PcBackupHTTPServer(
+            (args.host, args.port),
+            backend=backend,
+            ui_dir=args.ui_dir,
+            user_id=args.user_id,
+            dev=False,
+            trusted_proxy=False,
+            health_only=True,
+        )
+        t = threading.Thread(target=health_srv.serve_forever, name="pcbackup-health", daemon=True)
+        t.start()
+        try:
+            unix_srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            unix_srv.server_close()
+            health_srv.shutdown()
+            health_srv.server_close()
+        return 0
+
+    srv = PcBackupHTTPServer(
+        (args.host, args.port),
+        backend=backend,
+        ui_dir=args.ui_dir,
+        user_id=args.user_id,
+        admin_users=admin_users,
+        dev=args.dev,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0

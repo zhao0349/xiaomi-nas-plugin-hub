@@ -1,0 +1,348 @@
+"""PC Desktop Loopback Companion Service (`127.0.0.1:19303`) for `pcbackup`.
+
+Implements the exact cross-origin loopback bridge security contract from docs/HANDOFF.md
+(F2 & F2a) and docs/SECURITY_ARCHITECTURE.md Dimension 8 §3:
+- Binds strictly to IPv4 loopback (`127.0.0.1`, default port `19303`), refusing non-loopback binds.
+- Enforces `Host: 127.0.0.1:<port>` anti-DNS-rebinding validation.
+- Validates `Origin` against an explicit trusted NAS origin allowlist (never `*`).
+- Handles `OPTIONS /api/select-folder` preflight WITHOUT requiring `X-PCBackup-Companion-Token`,
+  returning exact `Access-Control-Allow-Origin`, `Vary`, `Access-Control-Allow-Methods: POST, OPTIONS`,
+  `Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`, and
+  `Access-Control-Allow-Private-Network: true` for Chromium Private Network Access (PNA).
+- Handles `POST /api/select-folder` by verifying `Origin` allowlist, `Host`, and
+  `X-PCBackup-Companion-Token` (constant-time comparison + rate limiter). Echoes exact
+  `Access-Control-Allow-Origin` and `Vary: Origin` on BOTH `200 OK` AND `401/403` responses when
+  `Origin` is allowlisted so browser `fetch()` can inspect status codes and JSON error payloads;
+  omits CORS headers completely for untrusted origins.
+- Explicitly sets `deviceScope: "local_pc"` and never fabricates paths when canceled or unavailable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import secrets
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from ..security import LoginRateLimiter
+
+
+COMPANION_DEFAULT_HOST = "127.0.0.1"
+COMPANION_DEFAULT_PORT = 19303
+COMPANION_TOKEN_HEADER = "X-PCBackup-Companion-Token"
+
+
+def normalize_origin(origin: str) -> str | None:
+    trimmed = (origin or "").strip().rstrip("/")
+    if not trimmed:
+        return None
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path not in ("", "/"):
+        return None
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _default_native_folder_picker() -> str | None:
+    """Invoke the local PC OS folder picker via standard-library tkinter when run interactively."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askdirectory(mustexist=True, title="选择这台电脑上要备份的源目录")
+        root.destroy()
+        cleaned = (selected or "").strip()
+        return cleaned if cleaned else None
+    except Exception:
+        return None
+
+
+class PcBackupCompanionServer(ThreadingHTTPServer):
+    """Loopback-only HTTP bridge running on the user's PC (`127.0.0.1:19303`)."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        address: tuple[str, int] = (COMPANION_DEFAULT_HOST, COMPANION_DEFAULT_PORT),
+        *,
+        companion_token: str,
+        allowed_origins: set[str] | list[str],
+        folder_picker: Callable[[], str | None] = _default_native_folder_picker,
+    ) -> None:
+        host, port = address
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(f"Companion server must bind to an explicit IPv4 loopback address, got {host!r}") from exc
+        if not isinstance(ip_obj, ipaddress.IPv4Address) or str(ip_obj) != "127.0.0.1":
+            raise ValueError(f"Companion server strictly requires 127.0.0.1 loopback bind, got {host!r}")
+
+        cleaned_token = (companion_token or "").strip()
+        if len(cleaned_token) < 8:
+            raise ValueError("companion_token must be at least 8 characters long")
+
+        norm_origins: set[str] = set()
+        for raw_origin in allowed_origins:
+            if raw_origin == "*":
+                raise ValueError("Wildcard '*' is strictly prohibited in allowed_origins")
+            norm = normalize_origin(raw_origin)
+            if not norm:
+                raise ValueError(f"Invalid allowed origin entry: {raw_origin!r}")
+            norm_origins.add(norm)
+        if not norm_origins:
+            raise ValueError("allowed_origins must contain at least one trusted NAS origin")
+
+        self.companion_token = cleaned_token
+        self.allowed_origins = norm_origins
+        self.folder_picker = folder_picker
+        self.token_limiter = LoginRateLimiter(max_failures=6, window_sec=60.0, cooldown_sec=30.0)
+        super().__init__((host, port), PcBackupCompanionRequestHandler)
+
+    @property
+    def expected_host_header(self) -> str:
+        return f"127.0.0.1:{self.server_address[1]}"
+
+
+class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
+    server_version = "XiaomiPCBackupCompanion/1.0"
+
+    @property
+    def comp_server(self) -> PcBackupCompanionServer:
+        return self.server  # type: ignore[return-value]
+
+    def log_message(self, format_str: str, *args: Any) -> None:
+        return
+
+    def _is_valid_loopback_host(self) -> bool:
+        host_hdr = self.headers.get("Host", "").strip().lower()
+        return host_hdr == self.comp_server.expected_host_header
+
+    def _match_trusted_origin(self) -> str | None:
+        raw_origin = self.headers.get("Origin", "").strip()
+        norm = normalize_origin(raw_origin)
+        if norm and norm in self.comp_server.allowed_origins:
+            return raw_origin.rstrip("/")
+        return None
+
+    def _drain_small_body(self, max_bytes: int = 2048) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if 0 < length <= max_bytes:
+                self.rfile.read(length)
+        except Exception:
+            pass
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        matched_origin: str | None = None,
+    ) -> None:
+        body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if matched_origin:
+            # F2a: Echo exact allowlisted Origin on BOTH 2xx and 401/403 responses!
+            self.send_header("Access-Control-Allow-Origin", matched_origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_OPTIONS(self) -> None:
+        req_path = urlparse(self.path).path
+        if req_path != "/api/select-folder" or not self._is_valid_loopback_host():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "FORBIDDEN", "deviceScope": "local_pc"},
+            )
+            return
+        matched_origin = self._match_trusted_origin()
+        if not matched_origin:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "ORIGIN_NOT_ALLOWLISTED", "deviceScope": "local_pc"},
+            )
+            return
+
+        # F2: Preflight does NOT require X-PCBackup-Companion-Token; returns exact CORS + PNA headers.
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", matched_origin)
+        self.send_header(
+            "Vary",
+            "Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+        )
+        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "X-PCBackup-Companion-Token, Accept, Content-Type",
+        )
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        req_path = urlparse(self.path).path
+        if req_path == "/healthz" and self._is_valid_loopback_host():
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "service": "xiaomi-pcbackup-companion", "deviceScope": "local_pc"},
+            )
+            return
+        self._send_json(
+            HTTPStatus.FORBIDDEN,
+            {"ok": False, "errorCode": "METHOD_OR_ROUTE_FORBIDDEN", "deviceScope": "local_pc"},
+        )
+
+    def do_POST(self) -> None:
+        req_path = urlparse(self.path).path
+        self._drain_small_body()
+        if not self._is_valid_loopback_host():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "INVALID_HOST_HEADER", "deviceScope": "local_pc"},
+            )
+            return
+
+        matched_origin = self._match_trusted_origin()
+        if not matched_origin:
+            # Non-allowlisted Origin: reject directly WITHOUT Access-Control-Allow-Origin!
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "ORIGIN_NOT_ALLOWLISTED", "deviceScope": "local_pc"},
+            )
+            return
+
+        if req_path != "/api/select-folder":
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "errorCode": "NOT_FOUND", "deviceScope": "local_pc"},
+                matched_origin=matched_origin,
+            )
+            return
+
+        allowed, retry_after = self.comp_server.token_limiter.check_allowed(matched_origin)
+        if not allowed:
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {
+                    "ok": False,
+                    "errorCode": "COMPANION_RATE_LIMITED",
+                    "retryAfterSec": retry_after,
+                    "deviceScope": "local_pc",
+                },
+                matched_origin=matched_origin,
+            )
+            return
+
+        provided_token = self.headers.get(COMPANION_TOKEN_HEADER, "").strip()
+        if not provided_token:
+            self.comp_server.token_limiter.record_failure(matched_origin)
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {
+                    "ok": False,
+                    "errorCode": "MISSING_COMPANION_TOKEN",
+                    "error": "缺少本机伴侣配对令牌 X-PCBackup-Companion-Token",
+                    "deviceScope": "local_pc",
+                },
+                matched_origin=matched_origin,
+            )
+            return
+
+        if not secrets.compare_digest(provided_token, self.comp_server.companion_token):
+            self.comp_server.token_limiter.record_failure(matched_origin)
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_COMPANION_TOKEN",
+                    "error": "本机伴侣配对令牌校验未通过",
+                    "deviceScope": "local_pc",
+                },
+                matched_origin=matched_origin,
+            )
+            return
+
+        self.comp_server.token_limiter.record_success(matched_origin)
+        selected = self.comp_server.folder_picker()
+        if not selected or not selected.strip():
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": False,
+                    "cancelled": True,
+                    "path": None,
+                    "deviceScope": "local_pc",
+                },
+                matched_origin=matched_origin,
+            )
+            return
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "path": selected.strip(),
+                "deviceScope": "local_pc",
+            },
+            matched_origin=matched_origin,
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Xiaomi PC Backup Local Loopback Companion")
+    parser.add_argument("--port", type=int, default=COMPANION_DEFAULT_PORT)
+    parser.add_argument(
+        "--allow-origin",
+        action="append",
+        dest="origins",
+        required=True,
+        help="Trusted NAS Web UI origin (e.g. https://192.168.31.100); repeatable, wildcard '*' prohibited",
+    )
+    parser.add_argument(
+        "--companion-token",
+        default="",
+        help="Optional explicit pairing token; auto-generated with 192-bit entropy if omitted",
+    )
+    args = parser.parse_args(argv)
+
+    token = args.companion_token.strip() or secrets.token_urlsafe(24)
+    srv = PcBackupCompanionServer(
+        (COMPANION_DEFAULT_HOST, args.port),
+        companion_token=token,
+        allowed_origins=set(args.origins),
+    )
+    print(f"PCBackup Companion listening on http://127.0.0.1:{srv.server_address[1]}")
+    print(f"Pairing token ({COMPANION_TOKEN_HEADER}): {token}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
