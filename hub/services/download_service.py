@@ -14,6 +14,8 @@ Security & Functional Invariants:
 from __future__ import annotations
 
 import argparse
+import base64
+import http.cookiejar
 import ipaddress
 import json
 import os
@@ -163,56 +165,433 @@ def infer_download_task_name(raw_uri: str, fallback_index: int = 1) -> str:
 
 
 class DownloadEngineDriver(Protocol):
-    """Pluggable loopback RPC adapter for qBittorrent or Motrix/Aria2."""
+    """Loopback RPC/WebAPI adapter for qBittorrent or Motrix/Aria2."""
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str: ...
     def apply_action(self, engine_gid: str, action: str) -> None: ...
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None: ...
+    def query_task_completion(self, engine_gid: str) -> dict[str, Any]: ...
 
 
-class LocalLoopbackDownloadDriver:
-    """Default safe loopback driver that optionally forwards to Motrix JSON-RPC when configured."""
+def _extract_btih_hex(uri: str) -> str | None:
+    if not uri.lower().startswith("magnet:?"):
+        return None
+    params = urllib.parse.parse_qs(uri[uri.index("?") + 1 :])
+    for xt in params.get("xt") or []:
+        cleaned = xt.strip()
+        if cleaned.lower().startswith("urn:btih:"):
+            raw_hash = cleaned[9:]
+            if re.fullmatch(r"[0-9a-fA-F]{40}", raw_hash):
+                return raw_hash.lower()
+            if re.fullmatch(r"[A-Za-z2-7]{32}", raw_hash):
+                return base64.b32decode(raw_hash.upper()).hex().lower()
+    return None
+
+
+class MotrixJsonRpcDriver:
+    """Real loopback Aria2/Motrix JSON-RPC 2.0 driver; never fabricates GIDs or ignores RPC errors."""
 
     def __init__(
         self,
         *,
-        provider_id: str,
-        rpc_url: str | None = None,
+        rpc_url: str = "http://127.0.0.1:8080/jsonrpc",
         operator_token_file: Path | None = None,
+        timeout_sec: float = 8.0,
     ) -> None:
-        self.provider_id = provider_id
-        self.rpc_url = rpc_url
+        self.rpc_url = (rpc_url or "").strip()
         self.operator_token_file = operator_token_file
+        self.timeout_sec = timeout_sec
 
     def _read_operator_token(self) -> str | None:
         if self.operator_token_file is None or not self.operator_token_file.exists():
             return None
         return read_regular_file_bytes(self.operator_token_file, max_bytes=4096).decode("utf-8").strip()
 
+    def _call_rpc(self, method: str, params: list[Any]) -> Any:
+        if not self.rpc_url:
+            raise SecurityBoundaryError(
+                "ENGINE_UNCONFIGURED",
+                "Motrix 下载引擎 RPC 地址未配置",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        tok = self._read_operator_token()
+        full_params: list[Any] = list(params)
+        if tok:
+            full_params.insert(0, f"token:{tok}")
+        payload = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": secrets.token_hex(4),
+                "method": method,
+                "params": full_params,
+            }
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(self.rpc_url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw_body = resp.read(262144)
+        except urllib.error.HTTPError as exc:
+            try:
+                err_raw = exc.read(16384)
+            finally:
+                exc.close()
+            try:
+                err_json = json.loads(err_raw.decode("utf-8"))
+                if isinstance(err_json, dict) and "error" in err_json:
+                    raise SecurityBoundaryError(
+                        "ENGINE_RPC_ERROR",
+                        "Motrix 下载引擎返回了 JSON-RPC 错误，操作未生效",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    ) from exc
+            except SecurityBoundaryError:
+                raise
+            except Exception:
+                pass
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                f"Motrix 下载引擎 HTTP 响应异常 ({exc.code})",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+        except Exception as exc:
+            raise SecurityBoundaryError(
+                "ENGINE_UNAVAILABLE",
+                "无法连接本机 Motrix 下载引擎，请确认容器或守护进程正在运行",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
+
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "Motrix 下载引擎返回了无法解析的响应",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+
+        if not isinstance(parsed, dict) or "error" in parsed or "result" not in parsed:
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "Motrix 下载引擎拒绝了该 RPC 请求",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        return parsed["result"]
+
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
-        if self.provider_id == "motrix" and self.rpc_url:
-            tok = self._read_operator_token()
-            params: list[Any] = [[uri], {"dir": str(host_save_dir), "out": task_name}]
-            if tok:
-                params.insert(0, f"token:{tok}")
-            payload = json.dumps(
-                {"jsonrpc": "2.0", "id": secrets.token_hex(4), "method": "aria2.addUri", "params": params}
-            ).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            if tok:
-                headers["Authorization"] = f"Bearer {tok}"
-            req = urllib.request.Request(self.rpc_url, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                res = json.loads(resp.read(16384).decode("utf-8"))
-                if res.get("result"):
-                    return str(res["result"])
-        return f"{self.provider_id}-gid-{secrets.token_hex(6)}"
+        res = self._call_rpc("aria2.addUri", [[uri], {"dir": str(host_save_dir), "out": task_name}])
+        gid = str(res or "").strip()
+        if not gid:
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "Motrix 下载引擎未返回有效任务 GID",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        return gid
 
     def apply_action(self, engine_gid: str, action: str) -> None:
-        return
+        if not engine_gid:
+            raise SecurityBoundaryError("ENGINE_RPC_ERROR", "任务缺少引擎 GID", int(HTTPStatus.CONFLICT))
+        if action == "pause":
+            self._call_rpc("aria2.pause", [engine_gid])
+            return
+        if action == "resume":
+            self._call_rpc("aria2.unpause", [engine_gid])
+            return
+        if action == "delete":
+            removed_active = False
+            try:
+                self._call_rpc("aria2.forceRemove", [engine_gid])
+                removed_active = True
+            except SecurityBoundaryError as exc:
+                if exc.code == "ENGINE_UNAVAILABLE":
+                    raise
+            try:
+                self._call_rpc("aria2.removeDownloadResult", [engine_gid])
+            except SecurityBoundaryError:
+                if not removed_active:
+                    raise
+            return
+        raise ValueError(f"Unsupported engine action: {action!r}")
 
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None:
-        return
+        self._call_rpc(
+            "aria2.changeGlobalOption",
+            [
+                {
+                    "max-overall-download-limit": f"{int(download_mib)}M",
+                    "max-overall-upload-limit": f"{int(upload_mib)}M",
+                }
+            ],
+        )
+
+    def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
+        if not engine_gid:
+            return {"engineCompleted": False, "files": []}
+        st = self._call_rpc(
+            "aria2.tellStatus",
+            [engine_gid, ["gid", "status", "totalLength", "completedLength", "files"]],
+        )
+        if not isinstance(st, dict):
+            return {"engineCompleted": False, "files": []}
+        status_str = str(st.get("status") or "").lower()
+        total_len = int(st.get("totalLength") or 0)
+        comp_len = int(st.get("completedLength") or 0)
+        files_out: list[dict[str, Any]] = []
+        for f_entry in st.get("files") or []:
+            if isinstance(f_entry, dict) and f_entry.get("path"):
+                files_out.append(
+                    {
+                        "path": str(f_entry["path"]),
+                        "size": int(f_entry.get("length") or 0),
+                    }
+                )
+        return {
+            "engineCompleted": status_str == "complete" and total_len > 0 and comp_len == total_len,
+            "totalBytes": total_len,
+            "files": files_out,
+        }
+
+
+class QbittorrentWebApiDriver:
+    """Real loopback qBittorrent Web API v2 driver; propagates errors and never fakes success."""
+
+    def __init__(
+        self,
+        *,
+        api_url: str = "http://127.0.0.1:18088",
+        credentials_file: Path | None = None,
+        timeout_sec: float = 8.0,
+    ) -> None:
+        self.api_url = (api_url or "").strip().rstrip("/")
+        self.credentials_file = credentials_file
+        self.timeout_sec = timeout_sec
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
+        self._authenticated = False
+
+    def _login_if_configured(self) -> None:
+        if self.credentials_file is None or not self.credentials_file.exists():
+            return
+        creds = json.loads(read_regular_file_bytes(self.credentials_file, max_bytes=8192).decode("utf-8"))
+        username = str(creds.get("username") or "admin")
+        password = str(creds.get("password") or "")
+        form = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.api_url}/api/v2/auth/login",
+            data=form,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": self.api_url,
+            },
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+                txt = resp.read(1024).decode("utf-8", errors="replace").strip()
+        except Exception as exc:
+            raise SecurityBoundaryError(
+                "ENGINE_UNAVAILABLE",
+                "无法登录本机 qBittorrent Web API，请确认容器已启动",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
+        if txt.lower() != "ok.":
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "本机 qBittorrent Web API 凭据校验未通过",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        self._authenticated = True
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        form_fields: dict[str, Any] | None = None,
+        *,
+        allow_404_fallback: bool = False,
+    ) -> tuple[int, bytes]:
+        if not self.api_url:
+            raise SecurityBoundaryError(
+                "ENGINE_UNCONFIGURED",
+                "qBittorrent Web API 地址未配置",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        if not self._authenticated and self.credentials_file is not None and self.credentials_file.exists():
+            self._login_if_configured()
+
+        data = urllib.parse.urlencode(form_fields).encode("utf-8") if form_fields is not None else (b"" if method == "POST" else None)
+        headers = {"Referer": self.api_url}
+        if form_fields is not None or method == "POST":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        req = urllib.request.Request(f"{self.api_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+                return resp.status, resp.read(262144)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 404 and allow_404_fallback:
+                return 404, b""
+            if code == 403 and self.credentials_file is not None and self.credentials_file.exists():
+                self._login_if_configured()
+                req_retry = urllib.request.Request(f"{self.api_url}{path}", data=data, headers=headers, method=method)
+                try:
+                    with self._opener.open(req_retry, timeout=self.timeout_sec) as resp2:
+                        return resp2.status, resp2.read(262144)
+                except urllib.error.HTTPError as exc2:
+                    exc2.close()
+                    raise SecurityBoundaryError(
+                        "ENGINE_RPC_ERROR",
+                        f"qBittorrent 引擎拒绝了请求 (HTTP {exc2.code})",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    ) from exc2
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                f"qBittorrent 引擎响应异常 (HTTP {code})",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+        except Exception as exc:
+            raise SecurityBoundaryError(
+                "ENGINE_UNAVAILABLE",
+                "无法连接本机 qBittorrent 下载引擎，请确认容器正在运行",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
+
+    def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+        btih = _extract_btih_hex(uri)
+        before_hashes: set[str] = set()
+        if btih is None:
+            _, raw_before = self._request("GET", "/api/v2/torrents/info")
+            for item in json.loads(raw_before.decode("utf-8") or "[]"):
+                if isinstance(item, dict) and item.get("hash"):
+                    before_hashes.add(str(item["hash"]).lower())
+
+        _, body = self._request(
+            "POST",
+            "/api/v2/torrents/add",
+            {"urls": uri, "savepath": str(host_save_dir), "rename": task_name},
+        )
+        txt = body.decode("utf-8", errors="replace").strip().lower()
+        if "fail" in txt:
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "qBittorrent 引擎拒绝添加该下载链接",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        if btih is not None:
+            return btih
+
+        _, raw_after = self._request("GET", "/api/v2/torrents/info")
+        for item in json.loads(raw_after.decode("utf-8") or "[]"):
+            if isinstance(item, dict) and item.get("hash"):
+                h = str(item["hash"]).lower()
+                if h not in before_hashes:
+                    return h
+        raise SecurityBoundaryError(
+            "ENGINE_RPC_ERROR",
+            "qBittorrent 未创建对应的种子任务记录",
+            int(HTTPStatus.BAD_GATEWAY),
+        )
+
+    def apply_action(self, engine_gid: str, action: str) -> None:
+        if not engine_gid:
+            raise SecurityBoundaryError("ENGINE_RPC_ERROR", "任务缺少种子哈希标识", int(HTTPStatus.CONFLICT))
+        if action == "pause":
+            st, _ = self._request(
+                "POST", "/api/v2/torrents/stop", {"hashes": engine_gid}, allow_404_fallback=True
+            )
+            if st == 404:
+                self._request("POST", "/api/v2/torrents/pause", {"hashes": engine_gid})
+            return
+        if action == "resume":
+            st, _ = self._request(
+                "POST", "/api/v2/torrents/start", {"hashes": engine_gid}, allow_404_fallback=True
+            )
+            if st == 404:
+                self._request("POST", "/api/v2/torrents/resume", {"hashes": engine_gid})
+            return
+        if action == "delete":
+            self._request(
+                "POST",
+                "/api/v2/torrents/delete",
+                {"hashes": engine_gid, "deleteFiles": "false"},
+            )
+            return
+        raise ValueError(f"Unsupported engine action: {action!r}")
+
+    def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None:
+        self._request(
+            "POST",
+            "/api/v2/transfer/setDownloadLimit",
+            {"limit": int(download_mib) * 1024 * 1024},
+        )
+        self._request(
+            "POST",
+            "/api/v2/transfer/setUploadLimit",
+            {"limit": int(upload_mib) * 1024 * 1024},
+        )
+
+    def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
+        if not engine_gid:
+            return {"engineCompleted": False, "files": []}
+        _, raw_info = self._request(
+            "GET",
+            f"/api/v2/torrents/info?hashes={urllib.parse.quote(engine_gid)}",
+        )
+        items = json.loads(raw_info.decode("utf-8") or "[]")
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            return {"engineCompleted": False, "files": []}
+        t_info = items[0]
+        progress = float(t_info.get("progress") or 0.0)
+        amount_left = int(t_info.get("amount_left", 1))
+        total_size = int(t_info.get("size") or t_info.get("total_size") or 0)
+        save_root = str(t_info.get("save_path") or "").strip()
+
+        _, raw_files = self._request(
+            "GET",
+            f"/api/v2/torrents/files?hash={urllib.parse.quote(engine_gid)}",
+        )
+        f_items = json.loads(raw_files.decode("utf-8") or "[]")
+        files_out: list[dict[str, Any]] = []
+        if isinstance(f_items, list):
+            for f_entry in f_items:
+                if isinstance(f_entry, dict) and f_entry.get("name"):
+                    rel_name = str(f_entry["name"]).lstrip("/")
+                    full_p = str(Path(save_root) / rel_name) if save_root else rel_name
+                    files_out.append(
+                        {
+                            "path": full_p,
+                            "relPath": rel_name,
+                            "size": int(f_entry.get("size") or 0),
+                            "progress": float(f_entry.get("progress") or 0.0),
+                        }
+                    )
+        all_files_done = bool(files_out) and all(f.get("progress", 0.0) >= 1.0 for f in files_out)
+        return {
+            "engineCompleted": progress >= 1.0 and amount_left == 0 and total_size > 0 and all_files_done,
+            "totalBytes": total_size,
+            "files": files_out,
+        }
+
+
+def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
+    if provider_id == "motrix":
+        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "/data/motrix-server/data/operator-token")
+        tok_path = Path(op_tok_env) if op_tok_env else None
+        return MotrixJsonRpcDriver(
+            rpc_url=os.environ.get("MOTRIX_RPC_URL", "http://127.0.0.1:8080/jsonrpc"),
+            operator_token_file=tok_path if (tok_path and tok_path.exists()) else None,
+        )
+    if provider_id == "qbittorrent":
+        cred_env = os.environ.get("QBITTORRENT_CREDENTIALS_FILE", "")
+        cred_path = Path(cred_env) if cred_env else None
+        return QbittorrentWebApiDriver(
+            api_url=os.environ.get("QBITTORRENT_API_URL", "http://127.0.0.1:18088"),
+            credentials_file=cred_path if (cred_path and cred_path.exists()) else None,
+        )
+    raise ValueError(f"Unsupported download provider: {provider_id!r}")
 
 
 class DownloadBackend:
@@ -234,7 +613,7 @@ class DownloadBackend:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.state_file = self.state_dir / f"{provider_id}-state.json"
         self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
-        self.driver: DownloadEngineDriver = driver or LocalLoopbackDownloadDriver(provider_id=provider_id)
+        self.driver: DownloadEngineDriver = driver or build_default_download_driver(provider_id)
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
         self._state = self._load_state()
@@ -661,12 +1040,7 @@ def run_download_cli(
             raise SystemExit("Native access configuration does not match service owner")
         admin_users = set(access["allowed_users"])
 
-    op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE")
-    driver = LocalLoopbackDownloadDriver(
-        provider_id=provider_id,
-        rpc_url=os.environ.get("MOTRIX_RPC_URL"),
-        operator_token_file=Path(op_tok_env) if op_tok_env else None,
-    )
+    driver = build_default_download_driver(provider_id)
     backend = DownloadBackend(
         provider_id=provider_id,
         state_dir=args.state_dir,

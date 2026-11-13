@@ -7,10 +7,19 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
-from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
+from hub.services.download_service import (
+    DownloadBackend,
+    DownloadHTTPServer,
+    MotrixJsonRpcDriver,
+    QbittorrentWebApiDriver,
+)
 
 
 class StubDownloadDriver:
@@ -18,6 +27,7 @@ class StubDownloadDriver:
         self.added: list[tuple[str, Path, str]] = []
         self.actions: list[tuple[str, str]] = []
         self.limits: list[tuple[int, int]] = []
+        self.completion_by_gid: dict[str, dict[str, Any]] = {}
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         self.added.append((uri, host_save_dir, task_name))
@@ -28,6 +38,9 @@ class StubDownloadDriver:
 
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None:
         self.limits.append((download_mib, upload_mib))
+
+    def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
+        return self.completion_by_gid.get(engine_gid, {"engineCompleted": True, "files": []})
 
 
 class DownloadBackendTest(unittest.TestCase):
@@ -209,6 +222,182 @@ class DownloadBackendTest(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+    def test_real_motrix_and_qbittorrent_drivers_execute_rpc_and_fail_closed_on_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+
+            # 1. Unreachable default drivers MUST fail closed (ENGINE_UNAVAILABLE), NEVER fake GIDs!
+            unreachable_mx = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "unreach-mx",
+                pool_mount=pool_mount,
+                driver=MotrixJsonRpcDriver(rpc_url="http://127.0.0.1:1/jsonrpc", timeout_sec=0.5),
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_mx_down:
+                unreachable_mx.create_task(
+                    source_uri="https://mirrors.example.com/debian.iso",
+                    save_path="/MiShare/MediaLibrary",
+                )
+            self.assertEqual(ctx_mx_down.exception.code, "ENGINE_UNAVAILABLE")
+            self.assertEqual(unreachable_mx.get_status()["tasks"], [])
+
+            unreachable_qb = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "unreach-qb",
+                pool_mount=pool_mount,
+                driver=QbittorrentWebApiDriver(api_url="http://127.0.0.1:1", timeout_sec=0.5),
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_qb_down:
+                unreachable_qb.update_speed_limits(download_limit_mib=100, upload_limit_mib=25)
+            self.assertEqual(ctx_qb_down.exception.code, "ENGINE_UNAVAILABLE")
+
+            # 2. MotrixJsonRpcDriver real JSON-RPC roundtrip + JSON-RPC error rejection
+            rpc_calls: list[tuple[str, list[Any]]] = []
+            return_rpc_error = [False]
+
+            class FakeAria2Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    rpc_calls.append((req_obj["method"], req_obj["params"]))
+                    if return_rpc_error[0]:
+                        resp = {"jsonrpc": "2.0", "id": req_obj["id"], "error": {"code": 1, "message": "Unauthorized"}}
+                    elif req_obj["method"] == "aria2.addUri":
+                        resp = {"jsonrpc": "2.0", "id": req_obj["id"], "result": "2089b05ecca3d829"}
+                    else:
+                        resp = {"jsonrpc": "2.0", "id": req_obj["id"], "result": "OK"}
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            aria2_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeAria2Handler)
+            threading.Thread(target=aria2_srv.serve_forever, daemon=True).start()
+            try:
+                tok_file = root / "secrets" / "op.tok"
+                atomic_write_private_bytes(tok_file, b"motrix-secret-op-token\n")
+                mx_driver = MotrixJsonRpcDriver(
+                    rpc_url=f"http://127.0.0.1:{aria2_srv.server_address[1]}/jsonrpc",
+                    operator_token_file=tok_file,
+                )
+                mx_backend = DownloadBackend(
+                    provider_id="motrix",
+                    state_dir=root / "real-mx",
+                    pool_mount=pool_mount,
+                    driver=mx_driver,
+                )
+                created = mx_backend.create_task(
+                    source_uri="https://mirrors.example.com/debian.iso",
+                    save_path="/MiShare/MediaLibrary",
+                )
+                mx_backend.mutate_task(task_id=created["id"], action="pause")
+                mx_backend.mutate_task(task_id=created["id"], action="resume")
+                mx_backend.update_speed_limits(download_limit_mib=90, upload_limit_mib=15)
+                mx_backend.mutate_task(task_id=created["id"], action="delete")
+                called_methods = [m for m, _ in rpc_calls]
+                self.assertIn("aria2.addUri", called_methods)
+                self.assertIn("aria2.pause", called_methods)
+                self.assertIn("aria2.unpause", called_methods)
+                self.assertIn("aria2.changeGlobalOption", called_methods)
+                self.assertIn("aria2.forceRemove", called_methods)
+
+                # JSON-RPC error payload MUST raise ENGINE_RPC_ERROR, NEVER fake random GID!
+                return_rpc_error[0] = True
+                with self.assertRaises(SecurityBoundaryError) as ctx_rpc_err:
+                    mx_backend.create_task(
+                        source_uri="https://mirrors.example.com/fail.iso",
+                        save_path="/MiShare/MediaLibrary",
+                    )
+                self.assertEqual(ctx_rpc_err.exception.code, "ENGINE_RPC_ERROR")
+            finally:
+                aria2_srv.shutdown()
+                aria2_srv.server_close()
+
+            # 3. QbittorrentWebApiDriver real Web API v2 roundtrip + "Fails." rejection
+            qb_calls: list[tuple[str, str]] = []
+            fail_qb_add = [False]
+
+            class FakeQbHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    qb_calls.append(("GET", self.path))
+                    raw = b"[]"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body_str = self.rfile.read(length).decode("utf-8")
+                    qb_calls.append((self.path, body_str))
+                    if self.path == "/api/v2/auth/login":
+                        raw = b"Ok."
+                        self.send_response(200)
+                        self.send_header("Set-Cookie", "SID=test-sid; Path=/")
+                    elif self.path == "/api/v2/torrents/add" and fail_qb_add[0]:
+                        raw = b"Fails."
+                        self.send_response(200)
+                    else:
+                        raw = b"Ok."
+                        self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            qb_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeQbHandler)
+            threading.Thread(target=qb_srv.serve_forever, daemon=True).start()
+            try:
+                cred_file = root / "secrets" / "qb-creds.json"
+                atomic_write_private_json(cred_file, {"username": "admin", "password": "qb-password"})
+                qb_driver = QbittorrentWebApiDriver(
+                    api_url=f"http://127.0.0.1:{qb_srv.server_address[1]}",
+                    credentials_file=cred_file,
+                )
+                qb_backend = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=root / "real-qb",
+                    pool_mount=pool_mount,
+                    driver=qb_driver,
+                )
+                qb_task = qb_backend.create_task(
+                    source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu.iso",
+                    save_path="/MiShare/MediaLibrary",
+                )
+                qb_backend.mutate_task(task_id=qb_task["id"], action="pause")
+                qb_backend.mutate_task(task_id=qb_task["id"], action="resume")
+                qb_backend.update_speed_limits(download_limit_mib=75, upload_limit_mib=20)
+                qb_backend.mutate_task(task_id=qb_task["id"], action="delete")
+
+                qb_paths = [p for p, _ in qb_calls]
+                self.assertIn("/api/v2/auth/login", qb_paths)
+                self.assertIn("/api/v2/torrents/add", qb_paths)
+                self.assertIn("/api/v2/torrents/stop", qb_paths)
+                self.assertIn("/api/v2/torrents/start", qb_paths)
+                self.assertIn("/api/v2/transfer/setDownloadLimit", qb_paths)
+                self.assertIn("/api/v2/transfer/setUploadLimit", qb_paths)
+                self.assertIn("/api/v2/torrents/delete", qb_paths)
+
+                fail_qb_add[0] = True
+                with self.assertRaises(SecurityBoundaryError) as ctx_qb_fail:
+                    qb_backend.create_task(
+                        source_uri="magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=Bad.iso",
+                        save_path="/MiShare/MediaLibrary",
+                    )
+                self.assertEqual(ctx_qb_fail.exception.code, "ENGINE_RPC_ERROR")
+            finally:
+                qb_srv.shutdown()
+                qb_srv.server_close()
 
 
 if __name__ == "__main__":
