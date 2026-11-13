@@ -1009,30 +1009,46 @@ class DockerCtlBackend:
             "presets": list(CURATED_APP_PRESETS),
         }
 
+    def _targets_include_protected_container(self, refs: list[str]) -> bool:
+        for raw in refs:
+            if is_protected_container_name(raw):
+                return True
+        rc, out, err = self.cmd_runner(
+            [self.docker_bin, "ps", "-a", "--no-trunc", "--format", "{{json .}}"],
+            15.0,
+        )
+        if rc != 0:
+            raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            full_id = str(item.get("ID") or "").strip().lower()
+            short_id = full_id[:12]
+            cname = str(item.get("Names") or "").strip().lstrip("/")
+            if not is_protected_container_name(cname):
+                continue
+            for raw in refs:
+                cleaned = raw.strip().lstrip("/").lower()
+                if not cleaned:
+                    continue
+                if (
+                    cleaned == cname.lower()
+                    or (full_id and (cleaned == full_id or full_id.startswith(cleaned)))
+                    or (short_id and cleaned == short_id)
+                ):
+                    return True
+        return False
+
     def _assert_not_protected_target(self, refs: list[str], action: str) -> None:
         if action not in ("stop", "remove"):
             return
-        for raw in refs:
-            if is_protected_container_name(raw):
-                raise SecurityBoundaryError(
-                    "PROTECTED_CONTAINER",
-                    "系统核心守护容器 miot_central 受保护，禁止停止或删除",
-                    int(HTTPStatus.FORBIDDEN),
-                )
-        # Also resolve container IDs -> real names via live snapshot so ID spoofing cannot stop miot_central!
-        containers = self.list_containers()
-        for c in containers:
-            if c.get("protectedSystem"):
-                cid = str(c.get("id") or "")
-                cname = str(c.get("name") or "")
-                for raw in refs:
-                    cleaned = raw.strip().lstrip("/")
-                    if cleaned == cname or (cid and (cleaned == cid or cid.startswith(cleaned) or cleaned.startswith(cid))):
-                        raise SecurityBoundaryError(
-                            "PROTECTED_CONTAINER",
-                            "系统核心守护容器 miot_central 受保护，禁止通过容器 ID 停止或删除",
-                            int(HTTPStatus.FORBIDDEN),
-                        )
+        if self._targets_include_protected_container(refs):
+            raise SecurityBoundaryError(
+                "PROTECTED_CONTAINER",
+                "系统核心守护容器 miot_central 受保护，禁止通过名称或容器 ID 停止或删除",
+                int(HTTPStatus.FORBIDDEN),
+            )
 
     def container_action(self, *, targets: list[str], action: str) -> dict[str, Any]:
         if action not in ("start", "stop", "restart", "remove"):
@@ -1056,10 +1072,10 @@ class DockerCtlBackend:
                 "重启策略仅允许 no / always / unless-stopped / on-failure",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        if is_protected_container_name(target) and policy == "no":
+        if policy != "always" and self._targets_include_protected_container([target]):
             raise SecurityBoundaryError(
                 "PROTECTED_CONTAINER",
-                "系统核心容器 miot_central 不允许关闭自动重启保护",
+                "系统核心容器 miot_central 不允许关闭或降级自动重启保护",
                 int(HTTPStatus.FORBIDDEN),
             )
         rc, _, err = self.cmd_runner([self.docker_bin, "update", f"--restart={policy}", target], 15.0)

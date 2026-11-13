@@ -106,9 +106,18 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     backend.container_action(targets=bad_targets, action=act)
                 self.assertEqual(ctx_prot.exception.code, "PROTECTED_CONTAINER")
 
-            # Normal user container stop succeeds
+            # Block disabling/downgrading restart policy on `miot_central` by name, short ID, full ID, or prefix!
+            for miot_ref in ("miot_central", "99aa88bb77cc", "99aa88bb77cc66dd", "99aa88"):
+                for pol in ("no", "on-failure", "unless-stopped"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_pol:
+                        backend.update_restart_policy(container_id=miot_ref, policy=pol)
+                    self.assertEqual(ctx_pol.exception.code, "PROTECTED_CONTAINER")
+
+            # Normal user container stop & restart policy change succeed
             res_stop = backend.container_action(targets=["112233445566"], action="stop")
             self.assertTrue(res_stop["ok"])
+            res_pol = backend.update_restart_policy(container_id="112233445566", policy="no")
+            self.assertEqual(res_pol["restartPolicy"], "no")
 
             # 2. Image pull records `pulledAtMs` and sorts `pulled_desc` vs `pulled_asc` vs `created_desc`
             now_sec[0] = 1_794_500_000.0
