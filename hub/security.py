@@ -584,6 +584,7 @@ class GraduatedRiskController:
         self,
         freeze_file: Path | None = None,
         window_sec: float = 60.0,
+        extreme_window_sec: float | None = None,
         cooldown_score_threshold: int = 60,
         cooldown_sec: float = 30.0,
         freeze_score_threshold: int = 100,
@@ -593,6 +594,11 @@ class GraduatedRiskController:
     ) -> None:
         self.freeze_file = freeze_file
         self.window_sec = window_sec
+        self.extreme_window_sec = (
+            float(extreme_window_sec)
+            if extreme_window_sec is not None
+            else max(float(window_sec), float(cooldown_sec) * 3.0)
+        )
         self.cooldown_score_threshold = cooldown_score_threshold
         self.cooldown_sec = cooldown_sec
         self.freeze_score_threshold = freeze_score_threshold
@@ -601,6 +607,7 @@ class GraduatedRiskController:
         self.wall_clock = wall_clock
         self._lock = threading.Lock()
         self._events: list[tuple[float, str, int]] = []
+        self._extreme_events: list[tuple[float, str, int]] = []
         self._anomalies: list[tuple[float, str]] = []
         self._cooldown_until: float = 0.0
 
@@ -622,7 +629,7 @@ class GraduatedRiskController:
         src = (source_fingerprint or "unknown")[:128]
         with self._lock:
             self._anomalies = [
-                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.window_sec
+                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
             ]
             self._anomalies.append((now, src))
 
@@ -647,41 +654,53 @@ class GraduatedRiskController:
         src = (source_fingerprint or "unknown")[:128]
         trigger_freeze = False
         with self._lock:
-            if self._cooldown_until > now:
-                rem = max(1, int(self._cooldown_until - now + 0.999))
-                raise SecurityBoundaryError(
-                    "RISK_COOLDOWN_ACTIVE",
-                    f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
-
-            self._events = [
-                (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
-            ]
             self._anomalies = [
-                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.window_sec
+                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
             ]
-            self._events.append((now, src, weight))
+            if destructive:
+                self._extreme_events = [
+                    (ts, s, w)
+                    for ts, s, w in self._extreme_events
+                    if (now - ts) <= self.extreme_window_sec
+                ]
+                self._extreme_events.append((now, src, weight))
+                extreme_score = sum(w for _, _, w in self._extreme_events)
+                distinct_sources = {s for _, s, w in self._extreme_events if w >= 5}
+                if (
+                    self.freeze_file is not None
+                    and extreme_score >= self.freeze_score_threshold
+                    and len(distinct_sources) >= 2
+                    and len(self._anomalies) >= self.min_auth_anomalies
+                ):
+                    trigger_freeze = True
+                    self._events.clear()
+                    self._extreme_events.clear()
+                    self._anomalies.clear()
+                    self._cooldown_until = 0.0
 
-            total_score = sum(w for _, _, w in self._events)
-            distinct_sources = {s for _, s, w in self._events if w >= 5}
-            if (
-                destructive
-                and self.freeze_file is not None
-                and total_score >= self.freeze_score_threshold
-                and len(distinct_sources) >= 2
-                and len(self._anomalies) >= self.min_auth_anomalies
-            ):
-                trigger_freeze = True
-            elif total_score >= self.cooldown_score_threshold:
-                self._cooldown_until = now + self.cooldown_sec
-                self._events.clear()
-                rem = max(1, int(self.cooldown_sec))
-                raise SecurityBoundaryError(
-                    "RISK_COOLDOWN_ACTIVE",
-                    f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
+            if not trigger_freeze:
+                if self._cooldown_until > now:
+                    rem = max(1, int(self._cooldown_until - now + 0.999))
+                    raise SecurityBoundaryError(
+                        "RISK_COOLDOWN_ACTIVE",
+                        f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
+                        int(HTTPStatus.TOO_MANY_REQUESTS),
+                    )
+
+                self._events = [
+                    (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
+                ]
+                self._events.append((now, src, weight))
+                cooldown_score = sum(w for _, _, w in self._events)
+                if cooldown_score >= self.cooldown_score_threshold:
+                    self._cooldown_until = now + self.cooldown_sec
+                    self._events.clear()
+                    rem = max(1, int(self.cooldown_sec))
+                    raise SecurityBoundaryError(
+                        "RISK_COOLDOWN_ACTIVE",
+                        f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
+                        int(HTTPStatus.TOO_MANY_REQUESTS),
+                    )
 
         if trigger_freeze and self.freeze_file is not None:
             atomic_write_private_json(

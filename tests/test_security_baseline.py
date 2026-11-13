@@ -238,6 +238,74 @@ class SecurityBaselineTest(unittest.TestCase):
             clock.advance(65.0)
             ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=5, destructive=True)
 
+    def test_graduated_risk_controller_default_production_thresholds_and_real_route_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: Attacker uses max real route weight=8, hits default cooldown=60, waits 31s, and continues -> reaches freeze=100!
+            freeze_file_a = Path(tmp) / "state-a" / "risk-freeze.json"
+            clock_a = FakeMonotonicClock(initial=1000.0)
+            ctrl_a = GraduatedRiskController(
+                freeze_file=freeze_file_a,
+                clock=clock_a,
+                wall_clock=clock_a,
+            )
+            for _ in range(3):
+                ctrl_a.record_authenticated_anomaly("192.168.1.50|RogueClient")
+
+            # Requests 1..7 (weight=8 -> score 56 < 60): allowed
+            for idx in range(7):
+                src = "192.168.1.10|OwnerPC" if idx % 2 == 0 else "192.168.1.50|RogueClient"
+                ctrl_a.evaluate_and_record(source_fingerprint=src, weight=8, destructive=True)
+            # Request 8 (score 64 >= 60): triggers Tier-1 cooldown (429), while preserving _extreme_events!
+            with self.assertRaises(SecurityBoundaryError) as ctx_cd:
+                ctrl_a.evaluate_and_record(
+                    source_fingerprint="192.168.1.50|RogueClient", weight=8, destructive=True
+                )
+            self.assertEqual(ctx_cd.exception.code, "RISK_COOLDOWN_ACTIVE")
+            self.assertFalse(ctrl_a.is_suspended())
+
+            # Attacker waits 31s for Tier-1 cooldown to expire and resumes weight=8 destructive calls
+            clock_a.advance(31.0)
+            for _ in range(4):
+                ctrl_a.evaluate_and_record(
+                    source_fingerprint="192.168.1.50|RogueClient", weight=8, destructive=True
+                )
+            # 13th destructive call (13 * 8 = 104 >= 100) triggers Tier-2 persistent freeze (423)!
+            with self.assertRaises(SecurityBoundaryError) as ctx_frz_a:
+                ctrl_a.evaluate_and_record(
+                    source_fingerprint="192.168.1.10|OwnerPC", weight=8, destructive=True
+                )
+            self.assertEqual(ctx_frz_a.exception.code, "RISK_CIRCUIT_BREAKER_SUSPENDED")
+            self.assertEqual(ctx_frz_a.exception.status, 423)
+            self.assertTrue(ctrl_a.is_suspended())
+
+            # Case 2: Attacker blasts weight=5 destructive calls continuously without waiting out cooldown -> escalates 429 -> 423!
+            freeze_file_b = Path(tmp) / "state-b" / "risk-freeze.json"
+            clock_b = FakeMonotonicClock(initial=2000.0)
+            ctrl_b = GraduatedRiskController(
+                freeze_file=freeze_file_b,
+                clock=clock_b,
+                wall_clock=clock_b,
+            )
+            for _ in range(3):
+                ctrl_b.record_authenticated_anomaly("192.168.1.77|Bot")
+
+            for idx in range(11):
+                src = "192.168.1.10|OwnerPC" if idx % 2 == 0 else "192.168.1.77|Bot"
+                ctrl_b.evaluate_and_record(source_fingerprint=src, weight=5, destructive=True)
+            # Calls 12..19 (score 60..95) return 429 cooldown
+            for idx in range(11, 19):
+                src = "192.168.1.10|OwnerPC" if idx % 2 == 0 else "192.168.1.77|Bot"
+                with self.assertRaises(SecurityBoundaryError) as ctx_mid:
+                    ctrl_b.evaluate_and_record(source_fingerprint=src, weight=5, destructive=True)
+                self.assertEqual(ctx_mid.exception.code, "RISK_COOLDOWN_ACTIVE")
+            # 20th call (20 * 5 = 100 >= 100) escalates to Tier-2 423 freeze!
+            with self.assertRaises(SecurityBoundaryError) as ctx_frz_b:
+                ctrl_b.evaluate_and_record(
+                    source_fingerprint="192.168.1.77|Bot", weight=5, destructive=True
+                )
+            self.assertEqual(ctx_frz_b.exception.code, "RISK_CIRCUIT_BREAKER_SUSPENDED")
+            self.assertTrue(ctrl_b.is_suspended())
+
     def test_health_only_tcp_isolation_and_login_rate_limiting_on_servers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
