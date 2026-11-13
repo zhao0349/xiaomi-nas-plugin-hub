@@ -527,8 +527,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _effective_client_ip(self) -> str:
+        if not self.hub_server.dev and self._is_trusted_proxy():
+            forwarded = self.headers.get("X-Real-IP", "").strip()
+            if forwarded:
+                return forwarded
+        return self.address_string()
+
     def _source_fingerprint(self) -> str:
-        ip = self.headers.get("X-Real-IP", "").strip() or self.address_string()
+        ip = self._effective_client_ip()
         ua = self.headers.get("User-Agent", "").strip()[:48]
         return f"{ip}|{ua}"
 
@@ -784,7 +791,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "当前账号无插件中心管理权限"},
                 )
                 return
-            client_bucket = self.headers.get("X-Real-IP", "").strip() or self.address_string()
+            client_bucket = self._effective_client_ip()
             allowed, retry_after = self.hub_server.login_limiter.check_allowed(client_bucket)
             if not allowed:
                 self._drain_small_request_body()

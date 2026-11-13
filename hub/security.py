@@ -1487,8 +1487,15 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _effective_client_ip(self) -> str:
+        if not self.zt_server.dev and self._is_trusted_proxy():
+            forwarded = self.headers.get("X-Real-IP", "").strip()
+            if forwarded:
+                return forwarded
+        return self.address_string()
+
     def _source_fingerprint(self) -> str:
-        ip = self.headers.get("X-Real-IP", "").strip() or self.address_string()
+        ip = self._effective_client_ip()
         ua = self.headers.get("User-Agent", "").strip()[:48]
         return f"{ip}|{ua}"
 

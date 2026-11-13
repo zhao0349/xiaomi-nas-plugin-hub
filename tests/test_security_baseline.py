@@ -460,6 +460,21 @@ class SecurityBaselineTest(unittest.TestCase):
                     urllib.request.urlopen(sixth_req, timeout=5)
                 self.assertEqual(ctx_429.exception.code, 429)
                 ctx_429.exception.close()
+
+                # Direct LAN listener (`trusted_proxy=False`) MUST ignore spoofed `X-Real-IP` rotation
+                # and continue enforcing 429 against the real peer socket address!
+                spoofed_ip_req = urllib.request.Request(
+                    f"{lan_base}/api/auth/login",
+                    data=json.dumps(
+                        {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Real-IP": "10.99.88.77"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_spoof_429:
+                    urllib.request.urlopen(spoofed_ip_req, timeout=5)
+                self.assertEqual(ctx_spoof_429.exception.code, 429)
+                ctx_spoof_429.exception.close()
             finally:
                 lan_hub.shutdown()
                 lan_hub.server_close()
