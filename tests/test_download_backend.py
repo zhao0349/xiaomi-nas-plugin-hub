@@ -27,11 +27,14 @@ class StubDownloadDriver:
         self.added: list[tuple[str, Path, str]] = []
         self.actions: list[tuple[str, str]] = []
         self.limits: list[tuple[int, int]] = []
+        self.tasks_by_gid: dict[str, tuple[Path, str]] = {}
         self.completion_by_gid: dict[str, dict[str, Any]] = {}
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         self.added.append((uri, host_save_dir, task_name))
-        return f"gid-{len(self.added)}"
+        gid = f"gid-{len(self.added)}"
+        self.tasks_by_gid[gid] = (host_save_dir, task_name)
+        return gid
 
     def apply_action(self, engine_gid: str, action: str) -> None:
         self.actions.append((engine_gid, action))
@@ -40,7 +43,14 @@ class StubDownloadDriver:
         self.limits.append((download_mib, upload_mib))
 
     def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
-        return self.completion_by_gid.get(engine_gid, {"engineCompleted": True, "files": []})
+        if engine_gid in self.completion_by_gid:
+            return self.completion_by_gid[engine_gid]
+        save_dir, name = self.tasks_by_gid[engine_gid]
+        return {
+            "engineCompleted": True,
+            "totalBytes": 12,
+            "files": [{"path": str(save_dir / name), "size": 12}],
+        }
 
 
 class DownloadBackendTest(unittest.TestCase):
@@ -398,6 +408,122 @@ class DownloadBackendTest(unittest.TestCase):
             finally:
                 qb_srv.shutdown()
                 qb_srv.server_close()
+
+    def test_verify_complete_rejects_uncompleted_engine_preexisting_file_and_partial_multifile_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+            media_host.mkdir(parents=True, exist_ok=True)
+
+            # Pre-existing same-name file already sitting on disk BEFORE create_task!
+            stale_file = media_host / "SameNameRelease.iso"
+            stale_file.write_bytes(b"stale-16-bytes!!")
+
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "verify-guard",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            t1 = backend.create_task(
+                source_uri="https://mirrors.example.com/SameNameRelease.iso",
+                save_path="/MiShare/MediaLibrary",
+            )
+            tid1 = t1["id"]
+
+            # 1. Task at 0% (engineCompleted=False) MUST be rejected with ENGINE_NOT_COMPLETED even though SameNameRelease.iso exists!
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": False,
+                "totalBytes": 16,
+                "files": [{"path": str(stale_file), "size": 16}],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_0pct:
+                backend.mutate_task(task_id=tid1, action="verify_complete")
+            self.assertEqual(ctx_0pct.exception.code, "ENGINE_NOT_COMPLETED")
+            self.assertFalse(backend.get_status()["tasks"][0]["serverConfirmedCompleted"])
+
+            # 2. Even if engine erroneously reports completed, an untouched pre-existing file from before create_task is rejected!
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": True,
+                "totalBytes": 16,
+                "files": [{"path": str(stale_file), "size": 16}],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_stale:
+                backend.mutate_task(task_id=tid1, action="verify_complete")
+            self.assertEqual(ctx_stale.exception.code, "PREEXISTING_FILE_UNMODIFIED")
+
+            # 3. Empty manifest from engine is rejected!
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": True,
+                "totalBytes": 16,
+                "files": [],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_empty_manifest:
+                backend.mutate_task(task_id=tid1, action="verify_complete")
+            self.assertEqual(ctx_empty_manifest.exception.code, "ENGINE_MANIFEST_INVALID")
+
+            # 4. Multi-file torrent manifest: requires EVERY file in manifest to exist in sandbox with exact size!
+            t2 = backend.create_task(
+                source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=SeasonPack",
+                save_path="/MiShare/MediaLibrary",
+            )
+            tid2 = t2["id"]
+            pack_dir = media_host / "SeasonPack"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            ep1 = pack_dir / "ep01.mkv"
+            ep2 = pack_dir / "ep02.mkv"
+            ep1.write_bytes(b"episode-01")  # 10 B
+            # ep2 missing at first
+            driver.completion_by_gid["gid-2"] = {
+                "engineCompleted": True,
+                "totalBytes": 20,
+                "files": [
+                    {"path": str(ep1), "size": 10},
+                    {"path": str(ep2), "size": 10},
+                ],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_missing_ep2:
+                backend.mutate_task(task_id=tid2, action="verify_complete")
+            self.assertEqual(ctx_missing_ep2.exception.code, "PAYLOAD_NOT_ON_DISK")
+
+            # ep2 present with truncated size -> PAYLOAD_SIZE_MISMATCH
+            ep2.write_bytes(b"short")
+            with self.assertRaises(SecurityBoundaryError) as ctx_trunc_ep2:
+                backend.mutate_task(task_id=tid2, action="verify_complete")
+            self.assertEqual(ctx_trunc_ep2.exception.code, "PAYLOAD_SIZE_MISMATCH")
+
+            # Path outside sandbox reported by engine -> SANDBOX_VIOLATION
+            driver.completion_by_gid["gid-2"] = {
+                "engineCompleted": True,
+                "totalBytes": 10,
+                "files": [{"path": str(root / "outside.bin"), "size": 10}],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_escape:
+                backend.mutate_task(task_id=tid2, action="verify_complete")
+            self.assertEqual(ctx_escape.exception.code, "SANDBOX_VIOLATION")
+
+            # Once all manifest files are present inside sandbox with exact byte sizes -> confirmed!
+            ep2.write_bytes(b"episode-02")  # 10 B
+            driver.completion_by_gid["gid-2"] = {
+                "engineCompleted": True,
+                "totalBytes": 20,
+                "files": [
+                    {"path": str(ep1), "size": 10},
+                    {"path": str(ep2), "size": 10},
+                ],
+            }
+            confirmed = backend.mutate_task(task_id=tid2, action="verify_complete")["task"]
+            self.assertTrue(confirmed["serverConfirmedCompleted"])
+            self.assertEqual(confirmed["status"], "completed")
+
+            # Delete with files removes verified multi-file payloads while preserving unrelated files
+            backend.mutate_task(task_id=tid2, action="delete", delete_with_files=True)
+            self.assertFalse(ep1.exists())
+            self.assertFalse(ep2.exists())
+            self.assertTrue(stale_file.is_file())
 
 
 if __name__ == "__main__":

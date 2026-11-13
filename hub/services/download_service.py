@@ -594,6 +594,131 @@ def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
     raise ValueError(f"Unsupported download provider: {provider_id!r}")
 
 
+def _snapshot_preexisting_target(target_path: Path) -> dict[str, int] | None:
+    try:
+        lst = os.lstat(target_path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(lst.st_mode) or stat.S_ISLNK(lst.st_mode):
+        return None
+    return {
+        "size": int(lst.st_size),
+        "mtimeNs": int(lst.st_mtime_ns),
+        "ino": int(lst.st_ino),
+    }
+
+
+def _verify_engine_manifest_on_disk(
+    host_save_dir: Path,
+    manifest_files: list[dict[str, Any]],
+) -> tuple[int, list[str]]:
+    if not isinstance(manifest_files, list) or not manifest_files:
+        raise SecurityBoundaryError(
+            "ENGINE_MANIFEST_INVALID",
+            "下载引擎未返回有效的文件清单，拒绝确认完成",
+            int(HTTPStatus.CONFLICT),
+        )
+    save_root = host_save_dir.resolve()
+    if not save_root.exists() or save_root.is_symlink():
+        raise SecurityBoundaryError(
+            "PAYLOAD_NOT_ON_DISK",
+            "下载保存目录不存在或存在非法符号链接",
+            int(HTTPStatus.CONFLICT),
+        )
+
+    total_verified_bytes = 0
+    verified_rel_paths: list[str] = []
+    for entry in manifest_files:
+        if not isinstance(entry, dict):
+            raise SecurityBoundaryError(
+                "ENGINE_MANIFEST_INVALID",
+                "下载引擎文件清单项格式非法",
+                int(HTTPStatus.CONFLICT),
+            )
+        raw_path_str = str(entry.get("path") or entry.get("relPath") or "").strip()
+        if not raw_path_str or "\x00" in raw_path_str:
+            raise SecurityBoundaryError(
+                "ENGINE_MANIFEST_INVALID",
+                "下载引擎返回了空文件路径",
+                int(HTTPStatus.CONFLICT),
+            )
+        expected_file_sz = int(entry.get("size") or 0)
+        if expected_file_sz <= 0:
+            raise SecurityBoundaryError(
+                "ENGINE_MANIFEST_INVALID",
+                "下载引擎返回的文件预期大小无效 (<= 0 B)",
+                int(HTTPStatus.CONFLICT),
+            )
+
+        raw_p = Path(raw_path_str)
+        cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
+        cand_in_parent = cand.parent.resolve(strict=False) / cand.name
+        try:
+            rel_to_save = cand_in_parent.relative_to(save_root)
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "SANDBOX_VIOLATION",
+                "下载引擎报告的文件路径超出任务保存目录沙箱",
+                int(HTTPStatus.FORBIDDEN),
+            ) from exc
+        if not rel_to_save.parts or ".." in rel_to_save.parts:
+            raise SecurityBoundaryError(
+                "SANDBOX_VIOLATION",
+                "下载引擎报告的文件相对路径非法",
+                int(HTTPStatus.FORBIDDEN),
+            )
+
+        walk_cur = save_root
+        for part in rel_to_save.parts[:-1]:
+            walk_cur = walk_cur / part
+            try:
+                dir_st = os.lstat(walk_cur)
+            except FileNotFoundError as exc:
+                raise SecurityBoundaryError(
+                    "PAYLOAD_NOT_ON_DISK",
+                    "下载子目录尚未落盘",
+                    int(HTTPStatus.CONFLICT),
+                ) from exc
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                raise SecurityBoundaryError(
+                    "NON_REGULAR_PAYLOAD",
+                    "下载子目录包含符号链接或非常规目录节点",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+        leaf_target = walk_cur / rel_to_save.parts[-1]
+        try:
+            lst = os.lstat(leaf_target)
+        except FileNotFoundError as exc:
+            raise SecurityBoundaryError(
+                "PAYLOAD_NOT_ON_DISK",
+                "目标文件尚未落盘，拒绝标记为已完成",
+                int(HTTPStatus.CONFLICT),
+            ) from exc
+        if stat.S_ISLNK(lst.st_mode):
+            raise SecurityBoundaryError(
+                "PAYLOAD_NOT_ON_DISK",
+                "目标文件存在非法符号链接，拒绝标记为已完成",
+                int(HTTPStatus.CONFLICT),
+            )
+        if not stat.S_ISREG(lst.st_mode):
+            raise SecurityBoundaryError(
+                "NON_REGULAR_PAYLOAD",
+                "下载落盘目标不是常规文件",
+                int(HTTPStatus.CONFLICT),
+            )
+        if lst.st_size != expected_file_sz:
+            raise SecurityBoundaryError(
+                "PAYLOAD_SIZE_MISMATCH",
+                f"落盘文件大小 ({lst.st_size} B) 与引擎清单预期 ({expected_file_sz} B) 不一致",
+                int(HTTPStatus.CONFLICT),
+            )
+        total_verified_bytes += lst.st_size
+        verified_rel_paths.append(rel_to_save.as_posix())
+
+    return total_verified_bytes, verified_rel_paths
+
+
 class DownloadBackend:
     """Zero-trust download task & speed limit backend for `qbittorrent` or `motrix`."""
 
@@ -721,6 +846,7 @@ class DownloadBackend:
         with self._lock:
             idx = len(self._state["tasks"]) + 1
             inferred_name = infer_download_task_name(valid_uri, fallback_index=idx)
+            preexisting_target = _snapshot_preexisting_target(host_save_dir / inferred_name)
             engine_gid = self.driver.add_uri(valid_uri, host_save_dir, inferred_name)
             prefix = "qb" if self.provider_id == "qbittorrent" else "mx"
             task_id = f"{prefix}-task-{secrets.token_hex(6)}"
@@ -736,6 +862,8 @@ class DownloadBackend:
                 "sourceUri": valid_uri,
                 "sizeText": "待解析",
                 "expectedBytes": 0,
+                "preexistingTarget": preexisting_target,
+                "verifiedFiles": [],
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
                 "etaText": "正在建立连接…",
@@ -823,23 +951,58 @@ class DownloadBackend:
 
             if action == "verify_complete":
                 _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
-                target_file = host_save_dir / task["name"]
-                if not target_file.exists() or target_file.is_symlink():
+                engine_state = self.driver.query_task_completion(gid)
+                if not isinstance(engine_state, dict) or not bool(engine_state.get("engineCompleted")):
                     raise SecurityBoundaryError(
-                        "PAYLOAD_NOT_ON_DISK",
-                        "目标文件尚未落盘或存在非法符号链接，拒绝标记为已完成",
+                        "ENGINE_NOT_COMPLETED",
+                        "下载引擎尚未完成全部数据分片接收，拒绝标记为已完成",
                         int(HTTPStatus.CONFLICT),
                     )
-                lst = os.lstat(target_file)
-                if not stat.S_ISREG(lst.st_mode):
-                    raise SecurityBoundaryError("NON_REGULAR_PAYLOAD", "下载落盘目标不是常规文件")
-                expected_sz = int(task.get("expectedBytes") or 0)
-                if expected_sz > 0 and lst.st_size != expected_sz:
+                engine_total = int(engine_state.get("totalBytes") or 0)
+                if engine_total <= 0:
+                    raise SecurityBoundaryError(
+                        "ENGINE_MANIFEST_INVALID",
+                        "下载引擎未报告有效的已完成总字节数",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                verified_total, verified_rel_paths = _verify_engine_manifest_on_disk(
+                    host_save_dir,
+                    list(engine_state.get("files") or []),
+                )
+                if verified_total != engine_total:
                     raise SecurityBoundaryError(
                         "PAYLOAD_SIZE_MISMATCH",
-                        f"落盘文件大小 ({lst.st_size} B) 与预期 ({expected_sz} B) 不一致",
+                        f"落盘清单总大小 ({verified_total} B) 与引擎报告总大小 ({engine_total} B) 不一致",
                         int(HTTPStatus.CONFLICT),
                     )
+                expected_sz = int(task.get("expectedBytes") or 0)
+                if expected_sz > 0 and verified_total != expected_sz:
+                    raise SecurityBoundaryError(
+                        "PAYLOAD_SIZE_MISMATCH",
+                        f"落盘文件大小 ({verified_total} B) 与预期 ({expected_sz} B) 不一致",
+                        int(HTTPStatus.CONFLICT),
+                    )
+
+                preexisting = task.get("preexistingTarget")
+                if (
+                    isinstance(preexisting, dict)
+                    and len(verified_rel_paths) == 1
+                    and verified_rel_paths[0] == task["name"]
+                ):
+                    lst_main = os.lstat(host_save_dir.resolve() / task["name"])
+                    if (
+                        int(lst_main.st_size) == int(preexisting.get("size", -1))
+                        and int(lst_main.st_mtime_ns) == int(preexisting.get("mtimeNs", -1))
+                        and int(lst_main.st_ino) == int(preexisting.get("ino", -1))
+                    ):
+                        raise SecurityBoundaryError(
+                            "PREEXISTING_FILE_UNMODIFIED",
+                            "目标路径仅存在创建任务前的同名旧文件且未被引擎更新，拒绝误判为已完成",
+                            int(HTTPStatus.CONFLICT),
+                        )
+
+                task["expectedBytes"] = verified_total
+                task["verifiedFiles"] = verified_rel_paths
                 task["percent"] = 100
                 task["serverConfirmedCompleted"] = True
                 task["status"] = "completed"
@@ -855,16 +1018,24 @@ class DownloadBackend:
             self.driver.apply_action(gid, "delete")
             if delete_with_files:
                 _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
-                for candidate_file in (
-                    host_save_dir / task["name"],
-                    host_save_dir / f"{task['name']}.aria2",
-                    host_save_dir / f"{task['name']}.!qB",
-                ):
+                save_root = host_save_dir.resolve()
+                candidates: list[Path] = [
+                    save_root / task["name"],
+                    save_root / f"{task['name']}.aria2",
+                    save_root / f"{task['name']}.!qB",
+                ]
+                for rel_verified in task.get("verifiedFiles") or []:
+                    rel_p = Path(str(rel_verified))
+                    if not rel_p.is_absolute() and ".." not in rel_p.parts and rel_p.parts:
+                        candidates.append(save_root / rel_p)
+                for candidate_file in candidates:
                     try:
+                        cand_parent = candidate_file.parent.resolve(strict=False)
+                        cand_parent.relative_to(save_root)
                         lst = os.lstat(candidate_file)
                         if stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode):
                             candidate_file.unlink(missing_ok=True)
-                    except FileNotFoundError:
+                    except (FileNotFoundError, ValueError):
                         pass
             self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
             self._persist_locked()
