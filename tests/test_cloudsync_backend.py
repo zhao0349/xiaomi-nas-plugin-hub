@@ -1941,6 +1941,495 @@ class CloudSyncBackendTest(unittest.TestCase):
                 qr_srv.shutdown()
                 qr_srv.server_close()
 
+    def test_paused_directory_mutations_reconcile_via_identity_ledger_without_skipping_new_or_modified_files(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            up_115_dir = pool_mount / "u10001" / "MiShare" / "Mutate115"
+            up_ali_dir = pool_mount / "u10001" / "MiShare" / "MutateAliUp"
+            dl_ali_dir = pool_mount / "u10001" / "MiShare" / "MutateAliDl"
+            up_115_dir.mkdir(parents=True, exist_ok=True)
+            up_ali_dir.mkdir(parents=True, exist_ok=True)
+            dl_ali_dir.mkdir(parents=True, exist_ok=True)
+
+            # --- Part 1: 115 Open upload paused after `a-keep.txt` & `a-modify.txt` complete;
+            # while paused: insert `00-new.txt`, modify `a-modify.txt` (same 1,000B size, new SHA-1), delete `c-gone.txt` ---
+            keep_bytes = b"K" * 1000
+            mod_v1_bytes = b"M" * 1000
+            mod_v2_bytes = b"N" * 1000
+            pending_bytes = b"B" * 1000
+            new_head_bytes = b"Z" * 1000
+            (up_115_dir / "a-keep.txt").write_bytes(keep_bytes)
+            (up_115_dir / "a-modify.txt").write_bytes(mod_v1_bytes)
+            (up_115_dir / "b-pending.txt").write_bytes(pending_bytes)
+            (up_115_dir / "c-gone.txt").write_bytes(b"G" * 800)
+
+            b_init_entered_115 = threading.Event()
+            b_init_release_115 = threading.Event()
+            block_b_115 = [True]
+            oss_parts_115: dict[str, dict[int, bytes]] = {}
+            committed_115: dict[str, bytes] = {}
+            upload_counts_115: dict[str, int] = {}
+            seq_115 = [0]
+            srv_115_url = [""]
+
+            class Mutate115Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_bytes(self, status: int, raw: bytes, ctype: str = "application/json", extra: dict[str, str] | None = None) -> None:
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw)))
+                    for hk, hv in (extra or {}).items():
+                        self.send_header(hk, hv)
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    self._send_bytes(status, json.dumps(obj).encode("utf-8"))
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/open/upload/get_token":
+                        self._send_json(
+                            200,
+                            {
+                                "state": True,
+                                "data": {
+                                    "endpoint": srv_115_url[0],
+                                    "AccessKeyId": "sts-ak-mut",
+                                    "AccessKeySecret": "sts-sk-mut",
+                                    "SecurityToken": "sts-tok-mut",
+                                },
+                            },
+                        )
+                        return
+                    self._send_json(404, {"state": False})
+
+                def do_PUT(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    chunk = self.rfile.read(length) if length > 0 else b""
+                    if parsed.path.startswith("/bkt115/") and "partNumber" in q and "uploadId" in q:
+                        uid = q["uploadId"][0]
+                        pnum = int(q["partNumber"][0])
+                        oss_parts_115.setdefault(uid, {})[pnum] = chunk
+                        etag = f'"{hashlib.md5(chunk).hexdigest()}"'
+                        self._send_bytes(200, b"", "text/plain", {"ETag": etag})
+                        return
+                    self._send_json(404, {"state": False})
+
+                def do_POST(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    if parsed.path == "/open/authDeviceCode":
+                        self._send_json(
+                            200,
+                            {"state": True, "data": {"uid": "m115-uid", "qrcode": "https://qrcode.115.com/m115", "expires_in": 300}},
+                        )
+                        return
+                    if parsed.path == "/open/deviceCodeToToken":
+                        self._send_json(
+                            200,
+                            {
+                                "state": True,
+                                "data": {
+                                    "access_token": "m115-tok",
+                                    "refresh_token": "m115-ref",
+                                    "user_id": "m115-owner",
+                                    "user_name": "目录变更校验账号",
+                                },
+                            },
+                        )
+                        return
+                    if parsed.path == "/open/folder/get_info":
+                        self._send_json(200, {"state": True, "data": {"file_id": "cid-mut-115"}})
+                        return
+                    if parsed.path == "/open/upload/init":
+                        form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8")).items()}
+                        fname = form.get("file_name", "")
+                        if fname == "b-pending.txt" and block_b_115[0]:
+                            block_b_115[0] = False
+                            b_init_entered_115.set()
+                            b_init_release_115.wait(timeout=5.0)
+                        seq_115[0] += 1
+                        cb_var = json.dumps({"x:fname": fname})
+                        self._send_json(
+                            200,
+                            {
+                                "state": True,
+                                "data": {
+                                    "status": 1,
+                                    "bucket": "bkt115",
+                                    "object": f"obj/{seq_115[0]}-{fname}",
+                                    "pick_code": f"pc-{seq_115[0]}",
+                                    "callback": {"callback": "cb-mut", "callback_var": cb_var},
+                                },
+                            },
+                        )
+                        return
+                    if parsed.path.startswith("/bkt115/") and parsed.query == "uploads":
+                        seq_115[0] += 1
+                        uid = f"mp-mut-{seq_115[0]}"
+                        xml = f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
+                        self._send_bytes(200, xml.encode("utf-8"), "application/xml")
+                        return
+                    if parsed.path.startswith("/bkt115/") and "uploadId" in q:
+                        uid = q["uploadId"][0]
+                        cb_var_raw = base64.b64decode(self.headers.get("x-oss-callback-var", "")).decode("utf-8")
+                        fname = json.loads(cb_var_raw)["x:fname"]
+                        root_xml = ET.fromstring(raw.decode("utf-8"))
+                        assembled = bytearray()
+                        for pel in root_xml:
+                            pn_el = pel.find("PartNumber")
+                            assert pn_el is not None and pn_el.text
+                            assembled.extend(oss_parts_115[uid][int(pn_el.text)])
+                        committed_115[fname] = bytes(assembled)
+                        upload_counts_115[fname] = upload_counts_115.get(fname, 0) + 1
+                        self._send_json(200, {"state": True, "data": {"file_id": f"done-{fname}"}})
+                        return
+                    self._send_json(404, {"state": False})
+
+            srv_115 = ThreadingHTTPServer(("127.0.0.1", 0), Mutate115Handler)
+            threading.Thread(target=srv_115.serve_forever, daemon=True).start()
+            srv_115_url[0] = f"http://127.0.0.1:{srv_115.server_address[1]}"
+            state_115 = root / "mut-115-state"
+            backend_115 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_115,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"115sync": srv_115_url[0]},
+                ),
+            )
+            try:
+                backend_115.verify_and_save_app_id("m115-app-1")
+                backend_115.poll_qr_session()
+                t115 = backend_115.create_task(
+                    name="115目录变更续传验证",
+                    direction="upload",
+                    nas_path="/MiShare/Mutate115",
+                    cloud_path="/Backup/Mutate115",
+                    schedule="manual",
+                )
+                backend_115.mutate_task(task_id=t115["id"], action="run_now")
+                self.assertTrue(b_init_entered_115.wait(timeout=4.0))
+                # At this exact point: `a-keep.txt` (1,000B) and `a-modify.txt` (1,000B) are server-confirmed (`offsetBytes == 2000`)
+                self.assertEqual(committed_115["a-keep.txt"], keep_bytes)
+                self.assertEqual(committed_115["a-modify.txt"], mod_v1_bytes)
+                backend_115.mutate_task(task_id=t115["id"], action="pause")
+                b_init_release_115.set()
+                time.sleep(0.1)
+
+                # Mutate local directory while paused:
+                # 1) Insert `00-new.txt` (1,000B) BEFORE `a-keep.txt`
+                # 2) Modify `a-modify.txt` with same 1,000B size but new content
+                # 3) Delete `c-gone.txt`
+                (up_115_dir / "00-new.txt").write_bytes(new_head_bytes)
+                (up_115_dir / "a-modify.txt").write_bytes(mod_v2_bytes)
+                (up_115_dir / "c-gone.txt").unlink()
+
+                backend_115.mutate_task(task_id=t115["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                cur_115 = {}
+                while time.monotonic() < deadline:
+                    cur_115 = next(t for t in backend_115.get_status()["tasks"] if t["id"] == t115["id"])
+                    if cur_115["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_115.get("serverConfirmedCompleted"))
+                # Newly inserted `00-new.txt` MUST NOT be skipped by `resume_offset_bytes`!
+                self.assertEqual(committed_115["00-new.txt"], new_head_bytes)
+                self.assertEqual(upload_counts_115["00-new.txt"], 1)
+                # Unchanged `a-keep.txt` MUST be skipped via identity-bound ledger (uploaded only once!)
+                self.assertEqual(committed_115["a-keep.txt"], keep_bytes)
+                self.assertEqual(upload_counts_115["a-keep.txt"], 1)
+                # Same-size modified `a-modify.txt` MUST be detected via SHA-1 mismatch and re-uploaded!
+                self.assertEqual(committed_115["a-modify.txt"], mod_v2_bytes)
+                self.assertEqual(upload_counts_115["a-modify.txt"], 2)
+                # Pending `b-pending.txt` finishes cleanly; deleted `c-gone.txt` is pruned cleanly
+                self.assertEqual(committed_115["b-pending.txt"], pending_bytes)
+                self.assertNotIn("c-gone.txt", committed_115)
+                self.assertEqual(list(state_115.rglob("*.upload-session.json")), [])
+            finally:
+                b_init_release_115.set()
+                backend_115.close()
+                srv_115.shutdown()
+                srv_115.server_close()
+
+            # --- Part 2: AliyunDrive upload & download directory mutations while paused ---
+            (up_ali_dir / "a-old.txt").write_bytes(keep_bytes)
+            (up_ali_dir / "b-pending.txt").write_bytes(pending_bytes)
+
+            dl_a_bytes = b"A" * 65536
+            dl_b_bytes = (b"1" * 65536) + (b"2" * 65536)
+            dl_new_bytes = b"0" * 131072
+            remote_dl_items: list[dict[str, Any]] = [
+                {
+                    "file_id": "dl-fid-a",
+                    "name": "a-done.bin",
+                    "type": "file",
+                    "size": len(dl_a_bytes),
+                    "content_hash_name": "sha1",
+                    "content_hash": hashlib.sha1(dl_a_bytes).hexdigest(),
+                },
+                {
+                    "file_id": "dl-fid-b",
+                    "name": "b-part.bin",
+                    "type": "file",
+                    "size": len(dl_b_bytes),
+                    "content_hash_name": "sha1",
+                    "content_hash": hashlib.sha1(dl_b_bytes).hexdigest(),
+                },
+            ]
+            dl_blobs = {
+                "dl-fid-a": dl_a_bytes,
+                "dl-fid-b": dl_b_bytes,
+                "dl-fid-00": dl_new_bytes,
+            }
+
+            ali_b_create_entered = threading.Event()
+            ali_b_create_release = threading.Event()
+            block_ali_up_b = [True]
+            ali_dl_mid_entered = threading.Event()
+            ali_dl_mid_release = threading.Event()
+            block_ali_dl_b = [True]
+
+            ali_up_buffers: dict[str, dict[int, bytes]] = {}
+            ali_up_names: dict[str, str] = {}
+            ali_up_committed: dict[str, bytes] = {}
+            ali_up_counts: dict[str, int] = {}
+            ali_dl_get_counts: dict[str, int] = {}
+            ali_b_ranges: list[str] = []
+            ali_seq = [0]
+            srv_ali_url = [""]
+
+            class MutateAliHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/oauth/qrcode/mali-sid/status":
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "mali-code"})
+                        return
+                    if parsed.path.startswith("/oss-ali/dl/"):
+                        fid = parsed.path.rsplit("/", 1)[-1]
+                        blob = dl_blobs[fid]
+                        rng = self.headers.get("Range", "")
+                        if fid == "dl-fid-b":
+                            ali_b_ranges.append(rng)
+                            if block_ali_dl_b[0]:
+                                block_ali_dl_b[0] = False
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.end_headers()
+                                self.wfile.write(blob[:65536])
+                                self.wfile.flush()
+                                ali_dl_mid_entered.set()
+                                ali_dl_mid_release.wait(timeout=5.0)
+                                return
+                        if rng.startswith("bytes="):
+                            start_idx = int(rng.split("=", 1)[1].split("-", 1)[0])
+                            sub = blob[start_idx:]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Range", f"bytes {start_idx}-{len(blob) - 1}/{len(blob)}")
+                            self.send_header("Content-Length", str(len(sub)))
+                            self.end_headers()
+                            self.wfile.write(sub)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(blob)))
+                        self.end_headers()
+                        self.wfile.write(blob)
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_PUT(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    chunk = self.rfile.read(length) if length > 0 else b""
+                    if parsed.path.startswith("/oss-ali/up/"):
+                        _, _, _, uid, p_str = parsed.path.split("/", 4)
+                        ali_up_buffers.setdefault(uid, {})[int(p_str)] = chunk
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json(200, {"sid": "mali-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/mali", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        self._send_json(200, {"access_token": "mali-tok", "refresh_token": "mali-ref", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json(200, {"user_id": "mali-owner", "nick_name": "阿里续传对账", "default_drive_id": "drv-mut"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._send_json(200, {"file_id": "ali-dl-root", "type": "folder"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        self._send_json(200, {"items": list(remote_dl_items), "next_marker": ""})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        fid = str(body.get("file_id") or "")
+                        ali_dl_get_counts[fid] = ali_dl_get_counts.get(fid, 0) + 1
+                        self._send_json(200, {"url": f"{srv_ali_url[0]}/oss-ali/dl/{fid}"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            self._send_json(200, {"file_id": "ali-up-root", "type": "folder"})
+                            return
+                        fname = str(body.get("name") or "")
+                        if fname == "b-pending.txt" and block_ali_up_b[0]:
+                            block_ali_up_b[0] = False
+                            ali_b_create_entered.set()
+                            ali_b_create_release.wait(timeout=5.0)
+                        ali_seq[0] += 1
+                        fid = f"ali-f-{ali_seq[0]}"
+                        uid = f"ali-u-{ali_seq[0]}"
+                        ali_up_names[uid] = fname
+                        plist = [
+                            {"part_number": p["part_number"], "upload_url": f"{srv_ali_url[0]}/oss-ali/up/{uid}/{p['part_number']}"}
+                            for p in body.get("part_info_list", [])
+                        ]
+                        self._send_json(200, {"file_id": fid, "upload_id": uid, "rapid_upload": False, "part_info_list": plist})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/complete":
+                        uid = str(body.get("upload_id") or "")
+                        fname = ali_up_names[uid]
+                        assembled = b"".join(v for _, v in sorted(ali_up_buffers[uid].items()))
+                        ali_up_committed[fname] = assembled
+                        ali_up_counts[fname] = ali_up_counts.get(fname, 0) + 1
+                        self._send_json(200, {"file_id": body["file_id"], "name": fname})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            srv_ali = ThreadingHTTPServer(("127.0.0.1", 0), MutateAliHandler)
+            threading.Thread(target=srv_ali.serve_forever, daemon=True).start()
+            srv_ali_url[0] = f"http://127.0.0.1:{srv_ali.server_address[1]}"
+            state_ali = root / "mut-ali-state"
+            backend_ali = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=state_ali,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"aliyundrivesync": srv_ali_url[0]},
+                ),
+            )
+            try:
+                backend_ali.verify_and_save_app_id("mali-app-1")
+                backend_ali.poll_qr_session()
+
+                # 2a. AliyunDrive upload: exact `a-old.txt` + `b-pending.txt` + inserted `00-new.txt` scenario
+                t_ali_up = backend_ali.create_task(
+                    name="阿里云盘上传新增文件续传对账",
+                    direction="upload",
+                    nas_path="/MiShare/MutateAliUp",
+                    cloud_path="/AliBackup/MutateUp",
+                    schedule="manual",
+                )
+                backend_ali.mutate_task(task_id=t_ali_up["id"], action="run_now")
+                self.assertTrue(ali_b_create_entered.wait(timeout=4.0))
+                self.assertEqual(ali_up_committed["a-old.txt"], keep_bytes)
+                backend_ali.mutate_task(task_id=t_ali_up["id"], action="pause")
+                ali_b_create_release.set()
+                time.sleep(0.1)
+
+                (up_ali_dir / "00-new.txt").write_bytes(new_head_bytes)
+                backend_ali.mutate_task(task_id=t_ali_up["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                cur_ali_up = {}
+                while time.monotonic() < deadline:
+                    cur_ali_up = next(t for t in backend_ali.get_status()["tasks"] if t["id"] == t_ali_up["id"])
+                    if cur_ali_up["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_ali_up.get("serverConfirmedCompleted"))
+                self.assertEqual(ali_up_committed["00-new.txt"], new_head_bytes)
+                self.assertEqual(ali_up_counts["a-old.txt"], 1)
+                self.assertEqual(ali_up_committed["b-pending.txt"], pending_bytes)
+
+                # 2b. AliyunDrive download: `a-done.bin` finishes, `b-part.bin` pauses after writing 64 KiB `.part`,
+                # then `00-inserted.bin` is added remotely BEFORE `a-done.bin` & `b-part.bin`!
+                t_ali_dl = backend_ali.create_task(
+                    name="阿里云盘下载远端新增文件续传对账",
+                    direction="download",
+                    nas_path="/MiShare/MutateAliDl",
+                    cloud_path="/AliBackup/MutateDl",
+                    schedule="manual",
+                )
+                backend_ali.mutate_task(task_id=t_ali_dl["id"], action="run_now")
+                self.assertTrue(ali_dl_mid_entered.wait(timeout=4.0))
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not list(dl_ali_dir.glob(".*.part")):
+                    time.sleep(0.02)
+                backend_ali.mutate_task(task_id=t_ali_dl["id"], action="pause")
+                ali_dl_mid_release.set()
+                time.sleep(0.1)
+
+                # Insert `00-inserted.bin` at the head of remote directory while download is paused
+                remote_dl_items.insert(
+                    0,
+                    {
+                        "file_id": "dl-fid-00",
+                        "name": "00-inserted.bin",
+                        "type": "file",
+                        "size": len(dl_new_bytes),
+                        "content_hash_name": "sha1",
+                        "content_hash": hashlib.sha1(dl_new_bytes).hexdigest(),
+                    },
+                )
+                backend_ali.mutate_task(task_id=t_ali_dl["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                cur_ali_dl = {}
+                while time.monotonic() < deadline:
+                    cur_ali_dl = next(t for t in backend_ali.get_status()["tasks"] if t["id"] == t_ali_dl["id"])
+                    if cur_ali_dl["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_ali_dl.get("serverConfirmedCompleted"))
+                self.assertEqual((dl_ali_dir / "00-inserted.bin").read_bytes(), dl_new_bytes)
+                self.assertEqual((dl_ali_dir / "a-done.bin").read_bytes(), dl_a_bytes)
+                self.assertEqual((dl_ali_dir / "b-part.bin").read_bytes(), dl_b_bytes)
+                # `a-done.bin` was NOT re-downloaded despite `00-inserted.bin` shifting `global_cursor`!
+                self.assertEqual(ali_dl_get_counts["dl-fid-a"], 1)
+                # `b-part.bin` resumed from byte 65,536 via identity-bound `partialFiles` ledger entry!
+                self.assertIn("bytes=65536-", ali_b_ranges)
+                self.assertEqual(list(state_ali.rglob("*.upload-session.json")), [])
+            finally:
+                ali_b_create_release.set()
+                ali_dl_mid_release.set()
+                backend_ali.close()
+                srv_ali.shutdown()
+                srv_ali.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
