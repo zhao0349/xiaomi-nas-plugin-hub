@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import threading
 import time
 import urllib.error
@@ -54,6 +55,12 @@ from ..security import (
 VALID_PROVIDERS = ("115sync", "aliyundrivesync")
 VALID_DIRECTIONS = ("upload", "download")
 VALID_SCHEDULES = ("manual", "1h", "6h", "24h")
+SCHEDULE_INTERVAL_SECONDS: dict[str, int] = {
+    "1h": 3600,
+    "6h": 21600,
+    "24h": 86400,
+}
+TRANSFER_CHUNK_BYTES = 65536
 APP_ID_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$")
 SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{1,127}$")
 
@@ -69,7 +76,7 @@ class CloudProviderError(RuntimeError):
 
 
 class CloudProviderGateway(Protocol):
-    """Pluggable OAuth device-flow & account verification gateway (never fakes OAuth success)."""
+    """Pluggable OAuth device-flow, health probe, and resumable transfer gateway (never fakes OAuth/transfer)."""
 
     def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
         """Verify candidate App ID with official OAuth device endpoint and return QR session metadata.
@@ -102,12 +109,55 @@ class CloudProviderGateway(Protocol):
     ) -> dict[str, Any]:
         """Verify active account token & App ID validity against provider API."""
 
+    def execute_resumable_sync(
+        self,
+        *,
+        provider_id: str,
+        app_id: str,
+        access_token: str,
+        direction: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+    ) -> dict[str, Any]:
+        """Execute a real resumable upload or download batch with 64 KiB streaming buffers."""
+
+
+def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, int]]:
+    save_root = host_nas_dir.resolve()
+    if not save_root.exists():
+        return []
+    root_st = os.lstat(save_root)
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "本地同步源目录存在非法符号链接")
+
+    collected: list[tuple[str, Path, int]] = []
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        for child in sorted(cur_dir.iterdir(), key=lambda p: p.name):
+            name = child.name
+            if name.startswith(".") and (name.endswith(".part") or name.endswith(".tmp")):
+                continue
+            lst = os.lstat(child)
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"拒绝同步符号链接节点: {name}")
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+            if stat.S_ISDIR(lst.st_mode):
+                _walk(child, rel_posix)
+            elif stat.S_ISREG(lst.st_mode):
+                collected.append((rel_posix, child, int(lst.st_size)))
+
+    _walk(save_root, "")
+    return collected
+
 
 class RealHttpCloudProviderGateway:
-    """Production HTTPS gateway calling official 115 / AliyunDrive OAuth device endpoints.
+    """Production HTTPS gateway calling official 115 / AliyunDrive OAuth & file transfer endpoints.
 
-    Follows AGENTS.md boundary: never fabricates authorization completion when external OAuth
-    credentials or network reachability are absent.
+    Follows AGENTS.md boundary: never fabricates authorization completion or fake transfers when
+    external OAuth credentials or network reachability are absent.
     """
 
     ENDPOINTS: dict[str, tuple[str, str]] = {
@@ -120,12 +170,67 @@ class RealHttpCloudProviderGateway:
             "https://openapi.alipan.com/oauth/access_token",
         ),
     }
+    TRANSFER_BASES: dict[str, str] = {
+        "115sync": "https://proapi.115.com",
+        "aliyundrivesync": "https://openapi.alipan.com",
+    }
+    TRANSFER_ROUTES: dict[str, dict[str, str]] = {
+        "115sync": {
+            "health": "/open/user/info",
+            "list": "/open/ufile/files",
+            "upload_chunk": "/open/upload/chunk",
+            "upload_complete": "/open/upload/complete",
+            "download": "/open/ufile/download",
+        },
+        "aliyundrivesync": {
+            "health": "/adrive/v1.0/user/getDriveInfo",
+            "list": "/adrive/v1.0/openFile/list",
+            "upload_chunk": "/adrive/v1.0/openFile/upload_chunk",
+            "upload_complete": "/adrive/v1.0/openFile/complete",
+            "download": "/adrive/v1.0/openFile/download",
+        },
+    }
 
-    def __init__(self, timeout_sec: float = 8.0) -> None:
+    def __init__(
+        self,
+        timeout_sec: float = 8.0,
+        api_base_overrides: dict[str, str] | None = None,
+    ) -> None:
         self.timeout_sec = timeout_sec
+        self.api_base_overrides = {
+            k: v.rstrip("/") for k, v in (api_base_overrides or {}).items() if v
+        }
+
+    def _oauth_urls(self, provider_id: str) -> tuple[str, str]:
+        override = self.api_base_overrides.get(provider_id)
+        if override:
+            default_auth, default_token = self.ENDPOINTS[provider_id]
+            auth_path = urllib.parse.urlsplit(default_auth).path
+            token_path = urllib.parse.urlsplit(default_token).path
+            return f"{override}{auth_path}", f"{override}{token_path}"
+        return self.ENDPOINTS[provider_id]
+
+    def _transfer_base(self, provider_id: str) -> str:
+        return self.api_base_overrides.get(provider_id) or self.TRANSFER_BASES[provider_id]
+
+    @staticmethod
+    def _map_http_error(exc: Exception) -> CloudProviderError:
+        if isinstance(exc, CloudProviderError):
+            return exc
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                err_body = exc.read(8192).decode("utf-8", errors="ignore").lower()
+            finally:
+                exc.close()
+            if "client_id" in err_body or "invalid_app" in err_body or "app_id" in err_body:
+                return CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+            if exc.code in (401, 403):
+                return CloudProviderError("auth_expired", "登录授权已过期，请重新扫码授权")
+            return CloudProviderError("network_error", f"远端云盘接口响应异常 (HTTP {exc.code})")
+        return CloudProviderError("network_error", "暂时无法连接远端云盘服务")
 
     def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
-        auth_url, _ = self.ENDPOINTS[provider_id]
+        auth_url, _ = self._oauth_urls(provider_id)
         payload = urllib.parse.urlencode({"client_id": app_id, "scope": "user:base,file:all:read,file:all:write"}).encode(
             "utf-8"
         )
@@ -170,7 +275,7 @@ class RealHttpCloudProviderGateway:
         app_id: str,
         qr_code_token: str,
     ) -> dict[str, Any]:
-        _, token_url = self.ENDPOINTS[provider_id]
+        _, token_url = self._oauth_urls(provider_id)
         payload = urllib.parse.urlencode(
             {"client_id": app_id, "code": qr_code_token, "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}
         ).encode("utf-8")
@@ -215,9 +320,270 @@ class RealHttpCloudProviderGateway:
         app_id: str,
         access_token: str,
     ) -> dict[str, Any]:
-        if not access_token:
+        if not app_id or not access_token:
             raise CloudProviderError("auth_expired", "登录授权已过期")
+        base = self._transfer_base(provider_id)
+        route = self.TRANSFER_ROUTES[provider_id]["health"]
+        req = urllib.request.Request(
+            f"{base}{route}",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "X-Client-Id": app_id,
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw = resp.read(32768)
+                if raw:
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        err_code = str(parsed.get("code") or parsed.get("error") or "").lower()
+                        if err_code in ("auth_expired", "invalid_token", "401"):
+                            raise CloudProviderError("auth_expired", "登录授权已过期")
+                        if err_code in ("invalid_app_id", "invalid_client"):
+                            raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+        except Exception as exc:
+            raise self._map_http_error(exc) from exc
         return {"ok": True}
+
+    def execute_resumable_sync(
+        self,
+        *,
+        provider_id: str,
+        app_id: str,
+        access_token: str,
+        direction: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+    ) -> dict[str, Any]:
+        if not app_id or not access_token:
+            raise CloudProviderError("auth_expired", "登录授权已失效，无法执行同步任务")
+        base = self._transfer_base(provider_id)
+        routes = self.TRANSFER_ROUTES[provider_id]
+        common_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "X-Client-Id": app_id,
+            "Accept": "application/json",
+        }
+
+        if direction == "upload":
+            local_entries = _collect_local_regular_files(host_nas_dir)
+            total_bytes = sum(sz for _, _, sz in local_entries)
+            global_cursor = 0
+            committed_meta: list[dict[str, Any]] = []
+
+            for rel_posix, file_path, file_size in local_entries:
+                local_start = max(0, min(file_size, int(resume_offset_bytes) - global_cursor))
+                hasher = hashlib.sha256()
+                with file_path.open("rb") as fh:
+                    pos = 0
+                    while pos < local_start:
+                        skip_buf = fh.read(min(TRANSFER_CHUNK_BYTES, local_start - pos))
+                        if not skip_buf:
+                            break
+                        hasher.update(skip_buf)
+                        pos += len(skip_buf)
+
+                    while pos < file_size:
+                        pct_before = int((global_cursor + pos) * 100 // max(1, total_bytes))
+                        if not progress_callback(pct_before, global_cursor + pos, False):
+                            return {"aborted": True, "offsetBytes": global_cursor + pos}
+                        chunk = fh.read(TRANSFER_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        chunk_req = urllib.request.Request(
+                            f"{base}{routes['upload_chunk']}",
+                            data=chunk,
+                            headers={
+                                **common_headers,
+                                "Content-Type": "application/octet-stream",
+                                "X-Cloud-Path": urllib.parse.quote(cloud_path),
+                                "X-File-Relpath": urllib.parse.quote(rel_posix),
+                                "Content-Range": f"bytes {pos}-{pos + len(chunk) - 1}/{file_size}",
+                            },
+                            method="PUT",
+                        )
+                        try:
+                            with urllib.request.urlopen(chunk_req, timeout=self.timeout_sec) as resp:
+                                resp.read(4096)
+                        except Exception as exc:
+                            raise self._map_http_error(exc) from exc
+                        pos += len(chunk)
+                        pct_after = int((global_cursor + pos) * 100 // max(1, total_bytes))
+                        if not progress_callback(min(99, pct_after), global_cursor + pos, False):
+                            return {"aborted": True, "offsetBytes": global_cursor + pos}
+
+                committed_meta.append(
+                    {"name": rel_posix, "size": file_size, "sha256": hasher.hexdigest()}
+                )
+                global_cursor += file_size
+
+            if not progress_callback(100, total_bytes, False):
+                return {"aborted": True, "offsetBytes": total_bytes}
+            commit_body = json.dumps(
+                {"cloudPath": cloud_path, "files": committed_meta}, ensure_ascii=False
+            ).encode("utf-8")
+            commit_req = urllib.request.Request(
+                f"{base}{routes['upload_complete']}",
+                data=commit_body,
+                headers={**common_headers, "Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(commit_req, timeout=self.timeout_sec) as resp:
+                    raw_commit = json.loads(resp.read(65536).decode("utf-8") or "{}")
+            except Exception as exc:
+                raise self._map_http_error(exc) from exc
+            if isinstance(raw_commit, dict) and raw_commit.get("ok") is False:
+                raise CloudProviderError("network_error", "远端云盘未确认分片合并完成")
+
+            progress_callback(100, total_bytes, True)
+            return {"completed": True, "transferredBytes": total_bytes}
+
+        # direction == "download"
+        list_url = f"{base}{routes['list']}?path={urllib.parse.quote(cloud_path)}"
+        list_req = urllib.request.Request(list_url, headers=common_headers, method="GET")
+        try:
+            with urllib.request.urlopen(list_req, timeout=self.timeout_sec) as resp:
+                raw_list = json.loads(resp.read(262144).decode("utf-8") or "{}")
+        except Exception as exc:
+            raise self._map_http_error(exc) from exc
+
+        items_raw = (
+            raw_list.get("files")
+            if isinstance(raw_list, dict) and isinstance(raw_list.get("files"), list)
+            else (raw_list.get("items") if isinstance(raw_list, dict) and isinstance(raw_list.get("items"), list) else [])
+        )
+        remote_entries: list[dict[str, Any]] = []
+        for item in items_raw:
+            if not isinstance(item, dict):
+                continue
+            rel_name = str(item.get("name") or "").strip().lstrip("/")
+            if not rel_name or "\x00" in rel_name or "\\" in rel_name:
+                raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "远端文件名称非法")
+            rel_p = Path(rel_name)
+            if rel_p.is_absolute() or ".." in rel_p.parts or not rel_p.parts:
+                raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "远端文件路径包含越权路径段")
+            remote_entries.append(
+                {
+                    "relPosix": rel_p.as_posix(),
+                    "size": max(0, int(item.get("size") or 0)),
+                    "sha256": str(item.get("sha256") or "").strip().lower(),
+                    "downloadUrl": str(item.get("downloadUrl") or "").strip(),
+                }
+            )
+        remote_entries.sort(key=lambda e: str(e["relPosix"]))
+        total_bytes = sum(int(e["size"]) for e in remote_entries)
+        if not remote_entries:
+            progress_callback(100, 0, True)
+            return {"completed": True, "transferredBytes": 0}
+
+        save_root = host_nas_dir.resolve()
+        save_root.mkdir(parents=True, exist_ok=True)
+        global_cursor = 0
+        for entry in remote_entries:
+            rel_posix = str(entry["relPosix"])
+            f_size = int(entry["size"])
+            expected_sha = str(entry["sha256"])
+            rel_obj = Path(rel_posix)
+
+            walk_dir = save_root
+            for seg in rel_obj.parts[:-1]:
+                walk_dir = walk_dir / seg
+                if walk_dir.exists() or walk_dir.is_symlink():
+                    st_dir = os.lstat(walk_dir)
+                    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+                        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标子目录包含非法符号链接")
+                else:
+                    walk_dir.mkdir(parents=True, exist_ok=True)
+
+            dest_file = walk_dir / rel_obj.parts[-1]
+            if dest_file.exists() or dest_file.is_symlink():
+                st_dest = os.lstat(dest_file)
+                if stat.S_ISLNK(st_dest.st_mode):
+                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件包含非法符号链接")
+
+            desired_in_file = max(0, min(f_size, int(resume_offset_bytes) - global_cursor))
+            if desired_in_file >= f_size and dest_file.is_file() and dest_file.stat().st_size == f_size:
+                global_cursor += f_size
+                continue
+
+            part_path = partial_file_factory(rel_posix)
+            if part_path.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
+            if part_path.is_file():
+                local_start = min(desired_in_file, int(part_path.stat().st_size), f_size)
+            else:
+                local_start = 0
+
+            pct_init = int((global_cursor + local_start) * 100 // max(1, total_bytes))
+            if not progress_callback(min(99, pct_init), global_cursor + local_start, False):
+                return {"aborted": True, "offsetBytes": global_cursor + local_start}
+
+            dl_url = entry["downloadUrl"] or (
+                f"{base}{routes['download']}?cloudPath={urllib.parse.quote(cloud_path)}&file={urllib.parse.quote(rel_posix)}"
+            )
+            dl_headers = dict(common_headers)
+            if local_start > 0:
+                dl_headers["Range"] = f"bytes={local_start}-"
+            dl_req = urllib.request.Request(dl_url, headers=dl_headers, method="GET")
+
+            try:
+                with urllib.request.urlopen(dl_req, timeout=self.timeout_sec) as resp:
+                    write_offset = local_start if getattr(resp, "status", 200) == 206 else 0
+                    fd = os.open(part_path, os.O_WRONLY | os.O_CREAT, 0o600)
+                    with os.fdopen(fd, "r+b") as pfh:
+                        pfh.seek(write_offset)
+                        pfh.truncate(write_offset)
+                        cur_pos = write_offset
+                        while True:
+                            chunk = resp.read(TRANSFER_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            pfh.write(chunk)
+                            cur_pos += len(chunk)
+                            pct_cur = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
+                            if not progress_callback(min(99, pct_cur), global_cursor + cur_pos, False):
+                                pfh.flush()
+                                return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
+                        pfh.flush()
+            except SecurityBoundaryError:
+                raise
+            except Exception as exc:
+                raise self._map_http_error(exc) from exc
+
+            # Stream-verify downloaded .part file in bounded 64 KiB buffers before atomic replace
+            verify_hasher = hashlib.sha256()
+            verified_len = 0
+            with part_path.open("rb") as vfh:
+                while True:
+                    vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
+                    if not vbuf:
+                        break
+                    verify_hasher.update(vbuf)
+                    verified_len += len(vbuf)
+            if verified_len != f_size:
+                raise CloudProviderError(
+                    "network_error",
+                    f"下载文件大小不完整 ({verified_len}/{f_size} B)，已保留断点供后续重试",
+                )
+            if expected_sha and verify_hasher.hexdigest().lower() != expected_sha:
+                raise CloudProviderError("network_error", "下载文件 SHA-256 校验不一致")
+            if dest_file.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+            os.replace(part_path, dest_file)
+            global_cursor += f_size
+
+        if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        progress_callback(100, total_bytes, True)
+        return {"completed": True, "transferredBytes": total_bytes}
 
 
 def normalize_cloud_remote_path(raw_path: str) -> str:
@@ -250,6 +616,8 @@ class CloudSyncBackend:
         wall_clock: Callable[[], float] = time.time,
         artifact_remover: Callable[[Path], None] | None = None,
         checkpoint_saver_hook: Callable[[str], None] | None = None,
+        start_workers: bool = True,
+        scheduler_poll_sec: float = 1.0,
     ) -> None:
         if provider_id not in VALID_PROVIDERS:
             raise ValueError(f"Unsupported cloud sync provider: {provider_id!r}")
@@ -262,7 +630,41 @@ class CloudSyncBackend:
         self._artifact_remover = artifact_remover or (lambda p: p.unlink(missing_ok=True))
         self._checkpoint_saver_hook = checkpoint_saver_hook
         self._lock = threading.RLock()
+        self._job_queue: list[tuple[int, str, str, int]] = []
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._scheduler_poll_sec = max(0.05, float(scheduler_poll_sec))
+        self._worker_thread: threading.Thread | None = None
+        self._scheduler_thread: threading.Thread | None = None
         self._state = self._load_and_sanitize_state()
+        if start_workers:
+            self.start_background_workers()
+
+    def start_background_workers(self) -> None:
+        with self._lock:
+            self._stop_event.clear()
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                self._worker_thread = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"{self.provider_id}-transfer-worker",
+                    daemon=True,
+                )
+                self._worker_thread.start()
+            if self._scheduler_thread is None or not self._scheduler_thread.is_alive():
+                self._scheduler_thread = threading.Thread(
+                    target=self._scheduler_loop,
+                    name=f"{self.provider_id}-scheduler",
+                    daemon=True,
+                )
+                self._scheduler_thread.start()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        cur = threading.current_thread()
+        for th in (self._worker_thread, self._scheduler_thread):
+            if th is not None and th.is_alive() and th is not cur:
+                th.join(timeout=2.0)
 
     @staticmethod
     def _account_storage_slug(account_id: str) -> str:
@@ -445,10 +847,13 @@ class CloudSyncBackend:
         acct["schedulerFrozen"] = True
         checkpoints: dict[str, Any] = dict(acct.get("checkpoints") or {})
         for task in acct.get("tasks") or []:
+            task["runSeq"] = int(task.get("runSeq", 0)) + 1
             if task.get("serverConfirmedCompleted"):
                 continue
             status = task.get("status")
             if status in ("queued", "transferring", "confirming"):
+                if status == "queued" and int(task.get("checkpointOffsetBytes", 0)) == 0:
+                    task["wasQueuedBeforeLogout"] = True
                 task["status"] = "paused"
                 task["lastRunText"] = "已暂停并保存断点 · 重新登录可继续"
                 checkpoints[task["id"]] = {
@@ -609,6 +1014,15 @@ class CloudSyncBackend:
                 existing["refreshToken"] = str(poll_res.get("refreshToken") or "")
                 existing["authorizedAppId"] = saved_app_id
                 existing["schedulerFrozen"] = False
+                for t in existing.get("tasks") or []:
+                    t.pop("scheduleSuspendedOnLogout", None)
+                    if (
+                        t.pop("wasQueuedBeforeLogout", False)
+                        and t.get("status") == "paused"
+                        and int(t.get("checkpointOffsetBytes", 0)) == 0
+                    ):
+                        t["status"] = "queued"
+                        t["lastRunText"] = "已恢复周期调度"
             else:
                 self._state["accounts"][acct_id] = {
                     "providerId": self.provider_id,
@@ -709,6 +1123,12 @@ class CloudSyncBackend:
                     int(HTTPStatus.CONFLICT),
                 )
             task_id = f"{self.provider_id}-task-{secrets.token_hex(6)}"
+            now = int(self.wall_clock())
+            next_run_at = (
+                now + SCHEDULE_INTERVAL_SECONDS[schedule]
+                if schedule in SCHEDULE_INTERVAL_SECONDS
+                else None
+            )
             task = {
                 "id": task_id,
                 "accountId": active_id,
@@ -717,6 +1137,8 @@ class CloudSyncBackend:
                 "nasPath": norm_nas_path,
                 "cloudPath": norm_cloud_path,
                 "schedule": schedule,
+                "nextRunAt": next_run_at,
+                "runSeq": 0,
                 "percent": 0,
                 "checkpointOffsetBytes": 0,
                 "serverConfirmedCompleted": False,
@@ -817,6 +1239,217 @@ class CloudSyncBackend:
             self._persist_locked()
             return True
 
+    def _enqueue_task_locked(
+        self,
+        account_id: str,
+        acct: dict[str, Any],
+        task: dict[str, Any],
+        *,
+        reset_if_completed: bool,
+    ) -> None:
+        task_id = str(task["id"])
+        if reset_if_completed and task.get("serverConfirmedCompleted"):
+            task["checkpointOffsetBytes"] = 0
+            task["percent"] = 0
+            (acct.get("checkpoints") or {}).pop(task_id, None)
+        else:
+            ckpt = (acct.get("checkpoints") or {}).get(task_id)
+            if isinstance(ckpt, dict):
+                task["checkpointOffsetBytes"] = int(ckpt.get("offsetBytes", task.get("checkpointOffsetBytes", 0)))
+
+        task["serverConfirmedCompleted"] = False
+        task["status"] = "transferring"
+        task["runSeq"] = int(task.get("runSeq", 0)) + 1
+        offset = int(task.get("checkpointOffsetBytes", 0))
+        task["lastRunText"] = (
+            f"已从断点 {offset} B 恢复续传" if offset > 0 else "同步任务已启动"
+        )
+        sched = str(task.get("schedule") or "manual")
+        if sched in SCHEDULE_INTERVAL_SECONDS:
+            task["nextRunAt"] = int(self.wall_clock()) + SCHEDULE_INTERVAL_SECONDS[sched]
+
+        self._job_queue.append(
+            (int(self._state["sessionEpoch"]), account_id, task_id, int(task["runSeq"]))
+        )
+        self._wake_event.set()
+
+    def tick_scheduler(self) -> list[str]:
+        """Evaluate due periodic schedules for the active connected account and dispatch transfers."""
+        if self._stop_event.is_set():
+            return []
+        with self._lock:
+            active_id = self._state.get("activeAccountId")
+            if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                return []
+            if self._state.get("exceptionType"):
+                return []
+            acct = self._state["accounts"][active_id]
+            if acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts") or not acct.get("accessToken"):
+                return []
+
+            now = int(self.wall_clock())
+            triggered: list[str] = []
+            for task in acct.get("tasks", []):
+                sched = str(task.get("schedule") or "manual")
+                if sched not in SCHEDULE_INTERVAL_SECONDS:
+                    continue
+                if task.get("status") in ("transferring", "confirming", "paused"):
+                    continue
+                next_run = int(task.get("nextRunAt") or 0)
+                if next_run <= 0:
+                    task["nextRunAt"] = now + SCHEDULE_INTERVAL_SECONDS[sched]
+                    continue
+                if now >= next_run:
+                    self._enqueue_task_locked(active_id, acct, task, reset_if_completed=True)
+                    triggered.append(str(task["id"]))
+
+            if triggered:
+                self._persist_locked()
+            return triggered
+
+    def _execute_transfer_job(
+        self,
+        worker_epoch: int,
+        account_id: str,
+        task_id: str,
+        run_seq: int,
+    ) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+                return
+            acct = self._state["accounts"].get(account_id)
+            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                return
+            task = next((t for t in acct.get("tasks", []) if t["id"] == task_id), None)
+            if task is None or int(task.get("runSeq", 0)) != run_seq:
+                return
+            if task.get("status") not in ("queued", "transferring", "confirming"):
+                return
+            saved_app_id = str(self._state.get("savedAppId") or "")
+            access_token = str(acct.get("accessToken") or "")
+            direction = str(task["direction"])
+            nas_path = str(task["nasPath"])
+            cloud_path = str(task["cloudPath"])
+            resume_offset = int(task.get("checkpointOffsetBytes", 0))
+
+        _, host_nas_dir = self.sandbox.normalize_logical_and_host_path(nas_path)
+        host_nas_dir.mkdir(parents=True, exist_ok=True)
+        acct_slug = self._account_storage_slug(account_id)
+
+        def _make_partial_file(rel_name: str) -> Path:
+            safe_rel = re.sub(r"[^A-Za-z0-9._-]", "_", rel_name)[:80] or "chunk"
+            part_path = host_nas_dir.resolve() / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_rel}.part"
+            with self._lock:
+                if (
+                    worker_epoch == int(self._state["sessionEpoch"])
+                    and self._state.get("activeAccountId") == account_id
+                ):
+                    cur_acct = self._state["accounts"].get(account_id)
+                    if isinstance(cur_acct, dict):
+                        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+                        if cur_task is not None and int(cur_task.get("runSeq", 0)) == run_seq:
+                            partials = list(cur_task.get("partialArtifacts") or [])
+                            p_str = str(part_path)
+                            if p_str not in partials:
+                                partials.append(p_str)
+                                cur_task["partialArtifacts"] = partials
+                                self._persist_locked()
+            return part_path
+
+        def _on_progress(pct: int, offset_b: int, confirmed: bool) -> bool:
+            if self._stop_event.is_set():
+                return False
+            with self._lock:
+                if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+                    return False
+                cur_acct = self._state["accounts"].get(account_id)
+                if not isinstance(cur_acct, dict) or cur_acct.get("schedulerFrozen"):
+                    return False
+                cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+                if cur_task is None or int(cur_task.get("runSeq", 0)) != run_seq:
+                    return False
+                if cur_task.get("status") == "paused":
+                    return False
+                updated = self.update_worker_progress(
+                    worker_epoch=worker_epoch,
+                    account_id=account_id,
+                    task_id=task_id,
+                    percent=pct,
+                    offset_bytes=offset_b,
+                    remote_confirmed=confirmed,
+                )
+                if updated and confirmed:
+                    (cur_acct.get("checkpoints") or {}).pop(task_id, None)
+                    sched = str(cur_task.get("schedule") or "manual")
+                    if sched in SCHEDULE_INTERVAL_SECONDS:
+                        cur_task["nextRunAt"] = int(self.wall_clock()) + SCHEDULE_INTERVAL_SECONDS[sched]
+                    self._persist_locked()
+                return updated
+
+        try:
+            self.gateway.execute_resumable_sync(
+                provider_id=self.provider_id,
+                app_id=saved_app_id,
+                access_token=access_token,
+                direction=direction,
+                host_nas_dir=host_nas_dir,
+                cloud_path=cloud_path,
+                resume_offset_bytes=resume_offset,
+                partial_file_factory=_make_partial_file,
+                progress_callback=_on_progress,
+            )
+        except (CloudProviderError, SecurityBoundaryError) as exc:
+            with self._lock:
+                if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+                    return
+                cur_acct = self._state["accounts"].get(account_id)
+                if not isinstance(cur_acct, dict):
+                    return
+                cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+                if cur_task is not None and int(cur_task.get("runSeq", 0)) == run_seq:
+                    cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
+                    cur_pct = int(cur_task.get("percent", 0))
+                    cur_task["status"] = "paused"
+                    cur_task["lastRunText"] = f"同步中断已保存断点：{exc.message}"
+                    cur_acct.setdefault("checkpoints", {})[task_id] = {
+                        "offsetBytes": cur_offset,
+                        "percent": cur_pct,
+                        "savedAt": int(self.wall_clock()),
+                    }
+                    ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
+                    atomic_write_private_json(ckpt_file, cur_acct["checkpoints"], mode=0o600)
+                if isinstance(exc, CloudProviderError):
+                    self._state["exceptionType"] = {
+                        "invalid_app_id": "app_id_invalid",
+                        "auth_expired": "auth_expired",
+                    }.get(exc.reason, "network_unreachable")
+                self._persist_locked()
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            job: tuple[int, str, str, int] | None = None
+            with self._lock:
+                if self._job_queue:
+                    job = self._job_queue.pop(0)
+                else:
+                    self._wake_event.clear()
+            if job is None:
+                self._wake_event.wait(timeout=0.5)
+                continue
+            try:
+                self._execute_transfer_job(*job)
+            except Exception:
+                pass
+
+    def _scheduler_loop(self) -> None:
+        while not self._stop_event.wait(timeout=self._scheduler_poll_sec):
+            try:
+                self.tick_scheduler()
+            except Exception:
+                pass
+
     def mutate_task(self, *, task_id: str, action: str) -> dict[str, Any]:
         if action not in ("pause", "resume", "run_now", "delete"):
             raise SecurityBoundaryError(
@@ -842,6 +1475,7 @@ class CloudSyncBackend:
                     int(HTTPStatus.NOT_FOUND),
                 )
             if action == "delete":
+                task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 for raw_p in list(task.get("partialArtifacts") or []):
                     try:
                         self._artifact_remover(Path(raw_p))
@@ -852,6 +1486,7 @@ class CloudSyncBackend:
                 self._persist_locked()
                 return {"ok": True, "deletedTaskId": task_id}
             if action == "pause":
+                task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 task["lastRunText"] = "已手动暂停 · 断点已保存"
                 acct.setdefault("checkpoints", {})[task_id] = {
@@ -860,14 +1495,11 @@ class CloudSyncBackend:
                     "savedAt": int(self.wall_clock()),
                 }
             elif action in ("resume", "run_now"):
-                ckpt = (acct.get("checkpoints") or {}).get(task_id)
-                if isinstance(ckpt, dict):
-                    task["checkpointOffsetBytes"] = int(ckpt.get("offsetBytes", task.get("checkpointOffsetBytes", 0)))
-                task["serverConfirmedCompleted"] = False
-                task["status"] = "transferring"
-                offset = int(task.get("checkpointOffsetBytes", 0))
-                task["lastRunText"] = (
-                    f"已从断点 {offset} B 恢复续传" if offset > 0 else "同步任务已启动"
+                self._enqueue_task_locked(
+                    active_id,
+                    acct,
+                    task,
+                    reset_if_completed=(action == "run_now"),
                 )
             self._persist_locked()
             return {"ok": True, "task": self._public_task_view(task)}
@@ -1223,6 +1855,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         except KeyboardInterrupt:
             pass
         finally:
+            backend.close()
             unix_srv.server_close()
             health_srv.shutdown()
             health_srv.server_close()
@@ -1241,5 +1874,6 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     except KeyboardInterrupt:
         pass
     finally:
+        backend.close()
         srv.server_close()
     return 0

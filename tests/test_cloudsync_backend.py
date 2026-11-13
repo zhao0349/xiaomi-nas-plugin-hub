@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from hub.security import SecurityBoundaryError
 from hub.services.cloudsync_service import (
     CloudProviderError,
     CloudSyncBackend,
     CloudSyncHTTPServer,
+    RealHttpCloudProviderGateway,
 )
 
 
@@ -52,6 +57,26 @@ class StubCloudGateway:
         if self.health_error:
             raise CloudProviderError(self.health_error, "健康探测异常")
         return {"ok": True}
+
+    def execute_resumable_sync(
+        self,
+        *,
+        provider_id: str,
+        app_id: str,
+        access_token: str,
+        direction: str,
+        host_nas_dir: Path,
+        cloud_path: str,
+        resume_offset_bytes: int,
+        partial_file_factory: Callable[[str], Path],
+        progress_callback: Callable[[int, int, bool], bool],
+    ) -> dict[str, Any]:
+        # Hold in-flight until cancelled/logged out in isolation stub tests
+        for _ in range(25):
+            if not progress_callback(45, resume_offset_bytes, False):
+                return {"aborted": True, "offsetBytes": resume_offset_bytes}
+            time.sleep(0.02)
+        return {"aborted": True, "offsetBytes": resume_offset_bytes}
 
 
 class CloudSyncBackendTest(unittest.TestCase):
@@ -146,6 +171,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertEqual(st_replaced["phase"], "qr_connecting")
             self.assertEqual(st_replaced["savedAppId"], "115-open-999111")
             self.assertIsNone(st_replaced["activeAccount"])
+            backend.close()
 
     def test_two_account_isolation_resumable_logout_and_shared_dir_wipe_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,6 +351,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             st_b_after = backend.poll_qr_session()
             self.assertEqual(len(st_b_after["tasks"]), 1)
             self.assertEqual(st_b_after["tasks"][0]["id"], task_b["id"])
+            backend.close()
 
     def test_http_health_isolation_sandbox_blocking_and_exception_states(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -439,8 +466,240 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertEqual(hc_json["phase"], "exception")
                     self.assertEqual(hc_json["exceptionType"], expected_exc)
             finally:
+                backend.close()
                 api_srv.shutdown()
                 api_srv.server_close()
+
+    def test_real_resumable_transfer_worker_and_periodic_scheduler_with_http_gateway(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            uploaded_chunks: dict[tuple[str, str], bytearray] = {}
+            committed_uploads: list[dict[str, Any]] = []
+            download_payload = b"A" * 65536 + b"B" * 40000  # 105,536 bytes (2 chunks)
+            download_sha = hashlib.sha256(download_payload).hexdigest()
+            range_headers_seen: list[str] = []
+            fail_download_after_first_chunk = [True]
+
+            class FakeCloudApiHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json_bytes(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/open/user/info":
+                        self._send_json_bytes(200, {"ok": True})
+                        return
+                    if parsed.path == "/open/ufile/files":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "files": [
+                                    {
+                                        "name": "remote-archive.bin",
+                                        "size": len(download_payload),
+                                        "sha256": download_sha,
+                                    }
+                                ]
+                            },
+                        )
+                        return
+                    if parsed.path == "/open/ufile/download":
+                        rng = self.headers.get("Range", "")
+                        range_headers_seen.append(rng)
+                        if rng.startswith("bytes="):
+                            start_idx = int(rng.split("=", 1)[1].split("-", 1)[0])
+                            slice_bytes = download_payload[start_idx:]
+                            self.send_response(206)
+                            self.send_header("Content-Length", str(len(slice_bytes)))
+                            self.end_headers()
+                            self.wfile.write(slice_bytes)
+                            return
+                        if fail_download_after_first_chunk[0]:
+                            # Send only first 64 KiB chunk on a 200 response with incomplete length so verify catches partial download!
+                            first_chunk = download_payload[:65536]
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(first_chunk)))
+                            self.end_headers()
+                            self.wfile.write(first_chunk)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(download_payload)))
+                        self.end_headers()
+                        self.wfile.write(download_payload)
+                        return
+                    self._send_json_bytes(404, {"error": "not_found"})
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    chunk = self.rfile.read(length)
+                    cpath = urllib.parse.unquote(self.headers.get("X-Cloud-Path", ""))
+                    rel = urllib.parse.unquote(self.headers.get("X-File-Relpath", ""))
+                    crange = self.headers.get("Content-Range", "")
+                    start_pos = int(crange.split(" ", 1)[1].split("-", 1)[0])
+                    buf = uploaded_chunks.setdefault((cpath, rel), bytearray())
+                    if len(buf) < start_pos:
+                        buf.extend(b"\x00" * (start_pos - len(buf)))
+                    buf[start_pos : start_pos + len(chunk)] = chunk
+                    self._send_json_bytes(200, {"ok": True})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length).decode("utf-8")
+                    if self.path == "/open/authDeviceCode":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "code": 0,
+                                "data": {
+                                    "uid": "real-qr-001",
+                                    "qrcode": "https://qrcode.115.com/scan/real",
+                                    "expires_in": 300,
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/open/deviceCodeToToken":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "access_token": "real-oauth-token-xyz",
+                                "refresh_token": "real-refresh-xyz",
+                                "user_id": "115-real-owner",
+                                "user_name": "实机验证账号",
+                            },
+                        )
+                        return
+                    if self.path == "/open/upload/complete":
+                        committed_uploads.append(json.loads(raw))
+                        self._send_json_bytes(200, {"ok": True})
+                        return
+                    self._send_json_bytes(404, {"error": "not_found"})
+
+            cloud_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCloudApiHandler)
+            threading.Thread(target=cloud_srv.serve_forever, daemon=True).start()
+            now_ref = [1_700_000_000.0]
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "real-sync-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=5.0,
+                    api_base_overrides={"115sync": f"http://127.0.0.1:{cloud_srv.server_address[1]}"},
+                ),
+                wall_clock=lambda: now_ref[0],
+                start_workers=True,
+                scheduler_poll_sec=0.08,
+            )
+            try:
+                backend.verify_and_save_app_id("115-real-appid-01")
+                backend.poll_qr_session()
+
+                # 1. Real multi-chunk upload via `run_now` on background worker thread
+                photos_host = pool_mount / "u10001" / "MiShare" / "Photos"
+                photos_host.mkdir(parents=True, exist_ok=True)
+                local_photo_bytes = b"P" * 70000 + b"Q" * 25000  # > 64 KiB -> 2 chunks
+                (photos_host / "vacation.raw").write_bytes(local_photo_bytes)
+
+                up_task = backend.create_task(
+                    name="真实分块上传",
+                    direction="upload",
+                    nas_path="/MiShare/Photos",
+                    cloud_path="/CloudBackup/Photos",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=up_task["id"], action="run_now")
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_up = next(t for t in backend.get_status()["tasks"] if t["id"] == up_task["id"])
+                    if cur_up["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_up["serverConfirmedCompleted"])
+                self.assertEqual(cur_up["status"], "completed")
+                self.assertEqual(bytes(uploaded_chunks[("/CloudBackup/Photos", "vacation.raw")]), local_photo_bytes)
+                self.assertEqual(len(committed_uploads), 1)
+
+                # 2. Real resumable download: drops at 65,536 B -> saves checkpoint -> `resume` fetches Range: bytes=65536-!
+                dl_task = backend.create_task(
+                    name="真实断点下载",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/CloudBackup/Docs",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=dl_task["id"], action="run_now")
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    st_dl = backend.get_status()
+                    cur_dl = next(t for t in st_dl["tasks"] if t["id"] == dl_task["id"])
+                    if cur_dl["status"] == "paused" and cur_dl["checkpointOffsetBytes"] == 65536:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(cur_dl["status"], "paused")
+                self.assertEqual(cur_dl["checkpointOffsetBytes"], 65536)
+
+                # Clear network error & resume from 65,536 B checkpoint!
+                fail_download_after_first_chunk[0] = False
+                backend.check_connection_health()
+                backend.mutate_task(task_id=dl_task["id"], action="resume")
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_dl = next(t for t in backend.get_status()["tasks"] if t["id"] == dl_task["id"])
+                    if cur_dl["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_dl["serverConfirmedCompleted"])
+                self.assertIn("bytes=65536-", range_headers_seen)
+                downloaded_file = pool_mount / "u10001" / "MiShare" / "Documents" / "remote-archive.bin"
+                self.assertEqual(downloaded_file.read_bytes(), download_payload)
+
+                # 3. Periodic scheduler (`1h` schedule): advancing wall_clock triggers automatic background execution!
+                sched_host = pool_mount / "u10001" / "MiShare" / "ScheduledSet"
+                sched_host.mkdir(parents=True, exist_ok=True)
+                (sched_host / "hourly-note.txt").write_bytes(b"scheduled-sync-payload")
+                sched_task = backend.create_task(
+                    name="每小时自动同步",
+                    direction="upload",
+                    nas_path="/MiShare/ScheduledSet",
+                    cloud_path="/CloudBackup/Hourly",
+                    schedule="1h",
+                )
+                # Not due yet -> stays queued
+                time.sleep(0.15)
+                cur_sched = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
+                self.assertEqual(cur_sched["status"], "queued")
+
+                # Advance clock past 1 hour -> background scheduler thread automatically dispatches & completes!
+                now_ref[0] += 3605.0
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur_sched = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
+                    if cur_sched["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_sched["serverConfirmedCompleted"])
+                self.assertEqual(
+                    bytes(uploaded_chunks[("/CloudBackup/Hourly", "hourly-note.txt")]),
+                    b"scheduled-sync-payload",
+                )
+            finally:
+                backend.close()
+                cloud_srv.shutdown()
+                cloud_srv.server_close()
 
 
 if __name__ == "__main__":
