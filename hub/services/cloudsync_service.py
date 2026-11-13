@@ -70,9 +70,108 @@ class CloudProviderError(RuntimeError):
 
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
-        # reason in {"invalid_app_id", "network_error", "auth_expired", "qr_expired"}
+        # reason in {"invalid_app_id", "network_error", "auth_expired", "qr_expired", "provider_error"}
         self.reason = reason
         self.message = message
+
+
+def validate_115_api_envelope(
+    payload: Any,
+    *,
+    context: str,
+    allow_empty_list_when_zero_count: bool = False,
+) -> Any:
+    """Fail-closed validator for 115 Open API JSON envelopes (`{"state": true, "code": 0, "data": ...}`).
+
+    Rejects HTTP 200 business errors (e.g. `{"state": false, "code": 40100000, ...}`), non-dict bodies,
+    missing `state` markers, and missing `data` fields so business errors never masquerade as success.
+    """
+    if not isinstance(payload, dict):
+        raise CloudProviderError("provider_error", f"115 接口 ({context}) 返回了非对象响应")
+
+    state_val = payload.get("state")
+    state_ok = state_val is True or (type(state_val) is int and state_val == 1)
+    raw_code = payload.get("code", 0)
+    raw_errno = payload.get("errno", 0)
+    err_str = str(payload.get("error") or "").strip()
+    msg_str = str(payload.get("message") or err_str or f"115 接口 ({context}) 调用失败").strip()
+
+    code_str = "" if raw_code is None else str(raw_code).strip()
+    errno_str = "" if raw_errno is None else str(raw_errno).strip()
+    has_error_code = bool(code_str and code_str != "0") or bool(errno_str and errno_str != "0") or bool(err_str)
+
+    if not state_ok or has_error_code:
+        combined_lower = f"{code_str} {errno_str} {err_str} {msg_str}".lower()
+        if (
+            code_str == "99"
+            or code_str.startswith("401")
+            or errno_str.startswith("401")
+            or "auth" in combined_lower
+            or "token" in combined_lower
+            or "unauthorized" in combined_lower
+        ):
+            if "client_id" in combined_lower or "app_id" in combined_lower or "invalid_client" in combined_lower:
+                raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+            raise CloudProviderError("auth_expired", f"115 登录授权已失效 ({code_str or err_str or 'unauthorized'})")
+        if "client_id" in combined_lower or "app_id" in combined_lower or "invalid_app" in combined_lower:
+            raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+        raise CloudProviderError("provider_error", f"115 业务接口返回错误：{msg_str}")
+
+    if "data" not in payload:
+        raise CloudProviderError("provider_error", f"115 接口 ({context}) 缺少必要的 data 字段")
+    data_val = payload["data"]
+    if data_val is None and allow_empty_list_when_zero_count:
+        if type(payload.get("count")) is int and int(payload["count"]) == 0:
+            return []
+        raise CloudProviderError("provider_error", f"115 目录列表 ({context}) 返回空 data 但未声明 count=0")
+    if data_val is None:
+        raise CloudProviderError("provider_error", f"115 接口 ({context}) 返回了空 data")
+    return data_val
+
+
+def validate_alipan_api_payload(
+    payload: Any,
+    *,
+    context: str,
+    required_keys: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Fail-closed validator for AliyunDrive Open API JSON responses.
+
+    Rejects HTTP 200 error payloads (`code` / `error` / `state: false`) and responses missing
+    explicit schema fields (`default_drive_id`, `items`, `file_id`, `url`, etc.).
+    """
+    if not isinstance(payload, dict):
+        raise CloudProviderError("provider_error", f"阿里云盘接口 ({context}) 返回了非对象响应")
+
+    state_val = payload.get("state")
+    raw_code = payload.get("code")
+    err_str = str(payload.get("error") or "").strip()
+    code_str = "" if raw_code is None else str(raw_code).strip()
+    msg_str = str(payload.get("message") or err_str or code_str or f"阿里云盘接口 ({context}) 调用失败").strip()
+
+    if state_val is False or err_str or (code_str and code_str not in ("0", "200")):
+        combined_lower = f"{code_str} {err_str} {msg_str}".lower()
+        if (
+            "accesstoken" in combined_lower
+            or "tokenexpired" in combined_lower
+            or "invalid_token" in combined_lower
+            or "unauthorized" in combined_lower
+            or code_str.startswith("401")
+        ):
+            raise CloudProviderError("auth_expired", f"阿里云盘登录授权已失效 ({code_str or err_str})")
+        if "clientid" in combined_lower or "client_id" in combined_lower or "appid" in combined_lower or "invalid_client" in combined_lower:
+            raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+        if code_str in ("NotFound.File", "NotFound.FileId", "NotFound.ParentFileId"):
+            raise CloudProviderError("not_found", msg_str)
+        raise CloudProviderError("provider_error", f"阿里云盘业务接口返回错误：{msg_str}")
+
+    for req_key in required_keys:
+        if req_key not in payload or payload[req_key] is None:
+            raise CloudProviderError(
+                "provider_error",
+                f"阿里云盘接口 ({context}) 响应缺少必要字段 {req_key}",
+            )
+    return payload
 
 
 class CloudProviderGateway(Protocol):
@@ -324,26 +423,38 @@ class RealHttpCloudProviderGateway:
             raise CloudProviderError("auth_expired", "登录授权已过期")
         base = self._transfer_base(provider_id)
         route = self.TRANSFER_ROUTES[provider_id]["health"]
+        method = "POST" if provider_id == "aliyundrivesync" else "GET"
+        body = b"{}" if method == "POST" else None
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "X-Client-Id": app_id,
+            "Accept": "application/json",
+            "User-Agent": "XiaomiNASPluginHub/1.0",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(
             f"{base}{route}",
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "X-Client-Id": app_id,
-                "Accept": "application/json",
-            },
-            method="GET",
+            data=body,
+            headers=headers,
+            method=method,
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 raw = resp.read(32768)
-                if raw:
-                    parsed = json.loads(raw.decode("utf-8"))
-                    if isinstance(parsed, dict):
-                        err_code = str(parsed.get("code") or parsed.get("error") or "").lower()
-                        if err_code in ("auth_expired", "invalid_token", "401"):
-                            raise CloudProviderError("auth_expired", "登录授权已过期")
-                        if err_code in ("invalid_app_id", "invalid_client"):
-                            raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+            if provider_id == "115sync":
+                info = validate_115_api_envelope(parsed, context="user/info")
+                if not isinstance(info, dict):
+                    raise CloudProviderError("provider_error", "115 用户健康探针缺少对象负载")
+            else:
+                checked = validate_alipan_api_payload(
+                    parsed,
+                    context="user/getDriveInfo",
+                    required_keys=("default_drive_id",),
+                )
+                if not str(checked.get("default_drive_id") or "").strip():
+                    raise CloudProviderError("provider_error", "阿里云盘健康探针未返回有效 default_drive_id")
         except Exception as exc:
             raise self._map_http_error(exc) from exc
         return {"ok": True}
@@ -369,7 +480,24 @@ class RealHttpCloudProviderGateway:
             "Authorization": f"Bearer {access_token}",
             "X-Client-Id": app_id,
             "Accept": "application/json",
+            "User-Agent": "XiaomiNASPluginHub/1.0",
         }
+
+        def _validate_step_json(raw_bytes: bytes, *, step_name: str, alipan_required: tuple[str, ...] = ()) -> Any:
+            if not raw_bytes:
+                raise CloudProviderError("provider_error", f"云盘接口 ({step_name}) 返回了空响应体")
+            parsed_step = json.loads(raw_bytes.decode("utf-8"))
+            if provider_id == "115sync":
+                return validate_115_api_envelope(
+                    parsed_step,
+                    context=step_name,
+                    allow_empty_list_when_zero_count=(step_name == "ufile/files"),
+                )
+            return validate_alipan_api_payload(
+                parsed_step,
+                context=step_name,
+                required_keys=alipan_required,
+            )
 
         if direction == "upload":
             local_entries = _collect_local_regular_files(host_nas_dir)
@@ -411,7 +539,9 @@ class RealHttpCloudProviderGateway:
                         )
                         try:
                             with urllib.request.urlopen(chunk_req, timeout=self.timeout_sec) as resp:
-                                resp.read(4096)
+                                raw_chunk = resp.read(16384)
+                            if raw_chunk:
+                                _validate_step_json(raw_chunk, step_name="upload/chunk")
                         except Exception as exc:
                             raise self._map_http_error(exc) from exc
                         pos += len(chunk)
@@ -437,11 +567,16 @@ class RealHttpCloudProviderGateway:
             )
             try:
                 with urllib.request.urlopen(commit_req, timeout=self.timeout_sec) as resp:
-                    raw_commit = json.loads(resp.read(65536).decode("utf-8") or "{}")
+                    raw_commit_bytes = resp.read(65536)
+                commit_data = _validate_step_json(
+                    raw_commit_bytes,
+                    step_name="upload/complete",
+                    alipan_required=("file_id",),
+                )
             except Exception as exc:
                 raise self._map_http_error(exc) from exc
-            if isinstance(raw_commit, dict) and raw_commit.get("ok") is False:
-                raise CloudProviderError("network_error", "远端云盘未确认分片合并完成")
+            if provider_id == "115sync" and not isinstance(commit_data, dict):
+                raise CloudProviderError("provider_error", "115 上传完成回执缺少有效文件元数据")
 
             progress_callback(100, total_bytes, True)
             return {"completed": True, "transferredBytes": total_bytes}
@@ -451,15 +586,26 @@ class RealHttpCloudProviderGateway:
         list_req = urllib.request.Request(list_url, headers=common_headers, method="GET")
         try:
             with urllib.request.urlopen(list_req, timeout=self.timeout_sec) as resp:
-                raw_list = json.loads(resp.read(262144).decode("utf-8") or "{}")
+                raw_list_bytes = resp.read(262144)
+            validated_list = _validate_step_json(
+                raw_list_bytes,
+                step_name="ufile/files" if provider_id == "115sync" else "openFile/list",
+                alipan_required=("items",),
+            )
         except Exception as exc:
             raise self._map_http_error(exc) from exc
 
-        items_raw = (
-            raw_list.get("files")
-            if isinstance(raw_list, dict) and isinstance(raw_list.get("files"), list)
-            else (raw_list.get("items") if isinstance(raw_list, dict) and isinstance(raw_list.get("items"), list) else [])
-        )
+        if provider_id == "115sync":
+            if isinstance(validated_list, list):
+                items_raw = validated_list
+            elif isinstance(validated_list, dict) and isinstance(validated_list.get("files"), list):
+                items_raw = validated_list["files"]
+            else:
+                raise CloudProviderError("provider_error", "115 文件列表缺少明确的数组结构")
+        else:
+            if not isinstance(validated_list, dict) or not isinstance(validated_list.get("items"), list):
+                raise CloudProviderError("provider_error", "阿里云盘文件列表缺少明确的 items 数组")
+            items_raw = validated_list["items"]
         remote_entries: list[dict[str, Any]] = []
         for item in items_raw:
             if not isinstance(item, dict):

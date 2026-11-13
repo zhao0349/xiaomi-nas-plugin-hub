@@ -497,19 +497,25 @@ class CloudSyncBackendTest(unittest.TestCase):
                     parsed = urllib.parse.urlsplit(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
                     if parsed.path == "/open/user/info":
-                        self._send_json_bytes(200, {"ok": True})
+                        self._send_json_bytes(
+                            200,
+                            {"state": True, "code": 0, "message": "", "data": {"user_id": "115-real-owner"}},
+                        )
                         return
                     if parsed.path == "/open/ufile/files":
                         self._send_json_bytes(
                             200,
                             {
-                                "files": [
+                                "state": True,
+                                "code": 0,
+                                "count": 1,
+                                "data": [
                                     {
                                         "name": "remote-archive.bin",
                                         "size": len(download_payload),
                                         "sha256": download_sha,
                                     }
-                                ]
+                                ],
                             },
                         )
                         return
@@ -550,7 +556,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if len(buf) < start_pos:
                         buf.extend(b"\x00" * (start_pos - len(buf)))
                     buf[start_pos : start_pos + len(chunk)] = chunk
-                    self._send_json_bytes(200, {"ok": True})
+                    self._send_json_bytes(200, {"state": True, "code": 0, "data": {"accepted": len(chunk)}})
 
                 def do_POST(self) -> None:
                     length = int(self.headers.get("Content-Length", "0"))
@@ -581,7 +587,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         return
                     if self.path == "/open/upload/complete":
                         committed_uploads.append(json.loads(raw))
-                        self._send_json_bytes(200, {"ok": True})
+                        self._send_json_bytes(200, {"state": True, "code": 0, "data": {"file_id": "fid-1"}})
                         return
                     self._send_json_bytes(404, {"error": "not_found"})
 
@@ -785,6 +791,159 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertFalse(cur2["qrExpired"])
             finally:
                 backend.close()
+
+    def test_http_200_provider_business_errors_fail_closed_and_preserve_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            # Exact Round-2 reproducer: HTTP 200 carrying `{"state":false,"code":40100000,"message":"authorization rejected"}`
+            # and malformed `{}` missing-field responses MUST NEVER be treated as completed or empty-folder success!
+            http_200_mode = ["auth_rejected"]  # "auth_rejected" | "missing_schema"
+
+            class BusinessErrorOn200Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json_bytes(self, status: int, obj: Any) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def _business_payload(self) -> dict[str, Any]:
+                    if http_200_mode[0] == "auth_rejected":
+                        return {"state": False, "code": 40100000, "message": "authorization rejected"}
+                    return {"unexpected": "no_state_or_items_field"}
+
+                def do_GET(self) -> None:
+                    self._send_json_bytes(200, self._business_payload())
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > 0:
+                        self.rfile.read(length)
+                    self._send_json_bytes(200, self._business_payload())
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > 0:
+                        self.rfile.read(length)
+                    if self.path in ("/open/authDeviceCode", "/oauth/authorize/qrcode"):
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "uid": "qr-biz-err-1",
+                                    "qrcode": "https://qrcode.example.com/1",
+                                    "expires_in": 300,
+                                },
+                            },
+                        )
+                        return
+                    if self.path in ("/open/deviceCodeToToken", "/oauth/access_token"):
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "access_token": "tok-biz-err-1",
+                                "refresh_token": "ref-biz-err-1",
+                                "user_id": "biz-err-acct",
+                                "user_name": "业务错误防误判测试账号",
+                            },
+                        )
+                        return
+                    self._send_json_bytes(200, self._business_payload())
+
+            err_srv = ThreadingHTTPServer(("127.0.0.1", 0), BusinessErrorOn200Handler)
+            threading.Thread(target=err_srv.serve_forever, daemon=True).start()
+            srv_url = f"http://127.0.0.1:{err_srv.server_address[1]}"
+            try:
+                for provider_id, app_id in (
+                    ("115sync", "115-biz-err-001"),
+                    ("aliyundrivesync", "ali-biz-err-001"),
+                ):
+                    with self.subTest(provider=provider_id):
+                        backend = CloudSyncBackend(
+                            provider_id=provider_id,
+                            state_dir=root / f"biz-state-{provider_id}",
+                            pool_mount=pool_mount,
+                            owner_id="u10001",
+                            gateway=RealHttpCloudProviderGateway(
+                                timeout_sec=3.0,
+                                api_base_overrides={provider_id: srv_url},
+                            ),
+                            start_workers=True,
+                            scheduler_poll_sec=0.5,
+                        )
+                        try:
+                            backend.verify_and_save_app_id(app_id)
+                            backend.poll_qr_session()
+                            photos_dir = pool_mount / "u10001" / "MiShare" / "Photos"
+                            photos_dir.mkdir(parents=True, exist_ok=True)
+                            (photos_dir / "must-not-fake-complete.bin").write_bytes(b"X" * 8192)
+
+                            up_task = backend.create_task(
+                                name="HTTP200错误上传测试",
+                                direction="upload",
+                                nas_path="/MiShare/Photos",
+                                cloud_path="/CloudErr/Upload",
+                                schedule="manual",
+                            )
+                            dl_task = backend.create_task(
+                                name="HTTP200错误下载测试",
+                                direction="download",
+                                nas_path="/MiShare/Documents",
+                                cloud_path="/CloudErr/Download",
+                                schedule="manual",
+                            )
+                            # Seed a non-zero checkpoint before starting so we verify checkpoints are preserved on error!
+                            epoch = backend.current_epoch()
+                            backend.update_worker_progress(
+                                worker_epoch=epoch,
+                                account_id="biz-err-acct",
+                                task_id=dl_task["id"],
+                                percent=35,
+                                offset_bytes=4096,
+                            )
+
+                            for mode, expected_exc in (
+                                ("auth_rejected", "auth_expired"),
+                                ("missing_schema", "network_unreachable"),
+                            ):
+                                http_200_mode[0] = mode
+                                backend.mutate_task(task_id=up_task["id"], action="run_now")
+                                deadline = time.monotonic() + 4.0
+                                while time.monotonic() < deadline:
+                                    st = backend.get_status()
+                                    cur_up = next(t for t in st["tasks"] if t["id"] == up_task["id"])
+                                    if cur_up["status"] == "paused":
+                                        break
+                                    time.sleep(0.03)
+                                self.assertFalse(cur_up["serverConfirmedCompleted"])
+                                self.assertEqual(cur_up["status"], "paused")
+                                self.assertEqual(st["exceptionType"], expected_exc)
+
+                                backend.mutate_task(task_id=dl_task["id"], action="resume")
+                                deadline = time.monotonic() + 4.0
+                                while time.monotonic() < deadline:
+                                    st = backend.get_status()
+                                    cur_dl = next(t for t in st["tasks"] if t["id"] == dl_task["id"])
+                                    if cur_dl["status"] == "paused":
+                                        break
+                                    time.sleep(0.03)
+                                self.assertFalse(cur_dl["serverConfirmedCompleted"])
+                                self.assertEqual(cur_dl["status"], "paused")
+                                # Existing 4,096 B checkpoint MUST remain intact!
+                                self.assertEqual(cur_dl["checkpointOffsetBytes"], 4096)
+                                self.assertEqual(st["exceptionType"], expected_exc)
+                        finally:
+                            backend.close()
+            finally:
+                err_srv.shutdown()
+                err_srv.server_close()
 
 
 if __name__ == "__main__":
