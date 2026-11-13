@@ -13,7 +13,7 @@ import sys
 from http.cookies import SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .registry import atomic_write_json
 
@@ -29,6 +29,35 @@ ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
     ('dockerctl', '/api/compose'): 128 * 1024,
 }
+ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
+    'target',
+    'connectionId',
+    'parent',
+    'filter',
+    'sort',
+    'id',
+    'tail',
+    'channel',
+    'category',
+    'q',
+    'workbench',
+    'demo',
+    'mode',
+    'tab',
+    'seq',
+    'clientId',
+})
+
+
+def _sanitize_forwarded_query(raw_query: str) -> str:
+    if not raw_query:
+        return ''
+    safe_pairs = [
+        (k, v)
+        for k, v in parse_qsl(raw_query, keep_blank_values=True)
+        if k in ALLOWED_BRIDGE_QUERY_KEYS and '\r' not in v and '\n' not in v and '\x00' not in v
+    ]
+    return urlencode(safe_pairs)
 
 # Only `devicemanager` currently ships a packaged systemd runtime bound to its dedicated Unix socket;
 # the 7 M5c plugins activate their pre-allocated isolated socket bridge only once their installed
@@ -203,9 +232,11 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     ):
         if env.get(cgi_name):
             headers[header] = env[cgi_name]
+    forwarded_query = _sanitize_forwarded_query(query)
+    upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     connection = UnixConnection('localhost', timeout=60, socket_path=socket_path)
     try:
-        connection.request(method, backend_prefix + subpath, stream.read(length), headers)
+        connection.request(method, upstream_uri, stream.read(length), headers)
         response = connection.getresponse()
         allowed = {'content-type', 'set-cookie', 'content-security-policy', 'x-frame-options', 'x-content-type-options'}
         response_headers = [(k, v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/') if k.lower() == 'set-cookie' else v)

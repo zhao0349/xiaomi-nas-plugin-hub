@@ -219,6 +219,37 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(status_other, 413)
             connection.assert_not_called()
 
+    def test_bridge_forwards_allowed_business_query_params_while_stripping_firmware_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            (state_dir / 'webdav.json').write_text(json.dumps({
+                'managed': True,
+                'userId': 'u10001',
+                'manifest': {'id': 'webdav', 'firstPartySocketBridge': True},
+            }))
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.getheaders.return_value = [('Content-Type', 'application/json')]
+            response.read.return_value = b'{"ok":true,"target":"remote","directories":["/Photos"]}'
+
+            status, _, _ = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': (
+                    '/plugin/10001/pluginhub/apps/webdav/api/directories'
+                    '?target=remote&connectionId=conn-abc123&parent=%2FBackup&token=fw-secret&stok=luci-secret'
+                ),
+                'REQUEST_METHOD': 'GET',
+            }, io.BytesIO(), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status, 200)
+            forwarded_method, forwarded_uri, _, _ = connection.return_value.request.call_args.args
+            self.assertEqual(forwarded_method, 'GET')
+            self.assertEqual(
+                forwarded_uri,
+                '/plugin/u10001/webdav/api/directories?target=remote&connectionId=conn-abc123&parent=%2FBackup',
+            )
+            self.assertNotIn('fw-secret', forwarded_uri)
+            self.assertNotIn('luci-secret', forwarded_uri)
+
 
 if __name__ == '__main__':
     unittest.main()
