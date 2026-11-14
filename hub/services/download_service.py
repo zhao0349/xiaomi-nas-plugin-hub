@@ -1490,6 +1490,54 @@ class DownloadBackend:
             self._persist_locked()
             return {"downloadLimitMib": next_dl, "uploadLimitMib": next_ul}
 
+    def _rollback_newly_added_engine_task_locked(
+        self,
+        engine_gid: str,
+        existing_engine_gids: set[str],
+        task_id: str,
+        norm_save_path: str,
+    ) -> None:
+        if not engine_gid or engine_gid in existing_engine_gids:
+            return
+        if engine_gid.startswith(PENDING_TAG_PREFIX):
+            resolver = getattr(self.driver, "resolve_pending_gid", None)
+            resolved_gid = ""
+            if callable(resolver):
+                try:
+                    resolved_gid = str(resolver(engine_gid) or "")
+                except Exception:
+                    resolved_gid = ""
+            if resolved_gid and not resolved_gid.startswith(PENDING_TAG_PREFIX):
+                if resolved_gid not in existing_engine_gids:
+                    try:
+                        self.driver.apply_action(resolved_gid, "delete")
+                    except Exception:
+                        pass
+                return
+            cancelled_list = list(self._state.get("cancelledPending") or [])
+            if not any(str(c.get("pendingGid") or "") == engine_gid for c in cancelled_list):
+                prev_cancelled = list(cancelled_list)
+                cancelled_list.append(
+                    {
+                        "id": task_id,
+                        "pendingGid": engine_gid,
+                        "savePath": norm_save_path,
+                        "deleteWithFiles": False,
+                        "cancelledAt": int(self.wall_clock()),
+                    }
+                )
+                self._state["cancelledPending"] = cancelled_list
+                try:
+                    self._persist_locked()
+                    self._wake_reconciler.set()
+                except Exception:
+                    self._state["cancelledPending"] = prev_cancelled
+            return
+        try:
+            self.driver.apply_action(engine_gid, "delete")
+        except Exception:
+            pass
+
     def create_task(self, *, source_uri: str, save_path: str) -> dict[str, Any]:
         valid_uri = validate_download_source_uri(source_uri, resolve_dns=True)
         norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(save_path)
@@ -1513,14 +1561,6 @@ class DownloadBackend:
             preexisting_target = _snapshot_preexisting_target(host_save_dir / inferred_name)
             preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
             created_at_ns = time.time_ns()
-            engine_gid = self.driver.add_uri(valid_uri, host_save_dir, inferred_name)
-            if engine_gid and not str(engine_gid).startswith(PENDING_TAG_PREFIX):
-                if any(str(t.get("engineGid") or "") == str(engine_gid) for t in self._state["tasks"]):
-                    raise SecurityBoundaryError(
-                        "DUPLICATE_DOWNLOAD_TASK",
-                        "该下载任务已存在于引擎队列中，请勿重复添加",
-                        int(HTTPStatus.CONFLICT),
-                    )
             prefix = "qb" if self.provider_id == "qbittorrent" else "mx"
             task_id = f"{prefix}-task-{secrets.token_hex(6)}"
             peers_default = (
@@ -1530,7 +1570,7 @@ class DownloadBackend:
             )
             task = {
                 "id": task_id,
-                "engineGid": engine_gid,
+                "engineGid": f"{PENDING_TAG_PREFIX}{'0' * 40}",
                 "name": inferred_name,
                 "sourceUri": valid_uri,
                 "sizeText": "待解析",
@@ -1541,11 +1581,7 @@ class DownloadBackend:
                 "verifiedFileStats": {},
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
-                "etaText": (
-                    "引擎已接单 · 正在拉取远端种子元数据"
-                    if str(engine_gid).startswith(PENDING_TAG_PREFIX)
-                    else "正在建立连接…"
-                ),
+                "etaText": "引擎已接单 · 正在拉取远端种子元数据",
                 "percent": 0,
                 "serverConfirmedCompleted": False,
                 "status": "transferring",
@@ -1553,13 +1589,49 @@ class DownloadBackend:
                 "savePath": norm_save_path,
                 "peersText": peers_default,
             }
-            self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
-            self._state["tasks"].insert(0, task)
+            projected_state = {
+                **self._state,
+                "tasks": [task, *self._state["tasks"]],
+            }
+            projected_encoded = (
+                json.dumps(projected_state, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+            if len(projected_encoded) > MAX_DOWNLOAD_STATE_BYTES:
+                raise SecurityBoundaryError(
+                    "STATE_CAPACITY_EXCEEDED",
+                    "下载任务状态超出单文件安全存储上限，请先清理历史任务",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+            existing_engine_gids = {
+                str(t.get("engineGid") or "")
+                for t in self._state["tasks"]
+                if str(t.get("engineGid") or "")
+            }
+            engine_gid = str(self.driver.add_uri(valid_uri, host_save_dir, inferred_name) or "")
+            if engine_gid and not str(engine_gid).startswith(PENDING_TAG_PREFIX):
+                if engine_gid in existing_engine_gids:
+                    raise SecurityBoundaryError(
+                        "DUPLICATE_DOWNLOAD_TASK",
+                        "该下载任务已存在于引擎队列中，请勿重复添加",
+                        int(HTTPStatus.CONFLICT),
+                    )
+            task["engineGid"] = engine_gid
+            task["etaText"] = (
+                "引擎已接单 · 正在拉取远端种子元数据"
+                if engine_gid.startswith(PENDING_TAG_PREFIX)
+                else "正在建立连接…"
+            )
             try:
+                self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
+                self._state["tasks"].insert(0, task)
                 self._persist_locked()
             except Exception:
                 self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
                 self._delete_task_snapshot_locked(task_id)
+                self._rollback_newly_added_engine_task_locked(
+                    engine_gid, existing_engine_gids, task_id, norm_save_path
+                )
                 raise
             return self._public_task_view(task)
 

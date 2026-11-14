@@ -1376,6 +1376,66 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual([t["id"] for t in backend.get_status()["tasks"]], [first["id"]])
             self.assertEqual(drv.actions, [])
 
+    def test_create_task_prechecks_state_capacity_and_safely_rolls_back_newly_owned_engine_task(self) -> None:
+        from unittest import mock
+        import hub.services.download_service as dl_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            state_dir = root / "mx-cap-state"
+            drv = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="motrix",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            t1 = backend.create_task(
+                source_uri="https://93.184.216.34/keep-active.bin",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            self.assertEqual(len(drv.added), 1)
+            cur_state_size = (state_dir / "motrix-state.json").stat().st_size
+
+            # 1. Pre-check rejects BEFORE calling `driver.add_uri(...)` when capacity would be exceeded!
+            with mock.patch.object(dl_mod, "MAX_DOWNLOAD_STATE_BYTES", cur_state_size + 50):
+                with self.assertRaises(SecurityBoundaryError) as ctx_cap:
+                    backend.create_task(
+                        source_uri="https://93.184.216.34/exceeds-cap.bin",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
+                    )
+            self.assertEqual(ctx_cap.exception.code, "STATE_CAPACITY_EXCEEDED")
+            self.assertEqual(ctx_cap.exception.status, 409)
+            self.assertEqual(len(drv.added), 1)
+            self.assertEqual(drv.actions, [])
+            self.assertEqual([t["id"] for t in backend.get_status()["tasks"]], [t1["id"]])
+
+            # 2. If `_persist_locked` fails AFTER `driver.add_uri(...)` creates a brand-new `gid-2`,
+            # compensating `apply_action("gid-2", "delete")` MUST clean up the newly created engine task
+            # while leaving existing `gid-1` untouched!
+            real_persist = backend._persist_locked
+            persist_calls = [0]
+
+            def fail_after_add() -> None:
+                persist_calls[0] += 1
+                if len(drv.added) >= 2:
+                    raise OSError("disk write error after add_uri")
+                real_persist()
+
+            with mock.patch.object(backend, "_persist_locked", side_effect=fail_after_add):
+                with self.assertRaises(OSError):
+                    backend.create_task(
+                        source_uri="https://93.184.216.34/persist-fail.bin",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
+                    )
+            self.assertEqual(len(drv.added), 2)
+            self.assertEqual(drv.actions, [("gid-2", "delete")])
+            self.assertEqual([t["id"] for t in backend.get_status()["tasks"]], [t1["id"]])
+            self.assertEqual(len(list((state_dir / "snapshots").glob("*.json"))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
