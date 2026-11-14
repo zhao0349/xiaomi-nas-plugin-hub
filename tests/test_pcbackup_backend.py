@@ -24,6 +24,7 @@ class PcBackupBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             ui_dir = root / "ui"
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text(
@@ -371,6 +372,7 @@ class PcBackupBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             backend = PcBackupBackend(
                 state_dir=root / "stream-state",
                 pool_mount=pool_mount,
@@ -455,6 +457,7 @@ class PcBackupBackendTest(unittest.TestCase):
             root = Path(tmp)
             state_dir = root / "large-manifest-state"
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             empty_sha = hashlib.sha256(b"").hexdigest()
 
             b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
@@ -532,9 +535,11 @@ class PcBackupBackendTest(unittest.TestCase):
     def test_stale_backup_session_cannot_overwrite_newer_committed_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             backend = PcBackupBackend(
                 state_dir=root / "stale-sess-state",
-                pool_mount=root / "nas" / "pool0",
+                pool_mount=pool_mount,
                 owner_id="u10001",
             )
             job = backend.create_job(
@@ -600,6 +605,99 @@ class PcBackupBackendTest(unittest.TestCase):
                 files=[{"relPath": "doc.txt", "size": len(bytes_x), "sha256": sha_x}],
             )
             self.assertEqual(plan_recheck_x["uploadPaths"], ["doc.txt"])
+
+    def test_unready_pool_preserves_pending_state_and_staging_uses_verified_data_pool_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "pc-state"
+
+            # 1. Non-existent `pool_mount` MUST fail closed with 503 DATA_POOL_NOT_READY without auto-creating pool_mount!
+            missing_pool = root / "nonexistent-pool0"
+            b_missing = PcBackupBackend(state_dir=state_dir, pool_mount=missing_pool, owner_id="u10001")
+            with self.assertRaises(SecurityBoundaryError) as ctx_create_missing:
+                b_missing.create_job(
+                    pc_name="Office-PC",
+                    source_path=r"C:\Projects",
+                    nas_target_path="/MiShare/OfficeBackup",
+                )
+            self.assertEqual(ctx_create_missing.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_create_missing.exception.status, 503)
+            self.assertFalse(missing_pool.exists())
+
+            # 2. Create job while pool is mounted, then simulate reboot before HDD/ZFS mounts on `pool_mount`
+            real_pool = root / "mounted-pool0"
+            real_pool.mkdir(parents=True)
+            is_mounted = [True]
+            b_prod = PcBackupBackend(
+                state_dir=state_dir,
+                pool_mount=real_pool,
+                owner_id="u10001",
+                require_pool_mount=True,
+                mount_checker=lambda _p: is_mounted[0],
+            )
+            job = b_prod.create_job(
+                pc_name="Office-PC",
+                source_path=r"C:\Projects",
+                nas_target_path="/MiShare/OfficeBackup",
+            )
+            job_id = job["id"]
+
+            # Simulate boot race: mountpoint directory exists, but disk array is NOT mounted yet!
+            is_mounted[0] = False
+            b_boot = PcBackupBackend(
+                state_dir=state_dir,
+                pool_mount=real_pool,
+                owner_id="u10001",
+                require_pool_mount=True,
+                mount_checker=lambda _p: is_mounted[0],
+            )
+            payload = b"important-work-payload-" * 32
+            payload_sha = hashlib.sha256(payload).hexdigest()
+            with self.assertRaises(SecurityBoundaryError) as ctx_boot_plan:
+                b_boot.plan_incremental_sync(
+                    job_id=job_id,
+                    files=[{"relPath": "report.bin", "size": len(payload), "sha256": payload_sha}],
+                )
+            self.assertEqual(ctx_boot_plan.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_boot_plan.exception.status, 503)
+            # Job stays in `queued` pending state!
+            self.assertEqual(b_boot.list_jobs()[0]["status"], "queued")
+
+            # 3. Once pool mounts, chunked `.part` staging writes ONLY inside verified `real_pool`, NEVER inside `state_dir`!
+            is_mounted[0] = True
+            plan = b_boot.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "report.bin", "size": len(payload), "sha256": payload_sha}],
+            )
+            sid = plan["sessionId"]
+            half = len(payload) // 2
+            b_boot.upload_chunk(job_id=job_id, session_id=sid, rel_path="report.bin", offset=0, chunk_bytes=payload[:half])
+
+            # Verify zero `.part` files and zero `staging/` directory exist anywhere under `state_dir`!
+            self.assertFalse((state_dir / "staging").exists())
+            state_files = [p.relative_to(state_dir).as_posix() for p in state_dir.rglob("*") if p.is_file()]
+            for sf in state_files:
+                self.assertFalse(sf.endswith(".part"), f"Unexpected .part in state_dir: {sf}")
+                self.assertNotIn(b"important-work-payload-", (state_dir / sf).read_bytes())
+
+            # Meanwhile `.part` file DOES exist inside `<real_pool>/u10001/.pcbackup-staging/<sid>`!
+            pool_staging_files = list((real_pool / "u10001" / ".pcbackup-staging" / sid).glob("*.part"))
+            self.assertEqual(len(pool_staging_files), 1)
+
+            b_boot.upload_chunk(
+                job_id=job_id,
+                session_id=sid,
+                rel_path="report.bin",
+                offset=half,
+                chunk_bytes=payload[half:],
+            )
+            cm = b_boot.commit_incremental_sync(job_id=job_id, session_id=sid)
+            self.assertTrue(cm["job"]["serverConfirmedCompleted"])
+            self.assertFalse((real_pool / "u10001" / ".pcbackup-staging" / sid).exists())
+            self.assertEqual(
+                (real_pool / "u10001" / "MiShare" / "OfficeBackup" / "report.bin").read_bytes(),
+                payload,
+            )
 
 
 if __name__ == "__main__":

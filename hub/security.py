@@ -275,14 +275,90 @@ class DataPoolSandbox:
         "/MiShare/MediaLibrary",
     )
 
-    def __init__(self, pool_mount: Path, owner_id: str) -> None:
+    def __init__(
+        self,
+        pool_mount: Path,
+        owner_id: str,
+        *,
+        require_ready: bool = False,
+        require_mount: bool = False,
+        mount_checker: Callable[[Path], bool] = os.path.ismount,
+    ) -> None:
         cleaned_owner = owner_id.strip()
         if not cleaned_owner or not re.fullmatch(r"u?[0-9A-Za-z_-]+", cleaned_owner):
             raise ValueError(f"Invalid owner_id for DataPoolSandbox: {owner_id!r}")
         self.owner_id = cleaned_owner if cleaned_owner.startswith("u") else f"u{cleaned_owner}"
         self.uid_num = self.owner_id.lstrip("u")
+        self._raw_pool_mount = Path(os.path.abspath(os.fspath(pool_mount)))
+        self.require_ready = bool(require_ready)
+        self.require_mount = bool(require_mount)
+        self.mount_checker = mount_checker
         self.pool_mount = pool_mount.resolve()
         self.owner_root = (self.pool_mount / self.owner_id).resolve()
+
+    def ensure_pool_ready(self) -> None:
+        try:
+            lst = os.lstat(self._raw_pool_mount)
+        except OSError as exc:
+            raise SecurityBoundaryError(
+                "DATA_POOL_NOT_READY",
+                "外挂存储数据池尚未挂载或路径不存在，任务保留待执行状态",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            raise SecurityBoundaryError(
+                "DATA_POOL_NOT_READY",
+                "外挂存储数据池挂载点状态异常",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        if self.require_mount and not self.mount_checker(self._raw_pool_mount):
+            raise SecurityBoundaryError(
+                "DATA_POOL_NOT_READY",
+                "外挂存储数据池尚未完成文件系统挂载，拒绝写入挂载点底层目录",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        self.pool_mount = self._raw_pool_mount.resolve()
+        self.owner_root = (self.pool_mount / self.owner_id).resolve()
+
+    def is_pool_ready(self) -> bool:
+        try:
+            self.ensure_pool_ready()
+            return True
+        except SecurityBoundaryError:
+            return False
+
+    def _mkdir_segments_below_pool(self, resolved_target: Path) -> None:
+        rel_parts = resolved_target.relative_to(self.pool_mount).parts
+        curr = self.pool_mount
+        for seg in rel_parts:
+            curr = curr / seg
+            if curr.exists() or curr.is_symlink():
+                lst = os.lstat(curr)
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                    raise SecurityBoundaryError(
+                        "SYMLINK_ESCAPE_DENIED",
+                        "数据池子目录包含符号链接或非常规目录节点",
+                    )
+            else:
+                curr.mkdir(exist_ok=True)
+
+    def ensure_host_dir(self, raw_path: str) -> tuple[str, Path]:
+        self.ensure_pool_ready()
+        logical, resolved = self.normalize_logical_and_host_path(raw_path)
+        self._mkdir_segments_below_pool(resolved)
+        return logical, resolved
+
+    def ensure_owner_private_dir(self, hidden_dir_name: str, mode: int = 0o700) -> Path:
+        if (
+            not hidden_dir_name.startswith(".")
+            or hidden_dir_name in (".", "..")
+            or "/" in hidden_dir_name
+            or "\\" in hidden_dir_name
+        ):
+            raise ValueError(f"Invalid hidden pool directory name: {hidden_dir_name!r}")
+        self.ensure_pool_ready()
+        self._mkdir_segments_below_pool(self.owner_root)
+        return ensure_private_dir(self.owner_root / hidden_dir_name, mode=mode)
 
     def normalize_logical_and_host_path(self, raw_path: str) -> tuple[str, Path]:
         """Validate a frontend NAS path and return `(canonical_logical_path, resolved_host_path)`."""
@@ -387,11 +463,18 @@ class DataPoolSandbox:
                 )
 
     def ensure_default_directories(self) -> list[str]:
-        self.owner_root.mkdir(parents=True, exist_ok=True)
+        if self.require_ready or self.require_mount:
+            self.ensure_pool_ready()
+            self._mkdir_segments_below_pool(self.owner_root)
+        else:
+            self.owner_root.mkdir(parents=True, exist_ok=True)
         out: list[str] = []
         for logical in self.DEFAULT_LOGICAL_DIRS:
             norm_logical, host_dir = self.normalize_logical_and_host_path(logical)
-            host_dir.mkdir(parents=True, exist_ok=True)
+            if self.require_ready or self.require_mount:
+                self._mkdir_segments_below_pool(host_dir)
+            else:
+                host_dir.mkdir(parents=True, exist_ok=True)
             out.append(norm_logical)
         return out
 
@@ -431,6 +514,9 @@ class DataPoolSandbox:
             )
         norm_parent, _ = self.normalize_logical_and_host_path(parent_logical)
         combined = f"{norm_parent.rstrip('/')}/{cleaned_name}"
+        if self.require_ready or self.require_mount:
+            norm_target, _ = self.ensure_host_dir(combined)
+            return norm_target
         norm_target, host_target = self.normalize_logical_and_host_path(combined)
         host_target.mkdir(parents=True, exist_ok=True)
         return norm_target

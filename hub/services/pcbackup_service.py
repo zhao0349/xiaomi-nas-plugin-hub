@@ -78,8 +78,8 @@ def validate_backup_rel_path(raw_rel: str) -> str:
         )
     posix = PurePosixPath(cleaned)
     parts = posix.parts
-    if not parts or any(seg in ("", ".", "..") for seg in parts):
-        raise SecurityBoundaryError("REL_PATH_TRAVERSAL_DENIED", "备份文件相对路径禁止包含 ..")
+    if not parts or any(seg in ("", ".", "..") for seg in parts) or parts[0] == ".pcbackup-staging":
+        raise SecurityBoundaryError("REL_PATH_TRAVERSAL_DENIED", "备份文件相对路径禁止包含 .. 或保留暂存目录")
     return "/".join(parts)
 
 
@@ -100,18 +100,34 @@ class PcBackupBackend:
         pool_mount: Path,
         owner_id: str = "u10001",
         wall_clock: Callable[[], float] = time.time,
+        require_pool_ready: bool = True,
+        require_pool_mount: bool = False,
+        mount_checker: Callable[[Path], bool] = os.path.ismount,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
-        self.staging_root = ensure_private_dir(self.state_dir / "staging", mode=0o700)
         self.manifests_dir = ensure_private_dir(self.state_dir / "manifests", mode=0o700)
         self.sessions_dir = ensure_private_dir(self.state_dir / "sessions", mode=0o700)
         self.state_file = self.state_dir / "pcbackup-jobs.json"
-        self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
+        self.sandbox = DataPoolSandbox(
+            pool_mount=pool_mount,
+            owner_id=owner_id,
+            require_ready=require_pool_ready,
+            require_mount=require_pool_mount,
+            mount_checker=mount_checker,
+        )
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
         self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._state = self._load_state()
+
+    def _pool_staging_root(self) -> Path:
+        return self.sandbox.ensure_owner_private_dir(".pcbackup-staging", mode=0o700)
+
+    def _session_staging_dir(self, session_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return ensure_private_dir(self._pool_staging_root() / session_id, mode=0o700)
 
     @classmethod
     def _write_bounded_json(cls, path: Path, payload: Any) -> None:
@@ -241,8 +257,7 @@ class PcBackupBackend:
                 "无效的备份调度周期",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        norm_nas_target, host_target = self.sandbox.normalize_logical_and_host_path(nas_target_path)
-        host_target.mkdir(parents=True, exist_ok=True)
+        norm_nas_target, _ = self.sandbox.ensure_host_dir(nas_target_path)
 
         with self._lock:
             job_id = f"pc-job-{secrets.token_hex(6)}"
@@ -281,9 +296,10 @@ class PcBackupBackend:
         return job
 
     def _remove_session_artifacts_locked(self, session_id: str) -> None:
-        sess = self._sessions.pop(session_id, None)
-        if isinstance(sess, dict) and sess.get("stagingDir"):
-            staging_dir = Path(str(sess["stagingDir"]))
+        self._sessions.pop(session_id, None)
+        if SAFE_STATE_ID_RE.fullmatch(session_id) and self.sandbox.is_pool_ready():
+            pool_staging = (self.sandbox.owner_root / ".pcbackup-staging").resolve()
+            staging_dir = pool_staging / session_id
             if staging_dir.is_dir() and not staging_dir.is_symlink():
                 for child in staging_dir.iterdir():
                     child.unlink(missing_ok=True)
@@ -319,6 +335,9 @@ class PcBackupBackend:
 
         with self._lock:
             job = self._find_job_locked(job_id)
+            _, _ = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            session_id = f"sync-{secrets.token_hex(8)}"
+            session_dir = self._session_staging_dir(session_id)
             base_generation = int(job.get("manifestGeneration", 0))
             committed: dict[str, dict[str, Any]] = dict(self._manifests.get(job_id) or {})
 
@@ -346,8 +365,6 @@ class PcBackupBackend:
             upload_paths = added_paths + modified_paths
             total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
 
-            session_id = f"sync-{secrets.token_hex(8)}"
-            session_dir = ensure_private_dir(self.staging_root / session_id, mode=0o700)
             initial_offsets = {p: 0 for p in upload_paths}
             plan_doc = {
                 "sessionId": session_id,
@@ -456,7 +473,7 @@ class PcBackupBackend:
                     int(HTTPStatus.BAD_REQUEST),
                 )
 
-            staging_dir = ensure_private_dir(Path(sess["stagingDir"]), mode=0o700)
+            staging_dir = self._session_staging_dir(session_id)
             part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
             part_file = staging_dir / f"{part_key}.part"
             flags = (
@@ -668,9 +685,8 @@ class PcBackupBackend:
                     "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
                     int(HTTPStatus.CONFLICT),
                 )
-            _, host_target_root = self.sandbox.normalize_logical_and_host_path(job["nasTargetPath"])
-            host_target_root.mkdir(parents=True, exist_ok=True)
-            staging_dir = Path(sess["stagingDir"])
+            _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            staging_dir = self._session_staging_dir(session_id)
 
             # 1. Stream-verify completeness & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
             staged_plan: list[tuple[str, Path | None, int, str]] = []
@@ -826,12 +842,18 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path in ("/api/status", "/api/jobs"):
             if not self._require_auth(mutate=False):
                 return
+            pool_ready = self.pb_server.backend.sandbox.is_pool_ready()
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "ok": True,
+                    "poolReady": pool_ready,
                     "jobs": self.pb_server.backend.list_jobs(),
-                    "directories": self.pb_server.backend.sandbox.list_directories("/MiShare"),
+                    "directories": (
+                        self.pb_server.backend.sandbox.list_directories("/MiShare")
+                        if pool_ready
+                        else []
+                    ),
                 },
             )
             return
@@ -990,6 +1012,8 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
         owner_id=args.user_id,
+        require_pool_ready=True,
+        require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):

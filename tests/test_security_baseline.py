@@ -82,6 +82,30 @@ class SecurityBaselineTest(unittest.TestCase):
                     with self.assertRaises(SecurityBoundaryError):
                         sandbox.normalize_logical_and_host_path(bad_path)
 
+            # Pool readiness & mount verification (`require_ready=True`, `require_mount=True`)
+            missing_pool = Path(tmp) / "uncreated-pool0"
+            strict_missing = DataPoolSandbox(pool_mount=missing_pool, owner_id="u10001", require_ready=True)
+            with self.assertRaises(SecurityBoundaryError) as ctx_missing:
+                strict_missing.ensure_default_directories()
+            self.assertEqual(ctx_missing.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_missing.exception.status, 503)
+            self.assertFalse(missing_pool.exists())
+
+            unmounted_stub = Path(tmp) / "unmounted-stub"
+            unmounted_stub.mkdir()
+            strict_unmounted = DataPoolSandbox(
+                pool_mount=unmounted_stub,
+                owner_id="u10001",
+                require_ready=True,
+                require_mount=True,
+                mount_checker=lambda _p: False,
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_unmounted:
+                strict_unmounted.ensure_host_dir("/MiShare/Photos")
+            self.assertEqual(ctx_unmounted.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_unmounted.exception.status, 503)
+            self.assertEqual(list(unmounted_stub.iterdir()), [])
+
     def test_descriptor_safe_file_io_blocks_symlinks_and_writes_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "private-state"
