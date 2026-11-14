@@ -1436,6 +1436,72 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual([t["id"] for t in backend.get_status()["tasks"]], [t1["id"]])
             self.assertEqual(len(list((state_dir / "snapshots").glob("*.json"))), 1)
 
+    def test_multifile_download_with_zero_byte_placeholder_verifies_and_enforces_disk_presence(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            save_dir = pool_mount / "u10001" / "data" / "MultiBundle"
+            save_dir.mkdir(parents=True)
+            tok_file = root / "op.tok"
+            atomic_write_private_bytes(tok_file, b"motrix-tok\n")
+
+            mx_drv = MotrixServerRpcDriver(api_url="http://127.0.0.1:8080", operator_token_file=tok_file)
+            completed_flag = [False]
+
+            def fake_query(channel: str, _args: list[Any]) -> Any:
+                if channel == "query:getTaskDetail":
+                    return {
+                        "id": "mtx-zero",
+                        "kind": "torrent",
+                        "status": "completed" if completed_flag[0] else "downloading",
+                        "transitionPhase": "idle",
+                        "saveDir": str(save_dir),
+                        "totalBytes": 8,
+                        "downloadedBytes": 8 if completed_flag[0] else 0,
+                        "downloadSpeed": 0,
+                        "uploadSpeed": 0,
+                    }
+                if channel == "query:getTaskFiles":
+                    return [
+                        {
+                            "path": "pkg/payload.bin",
+                            "size": 8,
+                            "completedBytes": 8 if completed_flag[0] else 0,
+                            "selected": True,
+                        },
+                        {"path": "pkg/EMPTY_PLACEHOLDER", "size": 0, "completedBytes": 0, "selected": True},
+                    ]
+                return {}
+
+            with mock.patch.object(mx_drv, "_call_query", side_effect=fake_query):
+                with mock.patch.object(mx_drv, "add_uri", return_value="mtx-zero"):
+                    backend = DownloadBackend(
+                        provider_id="motrix",
+                        state_dir=root / "mx-zero-state",
+                        pool_mount=pool_mount,
+                        owner_id="u10001",
+                        driver=mx_drv,
+                    )
+                    created = backend.create_task(
+                        source_uri="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233&dn=Bundle",
+                        save_path="/nas/pool0/u10001/data/MultiBundle",
+                    )
+                    completed_flag[0] = True
+                    (save_dir / "pkg").mkdir(parents=True)
+                    (save_dir / "pkg" / "payload.bin").write_bytes(b"8BYTES!!")
+                    # Missing 0-byte placeholder on disk MUST still fail `PAYLOAD_NOT_ON_DISK`
+                    with self.assertRaises(SecurityBoundaryError) as ctx_missing_zero:
+                        backend.mutate_task(task_id=created["id"], action="verify_complete")
+                    self.assertEqual(ctx_missing_zero.exception.code, "PAYLOAD_NOT_ON_DISK")
+
+                    # Once 0-byte placeholder exists on disk, both Motrix driver and backend verify cleanly!
+                    (save_dir / "pkg" / "EMPTY_PLACEHOLDER").write_bytes(b"")
+                    verified = backend.mutate_task(task_id=created["id"], action="verify_complete")["task"]
+                    self.assertTrue(verified["serverConfirmedCompleted"])
+                    self.assertEqual(verified["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

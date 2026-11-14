@@ -463,10 +463,18 @@ class MotrixServerRpcDriver:
                     if (save_dir and not f_path_obj.is_absolute())
                     else rel_or_abs
                 )
+                raw_sz = f_entry.get("size")
+                has_valid_sz = raw_sz is not None and not isinstance(raw_sz, bool)
+                try:
+                    parsed_sz = int(raw_sz) if has_valid_sz else -1
+                except (TypeError, ValueError):
+                    has_valid_sz = False
+                    parsed_sz = -1
                 selected_files.append(
                     {
                         "path": resolved_str,
-                        "size": int(f_entry.get("size") or 0),
+                        "size": parsed_sz,
+                        "hasValidSize": has_valid_sz and parsed_sz >= 0,
                         "completedBytes": int(f_entry.get("completedBytes") or 0),
                     }
                 )
@@ -481,14 +489,15 @@ class MotrixServerRpcDriver:
                     {
                         "path": direct_target,
                         "size": total_bytes,
+                        "hasValidSize": total_bytes > 0,
                         "completedBytes": downloaded_bytes,
                     }
                 )
 
         all_files_done = bool(selected_files) and all(
-            f["size"] > 0 and f["completedBytes"] >= f["size"] for f in selected_files
+            f["hasValidSize"] and f["completedBytes"] >= f["size"] for f in selected_files
         )
-        manifest_total = sum(f["size"] for f in selected_files)
+        manifest_total = sum(max(0, f["size"]) for f in selected_files)
         effective_total = manifest_total if manifest_total > 0 else total_bytes
         return {
             "engineCompleted": (
@@ -761,7 +770,14 @@ class QbittorrentWebApiDriver:
                 if isinstance(f_entry, dict) and f_entry.get("name"):
                     rel_name = str(f_entry["name"]).lstrip("/")
                     full_p = str(Path(save_root) / rel_name) if save_root else rel_name
-                    f_sz = int(f_entry.get("size") or 0)
+                    raw_f_sz = f_entry.get("size")
+                    if raw_f_sz is None or isinstance(raw_f_sz, bool):
+                        f_sz = -1
+                    else:
+                        try:
+                            f_sz = int(raw_f_sz)
+                        except (TypeError, ValueError):
+                            f_sz = -1
                     f_prog = float(f_entry.get("progress") or 0.0)
                     files_out.append(
                         {
@@ -769,10 +785,12 @@ class QbittorrentWebApiDriver:
                             "relPath": rel_name,
                             "size": f_sz,
                             "progress": f_prog,
-                            "completedBytes": int(round(max(0.0, min(1.0, f_prog)) * f_sz)),
+                            "completedBytes": int(round(max(0.0, min(1.0, f_prog)) * max(0, f_sz))),
                         }
                     )
-        all_files_done = bool(files_out) and all(f.get("progress", 0.0) >= 1.0 for f in files_out)
+        all_files_done = bool(files_out) and all(
+            f["size"] >= 0 and f.get("progress", 0.0) >= 1.0 for f in files_out
+        )
         downloaded_bytes = (
             max(0, total_size - amount_left)
             if total_size > 0 and amount_left >= 0
@@ -954,11 +972,25 @@ def _verify_engine_manifest_on_disk(
                 "下载引擎返回了空文件路径",
                 int(HTTPStatus.CONFLICT),
             )
-        expected_file_sz = int(entry.get("size") or 0)
-        if expected_file_sz <= 0:
+        raw_sz = entry.get("size")
+        if raw_sz is None or isinstance(raw_sz, bool):
             raise SecurityBoundaryError(
                 "ENGINE_MANIFEST_INVALID",
-                "下载引擎返回的文件预期大小无效 (<= 0 B)",
+                "下载引擎文件清单项缺少有效的预期大小",
+                int(HTTPStatus.CONFLICT),
+            )
+        try:
+            expected_file_sz = int(raw_sz)
+        except (TypeError, ValueError) as exc:
+            raise SecurityBoundaryError(
+                "ENGINE_MANIFEST_INVALID",
+                "下载引擎文件清单项大小格式非法",
+                int(HTTPStatus.CONFLICT),
+            ) from exc
+        if expected_file_sz < 0:
+            raise SecurityBoundaryError(
+                "ENGINE_MANIFEST_INVALID",
+                "下载引擎返回的文件预期大小无效 (< 0 B)",
                 int(HTTPStatus.CONFLICT),
             )
 
@@ -1028,6 +1060,12 @@ def _verify_engine_manifest_on_disk(
         total_verified_bytes += lst.st_size
         verified_rel_paths.append(rel_to_save.as_posix())
 
+    if total_verified_bytes <= 0:
+        raise SecurityBoundaryError(
+            "ENGINE_MANIFEST_INVALID",
+            "下载引擎返回的文件清单总大小无效 (<= 0 B)",
+            int(HTTPStatus.CONFLICT),
+        )
     return total_verified_bytes, verified_rel_paths
 
 
