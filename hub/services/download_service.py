@@ -1305,6 +1305,19 @@ def run_download_cli(
         admin_users = set(access["allowed_users"])
 
     driver = build_default_download_driver(provider_id)
+    engine_api_url = str(getattr(driver, "api_url", "") or "")
+    if engine_api_url:
+        parsed_engine = urllib.parse.urlparse(engine_api_url)
+        engine_port = parsed_engine.port or (443 if parsed_engine.scheme == "https" else 80)
+        loopback_hosts = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
+        if (
+            int(args.port) == int(engine_port)
+            and (parsed_engine.hostname or "").lower() in loopback_hosts
+            and str(args.host).strip().lower() in loopback_hosts
+        ):
+            raise SystemExit(
+                f"Listener port {args.port} collides with upstream {provider_id} engine API ({engine_api_url})"
+            )
     backend = DownloadBackend(
         provider_id=provider_id,
         state_dir=args.state_dir,

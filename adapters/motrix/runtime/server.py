@@ -18,7 +18,7 @@ from hub.services.download_service import run_download_cli
 def main(argv: list[str] | None = None) -> int:
     return run_download_cli(
         provider_id="motrix",
-        default_port=8080,
+        default_port=18123,
         default_socket="/run/xiaomi-motrix/http.sock",
         argv=argv,
     )

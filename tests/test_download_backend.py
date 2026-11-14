@@ -682,6 +682,26 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse(ep2.exists())
             self.assertTrue(stale_file.is_file())
 
+    def test_motrix_entrypoint_uses_distinct_health_port_and_cli_rejects_engine_port_collision(self) -> None:
+        import inspect
+        import adapters.motrix.runtime.server as mx_entry
+        from hub.services.download_service import build_default_download_driver, run_download_cli
+
+        src = inspect.getsource(mx_entry.main)
+        self.assertIn("default_port=18123", src)
+        default_mx_driver = build_default_download_driver("motrix")
+        self.assertEqual(getattr(default_mx_driver, "api_url"), "http://127.0.0.1:8080")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as ctx_collide:
+                run_download_cli(
+                    provider_id="motrix",
+                    default_port=18123,
+                    default_socket=str(Path(tmp) / "mx.sock"),
+                    argv=["--host", "127.0.0.1", "--port", "8080", "--state-dir", tmp],
+                )
+            self.assertIn("collides", str(ctx_collide.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
