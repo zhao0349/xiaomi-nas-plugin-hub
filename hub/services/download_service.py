@@ -1194,6 +1194,7 @@ class DownloadBackend:
         created_at_ns = int(task.get("createdAtNs") or 0)
         preexisting_entries, snapshot_complete = self._load_task_snapshot_locked(task)
         preexisting = task.get("preexistingTarget")
+        verified_file_stats: dict[str, list[int]] = {}
         for rel_verified in verified_rel_paths:
             lst_item = os.lstat(save_root / Path(rel_verified))
             if _is_unmodified_preexisting_entry(
@@ -1210,10 +1211,16 @@ class DownloadBackend:
                     "目标路径存在创建任务前的同名旧文件且未被引擎更新，拒绝误判为已完成",
                     int(HTTPStatus.CONFLICT),
                 )
+            verified_file_stats[rel_verified] = [
+                int(lst_item.st_size),
+                int(lst_item.st_mtime_ns),
+                int(lst_item.st_ino),
+            ]
 
         task["sizeText"] = _format_bytes_compact(verified_total)
         task["expectedBytes"] = verified_total
         task["verifiedFiles"] = verified_rel_paths
+        task["verifiedFileStats"] = verified_file_stats
         task["percent"] = 100
         task["serverConfirmedCompleted"] = True
         task["status"] = "completed"
@@ -1485,6 +1492,7 @@ class DownloadBackend:
                 "createdAtNs": created_at_ns,
                 "preexistingTarget": preexisting_target,
                 "verifiedFiles": [],
+                "verifiedFileStats": {},
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
                 "etaText": (
@@ -1565,6 +1573,9 @@ class DownloadBackend:
         delete_plan: list[tuple[Path, bool, bool]] = []
         manifest_files_raw = list(pre_delete_manifest.get("files") or [])
         verified_files_raw = list(task.get("verifiedFiles") or [])
+        verified_stats_raw = (
+            task.get("verifiedFileStats") if isinstance(task.get("verifiedFileStats"), dict) else {}
+        )
         if task_any_progress and not manifest_files_raw and not verified_files_raw:
             delete_plan.extend(
                 [
@@ -1643,6 +1654,15 @@ class DownloadBackend:
                     continue
                 if not wrote_hint:
                     continue
+                if confirmed_done and not _is_sidecar:
+                    rec_stat = verified_stats_raw.get(rel_target_posix)
+                    if (
+                        not isinstance(rec_stat, list)
+                        or len(rec_stat) != 3
+                        or [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)]
+                        != [int(rec_stat[0]), int(rec_stat[1]), int(rec_stat[2])]
+                    ):
+                        continue
 
                 target_file.unlink(missing_ok=True)
                 if walk_dir != save_root:

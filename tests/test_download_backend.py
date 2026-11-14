@@ -1155,6 +1155,29 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse(nested_payload.exists())
             self.assertEqual(pre_torrent.read_bytes(), b"user-saved-torrent-metafile")
 
+            # Case 3: After verifying an 8-byte completed download, move it away and place an independent file at the original path;
+            # `delete(delete_with_files=True)` MUST preserve the replacement file AND the moved download!
+            t_move = backend.create_task(
+                source_uri="https://93.184.216.34/eight-byte.bin",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            dl_eight = media_host / "eight-byte.bin"
+            dl_eight.write_bytes(b"12345678")
+            driver.completion_by_gid["gid-3"] = {
+                "engineCompleted": True,
+                "totalBytes": 8,
+                "files": [{"path": str(dl_eight), "size": 8, "completedBytes": 8}],
+            }
+            done_move = backend.mutate_task(task_id=t_move["id"], action="verify_complete")["task"]
+            self.assertTrue(done_move["serverConfirmedCompleted"])
+
+            moved_archive = media_host / "archived-eight-byte.bin"
+            dl_eight.replace(moved_archive)
+            dl_eight.write_bytes(b"brand-new-independent-file-placed-later")
+            backend.mutate_task(task_id=t_move["id"], action="delete", delete_with_files=True)
+            self.assertEqual(dl_eight.read_bytes(), b"brand-new-independent-file-placed-later")
+            self.assertEqual(moved_archive.read_bytes(), b"12345678")
+
     def test_deleting_pending_tag_torrent_persists_deferred_cancel_and_cleans_delayed_engine_orphan(self) -> None:
         class PendingTagDriver(StubDownloadDriver):
             def __init__(self) -> None:
