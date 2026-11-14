@@ -1579,6 +1579,101 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse((save_dir / "shards" / "part-00001.bin").exists())
             self.assertFalse((state_dir / "verified" / f"{created['id']}.json").exists())
 
+    def test_repeat_verify_complete_preserves_original_fingerprint_and_protects_foreign_sidecars(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            save_dir = pool_mount / "u10001" / "data" / "MediaBox"
+            save_dir.mkdir(parents=True)
+            drv = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "mx-idemp-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+
+            # 1. Replace confirmed 8-byte file with a newer 8-byte file, call `verify_complete` again, then delete_with_files:
+            # repeat `verify_complete` MUST keep original stat fingerprint so newer 8-byte file survives!
+            t1 = backend.create_task(
+                source_uri="https://93.184.216.34/file-a.bin",
+                save_path="/nas/pool0/u10001/data/MediaBox",
+            )
+            gid1 = backend._state["tasks"][0]["engineGid"]
+            file_a = save_dir / "file-a.bin"
+            file_a.write_bytes(b"ORIG8BYT")
+            drv.completion_by_gid[gid1] = {
+                "engineCompleted": True,
+                "totalBytes": 8,
+                "downloadedBytes": 8,
+                "files": [{"path": str(file_a), "size": 8, "completedBytes": 8}],
+            }
+            v1 = backend.mutate_task(task_id=t1["id"], action="verify_complete")["task"]
+            self.assertTrue(v1["serverConfirmedCompleted"])
+
+            file_a.unlink()
+            file_a.write_bytes(b"LATER8BY")
+            os.utime(file_a, ns=(time.time_ns() + 10_000_000, time.time_ns() + 10_000_000))
+            v1_again = backend.mutate_task(task_id=t1["id"], action="verify_complete")["task"]
+            self.assertTrue(v1_again["serverConfirmedCompleted"])
+            backend.mutate_task(task_id=t1["id"], action="delete", delete_with_files=True)
+            self.assertEqual(file_a.read_bytes(), b"LATER8BY")
+
+            # 2. Completed task followed by newly created `file-b.bin.aria2` and `file-b.bin.!qB` in same dir:
+            # `delete_with_files=True` removes owned `file-b.bin` while preserving BOTH later sidecar files!
+            t2 = backend.create_task(
+                source_uri="https://93.184.216.34/file-b.bin",
+                save_path="/nas/pool0/u10001/data/MediaBox",
+            )
+            gid2 = next(t["engineGid"] for t in backend._state["tasks"] if t["id"] == t2["id"])
+            file_b = save_dir / "file-b.bin"
+            file_b.write_bytes(b"DONE8BYT")
+            drv.completion_by_gid[gid2] = {
+                "engineCompleted": True,
+                "totalBytes": 8,
+                "downloadedBytes": 8,
+                "files": [{"path": str(file_b), "size": 8, "completedBytes": 8}],
+            }
+            backend.mutate_task(task_id=t2["id"], action="verify_complete")
+            later_aria2 = save_dir / "file-b.bin.aria2"
+            later_qb = save_dir / "file-b.bin.!qB"
+            later_aria2.write_bytes(b"active-other-aria2-ctrl")
+            later_qb.write_bytes(b"active-other-qb-part")
+            backend.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
+            self.assertFalse(file_b.exists())
+            self.assertEqual(later_aria2.read_bytes(), b"active-other-aria2-ctrl")
+            self.assertEqual(later_qb.read_bytes(), b"active-other-qb-part")
+
+            # 3. Incomplete task sharing filename with another active sibling task in same savePath:
+            # deleting first incomplete task MUST NOT delete sibling's active payload or `.aria2` sidecar!
+            t_sib1 = backend.create_task(
+                source_uri="https://93.184.216.34/mirror1/shared.iso",
+                save_path="/nas/pool0/u10001/data/MediaBox",
+            )
+            t_sib2 = backend.create_task(
+                source_uri="https://93.184.216.34/mirror2/shared.iso",
+                save_path="/nas/pool0/u10001/data/MediaBox",
+            )
+            gid_sib1 = next(t["engineGid"] for t in backend._state["tasks"] if t["id"] == t_sib1["id"])
+            gid_sib2 = next(t["engineGid"] for t in backend._state["tasks"] if t["id"] == t_sib2["id"])
+            shared_iso = save_dir / "shared.iso"
+            shared_ctrl = save_dir / "shared.iso.aria2"
+            shared_iso.write_bytes(b"partial-shared")
+            shared_ctrl.write_bytes(b"ctrl-shared")
+            for g in (gid_sib1, gid_sib2):
+                drv.completion_by_gid[g] = {
+                    "engineCompleted": False,
+                    "totalBytes": 100,
+                    "downloadedBytes": 14,
+                    "files": [{"path": str(shared_iso), "size": 100, "completedBytes": 14}],
+                }
+            backend.mutate_task(task_id=t_sib1["id"], action="delete", delete_with_files=True)
+            self.assertTrue(shared_iso.exists())
+            self.assertTrue(shared_ctrl.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

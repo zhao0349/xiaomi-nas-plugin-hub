@@ -1780,46 +1780,86 @@ class DownloadBackend:
             or int(task.get("percent") or 0) > 0
         )
 
+        own_sidecar_ext = ".!qB" if self.provider_id == "qbittorrent" else ".aria2"
+        sibling_protected_rels: set[str] = set()
+        cur_task_id = str(task.get("id") or "")
+        cur_save_path = str(task.get("savePath") or "")
+        for other in self._state.get("tasks") or []:
+            if (
+                not isinstance(other, dict)
+                or str(other.get("id") or "") == cur_task_id
+                or bool(other.get("serverConfirmedCompleted"))
+                or str(other.get("savePath") or "") != cur_save_path
+            ):
+                continue
+            other_name = str(other.get("name") or "").strip()
+            if other_name:
+                sibling_protected_rels.add(other_name)
+                sibling_protected_rels.add(f"{other_name}{own_sidecar_ext}")
+            other_gid = str(other.get("engineGid") or "")
+            if other_gid and not other_gid.startswith(PENDING_TAG_PREFIX):
+                try:
+                    other_manifest = self.driver.query_task_completion(other_gid)
+                except Exception:
+                    other_manifest = {}
+                if isinstance(other_manifest, dict):
+                    for of_entry in other_manifest.get("files") or []:
+                        if not isinstance(of_entry, dict):
+                            continue
+                        oraw = str(of_entry.get("path") or of_entry.get("relPath") or "").strip()
+                        if not oraw:
+                            continue
+                        op = Path(oraw)
+                        ocand = op if op.is_absolute() else (save_root / op)
+                        try:
+                            orel = (ocand.parent.resolve(strict=False) / ocand.name).relative_to(save_root).as_posix()
+                            sibling_protected_rels.add(orel)
+                            sibling_protected_rels.add(f"{orel}{own_sidecar_ext}")
+                        except ValueError:
+                            pass
+
         # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
         delete_plan: list[tuple[Path, bool, bool]] = []
         manifest_files_raw = list(pre_delete_manifest.get("files") or [])
         verified_stats_raw = self._load_task_verified_stats_locked(task)
         verified_files_raw = list(verified_stats_raw.keys()) or list(task.get("verifiedFiles") or [])
-        if task_any_progress and not manifest_files_raw and not verified_files_raw:
-            delete_plan.extend(
-                [
-                    (save_root / f"{task['name']}.aria2", True, True),
-                    (save_root / f"{task['name']}.!qB", True, True),
-                ]
-            )
+        if (
+            task_any_progress
+            and not confirmed_done
+            and not engine_done
+            and not manifest_files_raw
+            and not verified_files_raw
+        ):
+            delete_plan.append((save_root / f"{task['name']}{own_sidecar_ext}", True, True))
         seen_resolved: set[Path] = set()
 
-        for f_entry in manifest_files_raw:
-            if not isinstance(f_entry, dict):
-                continue
-            raw_f = str(f_entry.get("path") or f_entry.get("relPath") or "").strip()
-            if not raw_f or "\x00" in raw_f:
-                continue
-            raw_p = Path(raw_f)
-            cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
-            wrote_hint = (
-                confirmed_done
-                or engine_done
-                or int(f_entry.get("completedBytes") or 0) > 0
-                or float(f_entry.get("progress") or 0.0) > 0.0
-            )
-            delete_plan.append((cand, wrote_hint, False))
-            if wrote_hint:
-                delete_plan.append((cand.with_name(f"{cand.name}.aria2"), True, True))
-                delete_plan.append((cand.with_name(f"{cand.name}.!qB"), True, True))
+        if not confirmed_done:
+            for f_entry in manifest_files_raw:
+                if not isinstance(f_entry, dict):
+                    continue
+                raw_f = str(f_entry.get("path") or f_entry.get("relPath") or "").strip()
+                if not raw_f or "\x00" in raw_f:
+                    continue
+                raw_p = Path(raw_f)
+                cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
+                f_sz = int(f_entry.get("size") or 0)
+                f_done_b = int(f_entry.get("completedBytes") or 0)
+                f_prog = float(f_entry.get("progress") or 0.0)
+                wrote_hint = engine_done or f_done_b > 0 or f_prog > 0.0
+                delete_plan.append((cand, wrote_hint, False))
+                file_still_incomplete = (
+                    not engine_done
+                    and (f_sz <= 0 or f_done_b < f_sz)
+                    and (f_prog < 1.0 or ("progress" not in f_entry and (f_sz <= 0 or f_done_b < f_sz)))
+                )
+                if wrote_hint and file_still_incomplete:
+                    delete_plan.append((cand.with_name(f"{cand.name}{own_sidecar_ext}"), True, True))
 
         for rel_verified in verified_files_raw:
             rel_p = Path(str(rel_verified))
             if not rel_p.is_absolute() and ".." not in rel_p.parts and rel_p.parts:
                 cand_v = save_root / rel_p
                 delete_plan.append((cand_v, True, False))
-                delete_plan.append((cand_v.with_name(f"{cand_v.name}.aria2"), True, True))
-                delete_plan.append((cand_v.with_name(f"{cand_v.name}.!qB"), True, True))
 
         touched_dirs: set[Path] = set()
         for candidate_file, wrote_hint, _is_sidecar in delete_plan:
@@ -1849,6 +1889,8 @@ class DownloadBackend:
                     continue
 
                 rel_target_posix = target_file.relative_to(save_root).as_posix()
+                if rel_target_posix in sibling_protected_rels:
+                    continue
                 # Never delete ANY unmodified pre-existing file OR sidecar (.!qB/.aria2)
                 # that existed before task creation, even after confirmed_done=True!
                 if _is_unmodified_preexisting_entry(
@@ -1960,6 +2002,8 @@ class DownloadBackend:
                 return {"ok": True, "task": self._public_task_view(task)}
 
             if action == "verify_complete":
+                if task.get("serverConfirmedCompleted"):
+                    return {"ok": True, "task": self._public_task_view(task)}
                 engine_state = self.driver.query_task_completion(gid)
                 prev_task = copy.deepcopy(task)
                 try:
