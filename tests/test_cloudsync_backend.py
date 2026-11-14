@@ -1263,12 +1263,33 @@ class CloudSyncBackendTest(unittest.TestCase):
                     cloud_path="/AliBackup/Docs",
                     schedule="manual",
                 )
-                # Pre-create a 65,536-byte partial file + checkpoint to verify Range resume on `alpha.bin`
+                # Pre-create a 65,536-byte partial file + identity-bound ledger entry + checkpoint to verify Range resume on `alpha.bin`
                 backend.create_tracked_partial_artifact(
                     task_id=dl_task["id"],
                     filename="alpha.bin",
                     content=doc_page1_bytes[:65536],
                     in_nas_dir=True,
+                )
+                ali_partials_dir = (
+                    root
+                    / "real-ali-state"
+                    / "accounts"
+                    / backend._account_storage_slug("ali-real-owner")
+                    / "partials"
+                )
+                TransferIoGuard().save_transfer_ledger(
+                    {
+                        "direction": "download",
+                        "completedFiles": {},
+                        "partialFiles": {
+                            "alpha.bin": {
+                                "fileId": "ali-doc-1",
+                                "size": len(doc_page1_bytes),
+                                "sha1": hashlib.sha1(doc_page1_bytes).hexdigest().lower(),
+                            }
+                        },
+                    },
+                    upload_state_factory=lambda k: ali_partials_dir / f"{dl_task['id']}-{k}.upload-session.json",
                 )
                 backend.update_worker_progress(
                     worker_epoch=backend.current_epoch(),
@@ -2815,6 +2836,225 @@ class CloudSyncBackendTest(unittest.TestCase):
                 api_srv.shutdown()
                 api_srv.server_close()
                 backend.close()
+
+    def test_download_part_filename_digest_prevents_cjk_collision_and_rejects_unledgered_part_splice(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            chunjie_bytes = (b"C" * 65536) + (b"J" * 65536)
+            yuandan_bytes = (b"Y" * 65536) + (b"D" * 65536)
+            nested_slash_bytes = b"SLASH-FILE-DATA"
+            flat_underscore_bytes = b"UNDERSCORE-DATA"
+
+            # Remote items WITHOUT sha1 (`content_hash_name != "sha1"`) — previously vulnerable to silent 50/50 splice!
+            remote_items: list[dict[str, Any]] = [
+                {
+                    "file_id": "fid-chunjie",
+                    "name": "春节.bin",
+                    "type": "file",
+                    "size": len(chunjie_bytes),
+                    "content_hash_name": "crc64",
+                    "content_hash": "12345",
+                }
+            ]
+            blobs = {
+                "fid-chunjie": chunjie_bytes,
+                "fid-yuandan": yuandan_bytes,
+                "fid-slash": nested_slash_bytes,
+                "fid-under": flat_underscore_bytes,
+            }
+            mid_entered = threading.Event()
+            mid_release = threading.Event()
+            pause_chunjie_once = [True]
+            range_by_fid: dict[str, list[str]] = {}
+            srv_url = [""]
+
+            class CjkDownloadAliHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/oauth/qrcode/cjk-sid/status":
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "cjk-code"})
+                        return
+                    if self.path.startswith("/cdn-cjk/"):
+                        fid = self.path.rsplit("/", 1)[-1]
+                        blob = blobs[fid]
+                        rng = self.headers.get("Range", "")
+                        range_by_fid.setdefault(fid, []).append(rng)
+                        start = int(rng.split("=", 1)[1].split("-", 1)[0]) if rng.startswith("bytes=") else 0
+                        payload = blob[start:]
+                        if fid == "fid-chunjie" and pause_chunjie_once[0]:
+                            pause_chunjie_once[0] = False
+                            self.send_response(206 if start > 0 else 200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(payload)))
+                            if start > 0:
+                                self.send_header("Content-Range", f"bytes {start}-{len(blob) - 1}/{len(blob)}")
+                            self.end_headers()
+                            self.wfile.write(payload[:65536])
+                            self.wfile.flush()
+                            mid_entered.set()
+                            mid_release.wait(timeout=5.0)
+                            return
+                        self.send_response(206 if start > 0 else 200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(payload)))
+                        if start > 0:
+                            self.send_header("Content-Range", f"bytes {start}-{len(blob) - 1}/{len(blob)}")
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json(200, {"sid": "cjk-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/cjk", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        self._send_json(200, {"access_token": "cjk-tok", "refresh_token": "cjk-ref", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json(200, {"user_id": "cjk-owner", "nick_name": "中文分片隔离", "default_drive_id": "drv-cjk"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._send_json(200, {"file_id": "fld-cjk-root", "type": "folder"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        parent_id = body.get("parent_file_id")
+                        if parent_id == "fld-cjk-root":
+                            self._send_json(200, {"items": list(remote_items), "next_marker": ""})
+                        elif parent_id == "fld-sub-a":
+                            self._send_json(
+                                200,
+                                {
+                                    "items": [
+                                        {"file_id": "fid-slash", "name": "b.bin", "type": "file", "size": len(nested_slash_bytes)}
+                                    ],
+                                    "next_marker": "",
+                                },
+                            )
+                        else:
+                            self._send_json(200, {"items": [], "next_marker": ""})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        fid = str(body.get("file_id") or "")
+                        self._send_json(200, {"url": f"{srv_url[0]}/cdn-cjk/{fid}"})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            cjk_srv = ThreadingHTTPServer(("127.0.0.1", 0), CjkDownloadAliHandler)
+            threading.Thread(target=cjk_srv.serve_forever, daemon=True).start()
+            srv_url[0] = f"http://127.0.0.1:{cjk_srv.server_address[1]}"
+            backend = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=root / "cjk-dl-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"aliyundrivesync": srv_url[0]},
+                ),
+            )
+            try:
+                backend.verify_and_save_app_id("cjk-app-1")
+                backend.poll_qr_session()
+                dl_task = backend.create_task(
+                    name="中文文件名分片防碰撞",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/FestivalDocs",
+                    schedule="manual",
+                )
+                # Verify distinct `.part` paths for `a/b.bin` vs `a_b.bin` and `元旦.bin` vs `春节.bin`
+                p_slash = backend.create_tracked_partial_artifact(
+                    task_id=dl_task["id"], filename="a/b.bin", content=b"123", in_nas_dir=True
+                )
+                p_under = backend.create_tracked_partial_artifact(
+                    task_id=dl_task["id"], filename="a_b.bin", content=b"456", in_nas_dir=True
+                )
+                self.assertNotEqual(p_slash, p_under)
+                p_slash.unlink()
+                p_under.unlink()
+
+                backend.mutate_task(task_id=dl_task["id"], action="run_now")
+                self.assertTrue(mid_entered.wait(timeout=4.0))
+                docs_dir = pool_mount / "u10001" / "MiShare" / "Documents"
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not any(
+                    p.is_file() and p.stat().st_size >= 65536 for p in docs_dir.glob(".*.part")
+                ):
+                    time.sleep(0.02)
+                backend.mutate_task(task_id=dl_task["id"], action="pause")
+                time.sleep(0.15)
+                mid_release.set()
+                time.sleep(0.05)
+
+                # Insert `元旦.bin` (U+5143 sorts BEFORE `春` U+6625!), `a/b.bin`, and `a_b.bin`
+                # PLUS plant an unledgered stale `.part` for `元旦.bin` to prove unledgered `.part` is truncated, NEVER spliced!
+                yuandan_stale_part = backend.create_tracked_partial_artifact(
+                    task_id=dl_task["id"],
+                    filename="元旦.bin",
+                    content=b"Z" * 65536,
+                    in_nas_dir=True,
+                )
+                self.assertTrue(yuandan_stale_part.is_file())
+                remote_items[:] = [
+                    {
+                        "file_id": "fid-yuandan",
+                        "name": "元旦.bin",
+                        "type": "file",
+                        "size": len(yuandan_bytes),
+                        "content_hash_name": "crc64",
+                        "content_hash": "99999",
+                    },
+                    {
+                        "file_id": "fid-chunjie",
+                        "name": "春节.bin",
+                        "type": "file",
+                        "size": len(chunjie_bytes),
+                        "content_hash_name": "crc64",
+                        "content_hash": "12345",
+                    },
+                    {"file_id": "fld-sub-a", "name": "a", "type": "folder"},
+                    {"file_id": "fid-under", "name": "a_b.bin", "type": "file", "size": len(flat_underscore_bytes)},
+                ]
+
+                backend.mutate_task(task_id=dl_task["id"], action="resume")
+                deadline = time.monotonic() + 5.0
+                cur_t = {}
+                while time.monotonic() < deadline:
+                    cur_t = next(t for t in backend.get_status()["tasks"] if t["id"] == dl_task["id"])
+                    if cur_t["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cur_t.get("serverConfirmedCompleted"))
+
+                # `元旦.bin` had NO ledger entry -> downloaded from byte 0 (`Range == ""`), NOT spliced onto `Z` * 65536 or `春节.bin`!
+                self.assertEqual(range_by_fid["fid-yuandan"], [""])
+                self.assertEqual((docs_dir / "元旦.bin").read_bytes(), yuandan_bytes)
+                # `春节.bin` preserved its own digest-isolated `.part` and resumed cleanly at `bytes=65536-`!
+                self.assertIn("bytes=65536-", range_by_fid["fid-chunjie"])
+                self.assertEqual((docs_dir / "春节.bin").read_bytes(), chunjie_bytes)
+                self.assertEqual((docs_dir / "a" / "b.bin").read_bytes(), nested_slash_bytes)
+                self.assertEqual((docs_dir / "a_b.bin").read_bytes(), flat_underscore_bytes)
+            finally:
+                mid_release.set()
+                backend.close()
+                cjk_srv.shutdown()
+                cjk_srv.server_close()
 
 
 if __name__ == "__main__":

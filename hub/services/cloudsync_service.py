@@ -1558,8 +1558,6 @@ class Open115TransferAdapter:
                     )
                     if part_matches and 0 < part_size < f_size:
                         local_start = part_size
-                elif int(resume_offset_bytes) > 0 and 0 < part_size < f_size:
-                    local_start = part_size
 
             partial_files[rel_posix] = {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1}
             if not dl_ledger_state.flush_header_if_changed():
@@ -2173,8 +2171,6 @@ class AliyunDriveOpenTransferAdapter:
                     )
                     if part_matches and 0 < part_size < f_size:
                         local_start = part_size
-                elif int(resume_offset_bytes) > 0 and 0 < part_size < f_size:
-                    local_start = part_size
 
             partial_files[rel_posix] = {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1}
             if not ali_dl_ledger.flush_header_if_changed():
@@ -3325,9 +3321,10 @@ class CloudSyncBackend:
         in_nas_dir: bool = False,
     ) -> Path:
         """Record an account-owned incomplete chunk/temp artifact for resumable transfer & clean wipe."""
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:80]
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:56]
         if not safe_name:
             raise ValueError("Invalid partial artifact filename")
+        name_digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
         with self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
@@ -3341,10 +3338,10 @@ class CloudSyncBackend:
             if in_nas_dir:
                 _, host_nas = self.sandbox.normalize_logical_and_host_path(task["nasPath"])
                 host_nas.mkdir(parents=True, exist_ok=True)
-                part_path = host_nas / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_name}.part"
+                part_path = host_nas / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_name}.{name_digest}.part"
             else:
                 partials_dir = ensure_private_dir(self._account_work_dir(active_id) / "partials", mode=0o700)
-                part_path = partials_dir / f"{task_id}-{safe_name}.part"
+                part_path = partials_dir / f"{task_id}-{safe_name}-{name_digest}.part"
 
             atomic_write_private_bytes(part_path, content, mode=0o600)
             recorded = str(part_path)
@@ -3782,8 +3779,12 @@ class CloudSyncBackend:
         job_io_guard = _BackendJobIoGuard()
 
         def _make_partial_file(rel_name: str) -> Path:
-            safe_rel = re.sub(r"[^A-Za-z0-9._-]", "_", rel_name)[:80] or "chunk"
-            part_path = host_nas_dir.resolve() / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_rel}.part"
+            safe_rel = re.sub(r"[^A-Za-z0-9._-]", "_", rel_name)[:56] or "chunk"
+            rel_digest = hashlib.sha1(rel_name.encode("utf-8")).hexdigest()[:16]
+            part_path = (
+                host_nas_dir.resolve()
+                / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_rel}.{rel_digest}.part"
+            )
             with self._lock:
                 if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                     raise _TransferJobAborted()
