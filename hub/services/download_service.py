@@ -531,6 +531,8 @@ PENDING_TAG_PREFIX = "pending-tag:"
 class QbittorrentWebApiDriver:
     """Real loopback qBittorrent Web API v2 driver; propagates errors and never fakes success."""
 
+    supports_correlation_tag = True
+
     def __init__(
         self,
         *,
@@ -661,9 +663,16 @@ class QbittorrentWebApiDriver:
         resolved = self._resolve_tag_to_hash(corr_tag)
         return resolved if resolved else engine_gid
 
-    def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+    def add_uri(
+        self,
+        uri: str,
+        host_save_dir: Path,
+        task_name: str,
+        *,
+        correlation_tag: str | None = None,
+    ) -> str:
         btih = _extract_btih_hex(uri)
-        corr_tag = f"xmhub-{secrets.token_hex(8)}"
+        corr_tag = (correlation_tag or "").strip() or f"xmhub-{secrets.token_hex(8)}"
 
         _, body = self._request(
             "POST",
@@ -1110,6 +1119,11 @@ class DownloadBackend:
         self._wake_reconciler = threading.Event()
         self._reconcile_poll_sec = max(0.02, float(reconcile_poll_sec))
         self._state = self._load_state()
+        if self._state.pop("_promotedPendingSubmissions", False):
+            try:
+                self._persist_locked()
+            except Exception:
+                pass
         self._reconciler_thread: threading.Thread | None = None
         if start_reconciler:
             if self._state.get("cancelledPending"):
@@ -1227,11 +1241,35 @@ class DownloadBackend:
         loaded = read_private_json(self.state_file, default=None, max_bytes=MAX_DOWNLOAD_STATE_BYTES)
         if isinstance(loaded, dict):
             tasks = [t for t in list(loaded.get("tasks") or []) if isinstance(t, dict)]
+            active_task_ids = {str(t.get("id") or "") for t in tasks}
             cancelled_pending = [
                 c
                 for c in list(loaded.get("cancelledPending") or [])
                 if isinstance(c, dict) and str(c.get("pendingGid") or "").startswith(PENDING_TAG_PREFIX)
             ]
+            seen_cancel_gids = {str(c.get("pendingGid") or "") for c in cancelled_pending}
+            promoted_sub = False
+            for sub in list(loaded.get("pendingSubmissions") or []):
+                if not isinstance(sub, dict):
+                    continue
+                sub_gid = str(sub.get("pendingGid") or "")
+                sub_id = str(sub.get("id") or "")
+                if (
+                    sub_gid.startswith(PENDING_TAG_PREFIX)
+                    and sub_id not in active_task_ids
+                    and sub_gid not in seen_cancel_gids
+                ):
+                    cancelled_pending.append(
+                        {
+                            "id": sub_id,
+                            "pendingGid": sub_gid,
+                            "savePath": str(sub.get("savePath") or ""),
+                            "deleteWithFiles": False,
+                            "cancelledAt": int(sub.get("cancelledAt") or 0),
+                        }
+                    )
+                    seen_cancel_gids.add(sub_gid)
+                    promoted_sub = True
             retained_snap_ids = {str(t.get("id") or "") for t in tasks} | {
                 str(c.get("id") or "") for c in cancelled_pending if c.get("deleteWithFiles")
             }
@@ -1246,6 +1284,7 @@ class DownloadBackend:
                 "uploadLimitMib": max(1, min(200, int(loaded.get("uploadLimitMib", default_ul)))),
                 "tasks": tasks,
                 "cancelledPending": cancelled_pending,
+                "_promotedPendingSubmissions": promoted_sub,
             }
         return {
             "downloadLimitMib": default_dl,
@@ -1396,42 +1435,53 @@ class DownloadBackend:
         resolver = getattr(self.driver, "resolve_pending_gid", None)
         if not callable(resolver):
             return False
-        now_ts = int(self.wall_clock())
         remaining: list[dict[str, Any]] = []
         dirty = False
         active_gids = {str(t.get("engineGid") or "") for t in self._state["tasks"]}
+        has_unresolved_active_pending = any(g.startswith(PENDING_TAG_PREFIX) for g in active_gids)
         for item in pending_list:
             pending_gid = str(item.get("pendingGid") or "")
             item_id = str(item.get("id") or "")
-            cancelled_at = int(item.get("cancelledAt") or 0)
-            try:
-                resolved_gid = str(resolver(pending_gid) or "")
-            except Exception:
-                remaining.append(item)
-                continue
-            if not resolved_gid or resolved_gid.startswith(PENDING_TAG_PREFIX):
-                if cancelled_at > 0 and now_ts - cancelled_at > 86400:
-                    self._delete_task_snapshot_locked(item_id)
-                    dirty = True
-                    continue
-                remaining.append(item)
-                continue
-            if resolved_gid not in active_gids:
-                pre_delete_manifest: dict[str, Any] = {}
-                if item.get("deleteWithFiles"):
-                    try:
-                        queried = self.driver.query_task_completion(resolved_gid)
-                        if isinstance(queried, dict):
-                            pre_delete_manifest = queried
-                    except Exception:
-                        pre_delete_manifest = {}
+            cached_resolved = str(item.get("resolvedGid") or "")
+            if cached_resolved and not cached_resolved.startswith(PENDING_TAG_PREFIX):
+                resolved_gid = cached_resolved
+            else:
                 try:
-                    self.driver.apply_action(resolved_gid, "delete")
+                    resolved_gid = str(resolver(pending_gid) or "")
                 except Exception:
                     remaining.append(item)
                     continue
-                if item.get("deleteWithFiles"):
-                    self._cleanup_task_files_locked(item, pre_delete_manifest)
+            if not resolved_gid or resolved_gid.startswith(PENDING_TAG_PREFIX):
+                remaining.append(item)
+                continue
+            if resolved_gid in active_gids:
+                self._delete_task_snapshot_locked(item_id)
+                dirty = True
+                continue
+            if has_unresolved_active_pending:
+                if item.get("resolvedGid") != resolved_gid:
+                    item = {**item, "resolvedGid": resolved_gid}
+                    dirty = True
+                remaining.append(item)
+                continue
+            pre_delete_manifest: dict[str, Any] = {}
+            if item.get("deleteWithFiles"):
+                try:
+                    queried = self.driver.query_task_completion(resolved_gid)
+                    if isinstance(queried, dict):
+                        pre_delete_manifest = queried
+                except Exception:
+                    pre_delete_manifest = {}
+            try:
+                self.driver.apply_action(resolved_gid, "delete")
+            except Exception:
+                if item.get("resolvedGid") != resolved_gid:
+                    item = {**item, "resolvedGid": resolved_gid}
+                    dirty = True
+                remaining.append(item)
+                continue
+            if item.get("deleteWithFiles"):
+                self._cleanup_task_files_locked(item, pre_delete_manifest)
             self._delete_task_snapshot_locked(item_id)
             dirty = True
         if dirty:
@@ -1585,6 +1635,36 @@ class DownloadBackend:
             self._persist_locked()
             return {"downloadLimitMib": next_dl, "uploadLimitMib": next_ul}
 
+    def _enqueue_cancelled_pending_locked(
+        self,
+        *,
+        task_id: str,
+        pending_gid: str,
+        norm_save_path: str,
+        resolved_gid: str = "",
+    ) -> None:
+        cancelled_list = list(self._state.get("cancelledPending") or [])
+        if not any(str(c.get("pendingGid") or "") == pending_gid for c in cancelled_list):
+            while len(cancelled_list) >= 128:
+                evicted = cancelled_list.pop(0)
+                self._delete_task_snapshot_locked(str(evicted.get("id") or ""))
+            entry: dict[str, Any] = {
+                "id": task_id,
+                "pendingGid": pending_gid,
+                "savePath": norm_save_path,
+                "deleteWithFiles": False,
+                "cancelledAt": int(self.wall_clock()),
+            }
+            if resolved_gid and not resolved_gid.startswith(PENDING_TAG_PREFIX):
+                entry["resolvedGid"] = resolved_gid
+            cancelled_list.append(entry)
+            self._state["cancelledPending"] = cancelled_list
+        self._wake_reconciler.set()
+        try:
+            self._persist_locked()
+        except Exception:
+            pass
+
     def _rollback_newly_added_engine_task_locked(
         self,
         engine_gid: str,
@@ -1594,6 +1674,7 @@ class DownloadBackend:
     ) -> None:
         if not engine_gid or engine_gid in existing_engine_gids:
             return
+        has_unresolved_active_pending = any(g.startswith(PENDING_TAG_PREFIX) for g in existing_engine_gids)
         if engine_gid.startswith(PENDING_TAG_PREFIX):
             resolver = getattr(self.driver, "resolve_pending_gid", None)
             resolved_gid = ""
@@ -1603,35 +1684,38 @@ class DownloadBackend:
                 except Exception:
                     resolved_gid = ""
             if resolved_gid and not resolved_gid.startswith(PENDING_TAG_PREFIX):
-                if resolved_gid not in existing_engine_gids:
+                if resolved_gid in existing_engine_gids:
+                    return
+                if not has_unresolved_active_pending:
                     try:
                         self.driver.apply_action(resolved_gid, "delete")
+                        return
                     except Exception:
                         pass
-                return
-            cancelled_list = list(self._state.get("cancelledPending") or [])
-            if not any(str(c.get("pendingGid") or "") == engine_gid for c in cancelled_list):
-                prev_cancelled = list(cancelled_list)
-                cancelled_list.append(
-                    {
-                        "id": task_id,
-                        "pendingGid": engine_gid,
-                        "savePath": norm_save_path,
-                        "deleteWithFiles": False,
-                        "cancelledAt": int(self.wall_clock()),
-                    }
-                )
-                self._state["cancelledPending"] = cancelled_list
-                try:
-                    self._persist_locked()
-                    self._wake_reconciler.set()
-                except Exception:
-                    self._state["cancelledPending"] = prev_cancelled
+            self._enqueue_cancelled_pending_locked(
+                task_id=task_id,
+                pending_gid=engine_gid,
+                norm_save_path=norm_save_path,
+                resolved_gid=resolved_gid,
+            )
+            return
+        if has_unresolved_active_pending:
+            self._enqueue_cancelled_pending_locked(
+                task_id=task_id,
+                pending_gid=f"{PENDING_TAG_PREFIX}rollback-{task_id}",
+                norm_save_path=norm_save_path,
+                resolved_gid=engine_gid,
+            )
             return
         try:
             self.driver.apply_action(engine_gid, "delete")
         except Exception:
-            pass
+            self._enqueue_cancelled_pending_locked(
+                task_id=task_id,
+                pending_gid=f"{PENDING_TAG_PREFIX}rollback-{task_id}",
+                norm_save_path=norm_save_path,
+                resolved_gid=engine_gid,
+            )
 
     def create_task(self, *, source_uri: str, save_path: str) -> dict[str, Any]:
         valid_uri = validate_download_source_uri(source_uri, resolve_dns=True)
@@ -1701,9 +1785,95 @@ class DownloadBackend:
                 for t in self._state["tasks"]
                 if str(t.get("engineGid") or "")
             }
-            engine_gid = str(self.driver.add_uri(valid_uri, host_save_dir, inferred_name) or "")
+            supports_corr = bool(getattr(self.driver, "supports_correlation_tag", False))
+            corr_tag = f"xmhub-{secrets.token_hex(8)}" if supports_corr else ""
+            pre_pending_gid = f"{PENDING_TAG_PREFIX}{corr_tag}" if supports_corr else ""
+            if supports_corr:
+                prev_subs = list(self._state.get("pendingSubmissions") or [])
+                self._state["pendingSubmissions"] = [
+                    *prev_subs,
+                    {
+                        "id": task_id,
+                        "pendingGid": pre_pending_gid,
+                        "savePath": norm_save_path,
+                        "cancelledAt": int(self.wall_clock()),
+                    },
+                ]
+                try:
+                    self._persist_locked()
+                except Exception:
+                    if prev_subs:
+                        self._state["pendingSubmissions"] = prev_subs
+                    else:
+                        self._state.pop("pendingSubmissions", None)
+                    raise
+
+            try:
+                if supports_corr:
+                    engine_gid = str(
+                        self.driver.add_uri(
+                            valid_uri,
+                            host_save_dir,
+                            inferred_name,
+                            correlation_tag=corr_tag,
+                        )
+                        or ""
+                    )
+                else:
+                    engine_gid = str(self.driver.add_uri(valid_uri, host_save_dir, inferred_name) or "")
+            except SecurityBoundaryError as add_exc:
+                if supports_corr:
+                    rem_subs = [
+                        s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                    ]
+                    if rem_subs:
+                        self._state["pendingSubmissions"] = rem_subs
+                    else:
+                        self._state.pop("pendingSubmissions", None)
+                    if add_exc.code == "ENGINE_UNAVAILABLE":
+                        self._enqueue_cancelled_pending_locked(
+                            task_id=task_id,
+                            pending_gid=pre_pending_gid,
+                            norm_save_path=norm_save_path,
+                        )
+                    else:
+                        try:
+                            self._persist_locked()
+                        except Exception:
+                            pass
+                raise
+            except Exception:
+                if supports_corr:
+                    rem_subs = [
+                        s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                    ]
+                    if rem_subs:
+                        self._state["pendingSubmissions"] = rem_subs
+                    else:
+                        self._state.pop("pendingSubmissions", None)
+                    self._enqueue_cancelled_pending_locked(
+                        task_id=task_id,
+                        pending_gid=pre_pending_gid,
+                        norm_save_path=norm_save_path,
+                    )
+                raise
+
+            if supports_corr:
+                rem_subs = [
+                    s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                ]
+                if rem_subs:
+                    self._state["pendingSubmissions"] = rem_subs
+                else:
+                    self._state.pop("pendingSubmissions", None)
+
             if engine_gid and not str(engine_gid).startswith(PENDING_TAG_PREFIX):
                 if engine_gid in existing_engine_gids:
+                    if supports_corr:
+                        try:
+                            self._persist_locked()
+                        except Exception:
+                            pass
                     raise SecurityBoundaryError(
                         "DUPLICATE_DOWNLOAD_TASK",
                         "该下载任务已存在于引擎队列中，请勿重复添加",

@@ -1674,6 +1674,174 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(shared_iso.exists())
             self.assertTrue(shared_ctrl.exists())
 
+    def test_qbittorrent_staggered_shared_hash_post_24h_late_tag_and_persist_failure_recovery(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock
+        from urllib.parse import parse_qs, urlparse
+        from hub.services.download_service import QbittorrentWebApiDriver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
+
+            # Live mock qBittorrent Web API v2 server
+            added_tags: list[str] = []
+            deleted_hashes: list[str] = []
+            tag_to_hash: dict[str, str] = {}
+
+            class MockQbHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    if parsed.path == "/api/v2/torrents/info":
+                        q_tag = (qs.get("tag") or [""])[0]
+                        if q_tag and q_tag in tag_to_hash:
+                            payload = json.dumps([{"hash": tag_to_hash[q_tag], "tags": q_tag}]).encode("utf-8")
+                        elif "hashes" in qs:
+                            h = qs["hashes"][0]
+                            payload = json.dumps(
+                                [{"hash": h, "progress": 0.2, "amount_left": 80, "size": 100, "state": "downloading"}]
+                            ).encode("utf-8")
+                        else:
+                            payload = b"[]"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    if parsed.path == "/api/v2/torrents/files":
+                        payload = b"[]"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    form = parse_qs(raw)
+                    if self.path == "/api/v2/torrents/add":
+                        added_tags.append((form.get("tags") or [""])[0])
+                        self.send_response(200)
+                        self.send_header("Content-Length", "3")
+                        self.end_headers()
+                        self.wfile.write(b"Ok.")
+                        return
+                    if self.path == "/api/v2/torrents/delete":
+                        deleted_hashes.append((form.get("hashes") or [""])[0])
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), MockQbHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            now_clock = [1_800_000_000.0]
+            try:
+                qb_drv = QbittorrentWebApiDriver(
+                    api_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                    poll_attempts=1,
+                    poll_interval_sec=0.0,
+                )
+                state_dir = root / "qb-item6-state"
+                b1 = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=qb_drv,
+                    wall_clock=lambda: now_clock[0],
+                )
+
+                # 1. Staggered shared hash: Cancel A, keep B; A's tag resolves FIRST while B is still pending -> 0 deletes!
+                t_a = b1.create_task(
+                    source_uri="https://93.184.216.34/stagger-a.torrent",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                t_b = b1.create_task(
+                    source_uri="https://93.184.216.34/stagger-b.torrent",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                tag_a, tag_b = added_tags[0], added_tags[1]
+                b1.mutate_task(task_id=t_a["id"], action="delete")
+
+                shared_h = "aaaa" * 10
+                tag_to_hash[tag_a] = shared_h  # A resolves first; B not yet resolved!
+                st_poll1 = b1.get_status()
+                self.assertEqual([t["id"] for t in st_poll1["tasks"]], [t_b["id"]])
+                self.assertEqual(deleted_hashes, [])
+
+                tag_to_hash[tag_b] = shared_h  # Now B resolves to the SAME hash!
+                st_poll2 = b1.get_status()
+                self.assertEqual([t["id"] for t in st_poll2["tasks"]], [t_b["id"]])
+                self.assertEqual(deleted_hashes, [])
+                self.assertEqual(b1._state["cancelledPending"], [])
+                b1.mutate_task(task_id=t_b["id"], action="delete")
+                deleted_hashes.clear()
+
+                # 2. >24h poll BEFORE tag appears MUST NOT drop `cancelledPending`; when tag appears later -> 1 delete!
+                t_late = b1.create_task(
+                    source_uri="https://93.184.216.34/very-slow.torrent",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                tag_late = added_tags[-1]
+                b1.mutate_task(task_id=t_late["id"], action="delete")
+                now_clock[0] += 90_000.0
+                b1.get_status()  # >24h and tag still absent!
+                self.assertEqual(len(b1._state["cancelledPending"]), 1)
+                late_h = "bbbb" * 10
+                tag_to_hash[tag_late] = late_h
+                b1.get_status()
+                self.assertEqual(deleted_hashes, [late_h])
+                deleted_hashes.clear()
+
+                # 3. State write failure AFTER `/api/v2/torrents/add` succeeds:
+                # pre-persisted `pendingSubmissions` survives even a cold restart -> 1 add, 0 tasks, 1 delete!
+                added_before = len(added_tags)
+                real_persist = b1._persist_locked
+
+                def fail_post_add_persist() -> None:
+                    if len(added_tags) > added_before:
+                        raise OSError("disk full right after torrents/add")
+                    real_persist()
+
+                with mock.patch.object(b1, "_persist_locked", side_effect=fail_post_add_persist):
+                    with self.assertRaises(OSError):
+                        b1.create_task(
+                            source_uri="https://93.184.216.34/crash-after-add.torrent",
+                            save_path="/nas/pool0/u10001/data/MediaLibrary",
+                        )
+                self.assertEqual(len(added_tags), added_before + 1)
+                orphan_tag = added_tags[-1]
+                orphan_h = "cccc" * 10
+                tag_to_hash[orphan_tag] = orphan_h
+
+                # Cold restart from disk (simulating crash before in-memory state could flush)
+                b2 = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=qb_drv,
+                    wall_clock=lambda: now_clock[0],
+                )
+                self.assertEqual(b2.get_status()["tasks"], [])
+                self.assertEqual(deleted_hashes, [orphan_h])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
