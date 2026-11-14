@@ -118,7 +118,7 @@ class PcBackupBackend:
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
         self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
-        self._tombstones: dict[str, dict[str, str]] = {}
+        self._tombstones: dict[str, dict[str, Any]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._state = self._load_state()
 
@@ -186,12 +186,7 @@ class PcBackupBackend:
                     disk_m = self._read_bounded_json(m_file, default={})
                     self._manifests[jid] = disk_m if isinstance(disk_m, dict) else {}
                 disk_tombs = self._read_bounded_json(self._tombstones_file(jid), default={})
-                if isinstance(disk_tombs, dict):
-                    self._tombstones[jid] = {
-                        str(k): str(v) for k, v in disk_tombs.items() if isinstance(k, str) and isinstance(v, str)
-                    }
-                else:
-                    self._tombstones[jid] = {}
+                self._tombstones[jid] = self._normalize_tombstones_doc(disk_tombs)
                 job_copy.pop("tombstonedPaths", None)
                 jobs_out.append(job_copy)
 
@@ -221,6 +216,66 @@ class PcBackupBackend:
         if migrated_legacy:
             self._write_bounded_json(self.state_file, state_obj)
         return state_obj
+
+    @staticmethod
+    def _normalize_tombstones_doc(raw: Any) -> dict[str, Any]:
+        files_out: dict[str, dict[str, Any]] = {}
+        dirs_out: dict[str, list[int]] = {}
+        if isinstance(raw, dict):
+            raw_files = raw.get("files")
+            if isinstance(raw_files, dict):
+                for k, v in raw_files.items():
+                    if (
+                        isinstance(k, str)
+                        and isinstance(v, dict)
+                        and isinstance(v.get("path"), str)
+                        and isinstance(v.get("stat"), list)
+                        and len(v["stat"]) == 3
+                    ):
+                        try:
+                            files_out[k] = {
+                                "path": str(v["path"]),
+                                "stat": [int(v["stat"][0]), int(v["stat"][1]), int(v["stat"][2])],
+                            }
+                        except (TypeError, ValueError):
+                            continue
+            raw_dirs = raw.get("dirs")
+            if isinstance(raw_dirs, dict):
+                for k, v in raw_dirs.items():
+                    if isinstance(k, str) and isinstance(v, list) and len(v) == 2:
+                        try:
+                            dirs_out[k] = [int(v[0]), int(v[1])]
+                        except (TypeError, ValueError):
+                            continue
+        return {"files": files_out, "dirs": dirs_out}
+
+    @staticmethod
+    def _lstat_matches_file_tombstone(path: Path, expected_stat: Any) -> bool:
+        if not isinstance(expected_stat, list) or len(expected_stat) != 3:
+            return False
+        try:
+            lst = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            return False
+        return [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)] == [
+            int(expected_stat[0]),
+            int(expected_stat[1]),
+            int(expected_stat[2]),
+        ]
+
+    @staticmethod
+    def _lstat_matches_dir_tombstone(path: Path, expected_stat: Any) -> bool:
+        if not isinstance(expected_stat, list) or len(expected_stat) != 2:
+            return False
+        try:
+            lst = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            return False
+        return [int(lst.st_mtime_ns), int(lst.st_ino)] == [int(expected_stat[0]), int(expected_stat[1])]
 
     def _persist_locked(self) -> None:
         self._write_bounded_json(self.state_file, self._state)
@@ -542,12 +597,14 @@ class PcBackupBackend:
 
             deleted_paths = sorted(rel for rel in committed if rel not in normalized_manifest)
             upload_paths = added_paths + modified_paths
+            tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
             self._ensure_no_foreign_path_type_conflict(
                 host_target_root,
                 upload_paths=upload_paths,
                 deleted_set=set(deleted_paths),
                 committed_manifest=committed,
-                owned_tombstone_rels=set((self._tombstones.get(job_id) or {}).values()),
+                file_tombstones=tombs_doc["files"],
+                dir_tombstones=tombs_doc["dirs"],
             )
             total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
 
@@ -781,11 +838,22 @@ class PcBackupBackend:
         upload_paths: list[str],
         deleted_set: set[str],
         committed_manifest: dict[str, dict[str, Any]],
-        owned_tombstone_rels: set[str],
+        file_tombstones: dict[str, dict[str, Any]],
+        dir_tombstones: dict[str, list[int]],
     ) -> None:
-        host_root_resolved = root_dir.resolve()
+        owned_tombstone_files: dict[str, list[int]] = {
+            str(entry["path"]): list(entry["stat"])
+            for entry in file_tombstones.values()
+            if isinstance(entry, dict)
+            and isinstance(entry.get("path"), str)
+            and isinstance(entry.get("stat"), list)
+        }
         tracked_dirs: set[str] = set()
-        for prev_rel in committed_manifest:
+        for prev_rel in (
+            list(committed_manifest.keys())
+            + list(owned_tombstone_files.keys())
+            + list(dir_tombstones.keys())
+        ):
             prev_parts = PurePosixPath(prev_rel).parts
             for depth in range(1, len(prev_parts)):
                 tracked_dirs.add("/".join(prev_parts[:depth]))
@@ -823,44 +891,56 @@ class PcBackupBackend:
                 continue
             if stat.S_ISLNK(leaf_st.st_mode):
                 raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
-            if stat.S_ISDIR(leaf_st.st_mode):
-                if rel not in tracked_dirs:
+            if not stat.S_ISDIR(leaf_st.st_mode):
+                if rel not in committed_manifest:
                     raise SecurityBoundaryError(
                         "PATH_TYPE_CONFLICT",
-                        f"备份目标路径 {rel} 已被非本任务既有目录占用，拒绝搬移独立目录",
+                        f"备份目标路径 {rel} 已被非本任务既有文件占用，拒绝覆盖",
                         int(HTTPStatus.CONFLICT),
                     )
-                for walk_root, dirnames, filenames in os.walk(leaf, followlinks=False):
-                    wpath = Path(walk_root)
-                    pruned_dirs: list[str] = []
-                    for dname in dirnames:
-                        d_full = wpath / dname
-                        d_st = os.lstat(d_full)
-                        if stat.S_ISLNK(d_st.st_mode):
-                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
-                        if dname.endswith(".dir.del"):
-                            continue
-                        d_rel = d_full.resolve().relative_to(host_root_resolved).as_posix()
-                        if d_rel not in tracked_dirs:
-                            raise SecurityBoundaryError(
-                                "PATH_TYPE_CONFLICT",
-                                f"备份目标目录 {rel} 内包含非本任务子目录 ({d_rel})，拒绝搬移",
-                                int(HTTPStatus.CONFLICT),
-                            )
-                        pruned_dirs.append(dname)
-                    dirnames[:] = pruned_dirs
-                    for fname in filenames:
-                        f_full = wpath / fname
-                        f_st = os.lstat(f_full)
-                        if stat.S_ISLNK(f_st.st_mode):
-                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
-                        f_rel = f_full.resolve().relative_to(host_root_resolved).as_posix()
-                        if f_rel not in committed_manifest and f_rel not in owned_tombstone_rels:
-                            raise SecurityBoundaryError(
-                                "PATH_TYPE_CONFLICT",
-                                f"备份目标目录 {rel} 内存在非本任务独立文件 ({f_rel})，拒绝搬移",
-                                int(HTTPStatus.CONFLICT),
-                            )
+                continue
+            if rel not in tracked_dirs:
+                raise SecurityBoundaryError(
+                    "PATH_TYPE_CONFLICT",
+                    f"备份目标路径 {rel} 已被非本任务既有目录占用，拒绝搬移独立目录",
+                    int(HTTPStatus.CONFLICT),
+                )
+            for walk_root, dirnames, filenames in os.walk(leaf, followlinks=False):
+                wpath = Path(walk_root)
+                pruned_dirs: list[str] = []
+                for dname in dirnames:
+                    d_full = wpath / dname
+                    d_st = os.lstat(d_full)
+                    if stat.S_ISLNK(d_st.st_mode):
+                        raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
+                    d_rel = d_full.relative_to(root_dir).as_posix()
+                    if d_rel in dir_tombstones and cls._lstat_matches_dir_tombstone(d_full, dir_tombstones[d_rel]):
+                        continue
+                    if d_rel not in tracked_dirs:
+                        raise SecurityBoundaryError(
+                            "PATH_TYPE_CONFLICT",
+                            f"备份目标目录 {rel} 内包含非本任务子目录 ({d_rel})，拒绝搬移",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    pruned_dirs.append(dname)
+                dirnames[:] = pruned_dirs
+                for fname in filenames:
+                    f_full = wpath / fname
+                    f_st = os.lstat(f_full)
+                    if stat.S_ISLNK(f_st.st_mode):
+                        raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
+                    f_rel = f_full.relative_to(root_dir).as_posix()
+                    if f_rel in committed_manifest:
+                        continue
+                    if f_rel in owned_tombstone_files and cls._lstat_matches_file_tombstone(
+                        f_full, owned_tombstone_files[f_rel]
+                    ):
+                        continue
+                    raise SecurityBoundaryError(
+                        "PATH_TYPE_CONFLICT",
+                        f"备份目标目录 {rel} 内存在非本任务独立文件 ({f_rel})，拒绝搬移",
+                        int(HTTPStatus.CONFLICT),
+                    )
 
     @classmethod
     def _tombstone_directory_for_file_transition(
@@ -868,7 +948,7 @@ class PcBackupBackend:
         root_dir: Path,
         rel_posix: str,
         generation: int,
-    ) -> bool:
+    ) -> tuple[str, list[int]] | None:
         parts = PurePosixPath(rel_posix).parts
         curr = root_dir
         for seg in parts[:-1]:
@@ -876,26 +956,32 @@ class PcBackupBackend:
             try:
                 lst = os.lstat(curr)
             except OSError:
-                return False
+                return None
             if stat.S_ISLNK(lst.st_mode):
                 raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
             if not stat.S_ISDIR(lst.st_mode):
-                return False
+                return None
         leaf = curr / parts[-1]
         try:
             leaf_st = os.lstat(leaf)
         except OSError:
-            return False
+            return None
         if stat.S_ISLNK(leaf_st.st_mode):
             raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
         if not stat.S_ISDIR(leaf_st.st_mode):
-            return False
+            return None
         cls._preflight_verify_no_symlinks(root_dir, rel_posix)
         dir_tombstone = leaf.with_name(leaf.name + ".dir.del")
         if dir_tombstone.exists() or dir_tombstone.is_symlink():
             dir_tombstone = leaf.with_name(f"{leaf.name}.dir.{generation}.{secrets.token_hex(3)}.del")
+            while dir_tombstone.exists() or dir_tombstone.is_symlink():
+                dir_tombstone = leaf.with_name(f"{leaf.name}.dir.{generation}.{secrets.token_hex(3)}.del")
         os.rename(leaf, dir_tombstone)
-        return True
+        dir_st = os.lstat(dir_tombstone)
+        return (
+            dir_tombstone.relative_to(root_dir).as_posix(),
+            [int(dir_st.st_mtime_ns), int(dir_st.st_ino)],
+        )
 
     @staticmethod
     def _verify_safe_subpath(root_dir: Path, rel_posix: str) -> Path:
@@ -1108,12 +1194,16 @@ class PcBackupBackend:
                 verified_nas_stats[rel] = cur_stat
 
             # 1. Stream-verify completeness, symlinks & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
+            tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+            file_tombs: dict[str, dict[str, Any]] = dict(tombs_doc["files"])
+            dir_tombs: dict[str, list[int]] = dict(tombs_doc["dirs"])
             self._ensure_no_foreign_path_type_conflict(
                 host_target_root,
                 upload_paths=list(sess["uploadPaths"]),
                 deleted_set=set(sess["deletedPaths"]),
                 committed_manifest=committed_prev,
-                owned_tombstone_rels=set((self._tombstones.get(job_id) or {}).values()),
+                file_tombstones=file_tombs,
+                dir_tombstones=dir_tombs,
             )
             for del_rel in sess["deletedPaths"]:
                 self._preflight_verify_no_symlinks(host_target_root, del_rel)
@@ -1146,20 +1236,18 @@ class PcBackupBackend:
 
             # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
             next_gen = int(job.get("manifestGeneration", 0)) + 1
-            host_root_resolved = host_target_root.resolve()
-            job_tombs = dict(self._tombstones.get(job_id) or {})
             for del_rel in sorted(
                 sess["deletedPaths"],
                 key=lambda p: (-len(PurePosixPath(p).parts), p),
             ):
                 existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
                 if existing_file is not None:
-                    prev_owned_rel = job_tombs.get(del_rel)
+                    prev_entry = file_tombs.get(del_rel)
+                    prev_owned_rel = str(prev_entry["path"]) if isinstance(prev_entry, dict) else ""
+                    prev_owned_stat = prev_entry.get("stat") if isinstance(prev_entry, dict) else None
                     default_cand = existing_file.with_name(existing_file.name + ".del")
-                    default_rel = default_cand.resolve().relative_to(host_root_resolved).as_posix()
+                    default_rel = f"{del_rel}.del"
                     if default_cand.is_symlink():
-                        if prev_owned_rel == default_rel:
-                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接墓碑")
                         del_target = existing_file.with_name(
                             f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
                         )
@@ -1168,7 +1256,8 @@ class PcBackupBackend:
                                 f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
                             )
                     elif not default_cand.exists() or (
-                        prev_owned_rel == default_rel and default_cand.is_file()
+                        prev_owned_rel == default_rel
+                        and self._lstat_matches_file_tombstone(default_cand, prev_owned_stat)
                     ):
                         del_target = default_cand
                     else:
@@ -1180,21 +1269,32 @@ class PcBackupBackend:
                                 f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
                             )
                     os.replace(existing_file, del_target)
-                    allocated_rel = del_target.resolve().relative_to(host_root_resolved).as_posix()
+                    tomb_st = os.lstat(del_target)
+                    allocated_rel = del_target.relative_to(host_target_root).as_posix()
                     if prev_owned_rel and prev_owned_rel != allocated_rel:
                         old_owned = self._locate_existing_regular_file_no_symlink(
                             host_target_root, prev_owned_rel
                         )
-                        if old_owned is not None:
+                        if old_owned is not None and self._lstat_matches_file_tombstone(
+                            old_owned, prev_owned_stat
+                        ):
                             old_owned.unlink(missing_ok=True)
-                    job_tombs[del_rel] = allocated_rel
+                    file_tombs[del_rel] = {
+                        "path": allocated_rel,
+                        "stat": [int(tomb_st.st_size), int(tomb_st.st_mtime_ns), int(tomb_st.st_ino)],
+                    }
 
             # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
             for rel, part_file, expected_size, expected_sha in staged_plan:
-                if self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen):
+                archived_dir = self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
+                if archived_dir is not None:
+                    dir_tomb_rel, dir_tomb_stat = archived_dir
                     prefix = f"{rel}/"
-                    for child_key in [k for k in job_tombs if k.startswith(prefix)]:
-                        job_tombs.pop(child_key, None)
+                    for child_key in [k for k in file_tombs if k.startswith(prefix)]:
+                        file_tombs.pop(child_key, None)
+                    for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
+                        dir_tombs.pop(child_dir_key, None)
+                    dir_tombs[dir_tomb_rel] = dir_tomb_stat
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
                 self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
                 dest_st = os.lstat(dest_file)
@@ -1203,16 +1303,19 @@ class PcBackupBackend:
                     int(dest_st.st_mtime_ns),
                     int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
                 ]
-                # Only remove the exact `.del` tombstone created by THIS job for `rel`!
-                owned_tomb_rel = job_tombs.pop(rel, None)
-                if owned_tomb_rel:
+                # Only remove the exact `.del` tombstone whose recorded stat identity matches THIS job!
+                owned_tomb_entry = file_tombs.pop(rel, None)
+                if isinstance(owned_tomb_entry, dict) and isinstance(owned_tomb_entry.get("path"), str):
                     stale_del = self._locate_existing_regular_file_no_symlink(
-                        host_target_root, owned_tomb_rel
+                        host_target_root, str(owned_tomb_entry["path"])
                     )
-                    if stale_del is not None:
+                    if stale_del is not None and self._lstat_matches_file_tombstone(
+                        stale_del, owned_tomb_entry.get("stat")
+                    ):
                         stale_del.unlink(missing_ok=True)
-            self._write_bounded_json(self._tombstones_file(job_id), job_tombs)
-            self._tombstones[job_id] = job_tombs
+            updated_tombs_doc = {"files": file_tombs, "dirs": dir_tombs}
+            self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
+            self._tombstones[job_id] = updated_tombs_doc
 
             # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
             target_manifest: dict[str, dict[str, Any]] = {}

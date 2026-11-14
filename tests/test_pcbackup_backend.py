@@ -1022,6 +1022,134 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(ctx_drift.exception.status, 409)
             self.assertFalse(backend.list_jobs()[0]["serverConfirmedCompleted"])
 
+    def test_unclaimed_regular_file_tombstone_identity_multigen_dir_tombstones_and_del_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            target_dir = pool_mount / "u10001" / "data" / "StrictOwnership"
+            target_dir.mkdir(parents=True)
+
+            # 1a. Pre-existing independent regular file `report` on NAS MUST be rejected in `plan` (409 PATH_TYPE_CONFLICT)
+            (target_dir / "report").write_bytes(b"user-preexisting-report")
+            backend = PcBackupBackend(
+                state_dir=root / "strict-own-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="Audit-PC",
+                source_path=r"C:\Audit",
+                nas_target_path="/nas/pool0/u10001/data/StrictOwnership",
+                schedule="manual",
+            )
+            job_id = job["id"]
+
+            rep_bytes = b"pc-backup-report-v1"
+            rep_sha = hashlib.sha256(rep_bytes).hexdigest()
+            with self.assertRaises(SecurityBoundaryError) as ctx_unclaimed_plan:
+                backend.plan_incremental_sync(
+                    job_id=job_id,
+                    files=[{"relPath": "report", "size": len(rep_bytes), "sha256": rep_sha}],
+                )
+            self.assertEqual(ctx_unclaimed_plan.exception.code, "PATH_TYPE_CONFLICT")
+            self.assertEqual(ctx_unclaimed_plan.exception.status, 409)
+            self.assertEqual((target_dir / "report").read_bytes(), b"user-preexisting-report")
+            (target_dir / "report").unlink()
+
+            # 1b. Independent regular file placed at `report` AFTER `plan` and BEFORE `commit` is ALSO rejected!
+            p_race = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "report", "size": len(rep_bytes), "sha256": rep_sha}],
+            )
+            backend.upload_chunk(
+                job_id=job_id, session_id=p_race["sessionId"], rel_path="report", offset=0, chunk_bytes=rep_bytes
+            )
+            (target_dir / "report").write_bytes(b"placed-during-upload")
+            with self.assertRaises(SecurityBoundaryError) as ctx_unclaimed_commit:
+                backend.commit_incremental_sync(job_id=job_id, session_id=p_race["sessionId"])
+            self.assertEqual(ctx_unclaimed_commit.exception.code, "PATH_TYPE_CONFLICT")
+            self.assertEqual((target_dir / "report").read_bytes(), b"placed-during-upload")
+            (target_dir / "report").unlink()
+
+            # Commit legitimate `report`, `sub/a.txt`, and `keep.txt` (Gen 1)
+            sub_a = b"sub-a-v1"
+            keep_b = b"keep-root-v1"
+            m_gen1 = [
+                {"relPath": "report", "size": len(rep_bytes), "sha256": rep_sha},
+                {"relPath": "sub/a.txt", "size": len(sub_a), "sha256": hashlib.sha256(sub_a).hexdigest()},
+                {"relPath": "keep.txt", "size": len(keep_b), "sha256": hashlib.sha256(keep_b).hexdigest()},
+            ]
+            p1 = backend.plan_incremental_sync(job_id=job_id, files=m_gen1)
+            for r_path, blob in (("report", rep_bytes), ("sub/a.txt", sub_a), ("keep.txt", keep_b)):
+                backend.upload_chunk(job_id=job_id, session_id=p1["sessionId"], rel_path=r_path, offset=0, chunk_bytes=blob)
+            backend.commit_incremental_sync(job_id=job_id, session_id=p1["sessionId"])
+
+            # 2. Terminal `.del` symlink pointing OUTSIDE `data_root` must NOT raise unhandled ValueError (HTTP 500)!
+            outside_secret = root / "outside-sandbox.txt"
+            outside_secret.write_bytes(b"outside-secret")
+            can_symlink = True
+            try:
+                (target_dir / "report.del").symlink_to(outside_secret)
+            except OSError:
+                can_symlink = False
+
+            # Delete `report` AND `sub/a.txt` (Gen 2)
+            m_gen2 = [{"relPath": "keep.txt", "size": len(keep_b), "sha256": hashlib.sha256(keep_b).hexdigest()}]
+            p2 = backend.plan_incremental_sync(job_id=job_id, files=m_gen2)
+            backend.commit_incremental_sync(job_id=job_id, session_id=p2["sessionId"])
+            if can_symlink:
+                self.assertTrue((target_dir / "report.del").is_symlink())
+                self.assertEqual(outside_secret.read_bytes(), b"outside-secret")
+                (target_dir / "report.del").unlink()
+
+            # 3. Tombstone stat identity check: move owned `report*.del` away and put a new independent file at that exact tombstone path;
+            # restoring `report` from PC MUST NOT delete the replacement file!
+            rep_tombs = [p for p in target_dir.glob("report*.del")]
+            self.assertEqual(len(rep_tombs), 1)
+            tomb_path = rep_tombs[0]
+            moved_tomb = target_dir / "saved-user-archive.bak"
+            tomb_path.replace(moved_tomb)
+            tomb_path.write_bytes(b"brand-new-independent-file-at-old-tomb-path")
+
+            # 4. Multi-generation Dir -> File transition: `sub/a.txt` was deleted in Gen 2 (leaving only `sub/a.txt.del`),
+            # and in Gen 3 PC creates regular file `sub` AND restores `report`!
+            sub_file_b = b"sub-converted-to-regular-file-gen3"
+            m_gen3 = [
+                {"relPath": "report", "size": len(rep_bytes), "sha256": rep_sha},
+                {"relPath": "sub", "size": len(sub_file_b), "sha256": hashlib.sha256(sub_file_b).hexdigest()},
+                {"relPath": "keep.txt", "size": len(keep_b), "sha256": hashlib.sha256(keep_b).hexdigest()},
+            ]
+            p3 = backend.plan_incremental_sync(job_id=job_id, files=m_gen3)
+            backend.upload_chunk(job_id=job_id, session_id=p3["sessionId"], rel_path="report", offset=0, chunk_bytes=rep_bytes)
+            backend.upload_chunk(job_id=job_id, session_id=p3["sessionId"], rel_path="sub", offset=0, chunk_bytes=sub_file_b)
+            cm3 = backend.commit_incremental_sync(job_id=job_id, session_id=p3["sessionId"])
+            self.assertTrue(cm3["job"]["serverConfirmedCompleted"])
+            # Replacement file at `tomb_path` MUST survive untouched!
+            self.assertEqual(tomb_path.read_bytes(), b"brand-new-independent-file-at-old-tomb-path")
+            self.assertTrue((target_dir / "sub").is_file())
+            self.assertEqual((target_dir / "sub").read_bytes(), sub_file_b)
+            self.assertEqual((target_dir / "sub.dir.del" / "a.txt.del").read_bytes(), sub_a)
+
+            # Also verify a foreign `foreign.dir.del` directory inside a tracked parent is NOT blindly skipped!
+            (target_dir / "grp" / "foreign.dir.del").mkdir(parents=True)
+            (target_dir / "grp" / "foreign.dir.del" / "note.txt").write_bytes(b"foreign")
+            grp_child = b"grp-child"
+            m_grp1 = [
+                *m_gen3,
+                {"relPath": "grp/tracked.txt", "size": len(grp_child), "sha256": hashlib.sha256(grp_child).hexdigest()},
+            ]
+            pg1 = backend.plan_incremental_sync(job_id=job_id, files=m_grp1)
+            backend.upload_chunk(job_id=job_id, session_id=pg1["sessionId"], rel_path="grp/tracked.txt", offset=0, chunk_bytes=grp_child)
+            backend.commit_incremental_sync(job_id=job_id, session_id=pg1["sessionId"])
+
+            m_grp_collapse = [
+                *m_gen3,
+                {"relPath": "grp", "size": len(grp_child), "sha256": hashlib.sha256(grp_child).hexdigest()},
+            ]
+            with self.assertRaises(SecurityBoundaryError) as ctx_foreign_dirdel:
+                backend.plan_incremental_sync(job_id=job_id, files=m_grp_collapse)
+            self.assertEqual(ctx_foreign_dirdel.exception.code, "PATH_TYPE_CONFLICT")
+
 
 if __name__ == "__main__":
     unittest.main()
