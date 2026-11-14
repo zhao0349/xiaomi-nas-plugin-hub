@@ -785,6 +785,58 @@ class DownloadBackendTest(unittest.TestCase):
                 internal_task = qb_backend._state["tasks"][0]
                 self.assertEqual(internal_task["id"], created["id"])
                 self.assertEqual(internal_task["engineGid"], "bbbb" * 10)
+
+                # Delayed HTTP .torrent ingestion beyond poll_attempts MUST still create local task
+                # with `pending-tag:<tag>`, then auto-bind to real hash once qBittorrent finishes fetching!
+                delayed_visible = [False]
+                orig_do_get = ConcurrentQbHandler.do_GET
+
+                def delayed_get(handler_self: BaseHTTPRequestHandler) -> None:
+                    if handler_self.path.startswith("/api/v2/torrents/info"):
+                        rows = (
+                            [
+                                {
+                                    "hash": "cccc" * 10,
+                                    "name": "DelayedDebian.iso",
+                                    "tags": submitted_tags[-1],
+                                    "progress": 0.25,
+                                    "size": 1000,
+                                    "amount_left": 750,
+                                    "state": "downloading",
+                                }
+                            ]
+                            if delayed_visible[0]
+                            else []
+                        )
+                        raw = json.dumps(rows).encode("utf-8")
+                        handler_self.send_response(200)
+                        handler_self.send_header("Content-Type", "application/json")
+                        handler_self.send_header("Content-Length", str(len(raw)))
+                        handler_self.end_headers()
+                        handler_self.wfile.write(raw)
+                        return
+                    if handler_self.path.startswith("/api/v2/torrents/files"):
+                        raw = b'[{"name":"DelayedDebian.iso","size":1000,"progress":0.25}]'
+                        handler_self.send_response(200)
+                        handler_self.send_header("Content-Type", "application/json")
+                        handler_self.send_header("Content-Length", str(len(raw)))
+                        handler_self.end_headers()
+                        handler_self.wfile.write(raw)
+                        return
+                    orig_do_get(handler_self)
+
+                ConcurrentQbHandler.do_GET = delayed_get  # type: ignore[method-assign]
+                delayed_task = qb_backend.create_task(
+                    source_uri="https://releases.example.com/Debian-13-Delayed.torrent",
+                    save_path="/MiShare/MediaLibrary",
+                )
+                self.assertTrue(qb_backend._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
+                # Once qBittorrent materializes the torrent, `get_status()` binds `engineGid` to real hash `"cccc" * 10`!
+                delayed_visible[0] = True
+                live_tasks = qb_backend.get_status()["tasks"]
+                self.assertEqual(qb_backend._state["tasks"][0]["engineGid"], "cccc" * 10)
+                self.assertEqual(live_tasks[0]["id"], delayed_task["id"])
+                self.assertEqual(live_tasks[0]["percent"], 25)
             finally:
                 srv.shutdown()
                 srv.server_close()

@@ -511,6 +511,9 @@ class MotrixServerRpcDriver:
         }
 
 
+PENDING_TAG_PREFIX = "pending-tag:"
+
+
 class QbittorrentWebApiDriver:
     """Real loopback qBittorrent Web API v2 driver; propagates errors and never fakes success."""
 
@@ -620,6 +623,30 @@ class QbittorrentWebApiDriver:
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             ) from exc
 
+    def _resolve_tag_to_hash(self, corr_tag: str) -> str | None:
+        if not corr_tag:
+            return None
+        info_path = f"/api/v2/torrents/info?tag={urllib.parse.quote(corr_tag)}"
+        _, raw_after = self._request("GET", info_path)
+        for item in json.loads(raw_after.decode("utf-8") or "[]"):
+            if not isinstance(item, dict) or not item.get("hash"):
+                continue
+            item_tags = {
+                t.strip()
+                for t in str(item.get("tags") or "").split(",")
+                if t.strip()
+            }
+            if corr_tag in item_tags:
+                return str(item["hash"]).lower()
+        return None
+
+    def resolve_pending_gid(self, engine_gid: str) -> str:
+        if not engine_gid.startswith(PENDING_TAG_PREFIX):
+            return engine_gid
+        corr_tag = engine_gid[len(PENDING_TAG_PREFIX) :].strip()
+        resolved = self._resolve_tag_to_hash(corr_tag)
+        return resolved if resolved else engine_gid
+
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         btih = _extract_btih_hex(uri)
         corr_tag = f"xmhub-{secrets.token_hex(8)}"
@@ -644,31 +671,29 @@ class QbittorrentWebApiDriver:
         if btih is not None:
             return btih
 
-        info_path = f"/api/v2/torrents/info?tag={urllib.parse.quote(corr_tag)}"
         for attempt in range(self.poll_attempts):
-            _, raw_after = self._request("GET", info_path)
-            for item in json.loads(raw_after.decode("utf-8") or "[]"):
-                if not isinstance(item, dict) or not item.get("hash"):
-                    continue
-                item_tags = {
-                    t.strip()
-                    for t in str(item.get("tags") or "").split(",")
-                    if t.strip()
-                }
-                if corr_tag in item_tags:
-                    return str(item["hash"]).lower()
+            resolved = self._resolve_tag_to_hash(corr_tag)
+            if resolved:
+                return resolved
             if attempt + 1 < self.poll_attempts and self.poll_interval_sec > 0:
                 time.sleep(self.poll_interval_sec)
 
-        raise SecurityBoundaryError(
-            "ENGINE_RPC_ERROR",
-            "qBittorrent 未创建对应的种子任务记录",
-            int(HTTPStatus.BAD_GATEWAY),
-        )
+        # Engine accepted the HTTP .torrent URL ("Ok."), keep correlation tag for deferred binding
+        return f"{PENDING_TAG_PREFIX}{corr_tag}"
 
     def apply_action(self, engine_gid: str, action: str) -> None:
         if not engine_gid:
             raise SecurityBoundaryError("ENGINE_RPC_ERROR", "任务缺少种子哈希标识", int(HTTPStatus.CONFLICT))
+        resolved_gid = self.resolve_pending_gid(engine_gid)
+        if resolved_gid.startswith(PENDING_TAG_PREFIX):
+            if action == "delete":
+                return
+            raise SecurityBoundaryError(
+                "ENGINE_TASK_PENDING",
+                "qBittorrent 正在拉取远端种子文件，待哈希生成后即可操作",
+                int(HTTPStatus.CONFLICT),
+            )
+        engine_gid = resolved_gid
         if action == "pause":
             st, _ = self._request(
                 "POST", "/api/v2/torrents/stop", {"hashes": engine_gid}, allow_404_fallback=True
@@ -707,6 +732,10 @@ class QbittorrentWebApiDriver:
     def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
         if not engine_gid:
             return {"engineCompleted": False, "files": []}
+        resolved_gid = self.resolve_pending_gid(engine_gid)
+        if resolved_gid.startswith(PENDING_TAG_PREFIX):
+            return {"engineCompleted": False, "status": "fetching_metadata", "files": []}
+        engine_gid = resolved_gid
         _, raw_info = self._request(
             "GET",
             f"/api/v2/torrents/info?hashes={urllib.parse.quote(engine_gid)}",
@@ -749,6 +778,7 @@ class QbittorrentWebApiDriver:
             else int(round(max(0.0, min(1.0, progress)) * total_size))
         )
         return {
+            "resolvedGid": engine_gid,
             "engineCompleted": progress >= 1.0 and amount_left == 0 and total_size > 0 and all_files_done,
             "status": str(t_info.get("state") or "").strip(),
             "progress": progress,
@@ -1133,12 +1163,28 @@ class DownloadBackend:
             gid = str(task.get("engineGid") or "")
             if not gid:
                 continue
+            if gid.startswith(PENDING_TAG_PREFIX):
+                resolver = getattr(self.driver, "resolve_pending_gid", None)
+                if callable(resolver):
+                    try:
+                        resolved_gid = str(resolver(gid) or "")
+                    except Exception:
+                        resolved_gid = gid
+                    if resolved_gid and resolved_gid != gid:
+                        gid = resolved_gid
+                        task["engineGid"] = gid
+                        dirty = True
+                if gid.startswith(PENDING_TAG_PREFIX):
+                    continue
             try:
                 engine_state = self.driver.query_task_completion(gid)
             except Exception:
                 continue
             if not isinstance(engine_state, dict):
                 continue
+            if engine_state.get("resolvedGid") and str(engine_state["resolvedGid"]) != gid:
+                task["engineGid"] = str(engine_state["resolvedGid"])
+                dirty = True
 
             total_bytes = int(engine_state.get("totalBytes") or 0)
             dl_speed = int(engine_state.get("downloadSpeed") or 0)
@@ -1289,7 +1335,11 @@ class DownloadBackend:
                 "verifiedFiles": [],
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
-                "etaText": "正在建立连接…",
+                "etaText": (
+                    "引擎已接单 · 正在拉取远端种子元数据"
+                    if str(engine_gid).startswith(PENDING_TAG_PREFIX)
+                    else "正在建立连接…"
+                ),
                 "percent": 0,
                 "serverConfirmedCompleted": False,
                 "status": "transferring",
@@ -1352,6 +1402,14 @@ class DownloadBackend:
             if task is None:
                 raise SecurityBoundaryError("TASK_NOT_FOUND", "下载任务不存在", int(HTTPStatus.NOT_FOUND))
             gid = str(task.get("engineGid") or "")
+            if gid.startswith(PENDING_TAG_PREFIX):
+                resolver = getattr(self.driver, "resolve_pending_gid", None)
+                if callable(resolver):
+                    resolved_gid = str(resolver(gid) or "")
+                    if resolved_gid and resolved_gid != gid:
+                        gid = resolved_gid
+                        task["engineGid"] = gid
+                        self._persist_locked()
 
             if action == "pause":
                 self.driver.apply_action(gid, "pause")
