@@ -849,6 +849,71 @@ def _prepare_safe_dest_path(save_root: Path, rel_posix: str, *, create_dirs: boo
     return dest_file
 
 
+def _verify_downloaded_local_file(
+    dest_file: Path,
+    *,
+    expected_size: int,
+    expected_sha1_lower: str,
+    recorded_stat: Any,
+    is_live: Callable[[], bool] | None = None,
+) -> bool:
+    try:
+        lst = os.lstat(dest_file)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return False
+    if int(lst.st_size) != int(expected_size):
+        return False
+    cur_stat = [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)]
+    stat_matches = False
+    if isinstance(recorded_stat, list) and len(recorded_stat) == 3:
+        try:
+            stat_matches = cur_stat == [
+                int(recorded_stat[0]),
+                int(recorded_stat[1]),
+                int(recorded_stat[2]),
+            ]
+        except (TypeError, ValueError):
+            stat_matches = False
+    if not expected_sha1_lower:
+        return stat_matches
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    try:
+        fd = os.open(dest_file, flags)
+    except OSError:
+        return False
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or int(fst.st_size) != int(expected_size)
+            or int(fst.st_ino) != int(lst.st_ino)
+        ):
+            return False
+        hasher = hashlib.sha1()
+        remaining = int(expected_size)
+        while remaining > 0:
+            if is_live is not None and not is_live():
+                return False
+            chunk = os.read(fd, min(TRANSFER_CHUNK_BYTES, remaining))
+            if not chunk:
+                return False
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        return hasher.hexdigest().lower() == expected_sha1_lower.lower()
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _stream_download_with_range_and_verify(
     *,
     dl_url: str,
@@ -1730,14 +1795,22 @@ class Open115TransferAdapter:
             dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
 
             done_rec = completed_files.get(rel_posix)
+            rec_sha1_115 = (
+                str(done_rec.get("sha1") or "").strip().lower() if isinstance(done_rec, dict) else ""
+            )
+            check_sha1_115 = entry_sha1 or rec_sha1_115
             if (
                 isinstance(done_rec, dict)
                 and str(done_rec.get("fileId") or "") == entry_fid
                 and int(done_rec.get("size", -1)) == f_size
-                and (not entry_sha1 or not done_rec.get("sha1") or str(done_rec.get("sha1")).lower() == entry_sha1)
-                and dest_file.is_file()
-                and not dest_file.is_symlink()
-                and dest_file.stat().st_size == f_size
+                and (not entry_sha1 or not rec_sha1_115 or rec_sha1_115 == entry_sha1)
+                and _verify_downloaded_local_file(
+                    dest_file,
+                    expected_size=f_size,
+                    expected_sha1_lower=check_sha1_115,
+                    recorded_stat=done_rec.get("nasStat"),
+                    is_live=guard.is_live,
+                )
             ):
                 global_cursor += f_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
@@ -1746,6 +1819,8 @@ class Open115TransferAdapter:
                     if not progress_callback(pct_done, global_cursor, False):
                         return {"aborted": True, "offsetBytes": global_cursor}
                 continue
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor}
             if rel_posix in completed_files:
                 if not dl_ledger_state.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
@@ -1814,9 +1889,19 @@ class Open115TransferAdapter:
             if aborted is not None:
                 return aborted
             partial_files.pop(rel_posix, None)
+            dest_st_115 = os.lstat(dest_file)
             if not dl_ledger_state.record_completed(
                 rel_posix,
-                {"fileId": entry_fid, "size": f_size, "sha1": resolved_sha1},
+                {
+                    "fileId": entry_fid,
+                    "size": f_size,
+                    "sha1": resolved_sha1,
+                    "nasStat": [
+                        int(dest_st_115.st_size),
+                        int(dest_st_115.st_mtime_ns),
+                        int(dest_st_115.st_ino),
+                    ],
+                },
             ):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += f_size
@@ -2459,14 +2544,22 @@ class AliyunDriveOpenTransferAdapter:
             dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
 
             done_rec = completed_files.get(rel_posix)
+            rec_sha1_ali = (
+                str(done_rec.get("sha1") or "").strip().lower() if isinstance(done_rec, dict) else ""
+            )
+            check_sha1_ali = entry_sha1 or rec_sha1_ali
             if (
                 isinstance(done_rec, dict)
                 and str(done_rec.get("fileId") or "") == entry_fid
                 and int(done_rec.get("size", -1)) == f_size
-                and (not entry_sha1 or not done_rec.get("sha1") or str(done_rec.get("sha1")).lower() == entry_sha1)
-                and dest_file.is_file()
-                and not dest_file.is_symlink()
-                and dest_file.stat().st_size == f_size
+                and (not entry_sha1 or not rec_sha1_ali or rec_sha1_ali == entry_sha1)
+                and _verify_downloaded_local_file(
+                    dest_file,
+                    expected_size=f_size,
+                    expected_sha1_lower=check_sha1_ali,
+                    recorded_stat=done_rec.get("nasStat"),
+                    is_live=guard.is_live,
+                )
             ):
                 global_cursor += f_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
@@ -2475,6 +2568,8 @@ class AliyunDriveOpenTransferAdapter:
                     if not progress_callback(pct_done, global_cursor, False):
                         return {"aborted": True, "offsetBytes": global_cursor}
                 continue
+            if not guard.is_live():
+                return {"aborted": True, "offsetBytes": global_cursor}
             if rel_posix in completed_files:
                 if not ali_dl_ledger.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
@@ -2536,9 +2631,19 @@ class AliyunDriveOpenTransferAdapter:
             if aborted is not None:
                 return aborted
             partial_files.pop(rel_posix, None)
+            dest_st_ali = os.lstat(dest_file)
             if not ali_dl_ledger.record_completed(
                 rel_posix,
-                {"fileId": entry_fid, "size": f_size, "sha1": entry_sha1},
+                {
+                    "fileId": entry_fid,
+                    "size": f_size,
+                    "sha1": entry_sha1,
+                    "nasStat": [
+                        int(dest_st_ali.st_size),
+                        int(dest_st_ali.st_mtime_ns),
+                        int(dest_st_ali.st_ino),
+                    ],
+                },
             ):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += f_size

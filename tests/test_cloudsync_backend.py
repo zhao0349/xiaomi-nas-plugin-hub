@@ -4967,6 +4967,165 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_download_resume_revalidates_local_file_identity_and_sha1_on_115_and_aliyundrive(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from hub.services.cloudsync_service import CloudProviderError, RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file1_bytes = b"GOOD_001"
+            file2_bytes = b"GOOD_002"
+            sha1_f1 = hashlib.sha1(file1_bytes).hexdigest()
+            sha1_f2 = hashlib.sha1(file2_bytes).hexdigest()
+            fail_second_download = [True]
+            srv_url = [""]
+
+            class DualProviderDlHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _json(self, code: int, payload: dict[str, Any]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/open/ufile/files"):
+                        self._json(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": [
+                                    {"fid": "115-f1", "fn": "a.bin", "fc": "1", "fs": 8, "pc": "pc1", "sha1": sha1_f1.upper()},
+                                    {"fid": "115-f2", "fn": "b.bin", "fc": "1", "fs": 8, "pc": "pc2", "sha1": sha1_f2.upper()},
+                                ],
+                                "count": 2,
+                            },
+                        )
+                        return
+                    if self.path == "/cdn/f2" and fail_second_download[0]:
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    payload = file1_bytes if self.path == "/cdn/f1" else file2_bytes
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    if self.path == "/open/folder/get_info":
+                        self._json(200, {"state": True, "code": 0, "data": {"file_id": "cid-dl"}})
+                        return
+                    if self.path == "/open/ufile/downurl":
+                        is_p1 = "pc1" in raw_body
+                        fid = "115-f1" if is_p1 else "115-f2"
+                        sh = sha1_f1 if is_p1 else sha1_f2
+                        u = f"{srv_url[0]}/cdn/f1" if is_p1 else f"{srv_url[0]}/cdn/f2"
+                        self._json(200, {"state": True, "code": 0, "data": {fid: {"url": {"url": u}, "sha1": sh}}})
+                        return
+                    body = json.loads(raw_body or "{}")
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._json(200, {"default_drive_id": "drv-dl"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._json(200, {"file_id": "ali-dir", "type": "folder"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        if body.get("parent_file_id") == "root":
+                            self._json(200, {"items": [{"file_id": "ali-dir", "name": "Remote", "type": "folder"}], "next_marker": ""})
+                        else:
+                            self._json(
+                                200,
+                                {
+                                    "items": [
+                                        {
+                                            "file_id": "ali-f1",
+                                            "name": "a.bin",
+                                            "type": "file",
+                                            "size": 8,
+                                            "content_hash_name": "sha1",
+                                            "content_hash": sha1_f1.upper(),
+                                        },
+                                        {
+                                            "file_id": "ali-f2",
+                                            "name": "b.bin",
+                                            "type": "file",
+                                            "size": 8,
+                                            "content_hash_name": "sha1",
+                                            "content_hash": sha1_f2.upper(),
+                                        },
+                                    ],
+                                    "next_marker": "",
+                                },
+                            )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        fid = body.get("file_id")
+                        u = f"{srv_url[0]}/cdn/f1" if fid == "ali-f1" else f"{srv_url[0]}/cdn/f2"
+                        self._json(200, {"url": u})
+                        return
+                    self._json(404, {})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), DualProviderDlHandler)
+            srv_url[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                gw = RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"115sync": srv_url[0], "aliyundrivesync": srv_url[0]},
+                )
+                for prov in ("115sync", "aliyundrivesync"):
+                    dest_dir = root / f"{prov}-dest"
+                    st_dir = root / f"{prov}-state"
+                    dest_dir.mkdir(parents=True)
+                    st_dir.mkdir(parents=True)
+
+                    fail_second_download[0] = True
+                    with self.assertRaises(CloudProviderError):
+                        gw.execute_resumable_sync(
+                            provider_id=prov,
+                            app_id="app-1",
+                            access_token="tok-1",
+                            direction="download",
+                            host_nas_dir=dest_dir,
+                            cloud_path="/Remote",
+                            resume_offset_bytes=0,
+                            partial_file_factory=lambda name, sd=st_dir: sd / f"{name}.part",
+                            progress_callback=lambda _p, _o, _c: True,
+                            upload_state_factory=lambda key, sd=st_dir: sd / f"{key}.json",
+                        )
+                    self.assertEqual((dest_dir / "a.bin").read_bytes(), file1_bytes)
+                    # Corrupt `a.bin` with SAME-LENGTH wrong content before resuming!
+                    (dest_dir / "a.bin").write_bytes(b"CORRUPT!")
+
+                    fail_second_download[0] = False
+                    res = gw.execute_resumable_sync(
+                        provider_id=prov,
+                        app_id="app-1",
+                        access_token="tok-1",
+                        direction="download",
+                        host_nas_dir=dest_dir,
+                        cloud_path="/Remote",
+                        resume_offset_bytes=8,
+                        partial_file_factory=lambda name, sd=st_dir: sd / f"{name}.part",
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=lambda key, sd=st_dir: sd / f"{key}.json",
+                    )
+                    self.assertTrue(res["completed"])
+                    self.assertEqual((dest_dir / "a.bin").read_bytes(), file1_bytes)
+                    self.assertEqual((dest_dir / "b.bin").read_bytes(), file2_bytes)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
