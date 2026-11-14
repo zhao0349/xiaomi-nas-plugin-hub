@@ -2247,6 +2247,7 @@ class RealHttpCloudProviderGateway:
         "115sync": "https://proapi.115.com",
         "aliyundrivesync": "https://openapi.alipan.com",
     }
+    OPEN115_QRCODE_BASE = "https://qrcodeapi.115.com"
 
     def __init__(
         self,
@@ -2260,7 +2261,21 @@ class RealHttpCloudProviderGateway:
         }
         self.upload_part_bytes = upload_part_bytes
         self._pkce_verifiers: dict[str, str] = {}
+        self._qr_115_meta: dict[str, dict[str, str]] = {}
         self._pkce_lock = threading.Lock()
+
+    def seed_qr_session_meta(self, qr_code_token: str, meta: dict[str, Any]) -> None:
+        if not qr_code_token or not isinstance(meta, dict):
+            return
+        qr_time = str(meta.get("qrTime") or "").strip()
+        qr_sign = str(meta.get("qrSign") or "").strip()
+        if qr_time or qr_sign:
+            with self._pkce_lock:
+                entry = self._qr_115_meta.setdefault(qr_code_token, {})
+                if qr_time and not entry.get("time"):
+                    entry["time"] = qr_time
+                if qr_sign and not entry.get("sign"):
+                    entry["sign"] = qr_sign
 
     def _oauth_urls(self, provider_id: str) -> tuple[str, str]:
         if provider_id not in self.ENDPOINTS:
@@ -2352,17 +2367,29 @@ class RealHttpCloudProviderGateway:
             inner = data.get("data") if isinstance(data.get("data"), dict) else data
             token = str(inner.get("uid") or inner.get("sid") or inner.get("device_code") or "").strip()
             qr_url = str(inner.get("qrcode") or inner.get("qrCodeUrl") or "").strip()
+            qr_time = "" if inner.get("time") is None else str(inner.get("time")).strip()
+            qr_sign = str(inner.get("sign") or "").strip()
+            if provider_id == "115sync" and (not qr_time or not qr_sign):
+                raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
             if token and qr_url:
-                if code_verifier:
-                    with self._pkce_lock:
+                with self._pkce_lock:
+                    if code_verifier:
                         if len(self._pkce_verifiers) >= 64:
                             self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
                         self._pkce_verifiers[token] = code_verifier
-                return {
+                    if provider_id == "115sync":
+                        if len(self._qr_115_meta) >= 64:
+                            self._qr_115_meta.pop(next(iter(self._qr_115_meta)))
+                        self._qr_115_meta[token] = {"time": qr_time, "sign": qr_sign}
+                out_meta: dict[str, Any] = {
                     "qrCodeToken": token,
                     "qrUrl": qr_url,
                     "expiresInSec": int(inner.get("expires_in") or 300),
                 }
+                if provider_id == "115sync":
+                    out_meta["qrTime"] = qr_time
+                    out_meta["qrSign"] = qr_sign
+                return out_meta
         raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
 
     def _fetch_account_profile(
@@ -2419,6 +2446,62 @@ class RealHttpCloudProviderGateway:
         if provider_id == "115sync":
             with self._pkce_lock:
                 verifier = self._pkce_verifiers.get(qr_code_token, "")
+                qr_meta_115 = dict(self._qr_115_meta.get(qr_code_token) or {})
+            qr_time = str(qr_meta_115.get("time") or "").strip()
+            qr_sign = str(qr_meta_115.get("sign") or "").strip()
+            if not qr_time or not qr_sign:
+                raise CloudProviderError("provider_error", "115 扫码会话缺少签名参数 (time/sign)")
+
+            qrcode_base = (
+                self.api_base_overrides.get("115sync_qrcode")
+                or self.api_base_overrides.get("115sync")
+                or self.OPEN115_QRCODE_BASE
+            )
+            status_qs = urllib.parse.urlencode({"uid": qr_code_token, "time": qr_time, "sign": qr_sign})
+            st_115_req = urllib.request.Request(
+                f"{qrcode_base}/get/status/?{status_qs}",
+                headers={"Accept": "application/json", "User-Agent": PROVIDER_USER_AGENT},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(st_115_req, timeout=self.timeout_sec) as st_115_resp:
+                    st_115_raw = st_115_resp.read(32768)
+                st_115_doc = json.loads(st_115_raw.decode("utf-8")) if st_115_raw else None
+            except urllib.error.HTTPError as exc:
+                http_code = exc.code
+                exc.close()
+                raise CloudProviderError(
+                    "network_error",
+                    f"115 扫码状态查询异常 (HTTP {http_code})",
+                ) from exc
+            except Exception as exc:
+                raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+
+            if not isinstance(st_115_doc, dict):
+                raise CloudProviderError("provider_error", "115 扫码状态接口返回非对象响应")
+            st_115_code = str(st_115_doc.get("code") or st_115_doc.get("errno") or "").strip()
+            st_115_raw_inner = st_115_doc.get("data") if isinstance(st_115_doc.get("data"), dict) else {}
+            raw_115_status = st_115_raw_inner.get("status")
+            if st_115_code in ("40199002", "40140119") or (type(raw_115_status) is int and raw_115_status < 0):
+                with self._pkce_lock:
+                    self._pkce_verifiers.pop(qr_code_token, None)
+                    self._qr_115_meta.pop(qr_code_token, None)
+                return {"status": "expired"}
+
+            st_115_inner = validate_115_api_envelope(st_115_doc, context="qrcode/get/status")
+            if not isinstance(st_115_inner, dict) or type(st_115_inner.get("status")) is not int:
+                raise CloudProviderError("provider_error", "115 扫码状态响应缺少有效的 data.status 整型字段")
+            qr_115_status_num = int(st_115_inner["status"])
+            if qr_115_status_num in (0, 1):
+                return {"status": "pending"}
+            if qr_115_status_num < 0:
+                with self._pkce_lock:
+                    self._pkce_verifiers.pop(qr_code_token, None)
+                    self._qr_115_meta.pop(qr_code_token, None)
+                return {"status": "expired"}
+            if qr_115_status_num != 2:
+                raise CloudProviderError("provider_error", f"115 扫码状态未知: {qr_115_status_num}")
+
             form_fields = {"uid": qr_code_token, "client_id": app_id}
             if verifier:
                 form_fields["code_verifier"] = verifier
@@ -2434,14 +2517,39 @@ class RealHttpCloudProviderGateway:
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                    data = json.loads(resp.read(65536).decode("utf-8"))
+                    raw_115_tok = resp.read(65536)
+                data = json.loads(raw_115_tok.decode("utf-8")) if raw_115_tok else None
             except urllib.error.HTTPError as exc:
-                exc.close()
-                if exc.code in (400, 401):
-                    return {"status": "pending"}
-                raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+                http_code = exc.code
+                try:
+                    err_raw = exc.read(16384)
+                finally:
+                    exc.close()
+                if err_raw:
+                    try:
+                        validate_115_api_envelope(json.loads(err_raw.decode("utf-8")), context="open/deviceCodeToToken")
+                    except CloudProviderError:
+                        raise
+                    except Exception:
+                        pass
+                raise CloudProviderError(
+                    "network_error",
+                    f"115 授权码换取令牌失败 (HTTP {http_code})",
+                ) from exc
             except Exception as exc:
                 raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
+
+            if isinstance(data, dict) and str(data.get("code") or data.get("errno") or "").strip() in (
+                "40140119",
+                "40199002",
+            ):
+                with self._pkce_lock:
+                    self._pkce_verifiers.pop(qr_code_token, None)
+                    self._qr_115_meta.pop(qr_code_token, None)
+                return {"status": "expired"}
+            tok_115_inner = validate_115_api_envelope(data, context="open/deviceCodeToToken")
+            if not isinstance(tok_115_inner, dict) or not str(tok_115_inner.get("access_token") or "").strip():
+                raise CloudProviderError("provider_error", "115 deviceCodeToToken 缺少有效的 access_token")
         else:
             oauth_base = self.api_base_overrides.get("aliyundrivesync") or "https://openapi.alipan.com"
             status_url = f"{oauth_base}/oauth/qrcode/{urllib.parse.quote(qr_code_token, safe='')}/status"
@@ -2558,6 +2666,7 @@ class RealHttpCloudProviderGateway:
                     )
                 with self._pkce_lock:
                     self._pkce_verifiers.pop(qr_code_token, None)
+                    self._qr_115_meta.pop(qr_code_token, None)
                 return {
                     "status": "authorized",
                     "accountId": acct_id,
@@ -3023,6 +3132,8 @@ class CloudSyncBackend:
                     "appId": trimmed,
                     "qrCodeToken": str(qr_meta["qrCodeToken"]),
                     "qrUrl": str(qr_meta.get("qrUrl") or ""),
+                    "qrTime": str(qr_meta.get("qrTime") or ""),
+                    "qrSign": str(qr_meta.get("qrSign") or ""),
                     "issuedAt": now,
                     "expiresAt": now + max(30, int(qr_meta.get("expiresInSec") or 300)),
                 }
@@ -3077,6 +3188,8 @@ class CloudSyncBackend:
                 "appId": saved_app_id,
                 "qrCodeToken": str(qr_meta["qrCodeToken"]),
                 "qrUrl": str(qr_meta.get("qrUrl") or ""),
+                "qrTime": str(qr_meta.get("qrTime") or ""),
+                "qrSign": str(qr_meta.get("qrSign") or ""),
                 "issuedAt": now,
                 "expiresAt": now + max(30, int(qr_meta.get("expiresInSec") or 300)),
             }
@@ -3113,7 +3226,11 @@ class CloudSyncBackend:
             if int(pending.get("expiresAt") or 0) < now:
                 return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
             qr_token = str(pending["qrCodeToken"])
+            pending_snapshot = dict(pending)
 
+        seed_fn = getattr(self.gateway, "seed_qr_session_meta", None)
+        if callable(seed_fn):
+            seed_fn(qr_token, pending_snapshot)
         try:
             poll_res = self.gateway.poll_device_auth(self.provider_id, saved_app_id, qr_token)
         except CloudProviderError as exc:

@@ -510,6 +510,16 @@ class CloudSyncBackendTest(unittest.TestCase):
                 def do_GET(self) -> None:
                     parsed = urllib.parse.urlsplit(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/get/status/":
+                        if (
+                            (qs.get("uid") or [""])[0] != "115-qr-uid-001"
+                            or (qs.get("time") or [""])[0] != "1700000000"
+                            or (qs.get("sign") or [""])[0] != "sig-001"
+                        ):
+                            self._send_json_bytes(200, {"state": 0, "code": 40101017, "message": "bad sign"})
+                            return
+                        self._send_json_bytes(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
                     if parsed.path == "/open/user/info":
                         if self.headers.get("Authorization") != "Bearer real-115-token-xyz":
                             self._send_json_bytes(401, {"state": False, "code": 40140125, "message": "bad token"})
@@ -1429,6 +1439,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if self.path == "/oauth/qrcode/qr-biz-err-1/status":
                         self._send_json_bytes(200, {"status": "LoginSuccess", "authCode": "biz-err-auth-code-1"})
                         return
+                    if self.path.startswith("/get/status/"):
+                        self._send_json_bytes(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
                     self._send_json_bytes(200, self._business_payload())
 
                 def do_PUT(self) -> None:
@@ -1449,13 +1462,30 @@ class CloudSyncBackendTest(unittest.TestCase):
                                 "code": 0,
                                 "data": {
                                     "uid": "qr-biz-err-1",
+                                    "time": 1700000001,
+                                    "sign": "sig-biz-err-1",
                                     "qrcode": "https://qrcode.example.com/1",
                                     "expires_in": 300,
                                 },
                             },
                         )
                         return
-                    if self.path in ("/open/deviceCodeToToken", "/oauth/access_token"):
+                    if self.path == "/open/deviceCodeToToken":
+                        self._send_json_bytes(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "access_token": "tok-biz-err-1",
+                                    "refresh_token": "ref-biz-err-1",
+                                    "user_id": "biz-err-acct",
+                                    "user_name": "业务错误防误判测试账号",
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/oauth/access_token":
                         self._send_json_bytes(
                             200,
                             {
@@ -2015,6 +2045,9 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/get/status/":
+                        self._send_json(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
                     if parsed.path == "/open/upload/get_token":
                         self._send_json(
                             200,
@@ -2053,7 +2086,16 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if parsed.path == "/open/authDeviceCode":
                         self._send_json(
                             200,
-                            {"state": True, "data": {"uid": "m115-uid", "qrcode": "https://qrcode.115.com/m115", "expires_in": 300}},
+                            {
+                                "state": True,
+                                "data": {
+                                    "uid": "m115-uid",
+                                    "time": 1700000002,
+                                    "sign": "sig-m115",
+                                    "qrcode": "https://qrcode.115.com/m115",
+                                    "expires_in": 300,
+                                },
+                            },
                         )
                         return
                     if parsed.path == "/open/deviceCodeToToken":
@@ -3055,6 +3097,167 @@ class CloudSyncBackendTest(unittest.TestCase):
                 backend.close()
                 cjk_srv.shutdown()
                 cjk_srv.server_close()
+
+    def test_open115_qrcode_status_route_pending_expired_and_strict_token_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qr_status_mode = ["waiting_scan"]  # "waiting_scan" | "scanned" | "expired" | "confirmed"
+            token_mode = ["biz_error_200"]  # "biz_error_200" | "ok"
+            status_queries: list[dict[str, str]] = []
+            token_exchange_calls = [0]
+
+            class Strict115QrHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                    if parsed.path == "/get/status/":
+                        status_queries.append(qs)
+                        if qr_status_mode[0] == "waiting_scan":
+                            self._send_json(200, {"state": 1, "code": 0, "data": {"status": 0}})
+                        elif qr_status_mode[0] == "scanned":
+                            self._send_json(200, {"state": 1, "code": 0, "data": {"status": 1}})
+                        elif qr_status_mode[0] == "expired":
+                            self._send_json(200, {"state": 0, "code": 40199002, "message": "二维码已过期", "data": {}})
+                        else:
+                            self._send_json(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
+                    if parsed.path == "/open/user/info":
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {"user_id": "u115-strict", "user_name": "115扫码对账账号"},
+                            },
+                        )
+                        return
+                    self._send_json(404, {"state": 0, "code": 404})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > 0:
+                        self.rfile.read(length)
+                    if self.path == "/open/authDeviceCode":
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "uid": "uid-115-strict-1",
+                                    "time": 1795000123,
+                                    "sign": "sign-115-strict-abc",
+                                    "qrcode": "https://qrcode.115.com/strict/1",
+                                    "expires_in": 300,
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/open/deviceCodeToToken":
+                        token_exchange_calls[0] += 1
+                        if token_mode[0] == "biz_error_200":
+                            # Exact real-world 115 HTTP 200 business error packet (`state: 0, code: 40101017`)
+                            self._send_json(
+                                200,
+                                {
+                                    "state": 0,
+                                    "code": 40101017,
+                                    "errno": 40101017,
+                                    "data": {},
+                                    "message": "老乡验证失败！",
+                                    "error": "老乡验证失败！",
+                                },
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "access_token": "tok-115-strict-ok",
+                                    "refresh_token": "ref-115-strict-ok",
+                                    "expires_in": 7200,
+                                },
+                            },
+                        )
+                        return
+                    self._send_json(404, {"state": 0, "code": 404})
+
+            passport_srv = ThreadingHTTPServer(("127.0.0.1", 0), Strict115QrHandler)
+            qrcode_srv = ThreadingHTTPServer(("127.0.0.1", 0), Strict115QrHandler)
+            threading.Thread(target=passport_srv.serve_forever, daemon=True).start()
+            threading.Thread(target=qrcode_srv.serve_forever, daemon=True).start()
+            passport_url = f"http://127.0.0.1:{passport_srv.server_address[1]}"
+            qrcode_url = f"http://127.0.0.1:{qrcode_srv.server_address[1]}"
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "strict-115-qr-state",
+                pool_mount=root / "nas" / "pool0",
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={
+                        "115sync": passport_url,
+                        "115sync_qrcode": qrcode_url,
+                    },
+                ),
+                start_workers=False,
+            )
+            try:
+                backend.verify_and_save_app_id("115-strict-app")
+                # 1. `status == 0` and `status == 1` hit `qrcodeapi` ONLY (`deviceCodeToToken` NEVER called!)
+                r0 = backend.poll_qr_session()
+                self.assertEqual(r0["pollStatus"], "pending")
+                self.assertEqual(token_exchange_calls[0], 0)
+                self.assertEqual(
+                    status_queries[-1],
+                    {"uid": "uid-115-strict-1", "time": "1795000123", "sign": "sign-115-strict-abc"},
+                )
+
+                qr_status_mode[0] = "scanned"
+                r1 = backend.poll_qr_session()
+                self.assertEqual(r1["pollStatus"], "pending")
+                self.assertEqual(token_exchange_calls[0], 0)
+
+                # 2. `code == 40199002` returns `expired` cleanly without calling `deviceCodeToToken`
+                qr_status_mode[0] = "expired"
+                r_exp = backend.poll_qr_session()
+                self.assertEqual(r_exp["pollStatus"], "expired")
+                self.assertTrue(r_exp["qrExpired"])
+                self.assertEqual(token_exchange_calls[0], 0)
+
+                # 3. Refresh QR -> `status == 2` calls `deviceCodeToToken`; HTTP 200 `state:0, code:40101017` MUST fail closed (NOT pending!)
+                backend.start_qr_session()
+                qr_status_mode[0] = "confirmed"
+                token_mode[0] = "biz_error_200"
+                with self.assertRaises(SecurityBoundaryError) as ctx_40101017:
+                    backend.poll_qr_session()
+                self.assertEqual(ctx_40101017.exception.code, "auth_expired")
+                self.assertEqual(token_exchange_calls[0], 1)
+
+                # 4. Valid `deviceCodeToToken` envelope -> authorized + fetches `/open/user/info`
+                token_mode[0] = "ok"
+                r_ok = backend.poll_qr_session()
+                self.assertEqual(r_ok["pollStatus"], "authorized")
+                self.assertEqual(r_ok["activeAccount"]["accountId"], "u115-strict")
+            finally:
+                backend.close()
+                passport_srv.shutdown()
+                passport_srv.server_close()
+                qrcode_srv.shutdown()
+                qrcode_srv.server_close()
 
 
 if __name__ == "__main__":
