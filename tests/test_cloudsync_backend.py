@@ -3685,6 +3685,271 @@ class CloudSyncBackendTest(unittest.TestCase):
                 inc_srv.shutdown()
                 inc_srv.server_close()
 
+    def test_expired_access_token_auto_refreshes_on_115_and_aliyundrive_scheduled_sync_and_health_check(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            docs_dir = pool_mount / "u10001" / "MiShare" / "Documents"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            (docs_dir / "token-renew.txt").write_bytes(b"auto-refresh-payload")
+
+            refresh_calls_115: list[str] = []
+            refresh_calls_ali: list[dict[str, Any]] = []
+            valid_115_access = ["115-tok-v1"]
+            valid_115_refresh = ["115-ref-v1"]
+            allow_115_refresh = [True]
+            valid_ali_access = ["ali-tok-v1"]
+            valid_ali_refresh = ["ali-ref-v1"]
+            srv_url = [""]
+            now_sec = [1_795_300_000.0]
+
+            class RefreshBothProvidersHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/get/status/":
+                        self._send_json(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
+                    if parsed.path == "/open/user/info":
+                        if self.headers.get("Authorization") != f"Bearer {valid_115_access[0]}":
+                            self._send_json(401, {"state": 0, "code": 40140125, "message": "token expired"})
+                            return
+                        self._send_json(200, {"state": 1, "code": 0, "data": {"user_id": "u115-ref", "user_name": "115自动续期"}})
+                        return
+                    if parsed.path == "/oauth/qrcode/ref-ali-sid/status":
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "ref-ali-code"})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    # 115 endpoints
+                    if self.path == "/open/authDeviceCode":
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "uid": "u115-qr-ref",
+                                    "time": 1795300001,
+                                    "sign": "sig-ref-1",
+                                    "qrcode": "https://qrcode.115.com/ref",
+                                    "expires_in": 300,
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/open/deviceCodeToToken":
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "access_token": valid_115_access[0],
+                                    "refresh_token": valid_115_refresh[0],
+                                    "expires_in": 7200,
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/open/refreshToken":
+                        form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+                        got_ref = form.get("refresh_token", "")
+                        refresh_calls_115.append(got_ref)
+                        if not allow_115_refresh[0] or got_ref != valid_115_refresh[0]:
+                            self._send_json(200, {"state": 0, "code": 40140116, "message": "refresh_token expired", "data": {}})
+                            return
+                        valid_115_access[0] = "115-tok-v2-rotated"
+                        valid_115_refresh[0] = "115-ref-v2-rotated"
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "access_token": valid_115_access[0],
+                                    "refresh_token": valid_115_refresh[0],
+                                    "expires_in": 7200,
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/open/folder/get_info":
+                        if self.headers.get("Authorization") != f"Bearer {valid_115_access[0]}":
+                            self._send_json(200, {"state": 0, "code": 40140125, "message": "access_token expired"})
+                            return
+                        self._send_json(200, {"state": 1, "code": 0, "data": {"file_id": "cid-ref-115"}})
+                        return
+                    if self.path == "/open/upload/init":
+                        if self.headers.get("Authorization") != f"Bearer {valid_115_access[0]}":
+                            self._send_json(200, {"state": 0, "code": 40140125, "message": "access_token expired"})
+                            return
+                        # Rapid upload status=2 once valid rotated token is presented
+                        self._send_json(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
+
+                    # AliyunDrive endpoints
+                    body = json.loads(raw or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json(200, {"sid": "ref-ali-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/ref", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        if body.get("grant_type") == "refresh_token":
+                            refresh_calls_ali.append(body)
+                            if body.get("refresh_token") != valid_ali_refresh[0]:
+                                self._send_json(400, {"code": "InvalidParameter.RefreshToken", "message": "expired"})
+                                return
+                            valid_ali_access[0] = "ali-tok-v2-rotated"
+                            valid_ali_refresh[0] = "ali-ref-v2-rotated"
+                            self._send_json(
+                                200,
+                                {
+                                    "access_token": valid_ali_access[0],
+                                    "refresh_token": valid_ali_refresh[0],
+                                    "expires_in": 7200,
+                                },
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "access_token": valid_ali_access[0],
+                                "refresh_token": valid_ali_refresh[0],
+                                "expires_in": 7200,
+                            },
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        if self.headers.get("Authorization") != f"Bearer {valid_ali_access[0]}":
+                            self._send_json(401, {"code": "AccessTokenInvalid", "message": "access token expired"})
+                            return
+                        self._send_json(200, {"user_id": "uali-ref", "nick_name": "阿里云自动续期", "default_drive_id": "drv-ref"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        if self.headers.get("Authorization") != f"Bearer {valid_ali_access[0]}":
+                            self._send_json(401, {"code": "AccessTokenInvalid", "message": "access token expired"})
+                            return
+                        if body.get("type") == "folder":
+                            self._send_json(200, {"file_id": "fld-ref-ali", "type": "folder"})
+                            return
+                        self._send_json(200, {"file_id": "fid-rapid-ref", "rapid_upload": True})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            ref_srv = ThreadingHTTPServer(("127.0.0.1", 0), RefreshBothProvidersHandler)
+            threading.Thread(target=ref_srv.serve_forever, daemon=True).start()
+            srv_url[0] = f"http://127.0.0.1:{ref_srv.server_address[1]}"
+            try:
+                # --- 1. 115sync scheduled task & health check auto-renew expired access_token via `/open/refreshToken` ---
+                b115 = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=root / "ref-115-state",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"115sync": srv_url[0]},
+                    ),
+                    wall_clock=lambda: now_sec[0],
+                    start_workers=True,
+                    scheduler_poll_sec=0.5,
+                )
+                try:
+                    b115.verify_and_save_app_id("115-ref-app")
+                    b115.poll_qr_session()
+                    t115 = b115.create_task(
+                        name="115令牌过期自动续期同步",
+                        direction="upload",
+                        nas_path="/MiShare/Documents",
+                        cloud_path="/Renew115",
+                        schedule="1h",
+                    )
+                    # Expire initial access token on server (`115-tok-v1` is no longer accepted!)
+                    valid_115_access[0] = "server-invalidated-v1"
+                    now_sec[0] += 3601.0
+                    self.assertEqual(b115.tick_scheduler(), [t115["id"]])
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline:
+                        cur = next(t for t in b115.get_status()["tasks"] if t["id"] == t115["id"])
+                        if cur["serverConfirmedCompleted"]:
+                            break
+                        time.sleep(0.03)
+                    st115 = b115.get_status()
+                    self.assertEqual(st115["phase"], "connected")
+                    self.assertIsNone(st115["exceptionType"])
+                    self.assertTrue(st115["tasks"][0]["serverConfirmedCompleted"])
+                    self.assertEqual(refresh_calls_115, ["115-ref-v1"])
+
+                    # When BOTH access token AND refresh token are revoked -> fails closed into `auth_expired`!
+                    allow_115_refresh[0] = False
+                    valid_115_access[0] = "revoked-all"
+                    st_revoked = b115.check_connection_health()
+                    self.assertEqual(st_revoked["phase"], "exception")
+                    self.assertEqual(st_revoked["exceptionType"], "auth_expired")
+                finally:
+                    b115.close()
+
+                # --- 2. AliyunDrive scheduled task auto-renews expired access_token via `grant_type=refresh_token` ---
+                bali = CloudSyncBackend(
+                    provider_id="aliyundrivesync",
+                    state_dir=root / "ref-ali-state",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"aliyundrivesync": srv_url[0]},
+                    ),
+                    wall_clock=lambda: now_sec[0],
+                    start_workers=True,
+                    scheduler_poll_sec=0.5,
+                )
+                try:
+                    bali.verify_and_save_app_id("ali-ref-app")
+                    bali.poll_qr_session()
+                    tali = bali.create_task(
+                        name="阿里云令牌过期自动续期同步",
+                        direction="upload",
+                        nas_path="/MiShare/Documents",
+                        cloud_path="/RenewAli",
+                        schedule="1h",
+                    )
+                    valid_ali_access[0] = "server-invalidated-ali-v1"
+                    now_sec[0] += 3601.0
+                    self.assertEqual(bali.tick_scheduler(), [tali["id"]])
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline:
+                        cur_a = next(t for t in bali.get_status()["tasks"] if t["id"] == tali["id"])
+                        if cur_a["serverConfirmedCompleted"]:
+                            break
+                        time.sleep(0.03)
+                    st_ali = bali.get_status()
+                    self.assertEqual(st_ali["phase"], "connected")
+                    self.assertIsNone(st_ali["exceptionType"])
+                    self.assertTrue(st_ali["tasks"][0]["serverConfirmedCompleted"])
+                    self.assertEqual(len(refresh_calls_ali), 1)
+                    self.assertEqual(refresh_calls_ali[0]["grant_type"], "refresh_token")
+                    self.assertEqual(refresh_calls_ali[0]["refresh_token"], "ali-ref-v1")
+                finally:
+                    bali.close()
+            finally:
+                ref_srv.shutdown()
+                ref_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

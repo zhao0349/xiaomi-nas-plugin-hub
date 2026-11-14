@@ -676,6 +676,14 @@ class CloudProviderGateway(Protocol):
     ) -> dict[str, Any]:
         """Verify active account token & App ID validity against provider API."""
 
+    def refresh_access_token(
+        self,
+        provider_id: str,
+        app_id: str,
+        refresh_token: str,
+    ) -> dict[str, str]:
+        """Exchange a valid refresh token for a fresh `{accessToken, refreshToken}` pair."""
+
     def execute_resumable_sync(
         self,
         *,
@@ -2824,6 +2832,112 @@ class RealHttpCloudProviderGateway:
             return {"ok": True}
         raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
 
+    def refresh_access_token(
+        self,
+        provider_id: str,
+        app_id: str,
+        refresh_token: str,
+    ) -> dict[str, str]:
+        cleaned_refresh = (refresh_token or "").strip()
+        if not app_id or not cleaned_refresh:
+            raise CloudProviderError("auth_expired", "缺少有效的刷新令牌，请重新扫码授权")
+
+        if provider_id == "115sync":
+            passport_base = self.api_base_overrides.get("115sync") or "https://passportapi.115.com"
+            req_115 = urllib.request.Request(
+                f"{passport_base}/open/refreshToken",
+                data=urllib.parse.urlencode({"refresh_token": cleaned_refresh}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                    "User-Agent": PROVIDER_USER_AGENT,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req_115, timeout=self.timeout_sec) as resp_115:
+                    raw_115 = resp_115.read(65536)
+                doc_115 = json.loads(raw_115.decode("utf-8")) if raw_115 else None
+            except urllib.error.HTTPError as exc:
+                try:
+                    err_raw = exc.read(16384)
+                finally:
+                    exc.close()
+                if err_raw:
+                    try:
+                        validate_115_api_envelope(json.loads(err_raw.decode("utf-8")), context="open/refreshToken")
+                    except CloudProviderError:
+                        raise
+                    except Exception:
+                        pass
+                raise self._map_http_error(exc) from exc
+            except Exception as exc:
+                raise self._map_http_error(exc) from exc
+
+            tok_inner = validate_115_api_envelope(doc_115, context="open/refreshToken")
+            if not isinstance(tok_inner, dict):
+                raise CloudProviderError("provider_error", "115 refreshToken 响应缺少对象负载")
+            new_access = str(tok_inner.get("access_token") or "").strip()
+            new_refresh = str(tok_inner.get("refresh_token") or cleaned_refresh).strip()
+            if not new_access:
+                raise CloudProviderError("auth_expired", "115 refreshToken 未返回有效的 access_token")
+            return {"accessToken": new_access, "refreshToken": new_refresh}
+
+        if provider_id == "aliyundrivesync":
+            _, token_url = self._oauth_urls("aliyundrivesync")
+            req_ali = urllib.request.Request(
+                token_url,
+                data=json.dumps(
+                    {
+                        "client_id": app_id,
+                        "grant_type": "refresh_token",
+                        "refresh_token": cleaned_refresh,
+                    }
+                ).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": PROVIDER_USER_AGENT,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req_ali, timeout=self.timeout_sec) as resp_ali:
+                    raw_ali = resp_ali.read(65536)
+                doc_ali = json.loads(raw_ali.decode("utf-8")) if raw_ali else None
+            except urllib.error.HTTPError as exc:
+                try:
+                    err_raw = exc.read(16384)
+                finally:
+                    exc.close()
+                if err_raw:
+                    try:
+                        validate_alipan_api_payload(
+                            json.loads(err_raw.decode("utf-8")),
+                            context="oauth/access_token/refresh",
+                        )
+                    except CloudProviderError:
+                        raise
+                    except Exception:
+                        pass
+                raise self._map_http_error(exc) from exc
+            except Exception as exc:
+                raise self._map_http_error(exc) from exc
+
+            validate_alipan_api_payload(
+                doc_ali,
+                context="oauth/access_token/refresh",
+                required_keys=("access_token",),
+            )
+            assert isinstance(doc_ali, dict)
+            new_access = str(doc_ali.get("access_token") or "").strip()
+            new_refresh = str(doc_ali.get("refresh_token") or cleaned_refresh).strip()
+            if not new_access:
+                raise CloudProviderError("auth_expired", "阿里云盘刷新令牌未返回有效的 access_token")
+            return {"accessToken": new_access, "refreshToken": new_refresh}
+
+        raise CloudProviderError("provider_error", f"不支持的云盘提供商: {provider_id}")
+
     def execute_resumable_sync(
         self,
         *,
@@ -3455,6 +3569,61 @@ class CloudSyncBackend:
             self._persist_locked()
             return {**self.get_status(), "pollStatus": "authorized"}
 
+    def _try_refresh_account_token(
+        self,
+        *,
+        expected_epoch: int,
+        account_id: str,
+        app_id: str,
+        failed_access_token: str,
+    ) -> str | None:
+        refresh_fn = getattr(self.gateway, "refresh_access_token", None)
+        if not callable(refresh_fn):
+            return None
+        with self._lock:
+            if (
+                int(self._state["sessionEpoch"]) != expected_epoch
+                or self._state.get("activeAccountId") != account_id
+                or str(self._state.get("savedAppId") or "") != app_id
+            ):
+                return None
+            acct = self._state["accounts"].get(account_id)
+            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                return None
+            cur_access = str(acct.get("accessToken") or "").strip()
+            if cur_access and cur_access != failed_access_token:
+                return cur_access
+            refresh_tok = str(acct.get("refreshToken") or "").strip()
+            if not refresh_tok:
+                return None
+
+        try:
+            refreshed = refresh_fn(self.provider_id, app_id, refresh_tok)
+        except CloudProviderError:
+            return None
+        if not isinstance(refreshed, dict):
+            return None
+        new_access = str(refreshed.get("accessToken") or "").strip()
+        new_refresh = str(refreshed.get("refreshToken") or refresh_tok).strip()
+        if not new_access:
+            return None
+
+        with self._lock:
+            if (
+                int(self._state["sessionEpoch"]) != expected_epoch
+                or self._state.get("activeAccountId") != account_id
+                or str(self._state.get("savedAppId") or "") != app_id
+            ):
+                return None
+            acct = self._state["accounts"].get(account_id)
+            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                return None
+            acct["accessToken"] = new_access
+            acct["refreshToken"] = new_refresh
+            self._state["exceptionType"] = None
+            self._persist_locked()
+            return new_access
+
     def check_connection_health(self) -> dict[str, Any]:
         with self._lock:
             expected_epoch = int(self._state["sessionEpoch"])
@@ -3465,7 +3634,21 @@ class CloudSyncBackend:
             access_tok = str(self._state["accounts"][active_id].get("accessToken") or "")
 
         try:
-            self.gateway.probe_account_health(self.provider_id, saved_app_id, access_tok)
+            try:
+                self.gateway.probe_account_health(self.provider_id, saved_app_id, access_tok)
+            except CloudProviderError as probe_exc:
+                if probe_exc.reason != "auth_expired":
+                    raise
+                renewed_tok = self._try_refresh_account_token(
+                    expected_epoch=expected_epoch,
+                    account_id=active_id,
+                    app_id=saved_app_id,
+                    failed_access_token=access_tok,
+                )
+                if not renewed_tok:
+                    raise
+                self.gateway.probe_account_health(self.provider_id, saved_app_id, renewed_tok)
+
             with self._lock:
                 if (
                     int(self._state["sessionEpoch"]) == expected_epoch
@@ -4150,19 +4333,50 @@ class CloudSyncBackend:
                 return sess_path
 
         try:
-            self.gateway.execute_resumable_sync(
-                provider_id=self.provider_id,
-                app_id=saved_app_id,
-                access_token=access_token,
-                direction=direction,
-                host_nas_dir=host_nas_dir,
-                cloud_path=cloud_path,
-                resume_offset_bytes=resume_offset,
-                partial_file_factory=_make_partial_file,
-                progress_callback=_on_progress,
-                upload_state_factory=_make_upload_state_file,
-                io_guard=job_io_guard,
-            )
+            try:
+                self.gateway.execute_resumable_sync(
+                    provider_id=self.provider_id,
+                    app_id=saved_app_id,
+                    access_token=access_token,
+                    direction=direction,
+                    host_nas_dir=host_nas_dir,
+                    cloud_path=cloud_path,
+                    resume_offset_bytes=resume_offset,
+                    partial_file_factory=_make_partial_file,
+                    progress_callback=_on_progress,
+                    upload_state_factory=_make_upload_state_file,
+                    io_guard=job_io_guard,
+                )
+            except CloudProviderError as sync_exc:
+                if sync_exc.reason != "auth_expired":
+                    raise
+                renewed_access = self._try_refresh_account_token(
+                    expected_epoch=worker_epoch,
+                    account_id=account_id,
+                    app_id=saved_app_id,
+                    failed_access_token=access_token,
+                )
+                if not renewed_access:
+                    raise
+                with self._lock:
+                    if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return
+                    cur_acct_retry = self._state["accounts"][account_id]
+                    cur_task_retry = next(t for t in cur_acct_retry.get("tasks", []) if t["id"] == task_id)
+                    retry_offset = int(cur_task_retry.get("checkpointOffsetBytes", resume_offset))
+                self.gateway.execute_resumable_sync(
+                    provider_id=self.provider_id,
+                    app_id=saved_app_id,
+                    access_token=renewed_access,
+                    direction=direction,
+                    host_nas_dir=host_nas_dir,
+                    cloud_path=cloud_path,
+                    resume_offset_bytes=retry_offset,
+                    partial_file_factory=_make_partial_file,
+                    progress_callback=_on_progress,
+                    upload_state_factory=_make_upload_state_file,
+                    io_guard=job_io_guard,
+                )
         except _TransferJobAborted:
             return
         except (CloudProviderError, SecurityBoundaryError) as exc:
