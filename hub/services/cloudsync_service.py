@@ -3812,7 +3812,9 @@ class CloudSyncBackend:
 
             try:
                 refreshed = refresh_fn(self.provider_id, app_id, refresh_tok)
-            except CloudProviderError:
+            except CloudProviderError as refresh_exc:
+                if refresh_exc.reason != "auth_expired":
+                    raise
                 return None
             if not isinstance(refreshed, dict):
                 return None
@@ -4079,6 +4081,7 @@ class CloudSyncBackend:
                 task["checkpointOffsetBytes"] = int(ckpt.get("offsetBytes", task.get("checkpointOffsetBytes", 0)))
 
         task.pop("interruptedByRestart", None)
+        task.pop("retryOnSchedule", None)
         task["serverConfirmedCompleted"] = False
         task["status"] = "transferring"
         task["runSeq"] = int(task.get("runSeq", 0)) + 1
@@ -4103,7 +4106,7 @@ class CloudSyncBackend:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                 return []
-            if self._state.get("exceptionType"):
+            if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid"):
                 return []
             acct = self._state["accounts"][active_id]
             if acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts") or not acct.get("accessToken"):
@@ -4118,7 +4121,7 @@ class CloudSyncBackend:
                 st_cur = task.get("status")
                 if st_cur in ("transferring", "confirming"):
                     continue
-                if st_cur == "paused" and not task.get("interruptedByRestart"):
+                if st_cur == "paused" and not task.get("interruptedByRestart") and not task.get("retryOnSchedule"):
                     continue
                 next_run = int(task.get("nextRunAt") or 0)
                 if next_run <= 0:
@@ -4567,6 +4570,8 @@ class CloudSyncBackend:
                     sched = str(cur_task.get("schedule") or "manual")
                     if sched in SCHEDULE_INTERVAL_SECONDS:
                         cur_task["nextRunAt"] = int(self.wall_clock()) + SCHEDULE_INTERVAL_SECONDS[sched]
+                    if self._state.get("exceptionType") == "network_unreachable":
+                        self._state["exceptionType"] = None
                     self._persist_locked()
                 return updated
 
@@ -4654,6 +4659,8 @@ class CloudSyncBackend:
                         "invalid_app_id": "app_id_invalid",
                         "auth_expired": "auth_expired",
                     }.get(exc.reason, "network_unreachable")
+                    if mapped_exc == "network_unreachable" and str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
+                        cur_task["retryOnSchedule"] = True
                     cur_live_tok = str(cur_acct.get("accessToken") or "").strip()
                     if mapped_exc != "auth_expired" or not cur_live_tok or cur_live_tok == used_access_token:
                         self._state["exceptionType"] = mapped_exc
@@ -4738,6 +4745,7 @@ class CloudSyncBackend:
                 return {"ok": True, "deletedTaskId": task_id}
             if action == "pause":
                 task.pop("interruptedByRestart", None)
+                task.pop("retryOnSchedule", None)
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 task["lastRunText"] = "已手动暂停 · 断点已保存"

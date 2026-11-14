@@ -3962,6 +3962,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             allow_115_refresh = [True]
             valid_ali_access = ["ali-tok-v1"]
             valid_ali_refresh = ["ali-ref-v1"]
+            ali_refresh_outage = [False]
             srv_url = [""]
             now_sec = [1_795_300_000.0]
 
@@ -4071,6 +4072,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if self.path == "/oauth/access_token":
                         if body.get("grant_type") == "refresh_token":
                             refresh_calls_ali.append(body)
+                            if ali_refresh_outage[0]:
+                                self._send_json(503, {"message": "service temporarily unavailable"})
+                                return
                             if body.get("refresh_token") != valid_ali_refresh[0]:
                                 self._send_json(400, {"code": "InvalidParameter.RefreshToken", "message": "expired"})
                                 return
@@ -4154,16 +4158,19 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertTrue(st115["tasks"][0]["serverConfirmedCompleted"])
                     self.assertEqual(refresh_calls_115, ["115-ref-v1"])
 
-                    # When BOTH access token AND refresh token are revoked -> fails closed into `auth_expired`!
+                    # When BOTH access token AND refresh token are revoked -> fails closed into `auth_expired` and skips scheduler!
                     allow_115_refresh[0] = False
                     valid_115_access[0] = "revoked-all"
+                    now_sec[0] += 3601.0
                     st_revoked = b115.check_connection_health()
                     self.assertEqual(st_revoked["phase"], "exception")
                     self.assertEqual(st_revoked["exceptionType"], "auth_expired")
+                    self.assertEqual(b115.tick_scheduler(), [])
                 finally:
                     b115.close()
 
-                # --- 2. AliyunDrive scheduled task auto-renews expired access_token via `grant_type=refresh_token` ---
+                # --- 2. AliyunDrive: transient refresh network outage sets `network_unreachable` (NOT `auth_expired`),
+                #     preserving periodic scheduler automatic retry once connectivity recovers! ---
                 bali = CloudSyncBackend(
                     provider_id="aliyundrivesync",
                     state_dir=root / "ref-ali-state",
@@ -4188,6 +4195,14 @@ class CloudSyncBackendTest(unittest.TestCase):
                         schedule="1h",
                     )
                     valid_ali_access[0] = "server-invalidated-ali-v1"
+                    ali_refresh_outage[0] = True
+                    st_outage = bali.check_connection_health()
+                    self.assertEqual(st_outage["phase"], "exception")
+                    self.assertEqual(st_outage["exceptionType"], "network_unreachable")
+                    self.assertEqual(len(refresh_calls_ali), 1)
+
+                    # Restore refresh endpoint and advance periodic clock: scheduler MUST auto-retry & recover!
+                    ali_refresh_outage[0] = False
                     now_sec[0] += 3601.0
                     deadline = time.monotonic() + 4.0
                     while time.monotonic() < deadline:
@@ -4199,9 +4214,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertEqual(st_ali["phase"], "connected")
                     self.assertIsNone(st_ali["exceptionType"])
                     self.assertTrue(st_ali["tasks"][0]["serverConfirmedCompleted"])
-                    self.assertEqual(len(refresh_calls_ali), 1)
-                    self.assertEqual(refresh_calls_ali[0]["grant_type"], "refresh_token")
-                    self.assertEqual(refresh_calls_ali[0]["refresh_token"], "ali-ref-v1")
+                    self.assertEqual(len(refresh_calls_ali), 2)
+                    self.assertEqual(refresh_calls_ali[-1]["grant_type"], "refresh_token")
+                    self.assertEqual(refresh_calls_ali[-1]["refresh_token"], "ali-ref-v1")
                 finally:
                     bali.close()
             finally:
