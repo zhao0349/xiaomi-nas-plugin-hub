@@ -473,10 +473,14 @@ class QbittorrentWebApiDriver:
         api_url: str = "http://127.0.0.1:18088",
         credentials_file: Path | None = None,
         timeout_sec: float = 8.0,
+        poll_attempts: int = 16,
+        poll_interval_sec: float = 0.15,
     ) -> None:
         self.api_url = (api_url or "").strip().rstrip("/")
         self.credentials_file = credentials_file
         self.timeout_sec = timeout_sec
+        self.poll_attempts = max(1, int(poll_attempts))
+        self.poll_interval_sec = max(0.0, float(poll_interval_sec))
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
         self._authenticated = False
@@ -571,17 +575,17 @@ class QbittorrentWebApiDriver:
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         btih = _extract_btih_hex(uri)
-        before_hashes: set[str] = set()
-        if btih is None:
-            _, raw_before = self._request("GET", "/api/v2/torrents/info")
-            for item in json.loads(raw_before.decode("utf-8") or "[]"):
-                if isinstance(item, dict) and item.get("hash"):
-                    before_hashes.add(str(item["hash"]).lower())
+        corr_tag = f"xmhub-{secrets.token_hex(8)}"
 
         _, body = self._request(
             "POST",
             "/api/v2/torrents/add",
-            {"urls": uri, "savepath": str(host_save_dir), "rename": task_name},
+            {
+                "urls": uri,
+                "savepath": str(host_save_dir),
+                "rename": task_name,
+                "tags": corr_tag,
+            },
         )
         txt = body.decode("utf-8", errors="replace").strip().lower()
         if "fail" in txt:
@@ -593,12 +597,22 @@ class QbittorrentWebApiDriver:
         if btih is not None:
             return btih
 
-        _, raw_after = self._request("GET", "/api/v2/torrents/info")
-        for item in json.loads(raw_after.decode("utf-8") or "[]"):
-            if isinstance(item, dict) and item.get("hash"):
-                h = str(item["hash"]).lower()
-                if h not in before_hashes:
-                    return h
+        info_path = f"/api/v2/torrents/info?tag={urllib.parse.quote(corr_tag)}"
+        for attempt in range(self.poll_attempts):
+            _, raw_after = self._request("GET", info_path)
+            for item in json.loads(raw_after.decode("utf-8") or "[]"):
+                if not isinstance(item, dict) or not item.get("hash"):
+                    continue
+                item_tags = {
+                    t.strip()
+                    for t in str(item.get("tags") or "").split(",")
+                    if t.strip()
+                }
+                if corr_tag in item_tags:
+                    return str(item["hash"]).lower()
+            if attempt + 1 < self.poll_attempts and self.poll_interval_sec > 0:
+                time.sleep(self.poll_interval_sec)
+
         raise SecurityBoundaryError(
             "ENGINE_RPC_ERROR",
             "qBittorrent 未创建对应的种子任务记录",

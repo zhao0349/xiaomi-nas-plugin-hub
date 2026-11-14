@@ -706,6 +706,81 @@ class DownloadBackendTest(unittest.TestCase):
                 )
             self.assertIn("collides", str(ctx_collide.exception))
 
+    def test_qbittorrent_http_torrent_correlates_by_unique_request_tag_despite_concurrent_foreign_torrent(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            submitted_tags: list[str] = []
+            info_polls = [0]
+
+            class ConcurrentQbHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/api/v2/torrents/info"):
+                        info_polls[0] += 1
+                        # Poll #1: engine still fetching .torrent asynchronously, while another client's torrent ALREADY appeared!
+                        if info_polls[0] == 1:
+                            rows = [
+                                {"hash": "aaaa" * 10, "name": "OtherClient.iso", "tags": "external-client"},
+                            ]
+                        else:
+                            # Poll #2: list contains foreign torrent FIRST, then our tagged torrent SECOND!
+                            rows = [
+                                {"hash": "aaaa" * 10, "name": "OtherClient.iso", "tags": "external-client"},
+                                {"hash": "bbbb" * 10, "name": "Fedora.torrent", "tags": submitted_tags[-1]},
+                            ]
+                        raw = json.dumps(rows).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+                    if self.path == "/api/v2/torrents/add":
+                        submitted_tags.append((form.get("tags") or [""])[0])
+                    raw = b"Ok."
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), ConcurrentQbHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                drv = QbittorrentWebApiDriver(
+                    api_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                    poll_attempts=4,
+                    poll_interval_sec=0.01,
+                )
+                qb_backend = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=root / "qb-tag-state",
+                    pool_mount=root / "nas" / "pool0",
+                    driver=drv,
+                )
+                created = qb_backend.create_task(
+                    source_uri="https://releases.example.com/Fedora-41.torrent",
+                    save_path="/MiShare/MediaLibrary",
+                )
+                self.assertTrue(submitted_tags[0].startswith("xmhub-"))
+                self.assertGreaterEqual(info_polls[0], 2)
+                # Verify stored engineGid bound to `"bbbb" * 10` (our tagged torrent), NOT `"aaaa" * 10`!
+                internal_task = qb_backend._state["tasks"][0]
+                self.assertEqual(internal_task["id"], created["id"])
+                self.assertEqual(internal_task["engineGid"], "bbbb" * 10)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
