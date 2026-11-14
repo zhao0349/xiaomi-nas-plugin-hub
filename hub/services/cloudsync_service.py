@@ -1110,8 +1110,9 @@ class Open115TransferAdapter:
             offset += len(data)
         return results
 
-    def _list_remote_file_index(self, access_token: str, cid: str) -> dict[str, list[dict[str, Any]]]:
-        index: dict[str, list[dict[str, Any]]] = {}
+    def _list_remote_file_index(self, access_token: str, cid: str) -> dict[str, Any]:
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        by_fid: dict[str, dict[str, Any]] = {}
         for item in self._list_children(access_token, cid):
             if str(item.get("fc") or "").strip() != "1":
                 continue
@@ -1123,14 +1124,17 @@ class Open115TransferAdapter:
                 fsize = int(raw_size) if raw_size is not None else -1
             except (TypeError, ValueError):
                 fsize = -1
-            index.setdefault(fname, []).append(
-                {
-                    "fid": str(item.get("fid") or item.get("file_id") or "").strip(),
-                    "size": fsize,
-                    "sha1": str(item.get("sha1") or "").strip().upper(),
-                }
-            )
-        return index
+            fid = str(item.get("fid") or item.get("file_id") or "").strip()
+            entry = {
+                "fid": fid,
+                "name": fname,
+                "size": fsize,
+                "sha1": str(item.get("sha1") or "").strip().upper(),
+            }
+            by_name.setdefault(fname, []).append(entry)
+            if fid:
+                by_fid[fid] = entry
+        return {"by_name": by_name, "by_fid": by_fid}
 
     def _resolve_folder_cid(self, access_token: str, cloud_path: str, *, ensure_create: bool) -> str:
         norm = normalize_cloud_remote_path(cloud_path)
@@ -1275,7 +1279,7 @@ class Open115TransferAdapter:
                 return {"aborted": True, "offsetBytes": 0}
 
         folder_cache: dict[str, str] = {"": root_cid}
-        remote_dir_cache: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        remote_dir_cache: dict[str, dict[str, Any]] = {}
         global_cursor = 0
         last_skip_pct = -1
 
@@ -1315,14 +1319,23 @@ class Open115TransferAdapter:
                     if not guard.is_live():
                         return {"aborted": True, "offsetBytes": global_cursor}
                 saved_fid = str(done_rec.get("remoteFileId") or "").strip()
-                for r_item in remote_dir_cache[target_cid].get(leaf_name, ()):
+                dir_idx = remote_dir_cache[target_cid]
+                if saved_fid:
+                    matched_by_id = dir_idx["by_fid"].get(saved_fid)
                     if (
-                        r_item["size"] == file_size
-                        and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
-                        and (not saved_fid or not r_item["fid"] or r_item["fid"] == saved_fid)
+                        isinstance(matched_by_id, dict)
+                        and matched_by_id["size"] == file_size
+                        and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
                     ):
                         remote_confirmed = True
-                        break
+                else:
+                    for r_item in dir_idx["by_name"].get(leaf_name, ()):
+                        if (
+                            r_item["size"] == file_size
+                            and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
+                        ):
+                            remote_confirmed = True
+                            break
             if remote_confirmed:
                 global_cursor += file_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
@@ -1969,8 +1982,9 @@ class AliyunDriveOpenTransferAdapter:
 
     def _list_remote_file_index(
         self, access_token: str, drive_id: str, folder_id: str
-    ) -> dict[str, list[dict[str, Any]]]:
-        index: dict[str, list[dict[str, Any]]] = {}
+    ) -> dict[str, Any]:
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        by_fid: dict[str, dict[str, Any]] = {}
         marker: str | None = None
         while True:
             req_body: dict[str, Any] = {
@@ -2001,18 +2015,21 @@ class AliyunDriveOpenTransferAdapter:
                     fsize = -1
                 hash_name = str(item.get("content_hash_name") or "sha1").lower()
                 c_hash = str(item.get("content_hash") or "").strip().upper() if hash_name == "sha1" else ""
-                index.setdefault(fname, []).append(
-                    {
-                        "fid": str(item.get("file_id") or "").strip(),
-                        "size": fsize,
-                        "sha1": c_hash,
-                    }
-                )
+                fid = str(item.get("file_id") or "").strip()
+                entry = {
+                    "fid": fid,
+                    "name": fname,
+                    "size": fsize,
+                    "sha1": c_hash,
+                }
+                by_name.setdefault(fname, []).append(entry)
+                if fid:
+                    by_fid[fid] = entry
             next_marker = str(res.get("next_marker") or "").strip()
             if not next_marker:
                 break
             marker = next_marker
-        return index
+        return {"by_name": by_name, "by_fid": by_fid}
 
     def execute_upload(
         self,
@@ -2071,7 +2088,7 @@ class AliyunDriveOpenTransferAdapter:
                 return {"aborted": True, "offsetBytes": 0}
 
         folder_cache: dict[str, str] = {"": root_folder_id}
-        remote_dir_cache: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        remote_dir_cache: dict[str, dict[str, Any]] = {}
         global_cursor = 0
         last_skip_pct = -1
 
@@ -2115,14 +2132,23 @@ class AliyunDriveOpenTransferAdapter:
                     if not guard.is_live():
                         return {"aborted": True, "offsetBytes": global_cursor}
                 saved_fid = str(done_rec.get("remoteFileId") or "").strip()
-                for r_item in remote_dir_cache[parent_folder_id].get(rel_obj.name, ()):
+                dir_idx = remote_dir_cache[parent_folder_id]
+                if saved_fid:
+                    matched_by_id = dir_idx["by_fid"].get(saved_fid)
                     if (
-                        r_item["size"] == file_size
-                        and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
-                        and (not saved_fid or not r_item["fid"] or r_item["fid"] == saved_fid)
+                        isinstance(matched_by_id, dict)
+                        and matched_by_id["size"] == file_size
+                        and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
                     ):
                         remote_confirmed = True
-                        break
+                else:
+                    for r_item in dir_idx["by_name"].get(rel_obj.name, ()):
+                        if (
+                            r_item["size"] == file_size
+                            and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
+                        ):
+                            remote_confirmed = True
+                            break
             if remote_confirmed:
                 global_cursor += file_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))

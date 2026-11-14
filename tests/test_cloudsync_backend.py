@@ -4810,6 +4810,163 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_aliyundrive_auto_rename_upload_matches_saved_remote_file_id_without_duplicate_reuploads(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from hub.services.cloudsync_service import RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            src_dir = pool_mount / "u10001" / "data" / "AutoRenameDocs"
+            src_dir.mkdir(parents=True)
+            note_file = src_dir / "notes.txt"
+            note_file.write_bytes(b"version-1-notes")
+
+            remote_files: list[dict[str, Any]] = []
+            pending_uploads: dict[str, dict[str, Any]] = {}
+            srv_url = [""]
+
+            class AutoRenameAliHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _json(self, code: int, payload: dict[str, Any]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    data = self.rfile.read(length) if length > 0 else b""
+                    uid = self.path.rsplit("/", 1)[-1]
+                    if uid in pending_uploads:
+                        pending_uploads[uid]["buf"].extend(data)
+                    self.send_response(200)
+                    self.send_header("ETag", '"etag-1"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length > 0 else {}
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._json(200, {"default_drive_id": "drv-1", "nick_name": "AutoRenameUser"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        parent_id = body.get("parent_file_id")
+                        if parent_id == "root":
+                            self._json(
+                                200,
+                                {
+                                    "items": [
+                                        {"file_id": "dir-sync", "name": "Sync", "type": "folder"}
+                                    ],
+                                    "next_marker": "",
+                                },
+                            )
+                            return
+                        self._json(200, {"items": list(remote_files), "next_marker": ""})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            self._json(200, {"file_id": "dir-sync", "file_name": body.get("name")})
+                            return
+                        req_name = str(body.get("name") or "notes.txt")
+                        existing_names = {f["name"] for f in remote_files}
+                        actual_name = req_name
+                        if actual_name in existing_names and body.get("check_name_mode") == "auto_rename":
+                            stem, dot, ext = req_name.partition(".")
+                            n = 1
+                            while actual_name in existing_names:
+                                actual_name = f"{stem} ({n}){dot}{ext}"
+                                n += 1
+                        fid = f"fid-{len(remote_files) + len(pending_uploads) + 1}"
+                        uid = f"up-{fid}"
+                        pending_uploads[uid] = {
+                            "file_id": fid,
+                            "name": actual_name,
+                            "size": int(body.get("size") or 0),
+                            "sha1": str(body.get("content_hash") or "").upper(),
+                            "buf": bytearray(),
+                        }
+                        self._json(
+                            200,
+                            {
+                                "file_id": fid,
+                                "upload_id": uid,
+                                "file_name": actual_name,
+                                "rapid_upload": False,
+                                "part_info_list": [{"part_number": 1, "upload_url": f"{srv_url[0]}/upload/{uid}"}],
+                            },
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/complete":
+                        uid = str(body.get("upload_id") or "")
+                        meta = pending_uploads.pop(uid)
+                        entry = {
+                            "file_id": meta["file_id"],
+                            "name": meta["name"],
+                            "type": "file",
+                            "size": meta["size"],
+                            "content_hash_name": "sha1",
+                            "content_hash": meta["sha1"],
+                        }
+                        remote_files.append(entry)
+                        self._json(200, entry)
+                        return
+                    self._json(404, {"code": "NotFound"})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), AutoRenameAliHandler)
+            srv_url[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                gw = RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"aliyundrivesync": srv_url[0]},
+                )
+                state_dir = root / "ali-autorename-state"
+
+                def run_upload_once() -> None:
+                    gw.execute_resumable_sync(
+                        provider_id="aliyundrivesync",
+                        app_id="ali-app-1",
+                        access_token="ali-tok",
+                        direction="upload",
+                        host_nas_dir=src_dir,
+                        cloud_path="/Sync",
+                        resume_offset_bytes=0,
+                        partial_file_factory=lambda name: state_dir / name,
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=lambda key: state_dir / f"{key}.json",
+                    )
+
+                state_dir.mkdir(parents=True)
+                # Cycle 1 (`v1`) -> creates `notes.txt` (`fid-1`)
+                run_upload_once()
+                self.assertEqual([f["name"] for f in remote_files], ["notes.txt"])
+
+                # Cycle 2 (`v2`) -> server auto-renames to `notes (1).txt` (`fid-2`)
+                note_file.write_bytes(b"version-2-notes-updated")
+                run_upload_once()
+                self.assertEqual([f["name"] for f in remote_files], ["notes.txt", "notes (1).txt"])
+
+                # Cycles 3 & 4 (`v2` unchanged) -> matches saved `fid-2` in `by_fid` with ZERO duplicate uploads!
+                run_upload_once()
+                run_upload_once()
+                self.assertEqual(len(remote_files), 2)
+
+                # Cycle 5: If `fid-2` (`notes (1).txt`) is deleted on cloud drive, next cycle detects missing `fid-2` and re-uploads!
+                remote_files[:] = [f for f in remote_files if f["file_id"] != "fid-2"]
+                run_upload_once()
+                self.assertEqual(len(remote_files), 2)
+                self.assertEqual(remote_files[-1]["name"], "notes (1).txt")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
