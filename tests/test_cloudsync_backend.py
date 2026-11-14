@@ -2587,7 +2587,12 @@ class CloudSyncBackendTest(unittest.TestCase):
             for idx in range(5000):
                 fname = f"Panorama_DSC_20261113_Frame_{idx:05d}_Original_Master.ARW"
                 (album_dir / fname).write_bytes(sample_payload)
-                pre_completed_map[f"{rel_prefix}/{fname}"] = {"size": len(sample_payload), "sha1": sample_sha1}
+                pre_completed_map[f"{rel_prefix}/{fname}"] = {
+                    "size": len(sample_payload),
+                    "sha1": sample_sha1,
+                    "driveId": "drv-lg",
+                    "parentDirId": f"fld-{sub2}",
+                }
 
             tail_payload = b"TAIL-PENDING-IMG"
             new_head_payload = b"NEW-INSERTED-IMG"
@@ -3368,7 +3373,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 gateway=gw2,
                 wall_clock=lambda: now_sec[0],
                 start_workers=True,
-                scheduler_poll_sec=0.5,
+                scheduler_poll_sec=0.05,
             )
             try:
                 t_after_boot = {t["id"]: t for t in b2.get_status()["tasks"]}
@@ -3379,11 +3384,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(t_after_boot[manual_confirming["id"]]["checkpointOffsetBytes"], 131072)
                 self.assertFalse(t_after_boot[manual_confirming["id"]]["serverConfirmedCompleted"])
 
-                # Advance clock by 1 day -> due `sched_inflight` re-enqueues from 65536 B checkpoint,
+                # Advance clock by 1 day -> background scheduler loop is the single trigger re-enqueueing `sched_inflight`,
                 # while explicitly user-paused `manual_paused` stays paused!
                 now_sec[0] += 86400.0
-                triggered = b2.tick_scheduler()
-                self.assertEqual(triggered, [sched_inflight["id"]])
 
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
@@ -3525,6 +3528,9 @@ class CloudSyncBackendTest(unittest.TestCase):
             up_buffers: dict[str, dict[int, bytes]] = {}
             up_names: dict[str, str] = {}
             seq = [0]
+            folder_epoch = [1]
+            cid_115 = ["cid-100"]
+            uploads_115: list[str] = []
             srv_url = [""]
             now_sec = [1_795_200_000.0]
 
@@ -3541,8 +3547,20 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.wfile.write(raw)
 
                 def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
                     if self.path == "/oauth/qrcode/inc-sid/status":
                         self._send_json(200, {"status": "LoginSuccess", "authCode": "inc-code"})
+                        return
+                    if parsed.path == "/open/ufile/files":
+                        self._send_json(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "count": 1,
+                                "data": [{"fid": cid_115[0], "fn": "DirectBackup", "fc": "0"}],
+                            },
+                        )
                         return
                     self._send_json(404, {"code": "NotFound", "message": "not found"})
 
@@ -3561,7 +3579,19 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 def do_POST(self) -> None:
                     length = int(self.headers.get("Content-Length", "0"))
-                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    if self.path == "/open/folder/get_info":
+                        self._send_json(
+                            200,
+                            {"state": True, "code": 0, "data": {"file_id": cid_115[0]}},
+                        )
+                        return
+                    if self.path == "/open/upload/init":
+                        form = urllib.parse.parse_qs(raw_body)
+                        uploads_115.append(form.get("file_name", [""])[0])
+                        self._send_json(200, {"state": True, "code": 0, "data": {"status": 2}})
+                        return
+                    body = json.loads(raw_body or "{}")
                     if self.path == "/oauth/authorize/qrcode":
                         self._send_json(200, {"sid": "inc-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/inc", "expires_in": 300})
                         return
@@ -3573,7 +3603,10 @@ class CloudSyncBackendTest(unittest.TestCase):
                         return
                     if self.path == "/adrive/v1.0/openFile/create":
                         if body.get("type") == "folder":
-                            self._send_json(200, {"file_id": f"fld-{body.get('name')}", "type": "folder"})
+                            self._send_json(
+                                200,
+                                {"file_id": f"fld-{body.get('name')}-e{folder_epoch[0]}", "type": "folder"},
+                            )
                             return
                         fname = str(body.get("name") or "")
                         file_creates.append(fname)
@@ -3626,7 +3659,62 @@ class CloudSyncBackendTest(unittest.TestCase):
                 )
                 self.assertEqual(file_creates, [])
 
-                # 2. Periodic `CloudSyncBackend` scheduled runs: Run 1 uploads both, Run 2 skips both, Run 3 uploads ONLY modified `edit.txt`!
+                # 1b. If `/DirectBackup` is deleted & recreated on AliyunDrive (new folder ID `fld-DirectBackup-e2`),
+                # the committed manifest MUST NOT skip — ALL files MUST be uploaded into the new folder!
+                folder_epoch[0] = 2
+                adapter.execute_upload(
+                    access_token="inc-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: direct_ledger_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(sorted(file_creates), ["edit.txt", "keep.jpg"])
+                file_creates.clear()
+
+                # 1c. Same guarantee on `Open115TransferAdapter`: same `/DirectBackup` resolving to `cid-100` skips on 2nd run,
+                # then resolving to recreated empty `cid-200` MUST re-upload ALL files!
+                from hub.services.cloudsync_service import Open115TransferAdapter
+                ledger_115_dir = root / "direct-115-ledger"
+                ledger_115_dir.mkdir(parents=True, exist_ok=True)
+                adapter_115 = Open115TransferAdapter(
+                    api_base=srv_url[0],
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                adapter_115.execute_upload(
+                    access_token="115-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: ledger_115_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(sorted(uploads_115), ["edit.txt", "keep.jpg"])
+                uploads_115.clear()
+                adapter_115.execute_upload(
+                    access_token="115-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: ledger_115_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(uploads_115, [])
+                cid_115[0] = "cid-200"
+                adapter_115.execute_upload(
+                    access_token="115-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: ledger_115_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(sorted(uploads_115), ["edit.txt", "keep.jpg"])
+
+                # 2. Periodic `CloudSyncBackend` scheduled runs (single background scheduler trigger, zero manual race!):
                 backend = CloudSyncBackend(
                     provider_id="aliyundrivesync",
                     state_dir=root / "inc-backend-state",
@@ -3638,7 +3726,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     ),
                     wall_clock=lambda: now_sec[0],
                     start_workers=True,
-                    scheduler_poll_sec=0.5,
+                    scheduler_poll_sec=0.05,
                 )
                 try:
                     backend.verify_and_save_app_id("inc-app-1")
@@ -3651,33 +3739,34 @@ class CloudSyncBackendTest(unittest.TestCase):
                         schedule="1h",
                     )
 
-                    def _wait_completed() -> None:
+                    def _wait_completed_run(expected_run_seq: int) -> None:
                         deadline = time.monotonic() + 4.0
                         while time.monotonic() < deadline:
+                            with backend._lock:
+                                acct_internal = backend._state["accounts"][backend._state["activeAccountId"]]
+                                t_internal = next(t for t in acct_internal["tasks"] if t["id"] == sched_task["id"])
+                                cur_seq = int(t_internal.get("runSeq") or 0)
                             cur = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
-                            if cur["status"] == "completed" and cur["serverConfirmedCompleted"]:
+                            if cur_seq >= expected_run_seq and cur["status"] == "completed" and cur["serverConfirmedCompleted"]:
                                 return
                             time.sleep(0.03)
-                        self.fail("scheduled upload did not complete")
+                        self.fail(f"scheduled upload run #{expected_run_seq} did not complete")
 
                     # Periodic Run #1
                     now_sec[0] += 3601.0
-                    self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
-                    _wait_completed()
+                    _wait_completed_run(1)
                     self.assertEqual(sorted(file_creates), ["edit.txt", "keep.jpg"])
                     file_creates.clear()
 
                     # Periodic Run #2 (zero local changes) -> ZERO `openFile/create` calls!
                     now_sec[0] += 3601.0
-                    self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
-                    _wait_completed()
+                    _wait_completed_run(2)
                     self.assertEqual(file_creates, [])
 
                     # Periodic Run #3 (`edit.txt` modified, `keep.jpg` unchanged) -> ONLY `edit.txt` created!
                     (photos_dir / "edit.txt").write_bytes(b"v2-updated-notes")
                     now_sec[0] += 3601.0
-                    self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
-                    _wait_completed()
+                    _wait_completed_run(3)
                     self.assertEqual(file_creates, ["edit.txt"])
                 finally:
                     backend.close()
@@ -3867,7 +3956,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     ),
                     wall_clock=lambda: now_sec[0],
                     start_workers=True,
-                    scheduler_poll_sec=0.5,
+                    scheduler_poll_sec=0.05,
                 )
                 try:
                     b115.verify_and_save_app_id("115-ref-app")
@@ -3882,7 +3971,6 @@ class CloudSyncBackendTest(unittest.TestCase):
                     # Expire initial access token on server (`115-tok-v1` is no longer accepted!)
                     valid_115_access[0] = "server-invalidated-v1"
                     now_sec[0] += 3601.0
-                    self.assertEqual(b115.tick_scheduler(), [t115["id"]])
                     deadline = time.monotonic() + 4.0
                     while time.monotonic() < deadline:
                         cur = next(t for t in b115.get_status()["tasks"] if t["id"] == t115["id"])
@@ -3916,7 +4004,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     ),
                     wall_clock=lambda: now_sec[0],
                     start_workers=True,
-                    scheduler_poll_sec=0.5,
+                    scheduler_poll_sec=0.05,
                 )
                 try:
                     bali.verify_and_save_app_id("ali-ref-app")
@@ -3930,7 +4018,6 @@ class CloudSyncBackendTest(unittest.TestCase):
                     )
                     valid_ali_access[0] = "server-invalidated-ali-v1"
                     now_sec[0] += 3601.0
-                    self.assertEqual(bali.tick_scheduler(), [tali["id"]])
                     deadline = time.monotonic() + 4.0
                     while time.monotonic() < deadline:
                         cur_a = next(t for t in bali.get_status()["tasks"] if t["id"] == tali["id"])

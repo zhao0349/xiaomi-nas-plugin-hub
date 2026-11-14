@@ -459,12 +459,18 @@ class TransferIoGuard:
         self,
         *,
         cloud_path: str,
+        target_root_id: str,
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> dict[str, dict[str, Any]]:
         norm_cloud = (cloud_path or "/").rstrip("/") or "/"
         scope_digest = hashlib.sha1(norm_cloud.encode("utf-8")).hexdigest()[:16]
         header = self._read_manifest_doc(f"{scope_digest}-header", upload_state_factory=upload_state_factory)
-        if not isinstance(header, dict) or header.get("cloudPath") != norm_cloud:
+        if (
+            not isinstance(header, dict)
+            or header.get("cloudPath") != norm_cloud
+            or not target_root_id
+            or header.get("targetRootId") != target_root_id
+        ):
             return {}
         merged: dict[str, dict[str, Any]] = {}
         for raw_idx in header.get("shards") or []:
@@ -488,6 +494,7 @@ class TransferIoGuard:
         completed_files: dict[str, dict[str, Any]],
         *,
         cloud_path: str,
+        target_root_id: str,
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> bool:
         norm_cloud = (cloud_path or "/").rstrip("/") or "/"
@@ -498,8 +505,9 @@ class TransferIoGuard:
                 buckets[_ledger_shard_index(k)][k] = dict(v)
         active_shards = [idx for idx in range(TRANSFER_LEDGER_SHARD_COUNT) if buckets[idx]]
         header_doc: dict[str, Any] = {
-            "version": 1,
+            "version": 2,
             "cloudPath": norm_cloud,
+            "targetRootId": target_root_id,
             "shards": active_shards,
         }
         for idx in active_shards:
@@ -1193,9 +1201,11 @@ class Open115TransferAdapter:
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=True)
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        target_root_id = f"115:{root_cid}"
 
         committed_prev = guard.read_committed_upload_manifest(
             cloud_path=cloud_path,
+            target_root_id=target_root_id,
             upload_state_factory=upload_state_factory,
         )
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
@@ -1244,12 +1254,23 @@ class Open115TransferAdapter:
                 else None
             )
 
-            # Skip ONLY files whose exact `(rel_posix, size, sha1)` identity was confirmed completed in this task's ledger
+            rel_obj = Path(rel_posix)
+            parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
+            if parent_rel not in folder_cache:
+                sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
+                folder_cache[parent_rel] = self._resolve_folder_cid(access_token, sub_cloud, ensure_create=True)
+                if not guard.is_live():
+                    return {"aborted": True, "offsetBytes": global_cursor}
+            target_cid = folder_cache[parent_rel]
+            leaf_name = rel_obj.name
+
+            # Skip ONLY files whose exact `(rel_posix, size, sha1, parentDirId)` identity was confirmed completed
             done_rec = completed_files.get(rel_posix)
             if (
                 isinstance(done_rec, dict)
                 and int(done_rec.get("size", -1)) == file_size
                 and str(done_rec.get("sha1") or "").upper() == file_sha1
+                and str(done_rec.get("parentDirId") or "") == target_cid
                 and not isinstance(saved_sess, dict)
             ):
                 global_cursor += file_size
@@ -1262,16 +1283,6 @@ class Open115TransferAdapter:
             if rel_posix in completed_files:
                 if not ledger_state.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
-
-            rel_obj = Path(rel_posix)
-            parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
-            if parent_rel not in folder_cache:
-                sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
-                folder_cache[parent_rel] = self._resolve_folder_cid(access_token, sub_cloud, ensure_create=True)
-                if not guard.is_live():
-                    return {"aborted": True, "offsetBytes": global_cursor}
-            target_cid = folder_cache[parent_rel]
-            leaf_name = rel_obj.name
 
             pct_start = int(global_cursor * 100 // max(1, total_bytes))
             if not progress_callback(min(99, pct_start), global_cursor, False):
@@ -1339,7 +1350,10 @@ class Open115TransferAdapter:
                     # Server-confirmed rapid upload (秒传)
                     guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     active_partials.discard(rel_posix)
-                    if not ledger_state.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
+                    if not ledger_state.record_completed(
+                        rel_posix,
+                        {"size": file_size, "sha1": file_sha1, "parentDirId": target_cid},
+                    ):
                         return {"aborted": True, "offsetBytes": global_cursor}
                     global_cursor += file_size
                     pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
@@ -1385,7 +1399,10 @@ class Open115TransferAdapter:
                     raise self._map_http_error(exc) from exc
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
-                if not ledger_state.record_completed(rel_posix, {"size": 0, "sha1": file_sha1}):
+                if not ledger_state.record_completed(
+                    rel_posix,
+                    {"size": 0, "sha1": file_sha1, "parentDirId": target_cid},
+                ):
                     return {"aborted": True, "offsetBytes": global_cursor}
                 continue
 
@@ -1525,7 +1542,10 @@ class Open115TransferAdapter:
 
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
-            if not ledger_state.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
+            if not ledger_state.record_completed(
+                rel_posix,
+                {"size": file_size, "sha1": file_sha1, "parentDirId": target_cid},
+            ):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += file_size
 
@@ -1534,6 +1554,7 @@ class Open115TransferAdapter:
         if not guard.save_committed_upload_manifest(
             completed_files,
             cloud_path=cloud_path,
+            target_root_id=target_root_id,
             upload_state_factory=upload_state_factory,
         ):
             return {"aborted": True, "offsetBytes": total_bytes}
@@ -1903,9 +1924,11 @@ class AliyunDriveOpenTransferAdapter:
         root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=True)
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        target_root_id = f"alipan:{drive_id}:{root_folder_id}"
 
         committed_prev = guard.read_committed_upload_manifest(
             cloud_path=cloud_path,
+            target_root_id=target_root_id,
             upload_state_factory=upload_state_factory,
         )
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
@@ -1955,11 +1978,24 @@ class AliyunDriveOpenTransferAdapter:
                 else None
             )
 
+            rel_obj = Path(rel_posix)
+            parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
+            if parent_rel not in folder_cache:
+                sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
+                folder_cache[parent_rel] = self._resolve_folder_id(
+                    access_token, drive_id, sub_cloud, ensure_create=True
+                )
+                if not guard.is_live():
+                    return {"aborted": True, "offsetBytes": global_cursor}
+            parent_folder_id = folder_cache[parent_rel]
+
             done_rec = completed_files.get(rel_posix)
             if (
                 isinstance(done_rec, dict)
                 and int(done_rec.get("size", -1)) == file_size
                 and str(done_rec.get("sha1") or "").upper() == file_sha1
+                and str(done_rec.get("driveId") or "") == drive_id
+                and str(done_rec.get("parentDirId") or "") == parent_folder_id
                 and not isinstance(saved_sess, dict)
             ):
                 global_cursor += file_size
@@ -1973,17 +2009,6 @@ class AliyunDriveOpenTransferAdapter:
                 if not ali_up_ledger.remove_completed(rel_posix):
                     return {"aborted": True, "offsetBytes": global_cursor}
 
-            rel_obj = Path(rel_posix)
-            parent_rel = rel_obj.parent.as_posix() if rel_obj.parent.as_posix() != "." else ""
-            if parent_rel not in folder_cache:
-                sub_cloud = f"{cloud_path.rstrip('/')}/{parent_rel}"
-                folder_cache[parent_rel] = self._resolve_folder_id(
-                    access_token, drive_id, sub_cloud, ensure_create=True
-                )
-                if not guard.is_live():
-                    return {"aborted": True, "offsetBytes": global_cursor}
-            parent_folder_id = folder_cache[parent_rel]
-
             pct_start = int(global_cursor * 100 // max(1, total_bytes))
             if not progress_callback(min(99, pct_start), global_cursor, False):
                 return {"aborted": True, "offsetBytes": global_cursor}
@@ -1994,6 +2019,7 @@ class AliyunDriveOpenTransferAdapter:
             resuming_file = (
                 isinstance(saved_sess, dict)
                 and saved_sess.get("driveId") == drive_id
+                and saved_sess.get("parentFolderId") == parent_folder_id
                 and saved_sess.get("sha1") == file_sha1
                 and int(saved_sess.get("fileSize", -1)) == file_size
                 and bool(saved_sess.get("fileId"))
@@ -2028,7 +2054,15 @@ class AliyunDriveOpenTransferAdapter:
                 if create_res.get("rapid_upload") is True or create_res.get("exist") is True:
                     guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     active_partials.discard(rel_posix)
-                    if not ali_up_ledger.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
+                    if not ali_up_ledger.record_completed(
+                        rel_posix,
+                        {
+                            "size": file_size,
+                            "sha1": file_sha1,
+                            "driveId": drive_id,
+                            "parentDirId": parent_folder_id,
+                        },
+                    ):
                         return {"aborted": True, "offsetBytes": global_cursor}
                     global_cursor += file_size
                     pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
@@ -2047,6 +2081,7 @@ class AliyunDriveOpenTransferAdapter:
                     sess_key,
                     {
                         "driveId": drive_id,
+                        "parentFolderId": parent_folder_id,
                         "fileId": file_id,
                         "uploadId": upload_id,
                         "sha1": file_sha1,
@@ -2101,6 +2136,7 @@ class AliyunDriveOpenTransferAdapter:
                     sess_key,
                     {
                         "driveId": drive_id,
+                        "parentFolderId": parent_folder_id,
                         "fileId": file_id,
                         "uploadId": upload_id,
                         "sha1": file_sha1,
@@ -2126,7 +2162,15 @@ class AliyunDriveOpenTransferAdapter:
                 raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
-            if not ali_up_ledger.record_completed(rel_posix, {"size": file_size, "sha1": file_sha1}):
+            if not ali_up_ledger.record_completed(
+                rel_posix,
+                {
+                    "size": file_size,
+                    "sha1": file_sha1,
+                    "driveId": drive_id,
+                    "parentDirId": parent_folder_id,
+                },
+            ):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += file_size
 
@@ -2135,6 +2179,7 @@ class AliyunDriveOpenTransferAdapter:
         if not guard.save_committed_upload_manifest(
             completed_files,
             cloud_path=cloud_path,
+            target_root_id=target_root_id,
             upload_state_factory=upload_state_factory,
         ):
             return {"aborted": True, "offsetBytes": total_bytes}
