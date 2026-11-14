@@ -375,6 +375,15 @@ class DataPoolSandbox:
                 f"NAS 源路径不是有效常规目录 ({logical})",
                 int(HTTPStatus.CONFLICT),
             )
+        try:
+            with os.scandir(resolved):
+                pass
+        except OSError as exc:
+            raise SecurityBoundaryError(
+                "SOURCE_DIR_UNREADABLE",
+                f"无法读取 NAS 源目录 ({logical})，请检查目录权限或重新选择目录",
+                int(HTTPStatus.CONFLICT),
+            ) from exc
         return logical, resolved
 
     def pool_staging_dir(self, namespace: str) -> Path:

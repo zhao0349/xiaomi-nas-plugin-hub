@@ -508,6 +508,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     rem_dirs = json.loads(r_rd.read().decode("utf-8"))["directories"]
                 self.assertEqual(rem_dirs, ["/Archive", "/Backup"])
 
+                (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True, exist_ok=True)
                 task_req = urllib.request.Request(
                     f"{base}/api/tasks",
                     data=json.dumps(
@@ -625,6 +626,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     username="archiver",
                     password="sched-secret-password",
                 )
+                (pool_mount / "u10001" / "data" / "Documents").mkdir(parents=True, exist_ok=True)
                 sched_task = backend.create_task(
                     name="每小时自动归档",
                     direction="upload",
@@ -901,6 +903,74 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             self.assertEqual(executed_images, ["alpine:3.20", "alpine:3.21"])
             final_doc = json.loads((root / "dk-serial-compose" / "edge-proxy" / "compose.yaml").read_text(encoding="utf-8"))
             self.assertEqual(final_doc["services"]["app"]["image"], "alpine:3.21")
+
+    def test_webdav_upload_rejects_missing_or_renamed_nas_source_without_creating_empty_dir(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            docs_dir = pool_mount / "u10001" / "data" / "DocsSource"
+            docs_dir.mkdir(parents=True)
+            (docs_dir / "ledger.xlsx").write_bytes(b"important-sheet")
+
+            now_sec = [1_800_000_000.0]
+            rclone_calls: list[list[str]] = []
+
+            def fake_rclone(bin_path: str, args: list[str], **kwargs: Any) -> tuple[int, str, str]:
+                if args and args[0] == "copy":
+                    rclone_calls.append(list(args))
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-missing-src-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+                wall_clock=lambda: now_sec[0],
+                auto_start_scheduler=False,
+            )
+            conn = backend.upsert_connection(
+                name="异地备份端",
+                url="https://dav.backup-remote.example/files",
+                username="archiver",
+                password="secret-password",
+            )
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_missing:
+                backend.create_task(
+                    name="不存在的上传源",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/NoSuchFolder",
+                    remote_path="/Remote",
+                    schedule="1h",
+                )
+            self.assertEqual(ctx_missing.exception.code, "SOURCE_DIR_MISSING")
+            self.assertFalse((pool_mount / "u10001" / "data" / "NoSuchFolder").exists())
+
+            task = backend.create_task(
+                name="文档上传",
+                direction="upload",
+                connection_id=conn["id"],
+                nas_path="/nas/pool0/u10001/data/DocsSource",
+                remote_path="/RemoteDocs",
+                schedule="1h",
+            )
+            # Rename `DocsSource` away before scheduled execution
+            docs_dir.rename(pool_mount / "u10001" / "data" / "DocsRenamed")
+            now_sec[0] += 3605.0
+            backend.tick_scheduler()
+
+            t_after = backend.get_status()["tasks"][0]
+            self.assertEqual(t_after["status"], "failed")
+            self.assertFalse(t_after["serverConfirmedCompleted"])
+            self.assertIn("不存在或已被改名", t_after["lastRunText"])
+            self.assertFalse(docs_dir.exists())
+            self.assertEqual(rclone_calls, [])
 
 
 if __name__ == "__main__":

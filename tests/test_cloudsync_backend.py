@@ -132,6 +132,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertEqual(st_conn["phase"], "connected")
             self.assertNotIn("secret-oauth-access-alpha", json.dumps(st_conn))
 
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True, exist_ok=True)
             task = backend.create_task(
                 name="相册备份",
                 direction="upload",
@@ -217,6 +218,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             epoch_a1 = backend.current_epoch()
 
             shared_photos_host = pool_mount / "u10001" / "data" / "Photos"
+            shared_photos_host.mkdir(parents=True, exist_ok=True)
             task_a_done = backend.create_task(
                 name="A已完成相册",
                 direction="upload",
@@ -2901,6 +2903,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     "accessToken": "tok-bool-1",
                 }
                 backend.poll_qr_session()
+                (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True, exist_ok=True)
                 task = backend.create_task(
                     name="关键相册备份",
                     direction="upload",
@@ -3403,6 +3406,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                     "accessToken": "tok-restart-1",
                 }
                 b1.poll_qr_session()
+                (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True, exist_ok=True)
+                (pool_mount / "u10001" / "data" / "Downloads").mkdir(parents=True, exist_ok=True)
                 sched_inflight = b1.create_task(
                     name="崩溃中断的定时任务",
                     direction="upload",
@@ -4517,6 +4522,114 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 pkce_srv.shutdown()
                 pkce_srv.server_close()
+
+    def test_renamed_nas_upload_source_fails_closed_without_recreating_empty_dir_or_reporting_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            photos_dir = pool_mount / "u10001" / "data" / "FamilyPhotos"
+            photos_dir.mkdir(parents=True)
+            (photos_dir / "vacation.jpg").write_bytes(b"real-family-photo-payload")
+
+            now_clock = [1_800_000_000.0]
+
+            class CompletingGateway(StubCloudGateway):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.calls: list[Path] = []
+
+                def execute_resumable_sync(
+                    self,
+                    provider_id: str,
+                    *,
+                    app_id: str,
+                    access_token: str,
+                    direction: str,
+                    host_nas_dir: Path,
+                    cloud_path: str,
+                    resume_offset_bytes: int,
+                    partial_file_factory: Callable[[str], Path],
+                    progress_callback: Callable[[int, int, bool], bool],
+                    upload_state_factory: Callable[[str], Path] | None = None,
+                    io_guard: Any = None,
+                ) -> dict[str, Any]:
+                    self.calls.append(host_nas_dir)
+                    total = sum(p.stat().st_size for p in host_nas_dir.rglob("*") if p.is_file())
+                    progress_callback(100, total, True)
+                    return {"aborted": False, "completedBytes": total, "remoteConfirmed": True}
+
+            gw = CompletingGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-renamed-src-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                scheduler_poll_sec=3600.0,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-src-check",
+                    "accountName": "源目录保护账号",
+                    "accessToken": "tok-src-1",
+                }
+                backend.poll_qr_session()
+
+                # Creating an upload task on a non-existent NAS folder MUST fail closed without mkdir!
+                with self.assertRaises(SecurityBoundaryError) as ctx_missing_create:
+                    backend.create_task(
+                        name="不存在的源目录",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/TypoFolder",
+                        cloud_path="/Backup/Typo",
+                        schedule="1h",
+                    )
+                self.assertEqual(ctx_missing_create.exception.code, "SOURCE_DIR_MISSING")
+                self.assertFalse((pool_mount / "u10001" / "data" / "TypoFolder").exists())
+
+                task = backend.create_task(
+                    name="每小时相册上传",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/FamilyPhotos",
+                    cloud_path="/Backup/FamilyPhotos",
+                    schedule="1h",
+                )
+                # Run 1 succeeds on existing `FamilyPhotos`
+                backend.mutate_task(task_id=task["id"], action="run_now")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_cur = backend.get_status()["tasks"][0]
+                    if t_cur["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(backend.get_status()["tasks"][0]["serverConfirmedCompleted"])
+                self.assertEqual(len(gw.calls), 1)
+
+                # Owner renames `FamilyPhotos` -> `FamilyPhotosArchive`; advance 1h and trigger periodic scheduler!
+                renamed_dir = pool_mount / "u10001" / "data" / "FamilyPhotosArchive"
+                photos_dir.rename(renamed_dir)
+                now_clock[0] += 3605.0
+                triggered = backend.tick_scheduler()
+                self.assertEqual(triggered, [task["id"]])
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_cur = backend.get_status()["tasks"][0]
+                    if t_cur["status"] == "paused":
+                        break
+                    time.sleep(0.02)
+                t_after = backend.get_status()["tasks"][0]
+                self.assertEqual(t_after["status"], "paused")
+                self.assertFalse(t_after["serverConfirmedCompleted"])
+                self.assertIn("不存在或已被改名", t_after["lastRunText"])
+                # Old directory MUST NOT be recreated as an empty folder, and gateway MUST NOT run!
+                self.assertFalse(photos_dir.exists())
+                self.assertEqual(len(gw.calls), 1)
+            finally:
+                backend.close()
 
 
 if __name__ == "__main__":

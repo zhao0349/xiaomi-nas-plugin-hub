@@ -690,7 +690,10 @@ class WebdavBackend:
         if schedule not in SCHEDULE_LABELS:
             raise SecurityBoundaryError("INVALID_SCHEDULE", "调度周期无效", int(HTTPStatus.BAD_REQUEST))
 
-        norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
+        if direction == "upload":
+            norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
+        else:
+            norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
         norm_remote_path = normalize_remote_dav_path(remote_path)
 
         with self._lock:
@@ -757,7 +760,10 @@ class WebdavBackend:
             return None
         try:
             dav_url = validate_remote_webdav_url(conn["url"], resolve_dns=True)
-            _, host_nas_dir = self.sandbox.ensure_host_dir(task["nasPath"])
+            if str(task.get("direction")) == "upload":
+                _, host_nas_dir = self.sandbox.require_existing_host_dir(task["nasPath"])
+            else:
+                _, host_nas_dir = self.sandbox.ensure_host_dir(task["nasPath"])
         except SecurityBoundaryError as exc:
             if scheduled:
                 interval = SCHEDULE_INTERVAL_SEC.get(str(task.get("schedule") or ""))
@@ -765,6 +771,10 @@ class WebdavBackend:
                     task["nextRunAt"] = int(self.wall_clock()) + interval
                 if exc.code == "DATA_POOL_NOT_READY":
                     task["status"] = "queued"
+                    task["serverConfirmedCompleted"] = False
+                    task["lastRunText"] = exc.message
+                elif exc.code in ("SOURCE_DIR_MISSING", "SOURCE_DIR_UNREADABLE"):
+                    task["status"] = "failed"
                     task["serverConfirmedCompleted"] = False
                     task["lastRunText"] = exc.message
                 else:

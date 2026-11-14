@@ -3927,7 +3927,10 @@ class CloudSyncBackend:
                 "调度周期不在允许列表中",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
+        if direction == "upload":
+            norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
+        else:
+            norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
         norm_cloud_path = normalize_cloud_remote_path(cloud_path)
 
         with self._lock:
@@ -4270,7 +4273,10 @@ class CloudSyncBackend:
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
 
         try:
-            _, host_nas_dir = self.sandbox.ensure_host_dir(nas_path)
+            if direction == "upload":
+                _, host_nas_dir = self.sandbox.require_existing_host_dir(nas_path)
+            else:
+                _, host_nas_dir = self.sandbox.ensure_host_dir(nas_path)
         except SecurityBoundaryError as exc:
             with self._lock:
                 if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
