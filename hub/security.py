@@ -350,17 +350,19 @@ class DataPoolSandbox:
         self._mkdir_segments_below_pool(resolved)
         return logical, resolved
 
-    def ensure_owner_private_dir(self, hidden_dir_name: str, mode: int = 0o700) -> Path:
-        if (
-            not hidden_dir_name.startswith(".")
-            or hidden_dir_name in (".", "..")
-            or "/" in hidden_dir_name
-            or "\\" in hidden_dir_name
-        ):
-            raise ValueError(f"Invalid hidden pool directory name: {hidden_dir_name!r}")
+    def pool_staging_dir(self, namespace: str) -> Path:
+        cleaned_ns = namespace.strip()
+        if not cleaned_ns or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cleaned_ns):
+            raise ValueError(f"Invalid pool staging namespace: {namespace!r}")
+        return (self.pool_mount / ".xiaomi-plugin-hub-staging" / self.owner_id / cleaned_ns).resolve()
+
+    def ensure_pool_staging_dir(self, namespace: str, mode: int = 0o700) -> Path:
+        target = self.pool_staging_dir(namespace)
         self.ensure_pool_ready()
-        self._mkdir_segments_below_pool(self.owner_root)
-        return ensure_private_dir(self.owner_root / hidden_dir_name, mode=mode)
+        target = self.pool_staging_dir(namespace)
+        staging_top = ensure_private_dir(self.pool_mount / ".xiaomi-plugin-hub-staging", mode=mode)
+        staging_owner = ensure_private_dir(staging_top / self.owner_id, mode=mode)
+        return ensure_private_dir(staging_owner / target.name, mode=mode)
 
     def normalize_logical_and_host_path(self, raw_path: str) -> tuple[str, Path]:
         """Validate a frontend NAS path and return `(canonical_logical_path, resolved_host_path)`."""

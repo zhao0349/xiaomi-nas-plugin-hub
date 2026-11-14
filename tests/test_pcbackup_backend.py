@@ -681,9 +681,14 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertFalse(sf.endswith(".part"), f"Unexpected .part in state_dir: {sf}")
                 self.assertNotIn(b"important-work-payload-", (state_dir / sf).read_bytes())
 
-            # Meanwhile `.part` file DOES exist inside `<real_pool>/u10001/.pcbackup-staging/<sid>`!
-            pool_staging_files = list((real_pool / "u10001" / ".pcbackup-staging" / sid).glob("*.part"))
+            # Meanwhile `.part` file lives in `<real_pool>/.xiaomi-plugin-hub-staging/u10001/pcbackup/<sid>`,
+            # completely outside `<real_pool>/u10001/data` so CloudSync enumerating owner data sees zero `.part` files!
+            from hub.services.cloudsync_service import _collect_local_regular_files
+
+            staging_session_dir = real_pool / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup" / sid
+            pool_staging_files = list(staging_session_dir.glob("*.part"))
             self.assertEqual(len(pool_staging_files), 1)
+            self.assertEqual(_collect_local_regular_files(real_pool / "u10001" / "data"), [])
 
             b_boot.upload_chunk(
                 job_id=job_id,
@@ -694,7 +699,7 @@ class PcBackupBackendTest(unittest.TestCase):
             )
             cm = b_boot.commit_incremental_sync(job_id=job_id, session_id=sid)
             self.assertTrue(cm["job"]["serverConfirmedCompleted"])
-            self.assertFalse((real_pool / "u10001" / ".pcbackup-staging" / sid).exists())
+            self.assertFalse(staging_session_dir.exists())
             self.assertEqual(
                 (real_pool / "u10001" / "data" / "OfficeBackup" / "report.bin").read_bytes(),
                 payload,

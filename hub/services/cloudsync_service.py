@@ -710,6 +710,15 @@ class CloudProviderGateway(Protocol):
         """Execute a real resumable upload or download batch with 64 KiB streaming buffers."""
 
 
+INTERNAL_STAGING_DIR_NAMES = frozenset(
+    {
+        ".xiaomi-plugin-hub-staging",
+        ".pcbackup-staging",
+        ".webdav-history",
+    }
+)
+
+
 def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, int]]:
     save_root = host_nas_dir.resolve()
     if not save_root.exists():
@@ -723,7 +732,11 @@ def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, in
     def _walk(cur_dir: Path, rel_prefix: str) -> None:
         for child in sorted(cur_dir.iterdir(), key=lambda p: p.name):
             name = child.name
-            if name.startswith(".") and (name.endswith(".part") or name.endswith(".tmp")):
+            if name in INTERNAL_STAGING_DIR_NAMES:
+                continue
+            if (name.startswith(".") and (name.endswith(".part") or name.endswith(".tmp"))) or name.endswith(
+                (".!qB", ".aria2")
+            ):
                 continue
             lst = os.lstat(child)
             if stat.S_ISLNK(lst.st_mode):

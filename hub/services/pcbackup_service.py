@@ -122,7 +122,7 @@ class PcBackupBackend:
         self._state = self._load_state()
 
     def _pool_staging_root(self) -> Path:
-        return self.sandbox.ensure_owner_private_dir(".pcbackup-staging", mode=0o700)
+        return self.sandbox.ensure_pool_staging_dir("pcbackup", mode=0o700)
 
     def _session_staging_dir(self, session_id: str) -> Path:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
@@ -350,7 +350,7 @@ class PcBackupBackend:
     def _remove_session_artifacts_locked(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
         if SAFE_STATE_ID_RE.fullmatch(session_id) and self.sandbox.is_pool_ready():
-            pool_staging = (self.sandbox.owner_root / ".pcbackup-staging").resolve()
+            pool_staging = self.sandbox.pool_staging_dir("pcbackup")
             staging_dir = pool_staging / session_id
             if staging_dir.is_dir() and not staging_dir.is_symlink():
                 for child in staging_dir.iterdir():

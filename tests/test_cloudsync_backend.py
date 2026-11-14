@@ -88,6 +88,8 @@ class CloudSyncBackendTest(unittest.TestCase):
     def test_app_id_verify_before_save_and_failure_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             gw = StubCloudGateway()
             fail_pause = False
 
@@ -98,7 +100,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             backend = CloudSyncBackend(
                 provider_id="115sync",
                 state_dir=root / "state",
-                pool_mount=root / "nas" / "pool0",
+                pool_mount=pool_mount,
                 owner_id="u10001",
                 gateway=gw,
                 checkpoint_saver_hook=pause_hook,
