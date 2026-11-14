@@ -1060,5 +1060,7 @@
   };
   }
 
+  globalThis.XiaomiNasPluginUI = globalThis.XiaomiNasPluginUI || {};
+  globalThis.XiaomiNasPluginUI.devicemanager = { mount: mount };
   globalThis.DeviceManagerUI = { mount: mount };
 })();

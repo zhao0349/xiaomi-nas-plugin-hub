@@ -1574,11 +1574,13 @@ export function mountHyperGlassDeviceManager(
 
 export function registerGlobalDeviceManagerMount(): void {
   if (typeof globalThis !== 'undefined') {
-    (
-      globalThis as unknown as {
-        __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
-      }
-    ).__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
+    const g = globalThis as unknown as {
+      __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
+      XiaomiNasPluginUI?: Record<string, { mount: typeof mountHyperGlassDeviceManager }>;
+    };
+    g.__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
+    g.XiaomiNasPluginUI = g.XiaomiNasPluginUI ?? {};
+    g.XiaomiNasPluginUI.devicemanager = { mount: mountHyperGlassDeviceManager };
   }
 }
 

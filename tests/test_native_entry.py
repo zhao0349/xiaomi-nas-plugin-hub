@@ -72,7 +72,9 @@ class NativeEntryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
             state_dir = Path(tmp)
             (state_dir / 'devicemanager.json').write_text(json.dumps({
-                'managed': True, 'userId': 'u10001', 'manifest': {'id': 'devicemanager'},
+                'managed': True,
+                'userId': 'u10001',
+                'manifest': {'id': 'devicemanager', 'firstPartySocketBridge': True},
             }))
             response = connection.return_value.getresponse.return_value
             response.status = 200
@@ -122,7 +124,9 @@ class NativeEntryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
             state_dir = Path(tmp)
             (state_dir / 'devicemanager.json').write_text(json.dumps({
-                'managed': True, 'userId': 'u10001', 'manifest': {'id': 'devicemanager'},
+                'managed': True,
+                'userId': 'u10001',
+                'manifest': {'id': 'devicemanager', 'firstPartySocketBridge': True},
             }))
             for uri, expected in (
                 ('/plugin/10001/pluginhub?channel=stable', '/plugin/10001/pluginhub/?channel=stable'),
@@ -249,6 +253,60 @@ class NativeEntryTest(unittest.TestCase):
             )
             self.assertNotIn('fw-secret', forwarded_uri)
             self.assertNotIn('luci-secret', forwarded_uri)
+
+    def test_build_catalog_rejects_non_boolean_first_party_socket_bridge_in_spec(self):
+        from scripts.build_catalog import build_plugin_bundle
+        from hub.signing import ensure_signing_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adapter_dir = root / 'bad-adapter'
+            ui_dir = adapter_dir / 'ui'
+            rt_dir = adapter_dir / 'runtime'
+            assets_dir = adapter_dir / 'assets'
+            ui_dir.mkdir(parents=True)
+            rt_dir.mkdir(parents=True)
+            assets_dir.mkdir(parents=True)
+            (ui_dir / 'index.html').write_text('<html></html>', encoding='utf-8')
+            (rt_dir / 'server.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (assets_dir / 'icon.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            (adapter_dir / 'xiaomi-bad.service').write_text('[Unit]\n', encoding='utf-8')
+            (adapter_dir / 'xiaomi-bad.conf').write_text('# nginx\n', encoding='utf-8')
+            spec = {
+                'id': 'devicemanager',
+                'name': 'Bad Flag Spec',
+                'version': '1.0.0',
+                'category': 'monitoring',
+                'summary': 'test',
+                'upstreamSource': 'local',
+                'upstreamSubdir': 'bad-adapter',
+                'pluginId': 11001,
+                'port': 18080,
+                'releaseRoot': '/data/plugin/xiaomi-device-manager',
+                'uiKey': 'devicemanager',
+                'iconSource': 'assets/icon.png',
+                'iconName': 'xiaomi-device-manager.icon',
+                'runtime': {'runtime/server.py': 'server.py'},
+                'ui': 'ui',
+                'serviceTemplate': 'xiaomi-bad.service',
+                'service': 'xiaomi-bad.service',
+                'nginxTemplate': 'xiaomi-bad.conf',
+                'nginx': 'xiaomi-bad.conf',
+                'healthPath': '/healthz',
+                'firstPartySocketBridge': 'false',
+                'registry': {'frontend': {'url': []}, 'info': {}},
+            }
+            (adapter_dir / 'spec.json').write_text(json.dumps(spec), encoding='utf-8')
+            key_file = root / 'signing.pem'
+            ensure_signing_key(key_file, root / 'pub.pem', create=True)
+            with self.assertRaisesRegex(RuntimeError, 'must be a JSON boolean'):
+                build_plugin_bundle(
+                    adapter_dir=adapter_dir,
+                    upstream_root=root,
+                    catalog_dir=root / 'cat',
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                )
 
 
 if __name__ == '__main__':

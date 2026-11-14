@@ -670,7 +670,43 @@ async function verifyContainedOpening() {
   assert.match(remountRoot3.querySelector('#upsPolicyState').textContent, /已关闭/);
   stopRemount3();
 
-  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, timer.active=false, partial UCI, and segmented chart checks passed');
+  // Verify standalone HTML plugin (e.g. pcbackup without dm-shell or plugin-base-path meta)
+  // opens cleanly inside #managedPluginView without invoking DeviceManagerUI and returns to market
+  let dmMountInvokedOnStandalone = false;
+  const origDmUi = hubContext.DeviceManagerUI;
+  hubContext.DeviceManagerUI = { mount() { dmMountInvokedOnStandalone = true; return () => {}; } };
+  hubContext.DOMParser = class {
+    parseFromString() {
+      return { querySelector() { return null; } };
+    }
+  };
+  await hubContext.openManagedPlugin({
+    id: 'pcbackup',
+    name: 'PC 备份',
+    installedVersion: '1.6.4-hub.1',
+    entryUrl: '/plugin/10001/pcbackup/index.html#/',
+  });
+  assert.equal(dmMountInvokedOnStandalone, false, 'Standalone plugin must NOT invoke DeviceManagerUI');
+  assert.equal(market.hidden, true);
+  assert.equal(container.hidden, false);
+  assert.equal(shadow.children.length, 2, 'Standalone plugin mounts scoped style + wrapper via appendChild');
+  assert.equal(shadow.children[0].attributes.ignore, 'true');
+  const hostWrapper = shadow.children[1];
+  const headerBar = hostWrapper.children[0];
+  const frameEl = hostWrapper.children[1];
+  assert.equal(frameEl.tagName, 'IFRAME');
+  assert.equal(frameEl.src, '/plugin/10001/pcbackup/index.html#/');
+  const standaloneReturnBtn = headerBar.children[0];
+  assert.equal(standaloneReturnBtn.id, 'returnToMarket');
+  assert.equal(standaloneReturnBtn.textContent, '返回插件市场');
+  standaloneReturnBtn.events.click({ preventDefault() {} });
+  assert.equal(frameEl.src, 'about:blank');
+  assert.equal(market.hidden, false);
+  assert.equal(container.hidden, true);
+  assert.equal(shadow.children.length, 0);
+  hubContext.DeviceManagerUI = origDmUi;
+
+  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });

@@ -833,3 +833,16 @@ test('each first-party plugin workbench is strictly independent with only return
   }
 });
 
+test('Hub store entrypoints (main.tsx and App.tsx) do not bundle or contain any individual plugin UI', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const mainSrc = fs.readFileSync(path.resolve(currentDir, '../main.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(currentDir, '../App.tsx'), 'utf8');
+  for (const src of [mainSrc, appSrc]) {
+    assert.ok(!src.includes('DeviceManagerApp'), 'Hub store must not bundle DeviceManagerApp');
+    assert.ok(!src.includes('M5cWorkbenchHost'), 'Hub store must not bundle M5cWorkbenchHost');
+    assert.ok(!src.includes('DockerWorkbench'), 'Hub store must not bundle DockerWorkbench');
+    assert.ok(!src.includes('PcBackupWorkbench'), 'Hub store must not bundle PcBackupWorkbench');
+    assert.ok(!src.includes('CloudSyncWorkbench'), 'Hub store must not bundle CloudSyncWorkbench');
+  }
+});
+

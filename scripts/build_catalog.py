@@ -131,7 +131,11 @@ def build_plugin_bundle(
         if spec.get("requirements"):
             manifest["requirements"] = spec["requirements"]
         if "firstPartySocketBridge" in spec:
-            manifest["firstPartySocketBridge"] = bool(spec["firstPartySocketBridge"])
+            if type(spec["firstPartySocketBridge"]) is not bool:
+                raise RuntimeError(
+                    f"spec.json firstPartySocketBridge for {spec['id']!r} must be a JSON boolean"
+                )
+            manifest["firstPartySocketBridge"] = spec["firstPartySocketBridge"]
         validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -172,6 +176,11 @@ def build_plugin_bundle(
             "sortid": frontend.get("sortid", spec["pluginId"]),
             "urls": frontend.get("url", []),
         },
+        **(
+            {"firstPartySocketBridge": manifest["firstPartySocketBridge"]}
+            if "firstPartySocketBridge" in manifest
+            else {}
+        ),
     }
 
 

@@ -21,11 +21,6 @@ import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard } from './components/PluginCard';
-import { registerGlobalDeviceManagerMount } from './DeviceManagerApp';
-import { isM5cPluginId, resolvePluginOpenRoute, type ManagedM5cPluginId } from './lib/m5cWorkbenches';
-import { M5cWorkbenchHost } from './workbenches/M5cWorkbenchHost';
-
-registerGlobalDeviceManagerMount();
 
 interface UninstallModalPayload {
   pkg: CatalogPackage;
@@ -112,13 +107,6 @@ const HubStoreScreen: React.FC = () => {
   const [modalState, setModalState] = useState<ModalStackState<UninstallModalPayload>>(
     () => createModalStackState<UninstallModalPayload>(),
   );
-  const [activeM5cPlugin, setActiveM5cPlugin] = useState<ManagedM5cPluginId | null>(() => {
-    if (typeof window === 'undefined') {
-      return null;
-    }
-    const param = new URLSearchParams(window.location.search).get('workbench');
-    return isM5cPluginId(param) ? param : null;
-  });
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -393,24 +381,18 @@ const HubStoreScreen: React.FC = () => {
 
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
-      const route = resolvePluginOpenRoute({
-        pluginId: pkg.id,
-        entryUrl: pkg.entryUrl,
-        isPreview,
-        hasHostBridge: typeof window !== 'undefined' && typeof window.openManagedPlugin === 'function',
-        search: typeof window !== 'undefined' ? window.location.search : '',
-      });
-      if (route.target === 'm5c_workbench') {
-        setActiveM5cPlugin(route.pluginId);
+      if (!pkg.entryUrl || !pkg.entryUrl.trim()) {
         return;
       }
-      if (route.target === 'host_bridge' && typeof window.openManagedPlugin === 'function') {
+      if (isPreview) {
+        showToast('预览模式请部署至 NAS 后安装并打开对应独立插件');
+        return;
+      }
+      if (typeof window !== 'undefined' && typeof window.openManagedPlugin === 'function') {
         await window.openManagedPlugin(pkg);
         return;
       }
-      if (route.target === 'toast_fallback') {
-        showToast(`正在打开 ${pkg.name}`);
-      }
+      showToast(`正在打开 ${pkg.name}`);
     },
     [isPreview, showToast],
   );
@@ -458,16 +440,6 @@ const HubStoreScreen: React.FC = () => {
   const isModalBusy = Boolean(
     topModalEntry?.payload?.pkg && busyByPluginId[topModalEntry.payload.pkg.id],
   );
-
-  if (activeM5cPlugin) {
-    return (
-      <M5cWorkbenchHost
-        activePluginId={activeM5cPlugin}
-        isHubPreview={isPreview}
-        onReturnToMarket={() => setActiveM5cPlugin(null)}
-      />
-    );
-  }
 
   return (
     <div className="hg-app-shell">

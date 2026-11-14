@@ -12,43 +12,162 @@ let catalogState = { categories: [], packages: [], officialApps: [] };
 let activeCategory = 'all';
 let isPreview = false;
 let closeManagedView = null;
-let deviceManagerUiVersion = null;
+const loadedPluginScriptVersions = new Map();
+
+function inferPluginId(pkg, basePath, pluginUrl) {
+  if (pkg && typeof pkg.id === 'string' && pkg.id.trim()) return pkg.id.trim();
+  if (pkg && typeof pkg.uiKey === 'string' && pkg.uiKey.trim()) return pkg.uiKey.trim();
+  const source = (basePath || pluginUrl || '').split('?')[0].replace(/\/index\.html$/i, '');
+  const parts = source.split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : '';
+}
+
+function resolvePluginUiAdapter(pluginId) {
+  const registry = globalThis.XiaomiNasPluginUI;
+  if (registry && pluginId && registry[pluginId] && typeof registry[pluginId].mount === 'function') {
+    return registry[pluginId];
+  }
+  if ((!pluginId || pluginId === 'devicemanager') && globalThis.DeviceManagerUI && typeof globalThis.DeviceManagerUI.mount === 'function') {
+    return globalThis.DeviceManagerUI;
+  }
+  return null;
+}
+
+function loadExternalScript(src, isModule, errorLabel) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    if (isModule) script.type = 'module';
+    script.src = src;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error(errorLabel));
+    document.body.append(script);
+  });
+}
+
+function mountStandalonePluginFrame(root, container, market, pkg) {
+  const styleEl = document.createElement('style');
+  styleEl.setAttribute('ignore', 'true');
+  styleEl.textContent = [
+    ':host { display: block; width: 100%; min-height: 100vh; }',
+    '.managed-plugin-host { display: flex; flex-direction: column; width: 100%; min-height: 100vh; background: #f2f5f9; color: #0f172a; font-family: system-ui, -apple-system, sans-serif; }',
+    '.managed-plugin-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.12); background: rgba(255, 255, 255, 0.88); }',
+    '.managed-plugin-return { padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(15, 23, 42, 0.16); background: #ffffff; color: #0f172a; font-size: 13px; font-weight: 500; cursor: pointer; }',
+    '.managed-plugin-title { font-size: 14px; font-weight: 600; }',
+    '.managed-plugin-frame { flex: 1 1 auto; width: 100%; min-height: calc(100vh - 52px); border: 0; background: #ffffff; }',
+  ].join('\n');
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'managed-plugin-host';
+
+  const bar = document.createElement('header');
+  bar.className = 'managed-plugin-bar';
+
+  const returnBtn = document.createElement('button');
+  returnBtn.id = 'returnToMarket';
+  returnBtn.type = 'button';
+  returnBtn.className = 'managed-plugin-return';
+  returnBtn.textContent = '返回插件市场';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'managed-plugin-title';
+  titleEl.textContent = (pkg && (pkg.name || pkg.id)) || '已安装插件';
+
+  bar.append(returnBtn, titleEl);
+
+  const frame = document.createElement('iframe');
+  frame.className = 'managed-plugin-frame';
+  frame.setAttribute('title', titleEl.textContent);
+  frame.src = pkg.entryUrl;
+
+  wrapper.append(bar, frame);
+  root.appendChild(styleEl);
+  root.appendChild(wrapper);
+
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    frame.src = 'about:blank';
+    root.replaceChildren();
+    container.hidden = true;
+    market.hidden = false;
+    closeManagedView = null;
+  };
+  returnBtn.addEventListener('click', event => {
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    stop();
+  });
+  return stop;
+}
 
 async function openManagedPlugin(pkg) {
+  if (!pkg || !pkg.entryUrl) return;
   const pluginUrl = pkg.entryUrl.split('#')[0];
   try {
     const response = await fetch(pluginUrl, { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error('无法打开插件');
     const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-    const basePath = page.querySelector('meta[name="plugin-base-path"]').content;
-    const session = page.querySelector('meta[name="session-token"]').content;
-    const csrf = page.querySelector('meta[name="csrf-token"]').content;
-    const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location.href;
-    const assetVersion = encodeURIComponent(pkg.installedVersion);
-    if (!globalThis.DeviceManagerUI || deviceManagerUiVersion !== pkg.installedVersion) {
-      await new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = new URL(basePath + '/app.js?v=' + assetVersion, assetBase).href;
-        script.onload = resolve;
-        script.onerror = () => reject(new Error('无法加载设备管家界面'));
-        document.body.append(script);
-      });
-      deviceManagerUiVersion = pkg.installedVersion;
-    }
+    const basePathMeta = page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '';
+    const session = page.querySelector('meta[name="session-token"]')?.content || '';
+    const csrf = page.querySelector('meta[name="csrf-token"]')?.content || '';
+    const shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '.dm-shell';
+    const hasInlineBase = Boolean(basePathMeta && basePathMeta !== '__COMMUNITY_BASE_PATH__');
+    const inlineShell = hasInlineBase ? page.querySelector(shellSelector) : null;
+
     const container = document.getElementById('managedPluginView');
     const root = container.shadowRoot || container.attachShadow({ mode: 'open' });
+    const market = document.getElementById('marketView');
     closeManagedView?.();
     closeManagedView = null;
     root.replaceChildren();
+
+    if (!inlineShell) {
+      const stopFrame = mountStandalonePluginFrame(root, container, market, pkg);
+      market.hidden = true;
+      container.hidden = false;
+      closeManagedView = stopFrame;
+      return;
+    }
+
+    const pluginId = inferPluginId(pkg, basePathMeta, pluginUrl);
+    const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location.href;
+    const versionKey = String(pkg.installedVersion || 'latest');
+    const assetVersion = encodeURIComponent(versionKey);
+    const cacheKey = `${pluginId || basePathMeta}@${versionKey}`;
+
+    if (typeof page.querySelectorAll === 'function' && loadedPluginScriptVersions.get(`mod:${cacheKey}`) !== versionKey) {
+      const moduleScripts = Array.from(page.querySelectorAll('script[type="module"][src]'));
+      for (const modEl of moduleScripts) {
+        const rawSrc = (modEl.getAttribute('src') || '').replace(/^\.\//, '').replace(/^\//, '');
+        if (rawSrc) {
+          const modUrl = new URL(`${basePathMeta}/${rawSrc}?v=${assetVersion}`, assetBase).href;
+          await loadExternalScript(modUrl, true, '无法加载插件前端模块');
+        }
+      }
+      loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
+    }
+
+    let uiAdapter = resolvePluginUiAdapter(pluginId);
+    if (!uiAdapter || loadedPluginScriptVersions.get(cacheKey) !== versionKey) {
+      const scriptUrl = new URL(`${basePathMeta}/app.js?v=${assetVersion}`, assetBase).href;
+      await loadExternalScript(scriptUrl, false, '无法加载插件界面');
+      loadedPluginScriptVersions.set(cacheKey, versionKey);
+      uiAdapter = resolvePluginUiAdapter(pluginId);
+    }
+    if (!uiAdapter) {
+      throw new Error('插件界面入口未注册');
+    }
+
     const styles = document.createElement('link');
     styles.rel = 'stylesheet';
     styles.setAttribute('ignore', 'true');
-    styles.href = new URL(basePath + '/styles.css?v=' + assetVersion, assetBase).href;
+    styles.href = new URL(`${basePathMeta}/styles.css?v=${assetVersion}`, assetBase).href;
     root.appendChild(styles);
-    root.appendChild(document.importNode(page.querySelector('.dm-shell'), true));
-    const market = document.getElementById('marketView');
-    const stop = globalThis.DeviceManagerUI.mount(root, {
-      basePath, session, csrf,
+    root.appendChild(document.importNode(inlineShell, true));
+    const stop = uiAdapter.mount(root, {
+      basePath: basePathMeta,
+      session,
+      csrf,
       onReturn: () => {
         stop();
         root.replaceChildren();
