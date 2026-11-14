@@ -462,6 +462,90 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_webdav_periodic_scheduler_executes_due_tasks_without_manual_run_now(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            now_sec = [1_795_000_000.0]
+            copy_invocations: list[tuple[list[str], str]] = []
+            ran_event = threading.Event()
+
+            def fake_rclone_runner(
+                _bin: str,
+                args: list[str],
+                *,
+                dav_url: str,
+                username: str,
+                password: str,
+                timeout_sec: float = 60.0,
+            ) -> tuple[int, str, str]:
+                if args[0] == "copy":
+                    copy_invocations.append((args, dav_url))
+                    ran_event.set()
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-sched-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone_runner,
+                wall_clock=lambda: now_sec[0],
+                auto_start_scheduler=True,
+                scheduler_poll_sec=0.05,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="定时归档远端",
+                    url="https://dav.archive-node.example/files",
+                    username="archiver",
+                    password="sched-secret-password",
+                )
+                sched_task = backend.create_task(
+                    name="每小时自动归档",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/MiShare/Documents",
+                    remote_path="/Hourly",
+                    schedule="1h",
+                )
+                self.assertEqual(sched_task["nextRunAt"], 1_795_003_600)
+                manual_task = backend.create_task(
+                    name="仅手动同步",
+                    direction="download",
+                    connection_id=conn["id"],
+                    nas_path="/MiShare/Downloads",
+                    remote_path="/Manual",
+                    schedule="manual",
+                )
+                self.assertIsNone(manual_task["nextRunAt"])
+
+                # Before interval elapses, background scheduler does not run copy
+                time.sleep(0.12)
+                self.assertEqual(len(copy_invocations), 0)
+
+                # Advance wall clock by 1h; background scheduler loop automatically runs `sched_task` without `run_now`!
+                now_sec[0] += 3601.0
+                self.assertTrue(ran_event.wait(timeout=3.0))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    st = backend.get_status()
+                    t_map = {t["id"]: t for t in st["tasks"]}
+                    if t_map[sched_task["id"]]["status"] == "completed":
+                        break
+                    time.sleep(0.03)
+                st_after = backend.get_status()
+                tasks_by_id = {t["id"]: t for t in st_after["tasks"]}
+                self.assertEqual(tasks_by_id[sched_task["id"]]["status"], "completed")
+                self.assertTrue(tasks_by_id[sched_task["id"]]["serverConfirmedCompleted"])
+                self.assertEqual(tasks_by_id[sched_task["id"]]["nextRunAt"], 1_795_003_601 + 3600)
+                # Manual task stays queued untouched
+                self.assertEqual(tasks_by_id[manual_task["id"]]["status"], "queued")
+                self.assertEqual(len(copy_invocations), 1)
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
