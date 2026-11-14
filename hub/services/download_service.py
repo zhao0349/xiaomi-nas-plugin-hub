@@ -1046,6 +1046,8 @@ class DownloadBackend:
         require_pool_ready: bool = True,
         require_pool_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
+        start_reconciler: bool = False,
+        reconcile_poll_sec: float = 2.0,
     ) -> None:
         if provider_id not in VALID_DOWNLOAD_PROVIDERS:
             raise ValueError(f"Unsupported download provider: {provider_id!r}")
@@ -1063,7 +1065,46 @@ class DownloadBackend:
         self.driver: DownloadEngineDriver = driver or build_default_download_driver(provider_id)
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._wake_reconciler = threading.Event()
+        self._reconcile_poll_sec = max(0.02, float(reconcile_poll_sec))
         self._state = self._load_state()
+        self._reconciler_thread: threading.Thread | None = None
+        if start_reconciler:
+            if self._state.get("cancelledPending"):
+                self._wake_reconciler.set()
+            self._reconciler_thread = threading.Thread(
+                target=self._reconciler_loop,
+                name=f"{provider_id}-pending-reaper",
+                daemon=True,
+            )
+            self._reconciler_thread.start()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self._wake_reconciler.set()
+        if self._reconciler_thread is not None and self._reconciler_thread.is_alive():
+            self._reconciler_thread.join(timeout=2.0)
+
+    def _reconciler_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_reconciler.wait()
+            if self._stop_event.is_set():
+                return
+            has_pending = False
+            with self._lock:
+                dirty_active = self._resolve_active_pending_tasks_locked()
+                dirty_cancel = self._reconcile_cancelled_pending_locked()
+                if dirty_active or dirty_cancel:
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        pass
+                has_pending = bool(self._state.get("cancelledPending"))
+                if not has_pending:
+                    self._wake_reconciler.clear()
+            if has_pending:
+                self._stop_event.wait(self._reconcile_poll_sec)
 
     def _task_snapshot_file(self, task_id: str) -> Path:
         if not SAFE_TASK_ID_RE.fullmatch(task_id):
@@ -1230,6 +1271,40 @@ class DownloadBackend:
         task["etaText"] = "已完成落盘完整性校验"
         task["peersText"] = "已完成 · 落盘校验一致"
 
+    def _resolve_active_pending_tasks_locked(self) -> bool:
+        resolver = getattr(self.driver, "resolve_pending_gid", None)
+        if not callable(resolver):
+            return False
+        seen_resolved_gids: set[str] = {
+            str(t.get("engineGid") or "")
+            for t in self._state["tasks"]
+            if str(t.get("engineGid") or "") and not str(t.get("engineGid") or "").startswith(PENDING_TAG_PREFIX)
+        }
+        deduped_tasks: list[dict[str, Any]] = []
+        dirty = False
+        for task in self._state["tasks"]:
+            if task.get("serverConfirmedCompleted"):
+                deduped_tasks.append(task)
+                continue
+            gid = str(task.get("engineGid") or "")
+            if gid.startswith(PENDING_TAG_PREFIX):
+                try:
+                    resolved_gid = str(resolver(gid) or "")
+                except Exception:
+                    resolved_gid = gid
+                if resolved_gid and resolved_gid != gid:
+                    if resolved_gid in seen_resolved_gids:
+                        self._delete_task_snapshot_locked(str(task.get("id") or ""))
+                        dirty = True
+                        continue
+                    task["engineGid"] = resolved_gid
+                    seen_resolved_gids.add(resolved_gid)
+                    dirty = True
+            deduped_tasks.append(task)
+        if dirty:
+            self._state["tasks"] = deduped_tasks
+        return dirty
+
     def _reconcile_cancelled_pending_locked(self) -> bool:
         pending_list = list(self._state.get("cancelledPending") or [])
         if not pending_list:
@@ -1245,16 +1320,16 @@ class DownloadBackend:
             pending_gid = str(item.get("pendingGid") or "")
             item_id = str(item.get("id") or "")
             cancelled_at = int(item.get("cancelledAt") or 0)
-            if cancelled_at > 0 and now_ts - cancelled_at > 86400:
-                self._delete_task_snapshot_locked(item_id)
-                dirty = True
-                continue
             try:
                 resolved_gid = str(resolver(pending_gid) or "")
             except Exception:
                 remaining.append(item)
                 continue
             if not resolved_gid or resolved_gid.startswith(PENDING_TAG_PREFIX):
+                if cancelled_at > 0 and now_ts - cancelled_at > 86400:
+                    self._delete_task_snapshot_locked(item_id)
+                    dirty = True
+                    continue
                 remaining.append(item)
                 continue
             if resolved_gid not in active_gids:
@@ -1280,41 +1355,15 @@ class DownloadBackend:
         return dirty
 
     def _reconcile_live_tasks_locked(self) -> None:
-        dirty = self._reconcile_cancelled_pending_locked()
-        seen_resolved_gids: set[str] = {
-            str(t.get("engineGid") or "")
-            for t in self._state["tasks"]
-            if str(t.get("engineGid") or "") and not str(t.get("engineGid") or "").startswith(PENDING_TAG_PREFIX)
-        }
-        deduped_tasks: list[dict[str, Any]] = []
+        dirty = self._resolve_active_pending_tasks_locked()
+        if self._reconcile_cancelled_pending_locked():
+            dirty = True
         for task in self._state["tasks"]:
             if task.get("serverConfirmedCompleted"):
-                deduped_tasks.append(task)
                 continue
             gid = str(task.get("engineGid") or "")
-            if not gid:
-                deduped_tasks.append(task)
+            if not gid or gid.startswith(PENDING_TAG_PREFIX):
                 continue
-            if gid.startswith(PENDING_TAG_PREFIX):
-                resolver = getattr(self.driver, "resolve_pending_gid", None)
-                if callable(resolver):
-                    try:
-                        resolved_gid = str(resolver(gid) or "")
-                    except Exception:
-                        resolved_gid = gid
-                    if resolved_gid and resolved_gid != gid:
-                        if resolved_gid in seen_resolved_gids:
-                            self._delete_task_snapshot_locked(str(task.get("id") or ""))
-                            dirty = True
-                            continue
-                        gid = resolved_gid
-                        task["engineGid"] = gid
-                        seen_resolved_gids.add(gid)
-                        dirty = True
-                if gid.startswith(PENDING_TAG_PREFIX):
-                    deduped_tasks.append(task)
-                    continue
-            deduped_tasks.append(task)
             try:
                 engine_state = self.driver.query_task_completion(gid)
             except Exception:
@@ -1378,9 +1427,6 @@ class DownloadBackend:
                     task["etaText"] = f"下载进行中 ({pct}%)"
             dirty = True
 
-        if len(deduped_tasks) != len(self._state["tasks"]):
-            self._state["tasks"] = deduped_tasks
-            dirty = True
         if dirty:
             self._persist_locked()
 
@@ -1691,10 +1737,21 @@ class DownloadBackend:
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的下载任务操作", int(HTTPStatus.BAD_REQUEST))
 
         with self._lock:
-            if self._reconcile_cancelled_pending_locked():
+            had_task_before = any(t["id"] == task_id for t in self._state["tasks"])
+            dirty_active = self._resolve_active_pending_tasks_locked()
+            dirty_cancel = self._reconcile_cancelled_pending_locked()
+            if dirty_active or dirty_cancel:
                 self._persist_locked()
             task = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
             if task is None:
+                if had_task_before and action == "delete":
+                    return {"ok": True, "deletedTaskId": task_id}
+                if had_task_before:
+                    raise SecurityBoundaryError(
+                        "DUPLICATE_DOWNLOAD_TASK",
+                        "该下载任务已与队列中既有种子合并",
+                        int(HTTPStatus.CONFLICT),
+                    )
                 raise SecurityBoundaryError("TASK_NOT_FOUND", "下载任务不存在", int(HTTPStatus.NOT_FOUND))
             gid = str(task.get("engineGid") or "")
             if gid.startswith(PENDING_TAG_PREFIX):
@@ -1766,6 +1823,7 @@ class DownloadBackend:
                 self._state["cancelledPending"] = cancelled_list
                 self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
                 self._persist_locked()
+                self._wake_reconciler.set()
                 if not delete_with_files:
                     self._delete_task_snapshot_locked(task_id)
                 return {"ok": True, "deletedTaskId": task_id, "deferredEngineCancel": True}
@@ -1980,6 +2038,7 @@ def run_download_cli(
         driver=driver,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
+        start_reconciler=True,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
@@ -2011,6 +2070,7 @@ def run_download_cli(
         except KeyboardInterrupt:
             pass
         finally:
+            backend.close()
             unix_srv.server_close()
             health_srv.shutdown()
             health_srv.server_close()
@@ -2029,5 +2089,6 @@ def run_download_cli(
     except KeyboardInterrupt:
         pass
     finally:
+        backend.close()
         srv.server_close()
     return 0

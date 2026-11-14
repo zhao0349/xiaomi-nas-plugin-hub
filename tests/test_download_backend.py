@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -1261,6 +1262,59 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(preexisting.read_bytes(), b"preexisting-user-iso")
             self.assertEqual(b2._state["cancelledPending"], [])
             self.assertFalse((state_dir / "snapshots" / f"{created['id']}.json").exists())
+
+            # Case B: Two pending `.torrent` URLs later resolve to the SAME infohash; deleting the first pending task
+            # MUST NOT cancel the active second task sharing that infohash!
+            shared_hash = "eeee" * 10
+            t_dup_1 = b2.create_task(
+                source_uri="https://93.184.216.34/mirror-a.torrent",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            t_dup_2 = b2.create_task(
+                source_uri="https://93.184.216.34/mirror-b.torrent",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            p_gid_1, p_gid_2 = drv.pending_gids[-2], drv.pending_gids[-1]
+            b2.mutate_task(task_id=t_dup_1["id"], action="delete", delete_with_files=False)
+            drv.actions.clear()
+            drv.resolved_map[p_gid_1] = shared_hash
+            drv.resolved_map[p_gid_2] = shared_hash
+            st_shared = b2.get_status()
+            self.assertEqual([t["id"] for t in st_shared["tasks"]], [t_dup_2["id"]])
+            self.assertNotIn((shared_hash, "delete"), drv.actions)
+
+            # Case C: Advancing clock > 24h BEFORE first status poll MUST STILL cancel an ingested torrent,
+            # AND background reaper (`start_reconciler=True`) cancels delayed torrents with ZERO UI polling!
+            now_clock = [1_800_000_000.0]
+            b3 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-bg-reaper-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+                wall_clock=lambda: now_clock[0],
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                t_long = b3.create_task(
+                    source_uri="https://93.184.216.34/overnight.torrent",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                p_gid_long = drv.pending_gids[-1]
+                b3.mutate_task(task_id=t_long["id"], action="delete", delete_with_files=False)
+                now_clock[0] += 86405.0
+                overnight_hash = "ffff" * 10
+                drv.resolved_map[p_gid_long] = overnight_hash
+                # Wait for background reaper WITHOUT calling `get_status()`!
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if (overnight_hash, "delete") in drv.actions:
+                        break
+                    time.sleep(0.02)
+                self.assertIn((overnight_hash, "delete"), drv.actions)
+            finally:
+                b3.close()
 
     def test_duplicate_magnet_and_duplicate_engine_gid_rejected_without_dual_ownership(self) -> None:
         import base64
