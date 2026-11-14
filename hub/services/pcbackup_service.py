@@ -385,8 +385,24 @@ class PcBackupBackend:
                 )
             normalized_manifest[rel] = {"size": size, "sha256": sha256_hex}
 
+        for rel in normalized_manifest:
+            parts = PurePosixPath(rel).parts
+            for depth in range(1, len(parts)):
+                if "/".join(parts[:depth]) in normalized_manifest:
+                    raise SecurityBoundaryError(
+                        "INVALID_MANIFEST",
+                        "备份清单中同一相对路径不能同时声明为文件与目录",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+
         with self._lock:
             job = self._find_job_locked(job_id)
+            if job.get("status") == "paused":
+                raise SecurityBoundaryError(
+                    "JOB_PAUSED",
+                    "备份任务已暂停，请先恢复任务后再生成增量计划",
+                    int(HTTPStatus.CONFLICT),
+                )
             norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
             self._ensure_no_target_conflict_locked(norm_nas_target, exclude_job_id=job_id)
             session_id = f"sync-{secrets.token_hex(8)}"
@@ -485,6 +501,12 @@ class PcBackupBackend:
 
         with self._lock:
             job = self._find_job_locked(job_id)
+            if job.get("status") == "paused":
+                raise SecurityBoundaryError(
+                    "JOB_PAUSED",
+                    "备份任务已暂停，请先恢复任务后再继续上传分片",
+                    int(HTTPStatus.CONFLICT),
+                )
             if session_id in (job.get("supersededSessionIds") or []):
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
@@ -581,6 +603,87 @@ class PcBackupBackend:
             }
 
     @staticmethod
+    def _preflight_verify_no_symlinks(root_dir: Path, rel_posix: str) -> None:
+        parts = PurePosixPath(rel_posix).parts
+        curr = root_dir
+        for idx, seg in enumerate(parts):
+            curr = curr / seg
+            try:
+                lst = os.lstat(curr)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标路径不允许包含符号链接")
+            if idx < len(parts) - 1 and not stat.S_ISDIR(lst.st_mode):
+                return
+            if idx == len(parts) - 1 and stat.S_ISDIR(lst.st_mode):
+                for walk_root, dirnames, filenames in os.walk(curr, followlinks=False):
+                    wpath = Path(walk_root)
+                    for name in (*dirnames, *filenames):
+                        entry_st = os.lstat(wpath / name)
+                        if stat.S_ISLNK(entry_st.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
+
+    @staticmethod
+    def _locate_existing_regular_file_no_symlink(root_dir: Path, rel_posix: str) -> Path | None:
+        parts = PurePosixPath(rel_posix).parts
+        curr = root_dir
+        for seg in parts[:-1]:
+            curr = curr / seg
+            try:
+                lst = os.lstat(curr)
+            except OSError:
+                return None
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+            if not stat.S_ISDIR(lst.st_mode):
+                return None
+        leaf = curr / parts[-1]
+        try:
+            leaf_st = os.lstat(leaf)
+        except OSError:
+            return None
+        if stat.S_ISLNK(leaf_st.st_mode):
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝操作符号链接目标")
+        if stat.S_ISREG(leaf_st.st_mode):
+            return leaf
+        return None
+
+    @classmethod
+    def _tombstone_directory_for_file_transition(
+        cls,
+        root_dir: Path,
+        rel_posix: str,
+        generation: int,
+    ) -> None:
+        parts = PurePosixPath(rel_posix).parts
+        curr = root_dir
+        for seg in parts[:-1]:
+            curr = curr / seg
+            try:
+                lst = os.lstat(curr)
+            except OSError:
+                return
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+            if not stat.S_ISDIR(lst.st_mode):
+                return
+        leaf = curr / parts[-1]
+        try:
+            leaf_st = os.lstat(leaf)
+        except OSError:
+            return
+        if stat.S_ISLNK(leaf_st.st_mode):
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+        if not stat.S_ISDIR(leaf_st.st_mode):
+            return
+        cls._preflight_verify_no_symlinks(root_dir, rel_posix)
+        dir_tombstone = leaf.with_name(leaf.name + ".dir.del")
+        if dir_tombstone.exists() or dir_tombstone.is_symlink():
+            dir_tombstone = leaf.with_name(f"{leaf.name}.dir.{generation}.{secrets.token_hex(3)}.del")
+        os.rename(leaf, dir_tombstone)
+
+    @staticmethod
     def _verify_safe_subpath(root_dir: Path, rel_posix: str) -> Path:
         parts = PurePosixPath(rel_posix).parts
         curr = root_dir
@@ -588,15 +691,27 @@ class PcBackupBackend:
             curr = curr / seg
             if curr.exists() or curr.is_symlink():
                 lst = os.lstat(curr)
-                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                if stat.S_ISLNK(lst.st_mode):
                     raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+                if not stat.S_ISDIR(lst.st_mode):
+                    raise SecurityBoundaryError(
+                        "PATH_TYPE_CONFLICT",
+                        "备份目标父路径已被同名非目录文件占用",
+                        int(HTTPStatus.CONFLICT),
+                    )
             else:
-                curr.mkdir(parents=True, exist_ok=True)
+                curr.mkdir(exist_ok=True)
         leaf = curr / parts[-1]
         if leaf.exists() or leaf.is_symlink():
             lst_leaf = os.lstat(leaf)
-            if stat.S_ISLNK(lst_leaf.st_mode) or stat.S_ISDIR(lst_leaf.st_mode):
-                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接或目录")
+            if stat.S_ISLNK(lst_leaf.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+            if stat.S_ISDIR(lst_leaf.st_mode):
+                raise SecurityBoundaryError(
+                    "PATH_TYPE_CONFLICT",
+                    "备份目标路径已被同名目录占用",
+                    int(HTTPStatus.CONFLICT),
+                )
         resolved_parent = curr.resolve()
         resolved_parent.relative_to(root_dir.resolve())
         return leaf
@@ -719,6 +834,12 @@ class PcBackupBackend:
     def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._find_job_locked(job_id)
+            if job.get("status") == "paused":
+                raise SecurityBoundaryError(
+                    "JOB_PAUSED",
+                    "备份任务已暂停，请先恢复任务后再提交增量同步",
+                    int(HTTPStatus.CONFLICT),
+                )
             if session_id in (job.get("supersededSessionIds") or []):
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
@@ -758,7 +879,9 @@ class PcBackupBackend:
                         int(HTTPStatus.CONFLICT),
                     )
 
-            # 1. Stream-verify completeness & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
+            # 1. Stream-verify completeness, symlinks & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
+            for del_rel in sess["deletedPaths"]:
+                self._preflight_verify_no_symlinks(host_target_root, del_rel)
             staged_plan: list[tuple[str, Path | None, int, str]] = []
             for rel in sess["uploadPaths"]:
                 expected = sess["targetManifest"][rel]
@@ -770,7 +893,7 @@ class PcBackupBackend:
                         f"文件 {rel} 尚未传输完毕，无法确认完成",
                         int(HTTPStatus.CONFLICT),
                     )
-                self._verify_safe_subpath(host_target_root, rel)
+                self._preflight_verify_no_symlinks(host_target_root, rel)
                 if expected_size == 0:
                     part_file: Path | None = None
                     actual_sha = hashlib.sha256(b"").hexdigest()
@@ -786,9 +909,24 @@ class PcBackupBackend:
                     )
                 staged_plan.append((rel, part_file, expected_size, expected_sha))
 
-            # 2. Stream-copy verified `.part` files into sibling atomic temp files and replace into NAS target
+            # 2. Mark PC-deleted files on NAS as `<filename>.del` tombstones FIRST so File -> Dir transitions free parent paths
             tombstoned_set = {str(p) for p in (job.get("tombstonedPaths") or [])}
+            for del_rel in sorted(
+                sess["deletedPaths"],
+                key=lambda p: (-len(PurePosixPath(p).parts), p),
+            ):
+                existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
+                if existing_file is not None:
+                    del_target = existing_file.with_name(existing_file.name + ".del")
+                    if del_target.is_symlink():
+                        raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接墓碑")
+                    os.replace(existing_file, del_target)
+                    tombstoned_set.add(del_rel)
+
+            # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
+            next_gen = int(job.get("manifestGeneration", 0)) + 1
             for rel, part_file, expected_size, expected_sha in staged_plan:
+                self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
                 self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
                 # Only remove `.del` tombstone if THIS job created that tombstone for `rel`!
@@ -797,14 +935,6 @@ class PcBackupBackend:
                     if stale_del.is_file() and not stale_del.is_symlink():
                         stale_del.unlink(missing_ok=True)
                     tombstoned_set.discard(rel)
-
-            # 3. Mark PC-deleted files on NAS as `<filename>.del` tombstones (never destructively deleting!)
-            for del_rel in sess["deletedPaths"]:
-                existing_file = self._verify_safe_subpath(host_target_root, del_rel)
-                if existing_file.is_file() and not existing_file.is_symlink():
-                    del_target = existing_file.with_name(existing_file.name + ".del")
-                    os.replace(existing_file, del_target)
-                    tombstoned_set.add(del_rel)
             job["tombstonedPaths"] = sorted(tombstoned_set)
 
             # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
@@ -842,9 +972,23 @@ class PcBackupBackend:
                 job["status"] = "paused"
                 job["lastSyncAt"] = "已暂停 · 保留分片断点"
             else:
-                if not job.get("serverConfirmedCompleted"):
-                    job["status"] = "transferring"
-                    job["lastSyncAt"] = f"已恢复增量传输 ({job.get('percent', 0)}%)…"
+                active_sid = job.get("activeSessionId")
+                active_sess = self._sessions.get(str(active_sid)) if active_sid else None
+                if isinstance(active_sess, dict) and active_sess.get("jobId") == job_id:
+                    transferred = sum(int(v) for v in active_sess["uploadedOffsets"].values())
+                    total = int(active_sess["totalBytes"])
+                    if transferred >= total:
+                        job["status"] = "confirming"
+                        job["lastSyncAt"] = "已恢复 · 等待服务端完整性校验与落盘确认"
+                    else:
+                        job["status"] = "transferring"
+                        job["lastSyncAt"] = f"已恢复增量传输 ({job.get('percent', 0)}%)…"
+                elif job.get("serverConfirmedCompleted"):
+                    job["status"] = "completed"
+                    job["lastSyncAt"] = "已恢复 · 最近一次增量备份已完成"
+                else:
+                    job["status"] = "queued"
+                    job["lastSyncAt"] = "已恢复 · 等待桌面端提交增量清单"
             self._persist_locked()
             return {"ok": True, "job": self._public_job_view(job)}
 

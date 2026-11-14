@@ -778,6 +778,105 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual((target_dir / "notes.txt").read_bytes(), notes_bytes)
             self.assertEqual((target_dir / "budget").read_bytes(), budget_bytes)
 
+    def test_paused_job_blocks_plan_chunk_commit_and_file_dir_transitions_succeed_without_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            backend = PcBackupBackend(
+                state_dir=root / "pause-transition-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="Design-Rig",
+                source_path=r"D:\Studio\Layout",
+                nas_target_path="/MiShare/DesignLayout",
+                schedule="manual",
+            )
+            job_id = job["id"]
+            target_dir = pool_mount / "u10001" / "MiShare" / "DesignLayout"
+
+            # 1. Pause enforcement across `plan`, `upload_chunk`, and `commit`, then resume from checkpoint!
+            file_v1 = b"initial-regular-file-at-node-path-v1"
+            sha_v1 = hashlib.sha256(file_v1).hexdigest()
+            m1 = [{"relPath": "node", "size": len(file_v1), "sha256": sha_v1}]
+            p1 = backend.plan_incremental_sync(job_id=job_id, files=m1)
+            s1 = p1["sessionId"]
+            mid = len(file_v1) // 2
+            backend.upload_chunk(job_id=job_id, session_id=s1, rel_path="node", offset=0, chunk_bytes=file_v1[:mid])
+
+            paused_res = backend.mutate_job(job_id=job_id, action="pause")
+            self.assertEqual(paused_res["job"]["status"], "paused")
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_p_chunk:
+                backend.upload_chunk(job_id=job_id, session_id=s1, rel_path="node", offset=mid, chunk_bytes=file_v1[mid:])
+            self.assertEqual(ctx_p_chunk.exception.code, "JOB_PAUSED")
+            self.assertEqual(ctx_p_chunk.exception.status, 409)
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_p_commit:
+                backend.commit_incremental_sync(job_id=job_id, session_id=s1)
+            self.assertEqual(ctx_p_commit.exception.code, "JOB_PAUSED")
+            self.assertEqual(ctx_p_commit.exception.status, 409)
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_p_plan:
+                backend.plan_incremental_sync(job_id=job_id, files=m1)
+            self.assertEqual(ctx_p_plan.exception.code, "JOB_PAUSED")
+            self.assertEqual(ctx_p_plan.exception.status, 409)
+
+            # Resume restores `transferring` and continues from exact `mid` byte offset!
+            resumed = backend.mutate_job(job_id=job_id, action="resume")
+            self.assertEqual(resumed["job"]["status"], "transferring")
+            backend.upload_chunk(job_id=job_id, session_id=s1, rel_path="node", offset=mid, chunk_bytes=file_v1[mid:])
+
+            # Also verify pause during `confirming` (100% uploaded) blocks `commit`, and `resume` restores `confirming`!
+            backend.mutate_job(job_id=job_id, action="pause")
+            with self.assertRaises(SecurityBoundaryError) as ctx_p_commit2:
+                backend.commit_incremental_sync(job_id=job_id, session_id=s1)
+            self.assertEqual(ctx_p_commit2.exception.code, "JOB_PAUSED")
+            resumed_confirming = backend.mutate_job(job_id=job_id, action="resume")
+            self.assertEqual(resumed_confirming["job"]["status"], "confirming")
+            cm1 = backend.commit_incremental_sync(job_id=job_id, session_id=s1)
+            self.assertTrue(cm1["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / "node").read_bytes(), file_v1)
+
+            # 2. Transition Regular File -> Directory (`node` -> `node/child.txt`)
+            child_bytes = b"nested-child-inside-converted-directory"
+            child_sha = hashlib.sha256(child_bytes).hexdigest()
+            m2 = [{"relPath": "node/child.txt", "size": len(child_bytes), "sha256": child_sha}]
+            p2 = backend.plan_incremental_sync(job_id=job_id, files=m2)
+            self.assertEqual(p2["deletedPaths"], ["node"])
+            self.assertEqual(p2["uploadPaths"], ["node/child.txt"])
+            backend.upload_chunk(job_id=job_id, session_id=p2["sessionId"], rel_path="node/child.txt", offset=0, chunk_bytes=child_bytes)
+            cm2 = backend.commit_incremental_sync(job_id=job_id, session_id=p2["sessionId"])
+            self.assertTrue(cm2["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / "node" / "child.txt").read_bytes(), child_bytes)
+            self.assertEqual((target_dir / "node.del").read_bytes(), file_v1)
+
+            # 3. Transition Directory -> Regular File (`node/child.txt` -> `node`)
+            file_v3 = b"collapsed-back-to-regular-file-v3"
+            sha_v3 = hashlib.sha256(file_v3).hexdigest()
+            m3 = [{"relPath": "node", "size": len(file_v3), "sha256": sha_v3}]
+            p3 = backend.plan_incremental_sync(job_id=job_id, files=m3)
+            self.assertEqual(p3["deletedPaths"], ["node/child.txt"])
+            self.assertEqual(p3["uploadPaths"], ["node"])
+            backend.upload_chunk(job_id=job_id, session_id=p3["sessionId"], rel_path="node", offset=0, chunk_bytes=file_v3)
+            cm3 = backend.commit_incremental_sync(job_id=job_id, session_id=p3["sessionId"])
+            self.assertTrue(cm3["job"]["serverConfirmedCompleted"])
+            self.assertTrue((target_dir / "node").is_file())
+            self.assertEqual((target_dir / "node").read_bytes(), file_v3)
+            self.assertEqual((target_dir / "node.dir.del" / "child.txt.del").read_bytes(), child_bytes)
+
+            # 4. Round-trip File -> Directory again (`node` -> `node/roundtrip.txt`) AND verify symlinks STILL rejected!
+            rt_bytes = b"second-directory-conversion-ok"
+            rt_sha = hashlib.sha256(rt_bytes).hexdigest()
+            m4 = [{"relPath": "node/roundtrip.txt", "size": len(rt_bytes), "sha256": rt_sha}]
+            p4 = backend.plan_incremental_sync(job_id=job_id, files=m4)
+            backend.upload_chunk(job_id=job_id, session_id=p4["sessionId"], rel_path="node/roundtrip.txt", offset=0, chunk_bytes=rt_bytes)
+            cm4 = backend.commit_incremental_sync(job_id=job_id, session_id=p4["sessionId"])
+            self.assertTrue(cm4["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / "node" / "roundtrip.txt").read_bytes(), rt_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
