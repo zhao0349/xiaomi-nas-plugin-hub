@@ -1243,6 +1243,100 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertFalse((ns_dir / sid2).exists())
                 self.assertNotIn(sid2, restarted._state["pendingStagingCleanup"])
 
+    def test_mid_commit_enospc_recovers_on_retry_commit_and_new_plan_without_false_path_conflict(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+
+            # Scenario A: Retry the SAME `session_id` after `a` published, `b` hit `ENOSPC`, and backend restarted!
+            state_a = root / "enospc-retry-state"
+            b1 = PcBackupBackend(state_dir=state_a, pool_mount=pool_mount, owner_id="u10001")
+            job_a = b1.create_job(
+                pc_name="ENOSPC-Retry-PC",
+                source_path=r"C:\Retry",
+                nas_target_path="/nas/pool0/u10001/data/EnospcRetry",
+            )
+            bytes_a, bytes_b = b"file-a-payload", b"file-b-payload"
+            manifest_ab = [
+                {"relPath": "a.txt", "size": len(bytes_a), "sha256": hashlib.sha256(bytes_a).hexdigest()},
+                {"relPath": "b.txt", "size": len(bytes_b), "sha256": hashlib.sha256(bytes_b).hexdigest()},
+            ]
+            plan_a = b1.plan_incremental_sync(job_id=job_a["id"], files=manifest_ab)
+            b1.upload_chunk(job_id=job_a["id"], session_id=plan_a["sessionId"], rel_path="a.txt", offset=0, chunk_bytes=bytes_a)
+            b1.upload_chunk(job_id=job_a["id"], session_id=plan_a["sessionId"], rel_path="b.txt", offset=0, chunk_bytes=bytes_b)
+
+            real_replace = PcBackupBackend._stream_atomic_replace
+
+            def fail_on_b(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "b.txt":
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            with mock.patch.object(b1, "_stream_atomic_replace", side_effect=fail_on_b):
+                with self.assertRaises(OSError):
+                    b1.commit_incremental_sync(job_id=job_a["id"], session_id=plan_a["sessionId"])
+            target_a = pool_mount / "u10001" / "data" / "EnospcRetry"
+            self.assertEqual((target_a / "a.txt").read_bytes(), bytes_a)
+            self.assertFalse((target_a / "b.txt").exists())
+
+            # Restart backend after freeing space and retry original `commit_incremental_sync`
+            b1_restarted = PcBackupBackend(state_dir=state_a, pool_mount=pool_mount, owner_id="u10001")
+            res_retry = b1_restarted.commit_incremental_sync(job_id=job_a["id"], session_id=plan_a["sessionId"])
+            self.assertTrue(res_retry["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_a / "a.txt").read_bytes(), bytes_a)
+            self.assertEqual((target_a / "b.txt").read_bytes(), bytes_b)
+
+            # Scenario B: Generate a NEW `plan_incremental_sync` after `a` published, `b` hit `ENOSPC`
+            # (even when `_write_bounded_json` also failed with `ENOSPC` during the error handler!) and backend restarted!
+            state_b = root / "enospc-replan-state"
+            b2 = PcBackupBackend(state_dir=state_b, pool_mount=pool_mount, owner_id="u10001")
+            job_b = b2.create_job(
+                pc_name="ENOSPC-Replan-PC",
+                source_path=r"C:\Replan",
+                nas_target_path="/nas/pool0/u10001/data/EnospcReplan",
+            )
+            plan_b1 = b2.plan_incremental_sync(job_id=job_b["id"], files=manifest_ab)
+            b2.upload_chunk(job_id=job_b["id"], session_id=plan_b1["sessionId"], rel_path="a.txt", offset=0, chunk_bytes=bytes_a)
+            b2.upload_chunk(job_id=job_b["id"], session_id=plan_b1["sessionId"], rel_path="b.txt", offset=0, chunk_bytes=bytes_b)
+
+            hit_enospc = [False]
+            real_write_json = PcBackupBackend._write_bounded_json
+
+            def fail_b_and_subsequent_json(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "b.txt":
+                    hit_enospc[0] = True
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            def fail_json_after_enospc(path: Path, data: Any) -> None:
+                if hit_enospc[0]:
+                    raise OSError(errno.ENOSPC, "No space left for manifest write")
+                real_write_json(path, data)
+
+            with (
+                mock.patch.object(b2, "_stream_atomic_replace", side_effect=fail_b_and_subsequent_json),
+                mock.patch.object(b2, "_write_bounded_json", side_effect=fail_json_after_enospc),
+            ):
+                with self.assertRaises(OSError):
+                    b2.commit_incremental_sync(job_id=job_b["id"], session_id=plan_b1["sessionId"])
+
+            b2_restarted = PcBackupBackend(state_dir=state_b, pool_mount=pool_mount, owner_id="u10001")
+            plan_b2 = b2_restarted.plan_incremental_sync(job_id=job_b["id"], files=manifest_ab)
+            self.assertEqual(plan_b2["unchangedPaths"], ["a.txt"])
+            self.assertEqual(plan_b2["uploadPaths"], ["b.txt"])
+            b2_restarted.upload_chunk(
+                job_id=job_b["id"], session_id=plan_b2["sessionId"], rel_path="b.txt", offset=0, chunk_bytes=bytes_b
+            )
+            res_replan = b2_restarted.commit_incremental_sync(job_id=job_b["id"], session_id=plan_b2["sessionId"])
+            self.assertTrue(res_replan["job"]["serverConfirmedCompleted"])
+            target_b = pool_mount / "u10001" / "data" / "EnospcReplan"
+            self.assertEqual((target_b / "a.txt").read_bytes(), bytes_a)
+            self.assertEqual((target_b / "b.txt").read_bytes(), bytes_b)
+
 
 if __name__ == "__main__":
     unittest.main()

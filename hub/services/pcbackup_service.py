@@ -600,6 +600,53 @@ class PcBackupBackend:
             self._session_plan_file(session_id).unlink(missing_ok=True)
             self._session_offsets_file(session_id).unlink(missing_ok=True)
 
+    def _reconcile_interrupted_commit_locked(self, job: dict[str, Any], host_target_root: Path) -> None:
+        job_id = str(job["id"])
+        active_sid = str(job.get("activeSessionId") or "")
+        if not active_sid:
+            return
+        active_sess = self._sessions.get(active_sid)
+        if (
+            not isinstance(active_sess, dict)
+            or active_sess.get("jobId") != job_id
+            or not active_sess.get("commitStarted")
+        ):
+            return
+        target_manifest = active_sess.get("targetManifest") or {}
+        committed = dict(self._manifests.get(job_id) or {})
+        dirty = False
+        for del_rel in active_sess.get("deletedPaths") or []:
+            if del_rel in committed and self._locate_existing_regular_file_no_symlink(host_target_root, del_rel) is None:
+                committed.pop(del_rel, None)
+                dirty = True
+        for rel in active_sess.get("uploadPaths") or []:
+            meta = target_manifest.get(rel)
+            if not isinstance(meta, dict):
+                continue
+            exp_sz = int(meta["size"])
+            exp_sha = str(meta["sha256"])
+            prev_entry = committed.get(rel)
+            if (
+                isinstance(prev_entry, dict)
+                and int(prev_entry.get("size", -1)) == exp_sz
+                and str(prev_entry.get("sha256") or "") == exp_sha
+                and self._verify_target_regular_file(
+                    host_target_root, rel, exp_sz, exp_sha, prev_entry.get("nasStat")
+                )
+                is not None
+            ):
+                continue
+            cur_stat = self._verify_target_regular_file(host_target_root, rel, exp_sz, exp_sha, None)
+            if cur_stat is not None:
+                committed[rel] = {"size": exp_sz, "sha256": exp_sha, "nasStat": cur_stat}
+                dirty = True
+        if dirty:
+            self._manifests[job_id] = committed
+            try:
+                self._write_bounded_json(self._manifest_file(job_id), committed)
+            except OSError:
+                pass
+
     def plan_incremental_sync(self, *, job_id: str, files: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(files, list) or len(files) > 10000:
             raise SecurityBoundaryError(
@@ -644,6 +691,7 @@ class PcBackupBackend:
             self._ensure_no_target_conflict_locked(
                 norm_nas_target, host_target_root, exclude_job_id=job_id
             )
+            self._reconcile_interrupted_commit_locked(job, host_target_root)
             base_generation = int(job.get("manifestGeneration", 0))
             committed: dict[str, dict[str, Any]] = dict(self._manifests.get(job_id) or {})
 
@@ -1242,6 +1290,7 @@ class PcBackupBackend:
             self._ensure_no_target_conflict_locked(
                 norm_nas_target, host_target_root, exclude_job_id=job_id
             )
+            self._reconcile_interrupted_commit_locked(job, host_target_root)
             staging_dir = self._session_staging_dir(session_id)
 
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
@@ -1282,11 +1331,24 @@ class PcBackupBackend:
             )
             for del_rel in sess["deletedPaths"]:
                 self._preflight_verify_no_symlinks(host_target_root, del_rel)
-            staged_plan: list[tuple[str, Path | None, int, str]] = []
+            staged_plan: list[tuple[str, Path | None, int, str, bool]] = []
             for rel in sess["uploadPaths"]:
                 expected = sess["targetManifest"][rel]
                 expected_size = int(expected["size"])
                 expected_sha = str(expected["sha256"])
+                if sess.get("commitStarted") and rel in committed_prev:
+                    prev_published = committed_prev[rel]
+                    already_stat = self._verify_target_regular_file(
+                        host_target_root,
+                        rel,
+                        expected_size,
+                        expected_sha,
+                        prev_published.get("nasStat") if isinstance(prev_published, dict) else None,
+                    )
+                    if already_stat is not None:
+                        verified_nas_stats[rel] = already_stat
+                        staged_plan.append((rel, None, expected_size, expected_sha, True))
+                        continue
                 if int(sess["uploadedOffsets"].get(rel, -1)) != expected_size:
                     raise SecurityBoundaryError(
                         "INCOMPLETE_UPLOAD",
@@ -1307,87 +1369,118 @@ class PcBackupBackend:
                         f"文件 {rel} 的 SHA-256 完整性校验未通过",
                         int(HTTPStatus.BAD_REQUEST),
                     )
-                staged_plan.append((rel, part_file, expected_size, expected_sha))
+                staged_plan.append((rel, part_file, expected_size, expected_sha, False))
+
+            if not sess.get("commitStarted"):
+                sess["commitStarted"] = True
+                plan_doc = {k: v for k, v in sess.items() if k != "uploadedOffsets"}
+                self._write_bounded_json(self._session_plan_file(session_id), plan_doc)
 
             # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
             next_gen = int(job.get("manifestGeneration", 0)) + 1
-            for del_rel in sorted(
-                sess["deletedPaths"],
-                key=lambda p: (-len(PurePosixPath(p).parts), p),
-            ):
-                existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
-                if existing_file is not None:
-                    prev_entry = file_tombs.get(del_rel)
-                    prev_owned_rel = str(prev_entry["path"]) if isinstance(prev_entry, dict) else ""
-                    prev_owned_stat = prev_entry.get("stat") if isinstance(prev_entry, dict) else None
-                    default_cand = existing_file.with_name(existing_file.name + ".del")
-                    default_rel = f"{del_rel}.del"
-                    if default_cand.is_symlink():
-                        del_target = existing_file.with_name(
-                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
-                        )
-                        while del_target.exists() or del_target.is_symlink():
+            working_manifest: dict[str, dict[str, Any]] = dict(committed_prev)
+            mutated_on_nas = False
+            try:
+                for del_rel in sorted(
+                    sess["deletedPaths"],
+                    key=lambda p: (-len(PurePosixPath(p).parts), p),
+                ):
+                    existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
+                    if existing_file is not None:
+                        prev_entry = file_tombs.get(del_rel)
+                        prev_owned_rel = str(prev_entry["path"]) if isinstance(prev_entry, dict) else ""
+                        prev_owned_stat = prev_entry.get("stat") if isinstance(prev_entry, dict) else None
+                        default_cand = existing_file.with_name(existing_file.name + ".del")
+                        default_rel = f"{del_rel}.del"
+                        if default_cand.is_symlink():
                             del_target = existing_file.with_name(
                                 f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
                             )
-                    elif not default_cand.exists() or (
-                        prev_owned_rel == default_rel
-                        and self._lstat_matches_file_tombstone(default_cand, prev_owned_stat)
-                    ):
-                        del_target = default_cand
-                    else:
-                        del_target = existing_file.with_name(
-                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
-                        )
-                        while del_target.exists() or del_target.is_symlink():
-                            del_target = existing_file.with_name(
-                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
-                            )
-                    os.replace(existing_file, del_target)
-                    tomb_st = os.lstat(del_target)
-                    allocated_rel = del_target.relative_to(host_target_root).as_posix()
-                    if prev_owned_rel and prev_owned_rel != allocated_rel:
-                        old_owned = self._locate_existing_regular_file_no_symlink(
-                            host_target_root, prev_owned_rel
-                        )
-                        if old_owned is not None and self._lstat_matches_file_tombstone(
-                            old_owned, prev_owned_stat
+                            while del_target.exists() or del_target.is_symlink():
+                                del_target = existing_file.with_name(
+                                    f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                                )
+                        elif not default_cand.exists() or (
+                            prev_owned_rel == default_rel
+                            and self._lstat_matches_file_tombstone(default_cand, prev_owned_stat)
                         ):
-                            old_owned.unlink(missing_ok=True)
-                    file_tombs[del_rel] = {
-                        "path": allocated_rel,
-                        "stat": [int(tomb_st.st_size), int(tomb_st.st_mtime_ns), int(tomb_st.st_ino)],
-                    }
+                            del_target = default_cand
+                        else:
+                            del_target = existing_file.with_name(
+                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                            )
+                            while del_target.exists() or del_target.is_symlink():
+                                del_target = existing_file.with_name(
+                                    f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                                )
+                        os.replace(existing_file, del_target)
+                        mutated_on_nas = True
+                        working_manifest.pop(del_rel, None)
+                        tomb_st = os.lstat(del_target)
+                        allocated_rel = del_target.relative_to(host_target_root).as_posix()
+                        if prev_owned_rel and prev_owned_rel != allocated_rel:
+                            old_owned = self._locate_existing_regular_file_no_symlink(
+                                host_target_root, prev_owned_rel
+                            )
+                            if old_owned is not None and self._lstat_matches_file_tombstone(
+                                old_owned, prev_owned_stat
+                            ):
+                                old_owned.unlink(missing_ok=True)
+                        file_tombs[del_rel] = {
+                            "path": allocated_rel,
+                            "stat": [int(tomb_st.st_size), int(tomb_st.st_mtime_ns), int(tomb_st.st_ino)],
+                        }
 
-            # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
-            for rel, part_file, expected_size, expected_sha in staged_plan:
-                archived_dir = self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
-                if archived_dir is not None:
-                    dir_tomb_rel, dir_tomb_stat = archived_dir
-                    prefix = f"{rel}/"
-                    for child_key in [k for k in file_tombs if k.startswith(prefix)]:
-                        file_tombs.pop(child_key, None)
-                    for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
-                        dir_tombs.pop(child_dir_key, None)
-                    dir_tombs[dir_tomb_rel] = dir_tomb_stat
-                dest_file = self._verify_safe_subpath(host_target_root, rel)
-                self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
-                dest_st = os.lstat(dest_file)
-                verified_nas_stats[rel] = [
-                    int(dest_st.st_ino),
-                    int(dest_st.st_mtime_ns),
-                    int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
-                ]
-                # Only remove the exact `.del` tombstone whose recorded stat identity matches THIS job!
-                owned_tomb_entry = file_tombs.pop(rel, None)
-                if isinstance(owned_tomb_entry, dict) and isinstance(owned_tomb_entry.get("path"), str):
-                    stale_del = self._locate_existing_regular_file_no_symlink(
-                        host_target_root, str(owned_tomb_entry["path"])
-                    )
-                    if stale_del is not None and self._lstat_matches_file_tombstone(
-                        stale_del, owned_tomb_entry.get("stat")
-                    ):
-                        stale_del.unlink(missing_ok=True)
+                # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
+                for rel, part_file, expected_size, expected_sha, already_published in staged_plan:
+                    if not already_published:
+                        archived_dir = self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
+                        if archived_dir is not None:
+                            mutated_on_nas = True
+                            dir_tomb_rel, dir_tomb_stat = archived_dir
+                            prefix = f"{rel}/"
+                            for child_key in [k for k in file_tombs if k.startswith(prefix)]:
+                                file_tombs.pop(child_key, None)
+                            for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
+                                dir_tombs.pop(child_dir_key, None)
+                            dir_tombs[dir_tomb_rel] = dir_tomb_stat
+                        dest_file = self._verify_safe_subpath(host_target_root, rel)
+                        self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
+                        mutated_on_nas = True
+                        dest_st = os.lstat(dest_file)
+                        stat_vec = [
+                            int(dest_st.st_ino),
+                            int(dest_st.st_mtime_ns),
+                            int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
+                        ]
+                        verified_nas_stats[rel] = stat_vec
+                        working_manifest[rel] = {
+                            "size": expected_size,
+                            "sha256": expected_sha,
+                            "nasStat": stat_vec,
+                        }
+                    # Only remove the exact `.del` tombstone whose recorded stat identity matches THIS job!
+                    owned_tomb_entry = file_tombs.pop(rel, None)
+                    if isinstance(owned_tomb_entry, dict) and isinstance(owned_tomb_entry.get("path"), str):
+                        mutated_on_nas = True
+                        stale_del = self._locate_existing_regular_file_no_symlink(
+                            host_target_root, str(owned_tomb_entry["path"])
+                        )
+                        if stale_del is not None and self._lstat_matches_file_tombstone(
+                            stale_del, owned_tomb_entry.get("stat")
+                        ):
+                            stale_del.unlink(missing_ok=True)
+            except Exception:
+                if mutated_on_nas:
+                    partial_tombs = {"files": file_tombs, "dirs": dir_tombs}
+                    self._manifests[job_id] = working_manifest
+                    self._tombstones[job_id] = partial_tombs
+                    try:
+                        self._write_bounded_json(self._tombstones_file(job_id), partial_tombs)
+                        self._write_bounded_json(self._manifest_file(job_id), working_manifest)
+                    except OSError:
+                        pass
+                raise
             updated_tombs_doc = {"files": file_tombs, "dirs": dir_tombs}
             self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
             self._tombstones[job_id] = updated_tombs_doc
