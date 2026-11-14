@@ -171,6 +171,7 @@ def infer_download_task_name(raw_uri: str, fallback_index: int = 1) -> str:
                 decoded = safe_decode_uri_component(val.replace("+", "%20")).strip()
                 if decoded:
                     return re.sub(r"[/\\\x00]", "_", decoded)[:180]
+        return f"新建下载任务-{fallback_index}"
     base_part = trimmed.split("#", 1)[0].split("?", 1)[0]
     without_scheme = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*", "", base_part)
     segments = [s for s in without_scheme.split("/") if s]
@@ -430,11 +431,7 @@ class MotrixServerRpcDriver:
 
         if (
             not selected_files
-            and status_str == "completed"
-            and transition_phase == "idle"
             and str(detail.get("kind") or "").lower() == "direct"
-            and total_bytes > 0
-            and downloaded_bytes == total_bytes
         ):
             direct_target = final_path or (str(Path(save_dir) / final_name) if (save_dir and final_name) else "")
             if direct_target:
@@ -459,8 +456,19 @@ class MotrixServerRpcDriver:
                 and downloaded_bytes >= effective_total
                 and all_files_done
             ),
+            "status": status_str,
             "totalBytes": effective_total,
-            "files": [{"path": f["path"], "size": f["size"]} for f in selected_files],
+            "downloadedBytes": downloaded_bytes,
+            "downloadSpeed": int(detail.get("downloadSpeed") or 0),
+            "uploadSpeed": int(detail.get("uploadSpeed") or 0),
+            "files": [
+                {
+                    "path": f["path"],
+                    "size": f["size"],
+                    "completedBytes": f["completedBytes"],
+                }
+                for f in selected_files
+            ],
         }
 
 
@@ -684,18 +692,31 @@ class QbittorrentWebApiDriver:
                 if isinstance(f_entry, dict) and f_entry.get("name"):
                     rel_name = str(f_entry["name"]).lstrip("/")
                     full_p = str(Path(save_root) / rel_name) if save_root else rel_name
+                    f_sz = int(f_entry.get("size") or 0)
+                    f_prog = float(f_entry.get("progress") or 0.0)
                     files_out.append(
                         {
                             "path": full_p,
                             "relPath": rel_name,
-                            "size": int(f_entry.get("size") or 0),
-                            "progress": float(f_entry.get("progress") or 0.0),
+                            "size": f_sz,
+                            "progress": f_prog,
+                            "completedBytes": int(round(max(0.0, min(1.0, f_prog)) * f_sz)),
                         }
                     )
         all_files_done = bool(files_out) and all(f.get("progress", 0.0) >= 1.0 for f in files_out)
+        downloaded_bytes = (
+            max(0, total_size - amount_left)
+            if total_size > 0 and amount_left >= 0
+            else int(round(max(0.0, min(1.0, progress)) * total_size))
+        )
         return {
             "engineCompleted": progress >= 1.0 and amount_left == 0 and total_size > 0 and all_files_done,
+            "status": str(t_info.get("state") or "").strip(),
+            "progress": progress,
             "totalBytes": total_size,
+            "downloadedBytes": downloaded_bytes,
+            "downloadSpeed": int(t_info.get("dlspeed") or 0),
+            "uploadSpeed": int(t_info.get("upspeed") or 0),
             "files": files_out,
         }
 
@@ -721,7 +742,7 @@ def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
 def _snapshot_preexisting_target(target_path: Path) -> dict[str, int] | None:
     try:
         lst = os.lstat(target_path)
-    except FileNotFoundError:
+    except OSError:
         return None
     if not stat.S_ISREG(lst.st_mode) or stat.S_ISLNK(lst.st_mode):
         return None
@@ -986,6 +1007,7 @@ class DownloadBackend:
                 "sourceUri": valid_uri,
                 "sizeText": "待解析",
                 "expectedBytes": 0,
+                "createdAtNs": time.time_ns(),
                 "preexistingTarget": preexisting_target,
                 "verifiedFiles": [],
                 "downloadSpeedText": "0 B/s",
@@ -1139,28 +1161,116 @@ class DownloadBackend:
                 return {"ok": True, "task": self._public_task_view(task)}
 
             # action == "delete"
+            pre_delete_manifest: dict[str, Any] = {}
+            if delete_with_files and gid:
+                try:
+                    queried = self.driver.query_task_completion(gid)
+                    if isinstance(queried, dict):
+                        pre_delete_manifest = queried
+                except SecurityBoundaryError:
+                    pre_delete_manifest = {}
+
             self.driver.apply_action(gid, "delete")
             if delete_with_files:
                 _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
                 save_root = host_save_dir.resolve()
-                candidates: list[Path] = [
-                    save_root / task["name"],
-                    save_root / f"{task['name']}.aria2",
-                    save_root / f"{task['name']}.!qB",
+                created_at_ns = int(task.get("createdAtNs") or 0)
+                preexisting = task.get("preexistingTarget")
+                confirmed_done = bool(task.get("serverConfirmedCompleted"))
+                engine_done = bool(pre_delete_manifest.get("engineCompleted"))
+
+                # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
+                delete_plan: list[tuple[Path, bool, bool]] = [
+                    (save_root / f"{task['name']}.aria2", True, True),
+                    (save_root / f"{task['name']}.!qB", True, True),
                 ]
+                seen_resolved: set[Path] = set()
+
+                for f_entry in list(pre_delete_manifest.get("files") or []):
+                    if not isinstance(f_entry, dict):
+                        continue
+                    raw_f = str(f_entry.get("path") or f_entry.get("relPath") or "").strip()
+                    if not raw_f or "\x00" in raw_f:
+                        continue
+                    raw_p = Path(raw_f)
+                    cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
+                    wrote_hint = (
+                        confirmed_done
+                        or engine_done
+                        or int(f_entry.get("completedBytes") or 0) > 0
+                        or float(f_entry.get("progress") or 0.0) > 0.0
+                    )
+                    delete_plan.append((cand, wrote_hint, False))
+                    delete_plan.append((cand.with_name(f"{cand.name}.aria2"), True, True))
+                    delete_plan.append((cand.with_name(f"{cand.name}.!qB"), True, True))
+
                 for rel_verified in task.get("verifiedFiles") or []:
                     rel_p = Path(str(rel_verified))
                     if not rel_p.is_absolute() and ".." not in rel_p.parts and rel_p.parts:
-                        candidates.append(save_root / rel_p)
-                for candidate_file in candidates:
+                        cand_v = save_root / rel_p
+                        delete_plan.append((cand_v, True, False))
+                        delete_plan.append((cand_v.with_name(f"{cand_v.name}.aria2"), True, True))
+                        delete_plan.append((cand_v.with_name(f"{cand_v.name}.!qB"), True, True))
+
+                if confirmed_done:
+                    delete_plan.append((save_root / task["name"], True, False))
+
+                touched_dirs: set[Path] = set()
+                for candidate_file, wrote_hint, is_sidecar in delete_plan:
                     try:
                         cand_parent = candidate_file.parent.resolve(strict=False)
-                        cand_parent.relative_to(save_root)
-                        lst = os.lstat(candidate_file)
-                        if stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode):
-                            candidate_file.unlink(missing_ok=True)
-                    except (FileNotFoundError, ValueError):
+                        rel_parent = cand_parent.relative_to(save_root)
+                        if ".." in rel_parent.parts:
+                            continue
+                        # Ensure no symlink ancestor between `save_root` and `candidate_file`
+                        walk_dir = save_root
+                        symlink_ancestor = False
+                        for seg in rel_parent.parts:
+                            walk_dir = walk_dir / seg
+                            if walk_dir.is_symlink():
+                                symlink_ancestor = True
+                                break
+                        if symlink_ancestor:
+                            continue
+
+                        target_file = walk_dir / candidate_file.name
+                        if target_file in seen_resolved:
+                            continue
+                        seen_resolved.add(target_file)
+
+                        lst = os.lstat(target_file)
+                        if not stat.S_ISREG(lst.st_mode) or stat.S_ISLNK(lst.st_mode):
+                            continue
+
+                        if not is_sidecar and not confirmed_done:
+                            # Never delete an unmodified pre-existing target file that existed before task creation!
+                            if (
+                                isinstance(preexisting, dict)
+                                and target_file == (save_root / task["name"])
+                                and int(lst.st_size) == int(preexisting.get("size", -1))
+                                and int(lst.st_mtime_ns) == int(preexisting.get("mtimeNs", -1))
+                                and int(lst.st_ino) == int(preexisting.get("ino", -1))
+                            ):
+                                continue
+                            if not wrote_hint and created_at_ns > 0 and int(lst.st_mtime_ns) < created_at_ns:
+                                continue
+
+                        target_file.unlink(missing_ok=True)
+                        if walk_dir != save_root:
+                            touched_dirs.add(walk_dir)
+                    except (FileNotFoundError, ValueError, OSError):
                         pass
+
+                # Best-effort prune empty task subdirectories under `save_root` (deepest first)
+                for sub_dir in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+                    cur = sub_dir
+                    while cur != save_root:
+                        try:
+                            cur.rmdir()
+                        except OSError:
+                            break
+                        cur = cur.parent
+
             self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
             self._persist_locked()
             return {"ok": True, "deletedTaskId": task_id}

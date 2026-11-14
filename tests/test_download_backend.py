@@ -781,6 +781,82 @@ class DownloadBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_delete_with_files_preserves_unmodified_preexisting_file_and_cleans_unverified_engine_manifest(
+        self,
+    ) -> None:
+        class WipeOnDeleteDriver(StubDownloadDriver):
+            def apply_action(self, engine_gid: str, action: str) -> None:
+                super().apply_action(engine_gid, action)
+                if action == "delete":
+                    # Real engines discard task metadata on delete; backend MUST query manifest BEFORE delete!
+                    self.completion_by_gid.pop(engine_gid, None)
+                    self.tasks_by_gid.pop(engine_gid, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+            media_host.mkdir(parents=True, exist_ok=True)
+
+            # 1. Pre-existing `existing.txt` created BEFORE `create_task`
+            existing_file = media_host / "existing.txt"
+            existing_file.write_bytes(b"user-original-document-do-not-delete")
+
+            driver = WipeOnDeleteDriver()
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "del-guard-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            t_zero = backend.create_task(
+                source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=existing.txt",
+                save_path="/MiShare/MediaLibrary",
+            )
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": False,
+                "totalBytes": 36,
+                "downloadedBytes": 0,
+                "files": [{"path": str(existing_file), "size": 36, "completedBytes": 0, "progress": 0.0}],
+            }
+            backend.mutate_task(task_id=t_zero["id"], action="delete", delete_with_files=True)
+            # Unmodified pre-existing file MUST survive `deleteWithFiles=True` on a 0% task!
+            self.assertTrue(existing_file.is_file())
+            self.assertEqual(existing_file.read_bytes(), b"user-original-document-do-not-delete")
+
+            # 2. Magnet WITHOUT `dn=` (placeholder name) + unverified multi-file torrent deleted mid-download
+            t_nodn = backend.create_task(
+                source_uri="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233",
+                save_path="/MiShare/MediaLibrary",
+            )
+            self.assertTrue(t_nodn["name"].startswith("新建下载任务-"))
+            album_dir = media_host / "LosslessAlbum"
+            album_dir.mkdir(parents=True, exist_ok=True)
+            track1 = album_dir / "01-intro.flac"
+            track2 = album_dir / "02-finale.flac"
+            track2_qb = album_dir / "02-finale.flac.!qB"
+            track1.write_bytes(b"flac-part-1")
+            track2.write_bytes(b"flac-part-2")
+            track2_qb.write_bytes(b"temp-qb")
+            driver.completion_by_gid["gid-2"] = {
+                "engineCompleted": False,
+                "totalBytes": 100,
+                "downloadedBytes": 22,
+                "files": [
+                    {"path": str(track1), "size": 50, "completedBytes": 11, "progress": 0.22},
+                    {"path": str(track2), "size": 50, "completedBytes": 11, "progress": 0.22},
+                ],
+            }
+            # Note: `verify_complete` was NEVER called (`verifiedFiles == []`)!
+            backend.mutate_task(task_id=t_nodn["id"], action="delete", delete_with_files=True)
+            self.assertFalse(track1.exists())
+            self.assertFalse(track2.exists())
+            self.assertFalse(track2_qb.exists())
+            self.assertFalse(album_dir.exists())
+            # And unrelated pre-existing file STILL remains untouched!
+            self.assertTrue(existing_file.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
