@@ -735,24 +735,9 @@ def _stream_download_with_range_and_verify(
         with urllib.request.urlopen(dl_req, timeout=timeout_sec) as resp:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor + local_start}
-            ctype = str(resp.headers.get("Content-Type") or "").lower()
             status_code = int(getattr(resp, "status", 200))
             if status_code not in (200, 206):
                 raise CloudProviderError("network_error", f"下载数据流返回非预期状态码 ({status_code})")
-
-            initial_bytes = b""
-            # Guard against CDN returning a JSON error envelope with HTTP 200 instead of file bytes
-            if "application/json" in ctype and expected_size > 0:
-                initial_bytes = resp.read(8192)
-                try:
-                    err_obj = json.loads(initial_bytes.decode("utf-8"))
-                except Exception:
-                    err_obj = None
-                if isinstance(err_obj, dict) and (
-                    err_obj.get("state") is False or err_obj.get("code") or err_obj.get("error")
-                ):
-                    validate_115_api_envelope(err_obj, context="cdn/download")
-                    validate_alipan_api_payload(err_obj, context="cdn/download")
 
             write_offset = local_start if status_code == 206 else 0
             with guard.open_part_writer(
@@ -766,13 +751,6 @@ def _stream_download_with_range_and_verify(
                 pfh.seek(write_offset)
                 pfh.truncate(write_offset)
                 cur_pos = write_offset
-                if initial_bytes:
-                    pfh.write(initial_bytes)
-                    cur_pos += len(initial_bytes)
-                    pct_peek = int((global_cursor + cur_pos) * 100 // max(1, total_bytes))
-                    if not progress_callback(min(99, pct_peek), global_cursor + cur_pos, False):
-                        pfh.flush()
-                        return {"aborted": True, "offsetBytes": global_cursor + cur_pos}
 
                 sock_io = getattr(getattr(resp, "fp", None), "raw", None)
                 raw_sock = getattr(sock_io, "_sock", None)

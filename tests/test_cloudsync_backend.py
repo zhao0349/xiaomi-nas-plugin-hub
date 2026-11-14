@@ -3399,6 +3399,117 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 b2.close()
 
+    def test_legitimate_json_file_with_code_and_message_keys_downloads_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            json_doc_bytes = b'{"code":"draft","message":"notes","state":false,"error":"none"}'
+            json_doc_sha1 = hashlib.sha1(json_doc_bytes).hexdigest()
+            srv_url = [""]
+
+            class JsonFileCdnHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/oauth/qrcode/js-sid/status":
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "js-code"})
+                        return
+                    if self.path == "/cdn-json/draft.json":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(json_doc_bytes)))
+                        self.end_headers()
+                        self.wfile.write(json_doc_bytes)
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > 0:
+                        self.rfile.read(length)
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json(200, {"sid": "js-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/js", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        self._send_json(200, {"access_token": "js-tok", "refresh_token": "js-ref", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json(200, {"user_id": "js-owner", "nick_name": "JSON文件下载", "default_drive_id": "drv-js"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._send_json(200, {"file_id": "fld-js", "type": "folder"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        self._send_json(
+                            200,
+                            {
+                                "items": [
+                                    {
+                                        "file_id": "fid-draft-json",
+                                        "name": "draft.json",
+                                        "type": "file",
+                                        "size": len(json_doc_bytes),
+                                        "content_hash_name": "sha1",
+                                        "content_hash": json_doc_sha1,
+                                    }
+                                ],
+                                "next_marker": "",
+                            },
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        self._send_json(200, {"url": f"{srv_url[0]}/cdn-json/draft.json"})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            js_srv = ThreadingHTTPServer(("127.0.0.1", 0), JsonFileCdnHandler)
+            threading.Thread(target=js_srv.serve_forever, daemon=True).start()
+            srv_url[0] = f"http://127.0.0.1:{js_srv.server_address[1]}"
+            backend = CloudSyncBackend(
+                provider_id="aliyundrivesync",
+                state_dir=root / "json-dl-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=RealHttpCloudProviderGateway(
+                    timeout_sec=4.0,
+                    api_base_overrides={"aliyundrivesync": srv_url[0]},
+                ),
+            )
+            try:
+                backend.verify_and_save_app_id("js-app-1")
+                backend.poll_qr_session()
+                dl_task = backend.create_task(
+                    name="JSON配置文件下载",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/Configs",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=dl_task["id"], action="run_now")
+                deadline = time.monotonic() + 4.0
+                cur = {}
+                while time.monotonic() < deadline:
+                    cur = next(t for t in backend.get_status()["tasks"] if t["id"] == dl_task["id"])
+                    if cur["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.03)
+                self.assertTrue(cur.get("serverConfirmedCompleted"), f"unexpected task state: {cur}")
+                saved_json = pool_mount / "u10001" / "MiShare" / "Documents" / "draft.json"
+                self.assertEqual(saved_json.read_bytes(), json_doc_bytes)
+            finally:
+                backend.close()
+                js_srv.shutdown()
+                js_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
