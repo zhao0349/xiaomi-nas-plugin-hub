@@ -4037,6 +4037,295 @@ class CloudSyncBackendTest(unittest.TestCase):
                 ref_srv.shutdown()
                 ref_srv.server_close()
 
+    def test_pkce_code_verifier_survives_service_restart_and_concurrent_token_refresh_serializes(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "MiShare" / "Documents").mkdir(parents=True, exist_ok=True)
+            (pool_mount / "u10001" / "MiShare" / "Documents" / "doc.txt").write_bytes(b"pkce-and-refresh-doc")
+
+            challenges_115: dict[str, str] = {}
+            challenges_ali: dict[str, str] = {}
+            active_ali_access = ["ali-tok-v1"]
+            consumed_ali_refresh: set[str] = set()
+            ali_refresh_calls: list[str] = []
+            refresh_gate_entered = threading.Event()
+            refresh_gate_release = threading.Event()
+            srv_url = [""]
+
+            class StrictPkceAndRotatingRefreshHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/get/status/":
+                        self._send_json(200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
+                    if parsed.path == "/open/user/info":
+                        self._send_json(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {"user_id": "115-pkce-u1", "user_name": "115重启扫码用户"},
+                            },
+                        )
+                        return
+                    if parsed.path.startswith("/oauth/qrcode/") and parsed.path.endswith("/status"):
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "ali-pkce-code"})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    if self.path == "/open/authDeviceCode":
+                        form = urllib.parse.parse_qs(raw)
+                        uid = "115-uid-restart"
+                        challenges_115[uid] = form.get("code_challenge", [""])[0]
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {
+                                    "uid": uid,
+                                    "qrcode": "https://qrcodeapi.115.com/qr/restart",
+                                    "time": 1795500000,
+                                    "sign": "sig-restart-115",
+                                    "expires_in": 300,
+                                },
+                            },
+                        )
+                        return
+                    if self.path == "/open/deviceCodeToToken":
+                        form = urllib.parse.parse_qs(raw)
+                        uid = form.get("uid", [""])[0]
+                        verifier = form.get("code_verifier", [""])[0]
+                        computed_challenge = (
+                            base64.b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+                            if verifier
+                            else ""
+                        )
+                        if not verifier or computed_challenge != challenges_115.get(uid):
+                            self._send_json(400, {"state": 0, "code": 40140117, "message": "PKCE code_verifier mismatch"})
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "state": 1,
+                                "code": 0,
+                                "data": {"access_token": "115-pkce-tok", "refresh_token": "115-pkce-ref"},
+                            },
+                        )
+                        return
+
+                    body = json.loads(raw or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        sid = f"ali-sid-{len(challenges_ali) + 1}"
+                        challenges_ali[sid] = str(body.get("code_challenge") or "")
+                        self._send_json(
+                            200,
+                            {"sid": sid, "qrCodeUrl": f"https://openapi.alipan.com/qr/{sid}", "expires_in": 300},
+                        )
+                        return
+                    if self.path == "/oauth/access_token":
+                        gt = body.get("grant_type")
+                        if gt == "authorization_code":
+                            verifier_ali = str(body.get("code_verifier") or "")
+                            if not verifier_ali or verifier_ali not in challenges_ali.values():
+                                self._send_json(400, {"code": "InvalidCodeVerifier", "message": "PKCE verifier missing"})
+                                return
+                            self._send_json(
+                                200,
+                                {
+                                    "access_token": active_ali_access[0],
+                                    "refresh_token": "ali-ref-single-v1",
+                                    "expires_in": 7200,
+                                },
+                            )
+                            return
+                        if gt == "refresh_token":
+                            rt = str(body.get("refresh_token") or "")
+                            ali_refresh_calls.append(rt)
+                            if rt in consumed_ali_refresh or rt != "ali-ref-single-v1":
+                                self._send_json(401, {"code": "AccessTokenInvalid", "message": "refresh token replayed"})
+                                return
+                            consumed_ali_refresh.add(rt)
+                            refresh_gate_entered.set()
+                            refresh_gate_release.wait(timeout=4.0)
+                            active_ali_access[0] = "ali-tok-v2"
+                            self._send_json(
+                                200,
+                                {
+                                    "access_token": "ali-tok-v2",
+                                    "refresh_token": "ali-ref-single-v2",
+                                    "expires_in": 7200,
+                                },
+                            )
+                            return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        auth_hdr = self.headers.get("Authorization", "")
+                        if auth_hdr != f"Bearer {active_ali_access[0]}":
+                            self._send_json(401, {"code": "AccessTokenInvalid", "message": "expired"})
+                            return
+                        self._send_json(
+                            200,
+                            {"user_id": "ali-pkce-u1", "nick_name": "阿里重启扫码用户", "default_drive_id": "drv-pkce"},
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        auth_hdr = self.headers.get("Authorization", "")
+                        if auth_hdr != f"Bearer {active_ali_access[0]}":
+                            self._send_json(401, {"code": "AccessTokenInvalid", "message": "expired"})
+                            return
+                        if body.get("type") == "folder":
+                            self._send_json(200, {"file_id": f"fld-{body.get('name')}", "type": "folder"})
+                            return
+                        self._send_json(200, {"file_id": "ali-rapid-f1", "rapid_upload": True})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            pkce_srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictPkceAndRotatingRefreshHandler)
+            threading.Thread(target=pkce_srv.serve_forever, daemon=True).start()
+            srv_url[0] = f"http://127.0.0.1:{pkce_srv.server_address[1]}"
+            try:
+                # 1. 115sync: start QR via `verify_and_save_app_id`, restart process, then complete PKCE scan!
+                st_115_dir = root / "pkce-115-state"
+                b115_init = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_115_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"115sync": srv_url[0], "115sync_qrcode": srv_url[0]},
+                    ),
+                    start_workers=False,
+                )
+                try:
+                    pub_115 = b115_init.verify_and_save_app_id("115-pkce-app")
+                    self.assertNotIn("codeVerifier", json.dumps(pub_115))
+                finally:
+                    b115_init.close()
+
+                # Brand-new backend + brand-new gateway (in-memory `_pkce_verifiers` is completely empty!)
+                b115_restarted = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_115_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"115sync": srv_url[0], "115sync_qrcode": srv_url[0]},
+                    ),
+                    start_workers=False,
+                )
+                try:
+                    poll_115 = b115_restarted.poll_qr_session()
+                    self.assertEqual(poll_115["pollStatus"], "authorized")
+                    self.assertEqual(poll_115["phase"], "connected")
+                    disk_115 = json.loads((st_115_dir / "cloudsync-state.json").read_text(encoding="utf-8"))
+                    self.assertIsNone(disk_115["pendingQr"])
+                finally:
+                    b115_restarted.close()
+
+                # 2. AliyunDrive: start QR via `start_qr_session`, restart process, complete PKCE scan,
+                #    then trigger concurrent `check_connection_health` + transfer job on expired token!
+                st_ali_dir = root / "pkce-ali-state"
+                bali_init = CloudSyncBackend(
+                    provider_id="aliyundrivesync",
+                    state_dir=st_ali_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"aliyundrivesync": srv_url[0]},
+                    ),
+                    start_workers=False,
+                )
+                try:
+                    bali_init.verify_and_save_app_id("ali-pkce-app")
+                    pub_ali = bali_init.start_qr_session()
+                    self.assertNotIn("codeVerifier", json.dumps(pub_ali))
+                finally:
+                    bali_init.close()
+
+                bali_restarted = CloudSyncBackend(
+                    provider_id="aliyundrivesync",
+                    state_dir=st_ali_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"aliyundrivesync": srv_url[0]},
+                    ),
+                    start_workers=True,
+                    scheduler_poll_sec=1.0,
+                )
+                try:
+                    poll_ali = bali_restarted.poll_qr_session()
+                    self.assertEqual(poll_ali["pollStatus"], "authorized")
+                    self.assertEqual(poll_ali["phase"], "connected")
+
+                    task_ali = bali_restarted.create_task(
+                        name="并发续期验证任务",
+                        direction="upload",
+                        nas_path="/MiShare/Documents",
+                        cloud_path="/ConcurrentRefresh",
+                        schedule="manual",
+                    )
+
+                    # Invalidate `ali-tok-v1` on server so BOTH worker & health check hit 401 simultaneously!
+                    active_ali_access[0] = "invalidated-ali-v1"
+                    health_result: list[dict[str, Any]] = []
+
+                    def _run_health() -> None:
+                        health_result.append(bali_restarted.check_connection_health())
+
+                    bali_restarted.mutate_task(task_id=task_ali["id"], action="run_now")
+                    ht = threading.Thread(target=_run_health, daemon=True)
+                    ht.start()
+
+                    self.assertTrue(refresh_gate_entered.wait(timeout=3.0))
+                    # Give second thread time to enter `_try_refresh_account_token` and wait on `_get_refresh_lock`
+                    time.sleep(0.08)
+                    refresh_gate_release.set()
+                    ht.join(timeout=4.0)
+
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline:
+                        cur_t = next(t for t in bali_restarted.get_status()["tasks"] if t["id"] == task_ali["id"])
+                        if cur_t["serverConfirmedCompleted"]:
+                            break
+                        time.sleep(0.03)
+
+                    final_st = bali_restarted.get_status()
+                    self.assertEqual(final_st["phase"], "connected")
+                    self.assertIsNone(final_st["exceptionType"])
+                    self.assertTrue(final_st["tasks"][0]["serverConfirmedCompleted"])
+                    # Single-use `ali-ref-single-v1` was exchanged ONLY ONCE across both concurrent callers!
+                    self.assertEqual(ali_refresh_calls, ["ali-ref-single-v1"])
+                    self.assertEqual(health_result[0]["phase"], "connected")
+                    self.assertIsNone(health_result[0]["exceptionType"])
+                finally:
+                    refresh_gate_release.set()
+                    bali_restarted.close()
+            finally:
+                pkce_srv.shutdown()
+                pkce_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

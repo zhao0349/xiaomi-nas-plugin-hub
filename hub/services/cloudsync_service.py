@@ -2438,13 +2438,19 @@ class RealHttpCloudProviderGateway:
             return
         qr_time = str(meta.get("qrTime") or "").strip()
         qr_sign = str(meta.get("qrSign") or "").strip()
-        if qr_time or qr_sign:
+        code_verifier = str(meta.get("codeVerifier") or "").strip()
+        if qr_time or qr_sign or code_verifier:
             with self._pkce_lock:
-                entry = self._qr_115_meta.setdefault(qr_code_token, {})
-                if qr_time and not entry.get("time"):
-                    entry["time"] = qr_time
-                if qr_sign and not entry.get("sign"):
-                    entry["sign"] = qr_sign
+                if code_verifier and qr_code_token not in self._pkce_verifiers:
+                    if len(self._pkce_verifiers) >= 64:
+                        self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
+                    self._pkce_verifiers[qr_code_token] = code_verifier
+                if qr_time or qr_sign:
+                    entry = self._qr_115_meta.setdefault(qr_code_token, {})
+                    if qr_time and not entry.get("time"):
+                        entry["time"] = qr_time
+                    if qr_sign and not entry.get("sign"):
+                        entry["sign"] = qr_sign
 
     def _oauth_urls(self, provider_id: str) -> tuple[str, str]:
         if provider_id not in self.ENDPOINTS:
@@ -2554,6 +2560,7 @@ class RealHttpCloudProviderGateway:
                     "qrCodeToken": token,
                     "qrUrl": qr_url,
                     "expiresInSec": int(inner.get("expires_in") or 300),
+                    "codeVerifier": code_verifier,
                 }
                 if provider_id == "115sync":
                     out_meta["qrTime"] = qr_time
@@ -2620,6 +2627,8 @@ class RealHttpCloudProviderGateway:
             qr_sign = str(qr_meta_115.get("sign") or "").strip()
             if not qr_time or not qr_sign:
                 raise CloudProviderError("provider_error", "115 扫码会话缺少签名参数 (time/sign)")
+            if not verifier:
+                raise CloudProviderError("provider_error", "115 扫码会话缺少 PKCE 校验参数 (code_verifier)")
 
             qrcode_base = (
                 self.api_base_overrides.get("115sync_qrcode")
@@ -2773,13 +2782,14 @@ class RealHttpCloudProviderGateway:
 
             with self._pkce_lock:
                 ali_verifier = self._pkce_verifiers.get(qr_code_token, "")
+            if not ali_verifier:
+                raise CloudProviderError("provider_error", "阿里云盘扫码会话缺少 PKCE 校验参数 (code_verifier)")
             token_body: dict[str, Any] = {
                 "client_id": app_id,
                 "grant_type": "authorization_code",
                 "code": auth_code,
+                "code_verifier": ali_verifier,
             }
-            if ali_verifier:
-                token_body["code_verifier"] = ali_verifier
 
             req = urllib.request.Request(
                 token_url,
@@ -3111,6 +3121,7 @@ class CloudSyncBackend:
         self._artifact_remover = artifact_remover or (lambda p: p.unlink(missing_ok=True))
         self._checkpoint_saver_hook = checkpoint_saver_hook
         self._lock = threading.RLock()
+        self._refresh_locks: dict[str, threading.Lock] = {}
         self._job_cond = threading.Condition(self._lock)
         self._active_io_handles: dict[str, int] = {}
         self._active_task_io_handles: dict[tuple[str, str], int] = {}
@@ -3430,6 +3441,7 @@ class CloudSyncBackend:
                     "qrUrl": str(qr_meta.get("qrUrl") or ""),
                     "qrTime": str(qr_meta.get("qrTime") or ""),
                     "qrSign": str(qr_meta.get("qrSign") or ""),
+                    "codeVerifier": str(qr_meta.get("codeVerifier") or ""),
                     "issuedAt": now,
                     "expiresAt": now + max(30, int(qr_meta.get("expiresInSec") or 300)),
                 }
@@ -3486,6 +3498,7 @@ class CloudSyncBackend:
                 "qrUrl": str(qr_meta.get("qrUrl") or ""),
                 "qrTime": str(qr_meta.get("qrTime") or ""),
                 "qrSign": str(qr_meta.get("qrSign") or ""),
+                "codeVerifier": str(qr_meta.get("codeVerifier") or ""),
                 "issuedAt": now,
                 "expiresAt": now + max(30, int(qr_meta.get("expiresInSec") or 300)),
             }
@@ -3520,6 +3533,10 @@ class CloudSyncBackend:
                     int(HTTPStatus.BAD_REQUEST),
                 )
             if int(pending.get("expiresAt") or 0) < now:
+                if pending.get("codeVerifier") or pending.get("qrSign"):
+                    pending["codeVerifier"] = ""
+                    pending["qrSign"] = ""
+                    self._persist_locked()
                 return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
             qr_token = str(pending["qrCodeToken"])
             pending_snapshot = dict(pending)
@@ -3549,6 +3566,8 @@ class CloudSyncBackend:
                     return {**self.get_status(), "pollStatus": "stale"}
                 if isinstance(self._state.get("pendingQr"), dict):
                     self._state["pendingQr"]["expiresAt"] = int(self.wall_clock()) - 1
+                    self._state["pendingQr"]["codeVerifier"] = ""
+                    self._state["pendingQr"]["qrSign"] = ""
                     self._persist_locked()
                 return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
         if status_str != "authorized":
@@ -3614,6 +3633,14 @@ class CloudSyncBackend:
             self._persist_locked()
             return {**self.get_status(), "pollStatus": "authorized"}
 
+    def _get_refresh_lock(self, account_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._refresh_locks.get(account_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[account_id] = lock
+            return lock
+
     def _try_refresh_account_token(
         self,
         *,
@@ -3625,49 +3652,57 @@ class CloudSyncBackend:
         refresh_fn = getattr(self.gateway, "refresh_access_token", None)
         if not callable(refresh_fn):
             return None
-        with self._lock:
-            if (
-                int(self._state["sessionEpoch"]) != expected_epoch
-                or self._state.get("activeAccountId") != account_id
-                or str(self._state.get("savedAppId") or "") != app_id
-            ):
+        acct_refresh_lock = self._get_refresh_lock(account_id)
+        with acct_refresh_lock:
+            with self._lock:
+                if (
+                    int(self._state["sessionEpoch"]) != expected_epoch
+                    or self._state.get("activeAccountId") != account_id
+                    or str(self._state.get("savedAppId") or "") != app_id
+                ):
+                    return None
+                acct = self._state["accounts"].get(account_id)
+                if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                    return None
+                cur_access = str(acct.get("accessToken") or "").strip()
+                if cur_access and cur_access != failed_access_token:
+                    return cur_access
+                refresh_tok = str(acct.get("refreshToken") or "").strip()
+                if not refresh_tok:
+                    return None
+
+            try:
+                refreshed = refresh_fn(self.provider_id, app_id, refresh_tok)
+            except CloudProviderError:
                 return None
-            acct = self._state["accounts"].get(account_id)
-            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+            if not isinstance(refreshed, dict):
                 return None
-            cur_access = str(acct.get("accessToken") or "").strip()
-            if cur_access and cur_access != failed_access_token:
-                return cur_access
-            refresh_tok = str(acct.get("refreshToken") or "").strip()
-            if not refresh_tok:
+            new_access = str(refreshed.get("accessToken") or "").strip()
+            new_refresh = str(refreshed.get("refreshToken") or refresh_tok).strip()
+            if not new_access:
                 return None
 
-        try:
-            refreshed = refresh_fn(self.provider_id, app_id, refresh_tok)
-        except CloudProviderError:
-            return None
-        if not isinstance(refreshed, dict):
-            return None
-        new_access = str(refreshed.get("accessToken") or "").strip()
-        new_refresh = str(refreshed.get("refreshToken") or refresh_tok).strip()
-        if not new_access:
-            return None
-
-        with self._lock:
-            if (
-                int(self._state["sessionEpoch"]) != expected_epoch
-                or self._state.get("activeAccountId") != account_id
-                or str(self._state.get("savedAppId") or "") != app_id
-            ):
-                return None
-            acct = self._state["accounts"].get(account_id)
-            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
-                return None
-            acct["accessToken"] = new_access
-            acct["refreshToken"] = new_refresh
-            self._state["exceptionType"] = None
-            self._persist_locked()
-            return new_access
+            with self._lock:
+                if (
+                    int(self._state["sessionEpoch"]) != expected_epoch
+                    or self._state.get("activeAccountId") != account_id
+                    or str(self._state.get("savedAppId") or "") != app_id
+                ):
+                    return None
+                acct = self._state["accounts"].get(account_id)
+                if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                    return None
+                latest_access = str(acct.get("accessToken") or "").strip()
+                latest_refresh = str(acct.get("refreshToken") or "").strip()
+                if latest_access != cur_access or latest_refresh != refresh_tok:
+                    if latest_access and latest_access != failed_access_token:
+                        return latest_access
+                    return None
+                acct["accessToken"] = new_access
+                acct["refreshToken"] = new_refresh
+                self._state["exceptionType"] = None
+                self._persist_locked()
+                return new_access
 
     def check_connection_health(self) -> dict[str, Any]:
         with self._lock:
@@ -3678,6 +3713,7 @@ class CloudSyncBackend:
                 return self.get_status()
             access_tok = str(self._state["accounts"][active_id].get("accessToken") or "")
 
+        used_access_tok = access_tok
         try:
             try:
                 self.gateway.probe_account_health(self.provider_id, saved_app_id, access_tok)
@@ -3692,6 +3728,7 @@ class CloudSyncBackend:
                 )
                 if not renewed_tok:
                     raise
+                used_access_tok = renewed_tok
                 self.gateway.probe_account_health(self.provider_id, saved_app_id, renewed_tok)
 
             with self._lock:
@@ -3714,8 +3751,11 @@ class CloudSyncBackend:
                     and self._state.get("activeAccountId") == active_id
                     and str(self._state.get("savedAppId") or "") == saved_app_id
                 ):
-                    self._state["exceptionType"] = mapped
-                    self._persist_locked()
+                    cur_acct = self._state["accounts"].get(active_id)
+                    cur_live_tok = str(cur_acct.get("accessToken") or "").strip() if isinstance(cur_acct, dict) else ""
+                    if mapped != "auth_expired" or not cur_live_tok or cur_live_tok == used_access_tok:
+                        self._state["exceptionType"] = mapped
+                        self._persist_locked()
                 return self.get_status()
 
     def create_task(
@@ -4377,6 +4417,7 @@ class CloudSyncBackend:
                 _record_partial_locked(sess_path)
                 return sess_path
 
+        used_access_token = access_token
         try:
             try:
                 self.gateway.execute_resumable_sync(
@@ -4403,6 +4444,7 @@ class CloudSyncBackend:
                 )
                 if not renewed_access:
                     raise
+                used_access_token = renewed_access
                 with self._lock:
                     if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                         return
@@ -4446,10 +4488,13 @@ class CloudSyncBackend:
                     max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
                 )
                 if isinstance(exc, CloudProviderError):
-                    self._state["exceptionType"] = {
+                    mapped_exc = {
                         "invalid_app_id": "app_id_invalid",
                         "auth_expired": "auth_expired",
                     }.get(exc.reason, "network_unreachable")
+                    cur_live_tok = str(cur_acct.get("accessToken") or "").strip()
+                    if mapped_exc != "auth_expired" or not cur_live_tok or cur_live_tok == used_access_token:
+                        self._state["exceptionType"] = mapped_exc
                 self._persist_locked()
 
     def _worker_loop(self) -> None:
