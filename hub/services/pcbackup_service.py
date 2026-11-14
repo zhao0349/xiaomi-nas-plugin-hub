@@ -361,28 +361,88 @@ class PcBackupBackend:
                     int(HTTPStatus.CONFLICT),
                 )
 
-    @staticmethod
-    def _is_target_regular_file_intact(root_dir: Path, rel_posix: str, expected_size: int) -> bool:
+    EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+    @classmethod
+    def _verify_target_regular_file(
+        cls,
+        root_dir: Path,
+        rel_posix: str,
+        expected_size: int,
+        expected_sha256: str,
+        saved_stat: Any = None,
+    ) -> list[int] | None:
         parts = PurePosixPath(rel_posix).parts
         if not parts:
-            return False
+            return None
         curr = root_dir
         for seg in parts[:-1]:
             curr = curr / seg
             try:
                 lst = os.lstat(curr)
             except OSError:
-                return False
+                return None
             if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
-                return False
+                return None
         leaf = curr / parts[-1]
         try:
             leaf_st = os.lstat(leaf)
         except OSError:
-            return False
+            return None
         if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISREG(leaf_st.st_mode):
-            return False
-        return int(leaf_st.st_size) == int(expected_size)
+            return None
+        if int(leaf_st.st_size) != int(expected_size):
+            return None
+        cur_stat = [
+            int(leaf_st.st_ino),
+            int(leaf_st.st_mtime_ns),
+            int(getattr(leaf_st, "st_ctime_ns", leaf_st.st_mtime_ns)),
+        ]
+        if expected_size == 0:
+            return cur_stat if expected_sha256 == cls.EMPTY_SHA256 else None
+        if (
+            expected_size > cls.STREAM_BUFFER_BYTES
+            and isinstance(saved_stat, list)
+            and len(saved_stat) == 3
+            and cur_stat == [int(saved_stat[0]), int(saved_stat[1]), int(saved_stat[2])]
+            and abs(time.time_ns() - cur_stat[1]) >= 200_000_000
+        ):
+            return cur_stat
+
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_BINARY"):
+            flags |= getattr(os, "O_BINARY")
+        try:
+            fd = os.open(leaf, flags)
+        except OSError:
+            return None
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or int(fst.st_size) != int(expected_size):
+                return None
+            hasher = hashlib.sha256()
+            remaining = int(expected_size)
+            while remaining > 0:
+                chunk = os.read(fd, min(cls.STREAM_BUFFER_BYTES, remaining))
+                if not chunk:
+                    return None
+                hasher.update(chunk)
+                remaining -= len(chunk)
+            if hasher.hexdigest() != expected_sha256:
+                return None
+            return [
+                int(fst.st_ino),
+                int(fst.st_mtime_ns),
+                int(getattr(fst, "st_ctime_ns", fst.st_mtime_ns)),
+            ]
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
 
     def _find_job_locked(self, job_id: str) -> dict[str, Any]:
         job = next((j for j in self._state["jobs"] if j["id"] == job_id), None)
@@ -467,7 +527,14 @@ class PcBackupBackend:
                 elif (
                     prev.get("sha256") == meta["sha256"]
                     and int(prev.get("size", -1)) == meta["size"]
-                    and self._is_target_regular_file_intact(host_target_root, rel, int(meta["size"]))
+                    and self._verify_target_regular_file(
+                        host_target_root,
+                        rel,
+                        int(meta["size"]),
+                        str(meta["sha256"]),
+                        prev.get("nasStat"),
+                    )
+                    is not None
                 ):
                     unchanged_paths.append(rel)
                 else:
@@ -1016,20 +1083,31 @@ class PcBackupBackend:
             )
             staging_dir = self._session_staging_dir(session_id)
 
-            # 1a. Re-verify all skipped `unchanged` entries still exist on NAS as regular files of expected size!
+            # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
+            committed_prev = dict(self._manifests.get(job_id) or {})
+            verified_nas_stats: dict[str, list[int]] = {}
             upload_set = set(sess["uploadPaths"])
             for rel, meta in sess["targetManifest"].items():
                 if rel in upload_set:
                     continue
-                if not self._is_target_regular_file_intact(host_target_root, rel, int(meta["size"])):
+                prev_entry = committed_prev.get(rel)
+                prev_stat = prev_entry.get("nasStat") if isinstance(prev_entry, dict) else None
+                cur_stat = self._verify_target_regular_file(
+                    host_target_root,
+                    rel,
+                    int(meta["size"]),
+                    str(meta["sha256"]),
+                    prev_stat,
+                )
+                if cur_stat is None:
                     raise SecurityBoundaryError(
                         "TARGET_DRIFT_DETECTED",
-                        f"NAS 目标文件 {rel} 已缺失或大小异常，请重新生成增量计划补传",
+                        f"NAS 目标文件 {rel} 已缺失或内容被修改，请重新生成增量计划补传",
                         int(HTTPStatus.CONFLICT),
                     )
+                verified_nas_stats[rel] = cur_stat
 
             # 1. Stream-verify completeness, symlinks & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
-            committed_prev = dict(self._manifests.get(job_id) or {})
             self._ensure_no_foreign_path_type_conflict(
                 host_target_root,
                 upload_paths=list(sess["uploadPaths"]),
@@ -1119,6 +1197,12 @@ class PcBackupBackend:
                         job_tombs.pop(child_key, None)
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
                 self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
+                dest_st = os.lstat(dest_file)
+                verified_nas_stats[rel] = [
+                    int(dest_st.st_ino),
+                    int(dest_st.st_mtime_ns),
+                    int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
+                ]
                 # Only remove the exact `.del` tombstone created by THIS job for `rel`!
                 owned_tomb_rel = job_tombs.pop(rel, None)
                 if owned_tomb_rel:
@@ -1131,7 +1215,12 @@ class PcBackupBackend:
             self._tombstones[job_id] = job_tombs
 
             # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
-            target_manifest = dict(sess["targetManifest"])
+            target_manifest: dict[str, dict[str, Any]] = {}
+            for rel, meta in sess["targetManifest"].items():
+                entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
+                if rel in verified_nas_stats:
+                    entry["nasStat"] = verified_nas_stats[rel]
+                target_manifest[rel] = entry
             self._write_bounded_json(self._manifest_file(job_id), target_manifest)
             self._manifests[job_id] = target_manifest
             self._remove_session_artifacts_locked(session_id)

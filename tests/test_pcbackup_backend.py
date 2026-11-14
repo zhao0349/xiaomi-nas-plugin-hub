@@ -967,6 +967,61 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(race_note.read_bytes(), b"created-during-upload")
             self.assertFalse((target_dir / "archive.dir.del").exists())
 
+    def test_same_length_nas_edit_detected_in_plan_and_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            backend = PcBackupBackend(
+                state_dir=root / "same-len-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="Workstation-Integrity",
+                source_path=r"C:\Integrity",
+                nas_target_path="/nas/pool0/u10001/data/IntegrityVault",
+                schedule="manual",
+            )
+            job_id = job["id"]
+            target_dir = pool_mount / "u10001" / "data" / "IntegrityVault"
+
+            small_abc = b"ABC"
+            large_a = b"A" * 150_000
+            manifest = [
+                {"relPath": "tiny.txt", "size": len(small_abc), "sha256": hashlib.sha256(small_abc).hexdigest()},
+                {"relPath": "large.bin", "size": len(large_a), "sha256": hashlib.sha256(large_a).hexdigest()},
+            ]
+            p1 = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            backend.upload_chunk(job_id=job_id, session_id=p1["sessionId"], rel_path="tiny.txt", offset=0, chunk_bytes=small_abc)
+            backend.upload_chunk(job_id=job_id, session_id=p1["sessionId"], rel_path="large.bin", offset=0, chunk_bytes=large_a)
+            cm1 = backend.commit_incremental_sync(job_id=job_id, session_id=p1["sessionId"])
+            self.assertTrue(cm1["job"]["serverConfirmedCompleted"])
+
+            # 1. Overwrite NAS `tiny.txt` (`ABC` -> `XYZ`) and `large.bin` (`A*150k` -> `X*150k`) with identical byte lengths!
+            (target_dir / "tiny.txt").write_bytes(b"XYZ")
+            (target_dir / "large.bin").write_bytes(b"X" * 150_000)
+
+            p2 = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            self.assertEqual(sorted(p2["uploadPaths"]), ["large.bin", "tiny.txt"])
+            self.assertEqual(p2["unchangedPaths"], [])
+            backend.upload_chunk(job_id=job_id, session_id=p2["sessionId"], rel_path="tiny.txt", offset=0, chunk_bytes=small_abc)
+            backend.upload_chunk(job_id=job_id, session_id=p2["sessionId"], rel_path="large.bin", offset=0, chunk_bytes=large_a)
+            cm2 = backend.commit_incremental_sync(job_id=job_id, session_id=p2["sessionId"])
+            self.assertTrue(cm2["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / "tiny.txt").read_bytes(), b"ABC")
+            self.assertEqual((target_dir / "large.bin").read_bytes(), large_a)
+
+            # 2. Same-length edit AFTER `plan` (`uploadPaths == []`) and BEFORE `commit` MUST fail with 409 TARGET_DRIFT_DETECTED!
+            p3 = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            self.assertEqual(p3["uploadPaths"], [])
+            (target_dir / "tiny.txt").write_bytes(b"XYZ")
+            with self.assertRaises(SecurityBoundaryError) as ctx_drift:
+                backend.commit_incremental_sync(job_id=job_id, session_id=p3["sessionId"])
+            self.assertEqual(ctx_drift.exception.code, "TARGET_DRIFT_DETECTED")
+            self.assertEqual(ctx_drift.exception.status, 409)
+            self.assertFalse(backend.list_jobs()[0]["serverConfirmedCompleted"])
+
 
 if __name__ == "__main__":
     unittest.main()
