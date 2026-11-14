@@ -49,12 +49,18 @@ VALID_FILTERS = ("all", "downloading", "completed", "stopped")
 BTIH_RE = re.compile(r"^urn:btih:(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$")
 
 
-def _assert_public_host(raw_url: str, *, resolve_dns: bool = False) -> None:
+def _assert_public_host(
+    raw_url: str,
+    *,
+    resolve_dns: bool = False,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+) -> None:
     parsed = urllib.parse.urlparse(raw_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    scheme = parsed.scheme.lower()
+    if scheme not in allowed_schemes or not parsed.hostname:
         raise SecurityBoundaryError(
             "UNSUPPORTED_DOWNLOAD_SCHEME",
-            "下载链接仅允许 https://、http:// 或标准 magnet:?xt=urn:btih: 链接",
+            "下载链接或磁力附属地址协议不受支持",
             int(HTTPStatus.BAD_REQUEST),
         )
     if parsed.username or parsed.password:
@@ -89,8 +95,9 @@ def _assert_public_host(raw_url: str, *, resolve_dns: bool = False) -> None:
         _check_ip(host)
     except ValueError:
         if resolve_dns:
+            default_port = {"https": 443, "wss": 443, "udp": 6969}.get(scheme, 80)
             try:
-                infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+                infos = socket.getaddrinfo(host, parsed.port or default_port)
                 for info in infos:
                     _check_ip(info[4][0])
             except SecurityBoundaryError:
@@ -119,14 +126,24 @@ def validate_download_source_uri(raw_uri: str, *, resolve_dns: bool = False) -> 
                 "磁力链接必须包含合法的 xt=urn:btih: 哈希标识",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        # Inspect any supplementary HTTP(S) web-seed / tracker URLs inside magnet parameters for SSRF!
-        for url_param_key in ("xs", "as", "ws", "tr"):
+        # Inspect supplementary web-seed, tracker (HTTP/HTTPS/UDP/WS/WSS), and BEP-9 peer endpoints for SSRF!
+        for url_param_key in ("xs", "as", "ws"):
             for sub_url in params.get(url_param_key) or []:
                 sub_clean = sub_url.strip()
-                if sub_clean.lower().startswith(("http://", "https://")):
-                    _assert_public_host(sub_clean, resolve_dns=resolve_dns)
-                elif sub_clean.lower().startswith("file:"):
-                    raise SecurityBoundaryError("UNSUPPORTED_DOWNLOAD_SCHEME", "禁止在磁力参数中携带 file:// 链接")
+                if sub_clean:
+                    _assert_public_host(sub_clean, resolve_dns=resolve_dns, allowed_schemes=("http", "https"))
+        for tr_url in params.get("tr") or []:
+            tr_clean = tr_url.strip()
+            if tr_clean:
+                _assert_public_host(
+                    tr_clean,
+                    resolve_dns=resolve_dns,
+                    allowed_schemes=("http", "https", "udp", "ws", "wss"),
+                )
+        for pe_addr in params.get("x.pe") or []:
+            pe_clean = pe_addr.strip()
+            if pe_clean:
+                _assert_public_host(f"http://{pe_clean}", resolve_dns=resolve_dns, allowed_schemes=("http",))
         return trimmed
 
     _assert_public_host(trimmed, resolve_dns=resolve_dns)

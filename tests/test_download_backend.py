@@ -108,6 +108,10 @@ class DownloadBackendTest(unittest.TestCase):
                         "http://192.168.31.1/cgi-bin/luci",
                         "http://169.254.169.254/latest/meta-data",
                         "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&xs=http://127.0.0.1:9302/api/overview",
+                        "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&tr=udp://127.0.0.1:6969/announce",
+                        "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&tr=udp://192.168.31.1:6969/announce",
+                        "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&tr=ws://localhost:8080/announce",
+                        "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&x.pe=127.0.0.1:6881",
                     ]
                     for bad_uri in bad_uris:
                         bad_req = urllib.request.Request(
