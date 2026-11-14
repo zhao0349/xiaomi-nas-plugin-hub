@@ -177,7 +177,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 ),
                 (
                     "COMPOSE_INTERPOLATION_DENIED",
-                    "services:\n  app:\n    image: alpine\n    volumes:\n      - '/MiShare/${ESCAPE:-../../../etc}:/data'\n",
+                    "services:\n  app:\n    image: alpine\n    volumes:\n      - '/nas/pool0/u10001/data/${ESCAPE:-../../../etc}:/data'\n",
                 ),
                 (
                     "SECURITY_OPT_DOWNGRADE_DENIED",
@@ -243,9 +243,9 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 "    image: jellyfin/jellyfin:10.9.11\n"
                 "    restart: unless-stopped\n"
                 "    volumes:\n"
-                "      - /MiShare/Docker/jellyfin/config:/config\n"
+                "      - /nas/pool0/u10001/data/Docker/jellyfin/config:/config\n"
                 "      - type: bind\n"
-                "        source: /MiShare/MediaLibrary\n"
+                "        source: /nas/pool0/u10001/data/MediaLibrary\n"
                 "        target: /media\n"
                 "        read_only: true\n"
             )
@@ -254,7 +254,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             saved_compose = (root / "dk-compose" / "media-stack" / "compose.yaml").read_text(encoding="utf-8")
             parsed_saved = json.loads(saved_compose)
             self.assertEqual(parsed_saved["services"]["jellyfin"]["image"], "jellyfin/jellyfin:10.9.11")
-            self.assertIn((pool_mount / "u10001" / "MiShare" / "Docker" / "jellyfin" / "config").resolve().as_posix(), saved_compose)
+            self.assertIn((pool_mount / "u10001" / "data" / "Docker" / "jellyfin" / "config").resolve().as_posix(), saved_compose)
 
             # 4. Structured error reason enums (PORT_CONFLICT, PULL_TIMEOUT, MOUNT_PERMISSION_DENIED)
             simulated_err["compose"] = "Error starting userland proxy: listen tcp4 0.0.0.0:8096: bind: address already in use"
@@ -513,7 +513,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                             "name": "家庭相册异地备份",
                             "direction": "upload",
                             "connectionId": cid,
-                            "nasPath": "/MiShare/Photos",
+                            "nasPath": "/nas/pool0/u10001/data/Photos",
                             "remotePath": "/Backup",
                             "schedule": "6h",
                         }
@@ -523,7 +523,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 )
                 with urllib.request.urlopen(task_req, timeout=5) as r_t:
                     task_obj = json.loads(r_t.read().decode("utf-8"))["task"]
-                self.assertIn("NAS (/MiShare/Photos) → 家庭异地备份盘 (/Backup)", task_obj["routeSummaryText"])
+                self.assertIn("NAS (/nas/pool0/u10001/data/Photos) → 家庭异地备份盘 (/Backup)", task_obj["routeSummaryText"])
 
                 run_req = urllib.request.Request(
                     f"{base}/api/tasks/action",
@@ -626,7 +626,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     name="每小时自动归档",
                     direction="upload",
                     connection_id=conn["id"],
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     remote_path="/Hourly",
                     schedule="1h",
                 )
@@ -635,7 +635,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     name="仅手动同步",
                     direction="download",
                     connection_id=conn["id"],
-                    nas_path="/MiShare/Downloads",
+                    nas_path="/nas/pool0/u10001/data/Downloads",
                     remote_path="/Manual",
                     schedule="manual",
                 )

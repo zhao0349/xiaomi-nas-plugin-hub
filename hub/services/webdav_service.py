@@ -2,7 +2,7 @@
 
 Security & Functional Invariants:
 - HTTPS access toggle (port 5006) & guest read-only sandbox settings persisted in `0600` state,
-  with shared root anchored inside `DataPoolSandbox` (`/nas/pool0/<owner>/MiShare`).
+  with shared root anchored inside `DataPoolSandbox` (`/nas/pool0/<owner>/data`).
 - Remote WebDAV connection store with SSRF blocking (loopback, `0.0.0.0`, link-local `169.254.0.0/16`
   cloud metadata, and non-HTTP(S) schemes) and zero-secret echo (`password` stored in `0600`
   `webdav-secrets.json`, never returned to the frontend).
@@ -471,7 +471,6 @@ class WebdavBackend:
         }
 
     def get_status(self) -> dict[str, Any]:
-        self.sandbox.ensure_default_directories()
         with self._lock:
             return {
                 "ok": True,
@@ -479,11 +478,11 @@ class WebdavBackend:
                     "httpsEnabled": bool(self._state["httpsEnabled"]),
                     "httpsPort": 5006,
                     "readOnlyGuest": bool(self._state["readOnlyGuest"]),
-                    "sandboxRoot": f"/nas/pool0/{self.sandbox.owner_id}/MiShare",
+                    "sandboxRoot": self.sandbox.default_logical_root,
                 },
                 "connections": [self._public_connection_view(c) for c in self._state["connections"]],
                 "tasks": list(self._state["tasks"]),
-                "nasDirectories": self.sandbox.list_directories("/MiShare"),
+                "nasDirectories": self.sandbox.list_directories(),
             }
 
     def update_settings(
@@ -1014,7 +1013,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                 dirs = self.wd_server.backend.list_remote_directories(connection_id=cid, parent_path=parent)
                 self._send_json(HTTPStatus.OK, {"ok": True, "target": "remote", "directories": dirs})
                 return
-            parent_nas = params.get("parent", ["/MiShare"])[0]
+            parent_nas = params.get("parent", [""])[0]
             dirs_nas = self.wd_server.backend.sandbox.list_directories(parent_nas)
             self._send_json(HTTPStatus.OK, {"ok": True, "target": "nas", "directories": dirs_nas})
             return
@@ -1077,7 +1076,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, "target": "remote", "path": created_rem})
                 return
-            parent_nas = str(body.get("parentPath", "/MiShare"))
+            parent_nas = str(body.get("parentPath", "")).strip() or self.wd_server.backend.sandbox.default_logical_root
             created_nas = self.wd_server.backend.sandbox.create_subdirectory(
                 parent_nas,
                 str(body.get("name", "")),

@@ -16,7 +16,7 @@ Implements the authoritative contracts from docs/HANDOFF.md and docs/SECURITY_AR
      ONLY tracked partial artifacts/caches/manifests/checkpoints/tasks owned by `(provider_id, account_id)`
      without touching completed NAS/Cloud files, shared directories, savedAppId, or other accounts.
      Partial cleanup failures preserve account binding for `continue_cleanup` retry until 100% cleaned.
-4. Zero-trust path sandboxing via `DataPoolSandbox` (`/nas/pool0/<owner>` & `/MiShare/...`) and `0600`
+4. Zero-trust path sandboxing via `DataPoolSandbox` (`/nas/pool0/<owner>/data`) and `0600`
    atomic state persistence without ever echoing OAuth tokens to the frontend.
 """
 
@@ -4789,7 +4789,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=False):
                 return
             params = urllib.parse.parse_qs(query)
-            parent = params.get("parent", ["/MiShare"])[0]
+            parent = params.get("parent", [""])[0]
             dirs = self.cs_server.backend.sandbox.list_directories(parent)
             self._send_json(HTTPStatus.OK, {"ok": True, "directories": dirs})
             return
@@ -4873,11 +4873,12 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
+            parent = str(body.get("parentPath", "")).strip() or self.cs_server.backend.sandbox.default_logical_root
             created = self.cs_server.backend.sandbox.create_subdirectory(
-                str(body.get("parentPath", "/MiShare")),
+                parent,
                 str(body.get("name", "")),
             )
-            dirs = self.cs_server.backend.sandbox.list_directories(str(body.get("parentPath", "/MiShare")))
+            dirs = self.cs_server.backend.sandbox.list_directories(parent)
             self._send_json(HTTPStatus.OK, {"ok": True, "path": created, "directories": dirs})
             return
 

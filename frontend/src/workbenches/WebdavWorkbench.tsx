@@ -56,10 +56,10 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       name: '家庭相册夜间同步',
       direction: 'upload',
       connectionId: 'conn-home',
-      nasPath: '/MiShare/Photos',
+      nasPath: '/nas/pool0/u10001/data/Photos',
       remotePath: '/Backup/Photos',
       scheduleLabel: '每 6 小时',
-      routeSummaryText: 'NAS (/MiShare/Photos) → 家庭备份盘 (/Backup/Photos)',
+      routeSummaryText: 'NAS (/nas/pool0/u10001/data/Photos) → 家庭备份盘 (/Backup/Photos)',
     },
   ];
   const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>(() =>
@@ -271,8 +271,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               </span>
               <span className="hg-ups-switch-note">
                 {executionMode === 'live'
-                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可读取 /MiShare/MediaLibrary'
-                  : '限制 guest 账号仅可读取 /MiShare/MediaLibrary，禁止删除与覆写'}
+                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可只读访问机主授权的数据目录'
+                  : '限制 guest 账号仅可只读访问机主数据目录（/nas/pool0/<owner>/data），禁止删除与覆写'}
               </span>
             </div>
             <span className="hg-ups-switch-control">
@@ -582,7 +582,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           }
           directories={
             folderPickerTarget === 'nas'
-              ? DEFAULT_NAS_DIRECTORIES
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : [])
               : (activeConnection?.directories ?? [])
           }
           initialPath={

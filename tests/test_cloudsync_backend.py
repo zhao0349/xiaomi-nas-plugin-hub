@@ -133,7 +133,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             task = backend.create_task(
                 name="相册备份",
                 direction="upload",
-                nas_path="/MiShare/Photos",
+                nas_path="/nas/pool0/u10001/data/Photos",
                 cloud_path="/Backup/Photos",
             )
             epoch = backend.current_epoch()
@@ -200,7 +200,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             )
             backend.verify_and_save_app_id("aliyun-open-992031")
 
-            # --- Account A logs in, completes 1 task and starts 1 partial transfer in /MiShare/Photos ---
+            # --- Account A logs in, completes 1 task and starts 1 partial transfer in /nas/pool0/u10001/data/Photos ---
             gw.next_poll_result = {
                 "status": "authorized",
                 "accountId": "ali-acct-A",
@@ -213,11 +213,11 @@ class CloudSyncBackendTest(unittest.TestCase):
             backend.poll_qr_session()
             epoch_a1 = backend.current_epoch()
 
-            shared_photos_host = pool_mount / "u10001" / "MiShare" / "Photos"
+            shared_photos_host = pool_mount / "u10001" / "data" / "Photos"
             task_a_done = backend.create_task(
                 name="A已完成相册",
                 direction="upload",
-                nas_path="/MiShare/Photos",
+                nas_path="/nas/pool0/u10001/data/Photos",
                 cloud_path="/CloudA/PhotosDone",
             )
             completed_file_a = shared_photos_host / "family-a-completed.jpg"
@@ -234,7 +234,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             task_a_partial = backend.create_task(
                 name="A断点续传视频",
                 direction="download",
-                nas_path="/MiShare/Photos",
+                nas_path="/nas/pool0/u10001/data/Photos",
                 cloud_path="/CloudA/RawVideo",
             )
             part_file_a = backend.create_tracked_partial_artifact(
@@ -266,7 +266,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 )
             )
 
-            # --- Account B logs in (even with the SAME nickname & SAME shared /MiShare/Photos directory!) ---
+            # --- Account B logs in (even with the SAME nickname & SAME shared /nas/pool0/u10001/data/Photos directory!) ---
             backend.start_qr_session()
             gw.next_poll_result = {
                 "status": "authorized",
@@ -290,7 +290,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             task_b = backend.create_task(
                 name="B独立任务",
                 direction="download",
-                nas_path="/MiShare/Photos",
+                nas_path="/nas/pool0/u10001/data/Photos",
                 cloud_path="/CloudB/Studio",
             )
             completed_file_b = shared_photos_host / "studio-b-completed.png"
@@ -329,7 +329,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             res_incomplete = backend.logout_active_account(wipe_local_data=True)
             self.assertFalse(res_incomplete["ok"])
             self.assertEqual(res_incomplete["logoutFailure"], "cleanup_incomplete")
-            self.assertTrue(any(p["path"] == "/MiShare/Photos" for p in res_incomplete["completedPaths"]))
+            self.assertTrue(any(p["path"] == "/nas/pool0/u10001/data/Photos" for p in res_incomplete["completedPaths"]))
             # Account A stays bound so `continue_cleanup` targets Account A
             self.assertEqual(backend.get_status()["reconciliationStatus"], "confirmed_connected")
             self.assertTrue(backend.get_status()["cleanupIncomplete"])
@@ -867,7 +867,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(st_auth["activeAccount"]["quotaUsedText"], "1.0 KB")
 
                 # 1. Multipart 115 + OSS upload: fails on Part 2 once -> saves checkpoint -> `resume` calls `/open/upload/resume` and uploads ONLY Part 2!
-                photos_host = pool_mount / "u10001" / "MiShare" / "Photos"
+                photos_host = pool_mount / "u10001" / "data" / "Photos"
                 photos_host.mkdir(parents=True, exist_ok=True)
                 local_photo_bytes = b"P" * 65536 + b"Q" * 29464  # 95,000 B -> 2 parts (65536 + 29464)
                 (photos_host / "vacation.raw").write_bytes(local_photo_bytes)
@@ -875,7 +875,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 up_task = backend.create_task(
                     name="115真实OSS分块上传",
                     direction="upload",
-                    nas_path="/MiShare/Photos",
+                    nas_path="/nas/pool0/u10001/data/Photos",
                     cloud_path="/CloudBackup/Photos",
                     schedule="manual",
                 )
@@ -928,7 +928,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 dl_task = backend.create_task(
                     name="115真实断点下载",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/CloudBackup/Docs",
                     schedule="manual",
                 )
@@ -954,17 +954,17 @@ class CloudSyncBackendTest(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(cur_dl["serverConfirmedCompleted"])
                 self.assertIn("bytes=65536-", range_headers_seen)
-                downloaded_file = pool_mount / "u10001" / "MiShare" / "Documents" / "remote-archive.bin"
+                downloaded_file = pool_mount / "u10001" / "data" / "Documents" / "remote-archive.bin"
                 self.assertEqual(downloaded_file.read_bytes(), download_payload)
 
                 # 3. Periodic scheduler (`1h`) dispatches real 115 OSS upload automatically when clock advances
-                sched_host = pool_mount / "u10001" / "MiShare" / "ScheduledSet"
+                sched_host = pool_mount / "u10001" / "data" / "ScheduledSet"
                 sched_host.mkdir(parents=True, exist_ok=True)
                 (sched_host / "hourly-note.txt").write_bytes(b"scheduled-sync-payload")
                 sched_task = backend.create_task(
                     name="每小时自动同步",
                     direction="upload",
-                    nas_path="/MiShare/ScheduledSet",
+                    nas_path="/nas/pool0/u10001/data/ScheduledSet",
                     cloud_path="/CloudBackup/Hourly",
                     schedule="1h",
                 )
@@ -1231,14 +1231,14 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(st_conn["activeAccount"]["accountId"], "ali-real-owner")
 
                 # 1. Resumable AliyunDrive multipart upload (`create` -> `PUT` Part 1 -> Part 2 fails -> `getUploadUrl` Part 2 -> `complete`)
-                up_dir = pool_mount / "u10001" / "MiShare" / "Photos"
+                up_dir = pool_mount / "u10001" / "data" / "Photos"
                 up_dir.mkdir(parents=True, exist_ok=True)
                 ali_payload = b"U" * 65536 + b"V" * 18000
                 (up_dir / "alipan-movie.mp4").write_bytes(ali_payload)
                 up_task = backend.create_task(
                     name="阿里云盘分片续传上传",
                     direction="upload",
-                    nas_path="/MiShare/Photos",
+                    nas_path="/nas/pool0/u10001/data/Photos",
                     cloud_path="/AliBackup/Movies",
                     schedule="manual",
                 )
@@ -1269,7 +1269,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 dl_task = backend.create_task(
                     name="阿里云盘分页断点下载",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/AliBackup/Docs",
                     schedule="manual",
                 )
@@ -1317,7 +1317,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(cur_dl["serverConfirmedCompleted"])
                 self.assertIn("bytes=65536-", ali_range_seen)
-                docs_host = pool_mount / "u10001" / "MiShare" / "Documents"
+                docs_host = pool_mount / "u10001" / "data" / "Documents"
                 self.assertEqual((docs_host / "alpha.bin").read_bytes(), doc_page1_bytes)
                 self.assertEqual((docs_host / "beta.bin").read_bytes(), doc_page2_bytes)
             finally:
@@ -1522,21 +1522,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                         try:
                             backend.verify_and_save_app_id(app_id)
                             backend.poll_qr_session()
-                            photos_dir = pool_mount / "u10001" / "MiShare" / "Photos"
+                            photos_dir = pool_mount / "u10001" / "data" / "Photos"
                             photos_dir.mkdir(parents=True, exist_ok=True)
                             (photos_dir / "must-not-fake-complete.bin").write_bytes(b"X" * 8192)
 
                             up_task = backend.create_task(
                                 name="HTTP200错误上传测试",
                                 direction="upload",
-                                nas_path="/MiShare/Photos",
+                                nas_path="/nas/pool0/u10001/data/Photos",
                                 cloud_path="/CloudErr/Upload",
                                 schedule="manual",
                             )
                             dl_task = backend.create_task(
                                 name="HTTP200错误下载测试",
                                 direction="download",
-                                nas_path="/MiShare/Documents",
+                                nas_path="/nas/pool0/u10001/data/Documents",
                                 cloud_path="/CloudErr/Download",
                                 schedule="manual",
                             )
@@ -1749,8 +1749,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 scheduler_poll_sec=0.5,
             )
             try:
-                docs_host = pool_mount / "u10001" / "MiShare" / "Documents"
-                photos_host = pool_mount / "u10001" / "MiShare" / "Photos"
+                docs_host = pool_mount / "u10001" / "data" / "Documents"
+                photos_host = pool_mount / "u10001" / "data" / "Photos"
 
                 # --- Window A: Worker blocked inside `urlopen` BEFORE response headers arrive ---
                 backend.verify_and_save_app_id("ali-race-app-01")
@@ -1758,7 +1758,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 dl_task_a = backend.create_task(
                     name="阻塞响应头下载竞态",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/Race/Docs",
                     schedule="manual",
                 )
@@ -1784,7 +1784,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 dl_task_b = backend.create_task(
                     name="流式中途句柄打开退出竞态",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/Race/Docs",
                     schedule="manual",
                 )
@@ -1817,7 +1817,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 up_task_c = backend.create_task(
                     name="分片上传会话清理竞态",
                     direction="upload",
-                    nas_path="/MiShare/Photos",
+                    nas_path="/nas/pool0/u10001/data/Photos",
                     cloud_path="/Race/Uploads",
                     schedule="manual",
                 )
@@ -1999,9 +1999,9 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            up_115_dir = pool_mount / "u10001" / "MiShare" / "Mutate115"
-            up_ali_dir = pool_mount / "u10001" / "MiShare" / "MutateAliUp"
-            dl_ali_dir = pool_mount / "u10001" / "MiShare" / "MutateAliDl"
+            up_115_dir = pool_mount / "u10001" / "data" / "Mutate115"
+            up_ali_dir = pool_mount / "u10001" / "data" / "MutateAliUp"
+            dl_ali_dir = pool_mount / "u10001" / "data" / "MutateAliDl"
             up_115_dir.mkdir(parents=True, exist_ok=True)
             up_ali_dir.mkdir(parents=True, exist_ok=True)
             dl_ali_dir.mkdir(parents=True, exist_ok=True)
@@ -2180,7 +2180,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 t115 = backend_115.create_task(
                     name="115目录变更续传验证",
                     direction="upload",
-                    nas_path="/MiShare/Mutate115",
+                    nas_path="/nas/pool0/u10001/data/Mutate115",
                     cloud_path="/Backup/Mutate115",
                     schedule="manual",
                 )
@@ -2415,7 +2415,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 t_ali_up = backend_ali.create_task(
                     name="阿里云盘上传新增文件续传对账",
                     direction="upload",
-                    nas_path="/MiShare/MutateAliUp",
+                    nas_path="/nas/pool0/u10001/data/MutateAliUp",
                     cloud_path="/AliBackup/MutateUp",
                     schedule="manual",
                 )
@@ -2445,7 +2445,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 t_ali_dl = backend_ali.create_task(
                     name="阿里云盘下载远端新增文件续传对账",
                     direction="download",
-                    nas_path="/MiShare/MutateAliDl",
+                    nas_path="/nas/pool0/u10001/data/MutateAliDl",
                     cloud_path="/AliBackup/MutateDl",
                     schedule="manual",
                 )
@@ -2576,7 +2576,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             sub1 = "2026-11-13-Autumn-Archive-HighDynamicRange-Original-Series"
             sub2 = "Collection_A_FullFrame_Uncompressed_RAW_Master_Sequence"
-            album_dir = pool_mount / "u10001" / "MiShare" / "LargePhotoAlbum" / sub1 / sub2
+            album_dir = pool_mount / "u10001" / "data" / "LargePhotoAlbum" / sub1 / sub2
             album_dir.mkdir(parents=True, exist_ok=True)
 
             sample_payload = b"RAW-PHOTO-16BYTE"
@@ -2702,7 +2702,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 lg_task = backend1.create_task(
                     name="4600张照片超1MiB账本续传",
                     direction="upload",
-                    nas_path="/MiShare/LargePhotoAlbum",
+                    nas_path="/nas/pool0/u10001/data/LargePhotoAlbum",
                     cloud_path="/AliBackup/LargePhotoAlbum",
                     schedule="manual",
                 )
@@ -2731,7 +2731,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 backend1.close()
 
             # Insert a brand-new head file while paused, then restart `CloudSyncBackend` and resume!
-            (pool_mount / "u10001" / "MiShare" / "LargePhotoAlbum" / "00-inserted-after-pause.arw").write_bytes(
+            (pool_mount / "u10001" / "data" / "LargePhotoAlbum" / "00-inserted-after-pause.arw").write_bytes(
                 new_head_payload
             )
             backend2 = CloudSyncBackend(
@@ -2819,7 +2819,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 task = backend.create_task(
                     name="关键相册备份",
                     direction="upload",
-                    nas_path="/MiShare/Photos",
+                    nas_path="/nas/pool0/u10001/data/Photos",
                     cloud_path="/Backup/Photos",
                     schedule="manual",
                 )
@@ -3021,7 +3021,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 dl_task = backend.create_task(
                     name="中文文件名分片防碰撞",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/FestivalDocs",
                     schedule="manual",
                 )
@@ -3038,7 +3038,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 backend.mutate_task(task_id=dl_task["id"], action="run_now")
                 self.assertTrue(mid_entered.wait(timeout=4.0))
-                docs_dir = pool_mount / "u10001" / "MiShare" / "Documents"
+                docs_dir = pool_mount / "u10001" / "data" / "Documents"
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and not any(
                     p.is_file() and p.stat().st_size >= 65536 for p in docs_dir.glob(".*.part")
@@ -3319,21 +3319,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                 sched_inflight = b1.create_task(
                     name="崩溃中断的定时任务",
                     direction="upload",
-                    nas_path="/MiShare/Photos",
+                    nas_path="/nas/pool0/u10001/data/Photos",
                     cloud_path="/Backup/Photos",
                     schedule="6h",
                 )
                 manual_confirming = b1.create_task(
                     name="崩溃中断的手动确认任务",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/Backup/Docs",
                     schedule="manual",
                 )
                 manual_paused = b1.create_task(
                     name="用户主动暂停的定时任务",
                     direction="upload",
-                    nas_path="/MiShare/Downloads",
+                    nas_path="/nas/pool0/u10001/data/Downloads",
                     cloud_path="/Backup/Downloads",
                     schedule="1h",
                 )
@@ -3493,7 +3493,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 dl_task = backend.create_task(
                     name="JSON配置文件下载",
                     direction="download",
-                    nas_path="/MiShare/Documents",
+                    nas_path="/nas/pool0/u10001/data/Documents",
                     cloud_path="/Configs",
                     schedule="manual",
                 )
@@ -3506,7 +3506,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         break
                     time.sleep(0.03)
                 self.assertTrue(cur.get("serverConfirmedCompleted"), f"unexpected task state: {cur}")
-                saved_json = pool_mount / "u10001" / "MiShare" / "Documents" / "draft.json"
+                saved_json = pool_mount / "u10001" / "data" / "Documents" / "draft.json"
                 self.assertEqual(saved_json.read_bytes(), json_doc_bytes)
             finally:
                 backend.close()
@@ -3519,7 +3519,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            photos_dir = pool_mount / "u10001" / "MiShare" / "Photos"
+            photos_dir = pool_mount / "u10001" / "data" / "Photos"
             photos_dir.mkdir(parents=True, exist_ok=True)
             (photos_dir / "keep.jpg").write_bytes(b"UNCHANGED-PHOTO-BYTES")
             (photos_dir / "edit.txt").write_bytes(b"v1-notes")
@@ -3734,7 +3734,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     sched_task = backend.create_task(
                         name="阿里云盘定时增量上传",
                         direction="upload",
-                        nas_path="/MiShare/Photos",
+                        nas_path="/nas/pool0/u10001/data/Photos",
                         cloud_path="/ScheduledPhotos",
                         schedule="1h",
                     )
@@ -3780,7 +3780,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            docs_dir = pool_mount / "u10001" / "MiShare" / "Documents"
+            docs_dir = pool_mount / "u10001" / "data" / "Documents"
             docs_dir.mkdir(parents=True, exist_ok=True)
             (docs_dir / "token-renew.txt").write_bytes(b"auto-refresh-payload")
 
@@ -3964,7 +3964,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     t115 = b115.create_task(
                         name="115令牌过期自动续期同步",
                         direction="upload",
-                        nas_path="/MiShare/Documents",
+                        nas_path="/nas/pool0/u10001/data/Documents",
                         cloud_path="/Renew115",
                         schedule="1h",
                     )
@@ -4012,7 +4012,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     tali = bali.create_task(
                         name="阿里云令牌过期自动续期同步",
                         direction="upload",
-                        nas_path="/MiShare/Documents",
+                        nas_path="/nas/pool0/u10001/data/Documents",
                         cloud_path="/RenewAli",
                         schedule="1h",
                     )
@@ -4043,8 +4043,8 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "MiShare" / "Documents").mkdir(parents=True, exist_ok=True)
-            (pool_mount / "u10001" / "MiShare" / "Documents" / "doc.txt").write_bytes(b"pkce-and-refresh-doc")
+            (pool_mount / "u10001" / "data" / "Documents").mkdir(parents=True, exist_ok=True)
+            (pool_mount / "u10001" / "data" / "Documents" / "doc.txt").write_bytes(b"pkce-and-refresh-doc")
 
             challenges_115: dict[str, str] = {}
             challenges_ali: dict[str, str] = {}
@@ -4282,7 +4282,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     task_ali = bali_restarted.create_task(
                         name="并发续期验证任务",
                         direction="upload",
-                        nas_path="/MiShare/Documents",
+                        nas_path="/nas/pool0/u10001/data/Documents",
                         cloud_path="/ConcurrentRefresh",
                         schedule="manual",
                     )

@@ -61,8 +61,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskName, setNewTaskName] = useState<string>(`${providerMeta.providerName}增量同步`);
   const [newTaskDirection, setNewTaskDirection] = useState<WebdavDirection>('upload');
-  const [newTaskNasPath, setNewTaskNasPath] = useState<string>('/MiShare/Photos');
-  const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('/Backup/MiNAS_Photos');
+  const [newTaskNasPath, setNewTaskNasPath] = useState<string>(() =>
+    executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '',
+  );
+  const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>(() =>
+    executionMode === 'demo' ? '/Backup/MiNAS_Photos' : '',
+  );
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'cloud' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -70,6 +74,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   useEffect(() => {
     setState(createInitialCloudSyncState(providerId, executionMode));
     setHadPreviousConnection(executionMode === 'demo');
+    setNewTaskNasPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
+    setNewTaskCloudPath(executionMode === 'demo' ? '/Backup/MiNAS_Photos' : '');
     setNewTaskModalOpen(false);
     setFolderPickerTarget(null);
     setNotice(null);
@@ -1162,7 +1168,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             folderPickerTarget === 'nas' ? '小米 NAS 本地存储池' : providerMeta.providerName
           }
           directories={
-            folderPickerTarget === 'nas' ? DEFAULT_NAS_DIRECTORIES : DEFAULT_CLOUD_DIRECTORIES
+            folderPickerTarget === 'nas'
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : [])
+              : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : [])
           }
           initialPath={folderPickerTarget === 'nas' ? newTaskNasPath : newTaskCloudPath}
           triggerElementId={

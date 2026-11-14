@@ -123,7 +123,7 @@ class DownloadBackendTest(unittest.TestCase):
                     for bad_uri in bad_uris:
                         bad_req = urllib.request.Request(
                             f"{base}/api/tasks",
-                            data=json.dumps({"sourceUri": bad_uri, "savePath": "/MiShare/MediaLibrary"}).encode("utf-8"),
+                            data=json.dumps({"sourceUri": bad_uri, "savePath": "/nas/pool0/u10001/data/MediaLibrary"}).encode("utf-8"),
                             headers=hdrs,
                             method="POST",
                         )
@@ -165,7 +165,7 @@ class DownloadBackendTest(unittest.TestCase):
                         data=json.dumps(
                             {
                                 "sourceUri": "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04-arm64.iso",
-                                "savePath": "/MiShare/MediaLibrary",
+                                "savePath": "/nas/pool0/u10001/data/MediaLibrary",
                             }
                         ).encode("utf-8"),
                         headers=hdrs,
@@ -198,8 +198,8 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(ctx_early.exception.code, 409)
                     ctx_early.exception.close()
 
-                    # Write actual payload + unrelated neighbor file in /MiShare/MediaLibrary
-                    media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+                    # Write actual payload + unrelated neighbor file in /nas/pool0/u10001/data/MediaLibrary
+                    media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
                     payload_file = media_host / "Ubuntu-24.04-arm64.iso"
                     neighbor_file = media_host / "KeepMyFamilyMovie.mkv"
                     payload_file.write_bytes(b"iso-bytes-12")
@@ -259,7 +259,7 @@ class DownloadBackendTest(unittest.TestCase):
             with self.assertRaises(SecurityBoundaryError) as ctx_mx_down:
                 unreachable_mx.create_task(
                     source_uri="https://mirrors.example.com/debian.iso",
-                    save_path="/MiShare/MediaLibrary",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
             self.assertEqual(ctx_mx_down.exception.code, "ENGINE_UNAVAILABLE")
             self.assertEqual(unreachable_mx.get_status()["tasks"], [])
@@ -425,18 +425,18 @@ class DownloadBackendTest(unittest.TestCase):
                 )
                 created_http = mx_backend.create_task(
                     source_uri="https://mirrors.example.com/debian.iso",
-                    save_path="/MiShare/MediaLibrary",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 created_bt = mx_backend.create_task(
                     source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=ArchLinux.iso",
-                    save_path="/MiShare/MediaLibrary",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 mx_backend.mutate_task(task_id=created_http["id"], action="pause")
                 mx_backend.mutate_task(task_id=created_http["id"], action="resume")
                 mx_backend.update_speed_limits(download_limit_mib=90, upload_limit_mib=15)
 
                 # Mark engine task completed on Motrix Server + write 14-byte payload -> verify_complete via query channels!
-                media_dir = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+                media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
                 (media_dir / "debian.iso").write_bytes(b"debian-14bytes")
                 motrix_tasks["mtx-id-1"]["status"] = "completed"
                 motrix_tasks["mtx-id-1"]["downloadedBytes"] = 14
@@ -477,7 +477,7 @@ class DownloadBackendTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError) as ctx_unauth:
                     unauth_mx.create_task(
                         source_uri="https://mirrors.example.com/unauth.iso",
-                        save_path="/MiShare/MediaLibrary",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
                     )
                 self.assertEqual(ctx_unauth.exception.code, "ENGINE_RPC_ERROR")
 
@@ -486,7 +486,7 @@ class DownloadBackendTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError) as ctx_inv_src:
                     mx_backend.create_task(
                         source_uri="https://mirrors.example.com/fail.iso",
-                        save_path="/MiShare/MediaLibrary",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
                     )
                 self.assertEqual(ctx_inv_src.exception.code, "ENGINE_RPC_ERROR")
 
@@ -551,7 +551,7 @@ class DownloadBackendTest(unittest.TestCase):
                 )
                 qb_task = qb_backend.create_task(
                     source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu.iso",
-                    save_path="/MiShare/MediaLibrary",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 qb_backend.mutate_task(task_id=qb_task["id"], action="pause")
                 qb_backend.mutate_task(task_id=qb_task["id"], action="resume")
@@ -571,7 +571,7 @@ class DownloadBackendTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError) as ctx_qb_fail:
                     qb_backend.create_task(
                         source_uri="magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=Bad.iso",
-                        save_path="/MiShare/MediaLibrary",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
                     )
                 self.assertEqual(ctx_qb_fail.exception.code, "ENGINE_RPC_ERROR")
             finally:
@@ -582,7 +582,7 @@ class DownloadBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+            media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
             media_host.mkdir(parents=True, exist_ok=True)
 
             # Pre-existing same-name file already sitting on disk BEFORE create_task!
@@ -599,7 +599,7 @@ class DownloadBackendTest(unittest.TestCase):
             )
             t1 = backend.create_task(
                 source_uri="https://mirrors.example.com/SameNameRelease.iso",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             tid1 = t1["id"]
 
@@ -637,7 +637,7 @@ class DownloadBackendTest(unittest.TestCase):
             # 4. Multi-file torrent manifest: requires EVERY file in manifest to exist in sandbox with exact size!
             t2 = backend.create_task(
                 source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=SeasonPack",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             tid2 = t2["id"]
             pack_dir = media_host / "SeasonPack"
@@ -777,7 +777,7 @@ class DownloadBackendTest(unittest.TestCase):
                 )
                 created = qb_backend.create_task(
                     source_uri="https://releases.example.com/Fedora-41.torrent",
-                    save_path="/MiShare/MediaLibrary",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 self.assertTrue(submitted_tags[0].startswith("xmhub-"))
                 self.assertGreaterEqual(info_polls[0], 2)
@@ -828,7 +828,7 @@ class DownloadBackendTest(unittest.TestCase):
                 ConcurrentQbHandler.do_GET = delayed_get  # type: ignore[method-assign]
                 delayed_task = qb_backend.create_task(
                     source_uri="https://releases.example.com/Debian-13-Delayed.torrent",
-                    save_path="/MiShare/MediaLibrary",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 self.assertTrue(qb_backend._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
                 # Once qBittorrent materializes the torrent, `get_status()` binds `engineGid` to real hash `"cccc" * 10`!
@@ -855,7 +855,7 @@ class DownloadBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+            media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
             media_host.mkdir(parents=True, exist_ok=True)
 
             # 1. Pre-existing `existing.txt` created BEFORE `create_task`
@@ -872,7 +872,7 @@ class DownloadBackendTest(unittest.TestCase):
             )
             t_zero = backend.create_task(
                 source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=existing.txt",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             driver.completion_by_gid["gid-1"] = {
                 "engineCompleted": False,
@@ -888,7 +888,7 @@ class DownloadBackendTest(unittest.TestCase):
             # 2. Magnet WITHOUT `dn=` (placeholder name) + unverified multi-file torrent deleted mid-download
             t_nodn = backend.create_task(
                 source_uri="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             self.assertTrue(t_nodn["name"].startswith("新建下载任务-"))
             album_dir = media_host / "LosslessAlbum"
@@ -924,7 +924,7 @@ class DownloadBackendTest(unittest.TestCase):
             foreign_aria2_sidecar.write_bytes(b"other-task-aria2-control")
             t_report = backend.create_task(
                 source_uri="magnet:?xt=urn:btih:223344556677889900aabbccddeeff0011223344&dn=report",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             driver.completion_by_gid["gid-3"] = {
                 "engineCompleted": False,
@@ -941,7 +941,7 @@ class DownloadBackendTest(unittest.TestCase):
             preexisting_archive.write_bytes(b"important-preexisting-zip-29b")
             t_nodn_collide = backend.create_task(
                 source_uri="magnet:?xt=urn:btih:3344556677889900aabbccddeeff001122334455",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             self.assertNotEqual(t_nodn_collide["name"], "UserArchive.zip")
             new_readme = media_host / "BundleReadme.txt"
@@ -967,7 +967,7 @@ class DownloadBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+            media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
             driver = StubDownloadDriver()
             backend = DownloadBackend(
                 provider_id="motrix",
@@ -978,7 +978,7 @@ class DownloadBackendTest(unittest.TestCase):
             )
             created = backend.create_task(
                 source_uri="https://mirrors.example.com/LiveImage.iso",
-                save_path="/MiShare/MediaLibrary",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
             )
             tid = created["id"]
             target_file = media_host / "LiveImage.iso"

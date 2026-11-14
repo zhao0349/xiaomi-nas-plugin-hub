@@ -50,21 +50,47 @@ class SecurityBaselineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pool_mount = Path(tmp) / "nas" / "pool0"
             sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
-            defaults = sandbox.ensure_default_directories()
-            self.assertIn("/MiShare/Photos", defaults)
 
-            logical, host_path = sandbox.normalize_logical_and_host_path("/MiShare/Photos/2026")
-            self.assertEqual(logical, "/MiShare/Photos/2026")
-            self.assertTrue(str(host_path).startswith(str(sandbox.owner_root)))
+            # Read-only directory listing must NOT create directories on disk when absent
+            self.assertEqual(sandbox.list_directories(), [])
+            self.assertFalse(pool_mount.exists())
+
+            # Simulate real Xiaomi NAS pool layout: <owner>/data (user folders) and <owner>/bak (firmware RAID1)
+            user_folder = pool_mount / "u10001" / "data" / "FamilyPhotos"
+            bak_folder = pool_mount / "u10001" / "bak" / "ReplicaSet"
+            user_folder.mkdir(parents=True)
+            bak_folder.mkdir(parents=True)
+
+            listed = sandbox.list_directories()
+            self.assertEqual(
+                listed,
+                ["/nas/pool0/u10001/data", "/nas/pool0/u10001/data/FamilyPhotos"],
+            )
+            # Ensure no preset folders were injected into <owner> or <owner>/data
+            self.assertEqual([p.name for p in (pool_mount / "u10001" / "data").iterdir()], ["FamilyPhotos"])
+
+            logical, host_path = sandbox.normalize_logical_and_host_path("/nas/pool0/u10001/data/FamilyPhotos/2026")
+            self.assertEqual(logical, "/nas/pool0/u10001/data/FamilyPhotos/2026")
+            self.assertTrue(str(host_path).startswith(str(sandbox.data_root)))
 
             explicit_logical, _ = sandbox.normalize_logical_and_host_path(
-                "/nas/pool0/u10001/CustomVault"
+                "/nas/pool0/10001/data/CustomVault"
             )
-            self.assertEqual(explicit_logical, "/nas/pool0/u10001/CustomVault")
+            self.assertEqual(explicit_logical, "/nas/pool0/u10001/data/CustomVault")
 
-            created = sandbox.create_subdirectory("/MiShare/Documents", "Tax2026")
-            self.assertEqual(created, "/MiShare/Documents/Tax2026")
-            self.assertIn("/MiShare/Documents/Tax2026", sandbox.list_directories("/MiShare/Documents"))
+            docs_root = sandbox.create_subdirectory("/nas/pool0/u10001/data", "Documents")
+            created = sandbox.create_subdirectory(docs_root, "Tax2026")
+            self.assertEqual(created, "/nas/pool0/u10001/data/Documents/Tax2026")
+            self.assertIn(
+                "/nas/pool0/u10001/data/Documents/Tax2026",
+                sandbox.list_directories("/nas/pool0/u10001/data/Documents"),
+            )
+
+            # Firmware RAID1 dynamic backup directory (/nas/pool0/<owner>/bak) must be explicitly denied
+            for bak_path in ("/nas/pool0/u10001/bak", "/nas/pool0/u10001/bak/ReplicaSet", "/nas/pool0/10001/bak"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_bak:
+                    sandbox.normalize_logical_and_host_path(bak_path)
+                self.assertEqual(ctx_bak.exception.code, "FIRMWARE_BACKUP_DIR_DENIED")
 
             forbidden_inputs = [
                 "/etc/passwd",
@@ -72,10 +98,13 @@ class SecurityBaselineTest(unittest.TestCase):
                 "/var/run/docker.sock",
                 "/data/plugin/plugin-hub",
                 "/data/docker/volumes",
-                "/MiShare/../../etc/shadow",
-                "/nas/pool0/u10002/MiShare/Photos",
+                "/nas/pool0/u10001/data/../../../etc/shadow",
+                "/nas/pool0/u10001",
+                "/nas/pool0/u10001/OutsideData",
+                "/MiShare/Photos",
+                "/nas/pool0/u10002/data/Photos",
                 r"D:\Workspace\StudioProjects",
-                "/MiShare/bad\x00name",
+                "/nas/pool0/u10001/data/bad\x00name",
             ]
             for bad_path in forbidden_inputs:
                 with self.subTest(bad_path=bad_path):
@@ -85,8 +114,10 @@ class SecurityBaselineTest(unittest.TestCase):
             # Pool readiness & mount verification (`require_ready=True`, `require_mount=True`)
             missing_pool = Path(tmp) / "uncreated-pool0"
             strict_missing = DataPoolSandbox(pool_mount=missing_pool, owner_id="u10001", require_ready=True)
+            self.assertEqual(strict_missing.list_directories(), [])
+            self.assertFalse(missing_pool.exists())
             with self.assertRaises(SecurityBoundaryError) as ctx_missing:
-                strict_missing.ensure_default_directories()
+                strict_missing.ensure_host_dir("/nas/pool0/u10001/data/Photos")
             self.assertEqual(ctx_missing.exception.code, "DATA_POOL_NOT_READY")
             self.assertEqual(ctx_missing.exception.status, 503)
             self.assertFalse(missing_pool.exists())
@@ -101,7 +132,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 mount_checker=lambda _p: False,
             )
             with self.assertRaises(SecurityBoundaryError) as ctx_unmounted:
-                strict_unmounted.ensure_host_dir("/MiShare/Photos")
+                strict_unmounted.ensure_host_dir("/nas/pool0/u10001/data/Photos")
             self.assertEqual(ctx_unmounted.exception.code, "DATA_POOL_NOT_READY")
             self.assertEqual(ctx_unmounted.exception.status, 503)
             self.assertEqual(list(unmounted_stub.iterdir()), [])

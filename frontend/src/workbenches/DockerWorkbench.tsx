@@ -119,8 +119,8 @@ services:
     ports:
       - "8096:8096"
     volumes:
-      - /MiShare/Docker/jellyfin/config:/config
-      - /MiShare/MediaLibrary:/media:ro
+      - /nas/pool0/u10001/data/docker/jellyfin/config:/config
+      - /nas/pool0/u10001/data/media:/media:ro
 `;
 
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({

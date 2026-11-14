@@ -1245,7 +1245,6 @@ class DownloadBackend:
     def get_status(self, task_filter: str = "all") -> dict[str, Any]:
         if task_filter not in VALID_FILTERS:
             raise SecurityBoundaryError("INVALID_FILTER", "无效的任务状态过滤条件", int(HTTPStatus.BAD_REQUEST))
-        self.sandbox.ensure_default_directories()
         with self._lock:
             self._reconcile_live_tasks_locked()
             all_views = [self._public_task_view(t) for t in self._state["tasks"]]
@@ -1263,7 +1262,7 @@ class DownloadBackend:
                 },
                 "tasks": filtered,
                 "totalCount": len(all_views),
-                "directories": self.sandbox.list_directories("/MiShare"),
+                "directories": self.sandbox.list_directories(),
             }
 
     def update_speed_limits(
@@ -1629,7 +1628,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/directories":
             if not self._require_auth(mutate=False):
                 return
-            parent = params.get("parent", ["/MiShare"])[0]
+            parent = params.get("parent", [""])[0]
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "directories": self.dl_server.backend.sandbox.list_directories(parent)},
@@ -1653,7 +1652,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
-            parent = str(body.get("parentPath", "/MiShare"))
+            parent = str(body.get("parentPath", "")).strip() or self.dl_server.backend.sandbox.default_logical_root
             created = self.dl_server.backend.sandbox.create_subdirectory(
                 parent,
                 str(body.get("name", "")),
@@ -1674,7 +1673,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             body = self._read_json_object(allowed_keys={"sourceUri", "savePath"})
             task = self.dl_server.backend.create_task(
                 source_uri=str(body.get("sourceUri", "")),
-                save_path=str(body.get("savePath", "/MiShare/MediaLibrary")),
+                save_path=str(body.get("savePath", "")),
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})
             return

@@ -131,34 +131,34 @@ test('Type B Task Completion ProgressBar stays blue at 95% and 100% confirming, 
 
 test('WebDAV task form direction toggle swaps route summary endpoints while connection change resets remote path', () => {
   let form = createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS);
-  form = setWebdavDirectoryPath(form, 'nas', '/MiShare/Photos');
+  form = setWebdavDirectoryPath(form, 'nas', '/nas/pool0/u10001/data/Photos');
   form = setWebdavDirectoryPath(form, 'remote', '/Backup/Photos');
 
   const uploadRoute = computeWebdavRouteSummary(form, SEED_WEBDAV_CONNECTIONS);
-  assert.equal(uploadRoute.source, 'NAS (/MiShare/Photos)');
+  assert.equal(uploadRoute.source, 'NAS (/nas/pool0/u10001/data/Photos)');
   assert.equal(uploadRoute.destination, '家庭备份盘 (/Backup/Photos)');
   assert.equal(canSaveWebdavTask(form), true);
 
   // Direction toggle only swaps source/destination, preserving both paths
   const downloadForm = setWebdavDirection(form, 'download');
-  assert.equal(downloadForm.nasPath, '/MiShare/Photos');
+  assert.equal(downloadForm.nasPath, '/nas/pool0/u10001/data/Photos');
   assert.equal(downloadForm.remotePath, '/Backup/Photos');
   const downloadRoute = computeWebdavRouteSummary(downloadForm, SEED_WEBDAV_CONNECTIONS);
   assert.equal(downloadRoute.source, '家庭备份盘 (/Backup/Photos)');
-  assert.equal(downloadRoute.destination, 'NAS (/MiShare/Photos)');
+  assert.equal(downloadRoute.destination, 'NAS (/nas/pool0/u10001/data/Photos)');
 
   // Connection switch preserves task name, direction, NAS path, and schedule, but resets remotePath
   const switchedForm = setWebdavConnection(form, 'conn-work', SEED_WEBDAV_CONNECTIONS);
   assert.equal(switchedForm.name, form.name);
   assert.equal(switchedForm.direction, 'upload');
-  assert.equal(switchedForm.nasPath, '/MiShare/Photos');
+  assert.equal(switchedForm.nasPath, '/nas/pool0/u10001/data/Photos');
   assert.equal(switchedForm.schedule, '6h');
   assert.equal(switchedForm.remotePath, '');
   assert.equal(switchedForm.remotePlaceholder, '请选择工作盘中的目录');
   assert.equal(canSaveWebdavTask(switchedForm), false);
 
   const switchedRoute = computeWebdavRouteSummary(switchedForm, SEED_WEBDAV_CONNECTIONS);
-  assert.equal(switchedRoute.source, 'NAS (/MiShare/Photos)');
+  assert.equal(switchedRoute.source, 'NAS (/nas/pool0/u10001/data/Photos)');
   assert.equal(switchedRoute.destination, '待选择');
 
   const reselectedForm = setWebdavDirectoryPath(switchedForm, 'remote', '/Projects/2026');
@@ -260,7 +260,7 @@ test('qBittorrent task status filter and fault-tolerant download task name parse
       serverConfirmedCompleted: false,
       status: 'transferring' as const,
       category: 'downloading' as const,
-      savePath: '/MiShare/Downloads',
+      savePath: '/nas/pool0/u10001/data',
       peersText: '28/45',
     },
     {
@@ -274,7 +274,7 @@ test('qBittorrent task status filter and fault-tolerant download task name parse
       serverConfirmedCompleted: true,
       status: 'completed' as const,
       category: 'completed' as const,
-      savePath: '/MiShare/Downloads',
+      savePath: '/nas/pool0/u10001/data',
       peersText: '0/12',
     },
   ];
@@ -344,7 +344,7 @@ test('Cloud Sync dual-level logout modal switches copy and button in-place and i
   assert.equal(level2.primaryButtonLabel, '清理并退出');
   assert.equal(level2.primaryButtonTone, 'danger');
   assert.equal(level2.showCompletedPaths, true);
-  assert.ok(level2.formattedCompletedPaths.includes('NAS · /MiShare/Photos'));
+  assert.ok(level2.formattedCompletedPaths.includes('NAS · /nas/pool0/u10001/data/Photos'));
   assert.ok(level2.formattedCompletedPaths.includes('115 网盘 · /Backup/MiNAS_Photos'));
 
   // Test Level 1 logout preserves App ID and pauses unfinished tasks
@@ -561,28 +561,28 @@ test('Live mode initial CloudSync state is strictly unconfigured with zero fake 
 });
 
 test('FolderBrowserModal subfolder creation guard rejects fake directory creation in live mode and allows sandbox creation in demo mode', () => {
-  const dirs = ['/MiShare', '/MiShare/Photos'];
+  const dirs = ['/nas/pool0/u10001/data', '/nas/pool0/u10001/data/Photos'];
 
   const liveAttempt = resolveCreateSubfolderAttempt({
     executionMode: 'live',
-    currentPath: '/MiShare/Photos',
+    currentPath: '/nas/pool0/u10001/data/Photos',
     customSubfolder: '2026_RAW',
     availableDirs: dirs,
   });
   assert.equal(liveAttempt.allowed, false);
   assert.deepEqual(liveAttempt.nextDirectories, dirs);
-  assert.equal(liveAttempt.selectedPath, '/MiShare/Photos');
+  assert.equal(liveAttempt.selectedPath, '/nas/pool0/u10001/data/Photos');
   assert.ok(liveAttempt.message?.includes('真实设备模式'));
 
   const demoAttempt = resolveCreateSubfolderAttempt({
     executionMode: 'demo',
-    currentPath: '/MiShare/Photos',
+    currentPath: '/nas/pool0/u10001/data/Photos',
     customSubfolder: '2026_RAW',
     availableDirs: dirs,
   });
   assert.equal(demoAttempt.allowed, true);
-  assert.deepEqual(demoAttempt.nextDirectories, ['/MiShare', '/MiShare/Photos', '/MiShare/Photos/2026_RAW']);
-  assert.equal(demoAttempt.selectedPath, '/MiShare/Photos/2026_RAW');
+  assert.deepEqual(demoAttempt.nextDirectories, ['/nas/pool0/u10001/data', '/nas/pool0/u10001/data/Photos', '/nas/pool0/u10001/data/Photos/2026_RAW']);
+  assert.equal(demoAttempt.selectedPath, '/nas/pool0/u10001/data/Photos/2026_RAW');
   assert.ok(demoAttempt.message?.startsWith('[演示模拟]'));
 });
 
@@ -667,7 +667,7 @@ test('PCBackup bridge target enforces fail-closed deviceScope==="local_pc" and c
   // NAS deviceScope rejected
   const nasScopeRejected = resolvePcBackupFolderBridgeOutcome({
     ok: true,
-    path: '/MiShare/Photos',
+    path: '/nas/pool0/u10001/data/Photos',
     deviceScope: 'nas',
     bridgeSource: 'native_host',
   });

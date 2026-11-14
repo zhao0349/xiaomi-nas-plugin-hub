@@ -295,11 +295,12 @@ export const WEBDAV_SCHEDULE_OPTIONS: readonly AdaptivePickerOption<WebdavSchedu
 ] as const;
 
 export const DEFAULT_NAS_DIRECTORIES: readonly string[] = [
-  '/MiShare/Photos',
-  '/MiShare/FamilyVideo',
-  '/MiShare/Documents',
-  '/MiShare/WorkArchive',
-  '/MiShare/MediaLibrary',
+  '/nas/pool0/u10001/data',
+  '/nas/pool0/u10001/data/Photos',
+  '/nas/pool0/u10001/data/FamilyVideo',
+  '/nas/pool0/u10001/data/Documents',
+  '/nas/pool0/u10001/data/WorkArchive',
+  '/nas/pool0/u10001/data/MediaLibrary',
 ] as const;
 
 export const SEED_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
@@ -357,7 +358,7 @@ export function createInitialWebdavTaskForm(
     name: '家庭相册夜间同步',
     direction: 'upload',
     connectionId: firstConn ? firstConn.id : '',
-    nasPath: '/MiShare/Photos',
+    nasPath: firstConn ? '/nas/pool0/u10001/data/Photos' : '',
     remotePath: firstConn?.directories[0] ?? '',
     remotePlaceholder: firstConn ? `请选择${firstConn.name}中的目录` : '请选择远程目录',
     schedule: '6h',
@@ -965,9 +966,9 @@ export function createInitialCloudSyncState(
     quotaUsedText: is115 ? '3.82 TB' : '1.46 TB',
     quotaTotalText: is115 ? '15.00 TB' : '8.00 TB',
     completedPaths: [
-      { side: 'NAS', path: '/MiShare/Photos' },
+      { side: 'NAS', path: '/nas/pool0/u10001/data/Photos' },
       { side: 'CLOUD', path: '/Backup/MiNAS_Photos' },
-      { side: 'NAS', path: '/MiShare/FamilyVideo' },
+      { side: 'NAS', path: '/nas/pool0/u10001/data/FamilyVideo' },
       { side: 'CLOUD', path: '/Backup/MiNAS_Video' },
     ],
   };
@@ -978,7 +979,7 @@ export function createInitialCloudSyncState(
     quotaUsedText: '420 GB',
     quotaTotalText: '5.00 TB',
     completedPaths: [
-      { side: 'NAS', path: '/MiShare/WorkArchive' },
+      { side: 'NAS', path: '/nas/pool0/u10001/data/WorkArchive' },
       { side: 'CLOUD', path: '/StudioBackup/Archive' },
     ],
   };
@@ -1004,7 +1005,7 @@ export function createInitialCloudSyncState(
           accountId: defaultAccountId,
           name: `${providerLabel}相册增量备份`,
           direction: 'upload',
-          nasPath: '/MiShare/Photos',
+          nasPath: '/nas/pool0/u10001/data/Photos',
           cloudPath: '/Backup/MiNAS_Photos',
           schedule: '6h',
           percent: 100,
@@ -1017,7 +1018,7 @@ export function createInitialCloudSyncState(
           accountId: defaultAccountId,
           name: `${providerLabel}家庭视频归档`,
           direction: 'upload',
-          nasPath: '/MiShare/FamilyVideo',
+          nasPath: '/nas/pool0/u10001/data/FamilyVideo',
           cloudPath: '/Backup/MiNAS_Video',
           schedule: '24h',
           percent: 100,

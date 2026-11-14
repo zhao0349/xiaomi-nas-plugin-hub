@@ -2,7 +2,7 @@
 
 Implements the enforceable engineering controls from docs/SECURITY_ARCHITECTURE.md:
 - Descriptor-verified regular file I/O (O_NOFOLLOW + fstat) and 0600 atomic JSON persistence.
-- Owner-scoped external data pool sandbox (/nas/pool0/<owner>) blocking system partition access.
+- Owner-scoped external data pool sandbox (/nas/pool0/<owner>/data) blocking system partition and firmware backup directory access.
 - Domain-separated HMAC session signing, bounded/persistent revocation, and entry-bound sessions.
 - Monotonic-clock sliding-window login rate limiting and graduated weighted risk control
   (cooldown for burst anomalies; rare 0600 lockfile circuit-breaker only on cross-source destructive attacks).
@@ -260,20 +260,13 @@ def derive_domain_key(master_material: str | bytes, domain: str) -> bytes:
 
 
 class DataPoolSandbox:
-    """Anchors all user-configurable NAS business directories inside /nas/pool0/<owner>.
+    """Anchors all user-configurable NAS business directories inside /nas/pool0/<owner>/data.
 
-    Supports logical paths starting with `/MiShare/...` (mapped to `<pool>/<owner>/MiShare/...`)
-    or explicit `/nas/pool0/<owner>/...` paths, while hard-blocking `..`, NUL bytes, Windows drive
-    letters, symlinks escaping the owner pool, and any host system or plugin partition paths.
+    On Xiaomi NAS, `/nas/pool0/<owner>/data` holds regular owner files and user-created folders,
+    while `/nas/pool0/<owner>/bak` is managed by firmware RAID1 dynamic backup. Hard-blocks `..`,
+    NUL bytes, Windows drive letters, symlinks escaping the owner data root, `/nas/pool0/<owner>/bak`,
+    cross-owner pool directories, and any host system or plugin partition paths.
     """
-
-    DEFAULT_LOGICAL_DIRS = (
-        "/MiShare/Photos",
-        "/MiShare/FamilyVideo",
-        "/MiShare/Documents",
-        "/MiShare/WorkArchive",
-        "/MiShare/MediaLibrary",
-    )
 
     def __init__(
         self,
@@ -295,6 +288,12 @@ class DataPoolSandbox:
         self.mount_checker = mount_checker
         self.pool_mount = pool_mount.resolve()
         self.owner_root = (self.pool_mount / self.owner_id).resolve()
+        self.data_root = (self.owner_root / "data").resolve()
+        self.backup_root = (self.owner_root / "bak").resolve()
+
+    @property
+    def default_logical_root(self) -> str:
+        return f"/nas/pool0/{self.owner_id}/data"
 
     def ensure_pool_ready(self) -> None:
         try:
@@ -319,6 +318,8 @@ class DataPoolSandbox:
             )
         self.pool_mount = self._raw_pool_mount.resolve()
         self.owner_root = (self.pool_mount / self.owner_id).resolve()
+        self.data_root = (self.owner_root / "data").resolve()
+        self.backup_root = (self.owner_root / "bak").resolve()
 
     def is_pool_ready(self) -> bool:
         try:
@@ -389,12 +390,20 @@ class DataPoolSandbox:
                     "禁止访问或挂载宿主机系统分区与受管程序目录",
                 )
 
+        data_prefixes = (
+            f"/nas/pool0/{self.owner_id}/data",
+            f"/nas/pool0/{self.uid_num}/data",
+        )
+        bak_prefixes = (
+            f"/nas/pool0/{self.owner_id}/bak",
+            f"/nas/pool0/{self.uid_num}/bak",
+        )
         owner_prefixes = (
             f"/nas/pool0/{self.owner_id}",
             f"/nas/pool0/{self.uid_num}",
         )
         rel_subpath: PurePosixPath | None = None
-        for prefix in owner_prefixes:
+        for prefix in data_prefixes:
             if canonical_input == prefix:
                 rel_subpath = PurePosixPath(".")
                 break
@@ -403,53 +412,60 @@ class DataPoolSandbox:
                 break
 
         if rel_subpath is None:
-            if canonical_input.startswith("/nas/pool0/"):
-                raise SecurityBoundaryError(
-                    "CROSS_OWNER_POOL_DENIED",
-                    "禁止跨出当前机主的数据池目录",
-                )
-            if canonical_input == "/MiShare" or canonical_input.startswith("/MiShare/"):
-                rel_subpath = PurePosixPath(canonical_input.lstrip("/"))
-            elif canonical_input == "/data" or canonical_input.startswith("/data/"):
+            if canonical_input == "/data" or canonical_input.startswith("/data/"):
                 raise SecurityBoundaryError(
                     "SYSTEM_PARTITION_DENIED",
                     "禁止将业务目录指向宿主机 /data 分区",
                 )
-            else:
+            for bak_prefix in bak_prefixes:
+                if canonical_input == bak_prefix or canonical_input.startswith(bak_prefix + "/"):
+                    raise SecurityBoundaryError(
+                        "FIRMWARE_BACKUP_DIR_DENIED",
+                        f"禁止将插件业务目录指向固件动态备份目录 /nas/pool0/{self.owner_id}/bak",
+                    )
+            for owner_prefix in owner_prefixes:
+                if canonical_input == owner_prefix or canonical_input.startswith(owner_prefix + "/"):
+                    raise SecurityBoundaryError(
+                        "OUTSIDE_DATA_POOL",
+                        f"业务目录必须位于机主常规数据目录 {self.default_logical_root} 内",
+                    )
+            if canonical_input == "/nas/pool0" or canonical_input.startswith("/nas/pool0/"):
                 raise SecurityBoundaryError(
-                    "OUTSIDE_DATA_POOL",
-                    "业务目录必须位于机主外挂数据池（/MiShare/... 或 /nas/pool0/<owner>/...）内",
+                    "CROSS_OWNER_POOL_DENIED",
+                    "禁止跨出当前机主的数据池目录",
                 )
+            raise SecurityBoundaryError(
+                "OUTSIDE_DATA_POOL",
+                f"业务目录必须位于机主常规数据目录 {self.default_logical_root} 内",
+            )
 
-        candidate = self.owner_root if str(rel_subpath) == "." else (self.owner_root / Path(rel_subpath.as_posix()))
-        # Walk existing path components without following symlinks outside owner_root
+        candidate = self.data_root if str(rel_subpath) == "." else (self.data_root / Path(rel_subpath.as_posix()))
+        # Walk existing path components without following symlinks outside data_root
         self._verify_no_symlink_escape(candidate)
         resolved = candidate.resolve()
         try:
-            rel_resolved = resolved.relative_to(self.owner_root)
+            rel_resolved = resolved.relative_to(self.data_root)
         except ValueError as exc:
             raise SecurityBoundaryError(
                 "SYMLINK_ESCAPE_DENIED",
-                "检测到目录符号链接越界逃逸出机主数据池",
+                "检测到目录符号链接越界逃逸出机主数据目录",
             ) from exc
 
         rel_posix = rel_resolved.as_posix()
         if rel_posix == ".":
-            logical = f"/nas/pool0/{self.owner_id}"
-        elif rel_posix == "MiShare" or rel_posix.startswith("MiShare/"):
-            logical = f"/{rel_posix}"
+            logical = self.default_logical_root
         else:
-            logical = f"/nas/pool0/{self.owner_id}/{rel_posix}"
+            logical = f"{self.default_logical_root}/{rel_posix}"
         return logical, resolved
 
     def _verify_no_symlink_escape(self, target: Path) -> None:
-        if not self.owner_root.exists():
+        if not self.pool_mount.exists():
             return
         try:
-            rel = target.relative_to(self.owner_root)
+            rel = target.relative_to(self.pool_mount)
         except ValueError as exc:
             raise SecurityBoundaryError("OUTSIDE_DATA_POOL", "目录越出机主数据池") from exc
-        curr = self.owner_root
+        curr = self.pool_mount
         for part in rel.parts:
             curr = curr / part
             try:
@@ -462,41 +478,29 @@ class DataPoolSandbox:
                     "机主业务数据目录不允许通过符号链接跳转",
                 )
 
-    def ensure_default_directories(self) -> list[str]:
-        if self.require_ready or self.require_mount:
-            self.ensure_pool_ready()
-            self._mkdir_segments_below_pool(self.owner_root)
-        else:
-            self.owner_root.mkdir(parents=True, exist_ok=True)
-        out: list[str] = []
-        for logical in self.DEFAULT_LOGICAL_DIRS:
-            norm_logical, host_dir = self.normalize_logical_and_host_path(logical)
-            if self.require_ready or self.require_mount:
-                self._mkdir_segments_below_pool(host_dir)
-            else:
-                host_dir.mkdir(parents=True, exist_ok=True)
-            out.append(norm_logical)
-        return out
-
-    def list_directories(self, parent_logical: str = "/MiShare") -> list[str]:
-        self.ensure_default_directories()
-        _, parent_host = self.normalize_logical_and_host_path(parent_logical)
-        discovered: set[str] = set(self.DEFAULT_LOGICAL_DIRS)
-        if parent_host.is_dir():
-            for child in sorted(parent_host.iterdir(), key=lambda p: p.name):
-                try:
-                    lst = os.lstat(child)
-                except OSError:
-                    continue
-                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
-                    continue
-                if child.name.startswith("."):
-                    continue
-                rel = child.resolve().relative_to(self.owner_root).as_posix()
-                if rel == "MiShare" or rel.startswith("MiShare/"):
-                    discovered.add(f"/{rel}")
-                else:
-                    discovered.add(f"/nas/pool0/{self.owner_id}/{rel}")
+    def list_directories(self, parent_logical: str | None = None) -> list[str]:
+        target_logical = (parent_logical or "").strip() or self.default_logical_root
+        norm_parent, parent_host = self.normalize_logical_and_host_path(target_logical)
+        if (self.require_ready or self.require_mount) and not self.is_pool_ready():
+            return []
+        try:
+            parent_lst = os.lstat(parent_host)
+        except OSError:
+            return []
+        if stat.S_ISLNK(parent_lst.st_mode) or not stat.S_ISDIR(parent_lst.st_mode):
+            return []
+        discovered: set[str] = {norm_parent}
+        for child in sorted(parent_host.iterdir(), key=lambda p: p.name):
+            try:
+                lst = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                continue
+            if child.name.startswith("."):
+                continue
+            rel = child.resolve().relative_to(self.data_root).as_posix()
+            discovered.add(f"{self.default_logical_root}/{rel}")
         return sorted(discovered)
 
     def create_subdirectory(self, parent_logical: str, name: str) -> str:

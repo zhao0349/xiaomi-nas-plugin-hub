@@ -7,7 +7,7 @@ Security & Functional Invariants:
 - Compose YAML & preset deployment security gate: blocks `privileged: true`, host namespace sharing
   (`network_mode: host`, `pid: host`, `ipc: host`, `uts: host`, `userns_mode: host`), dangerous
   capabilities (`SYS_ADMIN`, `ALL`, `SYS_MODULE`, `SYS_PTRACE`), host `devices`, and any host bind
-  mount outside `DataPoolSandbox` (`/nas/pool0/<owner>` / `/MiShare/...`).
+  mount outside `DataPoolSandbox` (`/nas/pool0/<owner>/data`).
 - Deterministic structured error codes (`PROTECTED_CONTAINER`, `PORT_CONFLICT`, `PULL_TIMEOUT`,
   `IMAGE_NOT_FOUND`, `MOUNT_PERMISSION_DENIED`, `CONTAINER_IN_USE`, `DAEMON_UNAVAILABLE`).
 - Persistent pull-time metadata (`pulledAtMs`) supporting `pulled_desc`, `pulled_asc`, `created_desc`.
@@ -67,35 +67,37 @@ DANGEROUS_CAPS = {
     "CHECKPOINT_RESTORE",
 }
 
-CURATED_APP_PRESETS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "jellyfin",
-        "name": "Jellyfin 影音中心",
-        "image": "jellyfin/jellyfin:10.9.11",
-        "defaultPort": "8096:8096",
-        "defaultConfigPath": "/MiShare/Docker/jellyfin/config",
-        "defaultMediaPath": "/MiShare/MediaLibrary",
-        "summary": "家庭影音硬件解码媒体服务器（数据与配置锚定外挂数据池）",
-    },
-    {
-        "id": "immich-server",
-        "name": "Immich 相册管理",
-        "image": "ghcr.io/immich-app/immich-server:release",
-        "defaultPort": "2283:2283",
-        "defaultConfigPath": "/MiShare/Docker/immich/upload",
-        "defaultMediaPath": "/MiShare/Photos",
-        "summary": "自托管家庭照片与视频时间线备份服务",
-    },
-    {
-        "id": "vaultwarden",
-        "name": "Vaultwarden 密码库",
-        "image": "vaultwarden/server:1.32.0",
-        "defaultPort": "8222:80",
-        "defaultConfigPath": "/MiShare/Docker/vaultwarden/data",
-        "defaultMediaPath": "",
-        "summary": "轻量级自托管 Bitwarden 兼容密码保险箱",
-    },
-)
+def build_curated_app_presets(data_logical_root: str) -> tuple[dict[str, Any], ...]:
+    base = data_logical_root.rstrip("/")
+    return (
+        {
+            "id": "jellyfin",
+            "name": "Jellyfin 影音中心",
+            "image": "jellyfin/jellyfin:10.9.11",
+            "defaultPort": "8096:8096",
+            "defaultConfigPath": f"{base}/docker/jellyfin/config",
+            "defaultMediaPath": f"{base}/media",
+            "summary": "家庭影音硬件解码媒体服务器（数据与配置锚定机主外挂数据目录）",
+        },
+        {
+            "id": "immich-server",
+            "name": "Immich 相册管理",
+            "image": "ghcr.io/immich-app/immich-server:release",
+            "defaultPort": "2283:2283",
+            "defaultConfigPath": f"{base}/docker/immich/upload",
+            "defaultMediaPath": f"{base}/photos",
+            "summary": "自托管家庭照片与视频时间线备份服务",
+        },
+        {
+            "id": "vaultwarden",
+            "name": "Vaultwarden 密码库",
+            "image": "vaultwarden/server:1.32.0",
+            "defaultPort": "8222:80",
+            "defaultConfigPath": f"{base}/docker/vaultwarden/data",
+            "defaultMediaPath": "",
+            "summary": "轻量级自托管 Bitwarden 兼容密码保险箱",
+        },
+    )
 
 
 def _default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> tuple[int, str, str]:
@@ -1142,6 +1144,9 @@ class DockerCtlBackend:
                     stacks.append({"name": child.name, "updatedAt": int(yml.stat().st_mtime)})
         return stacks
 
+    def list_presets(self) -> list[dict[str, Any]]:
+        return list(build_curated_app_presets(self.sandbox.default_logical_root))
+
     def get_overview(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
         containers = self.list_containers()
         images = self.list_images(sort_order=image_sort, containers_snapshot=containers)
@@ -1151,7 +1156,7 @@ class DockerCtlBackend:
             "containers": containers,
             "images": images,
             "composeStacks": stacks,
-            "presets": list(CURATED_APP_PRESETS),
+            "presets": self.list_presets(),
         }
 
     def _targets_include_protected_container(self, refs: list[str]) -> bool:
@@ -1402,7 +1407,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/catalog":
             if not self._require_auth(mutate=False):
                 return
-            self._send_json(HTTPStatus.OK, {"ok": True, "presets": list(CURATED_APP_PRESETS)})
+            self._send_json(HTTPStatus.OK, {"ok": True, "presets": self.dk_server.backend.list_presets()})
             return
         if sub_path == "/api/containers/logs":
             if not self._require_auth(mutate=False):

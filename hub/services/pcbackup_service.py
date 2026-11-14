@@ -1069,7 +1069,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                     "poolReady": pool_ready,
                     "jobs": self.pb_server.backend.list_jobs(),
                     "directories": (
-                        self.pb_server.backend.sandbox.list_directories("/MiShare")
+                        self.pb_server.backend.sandbox.list_directories()
                         if pool_ready
                         else []
                     ),
@@ -1080,7 +1080,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=False):
                 return
             params = urllib.parse.parse_qs(query)
-            parent = params.get("parent", ["/MiShare"])[0]
+            parent = params.get("parent", [""])[0]
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "directories": self.pb_server.backend.sandbox.list_directories(parent)},
@@ -1105,8 +1105,9 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"parentPath", "name"})
+            parent = str(body.get("parentPath", "")).strip() or self.pb_server.backend.sandbox.default_logical_root
             created = self.pb_server.backend.sandbox.create_subdirectory(
-                str(body.get("parentPath", "/MiShare")),
+                parent,
                 str(body.get("name", "")),
             )
             self._send_json(
@@ -1114,9 +1115,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 {
                     "ok": True,
                     "path": created,
-                    "directories": self.pb_server.backend.sandbox.list_directories(
-                        str(body.get("parentPath", "/MiShare"))
-                    ),
+                    "directories": self.pb_server.backend.sandbox.list_directories(parent),
                 },
             )
             return

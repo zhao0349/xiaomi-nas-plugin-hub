@@ -32,7 +32,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'transferring',
     category: 'downloading',
-    savePath: '/MiShare/MediaLibrary',
+    savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '种子 64 · 用户 18',
   },
   {
@@ -46,7 +46,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'confirming',
     category: 'downloading',
-    savePath: '/MiShare/FamilyVideo',
+    savePath: '/nas/pool0/u10001/data/FamilyVideo',
     peersText: '种子 42 · 用户 9',
   },
   {
@@ -60,7 +60,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: true,
     status: 'completed',
     category: 'completed',
-    savePath: '/MiShare/WorkArchive',
+    savePath: '/nas/pool0/u10001/data/WorkArchive',
     peersText: '种子 19 · 用户 5',
   },
   {
@@ -74,7 +74,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'paused',
     category: 'stopped',
-    savePath: '/MiShare/Documents',
+    savePath: '/nas/pool0/u10001/data/Documents',
     peersText: '种子 0 · 用户 0',
   },
 ];
@@ -91,7 +91,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'transferring',
     category: 'downloading',
-    savePath: '/MiShare/WorkArchive',
+    savePath: '/nas/pool0/u10001/data/WorkArchive',
     peersText: 'HTTP/2 多连接并发 · 16 通道',
   },
   {
@@ -105,7 +105,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'confirming',
     category: 'downloading',
-    savePath: '/MiShare/Documents',
+    savePath: '/nas/pool0/u10001/data/Documents',
     peersText: 'Aria2 RPC · 校验阶段',
   },
   {
@@ -119,7 +119,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: true,
     status: 'completed',
     category: 'completed',
-    savePath: '/MiShare/MediaLibrary',
+    savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '已完成 · SHA-256 一致',
   },
   {
@@ -133,7 +133,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'paused',
     category: 'stopped',
-    savePath: '/MiShare/MediaLibrary',
+    savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '已暂停 · 保留断点会话',
   },
 ];
@@ -150,6 +150,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   useEffect(() => {
     setTasks(executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : []);
+    setSavePath(executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '');
     setNotice(null);
   }, [executionMode, isQb]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
@@ -161,7 +162,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       ? 'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Xiaomi-NAS-Linux-Image.iso'
       : 'https://mirrors.xiaomi.example.com/images/Xiaomi-NAS-SDK-2026.tar.zst',
   );
-  const [savePath, setSavePath] = useState<string>('/MiShare/MediaLibrary');
+  const [savePath, setSavePath] = useState<string>(() =>
+    executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '',
+  );
   const [notice, setNotice] = useState<string | null>(null);
 
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
@@ -626,7 +629,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           modalId="download-save-folder-modal"
           title="选择下载任务保存目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={DEFAULT_NAS_DIRECTORIES}
+          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : []}
           initialPath={savePath}
           triggerElementId="download-choose-folder-btn"
           executionMode={executionMode}

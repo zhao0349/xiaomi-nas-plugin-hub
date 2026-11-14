@@ -78,14 +78,14 @@ class PcBackupBackendTest(unittest.TestCase):
                 ctx_sel.exception.close()
                 self.assertEqual(sel_err["deviceScope"], "nas")
 
-                # 2. Create backup job (Windows PC source -> NAS /MiShare/WorkArchive)
+                # 2. Create backup job (Windows PC source -> NAS /nas/pool0/u10001/data/WorkArchive)
                 create_req = urllib.request.Request(
                     f"{base}/api/jobs",
                     data=json.dumps(
                         {
                             "pcName": "Studio-Workstation",
                             "sourcePath": r"D:\Workspace\StudioProjects",
-                            "nasTargetPath": "/MiShare/WorkArchive",
+                            "nasTargetPath": "/nas/pool0/u10001/data/WorkArchive",
                             "schedule": "6h",
                         }
                     ).encode("utf-8"),
@@ -166,7 +166,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertTrue(cm1["job"]["serverConfirmedCompleted"])
                 self.assertEqual(cm1["job"]["status"], "completed")
 
-                target_root = pool_mount / "u10001" / "MiShare" / "WorkArchive"
+                target_root = pool_mount / "u10001" / "data" / "WorkArchive"
                 self.assertEqual((target_root / "docs" / "architecture.md").read_bytes(), file_a_bytes)
                 self.assertEqual((target_root / "drafts" / "legacy.txt").read_bytes(), file_b_bytes)
 
@@ -381,7 +381,7 @@ class PcBackupBackendTest(unittest.TestCase):
             job = backend.create_job(
                 pc_name="Render-PC",
                 source_path=r"E:\LargeAssets",
-                nas_target_path="/MiShare/LargeBackup",
+                nas_target_path="/nas/pool0/u10001/data/LargeBackup",
                 schedule="manual",
             )
             job_id = job["id"]
@@ -427,7 +427,7 @@ class PcBackupBackendTest(unittest.TestCase):
             # Previously allocated >= 6 MiB (12+ MiB with copies); bounded 64 KiB streaming stays well under 1 MiB!
             self.assertLess(peak_bytes, 1024 * 1024, f"Streaming commit allocated too much RAM: {peak_bytes} B")
 
-            target_dir = pool_mount / "u10001" / "MiShare" / "LargeBackup" / "assets"
+            target_dir = pool_mount / "u10001" / "data" / "LargeBackup" / "assets"
             for i in range(3):
                 self.assertEqual((target_dir / f"pack-{i}.bin").stat().st_size, per_file_size)
             self.assertEqual((target_dir / "empty.marker").stat().st_size, 0)
@@ -464,13 +464,13 @@ class PcBackupBackendTest(unittest.TestCase):
             job = b1.create_job(
                 pc_name="Workstation-10K",
                 source_path=r"D:\Monorepo\DeepTree",
-                nas_target_path="/MiShare/MonorepoBackup",
+                nas_target_path="/nas/pool0/u10001/data/MonorepoBackup",
                 schedule="6h",
             )
             job_id = job["id"]
 
             # Seed 9,998 previously committed entries (> 1.4 MiB JSON, well above old 1 MiB read_private_json limit)
-            monorepo_target = pool_mount / "u10001" / "MiShare" / "MonorepoBackup"
+            monorepo_target = pool_mount / "u10001" / "data" / "MonorepoBackup"
             for mod_idx in range(100):
                 (monorepo_target / "packages" / f"module-{mod_idx:03d}" / "nested").mkdir(parents=True, exist_ok=True)
             prior_entries: dict[str, dict[str, object]] = {}
@@ -546,7 +546,7 @@ class PcBackupBackendTest(unittest.TestCase):
             job = backend.create_job(
                 pc_name="Laptop-Race",
                 source_path=r"C:\Docs",
-                nas_target_path="/MiShare/RaceDocs",
+                nas_target_path="/nas/pool0/u10001/data/RaceDocs",
                 schedule="manual",
             )
             job_id = job["id"]
@@ -599,7 +599,7 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(ctx_stale.exception.status, 409)
 
             # Disk still holds Y, AND a fresh plan for X properly detects `doc.txt` needs re-uploading!
-            disk_file = root / "nas" / "pool0" / "u10001" / "MiShare" / "RaceDocs" / "doc.txt"
+            disk_file = root / "nas" / "pool0" / "u10001" / "data" / "RaceDocs" / "doc.txt"
             self.assertEqual(disk_file.read_bytes(), bytes_y)
             plan_recheck_x = backend.plan_incremental_sync(
                 job_id=job_id,
@@ -619,7 +619,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 b_missing.create_job(
                     pc_name="Office-PC",
                     source_path=r"C:\Projects",
-                    nas_target_path="/MiShare/OfficeBackup",
+                    nas_target_path="/nas/pool0/u10001/data/OfficeBackup",
                 )
             self.assertEqual(ctx_create_missing.exception.code, "DATA_POOL_NOT_READY")
             self.assertEqual(ctx_create_missing.exception.status, 503)
@@ -639,7 +639,7 @@ class PcBackupBackendTest(unittest.TestCase):
             job = b_prod.create_job(
                 pc_name="Office-PC",
                 source_path=r"C:\Projects",
-                nas_target_path="/MiShare/OfficeBackup",
+                nas_target_path="/nas/pool0/u10001/data/OfficeBackup",
             )
             job_id = job["id"]
 
@@ -696,7 +696,7 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue(cm["job"]["serverConfirmedCompleted"])
             self.assertFalse((real_pool / "u10001" / ".pcbackup-staging" / sid).exists())
             self.assertEqual(
-                (real_pool / "u10001" / "MiShare" / "OfficeBackup" / "report.bin").read_bytes(),
+                (real_pool / "u10001" / "data" / "OfficeBackup" / "report.bin").read_bytes(),
                 payload,
             )
 
@@ -713,16 +713,16 @@ class PcBackupBackendTest(unittest.TestCase):
             job_a = backend.create_job(
                 pc_name="Finance-PC-A",
                 source_path=r"C:\FinanceA",
-                nas_target_path="/MiShare/TeamVault/FinanceA",
+                nas_target_path="/nas/pool0/u10001/data/TeamVault/FinanceA",
                 schedule="manual",
             )
             job_id = job_a["id"]
 
             # 1. Overlapping target paths (identical, parent, or child) MUST fail with 409 TARGET_PATH_CONFLICT!
             for conflicting_target in (
-                "/MiShare/TeamVault/FinanceA",
-                "/MiShare/TeamVault",
-                "/MiShare/TeamVault/FinanceA/Sub",
+                "/nas/pool0/u10001/data/TeamVault/FinanceA",
+                "/nas/pool0/u10001/data/TeamVault",
+                "/nas/pool0/u10001/data/TeamVault/FinanceA/Sub",
             ):
                 with self.assertRaises(SecurityBoundaryError) as ctx_overlap:
                     backend.create_job(
@@ -734,7 +734,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertEqual(ctx_overlap.exception.status, 409)
 
             # Pre-existing foreign `budget.del` NOT created by `job_a` MUST NOT be deleted when `budget` uploads!
-            target_dir = pool_mount / "u10001" / "MiShare" / "TeamVault" / "FinanceA"
+            target_dir = pool_mount / "u10001" / "data" / "TeamVault" / "FinanceA"
             foreign_del = target_dir / "budget.del"
             foreign_del.write_bytes(b"foreign-recovery-snapshot")
 
@@ -791,11 +791,11 @@ class PcBackupBackendTest(unittest.TestCase):
             job = backend.create_job(
                 pc_name="Design-Rig",
                 source_path=r"D:\Studio\Layout",
-                nas_target_path="/MiShare/DesignLayout",
+                nas_target_path="/nas/pool0/u10001/data/DesignLayout",
                 schedule="manual",
             )
             job_id = job["id"]
-            target_dir = pool_mount / "u10001" / "MiShare" / "DesignLayout"
+            target_dir = pool_mount / "u10001" / "data" / "DesignLayout"
 
             # 1. Pause enforcement across `plan`, `upload_chunk`, and `commit`, then resume from checkpoint!
             file_v1 = b"initial-regular-file-at-node-path-v1"

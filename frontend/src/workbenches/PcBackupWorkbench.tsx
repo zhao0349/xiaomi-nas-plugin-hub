@@ -49,7 +49,7 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
     id: 'pc-job-1',
     pcName: 'Xiaomi-Book-Pro-16',
     sourcePath: 'C:\\Users\\Designer\\Documents\\StudioProjects',
-    nasTargetPath: '/MiShare/WorkArchive/StudioProjects',
+    nasTargetPath: '/nas/pool0/u10001/data/WorkArchive/StudioProjects',
     scheduleLabel: '每 6 小时增量同步',
     addedFiles: 42,
     modifiedFiles: 18,
@@ -64,7 +64,7 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
     id: 'pc-job-2',
     pcName: 'Desktop-Workstation-RTX',
     sourcePath: 'D:\\LightroomCatalog\\2026_RAW',
-    nasTargetPath: '/MiShare/Photos/Lightroom_RAW',
+    nasTargetPath: '/nas/pool0/u10001/data/Photos/Lightroom_RAW',
     scheduleLabel: '每 24 小时增量同步',
     addedFiles: 128,
     modifiedFiles: 6,
@@ -90,7 +90,9 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
       metaToken: readMetaCompanionToken(),
     }) ?? '',
   );
-  const [nasTargetPath, setNasTargetPath] = useState<string>('/MiShare/Photos');
+  const [nasTargetPath, setNasTargetPath] = useState<string>(() =>
+    executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '',
+  );
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [jobs, setJobs] = useState<PcBackupJobItem[]>(() =>
@@ -99,6 +101,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
   useEffect(() => {
     setJobs(executionMode === 'demo' ? SEED_PC_JOBS : []);
+    setNasTargetPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
     setLocalPcPath('');
     setBridgeError(null);
     setNotice(null);
@@ -533,7 +536,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           modalId="pcbackup-nas-folder-modal"
           title="选择小米 NAS 备份目标目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={DEFAULT_NAS_DIRECTORIES}
+          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : []}
           initialPath={nasTargetPath}
           triggerElementId="pcbackup-choose-nas-btn"
           executionMode={executionMode}
