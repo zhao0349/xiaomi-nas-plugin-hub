@@ -1155,6 +1155,90 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse(nested_payload.exists())
             self.assertEqual(pre_torrent.read_bytes(), b"user-saved-torrent-metafile")
 
+    def test_deleting_pending_tag_torrent_persists_deferred_cancel_and_cleans_delayed_engine_orphan(self) -> None:
+        class PendingTagDriver(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.resolved_map: dict[str, str] = {}
+                self.pending_gids: list[str] = []
+
+            def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+                self.added.append((uri, host_save_dir, task_name))
+                corr = f"pending-tag:xmhub-delay-{len(self.added)}"
+                self.pending_gids.append(corr)
+                return corr
+
+            def resolve_pending_gid(self, engine_gid: str) -> str:
+                return self.resolved_map.get(engine_gid, engine_gid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_host.mkdir(parents=True, exist_ok=True)
+            preexisting = media_host / "keep-user-file.iso"
+            preexisting.write_bytes(b"preexisting-user-iso")
+
+            state_dir = root / "qb-pending-cancel-state"
+            drv = PendingTagDriver()
+            b1 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            created = b1.create_task(
+                source_uri="https://93.184.216.34/delayed-archive.torrent",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            pending_gid = drv.pending_gids[0]
+            del_res = b1.mutate_task(task_id=created["id"], action="delete", delete_with_files=True)
+            self.assertTrue(del_res["deferredEngineCancel"])
+            self.assertEqual(b1.get_status()["tasks"], [])
+
+            # Restart backend before qBittorrent finishes ingesting the remote .torrent
+            b2 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            # Now qBittorrent materializes the delayed torrent and starts writing a partial file
+            real_hash = "dddd" * 10
+            drv.resolved_map[pending_gid] = real_hash
+            orphan_payload = media_host / "delayed-payload.bin"
+            orphan_sidecar = media_host / "delayed-payload.bin.!qB"
+            orphan_payload.write_bytes(b"partial-bytes")
+            orphan_sidecar.write_bytes(b"qb-sidecar")
+            drv.completion_by_gid[real_hash] = {
+                "engineCompleted": False,
+                "downloadedBytes": 13,
+                "totalBytes": 1000,
+                "files": [
+                    {
+                        "path": str(orphan_payload),
+                        "size": 1000,
+                        "completedBytes": 13,
+                    },
+                    {
+                        "path": str(preexisting),
+                        "size": len(b"preexisting-user-iso"),
+                        "completedBytes": len(b"preexisting-user-iso"),
+                    },
+                ],
+            }
+
+            st = b2.get_status()
+            self.assertEqual(st["tasks"], [])
+            self.assertIn((real_hash, "delete"), drv.actions)
+            self.assertFalse(orphan_payload.exists())
+            self.assertFalse(orphan_sidecar.exists())
+            self.assertEqual(preexisting.read_bytes(), b"preexisting-user-iso")
+            self.assertEqual(b2._state["cancelledPending"], [])
+            self.assertFalse((state_dir / "snapshots" / f"{created['id']}.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
