@@ -3517,6 +3517,9 @@ class CloudSyncBackend:
             if task.get("serverConfirmedCompleted"):
                 continue
             status = task.get("status")
+            was_auto_resumable = status in ("queued", "transferring", "confirming") or bool(
+                task.get("retryOnSchedule") or task.get("interruptedByRestart")
+            )
             if status in ("queued", "transferring", "confirming"):
                 if status == "queued" and int(task.get("checkpointOffsetBytes", 0)) == 0:
                     task["wasQueuedBeforeLogout"] = True
@@ -3527,8 +3530,10 @@ class CloudSyncBackend:
                     "percent": int(task.get("percent", 0)),
                     "savedAt": int(self.wall_clock()),
                 }
-            if task.get("schedule") and task["schedule"] != "manual":
+            if was_auto_resumable and str(task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
                 task["scheduleSuspendedOnLogout"] = True
+            else:
+                task.pop("scheduleSuspendedOnLogout", None)
         acct["checkpoints"] = checkpoints
         ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
         _write_bounded_private_json(
@@ -3736,7 +3741,7 @@ class CloudSyncBackend:
                 existing["authorizedAppId"] = saved_app_id
                 existing["schedulerFrozen"] = False
                 for t in existing.get("tasks") or []:
-                    t.pop("scheduleSuspendedOnLogout", None)
+                    suspended_sched = bool(t.pop("scheduleSuspendedOnLogout", False))
                     if (
                         t.pop("wasQueuedBeforeLogout", False)
                         and t.get("status") == "paused"
@@ -3744,6 +3749,13 @@ class CloudSyncBackend:
                     ):
                         t["status"] = "queued"
                         t["lastRunText"] = "已恢复周期调度"
+                    elif (
+                        suspended_sched
+                        and t.get("status") == "paused"
+                        and str(t.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
+                    ):
+                        t["retryOnSchedule"] = True
+                        t["lastRunText"] = "账号已恢复连接 · 等待周期自动续传"
             else:
                 self._state["accounts"][acct_id] = {
                     "providerId": self.provider_id,
@@ -4286,7 +4298,13 @@ class CloudSyncBackend:
                 cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
                 cur_pct = int(cur_task.get("percent", 0))
                 cur_task["status"] = "paused"
+                cur_task["serverConfirmedCompleted"] = False
                 cur_task["lastRunText"] = f"同步中断已保存断点：{exc.message}"
+                if (
+                    exc.code == "DATA_POOL_NOT_READY"
+                    and str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
+                ):
+                    cur_task["retryOnSchedule"] = True
                 cur_acct.setdefault("checkpoints", {})[task_id] = {
                     "offsetBytes": cur_offset,
                     "percent": cur_pct,
@@ -4665,11 +4683,17 @@ class CloudSyncBackend:
                         "invalid_app_id": "app_id_invalid",
                         "auth_expired": "auth_expired",
                     }.get(exc.reason, "network_unreachable")
-                    if mapped_exc == "network_unreachable" and str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
+                    if str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
                         cur_task["retryOnSchedule"] = True
                     cur_live_tok = str(cur_acct.get("accessToken") or "").strip()
                     if mapped_exc != "auth_expired" or not cur_live_tok or cur_live_tok == used_access_token:
                         self._state["exceptionType"] = mapped_exc
+                elif (
+                    isinstance(exc, SecurityBoundaryError)
+                    and exc.code == "DATA_POOL_NOT_READY"
+                    and str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
+                ):
+                    cur_task["retryOnSchedule"] = True
                 self._persist_locked()
 
     def _worker_loop(self) -> None:
@@ -4752,6 +4776,8 @@ class CloudSyncBackend:
             if action == "pause":
                 task.pop("interruptedByRestart", None)
                 task.pop("retryOnSchedule", None)
+                task.pop("scheduleSuspendedOnLogout", None)
+                task.pop("wasQueuedBeforeLogout", None)
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 task["lastRunText"] = "已手动暂停 · 断点已保存"

@@ -4631,6 +4631,185 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_periodic_schedule_recovers_after_data_pool_remount_auth_relogin_and_checkpoint_logout(self) -> None:
+        from hub.services.cloudsync_service import CloudProviderError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            photos_dir = pool_mount / "u10001" / "data" / "Photos"
+            manual_dir = pool_mount / "u10001" / "data" / "ManualPaused"
+            photos_dir.mkdir(parents=True)
+            manual_dir.mkdir(parents=True)
+            (photos_dir / "a.jpg").write_bytes(b"photo-bytes")
+
+            mounted = [True]
+            now_clock = [1_800_000_000.0]
+            mode = ["complete"]  # "complete" | "auth_expired" | "hold_checkpoint"
+            hold_entered = threading.Event()
+            resumed_offsets: list[int] = []
+
+            class ControllableGateway(StubCloudGateway):
+                def execute_resumable_sync(
+                    self,
+                    provider_id: str,
+                    *,
+                    app_id: str,
+                    access_token: str,
+                    direction: str,
+                    host_nas_dir: Path,
+                    cloud_path: str,
+                    resume_offset_bytes: int,
+                    partial_file_factory: Callable[[str], Path],
+                    progress_callback: Callable[[int, int, bool], bool],
+                    upload_state_factory: Callable[[str], Path] | None = None,
+                    io_guard: Any = None,
+                ) -> dict[str, Any]:
+                    resumed_offsets.append(resume_offset_bytes)
+                    if mode[0] == "auth_expired":
+                        progress_callback(40, 4096, False)
+                        raise CloudProviderError("auth_expired", "访问令牌已失效")
+                    if mode[0] == "hold_checkpoint":
+                        progress_callback(55, 8192, False)
+                        hold_entered.set()
+                        for _ in range(80):
+                            if not progress_callback(55, 8192, False):
+                                return {"aborted": True, "offsetBytes": 8192}
+                            time.sleep(0.02)
+                        return {"aborted": True, "offsetBytes": 8192}
+                    progress_callback(100, 16384, True)
+                    return {"aborted": False, "completedBytes": 16384, "remoteConfirmed": True}
+
+            gw = ControllableGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-sched-heal-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                scheduler_poll_sec=3600.0,
+                require_pool_mount=True,
+                mount_checker=lambda _p: mounted[0],
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-heal-acct",
+                    "accountName": "自动恢复测试账号",
+                    "accessToken": "tok-heal-1",
+                }
+                backend.poll_qr_session()
+
+                sched_task = backend.create_task(
+                    name="每小时相册同步",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    cloud_path="/Backup/Photos",
+                    schedule="1h",
+                )
+                user_paused = backend.create_task(
+                    name="用户手动暂停的周期任务",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/ManualPaused",
+                    cloud_path="/Backup/ManualPaused",
+                    schedule="1h",
+                )
+                backend.mutate_task(task_id=user_paused["id"], action="pause")
+
+                # 1. Pool temporarily unmounted during periodic tick -> pauses with `retryOnSchedule=True`,
+                # then automatically resumes and completes on the next periodic tick after remount!
+                mounted[0] = False
+                now_clock[0] += 3605.0
+                self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_map = {t["id"]: t for t in backend.get_status()["tasks"]}
+                    if t_map[sched_task["id"]]["status"] == "paused":
+                        break
+                    time.sleep(0.02)
+
+                mounted[0] = True
+                resumed_offsets.clear()
+                now_clock[0] += 3605.0
+                self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_map = {t["id"]: t for t in backend.get_status()["tasks"]}
+                    if t_map[sched_task["id"]]["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(
+                    next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])[
+                        "serverConfirmedCompleted"
+                    ]
+                )
+
+                # 2. Periodic run hits `auth_expired` at 4096 B -> pauses; after QR re-login, next schedule resumes from 4096 B!
+                mode[0] = "auth_expired"
+                now_clock[0] += 3605.0
+                self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    st = backend.get_status()
+                    if st["exceptionType"] == "auth_expired":
+                        break
+                    time.sleep(0.02)
+
+                backend.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-heal-acct",
+                    "accountName": "自动恢复测试账号",
+                    "accessToken": "tok-heal-2",
+                }
+                backend.poll_qr_session()
+                mode[0] = "complete"
+                resumed_offsets.clear()
+                now_clock[0] += 3605.0
+                self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_cur = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
+                    if t_cur["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(resumed_offsets, [4096])
+
+                # 3. Logout mid-transfer with checkpoint 8192 B, then re-login -> `sched_task` resumes at 8192 B on schedule,
+                # while `user_paused` remains untouched!
+                mode[0] = "hold_checkpoint"
+                hold_entered.clear()
+                now_clock[0] += 3605.0
+                self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                self.assertTrue(hold_entered.wait(timeout=3.0))
+                backend.logout_active_account(wipe_local_data=False)
+
+                backend.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-heal-acct",
+                    "accountName": "自动恢复测试账号",
+                    "accessToken": "tok-heal-3",
+                }
+                backend.poll_qr_session()
+                mode[0] = "complete"
+                resumed_offsets.clear()
+                now_clock[0] += 3605.0
+                self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_cur = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
+                    if t_cur["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(resumed_offsets, [8192])
+                t_manual_after = next(t for t in backend.get_status()["tasks"] if t["id"] == user_paused["id"])
+                self.assertEqual(t_manual_after["status"], "paused")
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
