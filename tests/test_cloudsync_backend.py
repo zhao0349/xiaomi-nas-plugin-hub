@@ -2057,6 +2057,19 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if parsed.path == "/get/status/":
                         self._send_json(200, {"state": 1, "code": 0, "data": {"status": 2}})
                         return
+                    if parsed.path == "/open/ufile/files":
+                        items_115 = [
+                            {
+                                "fid": f"done-{fn}",
+                                "fn": fn,
+                                "fc": "1",
+                                "fs": len(raw_b),
+                                "sha1": hashlib.sha1(raw_b).hexdigest().upper(),
+                            }
+                            for fn, raw_b in sorted(committed_115.items())
+                        ]
+                        self._send_json(200, {"state": True, "code": 0, "count": len(items_115), "data": items_115})
+                        return
                     if parsed.path == "/open/upload/get_token":
                         self._send_json(
                             200,
@@ -2279,6 +2292,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             ali_up_buffers: dict[str, dict[int, bytes]] = {}
             ali_up_names: dict[str, str] = {}
             ali_up_committed: dict[str, bytes] = {}
+            ali_up_fids: dict[str, str] = {}
             ali_up_counts: dict[str, int] = {}
             ali_dl_get_counts: dict[str, int] = {}
             ali_b_ranges: list[str] = []
@@ -2366,6 +2380,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self._send_json(200, {"file_id": "ali-dl-root", "type": "folder"})
                         return
                     if self.path == "/adrive/v1.0/openFile/list":
+                        if body.get("parent_file_id") == "ali-up-root":
+                            up_items = [
+                                {
+                                    "file_id": ali_up_fids[fn],
+                                    "parent_file_id": "ali-up-root",
+                                    "name": fn,
+                                    "type": "file",
+                                    "size": len(raw_b),
+                                    "content_hash_name": "sha1",
+                                    "content_hash": hashlib.sha1(raw_b).hexdigest(),
+                                }
+                                for fn, raw_b in sorted(ali_up_committed.items())
+                            ]
+                            self._send_json(200, {"items": up_items, "next_marker": ""})
+                            return
                         self._send_json(200, {"items": list(remote_dl_items), "next_marker": ""})
                         return
                     if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
@@ -2397,6 +2426,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         fname = ali_up_names[uid]
                         assembled = b"".join(v for _, v in sorted(ali_up_buffers[uid].items()))
                         ali_up_committed[fname] = assembled
+                        ali_up_fids[fname] = str(body["file_id"])
                         ali_up_counts[fname] = ali_up_counts.get(fname, 0) + 1
                         self._send_json(200, {"file_id": body["file_id"], "name": fname})
                         return
@@ -2611,6 +2641,21 @@ class CloudSyncBackendTest(unittest.TestCase):
             uploaded_blobs: dict[str, bytes] = {}
             up_buffers: dict[str, dict[int, bytes]] = {}
             up_names: dict[str, str] = {}
+            up_parents: dict[str, str] = {}
+            lg_remote_by_parent: dict[str, list[dict[str, Any]]] = {
+                f"fld-{sub2}": [
+                    {
+                        "file_id": f"pre-fid-{idx:05d}",
+                        "parent_file_id": f"fld-{sub2}",
+                        "name": f"Panorama_DSC_20261113_Frame_{idx:05d}_Original_Master.ARW",
+                        "type": "file",
+                        "size": len(sample_payload),
+                        "content_hash_name": "sha1",
+                        "content_hash": sample_sha1.lower(),
+                    }
+                    for idx in range(5000)
+                ]
+            }
             seq = [0]
             srv_url = [""]
 
@@ -2661,6 +2706,15 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if self.path == "/adrive/v1.0/user/getDriveInfo":
                         self._send_json(200, {"user_id": "lg-owner", "nick_name": "大目录续传", "default_drive_id": "drv-lg"})
                         return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        p_id = str(body.get("parent_file_id") or "")
+                        all_items = lg_remote_by_parent.get(p_id, [])
+                        lim = int(body.get("limit") or 200)
+                        start_off = int(body.get("marker") or "0")
+                        page = all_items[start_off : start_off + lim]
+                        nxt = str(start_off + lim) if start_off + lim < len(all_items) else ""
+                        self._send_json(200, {"items": page, "next_marker": nxt})
+                        return
                     if self.path == "/adrive/v1.0/openFile/create":
                         if body.get("type") == "folder":
                             self._send_json(200, {"file_id": f"fld-{body.get('name')}", "type": "folder"})
@@ -2674,6 +2728,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         fid = f"lg-f-{seq[0]}"
                         uid = f"lg-u-{seq[0]}"
                         up_names[uid] = fname
+                        up_parents[uid] = str(body.get("parent_file_id") or "")
                         plist = [
                             {"part_number": p["part_number"], "upload_url": f"{srv_url[0]}/oss-lg/up/{uid}/{p['part_number']}"}
                             for p in body.get("part_info_list", [])
@@ -2683,8 +2738,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if self.path == "/adrive/v1.0/openFile/complete":
                         uid = str(body.get("upload_id") or "")
                         fname = up_names[uid]
+                        assembled_blob = b"".join(v for _, v in sorted(up_buffers[uid].items()))
                         uploaded_names.append(fname)
-                        uploaded_blobs[fname] = b"".join(v for _, v in sorted(up_buffers[uid].items()))
+                        uploaded_blobs[fname] = assembled_blob
+                        p_id = up_parents[uid]
+                        lg_remote_by_parent.setdefault(p_id, []).append(
+                            {
+                                "file_id": str(body["file_id"]),
+                                "parent_file_id": p_id,
+                                "name": fname,
+                                "type": "file",
+                                "size": len(assembled_blob),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(assembled_blob).hexdigest(),
+                            }
+                        )
                         self._send_json(200, {"file_id": body["file_id"], "name": fname})
                         return
                     self._send_json(404, {"code": "NotFound", "message": "not found"})
@@ -3541,6 +3609,9 @@ class CloudSyncBackendTest(unittest.TestCase):
             file_creates: list[str] = []
             up_buffers: dict[str, dict[int, bytes]] = {}
             up_names: dict[str, str] = {}
+            up_meta: dict[str, tuple[str, str, str, int, str]] = {}
+            remote_ali_by_parent: dict[str, dict[str, dict[str, Any]]] = {}
+            remote_115_by_cid: dict[str, dict[str, tuple[int, str]]] = {}
             seq = [0]
             folder_epoch = [1]
             cid_115 = ["cid-100"]
@@ -3562,17 +3633,41 @@ class CloudSyncBackendTest(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
                     if self.path == "/oauth/qrcode/inc-sid/status":
                         self._send_json(200, {"status": "LoginSuccess", "authCode": "inc-code"})
                         return
                     if parsed.path == "/open/ufile/files":
+                        req_cid = (qs.get("cid") or ["0"])[0]
+                        if req_cid == "0":
+                            self._send_json(
+                                200,
+                                {
+                                    "state": True,
+                                    "code": 0,
+                                    "count": 1,
+                                    "data": [{"fid": cid_115[0], "fn": "DirectBackup", "fc": "0"}],
+                                },
+                            )
+                            return
+                        files_map = remote_115_by_cid.get(req_cid, {})
+                        data_items = [
+                            {
+                                "fid": f"115-{req_cid}-{fn}",
+                                "fn": fn,
+                                "fc": "1",
+                                "fs": fsize,
+                                "sha1": fsha,
+                            }
+                            for fn, (fsize, fsha) in sorted(files_map.items())
+                        ]
                         self._send_json(
                             200,
                             {
                                 "state": True,
                                 "code": 0,
-                                "count": 1,
-                                "data": [{"fid": cid_115[0], "fn": "DirectBackup", "fc": "0"}],
+                                "count": len(data_items),
+                                "data": data_items,
                             },
                         )
                         return
@@ -3602,7 +3697,13 @@ class CloudSyncBackendTest(unittest.TestCase):
                         return
                     if self.path == "/open/upload/init":
                         form = urllib.parse.parse_qs(raw_body)
-                        uploads_115.append(form.get("file_name", [""])[0])
+                        fname_115 = form.get("file_name", [""])[0]
+                        target_raw = form.get("target", ["U_1_0"])[0]
+                        target_cid_val = target_raw.rsplit("_", 1)[-1]
+                        fsize_115 = int(form.get("file_size", ["0"])[0])
+                        fsha_115 = form.get("fileid", [""])[0].upper()
+                        uploads_115.append(fname_115)
+                        remote_115_by_cid.setdefault(target_cid_val, {})[fname_115] = (fsize_115, fsha_115)
                         self._send_json(200, {"state": True, "code": 0, "data": {"status": 2}})
                         return
                     body = json.loads(raw_body or "{}")
@@ -3615,6 +3716,14 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if self.path == "/adrive/v1.0/user/getDriveInfo":
                         self._send_json(200, {"user_id": "inc-owner", "nick_name": "增量去重验证", "default_drive_id": "drv-inc"})
                         return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        parent_id = str(body.get("parent_file_id") or "")
+                        f_map = remote_ali_by_parent.get(parent_id, {})
+                        self._send_json(
+                            200,
+                            {"items": [dict(v) for _, v in sorted(f_map.items())], "next_marker": ""},
+                        )
+                        return
                     if self.path == "/adrive/v1.0/openFile/create":
                         if body.get("type") == "folder":
                             self._send_json(
@@ -3623,11 +3732,19 @@ class CloudSyncBackendTest(unittest.TestCase):
                             )
                             return
                         fname = str(body.get("name") or "")
+                        parent_id = str(body.get("parent_file_id") or "")
                         file_creates.append(fname)
                         seq[0] += 1
                         fid = f"inc-f-{seq[0]}"
                         uid = f"inc-u-{seq[0]}"
                         up_names[uid] = fname
+                        up_meta[uid] = (
+                            parent_id,
+                            fname,
+                            fid,
+                            int(body.get("size") or 0),
+                            str(body.get("content_hash") or ""),
+                        )
                         plist = [
                             {"part_number": p["part_number"], "upload_url": f"{srv_url[0]}/oss-inc/{uid}/{p['part_number']}"}
                             for p in body.get("part_info_list", [])
@@ -3636,6 +3753,16 @@ class CloudSyncBackendTest(unittest.TestCase):
                         return
                     if self.path == "/adrive/v1.0/openFile/complete":
                         uid = str(body.get("upload_id") or "")
+                        parent_id, fname, fid, fsize, fhash = up_meta[uid]
+                        remote_ali_by_parent.setdefault(parent_id, {})[fname] = {
+                            "file_id": fid,
+                            "parent_file_id": parent_id,
+                            "name": fname,
+                            "type": "file",
+                            "size": fsize,
+                            "content_hash_name": "sha1",
+                            "content_hash": fhash,
+                        }
                         self._send_json(200, {"file_id": body["file_id"], "name": up_names[uid]})
                         return
                     self._send_json(404, {"code": "NotFound", "message": "not found"})
@@ -3687,6 +3814,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(sorted(file_creates), ["edit.txt", "keep.jpg"])
                 file_creates.clear()
 
+                # 1b-single. Keeping AliyunDrive folder ID `fld-DirectBackup-e2` unchanged while deleting ONLY `keep.jpg`
+                # remotely MUST re-upload `keep.jpg` (while still skipping intact `edit.txt`)!
+                del remote_ali_by_parent["fld-DirectBackup-e2"]["keep.jpg"]
+                adapter.execute_upload(
+                    access_token="inc-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: direct_ledger_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(file_creates, ["keep.jpg"])
+                self.assertEqual(sorted(remote_ali_by_parent["fld-DirectBackup-e2"].keys()), ["edit.txt", "keep.jpg"])
+                file_creates.clear()
+
                 # 1c. Same guarantee on `Open115TransferAdapter`: same `/DirectBackup` resolving to `cid-100` skips on 2nd run,
                 # then resolving to recreated empty `cid-200` MUST re-upload ALL files!
                 from hub.services.cloudsync_service import Open115TransferAdapter
@@ -3727,6 +3869,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                     upload_state_factory=lambda k: ledger_115_dir / f"{k}.upload-session.json",
                 )
                 self.assertEqual(sorted(uploads_115), ["edit.txt", "keep.jpg"])
+                uploads_115.clear()
+
+                # 1c-single. Keeping 115 folder CID `cid-200` unchanged while deleting ONLY `keep.jpg` remotely
+                # MUST re-upload `keep.jpg` (while still skipping intact `edit.txt`)!
+                del remote_115_by_cid["cid-200"]["keep.jpg"]
+                adapter_115.execute_upload(
+                    access_token="115-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: ledger_115_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(uploads_115, ["keep.jpg"])
+                self.assertEqual(sorted(remote_115_by_cid["cid-200"].keys()), ["edit.txt", "keep.jpg"])
 
                 # 2. Periodic `CloudSyncBackend` scheduled runs (single background scheduler trigger, zero manual race!):
                 backend = CloudSyncBackend(

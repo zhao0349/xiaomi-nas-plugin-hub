@@ -1110,6 +1110,28 @@ class Open115TransferAdapter:
             offset += len(data)
         return results
 
+    def _list_remote_file_index(self, access_token: str, cid: str) -> dict[str, list[dict[str, Any]]]:
+        index: dict[str, list[dict[str, Any]]] = {}
+        for item in self._list_children(access_token, cid):
+            if str(item.get("fc") or "").strip() != "1":
+                continue
+            fname = str(item.get("fn") or "")
+            if not fname:
+                continue
+            raw_size = item.get("fs") if item.get("fs") is not None else item.get("file_size")
+            try:
+                fsize = int(raw_size) if raw_size is not None else -1
+            except (TypeError, ValueError):
+                fsize = -1
+            index.setdefault(fname, []).append(
+                {
+                    "fid": str(item.get("fid") or item.get("file_id") or "").strip(),
+                    "size": fsize,
+                    "sha1": str(item.get("sha1") or "").strip().upper(),
+                }
+            )
+        return index
+
     def _resolve_folder_cid(self, access_token: str, cloud_path: str, *, ensure_create: bool) -> str:
         norm = normalize_cloud_remote_path(cloud_path)
         if norm == "/":
@@ -1253,6 +1275,7 @@ class Open115TransferAdapter:
                 return {"aborted": True, "offsetBytes": 0}
 
         folder_cache: dict[str, str] = {"": root_cid}
+        remote_dir_cache: dict[str, dict[str, list[dict[str, Any]]]] = {}
         global_cursor = 0
         last_skip_pct = -1
 
@@ -1277,8 +1300,9 @@ class Open115TransferAdapter:
             target_cid = folder_cache[parent_rel]
             leaf_name = rel_obj.name
 
-            # Skip ONLY files whose exact `(rel_posix, size, sha1, parentDirId)` identity was confirmed completed
+            # Skip ONLY files whose `(rel_posix, size, sha1, parentDirId)` AND live remote file entry match
             done_rec = completed_files.get(rel_posix)
+            remote_confirmed = False
             if (
                 isinstance(done_rec, dict)
                 and int(done_rec.get("size", -1)) == file_size
@@ -1286,6 +1310,20 @@ class Open115TransferAdapter:
                 and str(done_rec.get("parentDirId") or "") == target_cid
                 and not isinstance(saved_sess, dict)
             ):
+                if target_cid not in remote_dir_cache:
+                    remote_dir_cache[target_cid] = self._list_remote_file_index(access_token, target_cid)
+                    if not guard.is_live():
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                for r_item in remote_dir_cache[target_cid].get(leaf_name, ()):
+                    if (
+                        r_item["size"] == file_size
+                        and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
+                        and (not saved_fid or not r_item["fid"] or r_item["fid"] == saved_fid)
+                    ):
+                        remote_confirmed = True
+                        break
+            if remote_confirmed:
                 global_cursor += file_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                 if pct_done != last_skip_pct:
@@ -1361,12 +1399,17 @@ class Open115TransferAdapter:
 
                 if init_status == 2:
                     # Server-confirmed rapid upload (秒传)
+                    rapid_fid = str(init_data.get("file_id") or init_data.get("fid") or "").strip()
+                    rec_115: dict[str, Any] = {
+                        "size": file_size,
+                        "sha1": file_sha1,
+                        "parentDirId": target_cid,
+                    }
+                    if rapid_fid:
+                        rec_115["remoteFileId"] = rapid_fid
                     guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     active_partials.discard(rel_posix)
-                    if not ledger_state.record_completed(
-                        rel_posix,
-                        {"size": file_size, "sha1": file_sha1, "parentDirId": target_cid},
-                    ):
+                    if not ledger_state.record_completed(rel_posix, rec_115):
                         return {"aborted": True, "offsetBytes": global_cursor}
                     global_cursor += file_size
                     pct_rapid = int(global_cursor * 100 // max(1, total_bytes))
@@ -1553,12 +1596,17 @@ class Open115TransferAdapter:
             except Exception as exc:
                 raise self._map_http_error(exc) from exc
 
+            cb_fid = str(cb_data.get("file_id") or cb_data.get("fid") or "").strip()
+            done_meta_115: dict[str, Any] = {
+                "size": file_size,
+                "sha1": file_sha1,
+                "parentDirId": target_cid,
+            }
+            if cb_fid:
+                done_meta_115["remoteFileId"] = cb_fid
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
-            if not ledger_state.record_completed(
-                rel_posix,
-                {"size": file_size, "sha1": file_sha1, "parentDirId": target_cid},
-            ):
+            if not ledger_state.record_completed(rel_posix, done_meta_115):
                 return {"aborted": True, "offsetBytes": global_cursor}
             global_cursor += file_size
 
@@ -1919,6 +1967,53 @@ class AliyunDriveOpenTransferAdapter:
             raise CloudProviderError("provider_error", "阿里云盘分片 upload_url 为空")
         return upload_url
 
+    def _list_remote_file_index(
+        self, access_token: str, drive_id: str, folder_id: str
+    ) -> dict[str, list[dict[str, Any]]]:
+        index: dict[str, list[dict[str, Any]]] = {}
+        marker: str | None = None
+        while True:
+            req_body: dict[str, Any] = {
+                "drive_id": drive_id,
+                "parent_file_id": folder_id,
+                "limit": 200,
+            }
+            if marker:
+                req_body["marker"] = marker
+            res = self._post_alipan(
+                "/adrive/v1.0/openFile/list",
+                access_token,
+                req_body,
+                required_keys=("items",),
+            )
+            items = res.get("items")
+            if not isinstance(items, list):
+                raise CloudProviderError("provider_error", "阿里云盘文件列表 items 不是数组")
+            for item in items:
+                if not isinstance(item, dict) or str(item.get("type") or "").strip() != "file":
+                    continue
+                fname = str(item.get("name") or "")
+                if not fname:
+                    continue
+                try:
+                    fsize = int(item["size"]) if item.get("size") is not None else -1
+                except (TypeError, ValueError):
+                    fsize = -1
+                hash_name = str(item.get("content_hash_name") or "sha1").lower()
+                c_hash = str(item.get("content_hash") or "").strip().upper() if hash_name == "sha1" else ""
+                index.setdefault(fname, []).append(
+                    {
+                        "fid": str(item.get("file_id") or "").strip(),
+                        "size": fsize,
+                        "sha1": c_hash,
+                    }
+                )
+            next_marker = str(res.get("next_marker") or "").strip()
+            if not next_marker:
+                break
+            marker = next_marker
+        return index
+
     def execute_upload(
         self,
         *,
@@ -1976,6 +2071,7 @@ class AliyunDriveOpenTransferAdapter:
                 return {"aborted": True, "offsetBytes": 0}
 
         folder_cache: dict[str, str] = {"": root_folder_id}
+        remote_dir_cache: dict[str, dict[str, list[dict[str, Any]]]] = {}
         global_cursor = 0
         last_skip_pct = -1
 
@@ -2003,6 +2099,7 @@ class AliyunDriveOpenTransferAdapter:
             parent_folder_id = folder_cache[parent_rel]
 
             done_rec = completed_files.get(rel_posix)
+            remote_confirmed = False
             if (
                 isinstance(done_rec, dict)
                 and int(done_rec.get("size", -1)) == file_size
@@ -2011,6 +2108,22 @@ class AliyunDriveOpenTransferAdapter:
                 and str(done_rec.get("parentDirId") or "") == parent_folder_id
                 and not isinstance(saved_sess, dict)
             ):
+                if parent_folder_id not in remote_dir_cache:
+                    remote_dir_cache[parent_folder_id] = self._list_remote_file_index(
+                        access_token, drive_id, parent_folder_id
+                    )
+                    if not guard.is_live():
+                        return {"aborted": True, "offsetBytes": global_cursor}
+                saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                for r_item in remote_dir_cache[parent_folder_id].get(rel_obj.name, ()):
+                    if (
+                        r_item["size"] == file_size
+                        and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
+                        and (not saved_fid or not r_item["fid"] or r_item["fid"] == saved_fid)
+                    ):
+                        remote_confirmed = True
+                        break
+            if remote_confirmed:
                 global_cursor += file_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                 if pct_done != last_skip_pct:
@@ -2074,6 +2187,7 @@ class AliyunDriveOpenTransferAdapter:
                             "sha1": file_sha1,
                             "driveId": drive_id,
                             "parentDirId": parent_folder_id,
+                            "remoteFileId": file_id,
                         },
                     ):
                         return {"aborted": True, "offsetBytes": global_cursor}
@@ -2171,7 +2285,8 @@ class AliyunDriveOpenTransferAdapter:
                 {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
                 required_keys=("file_id",),
             )
-            if not str(comp_res.get("file_id") or "").strip():
+            comp_fid = str(comp_res.get("file_id") or "").strip()
+            if not comp_fid:
                 raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
@@ -2182,6 +2297,7 @@ class AliyunDriveOpenTransferAdapter:
                     "sha1": file_sha1,
                     "driveId": drive_id,
                     "parentDirId": parent_folder_id,
+                    "remoteFileId": comp_fid,
                 },
             ):
                 return {"aborted": True, "offsetBytes": global_cursor}
