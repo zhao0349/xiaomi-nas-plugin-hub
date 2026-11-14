@@ -841,6 +841,67 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             self.assertEqual(ctx_dk.exception.status, 503)
             self.assertEqual(list(unmounted_stub.iterdir()), [])
 
+    def test_concurrent_deploy_compose_stack_serializes_same_stack_without_overwriting_mid_run(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            first_up_entered = threading.Event()
+            release_first_up = threading.Event()
+            executed_images: list[str] = []
+            rec_lock = threading.Lock()
+
+            def recording_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if len(argv) >= 5 and argv[1] == "compose" and argv[2] == "-f":
+                    is_first = not first_up_entered.is_set()
+                    if is_first:
+                        first_up_entered.set()
+                        release_first_up.wait(timeout=5.0)
+                    doc = json.loads(Path(argv[3]).read_text(encoding="utf-8"))
+                    img = str(doc["services"]["app"]["image"])
+                    with rec_lock:
+                        executed_images.append(img)
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-serial-state",
+                compose_dir=root / "dk-serial-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=recording_runner,
+            )
+
+            yaml_320 = "name: edge-proxy\nservices:\n  app:\n    image: alpine:3.20\n"
+            yaml_321 = "name: edge-proxy\nservices:\n  app:\n    image: alpine:3.21\n"
+            errors: list[Exception] = []
+
+            def run_deploy(yml: str) -> None:
+                try:
+                    dk.deploy_compose_stack(stack_name="edge-proxy", yaml_text=yml)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run_deploy, args=(yaml_320,))
+            t2 = threading.Thread(target=run_deploy, args=(yaml_321,))
+            t1.start()
+            self.assertTrue(first_up_entered.wait(timeout=3.0))
+            t2.start()
+            # Give t2 time to attempt acquiring the per-stack lock while t1's `docker compose up` is in-flight
+            time.sleep(0.08)
+            release_first_up.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            # First `docker compose up` MUST read `alpine:3.20` (NOT overwritten mid-flight by t2's `3.21`!),
+            # and second `docker compose up` reads `alpine:3.21` matching the final file on disk!
+            self.assertEqual(executed_images, ["alpine:3.20", "alpine:3.21"])
+            final_doc = json.loads((root / "dk-serial-compose" / "edge-proxy" / "compose.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(final_doc["services"]["app"]["image"], "alpine:3.21")
+
 
 if __name__ == "__main__":
     unittest.main()

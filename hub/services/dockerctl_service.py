@@ -981,7 +981,16 @@ class DockerCtlBackend:
         self.cmd_runner = cmd_runner
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
+        self._stack_locks: dict[str, threading.Lock] = {}
         self._pulled_at_map: dict[str, int] = self._load_image_meta()
+
+    def _get_stack_lock(self, stack_name: str) -> threading.Lock:
+        with self._lock:
+            lock = self._stack_locks.get(stack_name)
+            if lock is None:
+                lock = threading.Lock()
+                self._stack_locks[stack_name] = lock
+            return lock
 
     def _load_image_meta(self) -> dict[str, int]:
         loaded = read_private_json(self.image_meta_file, default={})
@@ -1339,18 +1348,19 @@ class DockerCtlBackend:
                 "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        safe_yaml = audit_and_rewrite_compose_yaml(yaml_text, self.sandbox, stack_name=cleaned_stack)
-        self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
-        stack_dir = ensure_private_dir(self.compose_dir / cleaned_stack, mode=0o700)
-        compose_file = stack_dir / "compose.yaml"
-        atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
+        with self._get_stack_lock(cleaned_stack):
+            safe_yaml = audit_and_rewrite_compose_yaml(yaml_text, self.sandbox, stack_name=cleaned_stack)
+            self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
+            stack_dir = ensure_private_dir(self.compose_dir / cleaned_stack, mode=0o700)
+            compose_file = stack_dir / "compose.yaml"
+            atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
 
-        rc, _, err = self.cmd_runner(
-            [self.docker_bin, "compose", "-f", str(compose_file), "-p", cleaned_stack, "up", "-d"],
-            180.0,
-        )
-        if rc != 0:
-            raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+            rc, _, err = self.cmd_runner(
+                [self.docker_bin, "compose", "-f", str(compose_file), "-p", cleaned_stack, "up", "-d"],
+                180.0,
+            )
+            if rc != 0:
+                raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
         return {"ok": True, "stackName": cleaned_stack, "composeStacks": self.list_compose_stacks()}
 
 
