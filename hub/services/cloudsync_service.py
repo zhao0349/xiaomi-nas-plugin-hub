@@ -2847,6 +2847,8 @@ class CloudSyncBackend:
         self._worker_thread: threading.Thread | None = None
         self._scheduler_thread: threading.Thread | None = None
         self._state = self._load_and_sanitize_state()
+        if self._state.pop("_needsSanitizePersist", False):
+            self._persist_locked()
         if start_workers:
             self.start_background_workers()
 
@@ -2928,6 +2930,8 @@ class CloudSyncBackend:
 
         raw_accounts = loaded.get("accounts")
         clean_accounts: dict[str, dict[str, Any]] = {}
+        sanitized_inflight = False
+        now_ts = int(self.wall_clock())
         if isinstance(raw_accounts, dict):
             for acct_id, acct_data in raw_accounts.items():
                 if (
@@ -2936,13 +2940,30 @@ class CloudSyncBackend:
                     and isinstance(acct_data, dict)
                     and acct_data.get("providerId") in (None, self.provider_id)
                 ):
+                    for t in acct_data.get("tasks") or []:
+                        if not isinstance(t, dict):
+                            continue
+                        if t.get("status") in ("transferring", "confirming") and not t.get("serverConfirmedCompleted"):
+                            t["status"] = "paused"
+                            t["interruptedByRestart"] = True
+                            t["lastRunText"] = "服务重启中断 · 已保存断点"
+                            tid = str(t.get("id") or "")
+                            if tid:
+                                acct_data.setdefault("checkpoints", {})[tid] = {
+                                    "offsetBytes": int(t.get("checkpointOffsetBytes", 0)),
+                                    "percent": int(t.get("percent", 0)),
+                                    "savedAt": now_ts,
+                                }
+                            sanitized_inflight = True
                     clean_accounts[acct_id] = acct_data
                 else:
-                    quarantined.append({"quarantinedAt": int(self.wall_clock()), "record": acct_data})
+                    quarantined.append({"quarantinedAt": now_ts, "record": acct_data})
         merged["accounts"] = clean_accounts
 
         active_id = loaded.get("activeAccountId")
         merged["activeAccountId"] = active_id if isinstance(active_id, str) and active_id in clean_accounts else None
+        if sanitized_inflight:
+            merged["_needsSanitizePersist"] = True
         return merged
 
     def _persist_locked(self) -> None:
@@ -3536,6 +3557,7 @@ class CloudSyncBackend:
             if isinstance(ckpt, dict):
                 task["checkpointOffsetBytes"] = int(ckpt.get("offsetBytes", task.get("checkpointOffsetBytes", 0)))
 
+        task.pop("interruptedByRestart", None)
         task["serverConfirmedCompleted"] = False
         task["status"] = "transferring"
         task["runSeq"] = int(task.get("runSeq", 0)) + 1
@@ -3572,7 +3594,10 @@ class CloudSyncBackend:
                 sched = str(task.get("schedule") or "manual")
                 if sched not in SCHEDULE_INTERVAL_SECONDS:
                     continue
-                if task.get("status") in ("transferring", "confirming", "paused"):
+                st_cur = task.get("status")
+                if st_cur in ("transferring", "confirming"):
+                    continue
+                if st_cur == "paused" and not task.get("interruptedByRestart"):
                     continue
                 next_run = int(task.get("nextRunAt") or 0)
                 if next_run <= 0:
@@ -4054,6 +4079,7 @@ class CloudSyncBackend:
                 self._persist_locked()
                 return {"ok": True, "deletedTaskId": task_id}
             if action == "pause":
+                task.pop("interruptedByRestart", None)
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 task["lastRunText"] = "已手动暂停 · 断点已保存"

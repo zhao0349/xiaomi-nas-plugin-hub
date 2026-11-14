@@ -3259,6 +3259,146 @@ class CloudSyncBackendTest(unittest.TestCase):
                 qrcode_srv.shutdown()
                 qrcode_srv.server_close()
 
+    def test_restart_recovers_inflight_transferring_and_confirming_tasks_and_reschedules_when_due(
+        self,
+    ) -> None:
+        class CompletingGateway(StubCloudGateway):
+            def __init__(self) -> None:
+                super().__init__()
+                self.resumed_offsets: list[int] = []
+
+            def execute_resumable_sync(
+                self,
+                *,
+                provider_id: str,
+                app_id: str,
+                access_token: str,
+                direction: str,
+                host_nas_dir: Path,
+                cloud_path: str,
+                resume_offset_bytes: int,
+                partial_file_factory: Callable[[str], Path],
+                progress_callback: Callable[[int, int, bool], bool],
+                upload_state_factory: Callable[[str], Path] | None = None,
+                io_guard: Any = None,
+            ) -> dict[str, Any]:
+                self.resumed_offsets.append(resume_offset_bytes)
+                progress_callback(100, resume_offset_bytes + 4096, True)
+                return {"completed": True, "transferredBytes": resume_offset_bytes + 4096}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "restart-recover-state"
+            pool_mount = root / "nas" / "pool0"
+            now_sec = [1_795_100_000.0]
+            gw1 = StubCloudGateway()
+
+            b1 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw1,
+                wall_clock=lambda: now_sec[0],
+                start_workers=False,
+            )
+            try:
+                b1.verify_and_save_app_id("115-open-884210")
+                gw1.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-restart-1",
+                    "accountName": "重启恢复账号",
+                    "accessToken": "tok-restart-1",
+                }
+                b1.poll_qr_session()
+                sched_inflight = b1.create_task(
+                    name="崩溃中断的定时任务",
+                    direction="upload",
+                    nas_path="/MiShare/Photos",
+                    cloud_path="/Backup/Photos",
+                    schedule="6h",
+                )
+                manual_confirming = b1.create_task(
+                    name="崩溃中断的手动确认任务",
+                    direction="download",
+                    nas_path="/MiShare/Documents",
+                    cloud_path="/Backup/Docs",
+                    schedule="manual",
+                )
+                manual_paused = b1.create_task(
+                    name="用户主动暂停的定时任务",
+                    direction="upload",
+                    nas_path="/MiShare/Downloads",
+                    cloud_path="/Backup/Downloads",
+                    schedule="1h",
+                )
+                b1.mutate_task(task_id=manual_paused["id"], action="pause")
+
+                # Simulate crash/power loss while `sched_inflight` is `transferring` (45%, 65536 B)
+                # and `manual_confirming` is `confirming` (100%, unconfirmed)
+                b1.update_worker_progress(
+                    worker_epoch=b1.current_epoch(),
+                    account_id="acct-restart-1",
+                    task_id=sched_inflight["id"],
+                    percent=45,
+                    offset_bytes=65536,
+                    remote_confirmed=False,
+                )
+                b1.update_worker_progress(
+                    worker_epoch=b1.current_epoch(),
+                    account_id="acct-restart-1",
+                    task_id=manual_confirming["id"],
+                    percent=100,
+                    offset_bytes=131072,
+                    remote_confirmed=False,
+                )
+                t_pre = {t["id"]: t for t in b1.get_status()["tasks"]}
+                self.assertEqual(t_pre[sched_inflight["id"]]["status"], "transferring")
+                self.assertEqual(t_pre[manual_confirming["id"]]["status"], "confirming")
+            finally:
+                b1.close()
+
+            # Restart backend -> zombie `transferring`/`confirming` states MUST normalize to `paused` with checkpoints intact!
+            gw2 = CompletingGateway()
+            b2 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw2,
+                wall_clock=lambda: now_sec[0],
+                start_workers=True,
+                scheduler_poll_sec=0.5,
+            )
+            try:
+                t_after_boot = {t["id"]: t for t in b2.get_status()["tasks"]}
+                self.assertEqual(t_after_boot[sched_inflight["id"]]["status"], "paused")
+                self.assertEqual(t_after_boot[sched_inflight["id"]]["checkpointOffsetBytes"], 65536)
+                self.assertIn("服务重启中断", t_after_boot[sched_inflight["id"]]["lastRunText"])
+                self.assertEqual(t_after_boot[manual_confirming["id"]]["status"], "paused")
+                self.assertEqual(t_after_boot[manual_confirming["id"]]["checkpointOffsetBytes"], 131072)
+                self.assertFalse(t_after_boot[manual_confirming["id"]]["serverConfirmedCompleted"])
+
+                # Advance clock by 1 day -> due `sched_inflight` re-enqueues from 65536 B checkpoint,
+                # while explicitly user-paused `manual_paused` stays paused!
+                now_sec[0] += 86400.0
+                triggered = b2.tick_scheduler()
+                self.assertEqual(triggered, [sched_inflight["id"]])
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    t_map = {t["id"]: t for t in b2.get_status()["tasks"]}
+                    if t_map[sched_inflight["id"]]["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.03)
+                t_final = {t["id"]: t for t in b2.get_status()["tasks"]}
+                self.assertTrue(t_final[sched_inflight["id"]]["serverConfirmedCompleted"])
+                self.assertEqual(t_final[sched_inflight["id"]]["status"], "completed")
+                self.assertEqual(gw2.resumed_offsets, [65536])
+                self.assertEqual(t_final[manual_paused["id"]]["status"], "paused")
+            finally:
+                b2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
