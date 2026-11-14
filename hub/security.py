@@ -401,6 +401,37 @@ class DataPoolSandbox:
         staging_owner = ensure_private_dir(staging_top / self.owner_id, mode=mode)
         return ensure_private_dir(staging_owner / target.name, mode=mode)
 
+    def verify_existing_pool_staging_dir(self, namespace: str) -> Path | None:
+        """Read-only component-by-component check of `<pool_mount>/.xiaomi-plugin-hub-staging/<owner>/<namespace>`.
+
+        Returns the verified `Path` when all components exist as regular non-symlink directories,
+        `None` when the staging tree is cleanly absent on the mounted pool, or raises
+        `SecurityBoundaryError` when the pool is not ready or any component is a symlink / non-directory.
+        """
+        self.pool_staging_dir(namespace)
+        self.ensure_pool_ready()
+        target = self.pool_staging_dir(namespace)
+        rel = target.relative_to(self.pool_mount)
+        curr = self.pool_mount
+        for part in rel.parts:
+            curr = curr / part
+            try:
+                lst = os.lstat(curr)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise SecurityBoundaryError(
+                    "STAGING_UNREADABLE",
+                    "无法安全核验外挂池暂存目录状态",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                ) from exc
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                raise SecurityBoundaryError(
+                    "SYMLINK_ESCAPE_DENIED",
+                    "外挂池暂存目录组件不允许为符号链接或非常规目录",
+                )
+        return target
+
     def normalize_logical_and_host_path(self, raw_path: str) -> tuple[str, Path]:
         """Validate a frontend NAS path and return `(canonical_logical_path, resolved_host_path)`."""
         if not isinstance(raw_path, str):

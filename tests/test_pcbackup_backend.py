@@ -1202,6 +1202,47 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(restarted.list_jobs(), [])
             self.assertFalse(staging_session_dir.exists())
 
+            # If an intermediate staging parent (`.xiaomi-plugin-hub-staging/<owner>/pcbackup`) is replaced by a symlink,
+            # reclamation MUST refuse to follow it, preserve target `.part` files outside staging, and retain `pendingStagingCleanup`!
+            job2 = restarted.create_job(
+                pc_name="Travel-Laptop-2",
+                source_path=r"C:\Travel2",
+                nas_target_path="/nas/pool0/u10001/data/TravelSync2",
+                schedule="manual",
+            )
+            plan2 = restarted.plan_incremental_sync(
+                job_id=job2["id"],
+                files=[{"relPath": "clip.mp4", "size": len(blob) * 2, "sha256": hashlib.sha256(blob * 2).hexdigest()}],
+            )
+            sid2 = plan2["sessionId"]
+            restarted.upload_chunk(job_id=job2["id"], session_id=sid2, rel_path="clip.mp4", offset=0, chunk_bytes=blob)
+            decoy_root = pool_mount / "u10001" / "data" / "DecoyUserDir"
+            (decoy_root / sid2).mkdir(parents=True)
+            decoy_part = decoy_root / sid2 / "important.part"
+            decoy_part.write_bytes(b"user-owned-part-file")
+
+            ns_dir = pool_mount / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup"
+            real_saved = pool_mount / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup_saved"
+            ns_dir.rename(real_saved)
+            can_symlink = True
+            try:
+                ns_dir.symlink_to(decoy_root, target_is_directory=True)
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                restarted.mutate_job(job_id=job2["id"], action="delete")
+                self.assertTrue(decoy_part.exists())
+                self.assertIn(sid2, restarted._state["pendingStagingCleanup"])
+                restarted.list_jobs()
+                self.assertTrue(decoy_part.exists())
+                self.assertIn(sid2, restarted._state["pendingStagingCleanup"])
+                # Restore real staging dir -> deferred reclamation now succeeds safely!
+                ns_dir.unlink()
+                real_saved.rename(ns_dir)
+                restarted.list_jobs()
+                self.assertFalse((ns_dir / sid2).exists())
+                self.assertNotIn(sid2, restarted._state["pendingStagingCleanup"])
+
 
 if __name__ == "__main__":
     unittest.main()

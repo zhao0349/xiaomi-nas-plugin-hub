@@ -523,13 +523,18 @@ class PcBackupBackend:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             return True
         staging_dir = pool_staging / session_id
-        if not staging_dir.exists() and not staging_dir.is_symlink():
+        try:
+            lst = os.lstat(staging_dir)
+        except FileNotFoundError:
             return True
-        if staging_dir.is_symlink() or not staging_dir.is_dir():
+        except OSError:
+            return False
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
             return False
         try:
             for child in staging_dir.iterdir():
-                if not child.is_symlink() and child.is_file():
+                clst = os.lstat(child)
+                if not stat.S_ISLNK(clst.st_mode) and stat.S_ISREG(clst.st_mode) and child.suffix == ".part":
                     child.unlink(missing_ok=True)
             staging_dir.rmdir()
             return True
@@ -537,12 +542,18 @@ class PcBackupBackend:
             return False
 
     def _reclaim_orphan_staging_locked(self) -> bool:
-        if not self.sandbox.is_pool_ready():
+        try:
+            pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
+        except SecurityBoundaryError:
             return False
-        pool_staging = self.sandbox.pool_staging_dir("pcbackup")
         pending = list(self._state.get("pendingStagingCleanup") or [])
         still_pending: list[str] = []
         dirty = False
+        if pool_staging is None:
+            if pending:
+                self._state["pendingStagingCleanup"] = []
+                return True
+            return False
         for sid in pending:
             if sid in self._sessions:
                 dirty = True
@@ -551,15 +562,14 @@ class PcBackupBackend:
                 dirty = True
             else:
                 still_pending.append(sid)
-        if pool_staging.exists() and not pool_staging.is_symlink() and pool_staging.is_dir():
-            try:
-                children = list(pool_staging.iterdir())
-            except OSError:
-                children = []
-            for child in children:
-                cname = child.name
-                if SAFE_STATE_ID_RE.fullmatch(cname) and cname not in self._sessions and cname not in still_pending:
-                    self._purge_staging_dir_if_exists(pool_staging, cname)
+        try:
+            children = list(pool_staging.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            cname = child.name
+            if SAFE_STATE_ID_RE.fullmatch(cname) and cname not in self._sessions and cname not in still_pending:
+                self._purge_staging_dir_if_exists(pool_staging, cname)
         if still_pending != pending:
             self._state["pendingStagingCleanup"] = still_pending
             dirty = True
@@ -569,9 +579,16 @@ class PcBackupBackend:
         self._sessions.pop(session_id, None)
         if SAFE_STATE_ID_RE.fullmatch(session_id):
             cleaned_on_pool = False
-            if self.sandbox.is_pool_ready():
-                pool_staging = self.sandbox.pool_staging_dir("pcbackup")
-                cleaned_on_pool = self._purge_staging_dir_if_exists(pool_staging, session_id)
+            try:
+                pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
+            except SecurityBoundaryError:
+                cleaned_on_pool = False
+            else:
+                cleaned_on_pool = (
+                    True
+                    if pool_staging is None
+                    else self._purge_staging_dir_if_exists(pool_staging, session_id)
+                )
             pending = list(self._state.get("pendingStagingCleanup") or [])
             if cleaned_on_pool:
                 if session_id in pending:
