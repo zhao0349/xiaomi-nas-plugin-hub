@@ -695,6 +695,12 @@ class CloudSyncBackendTest(unittest.TestCase):
                             },
                         )
                         return
+                    if parsed.path == "/open/refreshToken":
+                        self._send_json_bytes(
+                            200,
+                            {"state": 0, "code": 40140116, "message": "refresh_token expired", "data": {}},
+                        )
+                        return
                     if parsed.path == "/open/folder/get_info":
                         p = form.get("path", "")
                         if p in folders_by_path:
