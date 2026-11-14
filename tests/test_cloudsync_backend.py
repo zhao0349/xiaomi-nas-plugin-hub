@@ -3510,6 +3510,181 @@ class CloudSyncBackendTest(unittest.TestCase):
                 js_srv.shutdown()
                 js_srv.server_close()
 
+    def test_aliyundrive_periodic_and_direct_uploads_skip_unchanged_files_across_runs(self) -> None:
+        from hub.services.cloudsync_service import AliyunDriveOpenTransferAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            photos_dir = pool_mount / "u10001" / "MiShare" / "Photos"
+            photos_dir.mkdir(parents=True, exist_ok=True)
+            (photos_dir / "keep.jpg").write_bytes(b"UNCHANGED-PHOTO-BYTES")
+            (photos_dir / "edit.txt").write_bytes(b"v1-notes")
+
+            file_creates: list[str] = []
+            up_buffers: dict[str, dict[int, bytes]] = {}
+            up_names: dict[str, str] = {}
+            seq = [0]
+            srv_url = [""]
+            now_sec = [1_795_200_000.0]
+
+            class IncrementalAliHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/oauth/qrcode/inc-sid/status":
+                        self._send_json(200, {"status": "LoginSuccess", "authCode": "inc-code"})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_PUT(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    chunk = self.rfile.read(length) if length > 0 else b""
+                    if parsed.path.startswith("/oss-inc/"):
+                        _, _, uid, p_str = parsed.path.split("/", 3)
+                        up_buffers.setdefault(uid, {})[int(p_str)] = chunk
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        self._send_json(200, {"sid": "inc-sid", "qrCodeUrl": "https://openapi.alipan.com/qr/inc", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        self._send_json(200, {"access_token": "inc-tok", "refresh_token": "inc-ref", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._send_json(200, {"user_id": "inc-owner", "nick_name": "增量去重验证", "default_drive_id": "drv-inc"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            self._send_json(200, {"file_id": f"fld-{body.get('name')}", "type": "folder"})
+                            return
+                        fname = str(body.get("name") or "")
+                        file_creates.append(fname)
+                        seq[0] += 1
+                        fid = f"inc-f-{seq[0]}"
+                        uid = f"inc-u-{seq[0]}"
+                        up_names[uid] = fname
+                        plist = [
+                            {"part_number": p["part_number"], "upload_url": f"{srv_url[0]}/oss-inc/{uid}/{p['part_number']}"}
+                            for p in body.get("part_info_list", [])
+                        ]
+                        self._send_json(200, {"file_id": fid, "upload_id": uid, "rapid_upload": False, "part_info_list": plist})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/complete":
+                        uid = str(body.get("upload_id") or "")
+                        self._send_json(200, {"file_id": body["file_id"], "name": up_names[uid]})
+                        return
+                    self._send_json(404, {"code": "NotFound", "message": "not found"})
+
+            inc_srv = ThreadingHTTPServer(("127.0.0.1", 0), IncrementalAliHandler)
+            threading.Thread(target=inc_srv.serve_forever, daemon=True).start()
+            srv_url[0] = f"http://127.0.0.1:{inc_srv.server_address[1]}"
+            try:
+                # 1. Direct adapter back-to-back runs on persistent ledger dir: 2nd identical run issues ZERO file `openFile/create`!
+                direct_ledger_dir = root / "direct-ledger"
+                direct_ledger_dir.mkdir(parents=True, exist_ok=True)
+                adapter = AliyunDriveOpenTransferAdapter(
+                    api_base=srv_url[0],
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                adapter.execute_upload(
+                    access_token="inc-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: direct_ledger_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(sorted(file_creates), ["edit.txt", "keep.jpg"])
+                file_creates.clear()
+                adapter.execute_upload(
+                    access_token="inc-tok",
+                    host_nas_dir=photos_dir,
+                    cloud_path="/DirectBackup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: direct_ledger_dir / f"{k}.upload-session.json",
+                )
+                self.assertEqual(file_creates, [])
+
+                # 2. Periodic `CloudSyncBackend` scheduled runs: Run 1 uploads both, Run 2 skips both, Run 3 uploads ONLY modified `edit.txt`!
+                backend = CloudSyncBackend(
+                    provider_id="aliyundrivesync",
+                    state_dir=root / "inc-backend-state",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(
+                        timeout_sec=4.0,
+                        api_base_overrides={"aliyundrivesync": srv_url[0]},
+                    ),
+                    wall_clock=lambda: now_sec[0],
+                    start_workers=True,
+                    scheduler_poll_sec=0.5,
+                )
+                try:
+                    backend.verify_and_save_app_id("inc-app-1")
+                    backend.poll_qr_session()
+                    sched_task = backend.create_task(
+                        name="阿里云盘定时增量上传",
+                        direction="upload",
+                        nas_path="/MiShare/Photos",
+                        cloud_path="/ScheduledPhotos",
+                        schedule="1h",
+                    )
+
+                    def _wait_completed() -> None:
+                        deadline = time.monotonic() + 4.0
+                        while time.monotonic() < deadline:
+                            cur = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
+                            if cur["status"] == "completed" and cur["serverConfirmedCompleted"]:
+                                return
+                            time.sleep(0.03)
+                        self.fail("scheduled upload did not complete")
+
+                    # Periodic Run #1
+                    now_sec[0] += 3601.0
+                    self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                    _wait_completed()
+                    self.assertEqual(sorted(file_creates), ["edit.txt", "keep.jpg"])
+                    file_creates.clear()
+
+                    # Periodic Run #2 (zero local changes) -> ZERO `openFile/create` calls!
+                    now_sec[0] += 3601.0
+                    self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                    _wait_completed()
+                    self.assertEqual(file_creates, [])
+
+                    # Periodic Run #3 (`edit.txt` modified, `keep.jpg` unchanged) -> ONLY `edit.txt` created!
+                    (photos_dir / "edit.txt").write_bytes(b"v2-updated-notes")
+                    now_sec[0] += 3601.0
+                    self.assertEqual(backend.tick_scheduler(), [sched_task["id"]])
+                    _wait_completed()
+                    self.assertEqual(file_creates, ["edit.txt"])
+                finally:
+                    backend.close()
+            finally:
+                inc_srv.shutdown()
+                inc_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

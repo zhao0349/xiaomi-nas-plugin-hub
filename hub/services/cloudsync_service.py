@@ -411,6 +411,122 @@ class TransferIoGuard:
         for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
             self.clear_upload_state(_ledger_shard_key(idx), upload_state_factory=upload_state_factory)
 
+    def _read_manifest_doc(
+        self,
+        manifest_key: str,
+        *,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.is_live() or upload_state_factory is None:
+            return None
+        probe = upload_state_factory("__manifest_probe__")
+        m_file = probe.parent / ".committed_manifests" / f"{manifest_key}.manifest.json"
+        loaded = (
+            _read_bounded_private_json(m_file, default=None, max_bytes=self.max_state_bytes)
+            if m_file.is_file()
+            else None
+        )
+        return loaded if isinstance(loaded, dict) else None
+
+    def _save_manifest_doc(
+        self,
+        manifest_key: str,
+        payload: dict[str, Any],
+        *,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> bool:
+        if not self.is_live():
+            return False
+        _encode_bounded_private_json(payload, max_bytes=self.max_state_bytes)
+        if upload_state_factory is not None:
+            probe = upload_state_factory("__manifest_probe__")
+            m_dir = ensure_private_dir(probe.parent / ".committed_manifests", mode=0o700)
+            _write_bounded_private_json(m_dir / f"{manifest_key}.manifest.json", payload, max_bytes=self.max_state_bytes)
+        return True
+
+    def _clear_manifest_doc(
+        self,
+        manifest_key: str,
+        *,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> None:
+        if not self.is_live() or upload_state_factory is None:
+            return
+        probe = upload_state_factory("__manifest_probe__")
+        (probe.parent / ".committed_manifests" / f"{manifest_key}.manifest.json").unlink(missing_ok=True)
+
+    def read_committed_upload_manifest(
+        self,
+        *,
+        cloud_path: str,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        norm_cloud = (cloud_path or "/").rstrip("/") or "/"
+        scope_digest = hashlib.sha1(norm_cloud.encode("utf-8")).hexdigest()[:16]
+        header = self._read_manifest_doc(f"{scope_digest}-header", upload_state_factory=upload_state_factory)
+        if not isinstance(header, dict) or header.get("cloudPath") != norm_cloud:
+            return {}
+        merged: dict[str, dict[str, Any]] = {}
+        for raw_idx in header.get("shards") or []:
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < TRANSFER_LEDGER_SHARD_COUNT:
+                shard_doc = self._read_manifest_doc(
+                    f"{scope_digest}-s{idx:02x}",
+                    upload_state_factory=upload_state_factory,
+                )
+                if isinstance(shard_doc, dict) and isinstance(shard_doc.get("completedFiles"), dict):
+                    for k, v in shard_doc["completedFiles"].items():
+                        if isinstance(k, str) and isinstance(v, dict):
+                            merged[k] = dict(v)
+        return merged
+
+    def save_committed_upload_manifest(
+        self,
+        completed_files: dict[str, dict[str, Any]],
+        *,
+        cloud_path: str,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> bool:
+        norm_cloud = (cloud_path or "/").rstrip("/") or "/"
+        scope_digest = hashlib.sha1(norm_cloud.encode("utf-8")).hexdigest()[:16]
+        buckets: list[dict[str, dict[str, Any]]] = [{} for _ in range(TRANSFER_LEDGER_SHARD_COUNT)]
+        for k, v in (completed_files or {}).items():
+            if isinstance(k, str) and isinstance(v, dict):
+                buckets[_ledger_shard_index(k)][k] = dict(v)
+        active_shards = [idx for idx in range(TRANSFER_LEDGER_SHARD_COUNT) if buckets[idx]]
+        header_doc: dict[str, Any] = {
+            "version": 1,
+            "cloudPath": norm_cloud,
+            "shards": active_shards,
+        }
+        for idx in active_shards:
+            _encode_bounded_private_json({"completedFiles": buckets[idx]}, max_bytes=self.max_state_bytes)
+        _encode_bounded_private_json(header_doc, max_bytes=self.max_state_bytes)
+        for idx in active_shards:
+            if not self._save_manifest_doc(
+                f"{scope_digest}-s{idx:02x}",
+                {"completedFiles": buckets[idx]},
+                upload_state_factory=upload_state_factory,
+            ):
+                return False
+        if not self._save_manifest_doc(
+            f"{scope_digest}-header",
+            header_doc,
+            upload_state_factory=upload_state_factory,
+        ):
+            return False
+        active_set = set(active_shards)
+        for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
+            if idx not in active_set:
+                self._clear_manifest_doc(
+                    f"{scope_digest}-s{idx:02x}",
+                    upload_state_factory=upload_state_factory,
+                )
+        return True
+
 
 class _ShardedTransferLedger:
     """Incremental hash-sharded transfer ledger avoiding full-dictionary rewrite amplification."""
@@ -1070,6 +1186,10 @@ class Open115TransferAdapter:
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
 
+        committed_prev = guard.read_committed_upload_manifest(
+            cloud_path=cloud_path,
+            upload_state_factory=upload_state_factory,
+        )
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
         raw_completed = ledger.get("completedFiles") if isinstance(ledger.get("completedFiles"), dict) else {}
         raw_partials = ledger.get("partialFiles") if isinstance(ledger.get("partialFiles"), list) else []
@@ -1080,9 +1200,10 @@ class Open115TransferAdapter:
         active_partials: set[str] = {
             str(p) for p in raw_partials if isinstance(p, str) and p in current_paths
         }
+        merged_completed_115 = {**committed_prev, **raw_completed}
         completed_files: dict[str, dict[str, Any]] = {
             str(k): dict(v)
-            for k, v in raw_completed.items()
+            for k, v in merged_completed_115.items()
             if isinstance(k, str) and k in current_paths and isinstance(v, dict)
         }
         ledger_state = _ShardedTransferLedger(
@@ -1093,9 +1214,9 @@ class Open115TransferAdapter:
             partial_files=active_partials,
         )
         if (
-            len(completed_files) != len(raw_completed)
+            any(k not in current_paths for k in raw_completed)
             or len(active_partials) != len(raw_partials)
-            or (ledger.get("version") == 1 and completed_files)
+            or (ledger.get("version") == 1 and raw_completed)
         ):
             if not ledger_state.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
@@ -1401,6 +1522,12 @@ class Open115TransferAdapter:
             global_cursor += file_size
 
         if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        if not guard.save_committed_upload_manifest(
+            completed_files,
+            cloud_path=cloud_path,
+            upload_state_factory=upload_state_factory,
+        ):
             return {"aborted": True, "offsetBytes": total_bytes}
         guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
         progress_callback(100, total_bytes, True)
@@ -1769,6 +1896,10 @@ class AliyunDriveOpenTransferAdapter:
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
 
+        committed_prev = guard.read_committed_upload_manifest(
+            cloud_path=cloud_path,
+            upload_state_factory=upload_state_factory,
+        )
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
         raw_completed = ledger.get("completedFiles") if isinstance(ledger.get("completedFiles"), dict) else {}
         raw_partials = ledger.get("partialFiles") if isinstance(ledger.get("partialFiles"), list) else []
@@ -1779,9 +1910,10 @@ class AliyunDriveOpenTransferAdapter:
         active_partials: set[str] = {
             str(p) for p in raw_partials if isinstance(p, str) and p in current_paths
         }
+        merged_completed_ali = {**committed_prev, **raw_completed}
         completed_files: dict[str, dict[str, Any]] = {
             str(k): dict(v)
-            for k, v in raw_completed.items()
+            for k, v in merged_completed_ali.items()
             if isinstance(k, str) and k in current_paths and isinstance(v, dict)
         }
         ali_up_ledger = _ShardedTransferLedger(
@@ -1792,9 +1924,9 @@ class AliyunDriveOpenTransferAdapter:
             partial_files=active_partials,
         )
         if (
-            len(completed_files) != len(raw_completed)
+            any(k not in current_paths for k in raw_completed)
             or len(active_partials) != len(raw_partials)
-            or (ledger.get("version") == 1 and completed_files)
+            or (ledger.get("version") == 1 and raw_completed)
         ):
             if not ali_up_ledger.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
@@ -1991,6 +2123,12 @@ class AliyunDriveOpenTransferAdapter:
             global_cursor += file_size
 
         if not progress_callback(100, total_bytes, False):
+            return {"aborted": True, "offsetBytes": total_bytes}
+        if not guard.save_committed_upload_manifest(
+            completed_files,
+            cloud_path=cloud_path,
+            upload_state_factory=upload_state_factory,
+        ):
             return {"aborted": True, "offsetBytes": total_bytes}
         guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
         progress_callback(100, total_bytes, True)
@@ -3694,11 +3832,12 @@ class CloudSyncBackend:
         ):
             if (managed_file.exists() or managed_file.is_symlink()) and str(managed_file) not in candidate_artifacts:
                 candidate_artifacts.append(str(managed_file))
-        partials_dir = acct_dir / "partials"
-        if partials_dir.is_dir() and not partials_dir.is_symlink():
-            for child in partials_dir.iterdir():
-                if str(child) not in candidate_artifacts:
-                    candidate_artifacts.append(str(child))
+        for sub_dir_name in ("partials", "manifests"):
+            sub_dir = acct_dir / sub_dir_name
+            if sub_dir.is_dir() and not sub_dir.is_symlink():
+                for child in sub_dir.iterdir():
+                    if str(child) not in candidate_artifacts:
+                        candidate_artifacts.append(str(child))
         return candidate_artifacts
 
     def _execute_transfer_job(
@@ -3896,6 +4035,72 @@ class CloudSyncBackend:
                         pass
                     _unrecord_partial_locked(sess_path)
 
+            def _read_manifest_doc(
+                self,
+                manifest_key: str,
+                *,
+                upload_state_factory: Callable[[str], Path] | None = None,
+            ) -> dict[str, Any] | None:
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return None
+                    m_path = (
+                        backend_ref.state_dir
+                        / "accounts"
+                        / acct_slug
+                        / "manifests"
+                        / f"{task_id}-{manifest_key}.manifest.json"
+                    )
+                    loaded = (
+                        _read_bounded_private_json(m_path, default=None, max_bytes=self.max_state_bytes)
+                        if m_path.is_file()
+                        else None
+                    )
+                    return loaded if isinstance(loaded, dict) else None
+
+            def _save_manifest_doc(
+                self,
+                manifest_key: str,
+                payload: dict[str, Any],
+                *,
+                upload_state_factory: Callable[[str], Path] | None = None,
+            ) -> bool:
+                encoded = _encode_bounded_private_json(payload, max_bytes=self.max_state_bytes)
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return False
+                    m_dir = ensure_private_dir(
+                        backend_ref.state_dir / "accounts" / acct_slug / "manifests",
+                        mode=0o700,
+                    )
+                    atomic_write_private_bytes(
+                        m_dir / f"{task_id}-{manifest_key}.manifest.json",
+                        encoded,
+                        mode=0o600,
+                    )
+                    return True
+
+            def _clear_manifest_doc(
+                self,
+                manifest_key: str,
+                *,
+                upload_state_factory: Callable[[str], Path] | None = None,
+            ) -> None:
+                with backend_ref._lock:
+                    if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return
+                    m_path = (
+                        backend_ref.state_dir
+                        / "accounts"
+                        / acct_slug
+                        / "manifests"
+                        / f"{task_id}-{manifest_key}.manifest.json"
+                    )
+                    try:
+                        backend_ref._artifact_remover(m_path)
+                    except OSError:
+                        pass
+
         job_io_guard = _BackendJobIoGuard()
 
         def _make_partial_file(rel_name: str) -> Path:
@@ -4052,6 +4257,15 @@ class CloudSyncBackend:
                         self._artifact_remover(Path(raw_p))
                     except OSError:
                         pass
+                manifests_dir = (
+                    self.state_dir / "accounts" / self._account_storage_slug(active_id) / "manifests"
+                )
+                if manifests_dir.is_dir() and not manifests_dir.is_symlink():
+                    for mf in manifests_dir.glob(f"{task_id}-*.manifest.json"):
+                        try:
+                            self._artifact_remover(mf)
+                        except OSError:
+                            pass
                 acct["tasks"] = [t for t in cur_tasks if t["id"] != task_id]
                 acct.get("checkpoints", {}).pop(task_id, None)
                 self._persist_locked()
