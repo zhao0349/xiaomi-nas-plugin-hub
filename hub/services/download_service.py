@@ -1529,7 +1529,9 @@ class DownloadBackend:
 
                 # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
                 delete_plan: list[tuple[Path, bool, bool]] = []
-                if task_any_progress:
+                manifest_files_raw = list(pre_delete_manifest.get("files") or [])
+                verified_files_raw = list(task.get("verifiedFiles") or [])
+                if task_any_progress and not manifest_files_raw and not verified_files_raw:
                     delete_plan.extend(
                         [
                             (save_root / f"{task['name']}.aria2", True, True),
@@ -1538,7 +1540,7 @@ class DownloadBackend:
                     )
                 seen_resolved: set[Path] = set()
 
-                for f_entry in list(pre_delete_manifest.get("files") or []):
+                for f_entry in manifest_files_raw:
                     if not isinstance(f_entry, dict):
                         continue
                     raw_f = str(f_entry.get("path") or f_entry.get("relPath") or "").strip()
@@ -1557,16 +1559,13 @@ class DownloadBackend:
                         delete_plan.append((cand.with_name(f"{cand.name}.aria2"), True, True))
                         delete_plan.append((cand.with_name(f"{cand.name}.!qB"), True, True))
 
-                for rel_verified in task.get("verifiedFiles") or []:
+                for rel_verified in verified_files_raw:
                     rel_p = Path(str(rel_verified))
                     if not rel_p.is_absolute() and ".." not in rel_p.parts and rel_p.parts:
                         cand_v = save_root / rel_p
                         delete_plan.append((cand_v, True, False))
                         delete_plan.append((cand_v.with_name(f"{cand_v.name}.aria2"), True, True))
                         delete_plan.append((cand_v.with_name(f"{cand_v.name}.!qB"), True, True))
-
-                if confirmed_done:
-                    delete_plan.append((save_root / task["name"], True, False))
 
                 touched_dirs: set[Path] = set()
                 for candidate_file, wrote_hint, is_sidecar in delete_plan:
@@ -1596,21 +1595,20 @@ class DownloadBackend:
                             continue
 
                         rel_target_posix = target_file.relative_to(save_root).as_posix()
-                        if not confirmed_done:
-                            # Never delete ANY unmodified pre-existing file OR sidecar (.!qB/.aria2)
-                            # that existed before task creation, regardless of naming mode!
-                            if _is_unmodified_preexisting_entry(
-                                rel_target_posix,
-                                lst,
-                                preexisting_entries=preexisting_map,
-                                snapshot_complete=snapshot_complete,
-                                legacy_preexisting_target=preexisting if isinstance(preexisting, dict) else None,
-                                task_name=str(task.get("name") or ""),
-                                created_at_ns=created_at_ns,
-                            ):
-                                continue
-                            if not wrote_hint:
-                                continue
+                        # Never delete ANY unmodified pre-existing file OR sidecar (.!qB/.aria2)
+                        # that existed before task creation, even after confirmed_done=True!
+                        if _is_unmodified_preexisting_entry(
+                            rel_target_posix,
+                            lst,
+                            preexisting_entries=preexisting_map,
+                            snapshot_complete=snapshot_complete,
+                            legacy_preexisting_target=preexisting if isinstance(preexisting, dict) else None,
+                            task_name=str(task.get("name") or ""),
+                            created_at_ns=created_at_ns,
+                        ):
+                            continue
+                        if not wrote_hint:
+                            continue
 
                         target_file.unlink(missing_ok=True)
                         if walk_dir != save_root:

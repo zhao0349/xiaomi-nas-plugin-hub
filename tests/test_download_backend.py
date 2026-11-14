@@ -1084,6 +1084,77 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse((state_dir / "snapshots" / f"{created_ids[0]}.json").exists())
             self.assertTrue(existing_zero.exists())
 
+    def test_completed_delete_preserves_preexisting_sidecars_and_display_name_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_host.mkdir(parents=True, exist_ok=True)
+
+            # Pre-existing `.!qB` sidecar and `.torrent` file with names matching task display names
+            pre_qb = media_host / "report.!qB"
+            pre_torrent = media_host / "download.torrent"
+            pre_qb.write_bytes(b"other-task-partial-checkpoint")
+            pre_torrent.write_bytes(b"user-saved-torrent-metafile")
+
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-completed-del-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+
+            # Case 1: magnet display name `report`, actual downloaded payload `actual.bin`
+            t_report = backend.create_task(
+                source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=report",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            actual_bin = media_host / "actual.bin"
+            actual_bin.write_bytes(b"actual-downloaded-payload")
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": True,
+                "totalBytes": len(b"actual-downloaded-payload"),
+                "files": [
+                    {
+                        "path": str(actual_bin),
+                        "size": len(b"actual-downloaded-payload"),
+                        "completedBytes": len(b"actual-downloaded-payload"),
+                    }
+                ],
+            }
+            done_report = backend.mutate_task(task_id=t_report["id"], action="verify_complete")["task"]
+            self.assertTrue(done_report["serverConfirmedCompleted"])
+            backend.mutate_task(task_id=t_report["id"], action="delete", delete_with_files=True)
+            self.assertFalse(actual_bin.exists())
+            self.assertEqual(pre_qb.read_bytes(), b"other-task-partial-checkpoint")
+
+            # Case 2: HTTP `.torrent` URL named `download.torrent`, actual downloaded payload `sub/actual_payload.bin`
+            t_tor = backend.create_task(
+                source_uri="https://93.184.216.34/download.torrent",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            nested_payload = media_host / "sub" / "actual_payload.bin"
+            nested_payload.parent.mkdir(parents=True, exist_ok=True)
+            nested_payload.write_bytes(b"nested-torrent-payload-bytes")
+            driver.completion_by_gid["gid-2"] = {
+                "engineCompleted": True,
+                "totalBytes": len(b"nested-torrent-payload-bytes"),
+                "files": [
+                    {
+                        "path": str(nested_payload),
+                        "size": len(b"nested-torrent-payload-bytes"),
+                        "completedBytes": len(b"nested-torrent-payload-bytes"),
+                    }
+                ],
+            }
+            done_tor = backend.mutate_task(task_id=t_tor["id"], action="verify_complete")["task"]
+            self.assertTrue(done_tor["serverConfirmedCompleted"])
+            backend.mutate_task(task_id=t_tor["id"], action="delete", delete_with_files=True)
+            self.assertFalse(nested_payload.exists())
+            self.assertEqual(pre_torrent.read_bytes(), b"user-saved-torrent-metafile")
+
 
 if __name__ == "__main__":
     unittest.main()
