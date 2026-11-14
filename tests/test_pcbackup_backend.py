@@ -469,14 +469,15 @@ class PcBackupBackendTest(unittest.TestCase):
             )
             job_id = job["id"]
 
-            # Seed 9,998 previously committed entries (> 1.8 MiB JSON, well above old 1 MiB read_private_json limit)
-            prior_entries = {
-                f"packages/module-{i // 100:03d}/nested/component-{i:05d}.tsx": {
-                    "size": 4096,
-                    "sha256": empty_sha,
-                }
-                for i in range(9998)
-            }
+            # Seed 9,998 previously committed entries (> 1.4 MiB JSON, well above old 1 MiB read_private_json limit)
+            monorepo_target = pool_mount / "u10001" / "MiShare" / "MonorepoBackup"
+            for mod_idx in range(100):
+                (monorepo_target / "packages" / f"module-{mod_idx:03d}" / "nested").mkdir(parents=True, exist_ok=True)
+            prior_entries: dict[str, dict[str, object]] = {}
+            for i in range(9998):
+                rel_p = f"packages/module-{i // 100:03d}/nested/component-{i:05d}.tsx"
+                prior_entries[rel_p] = {"size": 0, "sha256": empty_sha}
+                (monorepo_target / rel_p).touch()
             b1._write_bounded_json(b1._manifest_file(job_id), prior_entries)
             self.assertGreater(b1._manifest_file(job_id).stat().st_size, 1024 * 1024)
 
@@ -698,6 +699,84 @@ class PcBackupBackendTest(unittest.TestCase):
                 (real_pool / "u10001" / "MiShare" / "OfficeBackup" / "report.bin").read_bytes(),
                 payload,
             )
+
+    def test_missing_nas_file_requeued_and_conflicting_job_targets_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            backend = PcBackupBackend(
+                state_dir=root / "drift-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job_a = backend.create_job(
+                pc_name="Finance-PC-A",
+                source_path=r"C:\FinanceA",
+                nas_target_path="/MiShare/TeamVault/FinanceA",
+                schedule="manual",
+            )
+            job_id = job_a["id"]
+
+            # 1. Overlapping target paths (identical, parent, or child) MUST fail with 409 TARGET_PATH_CONFLICT!
+            for conflicting_target in (
+                "/MiShare/TeamVault/FinanceA",
+                "/MiShare/TeamVault",
+                "/MiShare/TeamVault/FinanceA/Sub",
+            ):
+                with self.assertRaises(SecurityBoundaryError) as ctx_overlap:
+                    backend.create_job(
+                        pc_name="Finance-PC-B",
+                        source_path=r"C:\FinanceB",
+                        nas_target_path=conflicting_target,
+                    )
+                self.assertEqual(ctx_overlap.exception.code, "TARGET_PATH_CONFLICT")
+                self.assertEqual(ctx_overlap.exception.status, 409)
+
+            # Pre-existing foreign `budget.del` NOT created by `job_a` MUST NOT be deleted when `budget` uploads!
+            target_dir = pool_mount / "u10001" / "MiShare" / "TeamVault" / "FinanceA"
+            foreign_del = target_dir / "budget.del"
+            foreign_del.write_bytes(b"foreign-recovery-snapshot")
+
+            notes_bytes = b"quarterly-notes-v1"
+            notes_sha = hashlib.sha256(notes_bytes).hexdigest()
+            budget_bytes = b"budget-sheet-v1"
+            budget_sha = hashlib.sha256(budget_bytes).hexdigest()
+            manifest = [
+                {"relPath": "notes.txt", "size": len(notes_bytes), "sha256": notes_sha},
+                {"relPath": "budget", "size": len(budget_bytes), "sha256": budget_sha},
+            ]
+            p1 = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            backend.upload_chunk(job_id=job_id, session_id=p1["sessionId"], rel_path="notes.txt", offset=0, chunk_bytes=notes_bytes)
+            backend.upload_chunk(job_id=job_id, session_id=p1["sessionId"], rel_path="budget", offset=0, chunk_bytes=budget_bytes)
+            backend.commit_incremental_sync(job_id=job_id, session_id=p1["sessionId"])
+            self.assertEqual(foreign_del.read_bytes(), b"foreign-recovery-snapshot")
+
+            # 2. Remove `notes.txt` directly on NAS while PC manifest stays unchanged -> `plan` MUST re-queue `notes.txt`!
+            (target_dir / "notes.txt").unlink()
+            p2 = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            self.assertEqual(p2["uploadPaths"], ["notes.txt"])
+            self.assertEqual(p2["unchangedPaths"], ["budget"])
+
+            # 3. If an `unchanged` file (`budget`) disappears on NAS AFTER `plan` and BEFORE `commit`,
+            # `commit_incremental_sync` MUST fail with 409 TARGET_DRIFT_DETECTED instead of confirming!
+            backend.upload_chunk(job_id=job_id, session_id=p2["sessionId"], rel_path="notes.txt", offset=0, chunk_bytes=notes_bytes)
+            (target_dir / "budget").unlink()
+            with self.assertRaises(SecurityBoundaryError) as ctx_drift:
+                backend.commit_incremental_sync(job_id=job_id, session_id=p2["sessionId"])
+            self.assertEqual(ctx_drift.exception.code, "TARGET_DRIFT_DETECTED")
+            self.assertEqual(ctx_drift.exception.status, 409)
+            self.assertFalse(backend.list_jobs()[0]["serverConfirmedCompleted"])
+
+            # Re-planning picks up missing `budget`, uploads it, and commits cleanly with both files on disk!
+            p3 = backend.plan_incremental_sync(job_id=job_id, files=manifest)
+            self.assertEqual(sorted(p3["uploadPaths"]), ["budget", "notes.txt"])
+            backend.upload_chunk(job_id=job_id, session_id=p3["sessionId"], rel_path="notes.txt", offset=0, chunk_bytes=notes_bytes)
+            backend.upload_chunk(job_id=job_id, session_id=p3["sessionId"], rel_path="budget", offset=0, chunk_bytes=budget_bytes)
+            cm3 = backend.commit_incremental_sync(job_id=job_id, session_id=p3["sessionId"])
+            self.assertTrue(cm3["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / "notes.txt").read_bytes(), notes_bytes)
+            self.assertEqual((target_dir / "budget").read_bytes(), budget_bytes)
 
 
 if __name__ == "__main__":

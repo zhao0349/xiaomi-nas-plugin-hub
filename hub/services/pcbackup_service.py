@@ -260,6 +260,7 @@ class PcBackupBackend:
         norm_nas_target, _ = self.sandbox.ensure_host_dir(nas_target_path)
 
         with self._lock:
+            self._ensure_no_target_conflict_locked(norm_nas_target)
             job_id = f"pc-job-{secrets.token_hex(6)}"
             job = {
                 "id": job_id,
@@ -276,6 +277,7 @@ class PcBackupBackend:
                 "percent": 0,
                 "manifestGeneration": 0,
                 "supersededSessionIds": [],
+                "tombstonedPaths": [],
                 "serverConfirmedCompleted": False,
                 "status": "queued",
                 "lastSyncAt": "已创建任务 · 等待桌面端提交增量清单",
@@ -284,6 +286,56 @@ class PcBackupBackend:
             self._state["jobs"].insert(0, job)
             self._persist_locked()
             return self._public_job_view(job)
+
+    @staticmethod
+    def _paths_overlap(path_a: str, path_b: str) -> bool:
+        a = (path_a or "").rstrip("/") or "/"
+        b = (path_b or "").rstrip("/") or "/"
+        if a == b:
+            return True
+        a_prefix = "/" if a == "/" else a + "/"
+        b_prefix = "/" if b == "/" else b + "/"
+        return a.startswith(b_prefix) or b.startswith(a_prefix)
+
+    def _ensure_no_target_conflict_locked(
+        self,
+        norm_nas_target: str,
+        *,
+        exclude_job_id: str | None = None,
+    ) -> None:
+        for other in self._state["jobs"]:
+            if exclude_job_id is not None and other.get("id") == exclude_job_id:
+                continue
+            other_target = str(other.get("nasTargetPath") or "")
+            if other_target and self._paths_overlap(norm_nas_target, other_target):
+                raise SecurityBoundaryError(
+                    "TARGET_PATH_CONFLICT",
+                    f"NAS 目标目录 {norm_nas_target} 与现有备份任务目录 ({other_target}) 重叠，请指定独立子目录",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+    @staticmethod
+    def _is_target_regular_file_intact(root_dir: Path, rel_posix: str, expected_size: int) -> bool:
+        parts = PurePosixPath(rel_posix).parts
+        if not parts:
+            return False
+        curr = root_dir
+        for seg in parts[:-1]:
+            curr = curr / seg
+            try:
+                lst = os.lstat(curr)
+            except OSError:
+                return False
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                return False
+        leaf = curr / parts[-1]
+        try:
+            leaf_st = os.lstat(leaf)
+        except OSError:
+            return False
+        if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISREG(leaf_st.st_mode):
+            return False
+        return int(leaf_st.st_size) == int(expected_size)
 
     def _find_job_locked(self, job_id: str) -> dict[str, Any]:
         job = next((j for j in self._state["jobs"] if j["id"] == job_id), None)
@@ -335,7 +387,8 @@ class PcBackupBackend:
 
         with self._lock:
             job = self._find_job_locked(job_id)
-            _, _ = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            self._ensure_no_target_conflict_locked(norm_nas_target, exclude_job_id=job_id)
             session_id = f"sync-{secrets.token_hex(8)}"
             session_dir = self._session_staging_dir(session_id)
             base_generation = int(job.get("manifestGeneration", 0))
@@ -356,7 +409,11 @@ class PcBackupBackend:
                 prev = committed.get(rel)
                 if prev is None:
                     added_paths.append(rel)
-                elif prev.get("sha256") == meta["sha256"] and int(prev.get("size", -1)) == meta["size"]:
+                elif (
+                    prev.get("sha256") == meta["sha256"]
+                    and int(prev.get("size", -1)) == meta["size"]
+                    and self._is_target_regular_file_intact(host_target_root, rel, int(meta["size"]))
+                ):
                     unchanged_paths.append(rel)
                 else:
                     modified_paths.append(rel)
@@ -685,8 +742,21 @@ class PcBackupBackend:
                     "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
                     int(HTTPStatus.CONFLICT),
                 )
-            _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            self._ensure_no_target_conflict_locked(norm_nas_target, exclude_job_id=job_id)
             staging_dir = self._session_staging_dir(session_id)
+
+            # 1a. Re-verify all skipped `unchanged` entries still exist on NAS as regular files of expected size!
+            upload_set = set(sess["uploadPaths"])
+            for rel, meta in sess["targetManifest"].items():
+                if rel in upload_set:
+                    continue
+                if not self._is_target_regular_file_intact(host_target_root, rel, int(meta["size"])):
+                    raise SecurityBoundaryError(
+                        "TARGET_DRIFT_DETECTED",
+                        f"NAS 目标文件 {rel} 已缺失或大小异常，请重新生成增量计划补传",
+                        int(HTTPStatus.CONFLICT),
+                    )
 
             # 1. Stream-verify completeness & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
             staged_plan: list[tuple[str, Path | None, int, str]] = []
@@ -717,13 +787,16 @@ class PcBackupBackend:
                 staged_plan.append((rel, part_file, expected_size, expected_sha))
 
             # 2. Stream-copy verified `.part` files into sibling atomic temp files and replace into NAS target
+            tombstoned_set = {str(p) for p in (job.get("tombstonedPaths") or [])}
             for rel, part_file, expected_size, expected_sha in staged_plan:
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
                 self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
-                # If a previous `.del` tombstone existed for a re-added file, remove the stale tombstone
-                stale_del = dest_file.with_name(dest_file.name + ".del")
-                if stale_del.is_file() and not stale_del.is_symlink():
-                    stale_del.unlink(missing_ok=True)
+                # Only remove `.del` tombstone if THIS job created that tombstone for `rel`!
+                if rel in tombstoned_set:
+                    stale_del = dest_file.with_name(dest_file.name + ".del")
+                    if stale_del.is_file() and not stale_del.is_symlink():
+                        stale_del.unlink(missing_ok=True)
+                    tombstoned_set.discard(rel)
 
             # 3. Mark PC-deleted files on NAS as `<filename>.del` tombstones (never destructively deleting!)
             for del_rel in sess["deletedPaths"]:
@@ -731,6 +804,8 @@ class PcBackupBackend:
                 if existing_file.is_file() and not existing_file.is_symlink():
                     del_target = existing_file.with_name(existing_file.name + ".del")
                     os.replace(existing_file, del_target)
+                    tombstoned_set.add(del_rel)
+            job["tombstonedPaths"] = sorted(tombstoned_set)
 
             # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
             target_manifest = dict(sess["targetManifest"])
