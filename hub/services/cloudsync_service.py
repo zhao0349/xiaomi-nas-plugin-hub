@@ -720,17 +720,68 @@ INTERNAL_STAGING_DIR_NAMES = frozenset(
 
 
 def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, int]]:
+    try:
+        raw_st = os.lstat(host_nas_dir)
+    except FileNotFoundError as exc:
+        raise SecurityBoundaryError(
+            "SOURCE_DIR_MISSING",
+            "NAS 同步源目录不存在或已移除，请确认目录存在后再启动上传",
+            int(HTTPStatus.CONFLICT),
+        ) from exc
+    except OSError as exc:
+        raise SecurityBoundaryError(
+            "SOURCE_DIR_UNREADABLE",
+            "无法读取 NAS 同步源目录，请检查目录权限或存储状态",
+            int(HTTPStatus.CONFLICT),
+        ) from exc
+    if stat.S_ISLNK(raw_st.st_mode):
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "本地同步源目录存在非法符号链接")
+    if not stat.S_ISDIR(raw_st.st_mode):
+        raise SecurityBoundaryError(
+            "SOURCE_DIR_MISSING",
+            "NAS 同步源路径不是目录，请重新选择目录",
+            int(HTTPStatus.CONFLICT),
+        )
     save_root = host_nas_dir.resolve()
-    if not save_root.exists():
-        return []
-    root_st = os.lstat(save_root)
+    try:
+        root_st = os.lstat(save_root)
+    except FileNotFoundError as exc:
+        raise SecurityBoundaryError(
+            "SOURCE_DIR_MISSING",
+            "NAS 同步源目录不存在或已移除，请确认目录存在后再启动上传",
+            int(HTTPStatus.CONFLICT),
+        ) from exc
+    except OSError as exc:
+        raise SecurityBoundaryError(
+            "SOURCE_DIR_UNREADABLE",
+            "无法读取 NAS 同步源目录，请检查目录权限或存储状态",
+            int(HTTPStatus.CONFLICT),
+        ) from exc
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "本地同步源目录存在非法符号链接")
 
     collected: list[tuple[str, Path, int]] = []
 
     def _walk(cur_dir: Path, rel_prefix: str) -> None:
-        for child in sorted(cur_dir.iterdir(), key=lambda p: p.name):
+        try:
+            entries = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+        except FileNotFoundError as exc:
+            if not rel_prefix:
+                raise SecurityBoundaryError(
+                    "SOURCE_DIR_MISSING",
+                    "NAS 同步源目录不存在或已移除，请确认目录存在后再启动上传",
+                    int(HTTPStatus.CONFLICT),
+                ) from exc
+            raise
+        except OSError as exc:
+            if not rel_prefix:
+                raise SecurityBoundaryError(
+                    "SOURCE_DIR_UNREADABLE",
+                    "无法读取 NAS 同步源目录，请检查目录权限或存储状态",
+                    int(HTTPStatus.CONFLICT),
+                ) from exc
+            raise
+        for child in entries:
             name = child.name
             if name in INTERNAL_STAGING_DIR_NAMES:
                 continue
@@ -4788,7 +4839,7 @@ class CloudSyncBackend:
                 )
         except _TransferJobAborted:
             return
-        except (CloudProviderError, SecurityBoundaryError) as exc:
+        except (CloudProviderError, SecurityBoundaryError, OSError) as exc:
             with self._lock:
                 if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                     return
@@ -4797,18 +4848,17 @@ class CloudSyncBackend:
                 cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
                 cur_pct = int(cur_task.get("percent", 0))
                 cur_task["status"] = "paused"
-                cur_task["lastRunText"] = f"同步中断已保存断点：{exc.message}"
+                cur_task["serverConfirmedCompleted"] = False
+                if isinstance(exc, (CloudProviderError, SecurityBoundaryError)):
+                    err_summary = exc.message
+                else:
+                    err_summary = f"本地文件或存储读写异常 ({exc.strerror or type(exc).__name__})"
+                cur_task["lastRunText"] = f"同步中断已保存断点：{err_summary}"
                 cur_acct.setdefault("checkpoints", {})[task_id] = {
                     "offsetBytes": cur_offset,
                     "percent": cur_pct,
                     "savedAt": int(self.wall_clock()),
                 }
-                ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
-                _write_bounded_private_json(
-                    ckpt_file,
-                    cur_acct["checkpoints"],
-                    max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
-                )
                 if isinstance(exc, CloudProviderError):
                     mapped_exc = {
                         "invalid_app_id": "app_id_invalid",
@@ -4825,7 +4875,19 @@ class CloudSyncBackend:
                     and str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
                 ):
                     cur_task["retryOnSchedule"] = True
-                self._persist_locked()
+                elif isinstance(exc, OSError) and not isinstance(exc, SecurityBoundaryError):
+                    if str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
+                        cur_task["retryOnSchedule"] = True
+                ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
+                try:
+                    _write_bounded_private_json(
+                        ckpt_file,
+                        cur_acct["checkpoints"],
+                        max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+                    )
+                    self._persist_locked()
+                except OSError:
+                    pass
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():

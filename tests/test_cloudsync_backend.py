@@ -5126,6 +5126,166 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_upload_source_vanishing_after_preflight_and_mid_run_file_delete_recover_cleanly(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock
+        import hub.services.cloudsync_service as cs_mod
+        from hub.services.cloudsync_service import CloudSyncBackend, RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            src_dir = pool_mount / "u10001" / "data" / "LiveUploadSrc"
+            src_dir.mkdir(parents=True)
+            (src_dir / "keep.txt").write_bytes(b"keep-content")
+            (src_dir / "ephemeral.txt").write_bytes(b"ephemeral-content")
+
+            uploaded_names: list[str] = []
+
+            class Mock115UploadHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _json(self, code: int, payload: dict[str, Any]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/open/upload/get_token"):
+                        self._json(200, {"state": True, "code": 0, "data": {"endpoint": "https://oss.example"}})
+                        return
+                    if self.path.startswith("/open/ufile/files"):
+                        self._json(200, {"state": True, "code": 0, "data": [], "count": 0})
+                        return
+                    self._json(404, {})
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    if self.path == "/open/folder/get_info":
+                        self._json(200, {"state": True, "code": 0, "data": {"file_id": "cid-up"}})
+                        return
+                    if self.path == "/open/upload/init":
+                        from urllib.parse import parse_qs
+
+                        qs = parse_qs(raw_body)
+                        fname = (qs.get("file_name") or [""])[0]
+                        uploaded_names.append(fname)
+                        self._json(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {"status": 2, "pick_code": f"pc-{fname}", "file_id": f"fid-{fname}"},
+                            },
+                        )
+                        return
+                    self._json(404, {})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Mock115UploadHandler)
+            srv_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            now_clock = [1_780_000_000.0]
+            gw = RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_url})
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-race-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                scheduler_poll_sec=60.0,
+                start_workers=False,
+            )
+            try:
+                with mock.patch.object(
+                    gw,
+                    "verify_and_start_device_auth",
+                    return_value={
+                        "qrCodeToken": "qr-1",
+                        "qrUrl": "https://115.example/qr",
+                        "expiresInSec": 180,
+                    },
+                ):
+                    backend.verify_and_save_app_id("115-open-884210")
+                with mock.patch.object(
+                    gw,
+                    "poll_device_auth",
+                    return_value={
+                        "status": "authorized",
+                        "accountId": "115-race-acct",
+                        "accountName": "并发测试账号",
+                        "accessToken": "tok-race-1",
+                    },
+                ):
+                    backend.poll_qr_session()
+
+                created = backend.create_task(
+                    name="并发上传恢复",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/LiveUploadSrc",
+                    cloud_path="/Backup",
+                    schedule="6h",
+                )
+                task_id = created["id"]
+                backend.mutate_task(task_id=task_id, action="run_now")
+                job = backend._job_queue.pop(0)
+
+                # Scenario 1: Source directory vanishes AFTER preflight (`require_existing_host_dir`) and BEFORE `_collect_local_regular_files`!
+                moved_away = pool_mount / "u10001" / "data" / "LiveUploadSrcMoved"
+                real_collect = cs_mod._collect_local_regular_files
+
+                def vanish_dir_before_collect(host_dir: Path) -> list[tuple[str, Path, int]]:
+                    src_dir.rename(moved_away)
+                    return real_collect(host_dir)
+
+                with mock.patch.object(cs_mod, "_collect_local_regular_files", side_effect=vanish_dir_before_collect):
+                    backend._execute_transfer_job(*job)
+
+                t_after_vanish = next(t for t in backend.get_status()["tasks"] if t["id"] == task_id)
+                self.assertEqual(t_after_vanish["status"], "paused")
+                self.assertFalse(t_after_vanish["serverConfirmedCompleted"])
+                self.assertFalse(src_dir.exists())
+
+                # Restore directory and run Scenario 2: `ephemeral.txt` vanishes AFTER `_collect_local_regular_files` and BEFORE hashing!
+                moved_away.rename(src_dir)
+                backend.mutate_task(task_id=task_id, action="run_now")
+                job2 = backend._job_queue.pop(0)
+                real_hash = cs_mod._compute_file_sha1_and_pre128k_upper
+
+                def delete_ephemeral_before_hash(fpath: Path) -> tuple[str, str]:
+                    if fpath.name == "ephemeral.txt":
+                        fpath.unlink()
+                    return real_hash(fpath)
+
+                with mock.patch.object(
+                    cs_mod, "_compute_file_sha1_and_pre128k_upper", side_effect=delete_ephemeral_before_hash
+                ):
+                    backend._execute_transfer_job(*job2)
+
+                t_after_file_del = next(t for t in backend.get_status()["tasks"] if t["id"] == task_id)
+                self.assertEqual(t_after_file_del["status"], "paused")
+                self.assertFalse(t_after_file_del["serverConfirmedCompleted"])
+
+                # Advancing schedule clock MUST re-enqueue the scheduled task and complete remaining `keep.txt`!
+                now_clock[0] += 21605.0
+                self.assertEqual(backend.tick_scheduler(), [task_id])
+                job3 = backend._job_queue.pop(0)
+                backend._execute_transfer_job(*job3)
+
+                t_final = next(t for t in backend.get_status()["tasks"] if t["id"] == task_id)
+                self.assertEqual(t_final["status"], "completed")
+                self.assertTrue(t_final["serverConfirmedCompleted"])
+                self.assertIn("keep.txt", uploaded_names)
+            finally:
+                backend.close()
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
