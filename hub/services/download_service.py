@@ -37,7 +37,7 @@ from ..security import (
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
-    atomic_write_private_json,
+    atomic_write_private_bytes,
     ensure_private_dir,
     read_private_json,
     read_regular_file_bytes,
@@ -47,6 +47,9 @@ from ..security import (
 VALID_DOWNLOAD_PROVIDERS = ("qbittorrent", "motrix")
 VALID_FILTERS = ("all", "downloading", "completed", "stopped")
 BTIH_RE = re.compile(r"^urn:btih:(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$")
+SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_DOWNLOAD_STATE_BYTES = 1024 * 1024
+MAX_TASK_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
 
 def _assert_public_host(
@@ -846,8 +849,8 @@ def _snapshot_save_dir_entries(
     *,
     max_entries: int = 2048,
     max_depth: int = 4,
-) -> tuple[dict[str, dict[str, int]], bool]:
-    snap: dict[str, dict[str, int]] = {}
+) -> tuple[dict[str, list[int]], bool]:
+    snap: dict[str, list[int]] = {}
     complete = True
     root = save_dir.resolve()
     if not root.is_dir() or root.is_symlink():
@@ -869,11 +872,7 @@ def _snapshot_save_dir_entries(
                     if dent.is_file(follow_symlinks=False):
                         st = os.lstat(dent.path)
                         rel = Path(dent.path).relative_to(root).as_posix()
-                        snap[rel] = {
-                            "size": int(st.st_size),
-                            "mtimeNs": int(st.st_mtime_ns),
-                            "ino": int(st.st_ino),
-                        }
+                        snap[rel] = [int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)]
                     elif dent.is_dir(follow_symlinks=False):
                         if depth < max_depth:
                             _walk(Path(dent.path), depth + 1)
@@ -900,6 +899,12 @@ def _is_unmodified_preexisting_entry(
     rec = preexisting_entries.get(rel_posix) if isinstance(preexisting_entries, dict) else None
     if rec is None and isinstance(legacy_preexisting_target, dict) and rel_posix == task_name:
         rec = legacy_preexisting_target
+    if isinstance(rec, (list, tuple)) and len(rec) == 3:
+        return (
+            int(lst.st_size) == int(rec[0])
+            and int(lst.st_mtime_ns) == int(rec[1])
+            and int(lst.st_ino) == int(rec[2])
+        )
     if isinstance(rec, dict):
         return (
             int(lst.st_size) == int(rec.get("size", -1))
@@ -1048,6 +1053,7 @@ class DownloadBackend:
             raise ValueError(f"Unsupported download provider: {provider_id!r}")
         self.provider_id = provider_id
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
+        self.snapshots_dir = ensure_private_dir(self.state_dir / "snapshots", mode=0o700)
         self.state_file = self.state_dir / f"{provider_id}-state.json"
         self.sandbox = DataPoolSandbox(
             pool_mount=pool_mount,
@@ -1061,15 +1067,55 @@ class DownloadBackend:
         self._lock = threading.RLock()
         self._state = self._load_state()
 
+    def _task_snapshot_file(self, task_id: str) -> Path:
+        if not SAFE_TASK_ID_RE.fullmatch(task_id):
+            raise SecurityBoundaryError("INVALID_TASK_ID", "下载任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.snapshots_dir / f"{task_id}.json"
+
+    def _save_task_snapshot_locked(
+        self,
+        task_id: str,
+        preexisting_entries: dict[str, list[int]],
+        snapshot_complete: bool,
+    ) -> None:
+        snap_doc = {"complete": bool(snapshot_complete), "entries": preexisting_entries}
+        encoded = (json.dumps(snap_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > MAX_TASK_SNAPSHOT_BYTES:
+            snap_doc = {"complete": False, "entries": {}}
+            encoded = (json.dumps(snap_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        atomic_write_private_bytes(self._task_snapshot_file(task_id), encoded, mode=0o600)
+
+    def _load_task_snapshot_locked(self, task: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        task_id = str(task.get("id") or "")
+        if SAFE_TASK_ID_RE.fullmatch(task_id):
+            snap_path = self._task_snapshot_file(task_id)
+            if snap_path.is_file():
+                try:
+                    loaded = read_private_json(snap_path, default=None, max_bytes=MAX_TASK_SNAPSHOT_BYTES)
+                    if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
+                        return loaded["entries"], bool(loaded.get("complete", False))
+                except SecurityBoundaryError:
+                    return {}, False
+        return {}, False
+
+    def _delete_task_snapshot_locked(self, task_id: str) -> None:
+        if SAFE_TASK_ID_RE.fullmatch(task_id):
+            self._task_snapshot_file(task_id).unlink(missing_ok=True)
+
     def _load_state(self) -> dict[str, Any]:
         default_dl = 80 if self.provider_id == "qbittorrent" else 120
         default_ul = 20 if self.provider_id == "qbittorrent" else 30
-        loaded = read_private_json(self.state_file, default=None)
+        loaded = read_private_json(self.state_file, default=None, max_bytes=MAX_DOWNLOAD_STATE_BYTES)
         if isinstance(loaded, dict):
+            tasks = [t for t in list(loaded.get("tasks") or []) if isinstance(t, dict)]
+            active_ids = {str(t.get("id") or "") for t in tasks}
+            for snap_file in self.snapshots_dir.glob("*.json"):
+                if snap_file.stem not in active_ids and not snap_file.is_symlink():
+                    snap_file.unlink(missing_ok=True)
             return {
                 "downloadLimitMib": max(5, min(500, int(loaded.get("downloadLimitMib", default_dl)))),
                 "uploadLimitMib": max(1, min(200, int(loaded.get("uploadLimitMib", default_ul)))),
-                "tasks": list(loaded.get("tasks") or []),
+                "tasks": tasks,
             }
         return {
             "downloadLimitMib": default_dl,
@@ -1078,7 +1124,14 @@ class DownloadBackend:
         }
 
     def _persist_locked(self) -> None:
-        atomic_write_private_json(self.state_file, self._state, mode=0o600)
+        encoded = (json.dumps(self._state, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > MAX_DOWNLOAD_STATE_BYTES:
+            raise SecurityBoundaryError(
+                "STATE_CAPACITY_EXCEEDED",
+                "下载任务状态超出单文件安全存储上限，请先清理历史任务",
+                int(HTTPStatus.CONFLICT),
+            )
+        atomic_write_private_bytes(self.state_file, encoded, mode=0o600)
 
     @staticmethod
     def _public_task_view(task: dict[str, Any]) -> dict[str, Any]:
@@ -1132,15 +1185,14 @@ class DownloadBackend:
 
         save_root = host_save_dir.resolve()
         created_at_ns = int(task.get("createdAtNs") or 0)
-        preexisting_entries = task.get("preexistingEntries")
-        snapshot_complete = bool(task.get("preexistingSnapshotComplete", False))
+        preexisting_entries, snapshot_complete = self._load_task_snapshot_locked(task)
         preexisting = task.get("preexistingTarget")
         for rel_verified in verified_rel_paths:
             lst_item = os.lstat(save_root / Path(rel_verified))
             if _is_unmodified_preexisting_entry(
                 rel_verified,
                 lst_item,
-                preexisting_entries=preexisting_entries if isinstance(preexisting_entries, dict) else {},
+                preexisting_entries=preexisting_entries,
                 snapshot_complete=snapshot_complete,
                 legacy_preexisting_target=preexisting if isinstance(preexisting, dict) else None,
                 task_name=str(task.get("name") or ""),
@@ -1338,8 +1390,6 @@ class DownloadBackend:
                 "expectedBytes": 0,
                 "createdAtNs": created_at_ns,
                 "preexistingTarget": preexisting_target,
-                "preexistingEntries": preexisting_entries,
-                "preexistingSnapshotComplete": snapshot_complete,
                 "verifiedFiles": [],
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
@@ -1355,8 +1405,14 @@ class DownloadBackend:
                 "savePath": norm_save_path,
                 "peersText": peers_default,
             }
+            self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
             self._state["tasks"].insert(0, task)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                self._delete_task_snapshot_locked(task_id)
+                raise
             return self._public_task_view(task)
 
     def report_engine_progress(
@@ -1460,9 +1516,7 @@ class DownloadBackend:
                 save_root = host_save_dir.resolve()
                 created_at_ns = int(task.get("createdAtNs") or 0)
                 preexisting = task.get("preexistingTarget")
-                preexisting_entries = task.get("preexistingEntries")
-                preexisting_map = preexisting_entries if isinstance(preexisting_entries, dict) else {}
-                snapshot_complete = bool(task.get("preexistingSnapshotComplete", False))
+                preexisting_map, snapshot_complete = self._load_task_snapshot_locked(task)
                 confirmed_done = bool(task.get("serverConfirmedCompleted"))
                 engine_done = bool(pre_delete_manifest.get("engineCompleted"))
                 task_any_progress = (
@@ -1576,6 +1630,7 @@ class DownloadBackend:
 
             self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
             self._persist_locked()
+            self._delete_task_snapshot_locked(task_id)
             return {"ok": True, "deletedTaskId": task_id}
 
 

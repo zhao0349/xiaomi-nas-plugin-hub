@@ -1028,6 +1028,62 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(st_done[0]["status"], "completed")
             self.assertTrue(st_done[0]["serverConfirmedCompleted"])
 
+    def test_populated_save_dir_multiple_tasks_split_snapshots_and_survive_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_host.mkdir(parents=True, exist_ok=True)
+            for idx in range(1800):
+                (media_host / f"existing-media-{idx:04d}.mkv").write_bytes(b"m")
+
+            state_dir = root / "qb-large-dir-state"
+            driver = StubDownloadDriver()
+            b1 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            created_ids: list[str] = []
+            for t_idx in range(6):
+                created = b1.create_task(
+                    source_uri=f"https://93.184.216.34/release-{t_idx}.iso",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                created_ids.append(created["id"])
+
+            # Main state file stays compact (<32 KiB) and restarts cleanly without FILE_TOO_LARGE!
+            self.assertLess((state_dir / "qbittorrent-state.json").stat().st_size, 32 * 1024)
+            self.assertEqual(len(list((state_dir / "snapshots").glob("*.json"))), 6)
+
+            b2 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            self.assertEqual([t["id"] for t in b2.get_status()["tasks"]], list(reversed(created_ids)))
+
+            # Pre-existing protection still works across restart from per-task snapshot file
+            first_gid = b2._state["tasks"][-1]["engineGid"]
+            existing_zero = media_host / "existing-media-0000.mkv"
+            driver.completion_by_gid[first_gid] = {
+                "engineCompleted": True,
+                "totalBytes": 1,
+                "files": [{"path": str(existing_zero), "size": 1, "completedBytes": 1}],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_pre:
+                b2.mutate_task(task_id=created_ids[0], action="verify_complete")
+            self.assertEqual(ctx_pre.exception.code, "PREEXISTING_FILE_UNMODIFIED")
+
+            # Deleting task removes its per-task snapshot file immediately
+            b2.mutate_task(task_id=created_ids[0], action="delete", delete_with_files=True)
+            self.assertFalse((state_dir / "snapshots" / f"{created_ids[0]}.json").exists())
+            self.assertTrue(existing_zero.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
