@@ -286,10 +286,10 @@ class DataPoolSandbox:
         self.require_ready = bool(require_ready)
         self.require_mount = bool(require_mount)
         self.mount_checker = mount_checker
-        self.pool_mount = pool_mount.resolve()
-        self.owner_root = (self.pool_mount / self.owner_id).resolve()
-        self.data_root = (self.owner_root / "data").resolve()
-        self.backup_root = (self.owner_root / "bak").resolve()
+        self.pool_mount = self._raw_pool_mount.resolve()
+        self.owner_root = self.pool_mount / self.owner_id
+        self.data_root = self.owner_root / "data"
+        self.backup_root = self.owner_root / "bak"
 
     @property
     def default_logical_root(self) -> str:
@@ -317,9 +317,10 @@ class DataPoolSandbox:
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             )
         self.pool_mount = self._raw_pool_mount.resolve()
-        self.owner_root = (self.pool_mount / self.owner_id).resolve()
-        self.data_root = (self.owner_root / "data").resolve()
-        self.backup_root = (self.owner_root / "bak").resolve()
+        self.owner_root = self.pool_mount / self.owner_id
+        self.data_root = self.owner_root / "data"
+        self.backup_root = self.owner_root / "bak"
+        self._verify_no_symlink_escape(self.data_root)
 
     def is_pool_ready(self) -> bool:
         try:
@@ -350,16 +351,43 @@ class DataPoolSandbox:
         self._mkdir_segments_below_pool(resolved)
         return logical, resolved
 
+    def require_existing_host_dir(self, raw_path: str) -> tuple[str, Path]:
+        self.normalize_logical_and_host_path(raw_path)
+        self.ensure_pool_ready()
+        logical, resolved = self.normalize_logical_and_host_path(raw_path)
+        try:
+            lst = os.lstat(resolved)
+        except FileNotFoundError as exc:
+            raise SecurityBoundaryError(
+                "SOURCE_DIR_MISSING",
+                f"NAS 源目录不存在或已被改名 ({logical})，请检查并重新选择目录",
+                int(HTTPStatus.CONFLICT),
+            ) from exc
+        except OSError as exc:
+            raise SecurityBoundaryError(
+                "SOURCE_DIR_UNREADABLE",
+                f"无法读取 NAS 源目录 ({logical})",
+                int(HTTPStatus.CONFLICT),
+            ) from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            raise SecurityBoundaryError(
+                "SOURCE_DIR_MISSING",
+                f"NAS 源路径不是有效常规目录 ({logical})",
+                int(HTTPStatus.CONFLICT),
+            )
+        return logical, resolved
+
     def pool_staging_dir(self, namespace: str) -> Path:
         cleaned_ns = namespace.strip()
         if not cleaned_ns or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cleaned_ns):
             raise ValueError(f"Invalid pool staging namespace: {namespace!r}")
-        return (self.pool_mount / ".xiaomi-plugin-hub-staging" / self.owner_id / cleaned_ns).resolve()
+        return self.pool_mount / ".xiaomi-plugin-hub-staging" / self.owner_id / cleaned_ns
 
     def ensure_pool_staging_dir(self, namespace: str, mode: int = 0o700) -> Path:
         target = self.pool_staging_dir(namespace)
         self.ensure_pool_ready()
         target = self.pool_staging_dir(namespace)
+        self._verify_no_symlink_escape(target)
         staging_top = ensure_private_dir(self.pool_mount / ".xiaomi-plugin-hub-staging", mode=mode)
         staging_owner = ensure_private_dir(staging_top / self.owner_id, mode=mode)
         return ensure_private_dir(staging_owner / target.name, mode=mode)
@@ -462,14 +490,22 @@ class DataPoolSandbox:
         return logical, resolved
 
     def _verify_no_symlink_escape(self, target: Path) -> None:
-        if not self.pool_mount.exists():
+        try:
+            raw_mount_lst = os.lstat(self._raw_pool_mount)
+        except FileNotFoundError:
             return
+        if stat.S_ISLNK(raw_mount_lst.st_mode) or not stat.S_ISDIR(raw_mount_lst.st_mode):
+            raise SecurityBoundaryError(
+                "SYMLINK_ESCAPE_DENIED",
+                "数据池挂载点不允许为符号链接或非常规目录",
+            )
         try:
             rel = target.relative_to(self.pool_mount)
         except ValueError as exc:
             raise SecurityBoundaryError("OUTSIDE_DATA_POOL", "目录越出机主数据池") from exc
         curr = self.pool_mount
-        for part in rel.parts:
+        parts = rel.parts
+        for idx, part in enumerate(parts):
             curr = curr / part
             try:
                 lst = os.lstat(curr)
@@ -479,6 +515,11 @@ class DataPoolSandbox:
                 raise SecurityBoundaryError(
                     "SYMLINK_ESCAPE_DENIED",
                     "机主业务数据目录不允许通过符号链接跳转",
+                )
+            if (idx < len(parts) - 1 or curr in (self.owner_root, self.data_root)) and not stat.S_ISDIR(lst.st_mode):
+                raise SecurityBoundaryError(
+                    "SYMLINK_ESCAPE_DENIED",
+                    "机主业务数据目录组件必须为常规目录",
                 )
 
     def list_directories(self, parent_logical: str | None = None) -> list[str]:

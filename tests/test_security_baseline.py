@@ -137,6 +137,40 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertEqual(ctx_unmounted.exception.status, 503)
             self.assertEqual(list(unmounted_stub.iterdir()), [])
 
+            # Require existing host directory rejects missing/renamed source without creating empty folder
+            with self.assertRaises(SecurityBoundaryError) as ctx_src_missing:
+                sandbox.require_existing_host_dir("/nas/pool0/u10001/data/RenamedAway")
+            self.assertEqual(ctx_src_missing.exception.code, "SOURCE_DIR_MISSING")
+            self.assertEqual(ctx_src_missing.exception.status, 409)
+            self.assertFalse((pool_mount / "u10001" / "data" / "RenamedAway").exists())
+
+            # Root components `<pool>/<owner>` and `<pool>/<owner>/data` themselves must NOT be symlinks
+            sym_pool = Path(tmp) / "symlink-root-pool0"
+            (sym_pool / "u10002" / "data" / "Secret").mkdir(parents=True)
+            (sym_pool / "u10001" / "bak").mkdir(parents=True)
+            can_symlink = True
+            try:
+                (sym_pool / "u10001" / "data").symlink_to(sym_pool / "u10002" / "data", target_is_directory=True)
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                sym_data_sb = DataPoolSandbox(pool_mount=sym_pool, owner_id="u10001", require_ready=True)
+                with self.assertRaises(SecurityBoundaryError) as ctx_sym_data:
+                    sym_data_sb.normalize_logical_and_host_path("/nas/pool0/u10001/data/Secret")
+                self.assertEqual(ctx_sym_data.exception.code, "SYMLINK_ESCAPE_DENIED")
+                with self.assertRaises(SecurityBoundaryError) as ctx_sym_ready:
+                    sym_data_sb.ensure_host_dir("/nas/pool0/u10001/data/NewDir")
+                self.assertEqual(ctx_sym_ready.exception.code, "SYMLINK_ESCAPE_DENIED")
+                self.assertFalse((sym_pool / "u10002" / "data" / "NewDir").exists())
+
+                sym_owner_pool = Path(tmp) / "symlink-owner-pool0"
+                (sym_owner_pool / "u10002" / "data").mkdir(parents=True)
+                (sym_owner_pool / "u10001").symlink_to(sym_owner_pool / "u10002", target_is_directory=True)
+                sym_owner_sb = DataPoolSandbox(pool_mount=sym_owner_pool, owner_id="u10001", require_ready=True)
+                with self.assertRaises(SecurityBoundaryError) as ctx_sym_owner:
+                    sym_owner_sb.normalize_logical_and_host_path("/nas/pool0/u10001/data")
+                self.assertEqual(ctx_sym_owner.exception.code, "SYMLINK_ESCAPE_DENIED")
+
     def test_descriptor_safe_file_io_blocks_symlinks_and_writes_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "private-state"
