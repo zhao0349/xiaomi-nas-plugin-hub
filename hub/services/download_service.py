@@ -1274,11 +1274,19 @@ class DownloadBackend:
 
     def _reconcile_live_tasks_locked(self) -> None:
         dirty = self._reconcile_cancelled_pending_locked()
+        seen_resolved_gids: set[str] = {
+            str(t.get("engineGid") or "")
+            for t in self._state["tasks"]
+            if str(t.get("engineGid") or "") and not str(t.get("engineGid") or "").startswith(PENDING_TAG_PREFIX)
+        }
+        deduped_tasks: list[dict[str, Any]] = []
         for task in self._state["tasks"]:
             if task.get("serverConfirmedCompleted"):
+                deduped_tasks.append(task)
                 continue
             gid = str(task.get("engineGid") or "")
             if not gid:
+                deduped_tasks.append(task)
                 continue
             if gid.startswith(PENDING_TAG_PREFIX):
                 resolver = getattr(self.driver, "resolve_pending_gid", None)
@@ -1288,11 +1296,18 @@ class DownloadBackend:
                     except Exception:
                         resolved_gid = gid
                     if resolved_gid and resolved_gid != gid:
+                        if resolved_gid in seen_resolved_gids:
+                            self._delete_task_snapshot_locked(str(task.get("id") or ""))
+                            dirty = True
+                            continue
                         gid = resolved_gid
                         task["engineGid"] = gid
+                        seen_resolved_gids.add(gid)
                         dirty = True
                 if gid.startswith(PENDING_TAG_PREFIX):
+                    deduped_tasks.append(task)
                     continue
+            deduped_tasks.append(task)
             try:
                 engine_state = self.driver.query_task_completion(gid)
             except Exception:
@@ -1356,6 +1371,9 @@ class DownloadBackend:
                     task["etaText"] = f"下载进行中 ({pct}%)"
             dirty = True
 
+        if len(deduped_tasks) != len(self._state["tasks"]):
+            self._state["tasks"] = deduped_tasks
+            dirty = True
         if dirty:
             self._persist_locked()
 
@@ -1424,14 +1442,32 @@ class DownloadBackend:
         norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(save_path)
 
         with self._lock:
-            if self._reconcile_cancelled_pending_locked():
-                self._persist_locked()
+            self._reconcile_live_tasks_locked()
+            candidate_btih = _extract_btih_hex(valid_uri)
+            if candidate_btih is not None:
+                for existing in self._state["tasks"]:
+                    existing_gid = str(existing.get("engineGid") or "").lower()
+                    existing_btih = _extract_btih_hex(str(existing.get("sourceUri") or ""))
+                    if existing_gid == candidate_btih or existing_btih == candidate_btih:
+                        raise SecurityBoundaryError(
+                            "DUPLICATE_DOWNLOAD_TASK",
+                            "相同的种子任务已在下载队列中，请勿重复添加",
+                            int(HTTPStatus.CONFLICT),
+                        )
+
             idx = len(self._state["tasks"]) + 1
             inferred_name = infer_download_task_name(valid_uri, fallback_index=idx)
             preexisting_target = _snapshot_preexisting_target(host_save_dir / inferred_name)
             preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
             created_at_ns = time.time_ns()
             engine_gid = self.driver.add_uri(valid_uri, host_save_dir, inferred_name)
+            if engine_gid and not str(engine_gid).startswith(PENDING_TAG_PREFIX):
+                if any(str(t.get("engineGid") or "") == str(engine_gid) for t in self._state["tasks"]):
+                    raise SecurityBoundaryError(
+                        "DUPLICATE_DOWNLOAD_TASK",
+                        "该下载任务已存在于引擎队列中，请勿重复添加",
+                        int(HTTPStatus.CONFLICT),
+                    )
             prefix = "qb" if self.provider_id == "qbittorrent" else "mx"
             task_id = f"{prefix}-task-{secrets.token_hex(6)}"
             peers_default = (
@@ -1646,6 +1682,20 @@ class DownloadBackend:
                 if callable(resolver):
                     resolved_gid = str(resolver(gid) or "")
                     if resolved_gid and resolved_gid != gid:
+                        if any(
+                            t["id"] != task_id and str(t.get("engineGid") or "") == resolved_gid
+                            for t in self._state["tasks"]
+                        ):
+                            self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                            self._persist_locked()
+                            self._delete_task_snapshot_locked(task_id)
+                            if action == "delete":
+                                return {"ok": True, "deletedTaskId": task_id}
+                            raise SecurityBoundaryError(
+                                "DUPLICATE_DOWNLOAD_TASK",
+                                "该下载任务已与队列中既有种子合并",
+                                int(HTTPStatus.CONFLICT),
+                            )
                         gid = resolved_gid
                         task["engineGid"] = gid
                         self._persist_locked()

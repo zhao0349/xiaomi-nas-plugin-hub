@@ -1239,6 +1239,66 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(b2._state["cancelledPending"], [])
             self.assertFalse((state_dir / "snapshots" / f"{created['id']}.json").exists())
 
+    def test_duplicate_magnet_and_duplicate_engine_gid_rejected_without_dual_ownership(self) -> None:
+        import base64
+
+        class SameHashDriver(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.next_gid = "8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1"
+
+            def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+                self.added.append((uri, host_save_dir, task_name))
+                gid = self.next_gid
+                self.tasks_by_gid[gid] = (host_save_dir, task_name)
+                return gid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            drv = SameHashDriver()
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-dedup-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            hex_hash = "8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1"
+            b32_hash = base64.b32encode(bytes.fromhex(hex_hash)).decode("ascii")
+
+            first = backend.create_task(
+                source_uri=f"magnet:?xt=urn:btih:{hex_hash}&dn=First.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            self.assertEqual(len(drv.added), 1)
+
+            # Re-adding the same magnet (even with Base32 encoding, different dn=, and different savePath)
+            # fails closed with 409 DUPLICATE_DOWNLOAD_TASK BEFORE calling driver.add_uri!
+            for dup_uri in (
+                f"magnet:?xt=urn:btih:{hex_hash}&dn=SecondCopy.iso",
+                f"magnet:?xt=urn:btih:{b32_hash}&dn=Base32Copy.iso",
+            ):
+                with self.assertRaises(SecurityBoundaryError) as ctx_dup:
+                    backend.create_task(
+                        source_uri=dup_uri,
+                        save_path="/nas/pool0/u10001/data/OtherFolder",
+                    )
+                self.assertEqual(ctx_dup.exception.code, "DUPLICATE_DOWNLOAD_TASK")
+                self.assertEqual(ctx_dup.exception.status, 409)
+            self.assertEqual(len(drv.added), 1)
+
+            # HTTP .torrent URL resolving to the same engine hash is also rejected without creating a second task
+            with self.assertRaises(SecurityBoundaryError) as ctx_tor_dup:
+                backend.create_task(
+                    source_uri="https://93.184.216.34/same-infohash.torrent",
+                    save_path="/nas/pool0/u10001/data/OtherFolder",
+                )
+            self.assertEqual(ctx_tor_dup.exception.code, "DUPLICATE_DOWNLOAD_TASK")
+            self.assertEqual([t["id"] for t in backend.get_status()["tasks"]], [first["id"]])
+            self.assertEqual(drv.actions, [])
+
 
 if __name__ == "__main__":
     unittest.main()
