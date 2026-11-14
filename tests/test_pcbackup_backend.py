@@ -529,6 +529,78 @@ class PcBackupBackendTest(unittest.TestCase):
             b4.mutate_job(job_id=job_id, action="delete")
             self.assertFalse(b4._manifest_file(job_id).exists())
 
+    def test_stale_backup_session_cannot_overwrite_newer_committed_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = PcBackupBackend(
+                state_dir=root / "stale-sess-state",
+                pool_mount=root / "nas" / "pool0",
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="Laptop-Race",
+                source_path=r"C:\Docs",
+                nas_target_path="/MiShare/RaceDocs",
+                schedule="manual",
+            )
+            job_id = job["id"]
+
+            bytes_x = b"version-X-original-content"
+            sha_x = hashlib.sha256(bytes_x).hexdigest()
+            bytes_y = b"version-Y-updated-content!!"
+            sha_y = hashlib.sha256(bytes_y).hexdigest()
+
+            # Initial commit with content X
+            p0 = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "doc.txt", "size": len(bytes_x), "sha256": sha_x}],
+            )
+            backend.upload_chunk(
+                job_id=job_id,
+                session_id=p0["sessionId"],
+                rel_path="doc.txt",
+                offset=0,
+                chunk_bytes=bytes_x,
+            )
+            backend.commit_incremental_sync(job_id=job_id, session_id=p0["sessionId"])
+
+            # Session A plans X (no upload needed against generation 1)
+            plan_a = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "doc.txt", "size": len(bytes_x), "sha256": sha_x}],
+            )
+            self.assertEqual(plan_a["uploadPaths"], [])
+
+            # Session B plans Y, uploads Y, and commits Y (advances generation to 2; disk has Y)
+            plan_b = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "doc.txt", "size": len(bytes_y), "sha256": sha_y}],
+            )
+            self.assertEqual(plan_b["uploadPaths"], ["doc.txt"])
+            backend.upload_chunk(
+                job_id=job_id,
+                session_id=plan_b["sessionId"],
+                rel_path="doc.txt",
+                offset=0,
+                chunk_bytes=bytes_y,
+            )
+            backend.commit_incremental_sync(job_id=job_id, session_id=plan_b["sessionId"])
+
+            # Stale Session A attempting to commit MUST fail with 409 STALE_BACKUP_SESSION!
+            with self.assertRaises(SecurityBoundaryError) as ctx_stale:
+                backend.commit_incremental_sync(job_id=job_id, session_id=plan_a["sessionId"])
+            self.assertEqual(ctx_stale.exception.code, "STALE_BACKUP_SESSION")
+            self.assertEqual(ctx_stale.exception.status, 409)
+
+            # Disk still holds Y, AND a fresh plan for X properly detects `doc.txt` needs re-uploading!
+            disk_file = root / "nas" / "pool0" / "u10001" / "MiShare" / "RaceDocs" / "doc.txt"
+            self.assertEqual(disk_file.read_bytes(), bytes_y)
+            plan_recheck_x = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "doc.txt", "size": len(bytes_x), "sha256": sha_x}],
+            )
+            self.assertEqual(plan_recheck_x["uploadPaths"], ["doc.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -259,6 +259,8 @@ class PcBackupBackend:
                 "deletedMarkedFiles": 0,
                 "transferredBytesText": "0 B / 0 B",
                 "percent": 0,
+                "manifestGeneration": 0,
+                "supersededSessionIds": [],
                 "serverConfirmedCompleted": False,
                 "status": "queued",
                 "lastSyncAt": "已创建任务 · 等待桌面端提交增量清单",
@@ -317,7 +319,16 @@ class PcBackupBackend:
 
         with self._lock:
             job = self._find_job_locked(job_id)
+            base_generation = int(job.get("manifestGeneration", 0))
             committed: dict[str, dict[str, Any]] = dict(self._manifests.get(job_id) or {})
+
+            # Invalidate and reclaim staging artifacts for any prior uncommitted session on this job
+            superseded_ids = list(job.get("supersededSessionIds") or [])
+            for stale_sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
+                self._remove_session_artifacts_locked(stale_sid)
+                if stale_sid not in superseded_ids:
+                    superseded_ids.append(stale_sid)
+            job["supersededSessionIds"] = superseded_ids[-16:]
 
             added_paths: list[str] = []
             modified_paths: list[str] = []
@@ -341,6 +352,7 @@ class PcBackupBackend:
             plan_doc = {
                 "sessionId": session_id,
                 "jobId": job_id,
+                "baseGeneration": base_generation,
                 "stagingDir": str(session_dir),
                 "targetManifest": normalized_manifest,
                 "uploadPaths": upload_paths,
@@ -351,6 +363,7 @@ class PcBackupBackend:
             self._write_bounded_json(self._session_plan_file(session_id), plan_doc)
             self._write_bounded_json(self._session_offsets_file(session_id), initial_offsets)
             self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
+            job["activeSessionId"] = session_id
 
             job["addedFiles"] = len(added_paths)
             job["modifiedFiles"] = len(modified_paths)
@@ -397,6 +410,13 @@ class PcBackupBackend:
             )
 
         with self._lock:
+            job = self._find_job_locked(job_id)
+            if session_id in (job.get("supersededSessionIds") or []):
+                raise SecurityBoundaryError(
+                    "STALE_BACKUP_SESSION",
+                    "当前增量备份会话已被更新的备份计划取代，请重新生成增量清单",
+                    int(HTTPStatus.CONFLICT),
+                )
             sess = self._sessions.get(session_id)
             if not isinstance(sess, dict) or sess.get("jobId") != job_id:
                 raise SecurityBoundaryError(
@@ -404,7 +424,16 @@ class PcBackupBackend:
                     "未找到对应的增量备份传输会话",
                     int(HTTPStatus.NOT_FOUND),
                 )
-            job = self._find_job_locked(job_id)
+            if int(sess.get("baseGeneration", 0)) != int(job.get("manifestGeneration", 0)) or (
+                job.get("activeSessionId") and job.get("activeSessionId") != session_id
+            ):
+                self._remove_session_artifacts_locked(session_id)
+                self._persist_locked()
+                raise SecurityBoundaryError(
+                    "STALE_BACKUP_SESSION",
+                    "当前增量备份会话所基于的历史清单版本已过期，请重新生成增量清单",
+                    int(HTTPStatus.CONFLICT),
+                )
             if norm_rel not in sess["uploadedOffsets"]:
                 raise SecurityBoundaryError(
                     "UNPLANNED_FILE",
@@ -615,6 +644,13 @@ class PcBackupBackend:
 
     def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
         with self._lock:
+            job = self._find_job_locked(job_id)
+            if session_id in (job.get("supersededSessionIds") or []):
+                raise SecurityBoundaryError(
+                    "STALE_BACKUP_SESSION",
+                    "待提交的备份会话已被更新的备份计划取代，拒绝覆盖最新清单",
+                    int(HTTPStatus.CONFLICT),
+                )
             sess = self._sessions.get(session_id)
             if not isinstance(sess, dict) or sess.get("jobId") != job_id:
                 raise SecurityBoundaryError(
@@ -622,7 +658,16 @@ class PcBackupBackend:
                     "未找到待提交的增量备份会话",
                     int(HTTPStatus.NOT_FOUND),
                 )
-            job = self._find_job_locked(job_id)
+            if int(sess.get("baseGeneration", 0)) != int(job.get("manifestGeneration", 0)) or (
+                job.get("activeSessionId") and job.get("activeSessionId") != session_id
+            ):
+                self._remove_session_artifacts_locked(session_id)
+                self._persist_locked()
+                raise SecurityBoundaryError(
+                    "STALE_BACKUP_SESSION",
+                    "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
+                    int(HTTPStatus.CONFLICT),
+                )
             _, host_target_root = self.sandbox.normalize_logical_and_host_path(job["nasTargetPath"])
             host_target_root.mkdir(parents=True, exist_ok=True)
             staging_dir = Path(sess["stagingDir"])
@@ -676,6 +721,8 @@ class PcBackupBackend:
             self._write_bounded_json(self._manifest_file(job_id), target_manifest)
             self._manifests[job_id] = target_manifest
             self._remove_session_artifacts_locked(session_id)
+            job["manifestGeneration"] = int(job.get("manifestGeneration", 0)) + 1
+            job["activeSessionId"] = None
 
             total = int(sess["totalBytes"])
             job["percent"] = 100
