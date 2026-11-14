@@ -28,6 +28,7 @@ ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
     ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
     ('dockerctl', '/api/compose'): 128 * 1024,
+    ('dockerctl', '/api/compose/up'): 128 * 1024,
 }
 ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'target',

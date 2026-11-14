@@ -223,6 +223,28 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(status_other, 413)
             connection.assert_not_called()
 
+            # 3. dockerctl POST /api/compose/up accepts payloads between 64 KiB and 128 KiB
+            (state_dir / 'dockerctl.json').write_text(json.dumps({
+                'managed': True,
+                'userId': 'u10001',
+                'manifest': {'id': 'dockerctl', 'firstPartySocketBridge': True},
+            }))
+            compose_payload = b'x' * (96 * 1024)
+            upstream_compose = SimpleNamespace(
+                status=200,
+                getheaders=lambda: [('Content-Type', 'application/json')],
+                read=lambda: b'{"ok":true}',
+            )
+            connection.return_value.getresponse.return_value = upstream_compose
+            status_compose, _, _ = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/apps/dockerctl/api/compose/up',
+                'REQUEST_METHOD': 'POST',
+                'CONTENT_LENGTH': str(len(compose_payload)),
+                'CONTENT_TYPE': 'application/json',
+            }, io.BytesIO(compose_payload), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status_compose, 200)
+
     def test_bridge_forwards_allowed_business_query_params_while_stripping_firmware_tokens(self):
         with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
             state_dir = Path(tmp)
