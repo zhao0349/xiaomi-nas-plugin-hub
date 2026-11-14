@@ -320,6 +320,8 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             rclone_calls: list[tuple[list[str], str, str, str]] = []
+            copy_entered = threading.Event()
+            copy_release = threading.Event()
 
             def fake_rclone_runner(
                 _bin: str,
@@ -333,6 +335,9 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 rclone_calls.append((args, dav_url, username, password))
                 if args[0] == "lsf":
                     return 0, "Backup/\nArchive/\n", ""
+                if args[0] == "copy":
+                    copy_entered.set()
+                    copy_release.wait(timeout=5.0)
                 return 0, "", ""
 
             backend = WebdavBackend(
@@ -527,12 +532,52 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     method="POST",
                 )
                 with urllib.request.urlopen(run_req, timeout=5) as r_run:
-                    run_obj = json.loads(r_run.read().decode("utf-8"))["task"]
-                self.assertTrue(run_obj["serverConfirmedCompleted"])
-                self.assertEqual(run_obj["status"], "completed")
+                    self.assertEqual(r_run.status, 202)
+                    run_payload = json.loads(r_run.read().decode("utf-8"))
+                self.assertTrue(run_payload["accepted"])
+                self.assertEqual(run_payload["task"]["status"], "running")
+                self.assertFalse(run_payload["task"]["serverConfirmedCompleted"])
+                self.assertTrue(copy_entered.wait(timeout=3.0))
+
+                # Persisted state on disk and live `/api/tasks` MUST show `running` while rclone executes!
+                persisted_mid = json.loads((root / "wd-state" / "webdav-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(persisted_mid["tasks"][0]["status"], "running")
+                with self.assertRaises(SecurityBoundaryError) as ctx_del_running:
+                    backend.run_or_delete_task(task_id=task_obj["id"], action="delete")
+                self.assertEqual(ctx_del_running.exception.code, "TASK_ALREADY_RUNNING")
+                self.assertEqual(ctx_del_running.exception.status, 409)
+                with self.assertRaises(SecurityBoundaryError) as ctx_dup_run:
+                    backend.run_or_delete_task(task_id=task_obj["id"], action="run_now")
+                self.assertEqual(ctx_dup_run.exception.code, "TASK_ALREADY_RUNNING")
+                self.assertEqual(ctx_dup_run.exception.status, 409)
+
+                # Release background copy and verify transition to `completed`
+                copy_release.set()
+                import time as _time
+                deadline = _time.monotonic() + 3.0
+                final_task: dict[str, object] | None = None
+                while _time.monotonic() < deadline:
+                    tasks_req = urllib.request.Request(
+                        f"{base}/api/tasks",
+                        headers={"X-Webdav-Session": sess_tok},
+                    )
+                    with urllib.request.urlopen(tasks_req, timeout=5) as r_tasks:
+                        t_list = json.loads(r_tasks.read().decode("utf-8"))["tasks"]
+                    if t_list and t_list[0]["status"] == "completed":
+                        final_task = t_list[0]
+                        break
+                    _time.sleep(0.03)
+                self.assertIsNotNone(final_task)
+                assert final_task is not None
+                self.assertTrue(final_task["serverConfirmedCompleted"])
+                self.assertEqual(final_task["status"], "completed")
                 # Password passed via env/kwarg, NEVER inside rclone CLI args!
                 for cli_args, _, _, _ in rclone_calls:
                     self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
+                self.assertEqual(
+                    backend.run_or_delete_task(task_id=task_obj["id"], action="delete")["deletedTaskId"],
+                    task_obj["id"],
+                )
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -620,6 +665,64 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 self.assertEqual(len(copy_invocations), 1)
             finally:
                 backend.close()
+
+    def test_webdav_rclone_runner_progress_stall_watchdog_without_fixed_wall_cap(self) -> None:
+        import subprocess as _sp
+        import sys as _sys
+        import time as _time
+        from hub.services.webdav_service import _default_rclone_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_script = Path(tmp) / "fake_rclone.py"
+            fake_script.write_text(
+                "import json, os, sys, time\n"
+                "mode = os.environ.get('FAKE_RCLONE_MODE', 'progress')\n"
+                "if mode == 'progress':\n"
+                "    for i in range(1, 8):\n"
+                "        sys.stderr.write(json.dumps({'stats': {'bytes': i * 4096}}) + '\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        time.sleep(0.06)\n"
+                "    sys.exit(0)\n"
+                "for _ in range(40):\n"
+                "    sys.stderr.write(json.dumps({'stats': {'bytes': 0}}) + '\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    time.sleep(0.06)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            real_popen = _sp.Popen
+
+            def _wrapped_popen(cmd: list[str], **kwargs: object) -> object:
+                return real_popen([_sys.executable, "-u", str(fake_script), *cmd[1:]], **kwargs)  # type: ignore[arg-type]
+
+            with unittest.mock.patch("hub.services.webdav_service.subprocess.Popen", side_effect=_wrapped_popen):
+                # 1. Steady byte progress survives well beyond `timeout_sec` (0.42s > 2x 0.18s stall window)!
+                with unittest.mock.patch.dict("os.environ", {"FAKE_RCLONE_MODE": "progress"}):
+                    rc_ok, _, _ = _default_rclone_runner(
+                        "rclone",
+                        ["copy", "--links=false", "src", "remote:dst"],
+                        dav_url="https://dav.example.com/files",
+                        username="u",
+                        password="",
+                        timeout_sec=0.18,
+                    )
+                self.assertEqual(rc_ok, 0)
+
+                # 2. Zero-progress heartbeats trigger stall watchdog termination (`rc == 124`) promptly!
+                t0 = _time.monotonic()
+                with unittest.mock.patch.dict("os.environ", {"FAKE_RCLONE_MODE": "stalled"}):
+                    rc_stall, _, err_stall = _default_rclone_runner(
+                        "rclone",
+                        ["copy", "--links=false", "src", "remote:dst"],
+                        dav_url="https://dav.example.com/files",
+                        username="u",
+                        password="",
+                        timeout_sec=0.18,
+                    )
+                elapsed = _time.monotonic() - t0
+                self.assertEqual(rc_stall, 124)
+                self.assertIn("stalled without progress", err_stall)
+                self.assertLess(elapsed, 1.5)
 
 
 if __name__ == "__main__":
