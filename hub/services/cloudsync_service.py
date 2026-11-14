@@ -3959,6 +3959,12 @@ class CloudSyncBackend:
 
     def logout_active_account(self, *, wipe_local_data: bool = False) -> dict[str, Any]:
         """Execute Level-1 (pause & save checkpoints) or Level-2 (wipe account metadata & partials) logout."""
+        if type(wipe_local_data) is not bool:
+            raise SecurityBoundaryError(
+                "INVALID_BOOLEAN",
+                "wipeLocalData 参数必须为严格的 JSON 布尔值 (true/false)",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         with self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
@@ -4190,9 +4196,25 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             content_len = int(self.headers.get("Content-Length", "0") or "0")
             if content_len > 0:
                 body = self._read_json_object(allowed_keys={"wipeLocalData", "actionType"})
-                body_preview_wipe = bool(body.get("wipeLocalData", False))
-                if body.get("actionType") == "continue_cleanup":
-                    body_preview_wipe = True
+                if "wipeLocalData" in body:
+                    raw_wipe = body["wipeLocalData"]
+                    if type(raw_wipe) is not bool:
+                        raise SecurityBoundaryError(
+                            "INVALID_BOOLEAN",
+                            "wipeLocalData 参数必须为严格的 JSON 布尔值 (true/false)",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    body_preview_wipe = raw_wipe
+                if "actionType" in body:
+                    raw_action = body["actionType"]
+                    if not isinstance(raw_action, str) or raw_action not in ("", "logout", "continue_cleanup"):
+                        raise SecurityBoundaryError(
+                            "INVALID_ACTION_TYPE",
+                            "actionType 参数无效",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    if raw_action == "continue_cleanup":
+                        body_preview_wipe = True
             try:
                 res = self.cs_server.backend.logout_active_account(wipe_local_data=body_preview_wipe)
             except SecurityBoundaryError as exc:

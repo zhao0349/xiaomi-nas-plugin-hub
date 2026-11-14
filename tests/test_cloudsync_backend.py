@@ -2711,6 +2711,111 @@ class CloudSyncBackendTest(unittest.TestCase):
                 lg_srv.shutdown()
                 lg_srv.server_close()
 
+    def test_logout_rejects_non_boolean_wipe_local_data_and_preserves_account_tasks_and_checkpoints(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "strict-bool-state",
+                pool_mount=root / "nas" / "pool0",
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            ui_dir = root / "ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            api_srv = CloudSyncHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            threading.Thread(target=api_srv.serve_forever, daemon=True).start()
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-bool-guard",
+                    "accountName": "布尔校验账号",
+                    "accessToken": "tok-bool-1",
+                }
+                backend.poll_qr_session()
+                task = backend.create_task(
+                    name="关键相册备份",
+                    direction="upload",
+                    nas_path="/MiShare/Photos",
+                    cloud_path="/Backup/Photos",
+                    schedule="manual",
+                )
+                backend.update_worker_progress(
+                    worker_epoch=backend.current_epoch(),
+                    account_id="acct-bool-guard",
+                    task_id=task["id"],
+                    percent=50,
+                    offset_bytes=65536,
+                )
+                backend.mutate_task(task_id=task["id"], action="pause")
+
+                # Direct backend guard also rejects non-boolean `"false"`
+                with self.assertRaises(SecurityBoundaryError) as ctx_direct:
+                    backend.logout_active_account(wipe_local_data="false")  # type: ignore[arg-type]
+                self.assertEqual(ctx_direct.exception.code, "INVALID_BOOLEAN")
+                self.assertEqual(ctx_direct.exception.status, 400)
+
+                base = f"http://127.0.0.1:{api_srv.server_address[1]}/plugin/u10001/115sync"
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                    },
+                )
+                with urllib.request.urlopen(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess = html.split('name="sess" content="')[1].split('"')[0]
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                    "X-115sync-Session": sess,
+                    "X-CSRF-Token": csrf,
+                }
+
+                # HTTP POST `/api/auth/logout` with `{"wipeLocalData": "false"}` -> HTTP 400 INVALID_BOOLEAN!
+                bad_req = urllib.request.Request(
+                    f"{base}/api/auth/logout",
+                    data=json.dumps({"wipeLocalData": "false"}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_http:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx_http.exception.code, 400)
+                err_body = json.loads(ctx_http.exception.read().decode("utf-8"))
+                ctx_http.exception.close()
+                self.assertEqual(err_body["errorCode"], "INVALID_BOOLEAN")
+
+                # Account, task list, and saved 65,536-byte checkpoint remain 100% intact!
+                st_after = backend.get_status()
+                self.assertEqual(st_after["phase"], "connected")
+                self.assertEqual(st_after["activeAccount"]["accountId"], "acct-bool-guard")
+                self.assertEqual(len(st_after["tasks"]), 1)
+                self.assertEqual(st_after["tasks"][0]["id"], task["id"])
+                self.assertEqual(st_after["tasks"][0]["checkpointOffsetBytes"], 65536)
+            finally:
+                api_srv.shutdown()
+                api_srv.server_close()
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
