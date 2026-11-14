@@ -1502,6 +1502,83 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertTrue(verified["serverConfirmedCompleted"])
                     self.assertEqual(verified["status"], "completed")
 
+    def test_large_multifile_download_offloads_verified_stats_and_rolls_back_memory_on_persist_failure(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            save_dir = pool_mount / "u10001" / "data" / "Dataset4500"
+            (save_dir / "shards").mkdir(parents=True)
+            state_dir = root / "qb-4500-state"
+            drv = StubDownloadDriver()
+            b1 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            created = b1.create_task(
+                source_uri="magnet:?xt=urn:btih:22334455667788990011aabbccddeeff00112233&dn=Dataset4500",
+                save_path="/nas/pool0/u10001/data/Dataset4500",
+            )
+            gid = b1._state["tasks"][0]["engineGid"]
+
+            manifest_entries: list[dict[str, Any]] = []
+            for idx in range(4500):
+                rel = f"shards/part-{idx:05d}.bin"
+                fpath = save_dir / rel
+                fpath.write_bytes(b"x")
+                manifest_entries.append({"path": str(fpath), "size": 1, "completedBytes": 1})
+
+            drv.completion_by_gid[gid] = {
+                "engineCompleted": True,
+                "totalBytes": 4500,
+                "downloadedBytes": 4500,
+                "files": manifest_entries,
+            }
+
+            # 1. Inject `_persist_locked` failure during `get_status()` auto-finalize:
+            # in-memory state MUST roll back so a subsequent query does NOT falsely report `completed`!
+            with mock.patch.object(
+                b1,
+                "_persist_locked",
+                side_effect=SecurityBoundaryError("STATE_CAPACITY_EXCEEDED", "simulated cap", 409),
+            ):
+                with self.assertRaises(SecurityBoundaryError) as ctx1:
+                    b1.get_status()
+                self.assertEqual(ctx1.exception.code, "STATE_CAPACITY_EXCEEDED")
+                self.assertFalse(b1._state["tasks"][0]["serverConfirmedCompleted"])
+                self.assertEqual(b1._state["tasks"][0]["status"], "transferring")
+                with self.assertRaises(SecurityBoundaryError) as ctx2:
+                    b1.get_status()
+                self.assertEqual(ctx2.exception.code, "STATE_CAPACITY_EXCEEDED")
+
+            # 2. Without fault injection, 4,500-file download finalizes cleanly with compact main state (< 8 KiB)!
+            st = b1.get_status()
+            self.assertEqual(st["tasks"][0]["status"], "completed")
+            self.assertTrue(st["tasks"][0]["serverConfirmedCompleted"])
+            self.assertLess((state_dir / "qbittorrent-state.json").stat().st_size, 8192)
+            self.assertTrue((state_dir / "verified" / f"{created['id']}.json").is_file())
+
+            # Restart preserves `completed` and `delete_with_files=True` cleans up verified files + sidecar metadata!
+            b2 = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            self.assertTrue(b2.get_status()["tasks"][0]["serverConfirmedCompleted"])
+            # Replace shard 00000 with user file -> must survive delete_with_files while owned shards are removed!
+            (save_dir / "shards" / "part-00000.bin").unlink()
+            (save_dir / "shards" / "part-00000.bin").write_bytes(b"user-edited")
+            b2.mutate_task(task_id=created["id"], action="delete", delete_with_files=True)
+            self.assertEqual((save_dir / "shards" / "part-00000.bin").read_bytes(), b"user-edited")
+            self.assertFalse((save_dir / "shards" / "part-00001.bin").exists())
+            self.assertFalse((state_dir / "verified" / f"{created['id']}.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

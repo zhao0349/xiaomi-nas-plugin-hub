@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import http.cookiejar
 import ipaddress
 import json
@@ -50,6 +51,7 @@ BTIH_RE = re.compile(r"^urn:btih:(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$")
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_DOWNLOAD_STATE_BYTES = 1024 * 1024
 MAX_TASK_SNAPSHOT_BYTES = 2 * 1024 * 1024
+MAX_VERIFIED_MANIFEST_BYTES = 8 * 1024 * 1024
 
 
 def _assert_public_host(
@@ -1092,6 +1094,7 @@ class DownloadBackend:
         self.provider_id = provider_id
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.snapshots_dir = ensure_private_dir(self.state_dir / "snapshots", mode=0o700)
+        self.verified_dir = ensure_private_dir(self.state_dir / "verified", mode=0o700)
         self.state_file = self.state_dir / f"{provider_id}-state.json"
         self.sandbox = DataPoolSandbox(
             pool_mount=pool_mount,
@@ -1178,6 +1181,45 @@ class DownloadBackend:
     def _delete_task_snapshot_locked(self, task_id: str) -> None:
         if SAFE_TASK_ID_RE.fullmatch(task_id):
             self._task_snapshot_file(task_id).unlink(missing_ok=True)
+            self._task_verified_file(task_id).unlink(missing_ok=True)
+
+    def _task_verified_file(self, task_id: str) -> Path:
+        if not SAFE_TASK_ID_RE.fullmatch(task_id):
+            raise SecurityBoundaryError("INVALID_TASK_ID", "下载任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.verified_dir / f"{task_id}.json"
+
+    def _save_task_verified_stats_locked(
+        self,
+        task_id: str,
+        verified_file_stats: dict[str, list[int]],
+    ) -> None:
+        doc = {"stats": verified_file_stats}
+        encoded = (json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > MAX_VERIFIED_MANIFEST_BYTES:
+            raise SecurityBoundaryError(
+                "STATE_CAPACITY_EXCEEDED",
+                "单任务完成校验清单超出有界存储上限",
+                int(HTTPStatus.CONFLICT),
+            )
+        atomic_write_private_bytes(self._task_verified_file(task_id), encoded, mode=0o600)
+
+    def _load_task_verified_stats_locked(self, task: dict[str, Any]) -> dict[str, list[int]]:
+        task_id = str(task.get("id") or "")
+        if SAFE_TASK_ID_RE.fullmatch(task_id):
+            v_path = self._task_verified_file(task_id)
+            if v_path.is_file():
+                try:
+                    loaded = read_private_json(v_path, default=None, max_bytes=MAX_VERIFIED_MANIFEST_BYTES)
+                    if isinstance(loaded, dict) and isinstance(loaded.get("stats"), dict):
+                        return loaded["stats"]
+                except SecurityBoundaryError:
+                    return {}
+        inline_stats = task.get("verifiedFileStats")
+        return inline_stats if isinstance(inline_stats, dict) else {}
+
+    def _delete_task_verified_stats_locked(self, task_id: str) -> None:
+        if SAFE_TASK_ID_RE.fullmatch(task_id):
+            self._task_verified_file(task_id).unlink(missing_ok=True)
 
     def _load_state(self) -> dict[str, Any]:
         default_dl = 80 if self.provider_id == "qbittorrent" else 120
@@ -1196,6 +1238,9 @@ class DownloadBackend:
             for snap_file in self.snapshots_dir.glob("*.json"):
                 if snap_file.stem not in retained_snap_ids and not snap_file.is_symlink():
                     snap_file.unlink(missing_ok=True)
+            for ver_file in self.verified_dir.glob("*.json"):
+                if ver_file.stem not in retained_snap_ids and not ver_file.is_symlink():
+                    ver_file.unlink(missing_ok=True)
             return {
                 "downloadLimitMib": max(5, min(500, int(loaded.get("downloadLimitMib", default_dl)))),
                 "uploadLimitMib": max(1, min(200, int(loaded.get("uploadLimitMib", default_ul)))),
@@ -1296,10 +1341,11 @@ class DownloadBackend:
                 int(lst_item.st_ino),
             ]
 
+        self._save_task_verified_stats_locked(str(task["id"]), verified_file_stats)
+        task.pop("verifiedFiles", None)
+        task.pop("verifiedFileStats", None)
         task["sizeText"] = _format_bytes_compact(verified_total)
         task["expectedBytes"] = verified_total
-        task["verifiedFiles"] = verified_rel_paths
-        task["verifiedFileStats"] = verified_file_stats
         task["percent"] = 100
         task["serverConfirmedCompleted"] = True
         task["status"] = "completed"
@@ -1393,80 +1439,91 @@ class DownloadBackend:
         return dirty
 
     def _reconcile_live_tasks_locked(self) -> None:
-        dirty = self._resolve_active_pending_tasks_locked()
-        if self._reconcile_cancelled_pending_locked():
-            dirty = True
-        for task in self._state["tasks"]:
-            if task.get("serverConfirmedCompleted"):
-                continue
-            gid = str(task.get("engineGid") or "")
-            if not gid or gid.startswith(PENDING_TAG_PREFIX):
-                continue
-            try:
-                engine_state = self.driver.query_task_completion(gid)
-            except Exception:
-                continue
-            if not isinstance(engine_state, dict):
-                continue
-            if engine_state.get("resolvedGid") and str(engine_state["resolvedGid"]) != gid:
-                task["engineGid"] = str(engine_state["resolvedGid"])
+        prev_state = copy.deepcopy(self._state)
+        newly_verified_ids: list[str] = []
+        try:
+            dirty = self._resolve_active_pending_tasks_locked()
+            if self._reconcile_cancelled_pending_locked():
+                dirty = True
+            for task in self._state["tasks"]:
+                if task.get("serverConfirmedCompleted"):
+                    continue
+                gid = str(task.get("engineGid") or "")
+                if not gid or gid.startswith(PENDING_TAG_PREFIX):
+                    continue
+                try:
+                    engine_state = self.driver.query_task_completion(gid)
+                except Exception:
+                    continue
+                if not isinstance(engine_state, dict):
+                    continue
+                if engine_state.get("resolvedGid") and str(engine_state["resolvedGid"]) != gid:
+                    task["engineGid"] = str(engine_state["resolvedGid"])
+                    dirty = True
+
+                total_bytes = int(engine_state.get("totalBytes") or 0)
+                dl_speed = int(engine_state.get("downloadSpeed") or 0)
+                ul_speed = int(engine_state.get("uploadSpeed") or 0)
+                engine_done = bool(engine_state.get("engineCompleted"))
+
+                if total_bytes > 0:
+                    task["sizeText"] = _format_bytes_compact(total_bytes)
+
+                if engine_done:
+                    try:
+                        self._verify_and_finalize_task_locked(task, engine_state)
+                        newly_verified_ids.append(str(task["id"]))
+                        dirty = True
+                        continue
+                    except SecurityBoundaryError as exc:
+                        if exc.code == "STATE_CAPACITY_EXCEEDED":
+                            raise
+                        # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
+                        task["percent"] = 100
+                        task["serverConfirmedCompleted"] = False
+                        task["status"] = "confirming"
+                        task["category"] = "downloading"
+                        task["downloadSpeedText"] = "0 B/s"
+                        task["uploadSpeedText"] = _format_speed_compact(ul_speed)
+                        task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
+                        dirty = True
+                        continue
+
+                if "downloadedBytes" in engine_state and total_bytes > 0:
+                    dl_bytes = max(0, min(total_bytes, int(engine_state.get("downloadedBytes") or 0)))
+                    pct = min(99, (dl_bytes * 100) // total_bytes)
+                elif "progress" in engine_state:
+                    pct = min(99, max(0, int(round(float(engine_state.get("progress") or 0.0) * 100))))
+                    dl_bytes = int(round((pct / 100.0) * total_bytes)) if total_bytes > 0 else 0
+                else:
+                    continue
+
+                task["percent"] = pct
+                task["downloadSpeedText"] = _format_speed_compact(dl_speed)
+                task["uploadSpeedText"] = _format_speed_compact(ul_speed)
+                eng_status = str(engine_state.get("status") or "").lower()
+                if task.get("status") == "paused" or any(k in eng_status for k in ("paused", "stopped")):
+                    task["status"] = "paused"
+                    task["category"] = "stopped"
+                    task["downloadSpeedText"] = "0 B/s"
+                    task["etaText"] = "已暂停"
+                else:
+                    task["status"] = "transferring"
+                    task["category"] = "downloading"
+                    if dl_speed > 0 and total_bytes > dl_bytes:
+                        rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
+                        task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
+                    else:
+                        task["etaText"] = f"下载进行中 ({pct}%)"
                 dirty = True
 
-            total_bytes = int(engine_state.get("totalBytes") or 0)
-            dl_speed = int(engine_state.get("downloadSpeed") or 0)
-            ul_speed = int(engine_state.get("uploadSpeed") or 0)
-            engine_done = bool(engine_state.get("engineCompleted"))
-
-            if total_bytes > 0:
-                task["sizeText"] = _format_bytes_compact(total_bytes)
-
-            if engine_done:
-                try:
-                    self._verify_and_finalize_task_locked(task, engine_state)
-                    dirty = True
-                    continue
-                except SecurityBoundaryError:
-                    # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
-                    task["percent"] = 100
-                    task["serverConfirmedCompleted"] = False
-                    task["status"] = "confirming"
-                    task["category"] = "downloading"
-                    task["downloadSpeedText"] = "0 B/s"
-                    task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-                    task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
-                    dirty = True
-                    continue
-
-            if "downloadedBytes" in engine_state and total_bytes > 0:
-                dl_bytes = max(0, min(total_bytes, int(engine_state.get("downloadedBytes") or 0)))
-                pct = min(99, (dl_bytes * 100) // total_bytes)
-            elif "progress" in engine_state:
-                pct = min(99, max(0, int(round(float(engine_state.get("progress") or 0.0) * 100))))
-                dl_bytes = int(round((pct / 100.0) * total_bytes)) if total_bytes > 0 else 0
-            else:
-                continue
-
-            task["percent"] = pct
-            task["downloadSpeedText"] = _format_speed_compact(dl_speed)
-            task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-            eng_status = str(engine_state.get("status") or "").lower()
-            if task.get("status") == "paused" or any(k in eng_status for k in ("paused", "stopped")):
-                task["status"] = "paused"
-                task["category"] = "stopped"
-                task["downloadSpeedText"] = "0 B/s"
-                task["etaText"] = "已暂停"
-            else:
-                task["status"] = "transferring"
-                task["category"] = "downloading"
-                if dl_speed > 0 and total_bytes > dl_bytes:
-                    rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
-                    task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
-                else:
-                    task["etaText"] = f"下载进行中 ({pct}%)"
-            dirty = True
-
-        if dirty:
-            self._persist_locked()
+            if dirty:
+                self._persist_locked()
+        except Exception:
+            for tid in newly_verified_ids:
+                self._delete_task_verified_stats_locked(tid)
+            self._state = prev_state
+            raise
 
     def get_status(self, task_filter: str = "all") -> dict[str, Any]:
         if task_filter not in VALID_FILTERS:
@@ -1615,8 +1672,6 @@ class DownloadBackend:
                 "expectedBytes": 0,
                 "createdAtNs": created_at_ns,
                 "preexistingTarget": preexisting_target,
-                "verifiedFiles": [],
-                "verifiedFileStats": {},
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
                 "etaText": "引擎已接单 · 正在拉取远端种子元数据",
@@ -1728,10 +1783,8 @@ class DownloadBackend:
         # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
         delete_plan: list[tuple[Path, bool, bool]] = []
         manifest_files_raw = list(pre_delete_manifest.get("files") or [])
-        verified_files_raw = list(task.get("verifiedFiles") or [])
-        verified_stats_raw = (
-            task.get("verifiedFileStats") if isinstance(task.get("verifiedFileStats"), dict) else {}
-        )
+        verified_stats_raw = self._load_task_verified_stats_locked(task)
+        verified_files_raw = list(verified_stats_raw.keys()) or list(task.get("verifiedFiles") or [])
         if task_any_progress and not manifest_files_raw and not verified_files_raw:
             delete_plan.extend(
                 [
@@ -1908,8 +1961,16 @@ class DownloadBackend:
 
             if action == "verify_complete":
                 engine_state = self.driver.query_task_completion(gid)
-                self._verify_and_finalize_task_locked(task, engine_state)
-                self._persist_locked()
+                prev_task = copy.deepcopy(task)
+                try:
+                    self._verify_and_finalize_task_locked(task, engine_state)
+                    self._persist_locked()
+                except Exception:
+                    task.clear()
+                    task.update(prev_task)
+                    if not prev_task.get("serverConfirmedCompleted"):
+                        self._delete_task_verified_stats_locked(str(prev_task.get("id") or ""))
+                    raise
                 return {"ok": True, "task": self._public_task_view(task)}
 
             # action == "delete"
