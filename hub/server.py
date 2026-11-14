@@ -521,9 +521,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return False
         origin = self.headers.get("Origin", "").strip()
         host = self.headers.get("Host", "").strip()
-        if origin and host:
+        if origin:
+            if origin.lower() == "null":
+                return False
             parsed_origin = urlparse(origin)
-            if parsed_origin.netloc and parsed_origin.netloc.lower() != host.lower():
+            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
+                return False
+            if host and parsed_origin.netloc.lower() != host.lower():
                 return False
         return True
 

@@ -276,6 +276,64 @@ class NativeEntryTest(unittest.TestCase):
             self.assertNotIn('fw-secret', forwarded_uri)
             self.assertNotIn('luci-secret', forwarded_uri)
 
+    def test_gateway_enforces_post_origin_and_forwards_verified_peer_context(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            for bad_env in (
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'https://evil.attacker.example',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'https://192.168.31.10:9443',
+                    'HTTP_SEC_FETCH_SITE': 'same-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'null',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443\r\nX-Injected: pwned',
+                },
+            ):
+                status_bad, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/install',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': '2',
+                    **bad_env,
+                }, io.BytesIO(b'{}'), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+                self.assertEqual(status_bad, 403)
+            connection.assert_not_called()
+
+            upstream = SimpleNamespace(
+                status=200,
+                getheaders=lambda: [('Content-Type', 'application/json')],
+                read=lambda: b'{"ok":true}',
+            )
+            connection.return_value.getresponse.return_value = upstream
+            status_ok, _, _ = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/api/install',
+                'REQUEST_METHOD': 'POST',
+                'CONTENT_LENGTH': '2',
+                'HTTP_HOST': '192.168.31.10:8443',
+                'HTTP_ORIGIN': 'https://192.168.31.10:8443',
+                'HTTP_SEC_FETCH_SITE': 'same-origin',
+                'REMOTE_ADDR': '192.168.31.55',
+                'HTTP_X_REAL_IP': '10.0.0.99',
+                'HTTP_USER_AGENT': 'XiaomiNasApp/1.0.9',
+            }, io.BytesIO(b'{}'), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+            self.assertEqual(status_ok, 200)
+            forwarded_headers = connection.return_value.request.call_args.args[3]
+            self.assertEqual(forwarded_headers['Host'], '192.168.31.10:8443')
+            self.assertEqual(forwarded_headers['Origin'], 'https://192.168.31.10:8443')
+            self.assertEqual(forwarded_headers['Sec-Fetch-Site'], 'same-origin')
+            self.assertEqual(forwarded_headers['X-Real-IP'], '192.168.31.55')
+            self.assertEqual(forwarded_headers['User-Agent'], 'XiaomiNasApp/1.0.9')
+
     def test_build_catalog_rejects_non_boolean_first_party_socket_bridge_in_spec(self):
         from scripts.build_catalog import build_plugin_bundle
         from hub.signing import ensure_signing_key

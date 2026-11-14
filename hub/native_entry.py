@@ -114,6 +114,65 @@ MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
 }
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _clean_single_line(value: str | None, max_len: int = 256) -> str:
+    raw = (value or '').strip()
+    if not raw or _has_control_chars(raw):
+        return ''
+    return raw[:max_len]
+
+
+def _verify_gateway_origin_headers(env: Mapping[str, str], method: str) -> tuple[bool, dict[str, str]]:
+    raw_host = env.get('HTTP_HOST', '')
+    raw_origin = env.get('HTTP_ORIGIN', '')
+    raw_sec_site = env.get('HTTP_SEC_FETCH_SITE', '')
+    if _has_control_chars(raw_host) or _has_control_chars(raw_origin) or _has_control_chars(raw_sec_site):
+        return False, {}
+
+    effective_host = _clean_single_line(raw_host, 255)
+    if not effective_host:
+        srv_name = _clean_single_line(env.get('SERVER_NAME'), 255)
+        srv_port = _clean_single_line(env.get('SERVER_PORT'), 16)
+        if srv_name:
+            effective_host = (
+                f'{srv_name}:{srv_port}'
+                if srv_port and srv_port not in ('80', '443')
+                else srv_name
+            )
+
+    origin = _clean_single_line(raw_origin, 512)
+    sec_site = _clean_single_line(raw_sec_site, 64)
+    if method == 'POST':
+        if sec_site and sec_site.lower() not in ('same-origin', 'none'):
+            return False, {}
+        if origin:
+            if origin.lower() == 'null':
+                return False, {}
+            parsed_origin = urlsplit(origin)
+            if parsed_origin.scheme not in ('http', 'https') or not parsed_origin.netloc:
+                return False, {}
+            if not effective_host or parsed_origin.netloc.lower() != effective_host.lower():
+                return False, {}
+
+    verified_headers: dict[str, str] = {}
+    if effective_host:
+        verified_headers['Host'] = effective_host
+    if origin:
+        verified_headers['Origin'] = origin
+    if sec_site:
+        verified_headers['Sec-Fetch-Site'] = sec_site
+    remote_addr = _clean_single_line(env.get('REMOTE_ADDR'), 128)
+    if remote_addr:
+        verified_headers['X-Real-IP'] = remote_addr
+    user_agent = _clean_single_line(env.get('HTTP_USER_AGENT'), 128)
+    if user_agent:
+        verified_headers['User-Agent'] = user_agent
+    return True, verified_headers
+
+
 def entry_descriptor() -> dict:
     return {
         'status': 'running', 'install': True, 'enable': True, 'upgrade': False,
@@ -220,7 +279,14 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else DEFAULT_MAX_BODY_BYTES
     if length < 0 or length > max_body:
         return 413, [], b'Request too large'
-    headers = {'X-Xiaomi-Authenticated-User': account}
+    origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(env, method)
+    if not origin_ok:
+        return (
+            403,
+            [('Content-Type', 'application/json; charset=utf-8')],
+            b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
+        )
+    headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
     cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
     if cookie_name in cookies:
         headers['Cookie'] = cookie_name + '=' + cookies[cookie_name].coded_value
@@ -228,8 +294,9 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
         session_header,
         ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token'), ('CONTENT_TYPE', 'Content-Type'),
     ):
-        if env.get(cgi_name):
-            headers[header] = env[cgi_name]
+        val = _clean_single_line(env.get(cgi_name), 512)
+        if val:
+            headers[header] = val
     forwarded_query = _sanitize_forwarded_query(query)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     connection = UnixConnection('localhost', timeout=60, socket_path=socket_path)
