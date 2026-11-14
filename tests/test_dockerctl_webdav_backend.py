@@ -23,6 +23,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             now_sec = [1_794_000_000.0]
             simulated_err: dict[str, str] = {}
+            existing_volumes: dict[str, dict[str, object]] = {}
 
             def fake_docker_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
                 verb = argv[1]
@@ -80,6 +81,11 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     return 1, "", simulated_err[verb]
                 if verb == "logs":
                     return 0, "Jellyfin server ready on 8096\n", ""
+                if verb == "volume" and len(argv) >= 5 and argv[2] == "inspect":
+                    vol_id = argv[-1]
+                    if vol_id in existing_volumes:
+                        return 0, json.dumps(existing_volumes[vol_id]) + "\n", ""
+                    return 1, "", f"Error response from daemon: get {vol_id}: no such volume"
                 return 0, "ok\n", ""
 
             backend = DockerCtlBackend(
@@ -179,11 +185,56 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 ),
                 ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"),
                 ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /etc:/host-etc:ro\n"),
+                (
+                    "EXTERNAL_VOLUME_DENIED",
+                    "services:\n  app:\n    image: alpine\n    volumes:\n      - extdata:/data\nvolumes:\n  extdata:\n    external: true\n",
+                ),
+                (
+                    "EXTERNAL_VOLUME_DENIED",
+                    "services:\n  app:\n    image: alpine\n    volumes:\n      - extdata:/data\nvolumes:\n  extdata:\n    name: miot_central_data\n",
+                ),
+                (
+                    "INVALID_STACK_NAME",
+                    "name: other-project\nservices:\n  app:\n    image: alpine\n",
+                ),
             ]
             for expected_code, bad_yaml in unsafe_yamls:
                 with self.assertRaises(SecurityBoundaryError) as ctx_yml:
                     backend.deploy_compose_stack(stack_name="bad-stack", yaml_text=bad_yaml)
                 self.assertEqual(ctx_yml.exception.code, expected_code)
+
+            # Pre-existing unowned Docker volume with matching name MUST be rejected
+            named_vol_yaml = (
+                "services:\n"
+                "  app:\n"
+                "    image: vaultwarden/server:1.32.0\n"
+                "    volumes:\n"
+                "      - appdata:/data\n"
+                "volumes:\n"
+                "  appdata:\n"
+            )
+            existing_volumes["xmhub_vault-stack_appdata"] = {
+                "Name": "xmhub_vault-stack_appdata",
+                "Labels": {"com.docker.compose.project": "foreign-project"},
+                "Options": {},
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_unowned:
+                backend.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)
+            self.assertEqual(ctx_unowned.exception.code, "UNOWNED_DOCKER_VOLUME")
+
+            # Non-existent volume deploys cleanly with scoped name + ownership labels, and re-deploy succeeds when owned
+            existing_volumes.clear()
+            dep_vol_res = backend.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)
+            self.assertTrue(dep_vol_res["ok"])
+            saved_vault = json.loads((root / "dk-compose" / "vault-stack" / "compose.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(saved_vault["volumes"]["appdata"]["name"], "xmhub_vault-stack_appdata")
+            self.assertEqual(saved_vault["volumes"]["appdata"]["labels"]["io.xiaomi.pluginhub.stack"], "vault-stack")
+            existing_volumes["xmhub_vault-stack_appdata"] = {
+                "Name": "xmhub_vault-stack_appdata",
+                "Labels": saved_vault["volumes"]["appdata"]["labels"],
+                "Options": {},
+            }
+            self.assertTrue(backend.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)["ok"])
 
             valid_yaml = (
                 "name: media-stack\n"

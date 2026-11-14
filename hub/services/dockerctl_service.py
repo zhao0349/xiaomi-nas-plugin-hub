@@ -402,7 +402,10 @@ def _parse_strict_yaml_tokens(
                             )
                         idx += 1
                         if sv_raw == "":
-                            sv_val, idx = _parse_strict_yaml_tokens(tokens, idx, sibling_indent + 1)
+                            if idx >= len(tokens) or tokens[idx][0] <= sibling_indent:
+                                sv_val = None
+                            else:
+                                sv_val, idx = _parse_strict_yaml_tokens(tokens, idx, sibling_indent + 1)
                         else:
                             sv_val = _parse_yaml_scalar(sv_raw)
                         entry_map[sk] = sv_val
@@ -444,8 +447,11 @@ def _parse_strict_yaml_tokens(
             )
         idx += 1
         if val_raw == "":
-            child_val, idx = _parse_strict_yaml_tokens(tokens, idx, base_indent + 1)
-            mapping[key] = child_val
+            if idx >= len(tokens) or tokens[idx][0] <= base_indent:
+                mapping[key] = None
+            else:
+                child_val, idx = _parse_strict_yaml_tokens(tokens, idx, base_indent + 1)
+                mapping[key] = child_val
         else:
             mapping[key] = _parse_yaml_scalar(val_raw)
     return mapping, idx
@@ -453,10 +459,10 @@ def _parse_strict_yaml_tokens(
 
 def parse_compose_document(raw_text: str) -> dict[str, Any]:
     """Parse JSON or strict indented YAML into a pure Python dict AST; fail closed on ambiguous syntax."""
-    if not isinstance(raw_text, str) or not raw_text.strip() or len(raw_text) > 65536:
+    if not isinstance(raw_text, str) or not raw_text.strip() or len(raw_text) > 128 * 1024:
         raise SecurityBoundaryError(
             "INVALID_COMPOSE_YAML",
-            "Compose 编排内容为空或超出 64 KiB 上限",
+            "Compose 编排内容为空或超出 128 KiB 上限",
             int(HTTPStatus.BAD_REQUEST),
         )
     if "\x00" in raw_text:
@@ -635,7 +641,12 @@ def _reject_compose_interpolation(node: Any, path: str = "$") -> None:
             _reject_compose_interpolation(val, f"{path}.{key_str}")
 
 
-def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> str:
+def audit_and_rewrite_compose_yaml(
+    yaml_text: str,
+    sandbox: DataPoolSandbox,
+    *,
+    stack_name: str | None = None,
+) -> str:
     """Parse Compose YAML/JSON into an AST, enforce zero-trust host boundaries, and emit canonical JSON."""
     doc = parse_compose_document(yaml_text)
     _reject_compose_interpolation(doc)
@@ -660,7 +671,18 @@ def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> 
     if "name" in doc:
         if not isinstance(doc["name"], str) or not STACK_NAME_RE.fullmatch(doc["name"].strip().lower()):
             raise SecurityBoundaryError("INVALID_STACK_NAME", "Compose name 字段格式非法", int(HTTPStatus.BAD_REQUEST))
-        sanitized_doc["name"] = doc["name"].strip().lower()
+        doc_stack_name = doc["name"].strip().lower()
+        if stack_name is not None and doc_stack_name != stack_name:
+            raise SecurityBoundaryError(
+                "INVALID_STACK_NAME",
+                "Compose 顶层 name 必须与目标编排栈名称一致",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        sanitized_doc["name"] = doc_stack_name
+    elif stack_name is not None:
+        sanitized_doc["name"] = stack_name
+
+    effective_stack = stack_name or sanitized_doc.get("name") or "default"
 
     declared_named_volumes: set[str] = set()
     if "volumes" in doc and doc["volumes"] is not None:
@@ -671,36 +693,101 @@ def audit_and_rewrite_compose_yaml(yaml_text: str, sandbox: DataPoolSandbox) -> 
         for v_name, v_cfg in top_vols.items():
             if not NAMED_VOLUME_RE.fullmatch(str(v_name)):
                 raise SecurityBoundaryError("INVALID_VOLUME_SPEC", f"命名卷名称非法: {v_name}", int(HTTPStatus.BAD_REQUEST))
+            clean_v_cfg: dict[str, Any] = {}
+            user_labels: dict[str, str] = {}
             if v_cfg is not None:
                 if not isinstance(v_cfg, dict):
                     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "命名卷配置必须为空或对象", int(HTTPStatus.BAD_REQUEST))
+                if "external" in v_cfg and v_cfg.get("external") is not False:
+                    raise SecurityBoundaryError(
+                        "EXTERNAL_VOLUME_DENIED",
+                        f"禁止挂载外部已有 Docker 命名卷 ({v_name})",
+                    )
+                if "name" in v_cfg:
+                    raise SecurityBoundaryError(
+                        "EXTERNAL_VOLUME_DENIED",
+                        f"禁止为命名卷 ({v_name}) 指定全局卷名，防止跨编排栈越权引用已有卷",
+                    )
+                unknown_vol_keys = set(v_cfg.keys()) - {"driver", "driver_opts", "labels", "external"}
+                if unknown_vol_keys:
+                    raise SecurityBoundaryError(
+                        "INVALID_VOLUME_SPEC",
+                        f"命名卷 {v_name} 包含不允许的配置项: {', '.join(sorted(unknown_vol_keys))}",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if "driver" in v_cfg and v_cfg["driver"] is not None:
+                    drv = str(v_cfg["driver"]).strip().lower()
+                    if drv != "local":
+                        raise SecurityBoundaryError(
+                            "INVALID_VOLUME_SPEC",
+                            f"命名卷 {v_name} 仅允许使用 local 驱动",
+                        )
+                    clean_v_cfg["driver"] = "local"
                 # Block host-path smuggling via local volume `driver_opts: {o: bind, device: /etc}`
                 drv_opts = v_cfg.get("driver_opts")
-                if isinstance(drv_opts, dict) and ("device" in drv_opts or "o" in drv_opts):
-                    dev_path = str(drv_opts.get("device") or "")
-                    try:
-                        _, host_dev = sandbox.normalize_logical_and_host_path(dev_path)
-                    except SecurityBoundaryError as exc:
+                if drv_opts is not None:
+                    if not isinstance(drv_opts, dict):
+                        raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "driver_opts 必须为映射对象", int(HTTPStatus.BAD_REQUEST))
+                    unknown_opt_keys = set(drv_opts.keys()) - {"type", "o", "device"}
+                    if unknown_opt_keys:
                         raise SecurityBoundaryError(
                             "SYSTEM_MOUNT_DENIED",
-                            "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
-                        ) from exc
-                    host_dev.mkdir(parents=True, exist_ok=True)
-                    v_cfg = {**v_cfg, "driver_opts": {**drv_opts, "device": host_dev.as_posix()}}
+                            f"命名卷 {v_name} 包含不允许的 driver_opts 参数",
+                        )
+                    if drv_opts:
+                        dev_path = str(drv_opts.get("device") or "")
+                        try:
+                            _, host_dev = sandbox.normalize_logical_and_host_path(dev_path)
+                        except SecurityBoundaryError as exc:
+                            raise SecurityBoundaryError(
+                                "SYSTEM_MOUNT_DENIED",
+                                "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
+                            ) from exc
+                        host_dev.mkdir(parents=True, exist_ok=True)
+                        clean_v_cfg["driver_opts"] = {**drv_opts, "device": host_dev.as_posix()}
+                raw_labels = v_cfg.get("labels")
+                if raw_labels is not None:
+                    if not isinstance(raw_labels, dict):
+                        raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "命名卷 labels 必须为映射对象", int(HTTPStatus.BAD_REQUEST))
+                    for lk, lv in raw_labels.items():
+                        lk_str = str(lk)
+                        if not lk_str.startswith("io.xiaomi.pluginhub."):
+                            user_labels[lk_str] = str(lv)
+            scoped_vol_name = f"xmhub_{effective_stack}_{v_name}"
+            clean_v_cfg["name"] = scoped_vol_name
+            clean_v_cfg["labels"] = {
+                **user_labels,
+                "io.xiaomi.pluginhub.managed": "true",
+                "io.xiaomi.pluginhub.stack": effective_stack,
+                "io.xiaomi.pluginhub.owner": sandbox.owner_id,
+            }
             declared_named_volumes.add(v_name)
-            clean_top_vols[v_name] = v_cfg or {}
+            clean_top_vols[v_name] = clean_v_cfg
         sanitized_doc["volumes"] = clean_top_vols
 
     if "networks" in doc and doc["networks"] is not None:
         top_nets = doc["networks"]
         if not isinstance(top_nets, dict):
             raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "顶层 networks 必须为映射对象", int(HTTPStatus.BAD_REQUEST))
+        clean_top_nets: dict[str, Any] = {}
         for n_name, n_cfg in top_nets.items():
-            if isinstance(n_cfg, dict) and str(n_cfg.get("driver") or "").strip().lower() == "host":
-                raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", "禁止在 networks 中声明 host 网络驱动")
-            if isinstance(n_cfg, dict) and str(n_cfg.get("name") or "").strip().lower() == "host":
-                raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", "禁止将外部 host 网络引入容器")
-        sanitized_doc["networks"] = top_nets
+            if not NAMED_VOLUME_RE.fullmatch(str(n_name)):
+                raise SecurityBoundaryError("INVALID_COMPOSE_YAML", f"网络名称非法: {n_name}", int(HTTPStatus.BAD_REQUEST))
+            if n_cfg is not None:
+                if not isinstance(n_cfg, dict):
+                    raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "网络配置必须为空或对象", int(HTTPStatus.BAD_REQUEST))
+                if "external" in n_cfg and n_cfg.get("external") is not False:
+                    raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", f"禁止引用外部已有 Docker 网络 ({n_name})")
+                if "name" in n_cfg:
+                    raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", f"禁止自定义全局 Docker 网络名称 ({n_name})")
+                if str(n_cfg.get("driver") or "").strip().lower() == "host":
+                    raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", "禁止在 networks 中声明 host 网络驱动")
+                clean_net = dict(n_cfg)
+                clean_net.pop("external", None)
+                clean_top_nets[n_name] = clean_net
+            else:
+                clean_top_nets[n_name] = {}
+        sanitized_doc["networks"] = clean_top_nets
 
     clean_services: dict[str, Any] = {}
     for svc_name, svc_cfg in services.items():
@@ -1173,6 +1260,58 @@ class DockerCtlBackend:
             raise classify_docker_cli_error(err)
         return {"ok": True, "removedImage": cleaned_ref, "images": self.list_images("pulled_desc")}
 
+    def _verify_compose_volume_ownership(self, stack_name: str, safe_doc: dict[str, Any]) -> None:
+        top_vols = safe_doc.get("volumes")
+        if not isinstance(top_vols, dict) or not top_vols:
+            return
+        for _alias, v_cfg in top_vols.items():
+            if not isinstance(v_cfg, dict):
+                continue
+            vol_name = str(v_cfg.get("name") or "").strip()
+            if not vol_name:
+                continue
+            rc, out, err = self.cmd_runner(
+                [self.docker_bin, "volume", "inspect", "--format", "{{json .}}", vol_name],
+                15.0,
+            )
+            if rc != 0:
+                diag = f"{err}\n{out}".lower()
+                if "no such volume" in diag or "not found" in diag:
+                    continue
+                raise classify_docker_cli_error(err or out, "VOLUME_INSPECT_FAILED")
+            try:
+                parsed = json.loads(out.strip())
+                vol_info = parsed[0] if isinstance(parsed, list) and parsed else parsed
+            except (json.JSONDecodeError, IndexError, TypeError) as exc:
+                raise SecurityBoundaryError(
+                    "UNOWNED_DOCKER_VOLUME",
+                    f"无法核实已有 Docker 卷 ({vol_name}) 的归属元数据，已拒绝挂载",
+                ) from exc
+            if not isinstance(vol_info, dict):
+                raise SecurityBoundaryError(
+                    "UNOWNED_DOCKER_VOLUME",
+                    f"Docker 卷 ({vol_name}) 元数据异常，已拒绝挂载",
+                )
+            labels = vol_info.get("Labels") if isinstance(vol_info.get("Labels"), dict) else {}
+            if (
+                labels.get("io.xiaomi.pluginhub.managed") != "true"
+                or labels.get("io.xiaomi.pluginhub.stack") != stack_name
+                or labels.get("io.xiaomi.pluginhub.owner") != self.sandbox.owner_id
+            ):
+                raise SecurityBoundaryError(
+                    "UNOWNED_DOCKER_VOLUME",
+                    f"Docker 命名卷 {vol_name} 已存在但不归属当前编排栈 ({stack_name})，拒绝跨项目挂载",
+                )
+            opts = vol_info.get("Options") if isinstance(vol_info.get("Options"), dict) else {}
+            if "device" in opts:
+                try:
+                    self.sandbox.normalize_logical_and_host_path(str(opts.get("device") or ""))
+                except SecurityBoundaryError as exc:
+                    raise SecurityBoundaryError(
+                        "SYSTEM_MOUNT_DENIED",
+                        f"已有命名卷 {vol_name} 的底层挂载路径越出当前机主数据池",
+                    ) from exc
+
     def deploy_compose_stack(self, *, stack_name: str, yaml_text: str) -> dict[str, Any]:
         cleaned_stack = (stack_name or "").strip().lower()
         if not STACK_NAME_RE.fullmatch(cleaned_stack):
@@ -1181,7 +1320,8 @@ class DockerCtlBackend:
                 "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        safe_yaml = audit_and_rewrite_compose_yaml(yaml_text, self.sandbox)
+        safe_yaml = audit_and_rewrite_compose_yaml(yaml_text, self.sandbox, stack_name=cleaned_stack)
+        self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
         stack_dir = ensure_private_dir(self.compose_dir / cleaned_stack, mode=0o700)
         compose_file = stack_dir / "compose.yaml"
         atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
