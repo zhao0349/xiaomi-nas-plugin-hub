@@ -121,6 +121,8 @@ class PcBackupBackend:
         self._tombstones: dict[str, dict[str, Any]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._state = self._load_state()
+        if self._reclaim_orphan_staging_locked():
+            self._persist_locked()
 
     def _pool_staging_root(self) -> Path:
         return self.sandbox.ensure_pool_staging_dir("pcbackup", mode=0o700)
@@ -212,7 +214,13 @@ class PcBackupBackend:
             plan_doc["uploadedOffsets"] = offsets_doc if isinstance(offsets_doc, dict) else {}
             self._sessions[sid] = plan_doc
 
-        state_obj = {"jobs": jobs_out}
+        pending_cleanup: list[str] = []
+        if isinstance(loaded, dict) and isinstance(loaded.get("pendingStagingCleanup"), list):
+            for raw_sid in loaded["pendingStagingCleanup"]:
+                if isinstance(raw_sid, str) and SAFE_STATE_ID_RE.fullmatch(raw_sid) and raw_sid not in pending_cleanup:
+                    pending_cleanup.append(raw_sid)
+
+        state_obj: dict[str, Any] = {"jobs": jobs_out, "pendingStagingCleanup": pending_cleanup}
         if migrated_legacy:
             self._write_bounded_json(self.state_file, state_obj)
         return state_obj
@@ -302,6 +310,8 @@ class PcBackupBackend:
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
+            if self._reclaim_orphan_staging_locked():
+                self._persist_locked()
             return [self._public_job_view(j) for j in self._state["jobs"]]
 
     def create_job(
@@ -509,19 +519,67 @@ class PcBackupBackend:
             )
         return job
 
+    def _purge_staging_dir_if_exists(self, pool_staging: Path, session_id: str) -> bool:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            return True
+        staging_dir = pool_staging / session_id
+        if not staging_dir.exists() and not staging_dir.is_symlink():
+            return True
+        if staging_dir.is_symlink() or not staging_dir.is_dir():
+            return False
+        try:
+            for child in staging_dir.iterdir():
+                if not child.is_symlink() and child.is_file():
+                    child.unlink(missing_ok=True)
+            staging_dir.rmdir()
+            return True
+        except OSError:
+            return False
+
+    def _reclaim_orphan_staging_locked(self) -> bool:
+        if not self.sandbox.is_pool_ready():
+            return False
+        pool_staging = self.sandbox.pool_staging_dir("pcbackup")
+        pending = list(self._state.get("pendingStagingCleanup") or [])
+        still_pending: list[str] = []
+        dirty = False
+        for sid in pending:
+            if sid in self._sessions:
+                dirty = True
+                continue
+            if self._purge_staging_dir_if_exists(pool_staging, sid):
+                dirty = True
+            else:
+                still_pending.append(sid)
+        if pool_staging.exists() and not pool_staging.is_symlink() and pool_staging.is_dir():
+            try:
+                children = list(pool_staging.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                cname = child.name
+                if SAFE_STATE_ID_RE.fullmatch(cname) and cname not in self._sessions and cname not in still_pending:
+                    self._purge_staging_dir_if_exists(pool_staging, cname)
+        if still_pending != pending:
+            self._state["pendingStagingCleanup"] = still_pending
+            dirty = True
+        return dirty
+
     def _remove_session_artifacts_locked(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
-        if SAFE_STATE_ID_RE.fullmatch(session_id) and self.sandbox.is_pool_ready():
-            pool_staging = self.sandbox.pool_staging_dir("pcbackup")
-            staging_dir = pool_staging / session_id
-            if staging_dir.is_dir() and not staging_dir.is_symlink():
-                for child in staging_dir.iterdir():
-                    child.unlink(missing_ok=True)
-                try:
-                    staging_dir.rmdir()
-                except OSError:
-                    pass
         if SAFE_STATE_ID_RE.fullmatch(session_id):
+            cleaned_on_pool = False
+            if self.sandbox.is_pool_ready():
+                pool_staging = self.sandbox.pool_staging_dir("pcbackup")
+                cleaned_on_pool = self._purge_staging_dir_if_exists(pool_staging, session_id)
+            pending = list(self._state.get("pendingStagingCleanup") or [])
+            if cleaned_on_pool:
+                if session_id in pending:
+                    self._state["pendingStagingCleanup"] = [s for s in pending if s != session_id]
+            else:
+                if session_id not in pending:
+                    pending.append(session_id)
+                    self._state["pendingStagingCleanup"] = pending
             self._session_plan_file(session_id).unlink(missing_ok=True)
             self._session_offsets_file(session_id).unlink(missing_ok=True)
 

@@ -1150,6 +1150,58 @@ class PcBackupBackendTest(unittest.TestCase):
                 backend.plan_incremental_sync(job_id=job_id, files=m_grp_collapse)
             self.assertEqual(ctx_foreign_dirdel.exception.code, "PATH_TYPE_CONFLICT")
 
+    def test_delete_job_while_pool_offline_reclaims_staging_parts_upon_remount(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "offline-del-state"
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            mounted = [True]
+
+            backend = PcBackupBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                require_pool_mount=True,
+                mount_checker=lambda _p: mounted[0],
+            )
+            job = backend.create_job(
+                pc_name="Travel-Laptop",
+                source_path=r"C:\Travel",
+                nas_target_path="/nas/pool0/u10001/data/TravelSync",
+                schedule="manual",
+            )
+            job_id = job["id"]
+            blob = b"partial-staging-chunk-before-unmount-" * 64
+            plan = backend.plan_incremental_sync(
+                job_id=job_id,
+                files=[{"relPath": "video.mp4", "size": len(blob) * 2, "sha256": hashlib.sha256(blob * 2).hexdigest()}],
+            )
+            sid = plan["sessionId"]
+            backend.upload_chunk(job_id=job_id, session_id=sid, rel_path="video.mp4", offset=0, chunk_bytes=blob)
+            staging_session_dir = pool_mount / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup" / sid
+            self.assertEqual(len(list(staging_session_dir.glob("*.part"))), 1)
+
+            # Simulate unmounting data pool, then deleting the job while pool is offline
+            mounted[0] = False
+            del_res = backend.mutate_job(job_id=job_id, action="delete")
+            self.assertTrue(del_res["ok"])
+            self.assertEqual(backend.list_jobs(), [])
+            # While pool is offline, `.part` was not touched yet, but `pendingStagingCleanup` recorded `sid`
+            self.assertTrue(staging_session_dir.exists())
+
+            # Remount data pool and restart backend -> orphaned `.part` staging directory MUST be reclaimed!
+            mounted[0] = True
+            restarted = PcBackupBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                require_pool_mount=True,
+                mount_checker=lambda _p: mounted[0],
+            )
+            self.assertEqual(restarted.list_jobs(), [])
+            self.assertFalse(staging_session_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
