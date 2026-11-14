@@ -17,5 +17,6 @@ __pycache__/
 *.pyc
 .venv/
 node_modules/
+.opencode/
 .DS_Store
 Thumbs.db
