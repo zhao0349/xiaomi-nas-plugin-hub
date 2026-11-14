@@ -269,7 +269,7 @@
     - [`frontend/src/workbenches/WebdavWorkbench.tsx`](../frontend/src/workbenches/WebdavWorkbench.tsx)（`webdav`）
     - [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx)（覆盖 `qbittorrent` 与 `motrix`）及 Motrix 双主题 CSS 变量桥接样式表 [`adapters/motrix/xiaomi-theme.css`](../adapters/motrix/xiaomi-theme.css)
     - [`frontend/src/workbenches/CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx)（覆盖 `115sync` 与 `aliyundrivesync`）
-    - [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 并在 [`frontend/src/App.tsx`](../frontend/src/App.tsx) 中完成挂载闭环（支持从插件卡片打开、顶栏 `[插件工作台]` 入口及 `?workbench=<id>` 直达参数）。
+    - [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 并在 [`frontend/src/App.tsx`](../frontend/src/App.tsx) 中完成挂载闭环（支持从对应插件卡片打开及 `?workbench=<id>` 单插件直达参数；后续在 PR #30 中已移除跨插件切换栏与市场顶栏快捷预览按钮，严格执行单插件独立视图与「返回插件市场」单层导航约定）。
 - **前后端分离与留待后端专项智能体实现的 API 交接清单**：
   - 本次 M5c 严格聚焦前端工作台与状态机闭环；对于需要较大规模新建或改造的后端接口，前端已采用确定性状态契约与优雅降级占位，请后端专项智能体按以下契约对接：
     1. **`115sync` 与 `aliyundrivesync` 后端接口改造**（对照上文“M5 云盘退出登录与重新授权”章节）：
@@ -403,6 +403,8 @@
      - `dockerctl`：全链路参数数组执行（`shell=False`），通过 `docker ps -a --no-trunc` 全量容器 ID / 前缀 / 名称映射统一拦截对 `miot_central` 的停止、删除与自动重启策略关闭/降级（`PROTECTED_CONTAINER`）；使用严格 AST 解析器审计 Compose JSON/缩进 YAML，拦截未转义 `$VAR`/`${...}` 变量插值展开（`COMPOSE_INTERPOLATION_DENIED`）及非字面量能力/安全选项并输出规范化 JSON 至 `compose.yaml`，支持镜像拉取时间（`pulledAtMs`）持久化排序与结构化错误枚举。
      - `webdav`：持久化 HTTPS（5006）与访客只读沙箱开关，独立 `0600` 凭据库零明文回显连接口令并将已保存密码绑定远端 `(scheme, host, port)` 源（修改远端源或用户名且密码留空时返回 `400 CREDENTIALS_REENTRY_REQUIRED`，杜绝旧密码被外带至新站点），阻断回环/云元数据 SSRF，通过环境变量向 `rclone` 传递混淆口令，并内置 `1h`/`6h`/`24h` 后台周期同步调度线程。
      - `qbittorrent` / `motrix`：对接真实本机环回 `MotrixServerRpcDriver`（Motrix v2 HTTP Server RPC `/rpc/command/:channel` 与 `/rpc/query/:channel` + `Authorization: Bearer <operatorToken>`，第一方探活端口隔离在 `18123` 并带引擎端口冲突启动防护）与 `QbittorrentWebApiDriver`（Web API v2，HTTP `.torrent` 任务通过唯一请求标签 `tags=xmhub-<nonce>` 轮询精确绑定 infohash）；下载保存目录锚定 `DataPoolSandbox`，对直链及磁力附属 `xs`/`as`/`ws`/`tr`（含 `udp://`/`ws://`/`wss://`）与 BEP-9 `x.pe` 全面执行公网地址 SSRF 检查；`GET /api/status` 实时对账引擎进度、速率与类别 B 落盘完整性确认（`confirming -> completed`）；`deleteWithFiles=true` 在移除引擎任务前先提取真实文件清单在沙箱内清理，且严格保留创建任务前已存在但未被任务写入的同名文件。
+  5. **第一方插件独立视图与三级单向导航边界收口（[`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx)、[`frontend/src/App.tsx`](../frontend/src/App.tsx)、[`AGENTS.md`](../AGENTS.md)、[`docs/ARCHITECTURE.md`](ARCHITECTURE.md)、[`docs/FRONTEND_STACK.md`](FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](UI_UX_DESIGN.md)）**：
+     - 移除 `M5cWorkbenchHost` 内的跨插件切换选项卡（`hg-m5c-switcher-bar`）及社区插件中心顶栏的快捷工作台入口，重新构建 `hub/web/` 生产静态包并补充 SSR 隔离单测：确保每个第一方插件视图互不包含、互不跳转，除统一的「返回插件市场」上一层按钮外不暴露任何其他插件标签或引用，并将「小米官方插件市场 / 局域网面板 → 本仓库社区插件市场 → 各独立插件」固定写入权威开发约定文档。
 - **运行的验证与结果**：
   - 本地 Windows 11 / Python 3.14 全套后端、安全基线、原生桥接与适配器单元及集成测试：全部通过。
   - GitHub Actions Ubuntu CI 全量门禁（Markdown 相对链接检查、Node 22 前端构建新鲜度校验、`root`/`www-data` 真实进程身份降权 Unix Socket 隔离验证、全套 Python 单元与 8 插件离线目录构建/安装/恢复集成验证）：全部通过。
