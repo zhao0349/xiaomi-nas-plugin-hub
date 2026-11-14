@@ -257,10 +257,10 @@ class PcBackupBackend:
                 "无效的备份调度周期",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        norm_nas_target, _ = self.sandbox.ensure_host_dir(nas_target_path)
+        norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
 
         with self._lock:
-            self._ensure_no_target_conflict_locked(norm_nas_target)
+            self._ensure_no_target_conflict_locked(norm_nas_target, host_target_root)
             job_id = f"pc-job-{secrets.token_hex(6)}"
             job = {
                 "id": job_id,
@@ -297,9 +297,33 @@ class PcBackupBackend:
         b_prefix = "/" if b == "/" else b + "/"
         return a.startswith(b_prefix) or b.startswith(a_prefix)
 
+    @staticmethod
+    def _host_paths_overlap(host_a: Path, host_b: Path) -> bool:
+        ra = Path(os.path.normcase(str(host_a.resolve())))
+        rb = Path(os.path.normcase(str(host_b.resolve())))
+        if ra == rb:
+            return True
+        if host_a.exists() and host_b.exists():
+            try:
+                if os.path.samefile(host_a, host_b):
+                    return True
+            except OSError:
+                pass
+        try:
+            ra.relative_to(rb)
+            return True
+        except ValueError:
+            pass
+        try:
+            rb.relative_to(ra)
+            return True
+        except ValueError:
+            return False
+
     def _ensure_no_target_conflict_locked(
         self,
         norm_nas_target: str,
+        host_target_root: Path,
         *,
         exclude_job_id: str | None = None,
     ) -> None:
@@ -307,7 +331,16 @@ class PcBackupBackend:
             if exclude_job_id is not None and other.get("id") == exclude_job_id:
                 continue
             other_target = str(other.get("nasTargetPath") or "")
-            if other_target and self._paths_overlap(norm_nas_target, other_target):
+            if not other_target:
+                continue
+            overlaps = self._paths_overlap(norm_nas_target, other_target)
+            if not overlaps:
+                try:
+                    _, other_host = self.sandbox.normalize_logical_and_host_path(other_target)
+                    overlaps = self._host_paths_overlap(host_target_root, other_host)
+                except SecurityBoundaryError:
+                    overlaps = False
+            if overlaps:
                 raise SecurityBoundaryError(
                     "TARGET_PATH_CONFLICT",
                     f"NAS 目标目录 {norm_nas_target} 与现有备份任务目录 ({other_target}) 重叠，请指定独立子目录",
@@ -404,7 +437,9 @@ class PcBackupBackend:
                     int(HTTPStatus.CONFLICT),
                 )
             norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
-            self._ensure_no_target_conflict_locked(norm_nas_target, exclude_job_id=job_id)
+            self._ensure_no_target_conflict_locked(
+                norm_nas_target, host_target_root, exclude_job_id=job_id
+            )
             session_id = f"sync-{secrets.token_hex(8)}"
             session_dir = self._session_staging_dir(session_id)
             base_generation = int(job.get("manifestGeneration", 0))
@@ -864,7 +899,9 @@ class PcBackupBackend:
                     int(HTTPStatus.CONFLICT),
                 )
             norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
-            self._ensure_no_target_conflict_locked(norm_nas_target, exclude_job_id=job_id)
+            self._ensure_no_target_conflict_locked(
+                norm_nas_target, host_target_root, exclude_job_id=job_id
+            )
             staging_dir = self._session_staging_dir(session_id)
 
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS as regular files of expected size!

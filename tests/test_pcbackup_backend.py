@@ -723,10 +723,14 @@ class PcBackupBackendTest(unittest.TestCase):
             )
             job_id = job_a["id"]
 
-            # 1. Overlapping target paths (identical, parent, or child) MUST fail with 409 TARGET_PATH_CONFLICT!
+            # 1. Overlapping target paths (identical, parent, data-root ancestor, numeric-owner alias, or child)
+            # MUST fail with 409 TARGET_PATH_CONFLICT via canonical resolved host-path comparison!
             for conflicting_target in (
                 "/nas/pool0/u10001/data/TeamVault/FinanceA",
+                "/nas/pool0/10001/data/TeamVault/FinanceA",
                 "/nas/pool0/u10001/data/TeamVault",
+                "/nas/pool0/u10001/data",
+                "/nas/pool0/10001/data",
                 "/nas/pool0/u10001/data/TeamVault/FinanceA/Sub",
             ):
                 with self.assertRaises(SecurityBoundaryError) as ctx_overlap:
