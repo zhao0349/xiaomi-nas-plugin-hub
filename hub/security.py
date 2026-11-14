@@ -513,6 +513,7 @@ class BoundedRevocationStore:
         self.wall_clock = wall_clock
         self._lock = threading.Lock()
         self._entries: dict[str, int] = {}
+        self._corrupted = False
         self._load()
 
     @staticmethod
@@ -522,23 +523,33 @@ class BoundedRevocationStore:
     def _load(self) -> None:
         if self.backing_file is None:
             return
+        if not self.backing_file.exists() and not self.backing_file.is_symlink():
+            return
         try:
-            raw = read_private_json(self.backing_file, default={})
-            if isinstance(raw, dict):
-                now = int(self.wall_clock())
-                for k, exp in raw.items():
-                    if isinstance(k, str) and isinstance(exp, int) and exp >= now:
-                        self._entries[k] = exp
+            raw = read_private_json(self.backing_file, default=None)
+            if not isinstance(raw, dict):
+                raise ValueError("revocations file must be a JSON object")
+            now = int(self.wall_clock())
+            for k, exp in raw.items():
+                if not isinstance(k, str) or type(exp) is not int:
+                    raise ValueError("invalid revocation entry")
+                if exp >= now:
+                    self._entries[k] = exp
         except Exception:
-            pass
+            self._corrupted = True
 
     def _persist_locked(self) -> None:
         if self.backing_file is None:
             return
         try:
             atomic_write_private_json(self.backing_file, self._entries, mode=0o600)
-        except OSError:
-            pass
+            self._corrupted = False
+        except (OSError, SecurityBoundaryError) as exc:
+            raise SecurityBoundaryError(
+                "REVOCATION_PERSIST_FAILED",
+                "会话吊销状态写入安全存储失败，请检查存储状态后重试退出",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
 
     def _prune_locked(self, now: int) -> None:
         expired = [k for k, exp in self._entries.items() if exp < now]
@@ -562,6 +573,8 @@ class BoundedRevocationStore:
         now = int(self.wall_clock())
         digest = self._digest(token)
         with self._lock:
+            if self._corrupted:
+                return True
             self._prune_locked(now)
             return digest in self._entries
 
@@ -617,12 +630,12 @@ class GraduatedRiskController:
         try:
             if not self.freeze_file.exists() and not self.freeze_file.is_symlink():
                 return False
-            data = read_private_json(self.freeze_file, default={})
-            return isinstance(data, dict) and data.get("suspended") is True
-        except SecurityBoundaryError:
-            return True
+            data = read_private_json(self.freeze_file, default=None)
+            if not isinstance(data, dict) or type(data.get("suspended")) is not bool:
+                return True
+            return data["suspended"] is True
         except Exception:
-            return False
+            return True
 
     def record_authenticated_anomaly(self, source_fingerprint: str) -> None:
         now = self.clock()
@@ -793,9 +806,18 @@ class LanAuthManager:
             loaded = read_private_json(self.auth_file, default=None)
             if not isinstance(loaded, dict):
                 raise ValueError("auth config must be a JSON object")
+            required_keys = {
+                "passwordHashHex",
+                "passwordSaltHex",
+                "totpEnabled",
+                "totpSecretB32",
+                "lastUsedTotpStep",
+            }
+            if not required_keys.issubset(loaded.keys()):
+                raise ValueError("auth config missing required schema fields")
 
-            pw_hash = loaded.get("passwordHashHex")
-            pw_salt = loaded.get("passwordSaltHex")
+            pw_hash = loaded["passwordHashHex"]
+            pw_salt = loaded["passwordSaltHex"]
             if (pw_hash is None) != (pw_salt is None):
                 raise ValueError("incomplete password hash/salt pair")
             if pw_hash is not None:

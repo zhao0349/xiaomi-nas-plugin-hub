@@ -876,20 +876,28 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             sess = self._require_auth(mutate=True)
             if not sess:
                 return
+            self._drain_small_request_body()
             now = int(time.time())
             self._prune_revoked_tokens(now)
             self.hub_server.revoked_tokens.add(str(sess["token"]))
             self._prune_revoked_tokens(now)
-            self.hub_server.revocation_store.revoke(
-                str(sess["token"]),
-                int(sess.get("expires", now + SESSION_TTL_SECONDS)),
-            )
-            self._drain_small_request_body()
             secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
                 f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"
             )
+            try:
+                self.hub_server.revocation_store.revoke(
+                    str(sess["token"]),
+                    int(sess.get("expires", now + SESSION_TTL_SECONDS)),
+                )
+            except SecurityBoundaryError as exc:
+                self._send_json(
+                    exc.status,
+                    {"ok": False, "errorCode": exc.code, "error": exc.message},
+                    {"Set-Cookie": cookie_hdr},
+                )
+                return
             self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie_hdr})
             return
         if req_path in (

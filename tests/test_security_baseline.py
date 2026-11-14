@@ -711,6 +711,47 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertFalse(ok2)
             self.assertEqual(err_code2, "AUTH_CONFIG_CORRUPTED")
 
+            # Existing auth JSON missing both passwordHashHex and passwordSaltHex keys MUST also fail closed
+            # rather than treating missing schema fields as "unconfigured bootstrap password"
+            atomic_write_private_json(
+                auth_file,
+                {"totpEnabled": False, "totpSecretB32": None, "lastUsedTotpStep": None},
+                mode=0o600,
+            )
+            mgr_missing_pw_keys = LanAuthManager(
+                auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock
+            )
+            ok3, _, err_code3 = mgr_missing_pw_keys.authenticate_login("init-bootstrap-secret-2026")
+            self.assertFalse(ok3)
+            self.assertEqual(err_code3, "AUTH_CONFIG_CORRUPTED")
+
+            # Corrupted or schema-incomplete risk-freeze.json fails closed (`is_suspended() == True`)
+            freeze_file = Path(tmp) / "risk-freeze.json"
+            freeze_file.write_bytes(b"{corrupt-freeze")
+            os.chmod(freeze_file, 0o600)
+            ctrl_corrupt = GraduatedRiskController(freeze_file=freeze_file, clock=clock, wall_clock=clock)
+            self.assertTrue(ctrl_corrupt.is_suspended())
+            atomic_write_private_json(freeze_file, {}, mode=0o600)
+            self.assertTrue(ctrl_corrupt.is_suspended())
+
+            # Revocation persistence failure raises 503 REVOCATION_PERSIST_FAILED, and corrupt file fails closed
+            rev_file = Path(tmp) / "revocations.json"
+            rev_store = BoundedRevocationStore(backing_file=rev_file, wall_clock=clock)
+            with unittest.mock.patch(
+                "hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")
+            ):
+                with self.assertRaises(SecurityBoundaryError) as ctx_rev:
+                    rev_store.revoke("tok-persist-fail", 999999)
+                self.assertEqual(ctx_rev.exception.code, "REVOCATION_PERSIST_FAILED")
+                self.assertEqual(ctx_rev.exception.status, 503)
+            # In-memory revocation remains enforced even when disk persist failed
+            self.assertTrue(rev_store.is_revoked("tok-persist-fail"))
+
+            rev_file.write_bytes(b"{broken-revocations")
+            os.chmod(rev_file, 0o600)
+            rev_corrupt = BoundedRevocationStore(backing_file=rev_file, wall_clock=clock)
+            self.assertTrue(rev_corrupt.is_revoked("any-session-token"))
+
 
 if __name__ == "__main__":
     unittest.main()
