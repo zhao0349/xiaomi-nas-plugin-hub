@@ -531,6 +531,7 @@ def _audit_and_rewrite_service_volume(
     vol_entry: Any,
     declared_named_volumes: set[str],
     sandbox: DataPoolSandbox,
+    pending_host_dirs: list[str],
 ) -> str | dict[str, Any]:
     if isinstance(vol_entry, str):
         raw_spec = vol_entry.strip()
@@ -567,13 +568,13 @@ def _audit_and_rewrite_service_volume(
             return f"{src_spec}:{dst_spec}" + (f":{mode_spec}" if mode_spec else "")
 
         try:
-            _, host_resolved = sandbox.normalize_logical_and_host_path(src_spec)
+            norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(src_spec)
         except SecurityBoundaryError as exc:
             raise SecurityBoundaryError(
                 "SYSTEM_MOUNT_DENIED",
                 f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
             ) from exc
-        host_resolved.mkdir(parents=True, exist_ok=True)
+        pending_host_dirs.append(norm_logical)
         return f"{host_resolved.as_posix()}:{dst_spec}" + (f":{mode_spec}" if mode_spec else "")
 
     if isinstance(vol_entry, dict):
@@ -604,13 +605,13 @@ def _audit_and_rewrite_service_volume(
         if v_type not in ("bind", "volume"):
             raise SecurityBoundaryError("SYSTEM_MOUNT_DENIED", f"禁止使用挂载类型 {v_type}")
         try:
-            _, host_resolved = sandbox.normalize_logical_and_host_path(src_raw)
+            norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(src_raw)
         except SecurityBoundaryError as exc:
             raise SecurityBoundaryError(
                 "SYSTEM_MOUNT_DENIED",
                 f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
             ) from exc
-        host_resolved.mkdir(parents=True, exist_ok=True)
+        pending_host_dirs.append(norm_logical)
         out_bind: dict[str, Any] = {
             "type": "bind",
             "source": host_resolved.as_posix(),
@@ -687,6 +688,7 @@ def audit_and_rewrite_compose_yaml(
     effective_stack = stack_name or sanitized_doc.get("name") or "default"
 
     declared_named_volumes: set[str] = set()
+    pending_host_dirs: list[str] = []
     if "volumes" in doc and doc["volumes"] is not None:
         top_vols = doc["volumes"]
         if not isinstance(top_vols, dict):
@@ -739,13 +741,13 @@ def audit_and_rewrite_compose_yaml(
                     if drv_opts:
                         dev_path = str(drv_opts.get("device") or "")
                         try:
-                            _, host_dev = sandbox.normalize_logical_and_host_path(dev_path)
+                            norm_dev, host_dev = sandbox.normalize_logical_and_host_path(dev_path)
                         except SecurityBoundaryError as exc:
                             raise SecurityBoundaryError(
                                 "SYSTEM_MOUNT_DENIED",
                                 "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
                             ) from exc
-                        host_dev.mkdir(parents=True, exist_ok=True)
+                        pending_host_dirs.append(norm_dev)
                         clean_v_cfg["driver_opts"] = {**drv_opts, "device": host_dev.as_posix()}
                 raw_labels = v_cfg.get("labels")
                 if raw_labels is not None:
@@ -919,11 +921,14 @@ def audit_and_rewrite_compose_yaml(
             if not isinstance(raw_vols, list):
                 raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "服务 volumes 必须为列表", int(HTTPStatus.BAD_REQUEST))
             clean_svc["volumes"] = [
-                _audit_and_rewrite_service_volume(v, declared_named_volumes, sandbox)
+                _audit_and_rewrite_service_volume(v, declared_named_volumes, sandbox, pending_host_dirs)
                 for v in raw_vols
             ]
 
         clean_services[svc_name] = clean_svc
+
+    for logical_dir in pending_host_dirs:
+        sandbox.ensure_host_dir(logical_dir)
 
     sanitized_doc["services"] = clean_services
     return json.dumps(sanitized_doc, ensure_ascii=False, indent=2) + "\n"
@@ -958,11 +963,20 @@ class DockerCtlBackend:
         docker_bin: str = "/data/docker/docker",
         cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
         wall_clock: Callable[[], float] = time.time,
+        require_pool_ready: bool = True,
+        require_pool_mount: bool = False,
+        mount_checker: Callable[[Path], bool] = os.path.ismount,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
         self.image_meta_file = self.state_dir / "image-metadata.json"
-        self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
+        self.sandbox = DataPoolSandbox(
+            pool_mount=pool_mount,
+            owner_id=owner_id,
+            require_ready=require_pool_ready,
+            require_mount=require_pool_mount,
+            mount_checker=mount_checker,
+        )
         self.docker_bin = docker_bin
         self.cmd_runner = cmd_runner
         self.wall_clock = wall_clock
@@ -1518,6 +1532,8 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
         pool_mount=args.pool_mount,
         owner_id=args.user_id,
         docker_bin=args.docker_bin,
+        require_pool_ready=True,
+        require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):

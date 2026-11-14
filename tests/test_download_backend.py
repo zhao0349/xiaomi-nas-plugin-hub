@@ -62,6 +62,7 @@ class DownloadBackendTest(unittest.TestCase):
             with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 pool_mount = root / "nas" / "pool0"
+                pool_mount.mkdir(parents=True, exist_ok=True)
                 driver = StubDownloadDriver()
                 backend = DownloadBackend(
                     provider_id=provider_id,
@@ -248,6 +249,7 @@ class DownloadBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
 
             # 1. Unreachable default drivers MUST fail closed (ENGINE_UNAVAILABLE), NEVER fake GIDs!
             unreachable_mx = DownloadBackend(
@@ -769,10 +771,12 @@ class DownloadBackendTest(unittest.TestCase):
                     poll_attempts=4,
                     poll_interval_sec=0.01,
                 )
+                pool_mount = root / "nas" / "pool0"
+                pool_mount.mkdir(parents=True, exist_ok=True)
                 qb_backend = DownloadBackend(
                     provider_id="qbittorrent",
                     state_dir=root / "qb-tag-state",
-                    pool_mount=root / "nas" / "pool0",
+                    pool_mount=pool_mount,
                     driver=drv,
                 )
                 created = qb_backend.create_task(
@@ -967,6 +971,7 @@ class DownloadBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
             driver = StubDownloadDriver()
             backend = DownloadBackend(

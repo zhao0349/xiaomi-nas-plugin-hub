@@ -21,6 +21,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             now_sec = [1_794_000_000.0]
             simulated_err: dict[str, str] = {}
             existing_volumes: dict[str, dict[str, object]] = {}
@@ -319,6 +320,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             rclone_calls: list[tuple[list[str], str, str, str]] = []
             copy_entered = threading.Event()
             copy_release = threading.Event()
@@ -588,6 +590,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             now_sec = [1_795_000_000.0]
             copy_invocations: list[tuple[list[str], str]] = []
             ran_event = threading.Event()
@@ -723,6 +726,120 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 self.assertEqual(rc_stall, 124)
                 self.assertIn("stalled without progress", err_stall)
                 self.assertLess(elapsed, 1.5)
+
+    def test_unmounted_pool_fails_closed_across_webdav_download_cloudsync_and_dockerctl(self) -> None:
+        from hub.services.cloudsync_service import CloudSyncBackend
+        from hub.services.download_service import DownloadBackend, MotrixServerRpcDriver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_pool = root / "missing-pool0"
+
+            # 1. Read-only status queries MUST NOT create `missing_pool` or any subdirectory on disk
+            wd = WebdavBackend(
+                state_dir=root / "wd-state",
+                pool_mount=missing_pool,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                wd_status = wd.get_status()
+                self.assertFalse(wd_status["poolReady"])
+                self.assertEqual(wd_status["nasDirectories"], [])
+                self.assertFalse(missing_pool.exists())
+                conn = wd.upsert_connection(
+                    name="测试远端",
+                    url="https://93.184.216.34/dav",
+                    username="u",
+                    password="p",
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_wd:
+                    wd.create_task(
+                        name="未挂载写入拦截",
+                        direction="download",
+                        connection_id=conn["id"],
+                        nas_path="/nas/pool0/u10001/data/Photos",
+                        remote_path="/Photos",
+                        schedule="manual",
+                    )
+                self.assertEqual(ctx_wd.exception.code, "DATA_POOL_NOT_READY")
+                self.assertEqual(ctx_wd.exception.status, 503)
+                self.assertFalse(missing_pool.exists())
+            finally:
+                wd.close()
+
+            # 2. DownloadBackend status stays read-only; create_task fails closed on unmounted stub
+            unmounted_stub = root / "unmounted-pool0"
+            unmounted_stub.mkdir()
+            dl = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "dl-state",
+                pool_mount=unmounted_stub,
+                owner_id="u10001",
+                driver=MotrixServerRpcDriver(api_url="http://127.0.0.1:1", timeout_sec=0.2),
+                require_pool_mount=True,
+                mount_checker=lambda _p: False,
+            )
+            dl_st = dl.get_status()
+            self.assertFalse(dl_st["poolReady"])
+            self.assertEqual(list(unmounted_stub.iterdir()), [])
+            with self.assertRaises(SecurityBoundaryError) as ctx_dl:
+                dl.create_task(
+                    source_uri="https://93.184.216.34/file.iso",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+            self.assertEqual(ctx_dl.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_dl.exception.status, 503)
+            self.assertEqual(list(unmounted_stub.iterdir()), [])
+
+            # 3. CloudSyncBackend rejects task creation when pool is unmounted without writing to stub
+            cs = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-state",
+                pool_mount=unmounted_stub,
+                owner_id="u10001",
+                start_workers=False,
+                require_pool_mount=True,
+                mount_checker=lambda _p: False,
+            )
+            self.assertFalse(cs.get_status()["poolReady"])
+            with self.assertRaises(SecurityBoundaryError) as ctx_cs:
+                cs.create_task(
+                    name="未挂载云同步",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    cloud_path="/Photos",
+                    schedule="manual",
+                )
+            self.assertEqual(ctx_cs.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_cs.exception.status, 503)
+            self.assertEqual(list(unmounted_stub.iterdir()), [])
+
+            # 4. DockerCtlBackend rejects Compose bind mount creation when pool is unmounted
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=unmounted_stub,
+                owner_id="u10001",
+                cmd_runner=lambda _argv, _t: (0, "", ""),
+                require_pool_mount=True,
+                mount_checker=lambda _p: False,
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_dk:
+                dk.deploy_compose_stack(
+                    stack_name="media-stack",
+                    yaml_text=(
+                        "name: media-stack\n"
+                        "services:\n"
+                        "  app:\n"
+                        "    image: alpine:3.20\n"
+                        "    volumes:\n"
+                        "      - /nas/pool0/u10001/data/app:/data\n"
+                    ),
+                )
+            self.assertEqual(ctx_dk.exception.code, "DATA_POOL_NOT_READY")
+            self.assertEqual(ctx_dk.exception.status, 503)
+            self.assertEqual(list(unmounted_stub.iterdir()), [])
 
 
 if __name__ == "__main__":

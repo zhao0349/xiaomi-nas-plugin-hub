@@ -182,6 +182,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             gw = StubCloudGateway()
             blocked_unlink_target: set[Path] = set()
 
@@ -362,10 +363,12 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gw = StubCloudGateway()
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             backend = CloudSyncBackend(
                 provider_id="115sync",
                 state_dir=root / "http-state",
-                pool_mount=root / "nas" / "pool0",
+                pool_mount=pool_mount,
                 owner_id="u10001",
                 gateway=gw,
             )
@@ -479,6 +482,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             pkce_challenges: dict[str, str] = {}
             folders_by_path: dict[str, str] = {"/": "0", "/CloudBackup/Docs": "cid-docs-1"}
             folder_seq = [100]
@@ -995,6 +999,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             ali_folders: dict[tuple[str, str], str] = {("root", "AliBackup"): "fld-ali-backup", ("fld-ali-backup", "Docs"): "fld-ali-docs"}
             ali_folder_seq = [500]
             ali_uploads: dict[str, dict[str, Any]] = {}
@@ -1414,6 +1419,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             # Exact Round-2 reproducer: HTTP 200 carrying `{"state":false,"code":40100000,"message":"authorization rejected"}`
             # and malformed `{}` missing-field responses MUST NEVER be treated as completed or empty-folder success!
             http_200_mode = ["auth_rejected"]  # "auth_rejected" | "missing_schema"
@@ -1590,6 +1596,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             state_dir = root / "wipe-race-state"
             blob = b"R" * 65536 + b"S" * 34464  # 100,000 B
             blob_sha1 = hashlib.sha1(blob).hexdigest()
@@ -2785,10 +2792,12 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gw = StubCloudGateway()
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             backend = CloudSyncBackend(
                 provider_id="115sync",
                 state_dir=root / "strict-bool-state",
-                pool_mount=root / "nas" / "pool0",
+                pool_mount=pool_mount,
                 owner_id="u10001",
                 gateway=gw,
                 start_workers=False,
@@ -2890,6 +2899,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             chunjie_bytes = (b"C" * 65536) + (b"J" * 65536)
             yuandan_bytes = (b"Y" * 65536) + (b"D" * 65536)
             nested_slash_bytes = b"SLASH-FILE-DATA"
@@ -3295,6 +3305,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             root = Path(tmp)
             state_dir = root / "restart-recover-state"
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             now_sec = [1_795_100_000.0]
             gw1 = StubCloudGateway()
 
@@ -3406,6 +3417,7 @@ class CloudSyncBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
             json_doc_bytes = b'{"code":"draft","message":"notes","state":false,"error":"none"}'
             json_doc_sha1 = hashlib.sha1(json_doc_bytes).hexdigest()
             srv_url = [""]

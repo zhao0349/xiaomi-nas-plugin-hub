@@ -356,11 +356,20 @@ class WebdavBackend:
         auto_start_scheduler: bool = True,
         scheduler_poll_sec: float = 1.0,
         stall_timeout_sec: float = 300.0,
+        require_pool_ready: bool = True,
+        require_pool_mount: bool = False,
+        mount_checker: Callable[[Path], bool] = os.path.ismount,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.state_file = self.state_dir / "webdav-state.json"
         self.secrets_file = self.state_dir / "webdav-secrets.json"
-        self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
+        self.sandbox = DataPoolSandbox(
+            pool_mount=pool_mount,
+            owner_id=owner_id,
+            require_ready=require_pool_ready,
+            require_mount=require_pool_mount,
+            mount_checker=mount_checker,
+        )
         self.rclone_bin = rclone_bin
         self.rclone_runner = rclone_runner
         self.wall_clock = wall_clock
@@ -474,6 +483,7 @@ class WebdavBackend:
         with self._lock:
             return {
                 "ok": True,
+                "poolReady": self.sandbox.is_pool_ready(),
                 "settings": {
                     "httpsEnabled": bool(self._state["httpsEnabled"]),
                     "httpsPort": 5006,
@@ -680,8 +690,7 @@ class WebdavBackend:
         if schedule not in SCHEDULE_LABELS:
             raise SecurityBoundaryError("INVALID_SCHEDULE", "调度周期无效", int(HTTPStatus.BAD_REQUEST))
 
-        norm_nas_path, host_nas_dir = self.sandbox.normalize_logical_and_host_path(nas_path)
-        host_nas_dir.mkdir(parents=True, exist_ok=True)
+        norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
         norm_remote_path = normalize_remote_dav_path(remote_path)
 
         with self._lock:
@@ -748,16 +757,20 @@ class WebdavBackend:
             return None
         try:
             dav_url = validate_remote_webdav_url(conn["url"], resolve_dns=True)
-            _, host_nas_dir = self.sandbox.normalize_logical_and_host_path(task["nasPath"])
-            host_nas_dir.mkdir(parents=True, exist_ok=True)
-        except SecurityBoundaryError:
+            _, host_nas_dir = self.sandbox.ensure_host_dir(task["nasPath"])
+        except SecurityBoundaryError as exc:
             if scheduled:
                 interval = SCHEDULE_INTERVAL_SEC.get(str(task.get("schedule") or ""))
                 if interval:
                     task["nextRunAt"] = int(self.wall_clock()) + interval
-                task["status"] = "failed"
-                task["serverConfirmedCompleted"] = False
-                task["lastRunText"] = "同步预检未通过 · 请检查路径或远端连接配置"
+                if exc.code == "DATA_POOL_NOT_READY":
+                    task["status"] = "queued"
+                    task["serverConfirmedCompleted"] = False
+                    task["lastRunText"] = exc.message
+                else:
+                    task["status"] = "failed"
+                    task["serverConfirmedCompleted"] = False
+                    task["lastRunText"] = "同步预检未通过 · 请检查路径或远端连接配置"
                 self._persist_locked()
             if raise_on_error:
                 raise
@@ -1160,6 +1173,8 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
         pool_mount=args.pool_mount,
         owner_id=args.user_id,
         rclone_bin=args.rclone_bin,
+        require_pool_ready=True,
+        require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):

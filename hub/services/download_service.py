@@ -1040,13 +1040,22 @@ class DownloadBackend:
         owner_id: str = "u10001",
         driver: DownloadEngineDriver | None = None,
         wall_clock: Callable[[], float] = time.time,
+        require_pool_ready: bool = True,
+        require_pool_mount: bool = False,
+        mount_checker: Callable[[Path], bool] = os.path.ismount,
     ) -> None:
         if provider_id not in VALID_DOWNLOAD_PROVIDERS:
             raise ValueError(f"Unsupported download provider: {provider_id!r}")
         self.provider_id = provider_id
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.state_file = self.state_dir / f"{provider_id}-state.json"
-        self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
+        self.sandbox = DataPoolSandbox(
+            pool_mount=pool_mount,
+            owner_id=owner_id,
+            require_ready=require_pool_ready,
+            require_mount=require_pool_mount,
+            mount_checker=mount_checker,
+        )
         self.driver: DownloadEngineDriver = driver or build_default_download_driver(provider_id)
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
@@ -1256,6 +1265,7 @@ class DownloadBackend:
             return {
                 "ok": True,
                 "providerId": self.provider_id,
+                "poolReady": self.sandbox.is_pool_ready(),
                 "speedLimits": {
                     "downloadLimitMib": int(self._state["downloadLimitMib"]),
                     "uploadLimitMib": int(self._state["uploadLimitMib"]),
@@ -1303,8 +1313,7 @@ class DownloadBackend:
 
     def create_task(self, *, source_uri: str, save_path: str) -> dict[str, Any]:
         valid_uri = validate_download_source_uri(source_uri, resolve_dns=True)
-        norm_save_path, host_save_dir = self.sandbox.normalize_logical_and_host_path(save_path)
-        host_save_dir.mkdir(parents=True, exist_ok=True)
+        norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(save_path)
 
         with self._lock:
             idx = len(self._state["tasks"]) + 1
@@ -1759,6 +1768,8 @@ def run_download_cli(
         pool_mount=args.pool_mount,
         owner_id=args.user_id,
         driver=driver,
+        require_pool_ready=True,
+        require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):

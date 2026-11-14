@@ -344,6 +344,7 @@ class DataPoolSandbox:
                 curr.mkdir(exist_ok=True)
 
     def ensure_host_dir(self, raw_path: str) -> tuple[str, Path]:
+        self.normalize_logical_and_host_path(raw_path)
         self.ensure_pool_ready()
         logical, resolved = self.normalize_logical_and_host_path(raw_path)
         self._mkdir_segments_below_pool(resolved)

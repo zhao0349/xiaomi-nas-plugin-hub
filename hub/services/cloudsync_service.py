@@ -3109,13 +3109,22 @@ class CloudSyncBackend:
         start_workers: bool = True,
         scheduler_poll_sec: float = 1.0,
         worker_quiesce_timeout_sec: float = 5.0,
+        require_pool_ready: bool = True,
+        require_pool_mount: bool = False,
+        mount_checker: Callable[[Path], bool] = os.path.ismount,
     ) -> None:
         if provider_id not in VALID_PROVIDERS:
             raise ValueError(f"Unsupported cloud sync provider: {provider_id!r}")
         self.provider_id = provider_id
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.state_file = self.state_dir / "cloudsync-state.json"
-        self.sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id=owner_id)
+        self.sandbox = DataPoolSandbox(
+            pool_mount=pool_mount,
+            owner_id=owner_id,
+            require_ready=require_pool_ready,
+            require_mount=require_pool_mount,
+            mount_checker=mount_checker,
+        )
         self.gateway: CloudProviderGateway = gateway or RealHttpCloudProviderGateway()
         self.wall_clock = wall_clock
         self._artifact_remover = artifact_remover or (lambda p: p.unlink(missing_ok=True))
@@ -3350,6 +3359,7 @@ class CloudSyncBackend:
             return {
                 "ok": True,
                 "providerId": self.provider_id,
+                "poolReady": self.sandbox.is_pool_ready(),
                 "phase": phase,
                 "savedAppId": saved_app_id,
                 "qrCodeToken": qr_token,
@@ -3786,8 +3796,7 @@ class CloudSyncBackend:
                 "调度周期不在允许列表中",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        norm_nas_path, host_nas_dir = self.sandbox.normalize_logical_and_host_path(nas_path)
-        host_nas_dir.mkdir(parents=True, exist_ok=True)
+        norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
         norm_cloud_path = normalize_cloud_remote_path(cloud_path)
 
         with self._lock:
@@ -3858,8 +3867,7 @@ class CloudSyncBackend:
 
             acct_slug = self._account_storage_slug(active_id)
             if in_nas_dir:
-                _, host_nas = self.sandbox.normalize_logical_and_host_path(task["nasPath"])
-                host_nas.mkdir(parents=True, exist_ok=True)
+                _, host_nas = self.sandbox.ensure_host_dir(task["nasPath"])
                 part_path = host_nas / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_name}.{name_digest}.part"
             else:
                 partials_dir = ensure_private_dir(self._account_work_dir(active_id) / "partials", mode=0o700)
@@ -4129,7 +4137,31 @@ class CloudSyncBackend:
             cloud_path = str(task["cloudPath"])
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
 
-        _, host_nas_dir = self.sandbox.normalize_logical_and_host_path(nas_path)
+        try:
+            _, host_nas_dir = self.sandbox.ensure_host_dir(nas_path)
+        except SecurityBoundaryError as exc:
+            with self._lock:
+                if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                    return
+                cur_acct = self._state["accounts"][account_id]
+                cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
+                cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
+                cur_pct = int(cur_task.get("percent", 0))
+                cur_task["status"] = "paused"
+                cur_task["lastRunText"] = f"同步中断已保存断点：{exc.message}"
+                cur_acct.setdefault("checkpoints", {})[task_id] = {
+                    "offsetBytes": cur_offset,
+                    "percent": cur_pct,
+                    "savedAt": int(self.wall_clock()),
+                }
+                ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
+                _write_bounded_private_json(
+                    ckpt_file,
+                    cur_acct["checkpoints"],
+                    max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+                )
+                self._persist_locked()
+            return
         acct_slug = self._account_storage_slug(account_id)
         backend_ref = self
 
@@ -4188,7 +4220,8 @@ class CloudSyncBackend:
                     if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                         pfh = None
                     else:
-                        save_root.mkdir(parents=True, exist_ok=True)
+                        backend_ref.sandbox.ensure_pool_ready()
+                        backend_ref.sandbox._mkdir_segments_below_pool(save_root)
                         _prepare_safe_dest_path(save_root, rel_posix, create_dirs=True)
                         if part_path.is_symlink():
                             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
@@ -4948,6 +4981,8 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
         owner_id=args.user_id,
+        require_pool_ready=True,
+        require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
