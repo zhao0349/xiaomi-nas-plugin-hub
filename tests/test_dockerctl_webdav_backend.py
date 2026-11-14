@@ -6,6 +6,7 @@ import json
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -323,6 +324,14 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 # 1. SSRF guard blocks loopback, cloud metadata 169.254.169.254, and file:// scheme
                 for bad_url in (
                     "http://127.0.0.1:8080/dav",
+                    "http://[::ffff:127.0.0.1]:18080/dav",
+                    "http://[::ffff:169.254.169.254]/latest/meta-data",
+                    "http://[2002:7f00:0001::1]/dav",
+                    "http://[fe80::1%25eth0]/dav",
+                    "http://127.1/dav",
+                    "http://2130706433/dav",
+                    "http://0177.0.0.1/dav",
+                    "http://0x7f000001/dav",
                     "http://169.254.169.254/latest/meta-data",
                     "file:///etc/passwd",
                     "https://user:pass@dav.example.com/files",
@@ -337,6 +346,21 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                         urllib.request.urlopen(bad_conn_req, timeout=5)
                     self.assertIn(ctx_ssrf.exception.code, (400, 403))
                     ctx_ssrf.exception.close()
+
+                # DNS AAAA resolving to ::ffff:127.0.0.1 is ALSO blocked on resolve_dns=True!
+                from hub.services.webdav_service import validate_remote_webdav_url
+                import socket as _sock
+                with unittest.mock.patch(
+                    "hub.services.webdav_service.socket.getaddrinfo",
+                    return_value=[(_sock.AF_INET6, _sock.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))],
+                ):
+                    with self.assertRaises(SecurityBoundaryError):
+                        validate_remote_webdav_url("https://rebind.attacker.example/dav", resolve_dns=True)
+                # Legitimate LAN private IPv4 WebDAV server remains permitted
+                self.assertEqual(
+                    validate_remote_webdav_url("http://192.168.31.200:5005/dav"),
+                    "http://192.168.31.200:5005/dav",
+                )
 
                 # 2. Valid connection stores password in 0600 file and NEVER echoes password in status/list!
                 conn_req = urllib.request.Request(

@@ -69,23 +69,47 @@ def _assert_public_host(
             "下载链接不允许内嵌敏感账号口令",
             int(HTTPStatus.BAD_REQUEST),
         )
-    host = parsed.hostname.lower()
+    host = parsed.hostname.lower().rstrip(".")
+    if not host or "%" in parsed.hostname:
+        raise SecurityBoundaryError(
+            "SSRF_INTERNAL_ADDRESS_DENIED",
+            "安全基线禁止使用包含网卡作用域标识或空主机名的下载链接",
+        )
     if host in ("localhost", "localhost.localdomain", "ip6-localhost") or host.endswith(".local") or host.endswith(".lan"):
         raise SecurityBoundaryError(
             "SSRF_INTERNAL_HOST_DENIED",
             "安全基线禁止添加指向本机回环或局域网内部管理域名的下载链接",
         )
 
-    def _check_ip(ip_str: str) -> None:
-        ip_obj = ipaddress.ip_address(ip_str)
-        if (
+    def _unwrap_ip(
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            if ip_obj.ipv4_mapped is not None:
+                return ip_obj.ipv4_mapped
+            if ip_obj.sixtofour is not None:
+                return ip_obj.sixtofour
+            if ip_obj.teredo is not None:
+                return ip_obj.teredo[1]
+            if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000:
+                return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+        return ip_obj
+
+    def _is_forbidden_dl_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        return bool(
             ip_obj.is_loopback
             or ip_obj.is_private
             or ip_obj.is_link_local
             or ip_obj.is_unspecified
             or ip_obj.is_multicast
             or ip_obj.is_reserved
-        ):
+        )
+
+    def _check_ip(ip_str: str) -> None:
+        clean_ip = ip_str.split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(clean_ip)
+        inner_ip = _unwrap_ip(ip_obj)
+        if _is_forbidden_dl_ip(ip_obj) or _is_forbidden_dl_ip(inner_ip):
             raise SecurityBoundaryError(
                 "SSRF_INTERNAL_ADDRESS_DENIED",
                 "安全基线禁止下载引擎访问回环、内网私有网段或云元数据地址",
@@ -94,6 +118,21 @@ def _assert_public_host(
     try:
         _check_ip(host)
     except ValueError:
+        labels = [lbl for lbl in host.split(".") if lbl]
+        if labels and all(re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", lbl) for lbl in labels):
+            raise SecurityBoundaryError(
+                "SSRF_INTERNAL_ADDRESS_DENIED",
+                "安全基线禁止使用简写、十进制整数、八进制或十六进制非标准 IPv4 地址",
+            )
+        try:
+            packed = socket.inet_aton(host)
+            _check_ip(str(ipaddress.IPv4Address(packed)))
+            raise SecurityBoundaryError(
+                "SSRF_INTERNAL_ADDRESS_DENIED",
+                "安全基线禁止使用非标准编码的 IPv4 字面量地址",
+            )
+        except OSError:
+            pass
         if resolve_dns:
             default_port = {"https": 443, "wss": 443, "udp": 6969}.get(scheme, 80)
             try:
