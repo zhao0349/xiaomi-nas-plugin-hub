@@ -857,6 +857,66 @@ class DownloadBackendTest(unittest.TestCase):
             # And unrelated pre-existing file STILL remains untouched!
             self.assertTrue(existing_file.is_file())
 
+    def test_get_status_reconciles_live_engine_progress_speed_and_type_b_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            media_host = pool_mount / "u10001" / "MiShare" / "MediaLibrary"
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "live-status-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            created = backend.create_task(
+                source_uri="https://mirrors.example.com/LiveImage.iso",
+                save_path="/MiShare/MediaLibrary",
+            )
+            tid = created["id"]
+            target_file = media_host / "LiveImage.iso"
+
+            # 1. Engine at 50% (50 / 100 B, 2 MiB/s) -> get_status() reflects live progress & speed!
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": False,
+                "status": "downloading",
+                "totalBytes": 100,
+                "downloadedBytes": 50,
+                "downloadSpeed": 2 * 1024 * 1024,
+                "uploadSpeed": 256 * 1024,
+                "files": [{"path": str(target_file), "size": 100, "completedBytes": 50}],
+            }
+            st_mid = backend.get_status()["tasks"][0]
+            self.assertEqual(st_mid["id"], tid)
+            self.assertEqual(st_mid["percent"], 50)
+            self.assertEqual(st_mid["status"], "transferring")
+            self.assertEqual(st_mid["downloadSpeedText"], "2.0 MiB/s")
+            self.assertFalse(st_mid["serverConfirmedCompleted"])
+
+            # 2. Engine reports 100% completed BEFORE file is flushed on disk -> enters `confirming`!
+            driver.completion_by_gid["gid-1"] = {
+                "engineCompleted": True,
+                "status": "completed",
+                "totalBytes": 10,
+                "downloadedBytes": 10,
+                "downloadSpeed": 0,
+                "uploadSpeed": 0,
+                "files": [{"path": str(target_file), "size": 10, "completedBytes": 10}],
+            }
+            st_confirming = backend.get_status()["tasks"][0]
+            self.assertEqual(st_confirming["percent"], 100)
+            self.assertEqual(st_confirming["status"], "confirming")
+            self.assertFalse(st_confirming["serverConfirmedCompleted"])
+
+            # 3. Once verified payload is on disk -> get_status() transitions to `completed` automatically!
+            target_file.write_bytes(b"0123456789")
+            st_done = backend.get_status(task_filter="completed")["tasks"]
+            self.assertEqual(len(st_done), 1)
+            self.assertEqual(st_done[0]["percent"], 100)
+            self.assertEqual(st_done[0]["status"], "completed")
+            self.assertTrue(st_done[0]["serverConfirmedCompleted"])
+
 
 if __name__ == "__main__":
     unittest.main()

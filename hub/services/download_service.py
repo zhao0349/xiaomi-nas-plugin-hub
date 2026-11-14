@@ -739,6 +739,25 @@ def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
     raise ValueError(f"Unsupported download provider: {provider_id!r}")
 
 
+def _format_bytes_compact(num_bytes: int) -> str:
+    n = max(0, int(num_bytes))
+    if n < 1024:
+        return f"{n} B"
+    units = ("KiB", "MiB", "GiB", "TiB")
+    val = float(n)
+    for u in units:
+        val /= 1024.0
+        if val < 1024.0 or u == units[-1]:
+            return f"{val:.1f} {u}"
+    return f"{n} B"
+
+
+def _format_speed_compact(bps: int) -> str:
+    if int(bps) <= 0:
+        return "0 B/s"
+    return f"{_format_bytes_compact(int(bps))}/s"
+
+
 def _snapshot_preexisting_target(target_path: Path) -> dict[str, int] | None:
     try:
         lst = os.lstat(target_path)
@@ -924,11 +943,146 @@ class DownloadBackend:
             "peersText": task.get("peersText", "等待节点响应"),
         }
 
+    def _verify_and_finalize_task_locked(self, task: dict[str, Any], engine_state: dict[str, Any]) -> None:
+        _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
+        if not isinstance(engine_state, dict) or not bool(engine_state.get("engineCompleted")):
+            raise SecurityBoundaryError(
+                "ENGINE_NOT_COMPLETED",
+                "下载引擎尚未完成全部数据分片接收，拒绝标记为已完成",
+                int(HTTPStatus.CONFLICT),
+            )
+        engine_total = int(engine_state.get("totalBytes") or 0)
+        if engine_total <= 0:
+            raise SecurityBoundaryError(
+                "ENGINE_MANIFEST_INVALID",
+                "下载引擎未报告有效的已完成总字节数",
+                int(HTTPStatus.CONFLICT),
+            )
+        verified_total, verified_rel_paths = _verify_engine_manifest_on_disk(
+            host_save_dir,
+            list(engine_state.get("files") or []),
+        )
+        if verified_total != engine_total:
+            raise SecurityBoundaryError(
+                "PAYLOAD_SIZE_MISMATCH",
+                f"落盘清单总大小 ({verified_total} B) 与引擎报告总大小 ({engine_total} B) 不一致",
+                int(HTTPStatus.CONFLICT),
+            )
+        expected_sz = int(task.get("expectedBytes") or 0)
+        if expected_sz > 0 and verified_total != expected_sz:
+            raise SecurityBoundaryError(
+                "PAYLOAD_SIZE_MISMATCH",
+                f"落盘文件大小 ({verified_total} B) 与预期 ({expected_sz} B) 不一致",
+                int(HTTPStatus.CONFLICT),
+            )
+
+        preexisting = task.get("preexistingTarget")
+        if (
+            isinstance(preexisting, dict)
+            and len(verified_rel_paths) == 1
+            and verified_rel_paths[0] == task["name"]
+        ):
+            lst_main = os.lstat(host_save_dir.resolve() / task["name"])
+            if (
+                int(lst_main.st_size) == int(preexisting.get("size", -1))
+                and int(lst_main.st_mtime_ns) == int(preexisting.get("mtimeNs", -1))
+                and int(lst_main.st_ino) == int(preexisting.get("ino", -1))
+            ):
+                raise SecurityBoundaryError(
+                    "PREEXISTING_FILE_UNMODIFIED",
+                    "目标路径仅存在创建任务前的同名旧文件且未被引擎更新，拒绝误判为已完成",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+        task["sizeText"] = _format_bytes_compact(verified_total)
+        task["expectedBytes"] = verified_total
+        task["verifiedFiles"] = verified_rel_paths
+        task["percent"] = 100
+        task["serverConfirmedCompleted"] = True
+        task["status"] = "completed"
+        task["category"] = "completed"
+        task["downloadSpeedText"] = "0 B/s"
+        task["uploadSpeedText"] = _format_speed_compact(int(engine_state.get("uploadSpeed") or 0))
+        task["etaText"] = "已完成落盘完整性校验"
+        task["peersText"] = "已完成 · 落盘校验一致"
+
+    def _reconcile_live_tasks_locked(self) -> None:
+        dirty = False
+        for task in self._state["tasks"]:
+            if task.get("serverConfirmedCompleted"):
+                continue
+            gid = str(task.get("engineGid") or "")
+            if not gid:
+                continue
+            try:
+                engine_state = self.driver.query_task_completion(gid)
+            except Exception:
+                continue
+            if not isinstance(engine_state, dict):
+                continue
+
+            total_bytes = int(engine_state.get("totalBytes") or 0)
+            dl_speed = int(engine_state.get("downloadSpeed") or 0)
+            ul_speed = int(engine_state.get("uploadSpeed") or 0)
+            engine_done = bool(engine_state.get("engineCompleted"))
+
+            if total_bytes > 0:
+                task["sizeText"] = _format_bytes_compact(total_bytes)
+
+            if engine_done:
+                try:
+                    self._verify_and_finalize_task_locked(task, engine_state)
+                    dirty = True
+                    continue
+                except SecurityBoundaryError:
+                    # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
+                    task["percent"] = 100
+                    task["serverConfirmedCompleted"] = False
+                    task["status"] = "confirming"
+                    task["category"] = "downloading"
+                    task["downloadSpeedText"] = "0 B/s"
+                    task["uploadSpeedText"] = _format_speed_compact(ul_speed)
+                    task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
+                    dirty = True
+                    continue
+
+            if "downloadedBytes" in engine_state and total_bytes > 0:
+                dl_bytes = max(0, min(total_bytes, int(engine_state.get("downloadedBytes") or 0)))
+                pct = min(99, (dl_bytes * 100) // total_bytes)
+            elif "progress" in engine_state:
+                pct = min(99, max(0, int(round(float(engine_state.get("progress") or 0.0) * 100))))
+                dl_bytes = int(round((pct / 100.0) * total_bytes)) if total_bytes > 0 else 0
+            else:
+                continue
+
+            task["percent"] = pct
+            task["downloadSpeedText"] = _format_speed_compact(dl_speed)
+            task["uploadSpeedText"] = _format_speed_compact(ul_speed)
+            eng_status = str(engine_state.get("status") or "").lower()
+            if task.get("status") == "paused" or any(k in eng_status for k in ("paused", "stopped")):
+                task["status"] = "paused"
+                task["category"] = "stopped"
+                task["downloadSpeedText"] = "0 B/s"
+                task["etaText"] = "已暂停"
+            else:
+                task["status"] = "transferring"
+                task["category"] = "downloading"
+                if dl_speed > 0 and total_bytes > dl_bytes:
+                    rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
+                    task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
+                else:
+                    task["etaText"] = f"下载进行中 ({pct}%)"
+            dirty = True
+
+        if dirty:
+            self._persist_locked()
+
     def get_status(self, task_filter: str = "all") -> dict[str, Any]:
         if task_filter not in VALID_FILTERS:
             raise SecurityBoundaryError("INVALID_FILTER", "无效的任务状态过滤条件", int(HTTPStatus.BAD_REQUEST))
         self.sandbox.ensure_default_directories()
         with self._lock:
+            self._reconcile_live_tasks_locked()
             all_views = [self._public_task_view(t) for t in self._state["tasks"]]
             filtered = (
                 all_views
@@ -1096,67 +1250,8 @@ class DownloadBackend:
                 return {"ok": True, "task": self._public_task_view(task)}
 
             if action == "verify_complete":
-                _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
                 engine_state = self.driver.query_task_completion(gid)
-                if not isinstance(engine_state, dict) or not bool(engine_state.get("engineCompleted")):
-                    raise SecurityBoundaryError(
-                        "ENGINE_NOT_COMPLETED",
-                        "下载引擎尚未完成全部数据分片接收，拒绝标记为已完成",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                engine_total = int(engine_state.get("totalBytes") or 0)
-                if engine_total <= 0:
-                    raise SecurityBoundaryError(
-                        "ENGINE_MANIFEST_INVALID",
-                        "下载引擎未报告有效的已完成总字节数",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                verified_total, verified_rel_paths = _verify_engine_manifest_on_disk(
-                    host_save_dir,
-                    list(engine_state.get("files") or []),
-                )
-                if verified_total != engine_total:
-                    raise SecurityBoundaryError(
-                        "PAYLOAD_SIZE_MISMATCH",
-                        f"落盘清单总大小 ({verified_total} B) 与引擎报告总大小 ({engine_total} B) 不一致",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                expected_sz = int(task.get("expectedBytes") or 0)
-                if expected_sz > 0 and verified_total != expected_sz:
-                    raise SecurityBoundaryError(
-                        "PAYLOAD_SIZE_MISMATCH",
-                        f"落盘文件大小 ({verified_total} B) 与预期 ({expected_sz} B) 不一致",
-                        int(HTTPStatus.CONFLICT),
-                    )
-
-                preexisting = task.get("preexistingTarget")
-                if (
-                    isinstance(preexisting, dict)
-                    and len(verified_rel_paths) == 1
-                    and verified_rel_paths[0] == task["name"]
-                ):
-                    lst_main = os.lstat(host_save_dir.resolve() / task["name"])
-                    if (
-                        int(lst_main.st_size) == int(preexisting.get("size", -1))
-                        and int(lst_main.st_mtime_ns) == int(preexisting.get("mtimeNs", -1))
-                        and int(lst_main.st_ino) == int(preexisting.get("ino", -1))
-                    ):
-                        raise SecurityBoundaryError(
-                            "PREEXISTING_FILE_UNMODIFIED",
-                            "目标路径仅存在创建任务前的同名旧文件且未被引擎更新，拒绝误判为已完成",
-                            int(HTTPStatus.CONFLICT),
-                        )
-
-                task["expectedBytes"] = verified_total
-                task["verifiedFiles"] = verified_rel_paths
-                task["percent"] = 100
-                task["serverConfirmedCompleted"] = True
-                task["status"] = "completed"
-                task["category"] = "completed"
-                task["downloadSpeedText"] = "0 B/s"
-                task["uploadSpeedText"] = "0 B/s"
-                task["etaText"] = "已完成落盘完整性校验"
-                task["peersText"] = "已完成 · 落盘校验一致"
+                self._verify_and_finalize_task_locked(task, engine_state)
                 self._persist_locked()
                 return {"ok": True, "task": self._public_task_view(task)}
 
