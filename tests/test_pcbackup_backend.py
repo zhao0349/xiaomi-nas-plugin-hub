@@ -913,6 +913,60 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue(cm4["job"]["serverConfirmedCompleted"])
             self.assertEqual((target_dir / "node" / "roundtrip.txt").read_bytes(), rt_bytes)
 
+    def test_foreign_nas_directory_rejected_on_initial_or_untracked_file_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            target_dir = pool_mount / "u10001" / "data" / "SharedTarget"
+            foreign_note = target_dir / "project" / "user-notes"
+            foreign_note.parent.mkdir(parents=True)
+            foreign_note.write_bytes(b"independent-nas-notes")
+
+            backend = PcBackupBackend(
+                state_dir=root / "foreign-dir-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="Laptop-A",
+                source_path=r"C:\LaptopA",
+                nas_target_path="/nas/pool0/u10001/data/SharedTarget",
+                schedule="manual",
+            )
+            job_id = job["id"]
+
+            proj_bytes = b"pc-regular-file-named-project"
+            proj_sha = hashlib.sha256(proj_bytes).hexdigest()
+            m_proj = [{"relPath": "project", "size": len(proj_bytes), "sha256": proj_sha}]
+
+            # 1. Pre-existing foreign directory `project/user-notes` rejected at `plan` with 409 PATH_TYPE_CONFLICT
+            with self.assertRaises(SecurityBoundaryError) as ctx_plan:
+                backend.plan_incremental_sync(job_id=job_id, files=m_proj)
+            self.assertEqual(ctx_plan.exception.code, "PATH_TYPE_CONFLICT")
+            self.assertEqual(ctx_plan.exception.status, 409)
+            self.assertEqual(foreign_note.read_bytes(), b"independent-nas-notes")
+            self.assertFalse((target_dir / "project.dir.del").exists())
+
+            # 2. Foreign directory created on NAS AFTER `plan` and BEFORE `commit` is ALSO rejected at `commit`!
+            m_other = [{"relPath": "archive", "size": len(proj_bytes), "sha256": proj_sha}]
+            p_race = backend.plan_incremental_sync(job_id=job_id, files=m_other)
+            backend.upload_chunk(
+                job_id=job_id,
+                session_id=p_race["sessionId"],
+                rel_path="archive",
+                offset=0,
+                chunk_bytes=proj_bytes,
+            )
+            race_note = target_dir / "archive" / "user-notes"
+            race_note.parent.mkdir(parents=True)
+            race_note.write_bytes(b"created-during-upload")
+            with self.assertRaises(SecurityBoundaryError) as ctx_commit:
+                backend.commit_incremental_sync(job_id=job_id, session_id=p_race["sessionId"])
+            self.assertEqual(ctx_commit.exception.code, "PATH_TYPE_CONFLICT")
+            self.assertEqual(ctx_commit.exception.status, 409)
+            self.assertEqual(race_note.read_bytes(), b"created-during-upload")
+            self.assertFalse((target_dir / "archive.dir.del").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

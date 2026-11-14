@@ -454,18 +454,8 @@ class PcBackupBackend:
             self._ensure_no_target_conflict_locked(
                 norm_nas_target, host_target_root, exclude_job_id=job_id
             )
-            session_id = f"sync-{secrets.token_hex(8)}"
-            session_dir = self._session_staging_dir(session_id)
             base_generation = int(job.get("manifestGeneration", 0))
             committed: dict[str, dict[str, Any]] = dict(self._manifests.get(job_id) or {})
-
-            # Invalidate and reclaim staging artifacts for any prior uncommitted session on this job
-            superseded_ids = list(job.get("supersededSessionIds") or [])
-            for stale_sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
-                self._remove_session_artifacts_locked(stale_sid)
-                if stale_sid not in superseded_ids:
-                    superseded_ids.append(stale_sid)
-            job["supersededSessionIds"] = superseded_ids[-16:]
 
             added_paths: list[str] = []
             modified_paths: list[str] = []
@@ -485,7 +475,25 @@ class PcBackupBackend:
 
             deleted_paths = sorted(rel for rel in committed if rel not in normalized_manifest)
             upload_paths = added_paths + modified_paths
+            self._ensure_no_foreign_path_type_conflict(
+                host_target_root,
+                upload_paths=upload_paths,
+                deleted_set=set(deleted_paths),
+                committed_manifest=committed,
+                owned_tombstone_rels=set((self._tombstones.get(job_id) or {}).values()),
+            )
             total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
+
+            session_id = f"sync-{secrets.token_hex(8)}"
+            session_dir = self._session_staging_dir(session_id)
+
+            # Invalidate and reclaim staging artifacts for any prior uncommitted session on this job
+            superseded_ids = list(job.get("supersededSessionIds") or [])
+            for stale_sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
+                self._remove_session_artifacts_locked(stale_sid)
+                if stale_sid not in superseded_ids:
+                    superseded_ids.append(stale_sid)
+            job["supersededSessionIds"] = superseded_ids[-16:]
 
             initial_offsets = {p: 0 for p in upload_paths}
             plan_doc = {
@@ -699,12 +707,101 @@ class PcBackupBackend:
         return None
 
     @classmethod
+    def _ensure_no_foreign_path_type_conflict(
+        cls,
+        root_dir: Path,
+        *,
+        upload_paths: list[str],
+        deleted_set: set[str],
+        committed_manifest: dict[str, dict[str, Any]],
+        owned_tombstone_rels: set[str],
+    ) -> None:
+        host_root_resolved = root_dir.resolve()
+        tracked_dirs: set[str] = set()
+        for prev_rel in committed_manifest:
+            prev_parts = PurePosixPath(prev_rel).parts
+            for depth in range(1, len(prev_parts)):
+                tracked_dirs.add("/".join(prev_parts[:depth]))
+
+        for rel in upload_paths:
+            parts = PurePosixPath(rel).parts
+            curr = root_dir
+            ancestor_will_be_archived = False
+            for idx, seg in enumerate(parts[:-1]):
+                anc_rel = "/".join(parts[: idx + 1])
+                curr = curr / seg
+                try:
+                    lst = os.lstat(curr)
+                except OSError:
+                    ancestor_will_be_archived = True
+                    break
+                if stat.S_ISLNK(lst.st_mode):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+                if not stat.S_ISDIR(lst.st_mode):
+                    if anc_rel not in deleted_set:
+                        raise SecurityBoundaryError(
+                            "PATH_TYPE_CONFLICT",
+                            f"备份目标父路径 {anc_rel} 已被非本任务同名文件占用，拒绝覆盖",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    ancestor_will_be_archived = True
+                    break
+            if ancestor_will_be_archived:
+                continue
+
+            leaf = curr / parts[-1]
+            try:
+                leaf_st = os.lstat(leaf)
+            except OSError:
+                continue
+            if stat.S_ISLNK(leaf_st.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+            if stat.S_ISDIR(leaf_st.st_mode):
+                if rel not in tracked_dirs:
+                    raise SecurityBoundaryError(
+                        "PATH_TYPE_CONFLICT",
+                        f"备份目标路径 {rel} 已被非本任务既有目录占用，拒绝搬移独立目录",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                for walk_root, dirnames, filenames in os.walk(leaf, followlinks=False):
+                    wpath = Path(walk_root)
+                    pruned_dirs: list[str] = []
+                    for dname in dirnames:
+                        d_full = wpath / dname
+                        d_st = os.lstat(d_full)
+                        if stat.S_ISLNK(d_st.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
+                        if dname.endswith(".dir.del"):
+                            continue
+                        d_rel = d_full.resolve().relative_to(host_root_resolved).as_posix()
+                        if d_rel not in tracked_dirs:
+                            raise SecurityBoundaryError(
+                                "PATH_TYPE_CONFLICT",
+                                f"备份目标目录 {rel} 内包含非本任务子目录 ({d_rel})，拒绝搬移",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        pruned_dirs.append(dname)
+                    dirnames[:] = pruned_dirs
+                    for fname in filenames:
+                        f_full = wpath / fname
+                        f_st = os.lstat(f_full)
+                        if stat.S_ISLNK(f_st.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "待转换目录内包含符号链接，拒绝操作")
+                        f_rel = f_full.resolve().relative_to(host_root_resolved).as_posix()
+                        if f_rel not in committed_manifest and f_rel not in owned_tombstone_rels:
+                            raise SecurityBoundaryError(
+                                "PATH_TYPE_CONFLICT",
+                                f"备份目标目录 {rel} 内存在非本任务独立文件 ({f_rel})，拒绝搬移",
+                                int(HTTPStatus.CONFLICT),
+                            )
+
+    @classmethod
     def _tombstone_directory_for_file_transition(
         cls,
         root_dir: Path,
         rel_posix: str,
         generation: int,
-    ) -> None:
+    ) -> bool:
         parts = PurePosixPath(rel_posix).parts
         curr = root_dir
         for seg in parts[:-1]:
@@ -712,25 +809,26 @@ class PcBackupBackend:
             try:
                 lst = os.lstat(curr)
             except OSError:
-                return
+                return False
             if stat.S_ISLNK(lst.st_mode):
                 raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
             if not stat.S_ISDIR(lst.st_mode):
-                return
+                return False
         leaf = curr / parts[-1]
         try:
             leaf_st = os.lstat(leaf)
         except OSError:
-            return
+            return False
         if stat.S_ISLNK(leaf_st.st_mode):
             raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
         if not stat.S_ISDIR(leaf_st.st_mode):
-            return
+            return False
         cls._preflight_verify_no_symlinks(root_dir, rel_posix)
         dir_tombstone = leaf.with_name(leaf.name + ".dir.del")
         if dir_tombstone.exists() or dir_tombstone.is_symlink():
             dir_tombstone = leaf.with_name(f"{leaf.name}.dir.{generation}.{secrets.token_hex(3)}.del")
         os.rename(leaf, dir_tombstone)
+        return True
 
     @staticmethod
     def _verify_safe_subpath(root_dir: Path, rel_posix: str) -> Path:
@@ -931,6 +1029,14 @@ class PcBackupBackend:
                     )
 
             # 1. Stream-verify completeness, symlinks & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
+            committed_prev = dict(self._manifests.get(job_id) or {})
+            self._ensure_no_foreign_path_type_conflict(
+                host_target_root,
+                upload_paths=list(sess["uploadPaths"]),
+                deleted_set=set(sess["deletedPaths"]),
+                committed_manifest=committed_prev,
+                owned_tombstone_rels=set((self._tombstones.get(job_id) or {}).values()),
+            )
             for del_rel in sess["deletedPaths"]:
                 self._preflight_verify_no_symlinks(host_target_root, del_rel)
             staged_plan: list[tuple[str, Path | None, int, str]] = []
@@ -1007,7 +1113,10 @@ class PcBackupBackend:
 
             # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
             for rel, part_file, expected_size, expected_sha in staged_plan:
-                self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
+                if self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen):
+                    prefix = f"{rel}/"
+                    for child_key in [k for k in job_tombs if k.startswith(prefix)]:
+                        job_tombs.pop(child_key, None)
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
                 self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
                 # Only remove the exact `.del` tombstone created by THIS job for `rel`!
