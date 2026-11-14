@@ -298,6 +298,8 @@ class DownloadBackendTest(unittest.TestCase):
                     if raw_path == "/jsonrpc":
                         self._send_json_bytes(404, {"error": "not found"})
                         return
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_req = self.rfile.read(length)
                     if self.headers.get("Authorization") != expected_bearer:
                         self._send_json_bytes(401, {"error": "unauthorized"})
                         return
@@ -305,8 +307,7 @@ class DownloadBackendTest(unittest.TestCase):
                         self._send_json_bytes(403, {"error": "cross-origin forbidden"})
                         return
 
-                    length = int(self.headers.get("Content-Length", "0"))
-                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    req_obj = json.loads(raw_req.decode("utf-8"))
                     args = list(req_obj.get("args") or [])
 
                     if raw_path.startswith("/rpc/command/"):
@@ -863,6 +864,52 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse(album_dir.exists())
             # And unrelated pre-existing file STILL remains untouched!
             self.assertTrue(existing_file.is_file())
+
+            # 3. Pre-existing `.!qB` / `.aria2` sidecar from another task MUST survive deleting a 0% task with matching display name!
+            foreign_qb_sidecar = media_host / "report.!qB"
+            foreign_aria2_sidecar = media_host / "report.aria2"
+            foreign_qb_sidecar.write_bytes(b"other-task-partial-pieces")
+            foreign_aria2_sidecar.write_bytes(b"other-task-aria2-control")
+            t_report = backend.create_task(
+                source_uri="magnet:?xt=urn:btih:223344556677889900aabbccddeeff0011223344&dn=report",
+                save_path="/MiShare/MediaLibrary",
+            )
+            driver.completion_by_gid["gid-3"] = {
+                "engineCompleted": False,
+                "totalBytes": 0,
+                "downloadedBytes": 0,
+                "files": [],
+            }
+            backend.mutate_task(task_id=t_report["id"], action="delete", delete_with_files=True)
+            self.assertTrue(foreign_qb_sidecar.is_file())
+            self.assertTrue(foreign_aria2_sidecar.is_file())
+
+            # 4. Magnet WITHOUT `dn=` (mismatch between `task["name"]` and manifest filename) MUST NOT confirm or delete unmodified pre-existing files!
+            preexisting_archive = media_host / "UserArchive.zip"
+            preexisting_archive.write_bytes(b"important-preexisting-zip-29b")
+            t_nodn_collide = backend.create_task(
+                source_uri="magnet:?xt=urn:btih:3344556677889900aabbccddeeff001122334455",
+                save_path="/MiShare/MediaLibrary",
+            )
+            self.assertNotEqual(t_nodn_collide["name"], "UserArchive.zip")
+            new_readme = media_host / "BundleReadme.txt"
+            new_readme.write_bytes(b"fresh-10-b")
+            driver.completion_by_gid["gid-4"] = {
+                "engineCompleted": True,
+                "totalBytes": 39,
+                "downloadedBytes": 39,
+                "files": [
+                    {"path": str(preexisting_archive), "size": 29, "completedBytes": 29, "progress": 1.0},
+                    {"path": str(new_readme), "size": 10, "completedBytes": 10, "progress": 1.0},
+                ],
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_nodn_pre:
+                backend.mutate_task(task_id=t_nodn_collide["id"], action="verify_complete")
+            self.assertEqual(ctx_nodn_pre.exception.code, "PREEXISTING_FILE_UNMODIFIED")
+            backend.mutate_task(task_id=t_nodn_collide["id"], action="delete", delete_with_files=True)
+            self.assertTrue(preexisting_archive.is_file())
+            self.assertEqual(preexisting_archive.read_bytes(), b"important-preexisting-zip-29b")
+            self.assertFalse(new_readme.exists())
 
     def test_get_status_reconciles_live_engine_progress_speed_and_type_b_completion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

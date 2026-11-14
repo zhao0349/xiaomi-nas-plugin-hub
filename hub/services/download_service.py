@@ -811,6 +811,82 @@ def _snapshot_preexisting_target(target_path: Path) -> dict[str, int] | None:
     }
 
 
+def _snapshot_save_dir_entries(
+    save_dir: Path,
+    *,
+    max_entries: int = 2048,
+    max_depth: int = 4,
+) -> tuple[dict[str, dict[str, int]], bool]:
+    snap: dict[str, dict[str, int]] = {}
+    complete = True
+    root = save_dir.resolve()
+    if not root.is_dir() or root.is_symlink():
+        return snap, True
+
+    def _walk(cur: Path, depth: int) -> None:
+        nonlocal complete
+        if len(snap) >= max_entries:
+            complete = False
+            return
+        try:
+            with os.scandir(cur) as it:
+                for dent in it:
+                    if len(snap) >= max_entries:
+                        complete = False
+                        return
+                    if dent.is_symlink():
+                        continue
+                    if dent.is_file(follow_symlinks=False):
+                        st = os.lstat(dent.path)
+                        rel = Path(dent.path).relative_to(root).as_posix()
+                        snap[rel] = {
+                            "size": int(st.st_size),
+                            "mtimeNs": int(st.st_mtime_ns),
+                            "ino": int(st.st_ino),
+                        }
+                    elif dent.is_dir(follow_symlinks=False):
+                        if depth < max_depth:
+                            _walk(Path(dent.path), depth + 1)
+                        else:
+                            complete = False
+        except OSError:
+            complete = False
+            return
+
+    _walk(root, 0)
+    return snap, complete
+
+
+def _is_unmodified_preexisting_entry(
+    rel_posix: str,
+    lst: os.stat_result,
+    *,
+    preexisting_entries: dict[str, Any],
+    snapshot_complete: bool,
+    legacy_preexisting_target: dict[str, Any] | None,
+    task_name: str,
+    created_at_ns: int,
+) -> bool:
+    rec = preexisting_entries.get(rel_posix) if isinstance(preexisting_entries, dict) else None
+    if rec is None and isinstance(legacy_preexisting_target, dict) and rel_posix == task_name:
+        rec = legacy_preexisting_target
+    if isinstance(rec, dict):
+        return (
+            int(lst.st_size) == int(rec.get("size", -1))
+            and int(lst.st_mtime_ns) == int(rec.get("mtimeNs", -1))
+            and int(lst.st_ino) == int(rec.get("ino", -1))
+        )
+    if snapshot_complete:
+        return False
+    if created_at_ns > 0:
+        # Allow 20ms coarse kernel filesystem clock lag relative to high-precision time_ns()
+        coarse_cutoff_ns = max(0, created_at_ns - 20_000_000)
+        ctime_ns = int(getattr(lst, "st_ctime_ns", lst.st_mtime_ns))
+        if int(lst.st_mtime_ns) < coarse_cutoff_ns and ctime_ns < coarse_cutoff_ns:
+            return True
+    return False
+
+
 def _verify_engine_manifest_on_disk(
     host_save_dir: Path,
     manifest_files: list[dict[str, Any]],
@@ -1015,21 +1091,25 @@ class DownloadBackend:
                 int(HTTPStatus.CONFLICT),
             )
 
+        save_root = host_save_dir.resolve()
+        created_at_ns = int(task.get("createdAtNs") or 0)
+        preexisting_entries = task.get("preexistingEntries")
+        snapshot_complete = bool(task.get("preexistingSnapshotComplete", False))
         preexisting = task.get("preexistingTarget")
-        if (
-            isinstance(preexisting, dict)
-            and len(verified_rel_paths) == 1
-            and verified_rel_paths[0] == task["name"]
-        ):
-            lst_main = os.lstat(host_save_dir.resolve() / task["name"])
-            if (
-                int(lst_main.st_size) == int(preexisting.get("size", -1))
-                and int(lst_main.st_mtime_ns) == int(preexisting.get("mtimeNs", -1))
-                and int(lst_main.st_ino) == int(preexisting.get("ino", -1))
+        for rel_verified in verified_rel_paths:
+            lst_item = os.lstat(save_root / Path(rel_verified))
+            if _is_unmodified_preexisting_entry(
+                rel_verified,
+                lst_item,
+                preexisting_entries=preexisting_entries if isinstance(preexisting_entries, dict) else {},
+                snapshot_complete=snapshot_complete,
+                legacy_preexisting_target=preexisting if isinstance(preexisting, dict) else None,
+                task_name=str(task.get("name") or ""),
+                created_at_ns=created_at_ns,
             ):
                 raise SecurityBoundaryError(
                     "PREEXISTING_FILE_UNMODIFIED",
-                    "目标路径仅存在创建任务前的同名旧文件且未被引擎更新，拒绝误判为已完成",
+                    "目标路径存在创建任务前的同名旧文件且未被引擎更新，拒绝误判为已完成",
                     int(HTTPStatus.CONFLICT),
                 )
 
@@ -1185,6 +1265,8 @@ class DownloadBackend:
             idx = len(self._state["tasks"]) + 1
             inferred_name = infer_download_task_name(valid_uri, fallback_index=idx)
             preexisting_target = _snapshot_preexisting_target(host_save_dir / inferred_name)
+            preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
+            created_at_ns = time.time_ns()
             engine_gid = self.driver.add_uri(valid_uri, host_save_dir, inferred_name)
             prefix = "qb" if self.provider_id == "qbittorrent" else "mx"
             task_id = f"{prefix}-task-{secrets.token_hex(6)}"
@@ -1200,8 +1282,10 @@ class DownloadBackend:
                 "sourceUri": valid_uri,
                 "sizeText": "待解析",
                 "expectedBytes": 0,
-                "createdAtNs": time.time_ns(),
+                "createdAtNs": created_at_ns,
                 "preexistingTarget": preexisting_target,
+                "preexistingEntries": preexisting_entries,
+                "preexistingSnapshotComplete": snapshot_complete,
                 "verifiedFiles": [],
                 "downloadSpeedText": "0 B/s",
                 "uploadSpeedText": "0 B/s",
@@ -1310,14 +1394,28 @@ class DownloadBackend:
                 save_root = host_save_dir.resolve()
                 created_at_ns = int(task.get("createdAtNs") or 0)
                 preexisting = task.get("preexistingTarget")
+                preexisting_entries = task.get("preexistingEntries")
+                preexisting_map = preexisting_entries if isinstance(preexisting_entries, dict) else {}
+                snapshot_complete = bool(task.get("preexistingSnapshotComplete", False))
                 confirmed_done = bool(task.get("serverConfirmedCompleted"))
                 engine_done = bool(pre_delete_manifest.get("engineCompleted"))
+                task_any_progress = (
+                    confirmed_done
+                    or engine_done
+                    or int(pre_delete_manifest.get("downloadedBytes") or 0) > 0
+                    or float(pre_delete_manifest.get("progress") or 0.0) > 0.0
+                    or int(task.get("percent") or 0) > 0
+                )
 
                 # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
-                delete_plan: list[tuple[Path, bool, bool]] = [
-                    (save_root / f"{task['name']}.aria2", True, True),
-                    (save_root / f"{task['name']}.!qB", True, True),
-                ]
+                delete_plan: list[tuple[Path, bool, bool]] = []
+                if task_any_progress:
+                    delete_plan.extend(
+                        [
+                            (save_root / f"{task['name']}.aria2", True, True),
+                            (save_root / f"{task['name']}.!qB", True, True),
+                        ]
+                    )
                 seen_resolved: set[Path] = set()
 
                 for f_entry in list(pre_delete_manifest.get("files") or []):
@@ -1335,8 +1433,9 @@ class DownloadBackend:
                         or float(f_entry.get("progress") or 0.0) > 0.0
                     )
                     delete_plan.append((cand, wrote_hint, False))
-                    delete_plan.append((cand.with_name(f"{cand.name}.aria2"), True, True))
-                    delete_plan.append((cand.with_name(f"{cand.name}.!qB"), True, True))
+                    if wrote_hint:
+                        delete_plan.append((cand.with_name(f"{cand.name}.aria2"), True, True))
+                        delete_plan.append((cand.with_name(f"{cand.name}.!qB"), True, True))
 
                 for rel_verified in task.get("verifiedFiles") or []:
                     rel_p = Path(str(rel_verified))
@@ -1376,17 +1475,21 @@ class DownloadBackend:
                         if not stat.S_ISREG(lst.st_mode) or stat.S_ISLNK(lst.st_mode):
                             continue
 
-                        if not is_sidecar and not confirmed_done:
-                            # Never delete an unmodified pre-existing target file that existed before task creation!
-                            if (
-                                isinstance(preexisting, dict)
-                                and target_file == (save_root / task["name"])
-                                and int(lst.st_size) == int(preexisting.get("size", -1))
-                                and int(lst.st_mtime_ns) == int(preexisting.get("mtimeNs", -1))
-                                and int(lst.st_ino) == int(preexisting.get("ino", -1))
+                        rel_target_posix = target_file.relative_to(save_root).as_posix()
+                        if not confirmed_done:
+                            # Never delete ANY unmodified pre-existing file OR sidecar (.!qB/.aria2)
+                            # that existed before task creation, regardless of naming mode!
+                            if _is_unmodified_preexisting_entry(
+                                rel_target_posix,
+                                lst,
+                                preexisting_entries=preexisting_map,
+                                snapshot_complete=snapshot_complete,
+                                legacy_preexisting_target=preexisting if isinstance(preexisting, dict) else None,
+                                task_name=str(task.get("name") or ""),
+                                created_at_ns=created_at_ns,
                             ):
                                 continue
-                            if not wrote_hint and created_at_ns > 0 and int(lst.st_mtime_ns) < created_at_ns:
+                            if not wrote_hint:
                                 continue
 
                         target_file.unlink(missing_ok=True)
