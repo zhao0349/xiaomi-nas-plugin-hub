@@ -1,8 +1,9 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ThemeProvider } from '../components/ThemeProvider.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
-import { M5C_WORKBENCH_TABS } from '../workbenches/M5cWorkbenchHost.tsx';
+import { M5C_PLUGIN_METADATA, M5cWorkbenchHost } from '../workbenches/M5cWorkbenchHost.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -791,14 +792,44 @@ test('index.css defines all M5c workbench interactive class selectors and valid 
   }
 });
 
-test('M5C_WORKBENCH_TABS managed ports match adapters/<id>/spec.json 1:1', () => {
+test('M5C_PLUGIN_METADATA managed ports match adapters/<id>/spec.json 1:1', () => {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const adaptersRoot = path.resolve(currentDir, '../../../adapters');
 
-  for (const tab of M5C_WORKBENCH_TABS) {
-    const specPath = path.join(adaptersRoot, tab.id, 'spec.json');
+  for (const meta of M5C_PLUGIN_METADATA) {
+    const specPath = path.join(adaptersRoot, meta.id, 'spec.json');
     const spec = JSON.parse(fs.readFileSync(specPath, 'utf8')) as { id: string; port: number };
-    assert.equal(tab.port, spec.port, `Port mismatch for ${tab.id}: expected ${spec.port}, got ${tab.port}`);
+    assert.equal(meta.port, spec.port, `Port mismatch for ${meta.id}: expected ${spec.port}, got ${meta.port}`);
+  }
+});
+
+test('each first-party plugin workbench is strictly independent with only return-to-market navigation and zero sibling tabs', () => {
+  for (const meta of M5C_PLUGIN_METADATA) {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        ThemeProvider,
+        null,
+        React.createElement(M5cWorkbenchHost, {
+          activePluginId: meta.id,
+          initialExecutionMode: 'live',
+          onReturnToMarket: () => undefined,
+        }),
+      ),
+    );
+    assert.ok(html.includes('data-testid="m5c-return-market-btn"'));
+    assert.ok(html.includes('返回插件市场'));
+    assert.ok(html.includes(meta.label));
+    assert.ok(!html.includes('m5c-workbench-switcher'));
+    assert.ok(!html.includes('hg-m5c-switcher-bar'));
+    assert.ok(!html.includes('m5c-switch-'));
+    for (const sibling of M5C_PLUGIN_METADATA) {
+      if (sibling.id !== meta.id) {
+        assert.ok(
+          !html.includes(sibling.label),
+          `Plugin ${meta.id} must not render sibling plugin tab or reference "${sibling.label}"`,
+        );
+      }
+    }
   }
 });
 

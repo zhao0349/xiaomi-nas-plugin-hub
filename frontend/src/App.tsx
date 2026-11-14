@@ -464,7 +464,6 @@ const HubStoreScreen: React.FC = () => {
       <M5cWorkbenchHost
         activePluginId={activeM5cPlugin}
         isHubPreview={isPreview}
-        onSelectPluginId={setActiveM5cPlugin}
         onReturnToMarket={() => setActiveM5cPlugin(null)}
       />
     );
@@ -497,17 +496,8 @@ const HubStoreScreen: React.FC = () => {
             </span>
           </div>
 
-          {/* Zone 3: Theme Switch + M5c Workbenches Entry + Refresh Action */}
+          {/* Zone 3: Theme Switch + Refresh Action */}
           <div className="hg-topbar-actions">
-            <button
-              type="button"
-              className="hg-btn hg-btn-glass hg-btn-sm"
-              onClick={() => setActiveM5cPlugin('dockerctl')}
-              data-testid="open-m5c-workbenches-btn"
-            >
-              <HyperGlassIcon name="docker-box" size={14} />
-              <span>工作台预览</span>
-            </button>
             <ThemeSwitch />
             <button
               id="refreshBtn"

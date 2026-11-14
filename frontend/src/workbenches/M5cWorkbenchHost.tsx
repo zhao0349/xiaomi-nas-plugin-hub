@@ -12,7 +12,7 @@ import { DownloadWorkbench } from './DownloadWorkbench';
 import { PcBackupWorkbench } from './PcBackupWorkbench';
 import { WebdavWorkbench } from './WebdavWorkbench';
 
-export interface M5cWorkbenchTabMeta {
+export interface M5cPluginWorkbenchMeta {
   id: ManagedM5cPluginId;
   label: string;
   subtitle: string;
@@ -20,7 +20,7 @@ export interface M5cWorkbenchTabMeta {
   port: number;
 }
 
-export const M5C_WORKBENCH_TABS: readonly M5cWorkbenchTabMeta[] = [
+export const M5C_PLUGIN_METADATA: readonly M5cPluginWorkbenchMeta[] = [
   {
     id: 'dockerctl',
     label: 'Docker 容器管理',
@@ -76,7 +76,6 @@ export interface M5cWorkbenchHostProps {
   activePluginId: ManagedM5cPluginId;
   isHubPreview?: boolean;
   initialExecutionMode?: WorkbenchExecutionMode;
-  onSelectPluginId: (pluginId: ManagedM5cPluginId) => void;
   onReturnToMarket: () => void;
 }
 
@@ -84,7 +83,6 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
   activePluginId,
   isHubPreview = false,
   initialExecutionMode,
-  onSelectPluginId,
   onReturnToMarket,
 }) => {
   const [executionMode, setExecutionMode] = useState<WorkbenchExecutionMode>(() =>
@@ -102,7 +100,7 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
   }, [initialExecutionMode, isHubPreview]);
 
   const currentMeta =
-    M5C_WORKBENCH_TABS.find((item) => item.id === activePluginId) ?? M5C_WORKBENCH_TABS[0];
+    M5C_PLUGIN_METADATA.find((item) => item.id === activePluginId) ?? M5C_PLUGIN_METADATA[0];
 
   return (
     <div
@@ -191,30 +189,7 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
           </button>
         </div>
 
-        {/* Workbench Switcher Strip for M5c Plugins */}
-        <nav
-          className="hg-m5c-switcher-bar"
-          aria-label="M5c 插件工作台切换"
-          data-testid="m5c-workbench-switcher"
-        >
-          {M5C_WORKBENCH_TABS.map((tab) => {
-            const isActive = tab.id === activePluginId;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                className={`hg-btn hg-btn-sm ${isActive ? 'hg-btn-primary' : 'hg-btn-ghost'}`}
-                onClick={() => onSelectPluginId(tab.id)}
-                data-testid={`m5c-switch-${tab.id}`}
-              >
-                <HyperGlassIcon name={tab.icon} size={14} />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Active Workbench View (keyed by pluginId + executionMode to strictly isolate demo vs live state) */}
+        {/* Active Independent Plugin View (each plugin is strictly isolated with only '返回插件市场') */}
         {activePluginId === 'dockerctl' ? (
           <DockerWorkbench
             key={`dockerctl-${executionMode}`}
