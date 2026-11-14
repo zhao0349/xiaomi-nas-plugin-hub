@@ -787,6 +787,33 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual((target_dir / "notes.txt").read_bytes(), notes_bytes)
             self.assertEqual((target_dir / "budget").read_bytes(), budget_bytes)
 
+            # 4. Deleting `budget` on PC MUST NOT overwrite pre-existing `budget.del` (`foreign-recovery-snapshot`)!
+            m_del_budget = [{"relPath": "notes.txt", "size": len(notes_bytes), "sha256": notes_sha}]
+            p4 = backend.plan_incremental_sync(job_id=job_id, files=m_del_budget)
+            self.assertEqual(p4["deletedPaths"], ["budget"])
+            backend.commit_incremental_sync(job_id=job_id, session_id=p4["sessionId"])
+            self.assertFalse((target_dir / "budget").exists())
+            self.assertEqual(foreign_del.read_bytes(), b"foreign-recovery-snapshot")
+            allocated_tombs = [
+                p for p in target_dir.glob("budget.*.del") if p.name != "budget.del"
+            ]
+            self.assertEqual(len(allocated_tombs), 1)
+            self.assertEqual(allocated_tombs[0].read_bytes(), budget_bytes)
+
+            # Restart backend and re-upload `budget`: ONLY the job-owned `budget.*.del` is cleaned up!
+            backend_reloaded = PcBackupBackend(
+                state_dir=root / "drift-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            p5 = backend_reloaded.plan_incremental_sync(job_id=job_id, files=manifest)
+            backend_reloaded.upload_chunk(
+                job_id=job_id, session_id=p5["sessionId"], rel_path="budget", offset=0, chunk_bytes=budget_bytes
+            )
+            backend_reloaded.commit_incremental_sync(job_id=job_id, session_id=p5["sessionId"])
+            self.assertFalse(allocated_tombs[0].exists())
+            self.assertEqual(foreign_del.read_bytes(), b"foreign-recovery-snapshot")
+
     def test_paused_job_blocks_plan_chunk_commit_and_file_dir_transitions_succeed_without_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

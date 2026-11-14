@@ -118,6 +118,7 @@ class PcBackupBackend:
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
         self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
+        self._tombstones: dict[str, dict[str, str]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._state = self._load_state()
 
@@ -149,6 +150,11 @@ class PcBackupBackend:
             raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
         return self.manifests_dir / f"{job_id}.json"
 
+    def _tombstones_file(self, job_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(job_id):
+            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.manifests_dir / f"{job_id}-tombstones.json"
+
     def _session_plan_file(self, session_id: str) -> Path:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
@@ -179,6 +185,14 @@ class PcBackupBackend:
                 else:
                     disk_m = self._read_bounded_json(m_file, default={})
                     self._manifests[jid] = disk_m if isinstance(disk_m, dict) else {}
+                disk_tombs = self._read_bounded_json(self._tombstones_file(jid), default={})
+                if isinstance(disk_tombs, dict):
+                    self._tombstones[jid] = {
+                        str(k): str(v) for k, v in disk_tombs.items() if isinstance(k, str) and isinstance(v, str)
+                    }
+                else:
+                    self._tombstones[jid] = {}
+                job_copy.pop("tombstonedPaths", None)
                 jobs_out.append(job_copy)
 
             legacy_sessions = loaded.get("sessions")
@@ -277,12 +291,12 @@ class PcBackupBackend:
                 "percent": 0,
                 "manifestGeneration": 0,
                 "supersededSessionIds": [],
-                "tombstonedPaths": [],
                 "serverConfirmedCompleted": False,
                 "status": "queued",
                 "lastSyncAt": "已创建任务 · 等待桌面端提交增量清单",
             }
             self._manifests[job_id] = {}
+            self._tombstones[job_id] = {}
             self._state["jobs"].insert(0, job)
             self._persist_locked()
             return self._public_job_view(job)
@@ -946,33 +960,66 @@ class PcBackupBackend:
                     )
                 staged_plan.append((rel, part_file, expected_size, expected_sha))
 
-            # 2. Mark PC-deleted files on NAS as `<filename>.del` tombstones FIRST so File -> Dir transitions free parent paths
-            tombstoned_set = {str(p) for p in (job.get("tombstonedPaths") or [])}
+            # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
+            next_gen = int(job.get("manifestGeneration", 0)) + 1
+            host_root_resolved = host_target_root.resolve()
+            job_tombs = dict(self._tombstones.get(job_id) or {})
             for del_rel in sorted(
                 sess["deletedPaths"],
                 key=lambda p: (-len(PurePosixPath(p).parts), p),
             ):
                 existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
                 if existing_file is not None:
-                    del_target = existing_file.with_name(existing_file.name + ".del")
-                    if del_target.is_symlink():
-                        raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接墓碑")
+                    prev_owned_rel = job_tombs.get(del_rel)
+                    default_cand = existing_file.with_name(existing_file.name + ".del")
+                    default_rel = default_cand.resolve().relative_to(host_root_resolved).as_posix()
+                    if default_cand.is_symlink():
+                        if prev_owned_rel == default_rel:
+                            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接墓碑")
+                        del_target = existing_file.with_name(
+                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                        )
+                        while del_target.exists() or del_target.is_symlink():
+                            del_target = existing_file.with_name(
+                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                            )
+                    elif not default_cand.exists() or (
+                        prev_owned_rel == default_rel and default_cand.is_file()
+                    ):
+                        del_target = default_cand
+                    else:
+                        del_target = existing_file.with_name(
+                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                        )
+                        while del_target.exists() or del_target.is_symlink():
+                            del_target = existing_file.with_name(
+                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                            )
                     os.replace(existing_file, del_target)
-                    tombstoned_set.add(del_rel)
+                    allocated_rel = del_target.resolve().relative_to(host_root_resolved).as_posix()
+                    if prev_owned_rel and prev_owned_rel != allocated_rel:
+                        old_owned = self._locate_existing_regular_file_no_symlink(
+                            host_target_root, prev_owned_rel
+                        )
+                        if old_owned is not None:
+                            old_owned.unlink(missing_ok=True)
+                    job_tombs[del_rel] = allocated_rel
 
             # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
-            next_gen = int(job.get("manifestGeneration", 0)) + 1
             for rel, part_file, expected_size, expected_sha in staged_plan:
                 self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
                 dest_file = self._verify_safe_subpath(host_target_root, rel)
                 self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
-                # Only remove `.del` tombstone if THIS job created that tombstone for `rel`!
-                if rel in tombstoned_set:
-                    stale_del = dest_file.with_name(dest_file.name + ".del")
-                    if stale_del.is_file() and not stale_del.is_symlink():
+                # Only remove the exact `.del` tombstone created by THIS job for `rel`!
+                owned_tomb_rel = job_tombs.pop(rel, None)
+                if owned_tomb_rel:
+                    stale_del = self._locate_existing_regular_file_no_symlink(
+                        host_target_root, owned_tomb_rel
+                    )
+                    if stale_del is not None:
                         stale_del.unlink(missing_ok=True)
-                    tombstoned_set.discard(rel)
-            job["tombstonedPaths"] = sorted(tombstoned_set)
+            self._write_bounded_json(self._tombstones_file(job_id), job_tombs)
+            self._tombstones[job_id] = job_tombs
 
             # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
             target_manifest = dict(sess["targetManifest"])
@@ -1000,8 +1047,10 @@ class PcBackupBackend:
                 for sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
                     self._remove_session_artifacts_locked(sid)
                 self._manifests.pop(job_id, None)
+                self._tombstones.pop(job_id, None)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)
+                    self._tombstones_file(job_id).unlink(missing_ok=True)
                 self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
                 self._persist_locked()
                 return {"ok": True, "deletedJobId": job_id}
