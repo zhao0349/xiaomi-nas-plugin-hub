@@ -96,13 +96,13 @@ async function verifyContainedOpening() {
   let scriptsLoaded = 0;
   hubContext.URL = URL;
   hubContext.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
-  hubContext.DeviceManagerUI = context.DeviceManagerUI;
+  hubContext.XiaomiNasPluginUI = context.XiaomiNasPluginUI;
   hubContext.DOMParser = class {
     parseFromString() {
       return { querySelector(selector) {
         if (selector === '.dm-shell') return element('div');
         const name = selector.match(/name="([^"]+)"/)[1];
-        return { content: { 'plugin-base-path': '/plugin/10001/pluginhub/apps/devicemanager', 'session-token': 'child-session', 'csrf-token': 'child-csrf' }[name] };
+        return { content: { 'plugin-base-path': '/plugin/10001/pluginhub/apps/devicemanager', 'plugin-shell-selector': '.dm-shell', 'session-token': 'child-session', 'csrf-token': 'child-csrf' }[name] };
       } };
     }
   };
@@ -670,11 +670,16 @@ async function verifyContainedOpening() {
   assert.match(remountRoot3.querySelector('#upsPolicyState').textContent, /已关闭/);
   stopRemount3();
 
-  // Verify standalone HTML plugin (e.g. pcbackup without dm-shell or plugin-base-path meta)
-  // opens cleanly inside #managedPluginView without invoking DeviceManagerUI and returns to market
-  let dmMountInvokedOnStandalone = false;
-  const origDmUi = hubContext.DeviceManagerUI;
-  hubContext.DeviceManagerUI = { mount() { dmMountInvokedOnStandalone = true; return () => {}; } };
+  // Verify standalone HTML plugin (e.g. pcbackup without plugin-shell-selector or plugin-base-path meta)
+  // opens cleanly inside #managedPluginView using CSP-compliant external stylesheet + sandboxed iframe
+  const hubAppSource = fs.readFileSync('hub/web/app.js', 'utf8');
+  assert.equal(hubAppSource.includes('devicemanager'), false, 'hub/web/app.js must not hardcode devicemanager');
+  assert.equal(hubAppSource.includes('DeviceManagerUI'), false, 'hub/web/app.js must not fallback to DeviceManagerUI');
+  assert.equal(hubAppSource.includes('.dm-shell'), false, 'hub/web/app.js must not hardcode .dm-shell');
+
+  let adapterMountInvokedOnStandalone = false;
+  const origRegistry = hubContext.XiaomiNasPluginUI;
+  hubContext.XiaomiNasPluginUI = { pcbackup: { mount() { adapterMountInvokedOnStandalone = true; return () => {}; } } };
   hubContext.DOMParser = class {
     parseFromString() {
       return { querySelector() { return null; } };
@@ -686,15 +691,20 @@ async function verifyContainedOpening() {
     installedVersion: '1.6.4-hub.1',
     entryUrl: '/plugin/10001/pcbackup/index.html#/',
   });
-  assert.equal(dmMountInvokedOnStandalone, false, 'Standalone plugin must NOT invoke DeviceManagerUI');
+  assert.equal(adapterMountInvokedOnStandalone, false, 'Standalone plugin must NOT invoke inline UI adapter');
   assert.equal(market.hidden, true);
   assert.equal(container.hidden, false);
-  assert.equal(shadow.children.length, 2, 'Standalone plugin mounts scoped style + wrapper via appendChild');
-  assert.equal(shadow.children[0].attributes.ignore, 'true');
+  assert.equal(shadow.children.length, 2, 'Standalone plugin mounts external stylesheet link + wrapper via appendChild');
+  const styleLink = shadow.children[0];
+  assert.equal(styleLink.tagName, 'LINK', 'Standalone host must load external CSS link to comply with strict style-src self CSP');
+  assert.equal(styleLink.rel, 'stylesheet');
+  assert.equal(styleLink.attributes.ignore, 'true');
+  assert.equal(styleLink.href, 'https://127.0.0.1:12345/plugin/10001/pluginhub/styles.css');
   const hostWrapper = shadow.children[1];
   const headerBar = hostWrapper.children[0];
   const frameEl = hostWrapper.children[1];
   assert.equal(frameEl.tagName, 'IFRAME');
+  assert.equal(frameEl.attributes.sandbox, 'allow-scripts allow-same-origin allow-forms allow-downloads');
   assert.equal(frameEl.src, '/plugin/10001/pcbackup/index.html#/');
   const standaloneReturnBtn = headerBar.children[0];
   assert.equal(standaloneReturnBtn.id, 'returnToMarket');
@@ -704,7 +714,7 @@ async function verifyContainedOpening() {
   assert.equal(market.hidden, false);
   assert.equal(container.hidden, true);
   assert.equal(shadow.children.length, 0);
-  hubContext.DeviceManagerUI = origDmUi;
+  hubContext.XiaomiNasPluginUI = origRegistry;
 
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }

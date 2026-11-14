@@ -27,9 +27,6 @@ function resolvePluginUiAdapter(pluginId) {
   if (registry && pluginId && registry[pluginId] && typeof registry[pluginId].mount === 'function') {
     return registry[pluginId];
   }
-  if ((!pluginId || pluginId === 'devicemanager') && globalThis.DeviceManagerUI && typeof globalThis.DeviceManagerUI.mount === 'function') {
-    return globalThis.DeviceManagerUI;
-  }
   return null;
 }
 
@@ -45,16 +42,11 @@ function loadExternalScript(src, isModule, errorLabel) {
 }
 
 function mountStandalonePluginFrame(root, container, market, pkg) {
-  const styleEl = document.createElement('style');
-  styleEl.setAttribute('ignore', 'true');
-  styleEl.textContent = [
-    ':host { display: block; width: 100%; min-height: 100vh; }',
-    '.managed-plugin-host { display: flex; flex-direction: column; width: 100%; min-height: 100vh; background: #f2f5f9; color: #0f172a; font-family: system-ui, -apple-system, sans-serif; }',
-    '.managed-plugin-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.12); background: rgba(255, 255, 255, 0.88); }',
-    '.managed-plugin-return { padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(15, 23, 42, 0.16); background: #ffffff; color: #0f172a; font-size: 13px; font-weight: 500; cursor: pointer; }',
-    '.managed-plugin-title { font-size: 14px; font-weight: 600; }',
-    '.managed-plugin-frame { flex: 1 1 auto; width: 100%; min-height: calc(100vh - 52px); border: 0; background: #ffffff; }',
-  ].join('\n');
+  const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location.href;
+  const styles = document.createElement('link');
+  styles.rel = 'stylesheet';
+  styles.setAttribute('ignore', 'true');
+  styles.href = new URL(hubUrl('/styles.css'), assetBase).href;
 
   const wrapper = document.createElement('div');
   wrapper.className = 'managed-plugin-host';
@@ -76,11 +68,12 @@ function mountStandalonePluginFrame(root, container, market, pkg) {
 
   const frame = document.createElement('iframe');
   frame.className = 'managed-plugin-frame';
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
   frame.setAttribute('title', titleEl.textContent);
   frame.src = pkg.entryUrl;
 
   wrapper.append(bar, frame);
-  root.appendChild(styleEl);
+  root.appendChild(styles);
   root.appendChild(wrapper);
 
   let stopped = false;
@@ -110,8 +103,8 @@ async function openManagedPlugin(pkg) {
     const basePathMeta = page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '';
     const session = page.querySelector('meta[name="session-token"]')?.content || '';
     const csrf = page.querySelector('meta[name="csrf-token"]')?.content || '';
-    const shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '.dm-shell';
-    const hasInlineBase = Boolean(basePathMeta && basePathMeta !== '__COMMUNITY_BASE_PATH__');
+    const shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '';
+    const hasInlineBase = Boolean(basePathMeta && basePathMeta !== '__COMMUNITY_BASE_PATH__' && shellSelector);
     const inlineShell = hasInlineBase ? page.querySelector(shellSelector) : null;
 
     const container = document.getElementById('managedPluginView');

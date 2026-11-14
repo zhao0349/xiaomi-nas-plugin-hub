@@ -2732,3 +2732,68 @@ html {
   scroll-padding-top: 128px;
 }
 
+/* ============================================================================
+ * Managed Plugin Host Container & CSP-Compliant Standalone Frame (§6.1)
+ * ============================================================================ */
+
+#managedPluginView {
+  display: block;
+  width: 100%;
+  min-height: 100vh;
+}
+
+#managedPluginView[hidden] {
+  display: none;
+}
+
+:host {
+  display: block;
+  width: 100%;
+  min-height: 100vh;
+}
+
+.managed-plugin-host {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 100vh;
+  background: var(--bg-canvas, #F2F5F9);
+  color: var(--text-primary, #0F172A);
+  font-family: system-ui, -apple-system, sans-serif;
+}
+
+.managed-plugin-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.12));
+  background: var(--surface-glass-2, rgba(255, 255, 255, 0.88));
+}
+
+.managed-plugin-return {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.16));
+  background: var(--surface-glass-3, #FFFFFF);
+  color: var(--text-primary, #0F172A);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.managed-plugin-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.managed-plugin-frame {
+  flex: 1 1 auto;
+  display: block;
+  width: 100%;
+  min-height: calc(100vh - 52px);
+  border: 0;
+  background: #FFFFFF;
+}
+
