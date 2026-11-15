@@ -1270,6 +1270,139 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_webdav_two_phase_secret_commit_prevents_passwordless_or_corrupt_connection_on_restart(self) -> None:
+        import errno
+        from unittest import mock
+        from hub.security import atomic_write_private_json as real_atomic_write_json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Docs").mkdir(parents=True)
+            state_dir = root / "wd-two-phase-state"
+
+            backend = WebdavBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                # 1. Create fails when writing secrets_file -> state_file NOT touched -> restart sees 0 connections!
+                def fail_on_secrets(path: Path, payload: object, mode: int = 0o600) -> None:
+                    if Path(path) == backend.secrets_file:
+                        raise OSError(errno.ENOSPC, "secrets disk full")
+                    real_atomic_write_json(path, payload, mode=mode)
+
+                with mock.patch("hub.services.webdav_service.atomic_write_private_json", side_effect=fail_on_secrets):
+                    with self.assertRaises(OSError):
+                        backend.upsert_connection(
+                            name="HalfWrittenDAV",
+                            url="https://93.184.216.34/dav",
+                            username="alice",
+                            password="secret-password",
+                        )
+                self.assertEqual(backend.get_status()["connections"], [])
+
+                restarted1 = WebdavBackend(
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    auto_start_scheduler=False,
+                )
+                try:
+                    self.assertEqual(restarted1.get_status()["connections"], [])
+                    self.assertEqual(restarted1._secrets, {})
+                finally:
+                    restarted1.close()
+
+                # 2. Create succeeds on Phase 1 (secrets_file) then fails on Phase 2 (state_file)
+                def fail_on_state(path: Path, payload: object, mode: int = 0o600) -> None:
+                    if Path(path) == backend.state_file:
+                        raise OSError(errno.ENOSPC, "state disk full")
+                    real_atomic_write_json(path, payload, mode=mode)
+
+                with mock.patch("hub.services.webdav_service.atomic_write_private_json", side_effect=fail_on_state):
+                    with self.assertRaises(OSError):
+                        backend.upsert_connection(
+                            name="Phase2FailDAV",
+                            url="https://93.184.216.34/dav",
+                            username="alice",
+                            password="secret-password",
+                        )
+                self.assertEqual(backend.get_status()["connections"], [])
+
+                restarted2 = WebdavBackend(
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    auto_start_scheduler=False,
+                )
+                try:
+                    self.assertEqual(restarted2.get_status()["connections"], [])
+                    self.assertEqual(restarted2._secrets, {})
+                    self.assertEqual(json.loads(restarted2.secrets_file.read_text(encoding="utf-8")), {})
+                finally:
+                    restarted2.close()
+
+                # 3. Create valid connection, then fail Phase 2 while updating password/URL -> old secret intact!
+                conn = backend.upsert_connection(
+                    name="StableDAV",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="orig-password",
+                )
+                with mock.patch("hub.services.webdav_service.atomic_write_private_json", side_effect=fail_on_state):
+                    with self.assertRaises(OSError):
+                        backend.upsert_connection(
+                            connection_id=conn["id"],
+                            name="StableDAV",
+                            url="https://93.184.216.34:8443/dav2",
+                            username="alice",
+                            password="candidate-new-password",
+                        )
+                self.assertEqual(
+                    backend._resolve_connection_secret_locked(backend._state["connections"][0]),
+                    "orig-password",
+                )
+
+                backend.close()
+                restarted3 = WebdavBackend(
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    auto_start_scheduler=False,
+                )
+                try:
+                    conns3 = restarted3.get_status()["connections"]
+                    self.assertEqual(len(conns3), 1)
+                    self.assertTrue(conns3[0]["hasPassword"])
+                    self.assertEqual(conns3[0]["url"], "https://93.184.216.34/dav")
+                    self.assertEqual(
+                        restarted3._resolve_connection_secret_locked(restarted3._state["connections"][0]),
+                        "orig-password",
+                    )
+                    # Uncommitted candidate secret was swept on startup -> only 1 active secretRef remains
+                    self.assertEqual(len(json.loads(restarted3.secrets_file.read_text(encoding="utf-8"))), 1)
+
+                    # 4. Successful password rotation updates secretRef and prunes superseded secretRef
+                    restarted3.upsert_connection(
+                        connection_id=conn["id"],
+                        name="StableDAV",
+                        url="https://93.184.216.34/dav",
+                        username="alice",
+                        password="rotated-password",
+                    )
+                    self.assertEqual(
+                        restarted3._resolve_connection_secret_locked(restarted3._state["connections"][0]),
+                        "rotated-password",
+                    )
+                    self.assertEqual(len(json.loads(restarted3.secrets_file.read_text(encoding="utf-8"))), 1)
+                finally:
+                    restarted3.close()
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

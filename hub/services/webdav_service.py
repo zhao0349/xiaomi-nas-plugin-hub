@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import ipaddress
 import json
 import os
@@ -380,7 +381,7 @@ class WebdavBackend:
         self._worker_threads: set[threading.Thread] = set()
         self._stop_event = threading.Event()
         self._state = self._load_state()
-        self._secrets = self._load_secrets()
+        self._secrets, self._disk_secrets = self._load_secrets_for_state(self._state)
         self._scheduler_thread: threading.Thread | None = None
         if auto_start_scheduler:
             self._scheduler_thread = threading.Thread(
@@ -439,22 +440,45 @@ class WebdavBackend:
             "tasks": [],
         }
 
-    def _load_secrets(self) -> dict[str, Any]:
+    def _load_secrets_for_state(
+        self, state: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         loaded = read_private_json(self.secrets_file, default={})
+        raw_disk: dict[str, Any] = {}
         if isinstance(loaded, dict):
-            out: dict[str, Any] = {}
             for k, v in loaded.items():
                 if not isinstance(k, str):
                     continue
                 if isinstance(v, dict):
-                    out[k] = {
+                    raw_disk[k] = {
                         "origin": str(v.get("origin") or ""),
                         "password": str(v.get("password") or ""),
                     }
                 elif isinstance(v, str):
-                    out[k] = v
-            return out
-        return {}
+                    raw_disk[k] = v
+
+        active_secrets: dict[str, Any] = {}
+        referenced_disk: dict[str, Any] = {}
+        for conn in state.get("connections") or []:
+            if not isinstance(conn, dict):
+                continue
+            cid = str(conn.get("id") or "")
+            if not cid:
+                continue
+            ref = conn.get("secretRef")
+            disk_key = str(ref) if isinstance(ref, str) and ref else cid
+            if disk_key in raw_disk:
+                val = raw_disk[disk_key]
+                active_secrets[cid] = copy.deepcopy(val)
+                referenced_disk[disk_key] = copy.deepcopy(val)
+
+        if raw_disk != referenced_disk and self.secrets_file.exists():
+            try:
+                atomic_write_private_json(self.secrets_file, referenced_disk, mode=0o600)
+                raw_disk = referenced_disk
+            except (OSError, SecurityBoundaryError):
+                pass
+        return active_secrets, raw_disk
 
     def _resolve_connection_secret_locked(self, conn: dict[str, Any]) -> str:
         entry = self._secrets.get(conn["id"])
@@ -467,8 +491,34 @@ class WebdavBackend:
         return ""
 
     def _persist_locked(self) -> None:
+        referenced_secrets: dict[str, Any] = {}
+        for conn in self._state.get("connections", []):
+            if not isinstance(conn, dict):
+                continue
+            cid = str(conn.get("id") or "")
+            if cid in self._secrets:
+                ref = conn.get("secretRef")
+                disk_key = str(ref) if isinstance(ref, str) and ref else cid
+                referenced_secrets[disk_key] = copy.deepcopy(self._secrets[cid])
+
+        new_or_changed = {
+            k: v
+            for k, v in referenced_secrets.items()
+            if self._disk_secrets.get(k) != v
+        }
+        if new_or_changed:
+            staged_secrets = {**self._disk_secrets, **new_or_changed}
+            atomic_write_private_json(self.secrets_file, staged_secrets, mode=0o600)
+            self._disk_secrets = staged_secrets
+
         atomic_write_private_json(self.state_file, self._state, mode=0o600)
-        atomic_write_private_json(self.secrets_file, self._secrets, mode=0o600)
+
+        if self._disk_secrets != referenced_secrets:
+            try:
+                atomic_write_private_json(self.secrets_file, referenced_secrets, mode=0o600)
+                self._disk_secrets = referenced_secrets
+            except (OSError, SecurityBoundaryError):
+                pass
 
     def _public_connection_view(self, conn: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -569,12 +619,16 @@ class WebdavBackend:
                     else self._secrets.get(connection_id)
                 )
                 if old_origin != new_origin and not password:
+                    target.pop("secretRef", None)
                     self._secrets.pop(connection_id, None)
                 target["name"] = cleaned_name
                 target["url"] = valid_url
                 target["username"] = cleaned_user
                 if password:
+                    target["secretRef"] = f"sec-{secrets.token_hex(8)}"
                     self._secrets[connection_id] = {"origin": new_origin, "password": password}
+                elif connection_id in self._secrets and not target.get("secretRef"):
+                    target["secretRef"] = f"sec-{secrets.token_hex(8)}"
                 try:
                     self._persist_locked()
                 except Exception:
@@ -588,15 +642,16 @@ class WebdavBackend:
                 return self._public_connection_view(target)
 
             cid = f"conn-{secrets.token_hex(6)}"
-            conn = {
+            conn: dict[str, Any] = {
                 "id": cid,
                 "name": cleaned_name,
                 "url": valid_url,
                 "username": cleaned_user,
             }
-            self._state["connections"].append(conn)
             if password:
+                conn["secretRef"] = f"sec-{secrets.token_hex(8)}"
                 self._secrets[cid] = {"origin": new_origin, "password": password}
+            self._state["connections"].append(conn)
             try:
                 self._persist_locked()
             except Exception:
