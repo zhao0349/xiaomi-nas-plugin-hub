@@ -1039,6 +1039,237 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 self.assertEqual(backend.get_status()["tasks"], [])
             backend.close()
 
+    def test_webdav_scheduled_worker_start_failure_advances_next_run_and_persist_failure_resets_status(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            docs_a = pool_mount / "u10001" / "data" / "DocsA"
+            docs_b = pool_mount / "u10001" / "data" / "DocsB"
+            docs_a.mkdir(parents=True)
+            docs_b.mkdir(parents=True)
+            (docs_a / "a.txt").write_bytes(b"a")
+            (docs_b / "b.txt").write_bytes(b"b")
+
+            now_sec = [1_800_000_000.0]
+            rclone_calls: list[list[str]] = []
+
+            def fake_rclone(bin_p: str, args: list[str], **_kw: Any) -> tuple[int, str, str]:
+                if args and args[0] == "copy":
+                    rclone_calls.append(list(args))
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-sched-edge-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+                wall_clock=lambda: now_sec[0],
+                auto_start_scheduler=False,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="EdgeDAV",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="secret-password",
+                )
+                task_a = backend.create_task(
+                    name="任务A",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/DocsA",
+                    remote_path="/A",
+                    schedule="1h",
+                )
+                task_b = backend.create_task(
+                    name="任务B",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/DocsB",
+                    remote_path="/B",
+                    schedule="1h",
+                )
+
+                # 1. `worker.start()` failure during scheduled tick MUST advance `nextRunAt` to avoid spin-looping!
+                now_sec[0] += 3605.0
+                start_attempts = [0]
+
+                def fail_thread_start(self_thread: threading.Thread) -> None:
+                    start_attempts[0] += 1
+                    raise RuntimeError("can't start new thread")
+
+                with mock.patch("hub.services.webdav_service.threading.Thread.start", autospec=True, side_effect=fail_thread_start):
+                    triggered = backend.tick_scheduler()
+                self.assertEqual(triggered, [])
+                self.assertEqual(start_attempts[0], 2)
+                for tid in (task_a["id"], task_b["id"]):
+                    t_item = next(t for t in backend.get_status()["tasks"] if t["id"] == tid)
+                    self.assertEqual(t_item["status"], "failed")
+                    self.assertFalse(t_item["serverConfirmedCompleted"])
+                    self.assertEqual(t_item["nextRunAt"], int(now_sec[0]) + 3600)
+                self.assertEqual(backend._running_task_ids, set())
+
+                # Next tick immediately afterwards (before 3600s elapses) MUST NOT spin-retry!
+                now_sec[0] += 5.0
+                with mock.patch("hub.services.webdav_service.threading.Thread.start", autospec=True, side_effect=fail_thread_start):
+                    backend.tick_scheduler()
+                self.assertEqual(start_attempts[0], 2)
+
+                # 2. Scheduled preflight failure + transient `_persist_locked()` OSError on task B MUST NOT block task A!
+                now_sec[0] += 3605.0
+                docs_b.rename(pool_mount / "u10001" / "data" / "DocsBMissing")
+                orig_persist = backend._persist_locked
+                persist_count = [0]
+
+                def fail_first_persist() -> None:
+                    persist_count[0] += 1
+                    if persist_count[0] == 1:
+                        raise OSError(errno.ENOSPC, "transient disk full")
+                    orig_persist()
+
+                with mock.patch.object(backend, "_persist_locked", side_effect=fail_first_persist):
+                    triggered2 = backend.tick_scheduler()
+                self.assertEqual(triggered2, [task_a["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    ta = next(t for t in backend.get_status()["tasks"] if t["id"] == task_a["id"])
+                    if ta["status"] == "completed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(
+                    next(t for t in backend.get_status()["tasks"] if t["id"] == task_a["id"])["status"],
+                    "completed",
+                )
+                self.assertEqual(len(rclone_calls), 1)
+
+                # 3. `_finish_prepared_task` (`rc == 0`) with `raise_on_error=True` and persist OSError MUST NOT leave `completed`!
+                finish_calls = [0]
+
+                def fail_finish_persist() -> None:
+                    finish_calls[0] += 1
+                    if finish_calls[0] == 1:
+                        orig_persist()
+                        return
+                    raise OSError(errno.ENOSPC, "disk full on finish")
+
+                with mock.patch.object(backend, "_persist_locked", side_effect=fail_finish_persist):
+                    with self.assertRaises(OSError):
+                        backend._execute_task_sync(task_a["id"], raise_on_error=True, scheduled=False)
+                ta_after = next(t for t in backend.get_status()["tasks"] if t["id"] == task_a["id"])
+                self.assertEqual(ta_after["status"], "failed")
+                self.assertFalse(ta_after["serverConfirmedCompleted"])
+                self.assertEqual(backend._running_task_ids, set())
+            finally:
+                backend.close()
+
+    def test_webdav_persist_failure_rollbacks_settings_connections_secrets_and_tasks(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            docs_dir = pool_mount / "u10001" / "data" / "Docs"
+            docs_dir.mkdir(parents=True)
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-rollback-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="PrimaryDAV",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="orig-password",
+                )
+                task = backend.create_task(
+                    name="DocsSync",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Docs",
+                    remote_path="/Docs",
+                    schedule="manual",
+                )
+
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                    # 1. `update_settings` rollback
+                    with self.assertRaises(OSError):
+                        backend.update_settings(https_enabled=False, read_only_guest=True)
+                    st1 = backend.get_status()["settings"]
+                    self.assertTrue(st1["httpsEnabled"])
+                    self.assertFalse(st1["readOnlyGuest"])
+
+                    # 2. `upsert_connection` (create new) rollback (both state & secrets)
+                    with self.assertRaises(OSError):
+                        backend.upsert_connection(
+                            name="GhostDAV",
+                            url="https://93.184.216.34/ghost",
+                            username="ghost",
+                            password="ghost-password",
+                        )
+                    self.assertEqual([c["id"] for c in backend._state["connections"]], [conn["id"]])
+                    self.assertEqual(list(backend._secrets.keys()), [conn["id"]])
+
+                    # 3. `upsert_connection` (update existing URL/origin & password) rollback
+                    with self.assertRaises(OSError):
+                        backend.upsert_connection(
+                            connection_id=conn["id"],
+                            name="RenamedDAV",
+                            url="https://93.184.216.34:8443/newdav",
+                            username="bob",
+                            password="new-password",
+                        )
+                    conn_mem = backend._state["connections"][0]
+                    self.assertEqual(conn_mem["name"], "PrimaryDAV")
+                    self.assertEqual(conn_mem["url"], "https://93.184.216.34/dav")
+                    self.assertEqual(conn_mem["username"], "alice")
+                    self.assertEqual(backend._resolve_connection_secret_locked(conn_mem), "orig-password")
+
+                    # 4. `create_task` rollback
+                    with self.assertRaises(OSError):
+                        backend.create_task(
+                            name="PhantomTask",
+                            direction="upload",
+                            connection_id=conn["id"],
+                            nas_path="/nas/pool0/u10001/data/Docs",
+                            remote_path="/Phantom",
+                            schedule="manual",
+                        )
+                    self.assertEqual([t["id"] for t in backend._state["tasks"]], [task["id"]])
+
+                    # 5. `run_or_delete_task(action="delete")` rollback
+                    with self.assertRaises(OSError):
+                        backend.run_or_delete_task(task_id=task["id"], action="delete")
+                    self.assertEqual([t["id"] for t in backend._state["tasks"]], [task["id"]])
+
+                # Delete task so `delete_connection` can be tested under persist failure
+                backend.run_or_delete_task(task_id=task["id"], action="delete")
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                    with self.assertRaises(OSError):
+                        backend.delete_connection(connection_id=conn["id"])
+                    self.assertEqual([c["id"] for c in backend._state["connections"]], [conn["id"]])
+                    self.assertEqual(
+                        backend._resolve_connection_secret_locked(backend._state["connections"][0]),
+                        "orig-password",
+                    )
+
+                # Once disk space recovers, deleting connection succeeds cleanly
+                backend.delete_connection(connection_id=conn["id"])
+                self.assertEqual(backend._state["connections"], [])
+                self.assertEqual(backend._secrets, {})
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

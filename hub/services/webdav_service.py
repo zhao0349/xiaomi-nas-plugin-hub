@@ -502,11 +502,18 @@ class WebdavBackend:
         read_only_guest: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            prev_https = bool(self._state["httpsEnabled"])
+            prev_guest = bool(self._state["readOnlyGuest"])
             if https_enabled is not None:
                 self._state["httpsEnabled"] = bool(https_enabled)
             if read_only_guest is not None:
                 self._state["readOnlyGuest"] = bool(read_only_guest)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._state["httpsEnabled"] = prev_https
+                self._state["readOnlyGuest"] = prev_guest
+                raise
             return self.get_status()["settings"]
 
     def upsert_connection(
@@ -548,20 +555,36 @@ class WebdavBackend:
                             "更改远程 WebDAV 协议、主机或端口时必须重新输入密码，禁止跨站点复用已保存凭据",
                             int(HTTPStatus.BAD_REQUEST),
                         )
-                    if not password:
-                        self._secrets.pop(connection_id, None)
                 elif old_user != cleaned_user and had_secret and not password:
                     raise SecurityBoundaryError(
                         "CREDENTIALS_REENTRY_REQUIRED",
                         "更改远程 WebDAV 登录用户名时必须重新输入密码",
                         int(HTTPStatus.BAD_REQUEST),
                     )
+                prev_target = dict(target)
+                had_prev_secret_key = connection_id in self._secrets
+                prev_secret_val = (
+                    dict(self._secrets[connection_id])
+                    if isinstance(self._secrets.get(connection_id), dict)
+                    else self._secrets.get(connection_id)
+                )
+                if old_origin != new_origin and not password:
+                    self._secrets.pop(connection_id, None)
                 target["name"] = cleaned_name
                 target["url"] = valid_url
                 target["username"] = cleaned_user
                 if password:
                     self._secrets[connection_id] = {"origin": new_origin, "password": password}
-                self._persist_locked()
+                try:
+                    self._persist_locked()
+                except Exception:
+                    target.clear()
+                    target.update(prev_target)
+                    if had_prev_secret_key:
+                        self._secrets[connection_id] = prev_secret_val
+                    else:
+                        self._secrets.pop(connection_id, None)
+                    raise
                 return self._public_connection_view(target)
 
             cid = f"conn-{secrets.token_hex(6)}"
@@ -574,7 +597,12 @@ class WebdavBackend:
             self._state["connections"].append(conn)
             if password:
                 self._secrets[cid] = {"origin": new_origin, "password": password}
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._state["connections"] = [c for c in self._state["connections"] if c["id"] != cid]
+                self._secrets.pop(cid, None)
+                raise
             return self._public_connection_view(conn)
 
     def delete_connection(self, *, connection_id: str) -> dict[str, Any]:
@@ -586,12 +614,24 @@ class WebdavBackend:
                     "仍有同步任务引用该远程 WebDAV 连接，请先删除关联任务",
                     int(HTTPStatus.CONFLICT),
                 )
-            before = len(self._state["connections"])
-            self._state["connections"] = [c for c in self._state["connections"] if c["id"] != connection_id]
-            if len(self._state["connections"]) == before:
+            prev_conns = list(self._state["connections"])
+            self._state["connections"] = [c for c in prev_conns if c["id"] != connection_id]
+            if len(self._state["connections"]) == len(prev_conns):
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "连接不存在", int(HTTPStatus.NOT_FOUND))
+            had_prev_secret = connection_id in self._secrets
+            prev_secret_val = (
+                dict(self._secrets[connection_id])
+                if isinstance(self._secrets.get(connection_id), dict)
+                else self._secrets.get(connection_id)
+            )
             self._secrets.pop(connection_id, None)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._state["connections"] = prev_conns
+                if had_prev_secret:
+                    self._secrets[connection_id] = prev_secret_val
+                raise
             return {"ok": True, "deletedConnectionId": connection_id}
 
     def list_remote_directories(self, *, connection_id: str, parent_path: str = "/") -> list[str]:
@@ -726,7 +766,11 @@ class WebdavBackend:
                 "lastRunText": "已保存 · 等待计划周期触发" if interval else "已保存 · 等待手动执行",
             }
             self._state["tasks"].insert(0, task)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                raise
             return dict(task)
 
     def _prepare_task_run_locked(
@@ -754,7 +798,11 @@ class WebdavBackend:
                 task["status"] = "failed"
                 task["serverConfirmedCompleted"] = False
                 task["lastRunText"] = "关联的远程连接已被移除"
-                self._persist_locked()
+                try:
+                    self._persist_locked()
+                except Exception:
+                    if raise_on_error:
+                        raise
             if raise_on_error:
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "关联的远程连接已被移除", int(HTTPStatus.CONFLICT))
             return None
@@ -781,7 +829,11 @@ class WebdavBackend:
                     task["status"] = "failed"
                     task["serverConfirmedCompleted"] = False
                     task["lastRunText"] = "同步预检未通过 · 请检查路径或远端连接配置"
-                self._persist_locked()
+                try:
+                    self._persist_locked()
+                except Exception:
+                    if raise_on_error:
+                        raise
             if raise_on_error:
                 raise
             return None
@@ -831,6 +883,16 @@ class WebdavBackend:
                 )
             except Exception:
                 if raise_on_error:
+                    with self._lock:
+                        task_ref = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
+                        if task_ref is not None:
+                            task_ref["status"] = "failed"
+                            task_ref["serverConfirmedCompleted"] = False
+                            task_ref["lastRunText"] = "同步失败 · 请核对远端 WebDAV 连通性或读写权限"
+                            try:
+                                self._persist_locked()
+                            except Exception:
+                                pass
                     raise
                 rc = 1
 
@@ -875,11 +937,11 @@ class WebdavBackend:
                 try:
                     self._persist_locked()
                 except Exception:
-                    if raise_on_error:
-                        raise
                     task_ref["status"] = "failed"
                     task_ref["serverConfirmedCompleted"] = False
                     task_ref["lastRunText"] = "同步结果写入状态失败 · 请检查宿主机存储空间"
+                    if raise_on_error:
+                        raise
                     return dict(task_ref)
                 return {"ok": True, "task": dict(task_ref)}
         finally:
@@ -945,6 +1007,10 @@ class WebdavBackend:
                     task_ref["status"] = "failed"
                     task_ref["serverConfirmedCompleted"] = False
                     task_ref["lastRunText"] = "同步启动失败 · 无法启动后台工作线程"
+                    if scheduled:
+                        interval = SCHEDULE_INTERVAL_SEC.get(str(task_ref.get("schedule") or ""))
+                        if interval:
+                            task_ref["nextRunAt"] = int(self.wall_clock()) + interval
                     try:
                         self._persist_locked()
                     except Exception:
@@ -987,8 +1053,13 @@ class WebdavBackend:
                         "该同步任务正在后台执行中，请等待当前传输结束后再删除",
                         int(HTTPStatus.CONFLICT),
                     )
-                self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
-                self._persist_locked()
+                prev_tasks = list(self._state["tasks"])
+                self._state["tasks"] = [t for t in prev_tasks if t["id"] != task_id]
+                try:
+                    self._persist_locked()
+                except Exception:
+                    self._state["tasks"] = prev_tasks
+                    raise
                 return {"ok": True, "deletedTaskId": task_id}
         res = self._start_task_async(task_id, raise_on_error=True, scheduled=False)
         assert res is not None
