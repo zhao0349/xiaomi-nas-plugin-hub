@@ -5286,6 +5286,141 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_level2_logout_and_task_delete_defer_pool_partials_while_pool_offline_until_remount(self) -> None:
+        from unittest import mock
+        from hub.services.cloudsync_service import CloudSyncBackend, RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            state_dir = root / "cs-offline-wipe-state"
+            mounted = [True]
+
+            gw = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                require_pool_ready=True,
+                require_pool_mount=True,
+                mount_checker=lambda _p: mounted[0],
+                start_workers=False,
+            )
+            try:
+                with mock.patch.object(
+                    gw,
+                    "verify_and_start_device_auth",
+                    return_value={"qrCodeToken": "qr-off", "qrUrl": "https://115.example/qr", "expiresInSec": 180},
+                ):
+                    backend.verify_and_save_app_id("115-open-884210")
+                with mock.patch.object(
+                    gw,
+                    "poll_device_auth",
+                    return_value={
+                        "status": "authorized",
+                        "accountId": "115-offline-acct",
+                        "accountName": "离线池清理测试账号",
+                        "accessToken": "tok-off-1",
+                    },
+                ):
+                    backend.poll_qr_session()
+
+                dl_task = backend.create_task(
+                    name="离线分片清理",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/CloudDocs",
+                    schedule="manual",
+                )
+                part_path = backend.create_tracked_partial_artifact(
+                    task_id=dl_task["id"],
+                    filename="archive.zip",
+                    content=b"partial-chunk-bytes",
+                    in_nas_dir=True,
+                )
+                self.assertTrue(part_path.exists())
+
+                # Simulate pool unmount (even when stub mountpoint dir still exists or is absent)
+                mounted[0] = False
+                offline_res = backend.logout_active_account(wipe_local_data=True)
+                self.assertIs(offline_res["ok"], False)
+                self.assertEqual(offline_res["logoutFailure"], "cleanup_incomplete")
+
+                st_mid = backend.get_status()
+                self.assertTrue(st_mid["cleanupIncomplete"])
+                self.assertEqual(st_mid["phase"], "connected")
+                self.assertEqual(len(st_mid["tasks"]), 1)
+                self.assertTrue(part_path.exists())
+
+                # Verify pending cleanup survives restart while pool remains offline
+                backend.close()
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    require_pool_ready=True,
+                    require_pool_mount=True,
+                    mount_checker=lambda _p: mounted[0],
+                    start_workers=False,
+                )
+                self.assertTrue(backend.get_status()["cleanupIncomplete"])
+                offline_retry = backend.logout_active_account(wipe_local_data=True)
+                self.assertIs(offline_retry["ok"], False)
+                self.assertEqual(offline_retry["logoutFailure"], "cleanup_incomplete")
+
+                # Remount pool -> continue_cleanup removes the pool `.part` file and completes logout
+                mounted[0] = True
+                clean_res = backend.logout_active_account(wipe_local_data=True)
+                self.assertIs(clean_res["ok"], True)
+                self.assertFalse(clean_res["cleanupIncomplete"])
+                self.assertEqual(clean_res["phase"], "qr_connecting")
+                self.assertFalse(part_path.exists())
+
+                # Also test `mutate_task(delete)` while pool is offline defers `.part` cleanup until remount!
+                with mock.patch.object(
+                    gw,
+                    "poll_device_auth",
+                    return_value={
+                        "status": "authorized",
+                        "accountId": "115-offline-acct",
+                        "accountName": "离线池清理测试账号",
+                        "accessToken": "tok-off-2",
+                    },
+                ):
+                    with mock.patch.object(
+                        gw,
+                        "verify_and_start_device_auth",
+                        return_value={"qrCodeToken": "qr-off-2", "qrUrl": "https://115.example/qr", "expiresInSec": 180},
+                    ):
+                        backend.start_qr_session()
+                    backend.poll_qr_session()
+                dl_task2 = backend.create_task(
+                    name="删任务离线分片",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/CloudDocs",
+                    schedule="manual",
+                )
+                part_path2 = backend.create_tracked_partial_artifact(
+                    task_id=dl_task2["id"],
+                    filename="video.mp4",
+                    content=b"partial-video-bytes",
+                    in_nas_dir=True,
+                )
+                mounted[0] = False
+                backend.mutate_task(task_id=dl_task2["id"], action="delete")
+                self.assertTrue(part_path2.exists())
+                mounted[0] = True
+                backend.tick_scheduler()
+                self.assertFalse(part_path2.exists())
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

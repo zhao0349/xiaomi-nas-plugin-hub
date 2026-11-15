@@ -3453,7 +3453,14 @@ class CloudSyncBackend:
         self._worker_thread: threading.Thread | None = None
         self._scheduler_thread: threading.Thread | None = None
         self._state = self._load_and_sanitize_state()
-        if self._state.pop("_needsSanitizePersist", False):
+        needs_persist = bool(self._state.pop("_needsSanitizePersist", False))
+        pool_ready_init = self.sandbox.is_pool_ready()
+        for acct_obj in (self._state.get("accounts") or {}).values():
+            if isinstance(acct_obj, dict) and self._reclaim_deferred_partials_locked(
+                acct_obj, pool_ready=pool_ready_init
+            ):
+                needs_persist = True
+        if needs_persist:
             self._persist_locked()
         if start_workers:
             self.start_background_workers()
@@ -3956,6 +3963,7 @@ class CloudSyncBackend:
                     "incrementalManifest": {},
                     "logs": [],
                     "cleanupPendingArtifacts": [],
+                    "deferredPartialCleanup": [],
                 }
                 self._account_work_dir(acct_id)
 
@@ -4241,11 +4249,22 @@ class CloudSyncBackend:
                 task["hasCompletedHistory"] = True
                 task["status"] = "completed"
                 task["lastRunText"] = "刚刚完成 · 远端完整性校验通过"
-                for raw_p in list(task.get("partialArtifacts") or []):
-                    try:
-                        self._artifact_remover(Path(raw_p))
-                    except OSError:
-                        pass
+                raw_partials = list(task.get("partialArtifacts") or [])
+                if raw_partials:
+                    pool_ready = self.sandbox.is_pool_ready()
+                    deferred = list(acct.get("deferredPartialCleanup") or [])
+                    for raw_p in raw_partials:
+                        p_obj = Path(raw_p)
+                        if self._is_pool_path(p_obj) and not pool_ready:
+                            if raw_p not in deferred:
+                                deferred.append(raw_p)
+                            continue
+                        try:
+                            self._artifact_remover(p_obj)
+                        except OSError:
+                            if raw_p not in deferred:
+                                deferred.append(raw_p)
+                    acct["deferredPartialCleanup"] = deferred
                 task["partialArtifacts"] = []
                 acct["completedPaths"] = self._collect_completed_paths(acct)
             elif clamped >= 100:
@@ -4306,6 +4325,11 @@ class CloudSyncBackend:
             if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid"):
                 return []
             acct = self._state["accounts"][active_id]
+            if self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready()):
+                try:
+                    self._persist_locked()
+                except (OSError, SecurityBoundaryError):
+                    pass
             if acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts") or not acct.get("accessToken"):
                 return []
 
@@ -4398,12 +4422,56 @@ class CloudSyncBackend:
             self._job_cond.wait(timeout=min(0.1, rem))
         return True
 
+    def _is_pool_path(self, candidate: Path) -> bool:
+        raw_cand = Path(os.path.abspath(os.fspath(candidate)))
+        try:
+            res_cand = candidate.resolve()
+        except OSError:
+            res_cand = raw_cand
+        for base in (self.sandbox._raw_pool_mount, self.sandbox.pool_mount):
+            for cand in (raw_cand, res_cand):
+                try:
+                    cand.relative_to(base)
+                    return True
+                except ValueError:
+                    pass
+        return False
+
+    def _reclaim_deferred_partials_locked(self, acct: dict[str, Any], *, pool_ready: bool) -> bool:
+        pending = list(acct.get("deferredPartialCleanup") or [])
+        if not pending:
+            return False
+        remaining: list[str] = []
+        for raw_p in pending:
+            if not isinstance(raw_p, str) or not raw_p:
+                continue
+            p_obj = Path(raw_p)
+            if self._is_pool_path(p_obj) and not pool_ready:
+                remaining.append(raw_p)
+                continue
+            try:
+                if p_obj.exists() or p_obj.is_symlink():
+                    self._artifact_remover(p_obj)
+            except OSError:
+                remaining.append(raw_p)
+        if remaining != pending:
+            acct["deferredPartialCleanup"] = remaining
+            return True
+        return False
+
     def _collect_account_wipe_candidates_locked(
         self,
         account_id: str,
         acct: dict[str, Any],
+        *,
+        pool_ready: bool | None = None,
     ) -> list[str]:
+        if pool_ready is None:
+            pool_ready = self.sandbox.is_pool_ready()
         candidate_artifacts: list[str] = list(acct.get("cleanupPendingArtifacts") or [])
+        for raw_def in acct.get("deferredPartialCleanup") or []:
+            if isinstance(raw_def, str) and raw_def not in candidate_artifacts:
+                candidate_artifacts.append(raw_def)
         acct_slug = self._account_storage_slug(account_id)
         part_prefix = f".{self.provider_id}.{acct_slug}."
 
@@ -4412,7 +4480,7 @@ class CloudSyncBackend:
                 if isinstance(p_str, str) and p_str not in candidate_artifacts:
                     candidate_artifacts.append(p_str)
             nas_path_str = task.get("nasPath")
-            if isinstance(nas_path_str, str):
+            if pool_ready and isinstance(nas_path_str, str):
                 try:
                     _, host_nas = self.sandbox.normalize_logical_and_host_path(nas_path_str)
                     if host_nas.is_dir() and not host_nas.is_symlink():
@@ -4948,11 +5016,22 @@ class CloudSyncBackend:
                     return {"ok": True, "deletedTaskId": task_id}
                 cur_tasks: list[dict[str, Any]] = acct.get("tasks", [])
                 cur_task = next((t for t in cur_tasks if t["id"] == task_id), task)
+                pool_ready = self.sandbox.is_pool_ready()
+                self._reclaim_deferred_partials_locked(acct, pool_ready=pool_ready)
+                deferred = list(acct.get("deferredPartialCleanup") or [])
                 for raw_p in list(cur_task.get("partialArtifacts") or []):
+                    p_obj = Path(raw_p)
+                    if self._is_pool_path(p_obj) and not pool_ready:
+                        if raw_p not in deferred:
+                            deferred.append(raw_p)
+                        continue
                     try:
-                        self._artifact_remover(Path(raw_p))
+                        if p_obj.exists() or p_obj.is_symlink():
+                            self._artifact_remover(p_obj)
                     except OSError:
-                        pass
+                        if raw_p not in deferred:
+                            deferred.append(raw_p)
+                acct["deferredPartialCleanup"] = deferred
                 manifests_dir = (
                     self.state_dir / "accounts" / self._account_storage_slug(active_id) / "manifests"
                 )
@@ -5044,7 +5123,8 @@ class CloudSyncBackend:
             acct["completedPaths"] = completed_summary
 
             if not self._wait_for_account_io_quiescence_locked(active_id):
-                pending = self._collect_account_wipe_candidates_locked(active_id, acct)
+                pool_ready = self.sandbox.is_pool_ready()
+                pending = self._collect_account_wipe_candidates_locked(active_id, acct, pool_ready=pool_ready)
                 acct["cleanupPendingArtifacts"] = pending or [
                     str(self.state_dir / "accounts" / self._account_storage_slug(active_id))
                 ]
@@ -5063,10 +5143,16 @@ class CloudSyncBackend:
                     "alreadyLoggedOut": True,
                 }
 
-            candidate_artifacts = self._collect_account_wipe_candidates_locked(active_id, acct)
+            pool_ready = self.sandbox.is_pool_ready()
+            candidate_artifacts = self._collect_account_wipe_candidates_locked(
+                active_id, acct, pool_ready=pool_ready
+            )
             failed_artifacts: list[str] = []
             for artifact_str in candidate_artifacts:
                 artifact_path = Path(artifact_str)
+                if self._is_pool_path(artifact_path) and not pool_ready:
+                    failed_artifacts.append(artifact_str)
+                    continue
                 try:
                     if artifact_path.exists() or artifact_path.is_symlink():
                         self._artifact_remover(artifact_path)
@@ -5076,6 +5162,7 @@ class CloudSyncBackend:
             if failed_artifacts:
                 # Keep activeAccountId bound so user can click "继续清理" (`continue_cleanup`) for the same account!
                 acct["cleanupPendingArtifacts"] = failed_artifacts
+                acct["deferredPartialCleanup"] = []
                 self._persist_locked()
                 return {
                     "ok": False,
@@ -5092,6 +5179,7 @@ class CloudSyncBackend:
             acct["incrementalManifest"] = {}
             acct["logs"] = []
             acct["cleanupPendingArtifacts"] = []
+            acct["deferredPartialCleanup"] = []
             acct["accessToken"] = ""
             acct["refreshToken"] = ""
             self._state["activeAccountId"] = None
