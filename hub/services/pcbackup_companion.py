@@ -23,6 +23,9 @@ import argparse
 import ipaddress
 import json
 import secrets
+import subprocess
+import sys
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
@@ -34,6 +37,10 @@ from ..security import LoginRateLimiter
 COMPANION_DEFAULT_HOST = "127.0.0.1"
 COMPANION_DEFAULT_PORT = 19303
 COMPANION_TOKEN_HEADER = "X-PCBackup-Companion-Token"
+
+
+class FolderPickerUnavailableError(RuntimeError):
+    """Raised when the desktop OS folder picker cannot be initialized."""
 
 
 def normalize_origin(origin: str) -> str | None:
@@ -49,23 +56,50 @@ def normalize_origin(origin: str) -> str | None:
 
 
 def _default_native_folder_picker() -> str | None:
-    """Invoke the local PC OS folder picker via standard-library tkinter when run interactively."""
+    """Invoke the local PC OS folder picker in a short-lived process so Tk runs on its main thread."""
+    picker_script = (
+        "import json\n"
+        "try:\n"
+        "    import tkinter as tk\n"
+        "    from tkinter import filedialog\n"
+        "    root = tk.Tk()\n"
+        "    root.withdraw()\n"
+        "    try:\n"
+        "        root.attributes('-topmost', True)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    selected = filedialog.askdirectory(mustexist=True, title='选择这台电脑上要备份的源目录')\n"
+        "    root.destroy()\n"
+        "    cleaned = (selected or '').strip()\n"
+        "    print(json.dumps({'ok': True, 'path': cleaned or None}))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'ok': False, 'error': str(exc)}))\n"
+    )
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            root.attributes("-topmost", True)
-        except Exception:
-            pass
-        selected = filedialog.askdirectory(mustexist=True, title="选择这台电脑上要备份的源目录")
-        root.destroy()
-        cleaned = (selected or "").strip()
-        return cleaned if cleaned else None
-    except Exception:
-        return None
+        proc = subprocess.run(
+            [sys.executable, "-c", picker_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise FolderPickerUnavailableError(f"无法启动桌面目录选择器: {exc}") from exc
+    if proc.returncode != 0:
+        raise FolderPickerUnavailableError("桌面目录选择器进程异常退出")
+    raw_out = (proc.stdout or "").strip().splitlines()
+    if not raw_out:
+        raise FolderPickerUnavailableError("桌面目录选择器未返回结果")
+    try:
+        res = json.loads(raw_out[-1])
+    except ValueError as exc:
+        raise FolderPickerUnavailableError("桌面目录选择器返回了无效结果") from exc
+    if not isinstance(res, dict) or not res.get("ok"):
+        raise FolderPickerUnavailableError(str((res or {}).get("error") or "桌面目录选择器不可用"))
+    path_val = res.get("path")
+    return str(path_val).strip() if isinstance(path_val, str) and path_val.strip() else None
 
 
 class PcBackupCompanionServer(ThreadingHTTPServer):
@@ -107,6 +141,7 @@ class PcBackupCompanionServer(ThreadingHTTPServer):
         self.companion_token = cleaned_token
         self.allowed_origins = norm_origins
         self.folder_picker = folder_picker
+        self.picker_lock = threading.Lock()
         self.token_limiter = LoginRateLimiter(max_failures=6, window_sec=60.0, cooldown_sec=30.0)
         super().__init__((host, port), PcBackupCompanionRequestHandler)
 
@@ -133,7 +168,7 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
         raw_origin = self.headers.get("Origin", "").strip()
         norm = normalize_origin(raw_origin)
         if norm and norm in self.comp_server.allowed_origins:
-            return raw_origin.rstrip("/")
+            return norm
         return None
 
     def _drain_small_body(self, max_bytes: int = 2048) -> None:
@@ -285,7 +320,24 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
             return
 
         self.comp_server.token_limiter.record_success(matched_origin)
-        selected = self.comp_server.folder_picker()
+        try:
+            with self.comp_server.picker_lock:
+                selected = self.comp_server.folder_picker()
+            if selected is not None and not isinstance(selected, str):
+                raise TypeError(f"folder_picker returned invalid type: {type(selected).__name__}")
+        except Exception:
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "ok": False,
+                    "cancelled": False,
+                    "errorCode": "FOLDER_PICKER_UNAVAILABLE",
+                    "error": "桌面目录选择器当前不可用（请检查桌面环境或 tkinter 支持）",
+                    "deviceScope": "local_pc",
+                },
+                matched_origin=matched_origin,
+            )
+            return
         if not selected or not selected.strip():
             self._send_json(
                 HTTPStatus.OK,

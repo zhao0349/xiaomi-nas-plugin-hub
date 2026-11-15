@@ -372,9 +372,17 @@ def _parse_strict_yaml_tokens(
             if inline_kv is not None:
                 k0, v0_raw = inline_kv
                 entry_map: dict[str, Any] = {}
-                item_child_min = base_indent + 1
+                after_dash = txt[1:]
+                k0_col = base_indent + 1 + (len(after_dash) - len(after_dash.lstrip(" ")))
                 if v0_raw == "":
-                    v0_parsed, idx = _parse_strict_yaml_tokens(tokens, idx, item_child_min)
+                    if idx >= len(tokens) or tokens[idx][0] <= base_indent:
+                        v0_parsed = None
+                    elif tokens[idx][0] == k0_col and not (
+                        tokens[idx][2] == "-" or tokens[idx][2].startswith("- ")
+                    ):
+                        v0_parsed = None
+                    else:
+                        v0_parsed, idx = _parse_strict_yaml_tokens(tokens, idx, k0_col)
                 else:
                     v0_parsed = _parse_yaml_scalar(v0_raw)
                 entry_map[k0] = v0_parsed
@@ -649,6 +657,8 @@ def audit_and_rewrite_compose_yaml(
     sandbox: DataPoolSandbox,
     *,
     stack_name: str | None = None,
+    create_host_dirs: bool = True,
+    out_pending_dirs: list[str] | None = None,
 ) -> str:
     """Parse Compose YAML/JSON into an AST, enforce zero-trust host boundaries, and emit canonical JSON."""
     doc = parse_compose_document(yaml_text)
@@ -739,16 +749,49 @@ def audit_and_rewrite_compose_yaml(
                             f"命名卷 {v_name} 包含不允许的 driver_opts 参数",
                         )
                     if drv_opts:
-                        dev_path = str(drv_opts.get("device") or "")
+                        opt_type = drv_opts.get("type")
+                        if opt_type is not None:
+                            if not isinstance(opt_type, str) or opt_type.strip().lower() != "none":
+                                raise SecurityBoundaryError(
+                                    "SYSTEM_MOUNT_DENIED",
+                                    "命名卷 driver_opts.type 仅允许为 none",
+                                )
+                        opt_o = drv_opts.get("o")
+                        norm_o_tokens: list[str] | None = None
+                        if opt_o is not None:
+                            if not isinstance(opt_o, str) or not opt_o.strip():
+                                raise SecurityBoundaryError(
+                                    "SYSTEM_MOUNT_DENIED",
+                                    "命名卷 driver_opts.o 参数无效",
+                                )
+                            norm_o_tokens = [tok.strip().lower() for tok in opt_o.split(",") if tok.strip()]
+                            if not norm_o_tokens or "bind" not in norm_o_tokens or any(
+                                tok not in ("bind", "ro", "rw") for tok in norm_o_tokens
+                            ):
+                                raise SecurityBoundaryError(
+                                    "SYSTEM_MOUNT_DENIED",
+                                    "命名卷 driver_opts.o 仅允许安全的 bind / ro / rw 挂载参数",
+                                )
+                        raw_dev = drv_opts.get("device")
+                        if not isinstance(raw_dev, str) or not raw_dev.strip():
+                            raise SecurityBoundaryError(
+                                "SYSTEM_MOUNT_DENIED",
+                                "禁止声明未限定合法数据池 device 路径的 driver_opts",
+                            )
                         try:
-                            norm_dev, host_dev = sandbox.normalize_logical_and_host_path(dev_path)
+                            norm_dev, host_dev = sandbox.normalize_logical_and_host_path(raw_dev)
                         except SecurityBoundaryError as exc:
                             raise SecurityBoundaryError(
                                 "SYSTEM_MOUNT_DENIED",
                                 "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
                             ) from exc
                         pending_host_dirs.append(norm_dev)
-                        clean_v_cfg["driver_opts"] = {**drv_opts, "device": host_dev.as_posix()}
+                        clean_drv_opts: dict[str, str] = {"device": host_dev.as_posix()}
+                        if opt_type is not None:
+                            clean_drv_opts["type"] = "none"
+                        if norm_o_tokens is not None:
+                            clean_drv_opts["o"] = ",".join(norm_o_tokens)
+                        clean_v_cfg["driver_opts"] = clean_drv_opts
                 raw_labels = v_cfg.get("labels")
                 if raw_labels is not None:
                     if not isinstance(raw_labels, dict):
@@ -878,7 +921,14 @@ def audit_and_rewrite_compose_yaml(
                 int(HTTPStatus.BAD_REQUEST),
             )
 
-        img_val = str(svc_cfg.get("image") or "").strip()
+        raw_img = svc_cfg.get("image")
+        if not isinstance(raw_img, str):
+            raise SecurityBoundaryError(
+                "INVALID_IMAGE_REF",
+                f"服务 {svc_name} 必须指定字符串类型的镜像引用 (image)",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        img_val = raw_img.strip()
         if not IMAGE_REF_RE.fullmatch(img_val) or img_val.startswith("-"):
             raise SecurityBoundaryError(
                 "INVALID_IMAGE_REF",
@@ -895,7 +945,14 @@ def audit_and_rewrite_compose_yaml(
             clean_svc["cap_add"] = clean_caps
 
         if "container_name" in clean_svc:
-            cname = str(clean_svc["container_name"] or "").strip()
+            raw_cname = clean_svc["container_name"]
+            if not isinstance(raw_cname, str):
+                raise SecurityBoundaryError(
+                    "INVALID_CONTAINER_REF",
+                    "container_name 必须为字符串",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            cname = raw_cname.strip()
             if is_protected_container_name(cname):
                 raise SecurityBoundaryError(
                     "PROTECTED_CONTAINER",
@@ -907,7 +964,16 @@ def audit_and_rewrite_compose_yaml(
 
         if "restart" in clean_svc:
             r_raw = clean_svc["restart"]
-            r_str = "no" if r_raw is False else str(r_raw).strip()
+            if r_raw is False:
+                r_str = "no"
+            elif isinstance(r_raw, str):
+                r_str = r_raw.strip()
+            else:
+                raise SecurityBoundaryError(
+                    "INVALID_RESTART_POLICY",
+                    f"服务 {svc_name} 的 restart 策略不合法",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
             if r_str not in VALID_RESTART_POLICIES:
                 raise SecurityBoundaryError(
                     "INVALID_RESTART_POLICY",
@@ -927,8 +993,11 @@ def audit_and_rewrite_compose_yaml(
 
         clean_services[svc_name] = clean_svc
 
-    for logical_dir in pending_host_dirs:
-        sandbox.ensure_host_dir(logical_dir)
+    if out_pending_dirs is not None:
+        out_pending_dirs.extend(pending_host_dirs)
+    if create_host_dirs:
+        for logical_dir in pending_host_dirs:
+            sandbox.ensure_host_dir(logical_dir)
 
     sanitized_doc["services"] = clean_services
     return json.dumps(sanitized_doc, ensure_ascii=False, indent=2) + "\n"
@@ -1015,7 +1084,7 @@ class DockerCtlBackend:
     def _load_image_meta(self) -> dict[str, int]:
         loaded = read_private_json(self.image_meta_file, default={})
         if isinstance(loaded, dict):
-            return {str(k): int(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, int)}
+            return {k: v for k, v in loaded.items() if isinstance(k, str) and type(v) is int}
         return {}
 
     def _save_image_meta_locked(self) -> None:
@@ -1059,7 +1128,16 @@ class DockerCtlBackend:
         for line in out.splitlines():
             if not line.strip():
                 continue
-            item = json.loads(line)
+            try:
+                item = json.loads(line)
+            except ValueError as exc:
+                raise SecurityBoundaryError(
+                    "DAEMON_UNAVAILABLE",
+                    "Docker 守护进程返回了无效的容器列表数据",
+                    int(HTTPStatus.BAD_GATEWAY),
+                ) from exc
+            if not isinstance(item, dict):
+                continue
             cid = str(item.get("ID") or "").strip()
             cname = str(item.get("Names") or "").strip().lstrip("/")
             raw_state = str(item.get("State") or "").strip().lower()
@@ -1103,23 +1181,34 @@ class DockerCtlBackend:
                     if pol_clean in VALID_RESTART_POLICIES:
                         policy_by_full_id[full_id.strip()] = pol_clean
                 for entry in raw_containers:
-                    full_id = entry.pop("fullId", "")
+                    full_id = entry.get("fullId", "")
                     if full_id in policy_by_full_id:
                         entry["restartPolicy"] = policy_by_full_id[full_id]
-            else:
-                for entry in raw_containers:
-                    entry.pop("fullId", None)
+        for entry in raw_containers:
+            entry.pop("fullId", None)
         return raw_containers
 
     def list_images(
         self,
         sort_order: str = "pulled_desc",
         containers_snapshot: list[dict[str, Any]] | None = None,
+        *,
+        prune_missing_meta: bool = False,
     ) -> list[dict[str, Any]]:
         if sort_order not in VALID_IMAGE_SORTS:
             raise SecurityBoundaryError("INVALID_SORT_ORDER", "不支持的镜像排序方式", int(HTTPStatus.BAD_REQUEST))
         containers = self.list_containers() if containers_snapshot is None else containers_snapshot
         used_images = {c["image"] for c in containers}
+        norm_used: set[str] = set()
+        for u_img in used_images:
+            u_clean = str(u_img or "").strip()
+            if not u_clean:
+                continue
+            norm_used.add(u_clean)
+            if u_clean.startswith("docker.io/library/"):
+                norm_used.add(u_clean.removeprefix("docker.io/library/"))
+            elif u_clean.startswith("docker.io/"):
+                norm_used.add(u_clean.removeprefix("docker.io/"))
 
         rc, out, err = self.cmd_runner([self.docker_bin, "images", "--no-trunc", "--format", "{{json .}}"], 15.0)
         if rc != 0:
@@ -1128,28 +1217,54 @@ class DockerCtlBackend:
         now_ms = int(self.wall_clock() * 1000)
         images: list[dict[str, Any]] = []
         dirty_meta = False
+        live_meta_keys: set[str] = set()
         with self._lock:
             for line in out.splitlines():
                 if not line.strip():
                     continue
-                item = json.loads(line)
+                try:
+                    item = json.loads(line)
+                except ValueError as exc:
+                    raise SecurityBoundaryError(
+                        "DAEMON_UNAVAILABLE",
+                        "Docker 守护进程返回了无效的镜像列表数据",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    ) from exc
+                if not isinstance(item, dict):
+                    continue
                 img_id = str(item.get("ID") or "").strip()
                 repo = str(item.get("Repository") or "<none>").strip()
-                tag = str(item.get("Tag") or "latest").strip()
+                raw_tag = str(item.get("Tag") or "").strip()
+                tag = raw_tag or ("<none>" if repo == "<none>" else "latest")
                 ref_key = f"{repo}:{tag}"
+                if img_id:
+                    live_meta_keys.add(img_id)
+                if repo != "<none>" and tag != "<none>":
+                    live_meta_keys.add(ref_key)
                 created_at_str = str(item.get("CreatedAt") or "")
                 created_ms = _parse_iso_timestamp_ms(created_at_str) or now_ms
                 if ref_key in self._pulled_at_map:
-                    pulled_ms = int(self._pulled_at_map[ref_key])
-                    self._pulled_at_map[img_id] = pulled_ms
+                    pulled_ms = int(self._pulled_at_map.pop(ref_key))
+                    if img_id:
+                        self._pulled_at_map[img_id] = pulled_ms
                     dirty_meta = True
                 elif img_id in self._pulled_at_map:
                     pulled_ms = int(self._pulled_at_map[img_id])
                 else:
                     pulled_ms = created_ms
-                    self._pulled_at_map[img_id] = pulled_ms
-                    dirty_meta = True
 
+                raw_hex_id = img_id.removeprefix("sha256:")
+                repo_short = (
+                    repo.removeprefix("docker.io/library/")
+                    if repo.startswith("docker.io/library/")
+                    else (repo.removeprefix("docker.io/") if repo.startswith("docker.io/") else repo)
+                )
+                in_use = (
+                    (repo != "<none>" and tag != "<none>" and (ref_key in norm_used or f"{repo_short}:{tag}" in norm_used))
+                    or (repo != "<none>" and tag == "latest" and (repo in norm_used or repo_short in norm_used))
+                    or bool(img_id and img_id in norm_used)
+                    or bool(raw_hex_id and (raw_hex_id in norm_used or raw_hex_id[:12] in norm_used))
+                )
                 images.append(
                     {
                         "id": img_id[:19] if img_id.startswith("sha256:") else img_id[:12],
@@ -1162,9 +1277,15 @@ class DockerCtlBackend:
                             pulled_ms / 1000.0, tz=datetime.timezone.utc
                         ).strftime("%Y-%m-%d %H:%M UTC"),
                         "createdAtLabel": str(item.get("CreatedSince") or created_at_str or "--"),
-                        "inUse": ref_key in used_images or repo in used_images or img_id in used_images,
+                        "inUse": in_use,
                     }
                 )
+            if prune_missing_meta:
+                stale_keys = [k for k in self._pulled_at_map if k not in live_meta_keys]
+                if stale_keys:
+                    for k in stale_keys:
+                        self._pulled_at_map.pop(k, None)
+                    dirty_meta = True
             if dirty_meta:
                 self._save_image_meta_locked()
 
@@ -1218,24 +1339,49 @@ class DockerCtlBackend:
         )
         if rc != 0:
             raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
+        protected_rows: list[tuple[str, str, str]] = []
+        non_protected_exact: set[str] = set()
         for line in out.splitlines():
             if not line.strip():
                 continue
-            item = json.loads(line)
+            try:
+                item = json.loads(line)
+            except ValueError as exc:
+                raise SecurityBoundaryError(
+                    "DAEMON_UNAVAILABLE",
+                    "Docker 守护进程返回了无效的容器列表数据",
+                    int(HTTPStatus.BAD_GATEWAY),
+                ) from exc
+            if not isinstance(item, dict):
+                continue
             full_id = str(item.get("ID") or "").strip().lower()
             short_id = full_id[:12]
             cname = str(item.get("Names") or "").strip().lstrip("/")
-            if not is_protected_container_name(cname):
+            if is_protected_container_name(cname):
+                protected_rows.append((full_id, short_id, cname.lower()))
+            else:
+                if cname:
+                    non_protected_exact.add(cname.lower())
+                if full_id:
+                    non_protected_exact.add(full_id)
+                if short_id:
+                    non_protected_exact.add(short_id)
+
+        for raw in refs:
+            cleaned = raw.strip().lstrip("/").lower()
+            if not cleaned:
                 continue
-            for raw in refs:
-                cleaned = raw.strip().lstrip("/").lower()
-                if not cleaned:
-                    continue
+            for full_id, short_id, cname_low in protected_rows:
                 if (
-                    cleaned == cname.lower()
-                    or (full_id and (cleaned == full_id or full_id.startswith(cleaned)))
+                    cleaned == cname_low
+                    or (full_id and cleaned == full_id)
                     or (short_id and cleaned == short_id)
                 ):
+                    return True
+            if cleaned in non_protected_exact:
+                continue
+            for full_id, _, _ in protected_rows:
+                if full_id and full_id.startswith(cleaned):
                     return True
         return False
 
@@ -1312,7 +1458,35 @@ class DockerCtlBackend:
         rc, _, err = self.cmd_runner([self.docker_bin, "rmi", cleaned_ref], 30.0)
         if rc != 0:
             raise classify_docker_cli_error(err)
-        return {"ok": True, "removedImage": cleaned_ref, "images": self.list_images("pulled_desc")}
+        norm_ref = cleaned_ref if ":" in cleaned_ref.split("/")[-1] else f"{cleaned_ref}:latest"
+        with self._lock:
+            changed = False
+            for key in (cleaned_ref, norm_ref):
+                if key in self._pulled_at_map:
+                    self._pulled_at_map.pop(key, None)
+                    changed = True
+            for k in [
+                existing
+                for existing in self._pulled_at_map
+                if existing == cleaned_ref
+                or (
+                    existing.startswith("sha256:")
+                    and (
+                        existing == cleaned_ref
+                        or existing.removeprefix("sha256:").startswith(cleaned_ref.removeprefix("sha256:"))
+                    )
+                )
+            ]:
+                if len(cleaned_ref.removeprefix("sha256:")) >= 4:
+                    self._pulled_at_map.pop(k, None)
+                    changed = True
+            if changed:
+                self._save_image_meta_locked()
+        return {
+            "ok": True,
+            "removedImage": cleaned_ref,
+            "images": self.list_images("pulled_desc", prune_missing_meta=True),
+        }
 
     def _verify_compose_volume_ownership(self, stack_name: str, safe_doc: dict[str, Any]) -> None:
         top_vols = safe_doc.get("volumes")
@@ -1357,14 +1531,75 @@ class DockerCtlBackend:
                     f"Docker 命名卷 {vol_name} 已存在但不归属当前编排栈 ({stack_name})，拒绝跨项目挂载",
                 )
             opts = vol_info.get("Options") if isinstance(vol_info.get("Options"), dict) else {}
-            if "device" in opts:
-                try:
-                    self.sandbox.normalize_logical_and_host_path(str(opts.get("device") or ""))
-                except SecurityBoundaryError as exc:
+            if opts:
+                opt_type = opts.get("type")
+                if opt_type is not None and (
+                    not isinstance(opt_type, str) or opt_type.strip().lower() != "none"
+                ):
                     raise SecurityBoundaryError(
                         "SYSTEM_MOUNT_DENIED",
-                        f"已有命名卷 {vol_name} 的底层挂载路径越出当前机主数据池",
-                    ) from exc
+                        f"已有命名卷 {vol_name} 的 driver_opts.type 不符合安全基线",
+                    )
+                opt_o = opts.get("o")
+                if opt_o is not None:
+                    if not isinstance(opt_o, str) or not opt_o.strip():
+                        raise SecurityBoundaryError(
+                            "SYSTEM_MOUNT_DENIED",
+                            f"已有命名卷 {vol_name} 的 driver_opts.o 参数非法",
+                        )
+                    o_tokens = [tok.strip().lower() for tok in opt_o.split(",") if tok.strip()]
+                    if not o_tokens or "bind" not in o_tokens or any(
+                        tok not in ("bind", "ro", "rw") for tok in o_tokens
+                    ):
+                        raise SecurityBoundaryError(
+                            "SYSTEM_MOUNT_DENIED",
+                            f"已有命名卷 {vol_name} 包含高危挂载选项",
+                        )
+                if "device" in opts:
+                    dev_raw = opts.get("device")
+                    if not isinstance(dev_raw, str) or not dev_raw.strip():
+                        raise SecurityBoundaryError(
+                            "SYSTEM_MOUNT_DENIED",
+                            f"已有命名卷 {vol_name} 的 device 路径无效",
+                        )
+                    dev_str = dev_raw.strip()
+                    try:
+                        dev_check_input = dev_str
+                        if not dev_str.startswith("/nas/pool0/"):
+                            if "\x00" in dev_str or "\\" in dev_str or not dev_str.startswith("/"):
+                                raise SecurityBoundaryError("SYSTEM_MOUNT_DENIED", "路径格式非法")
+                            raw_parts = [seg for seg in dev_str.split("/") if seg != ""]
+                            if any(seg in (".", "..") for seg in raw_parts):
+                                raise SecurityBoundaryError("SYSTEM_MOUNT_DENIED", "禁止包含路径穿越段")
+                            cand_path = Path("/" + "/".join(raw_parts))
+                            rel_host: Path | None = None
+                            for root_cand in (
+                                self.sandbox.data_root,
+                                self.sandbox._raw_pool_mount / self.sandbox.owner_id / "data",
+                            ):
+                                try:
+                                    rel_host = cand_path.relative_to(root_cand)
+                                    break
+                                except ValueError:
+                                    continue
+                            if rel_host is not None:
+                                rel_posix = rel_host.as_posix()
+                                dev_check_input = (
+                                    self.sandbox.default_logical_root
+                                    if rel_posix == "."
+                                    else f"{self.sandbox.default_logical_root}/{rel_posix}"
+                                )
+                        self.sandbox.normalize_logical_and_host_path(dev_check_input)
+                    except SecurityBoundaryError as exc:
+                        raise SecurityBoundaryError(
+                            "SYSTEM_MOUNT_DENIED",
+                            f"已有命名卷 {vol_name} 的底层挂载路径越出当前机主数据池",
+                        ) from exc
+                elif opt_type is not None or opt_o is not None:
+                    raise SecurityBoundaryError(
+                        "SYSTEM_MOUNT_DENIED",
+                        f"已有命名卷 {vol_name} 缺少安全的 device 数据池约束",
+                    )
 
     def deploy_compose_stack(self, *, stack_name: str, yaml_text: str) -> dict[str, Any]:
         cleaned_stack = (stack_name or "").strip().lower()
@@ -1375,8 +1610,39 @@ class DockerCtlBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
         with self._get_stack_lock(cleaned_stack):
-            safe_yaml = audit_and_rewrite_compose_yaml(yaml_text, self.sandbox, stack_name=cleaned_stack)
+            pending_host_dirs: list[str] = []
+            safe_yaml = audit_and_rewrite_compose_yaml(
+                yaml_text,
+                self.sandbox,
+                stack_name=cleaned_stack,
+                create_host_dirs=False,
+                out_pending_dirs=pending_host_dirs,
+            )
             self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
+
+            created_bind_dirs: list[Path] = []
+            try:
+                for logical_dir in pending_host_dirs:
+                    _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
+                    rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                    probe = self.sandbox.data_root
+                    missing_segs: list[Path] = []
+                    for seg in rel_segs:
+                        probe = probe / seg
+                        if not probe.exists() and not probe.is_symlink():
+                            missing_segs.append(probe)
+                    self.sandbox.ensure_host_dir(logical_dir)
+                    for seg_path in missing_segs:
+                        if seg_path not in created_bind_dirs:
+                            created_bind_dirs.append(seg_path)
+            except Exception:
+                for created_dir in reversed(created_bind_dirs):
+                    try:
+                        created_dir.rmdir()
+                    except OSError:
+                        pass
+                raise
+
             stack_path = self.compose_dir / cleaned_stack
             stack_existed_before = stack_path.exists() or stack_path.is_symlink()
             stack_dir = ensure_private_dir(stack_path, mode=0o700)
@@ -1407,6 +1673,11 @@ class DockerCtlBackend:
                             stack_dir.rmdir()
                         except OSError:
                             pass
+                for created_dir in reversed(created_bind_dirs):
+                    try:
+                        created_dir.rmdir()
+                    except OSError:
+                        pass
 
             try:
                 atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
@@ -1500,10 +1771,29 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=False):
                 return
             cid = params.get("id", [""])[0]
-            tail = int(params.get("tail", ["200"])[0] or "200")
+            raw_tail = params.get("tail", ["200"])[0] or "200"
+            try:
+                tail = int(raw_tail)
+            except ValueError as exc:
+                raise SecurityBoundaryError(
+                    "INVALID_TAIL",
+                    "tail 参数必须为整数",
+                    int(HTTPStatus.BAD_REQUEST),
+                ) from exc
             self._send_json(HTTPStatus.OK, self.dk_server.backend.get_container_logs(container_id=cid, tail=tail))
             return
         super().handle_api_get(base_prefix, sub_path, query)
+
+    @staticmethod
+    def _req_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str:
+        if key not in body or body[key] is None:
+            if default is not None:
+                return default
+            raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"缺少字符串字段 {key}", int(HTTPStatus.BAD_REQUEST))
+        val = body[key]
+        if not isinstance(val, str):
+            raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为字符串", int(HTTPStatus.BAD_REQUEST))
+        return val
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/containers/action":
@@ -1511,13 +1801,17 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(max_bytes=8192, allowed_keys={"id", "ids", "action"})
             raw_targets: list[str] = []
-            if isinstance(body.get("id"), str):
+            if "id" in body and body["id"] is not None:
+                if not isinstance(body["id"], str):
+                    raise SecurityBoundaryError("INVALID_FIELD_TYPE", "字段 id 必须为字符串", int(HTTPStatus.BAD_REQUEST))
                 raw_targets.append(body["id"])
-            if isinstance(body.get("ids"), list):
-                raw_targets.extend(str(x) for x in body["ids"])
+            if "ids" in body and body["ids"] is not None:
+                if not isinstance(body["ids"], list) or any(not isinstance(x, str) for x in body["ids"]):
+                    raise SecurityBoundaryError("INVALID_FIELD_TYPE", "字段 ids 必须为字符串列表", int(HTTPStatus.BAD_REQUEST))
+                raw_targets.extend(body["ids"])
             res = self.dk_server.backend.container_action(
                 targets=raw_targets,
-                action=str(body.get("action", "")),
+                action=self._req_str(body, "action", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
             return
@@ -1527,8 +1821,8 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"id", "restartPolicy"})
             res = self.dk_server.backend.update_restart_policy(
-                container_id=str(body.get("id", "")),
-                policy=str(body.get("restartPolicy", "")),
+                container_id=self._req_str(body, "id", default=""),
+                policy=self._req_str(body, "restartPolicy", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
             return
@@ -1537,7 +1831,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=3):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"image"})
-            res = self.dk_server.backend.pull_image(image_ref=str(body.get("image", "")))
+            res = self.dk_server.backend.pull_image(image_ref=self._req_str(body, "image", default=""))
             self._send_json(HTTPStatus.OK, res)
             return
 
@@ -1545,7 +1839,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"image"})
-            res = self.dk_server.backend.remove_image(image_ref=str(body.get("image", "")))
+            res = self.dk_server.backend.remove_image(image_ref=self._req_str(body, "image", default=""))
             self._send_json(HTTPStatus.OK, res)
             return
 
@@ -1554,8 +1848,8 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(allowed_keys={"stackName", "yaml"})
             res = self.dk_server.backend.deploy_compose_stack(
-                stack_name=str(body.get("stackName", "")),
-                yaml_text=str(body.get("yaml", "")),
+                stack_name=self._req_str(body, "stackName", default=""),
+                yaml_text=self._req_str(body, "yaml", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
             return
@@ -1565,95 +1859,114 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
 
 def run_dockerctl_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party Docker Console")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "9302")))
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "").strip() or "9302"))
     parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-dockerctl/http.sock"))
-    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "www-data"))
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
         type=Path,
-        default=Path(os.environ.get("STATE_DIR", "/data/backup/plugins/dockerctl/state")),
+        default=Path(os.environ.get("STATE_DIR", "").strip() or "/data/backup/plugins/dockerctl/state"),
     )
     parser.add_argument(
         "--compose-dir",
         type=Path,
-        default=Path(os.environ.get("COMPOSE_DIR", "/data/backup/plugins/dockerctl/compose")),
+        default=Path(os.environ.get("COMPOSE_DIR", "").strip() or "/data/backup/plugins/dockerctl/compose"),
     )
     parser.add_argument(
         "--ui-dir",
         type=Path,
-        default=Path(os.environ.get("STATIC_DIR", "/data/plugin/dockerctl/current/ui")),
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or "/data/plugin/dockerctl/current/ui"),
     )
-    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")))
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
-    parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "/data/docker/docker"))
-    parser.add_argument("--native-access-file", type=Path, default=os.environ.get("NATIVE_ACCESS_FILE"))
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
+    parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker")
+    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
 
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     admin_users = None
     if args.native_access_file:
         access = json.loads(read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
-        if access.get("user_id") != args.user_id or not access.get("allowed_users"):
+        acc_uid_raw = str(access.get("user_id") or "").strip()
+        acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
+        allowed = access.get("allowed_users")
+        if not acc_uid_raw or acc_uid != owner_uid or not isinstance(allowed, list) or not allowed:
             raise SystemExit("Native access configuration does not match service owner")
-        admin_users = set(access["allowed_users"])
+        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+        if not admin_users:
+            raise SystemExit("Native access configuration has no valid allowed_users")
 
     backend = DockerCtlBackend(
         state_dir=args.state_dir,
         compose_dir=args.compose_dir,
         pool_mount=args.pool_mount,
-        owner_id=args.user_id,
+        owner_id=owner_uid,
         docker_bin=args.docker_bin,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv = DockerCtlHTTPServer(
-            args.unix_socket,
-            backend=backend,
-            ui_dir=args.ui_dir,
-            user_id=args.user_id,
-            admin_users=admin_users,
-            dev=False,
-            trusted_proxy=True,
-            socket_group=args.socket_group,
-            require_account_header=bool(args.native_access_file),
-        )
-        health_srv = DockerCtlHTTPServer(
+        unix_srv: DockerCtlHTTPServer | None = None
+        health_srv: DockerCtlHTTPServer | None = None
+        health_started = False
+        try:
+            unix_srv = DockerCtlHTTPServer(
+                args.unix_socket,
+                backend=backend,
+                ui_dir=args.ui_dir,
+                user_id=owner_uid,
+                admin_users=admin_users,
+                dev=False,
+                trusted_proxy=True,
+                socket_group=args.socket_group,
+                require_account_header=bool(args.native_access_file),
+            )
+            health_srv = DockerCtlHTTPServer(
+                (args.host, args.port),
+                backend=backend,
+                ui_dir=args.ui_dir,
+                user_id=owner_uid,
+                dev=False,
+                trusted_proxy=False,
+                health_only=True,
+            )
+            t = threading.Thread(target=health_srv.serve_forever, name="dockerctl-health", daemon=True)
+            t.start()
+            health_started = True
+            try:
+                unix_srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        finally:
+            if unix_srv is not None:
+                unix_srv.server_close()
+            if health_started and health_srv is not None:
+                health_srv.shutdown()
+            if health_srv is not None:
+                health_srv.server_close()
+        return 0
+
+    srv: DockerCtlHTTPServer | None = None
+    try:
+        srv = DockerCtlHTTPServer(
             (args.host, args.port),
             backend=backend,
             ui_dir=args.ui_dir,
-            user_id=args.user_id,
-            dev=False,
-            trusted_proxy=False,
-            health_only=True,
+            user_id=owner_uid,
+            admin_users=admin_users,
+            dev=args.dev,
         )
-        t = threading.Thread(target=health_srv.serve_forever, name="dockerctl-health", daemon=True)
-        t.start()
         try:
-            unix_srv.serve_forever()
+            srv.serve_forever()
         except KeyboardInterrupt:
             pass
-        finally:
-            unix_srv.server_close()
-            health_srv.shutdown()
-            health_srv.server_close()
-        return 0
-
-    srv = DockerCtlHTTPServer(
-        (args.host, args.port),
-        backend=backend,
-        ui_dir=args.ui_dir,
-        user_id=args.user_id,
-        admin_users=admin_users,
-        dev=args.dev,
-    )
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
-        srv.server_close()
+        if srv is not None:
+            srv.server_close()
     return 0

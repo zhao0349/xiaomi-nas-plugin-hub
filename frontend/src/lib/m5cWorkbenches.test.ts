@@ -31,6 +31,7 @@ import {
   inferDownloadTaskName,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
+  normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
   openChangeAppIdFlow,
   openCloudLogoutModal,
@@ -844,5 +845,73 @@ test('Hub store entrypoints (main.tsx and App.tsx) do not bundle or contain any 
     assert.ok(!src.includes('PcBackupWorkbench'), 'Hub store must not bundle PcBackupWorkbench');
     assert.ok(!src.includes('CloudSyncWorkbench'), 'Hub store must not bundle CloudSyncWorkbench');
   }
+});
+
+test('normalizeDockerOverviewPayload and DockerWorkbench preserve restarting state, images, and composeStacks in live mode', () => {
+  assert.equal(normalizeDockerOverviewPayload(null), null);
+  assert.equal(normalizeDockerOverviewPayload({ containers: 'bad' }), null);
+
+  const normalized = normalizeDockerOverviewPayload({
+    containers: [
+      {
+        id: 'c-1',
+        name: 'miot_central',
+        image: 'mi/central:1.0',
+        state: 'running',
+        statusText: 'Up 2d',
+        ports: 'host',
+        cpuPercent: 1.5,
+        memoryText: '32 MB',
+        restartPolicy: 'always',
+      },
+      {
+        id: 'c-2',
+        name: 'jellyfin',
+        image: 'jellyfin/jellyfin:latest',
+        state: 'restarting',
+        statusText: 'Restarting (1)',
+        ports: '8096:8096/tcp',
+        cpuPercent: 0,
+        memoryText: '0 B',
+        restartPolicy: 'unless-stopped',
+      },
+    ],
+    images: [
+      {
+        id: 'sha256:112233',
+        repository: 'jellyfin/jellyfin',
+        tag: 'latest',
+        sizeText: '950 MB',
+        pulledAtMs: 1700000000000,
+        createdAtMs: 1690000000000,
+        pulledAtLabel: '2026-11-10 00:00 UTC',
+        createdAtLabel: '7 days ago',
+        inUse: true,
+      },
+    ],
+    composeStacks: [
+      { name: 'media-stack', updatedAt: 1700000000 },
+      { name: '', updatedAt: 0 },
+    ],
+  });
+  assert.ok(normalized !== null);
+  assert.equal(normalized.containers[0].protectedSystem, true);
+  assert.equal(normalized.containers[1].state, 'restarting');
+  assert.equal(normalized.containers[1].restartPolicy, 'unless-stopped');
+  assert.equal(normalized.images.length, 1);
+  assert.equal(normalized.images[0].inUse, true);
+  assert.deepEqual(normalized.composeStacks, [{ name: 'media-stack', updatedAt: 1700000000 }]);
+
+  const liveHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: normalized,
+    }),
+  );
+  assert.ok(liveHtml.includes('◌ 重启中'));
+  assert.ok(liveHtml.includes('1 个'));
+  assert.ok(liveHtml.includes('已同步真实镜像快照 · 1 个使用中'));
+  assert.ok(liveHtml.includes('1 栈'));
+  assert.ok(liveHtml.includes('已部署栈：media-stack'));
 });
 

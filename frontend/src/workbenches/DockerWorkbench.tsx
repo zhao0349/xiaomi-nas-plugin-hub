@@ -11,14 +11,17 @@ import {
   type DockerRestartPolicy,
   formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
+  normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
   sortDockerImages,
+  type DockerComposeStackItem,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
 
 export interface DockerLiveSnapshotSeed {
   containers: DockerContainerItem[];
   images?: DockerImageItem[];
+  composeStacks?: DockerComposeStackItem[];
 }
 
 export interface DockerWorkbenchProps {
@@ -144,6 +147,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     return initialLiveSnapshot?.images ?? [];
   });
+  const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(() => {
+    if (executionMode === 'demo') {
+      return [
+        { name: 'media-stack', updatedAt: 0 },
+        { name: 'home-automation', updatedAt: 0 },
+      ];
+    }
+    return initialLiveSnapshot?.composeStacks ?? [];
+  });
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(() =>
     executionMode === 'live' && initialLiveSnapshot !== null,
   );
@@ -195,6 +207,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         ? SEED_IMAGES
         : (initialLiveSnapshot?.images ?? []),
     );
+    setComposeStacks(
+      executionMode === 'demo'
+        ? [
+            { name: 'media-stack', updatedAt: 0 },
+            { name: 'home-automation', updatedAt: 0 },
+          ]
+        : (initialLiveSnapshot?.composeStacks ?? []),
+    );
     setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
     setSelectedIds([]);
     setStatusNotice(null);
@@ -217,25 +237,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data && Array.isArray(data.containers)) {
+        const normalized = normalizeDockerOverviewPayload(data);
+        if (normalized) {
           setLiveSnapshotLoaded(true);
-          setContainers(
-            data.containers.map((raw: Record<string, unknown>, idx: number) => {
-              const name = String(raw.name ?? `container-${idx}`);
-              return {
-                id: String(raw.id ?? `c-${idx}`),
-                name,
-                image: String(raw.image ?? 'unknown:latest'),
-                state: raw.state === 'running' ? 'running' : 'exited',
-                statusText: String(raw.status ?? '运行中'),
-                ports: String(raw.ports ?? '-'),
-                cpuPercent: Number(raw.cpu_percent ?? 0),
-                memoryText: String(raw.memory ?? '64 MB'),
-                restartPolicy: 'unless-stopped',
-                protectedSystem: isProtectedDockerContainer(name),
-              };
-            }),
-          );
+          setContainers(normalized.containers);
+          setImages(normalized.images);
+          setComposeStacks(normalized.composeStacks);
         }
       })
       .catch(() => {
@@ -382,12 +389,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-images-val">
-            {executionMode === 'demo' ? `${images.length} 个` : '未获取'}
+            {executionMode === 'demo' || liveSnapshotLoaded ? `${images.length} 个` : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
             {executionMode === 'demo'
               ? '演示占用空间 2.47 GB · 支持增量复用'
-              : '尚未获取本地镜像层快照'}
+              : liveSnapshotLoaded
+                ? `已同步真实镜像快照 · ${images.filter((i) => i.inUse).length} 个使用中`
+                : '尚未获取本地镜像层快照'}
           </div>
         </article>
 
@@ -399,12 +408,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-compose-val">
-            {executionMode === 'demo' ? '2 栈 · 3 网络' : '未获取'}
+            {executionMode === 'demo'
+              ? '2 栈 · 3 网络'
+              : liveSnapshotLoaded
+                ? `${composeStacks.length} 栈`
+                : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
             {executionMode === 'demo'
               ? '演示沙箱拓扑状态'
-              : '尚未连接 Docker 守护进程接口'}
+              : liveSnapshotLoaded
+                ? (composeStacks.length > 0
+                    ? `已部署栈：${composeStacks.map((s) => s.name).join('、')}`
+                    : '当前尚未通过本面板部署 Compose 栈')
+                : '尚未连接 Docker 守护进程接口'}
           </div>
         </article>
       </section>
@@ -510,10 +527,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       <span className="hg-dm-docker-name">{container.name}</span>
                       <span
                         className={`hg-dm-status-pill ${
-                          container.state === 'running' ? 'hg-pill-ok' : 'hg-pill-neutral'
+                          container.state === 'running'
+                            ? 'hg-pill-ok'
+                            : container.state === 'restarting'
+                              ? 'hg-pill-warn'
+                              : 'hg-pill-neutral'
                         }`}
                       >
-                        {container.state === 'running' ? '● 运行中' : '○ 已停止'}
+                        {container.state === 'running'
+                          ? '● 运行中'
+                          : container.state === 'restarting'
+                            ? '◌ 重启中'
+                            : '○ 已停止'}
                       </span>
                       {isProtected ? (
                         <span
@@ -577,10 +602,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       data-testid={`docker-toggle-btn-${container.name}`}
                     >
                       <HyperGlassIcon
-                        name={container.state === 'running' ? 'pause' : 'play'}
+                        name={
+                          container.state === 'running' || container.state === 'restarting'
+                            ? 'pause'
+                            : 'play'
+                        }
                         size={15}
                       />
-                      <span>{container.state === 'running' ? '停止' : '启动'}</span>
+                      <span>
+                        {container.state === 'running' || container.state === 'restarting'
+                          ? '停止'
+                          : '启动'}
+                      </span>
                     </button>
                   </div>
                 </div>

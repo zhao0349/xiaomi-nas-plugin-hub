@@ -1552,6 +1552,296 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             imgs_created = dk.list_images(sort_order="created_desc")
             self.assertEqual([i["repository"] for i in imgs_created], ["app/utc-later", "app/cst-earlier"])
 
+    def test_self_audit_dockerctl_yaml_driver_opts_image_meta_prefix_and_webdav_fixes(self) -> None:
+        from hub.services.dockerctl_service import (
+            audit_and_rewrite_compose_yaml,
+            parse_compose_document,
+        )
+        from hub.services.webdav_service import _default_rclone_runner, validate_remote_webdav_url
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Media").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "Docs").mkdir(parents=True)
+
+            # 1. YAML inline empty value followed by sibling key at same column parses empty key as None
+            parsed_yaml = parse_compose_document(
+                "services:\n"
+                "  app:\n"
+                "    image: nginx:latest\n"
+                "    volumes:\n"
+                "      - type: bind\n"
+                "        empty_opt:\n"
+                "        source: /nas/pool0/u10001/data/Media\n"
+                "        target: /media\n"
+            )
+            vol_item = parsed_yaml["services"]["app"]["volumes"][0]
+            self.assertIsNone(vol_item["empty_opt"])
+            self.assertEqual(vol_item["source"], "/nas/pool0/u10001/data/Media")
+
+            # 2. driver_opts validation, non-str image/restart, and existing Docker volume Options check
+            dk_cmd_mode = ["normal"]
+            vol_inspect_opts: dict[str, Any] = {}
+
+            def audit_docker(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                verb = argv[1]
+                if verb == "ps":
+                    rows = [
+                        {"ID": "99aa88bb77cc66dd", "Names": "miot_central", "Image": "mi/central:1", "State": "running", "Status": "Up", "Ports": ""},
+                        {"ID": "1122334455667788", "Names": "99aa", "Image": "docker.io/library/nginx:latest", "State": "restarting", "Status": "Restarting", "Ports": ""},
+                    ]
+                    return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+                if verb == "volume" and len(argv) >= 3 and argv[2] == "inspect":
+                    return 0, json.dumps([{
+                        "Name": argv[-1],
+                        "Labels": {
+                            "io.xiaomi.pluginhub.managed": "true",
+                            "io.xiaomi.pluginhub.stack": "safe-stack",
+                            "io.xiaomi.pluginhub.owner": "u10001",
+                        },
+                        "Options": vol_inspect_opts,
+                    }]), ""
+                if verb == "inspect":
+                    return 0, "99aa88bb77cc66dd always\n1122334455667788 unless-stopped\n", ""
+                if verb == "images":
+                    if dk_cmd_mode[0] == "after_rmi":
+                        return 0, "", ""
+                    return 0, json.dumps({
+                        "ID": "sha256:abcd1234567890ef",
+                        "Repository": "nginx",
+                        "Tag": "latest",
+                        "Size": "45MB",
+                        "CreatedAt": "2026-11-02 02:20:30 +0000 UTC",
+                        "CreatedSince": "1 hour ago",
+                    }) + "\n", ""
+                if verb == "pull":
+                    return 0, "Pulled", ""
+                if verb == "rmi":
+                    dk_cmd_mode[0] = "after_rmi"
+                    return 0, "Untagged", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-audit-state",
+                compose_dir=root / "dk-audit-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=audit_docker,
+            )
+
+            # Compose driver_opts: reject bad type / dangerous o / missing device; accept safe bind
+            for bad_yaml in (
+                '{"services":{"app":{"image":"nginx:latest"}},"volumes":{"v":{"driver_opts":{"type":"nfs","device":"/nas/pool0/u10001/data/Media"}}}}',
+                '{"services":{"app":{"image":"nginx:latest"}},"volumes":{"v":{"driver_opts":{"type":"none","o":"bind,exec","device":"/nas/pool0/u10001/data/Media"}}}}',
+                '{"services":{"app":{"image":"nginx:latest"}},"volumes":{"v":{"driver_opts":{"type":"none","o":"bind"}}}}',
+                '{"services":{"app":{"image":123}}}',
+                '{"services":{"app":{"image":"nginx:latest","restart":123}}}',
+            ):
+                with self.assertRaises(SecurityBoundaryError):
+                    audit_and_rewrite_compose_yaml(bad_yaml, dk.sandbox, stack_name="safe-stack", create_host_dirs=False)
+
+            good_compose = audit_and_rewrite_compose_yaml(
+                '{"services":{"app":{"image":"nginx:latest"}},"volumes":{"v":{"driver_opts":{"type":"none","o":"bind,ro","device":"/nas/pool0/u10001/data/Media"}}}}',
+                dk.sandbox,
+                stack_name="safe-stack",
+                create_host_dirs=False,
+            )
+            self.assertIn('"o": "bind,ro"', good_compose)
+
+            # Existing Docker volume with dangerous Options fails ownership/option verification
+            vol_inspect_opts.update({"type": "ext4", "device": "/nas/pool0/u10001/data/Media"})
+            with self.assertRaises(SecurityBoundaryError) as ctx_vol:
+                dk.deploy_compose_stack(
+                    stack_name="safe-stack",
+                    yaml_text='{"services":{"app":{"image":"nginx:latest","volumes":["v:/data"]}},"volumes":{"v":{}}}',
+                )
+            self.assertEqual(ctx_vol.exception.code, "SYSTEM_MOUNT_DENIED")
+
+            # 3. list_images normalizes docker.io/library/ prefix for inUse, avoids bloating meta, and remove_image prunes
+            imgs_before = dk.list_images()
+            self.assertTrue(imgs_before[0]["inUse"])
+            self.assertFalse(dk.image_meta_file.exists())
+
+            dk.pull_image(image_ref="nginx:latest")
+            self.assertIn("sha256:abcd1234567890ef", dk._pulled_at_map)
+            dk._pulled_at_map["stale/removed:1.0"] = 12345
+            dk.remove_image(image_ref="nginx:latest")
+            self.assertEqual(dk._pulled_at_map, {})
+
+            # 4. _is_protected_ref_target distinguishes exact non-protected name "99aa" from protected prefix "99aa88"
+            self.assertFalse(dk._targets_include_protected_container(["99aa"]))
+            self.assertTrue(dk._targets_include_protected_container(["99aa88"]))
+
+            # 5. DockerCtlRequestHandler rejects invalid tail and non-string action/ids
+            dk_ui = root / "dk-ui"
+            dk_ui.mkdir()
+            (dk_ui / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            dk_srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=dk_ui,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t_dk = threading.Thread(target=dk_srv.serve_forever, daemon=True)
+            t_dk.start()
+            try:
+                dk_base = f"http://127.0.0.1:{dk_srv.server_address[1]}/plugin/u10001/dockerctl"
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{dk_base}/index.html",
+                        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.dk"},
+                    ),
+                    timeout=5,
+                ) as r_idx:
+                    dk_html = r_idx.read().decode("utf-8")
+                dk_csrf, dk_sess = dk_html.replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_tail:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{dk_base}/api/containers/logs?id=99aa&tail=notanint",
+                            headers={"X-Dockerctl-Session": dk_sess},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_tail.exception.code, 400)
+                self.assertEqual(json.loads(ctx_tail.exception.read().decode("utf-8"))["errorCode"], "INVALID_TAIL")
+                ctx_tail.exception.close()
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_ids:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{dk_base}/api/containers/action",
+                            data=json.dumps({"ids": [123], "action": "restart"}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Dockerctl-Session": dk_sess,
+                                "X-CSRF-Token": dk_csrf,
+                            },
+                            method="POST",
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_ids.exception.code, 400)
+                self.assertEqual(json.loads(ctx_ids.exception.read().decode("utf-8"))["errorCode"], "INVALID_FIELD_TYPE")
+                ctx_ids.exception.close()
+            finally:
+                dk_srv.shutdown()
+                dk_srv.server_close()
+
+            # 6. WebDAV: out-of-range/invalid port, missing rclone binary, "15m" schedule & failed-task nextRunAt, invalid target
+            for bad_url in ("https://93.184.216.34:99999/dav", "https://93.184.216.34:abc/dav"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_u:
+                    validate_remote_webdav_url(bad_url)
+                self.assertEqual(ctx_u.exception.code, "INVALID_WEBDAV_URL")
+
+            rc_miss, _, _ = _default_rclone_runner(
+                str(root / "nonexistent-rclone-bin"),
+                ["version"],
+                dav_url="https://93.184.216.34/dav",
+                username="u",
+                password="",
+                timeout_sec=2.0,
+            )
+            self.assertEqual(rc_miss, 127)
+
+            now_wd = [1_800_000_000.0]
+
+            def failing_rclone(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
+                return 1, "", "simulated failure"
+
+            wd = WebdavBackend(
+                state_dir=root / "wd-audit-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=failing_rclone,
+                wall_clock=lambda: now_wd[0],
+                auto_start_scheduler=False,
+            )
+            try:
+                with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                    conn = wd.upsert_connection(name="DAV15", url="https://93.184.216.34/dav", username="u", password="p")
+                    wd_task = wd.create_task(
+                        name="15m任务",
+                        direction="upload",
+                        connection_id=conn["id"],
+                        nas_path="/nas/pool0/u10001/data/Docs",
+                        remote_path="/Docs",
+                        schedule="15m",
+                    )
+                    self.assertEqual(wd_task["nextRunAt"], int(now_wd[0]) + 900)
+                    now_wd[0] += 905.0
+                    wd.run_or_delete_task(task_id=wd_task["id"], action="run_now")
+                    deadline = time.monotonic() + 3.0
+                    t_after: dict[str, Any] = {}
+                    while time.monotonic() < deadline:
+                        t_after = next(t for t in wd.get_status()["tasks"] if t["id"] == wd_task["id"])
+                        if t_after["status"] == "failed":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(t_after["status"], "failed")
+                    self.assertEqual(t_after["nextRunAt"], int(now_wd[0]) + 900)
+
+                wd_ui = root / "wd-ui"
+                wd_ui.mkdir()
+                (wd_ui / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+                wd_srv = WebdavHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=wd,
+                    ui_dir=wd_ui,
+                    user_id="u10001",
+                    trusted_proxy=True,
+                )
+                t_wd = threading.Thread(target=wd_srv.serve_forever, daemon=True)
+                t_wd.start()
+                try:
+                    wd_base = f"http://127.0.0.1:{wd_srv.server_address[1]}/plugin/u10001/webdav"
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{wd_base}/index.html",
+                            headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.wd"},
+                        ),
+                        timeout=5,
+                    ) as r_wd:
+                        wd_html = r_wd.read().decode("utf-8")
+                    wd_csrf, wd_sess = wd_html.replace("<html>", "").replace("</html>", "").split(" ", 1)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_tgt:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"{wd_base}/api/directories?target=bogus",
+                                headers={"X-Webdav-Session": wd_sess},
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_tgt.exception.code, 400)
+                    self.assertEqual(json.loads(ctx_tgt.exception.read().decode("utf-8"))["errorCode"], "INVALID_TARGET")
+                    ctx_tgt.exception.close()
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_post_tgt:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"{wd_base}/api/directories/mkdir",
+                                data=json.dumps({"target": "bogus", "name": "NewDir"}).encode("utf-8"),
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "X-Webdav-Session": wd_sess,
+                                    "X-CSRF-Token": wd_csrf,
+                                },
+                                method="POST",
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_post_tgt.exception.code, 400)
+                    self.assertEqual(json.loads(ctx_post_tgt.exception.read().decode("utf-8"))["errorCode"], "INVALID_TARGET")
+                    ctx_post_tgt.exception.close()
+                finally:
+                    wd_srv.shutdown()
+                    wd_srv.server_close()
+            finally:
+                wd.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -513,6 +513,80 @@ export interface DockerImageItem {
   inUse: boolean;
 }
 
+export interface DockerComposeStackItem {
+  name: string;
+  updatedAt: number;
+}
+
+export interface DockerOverviewSnapshot {
+  containers: DockerContainerItem[];
+  images: DockerImageItem[];
+  composeStacks: DockerComposeStackItem[];
+}
+
+export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSnapshot | null {
+  if (!data || typeof data !== 'object') {
+    return null;
+  }
+  const obj = data as Record<string, unknown>;
+  if (!Array.isArray(obj.containers)) {
+    return null;
+  }
+  const containers: DockerContainerItem[] = obj.containers.map((rawItem, idx) => {
+    const raw = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+    const name = String(raw.name ?? `container-${idx}`);
+    const rawState = raw.state;
+    const state: DockerContainerItem['state'] =
+      rawState === 'running' ? 'running' : rawState === 'restarting' ? 'restarting' : 'exited';
+    const rawPolicy = raw.restartPolicy;
+    const restartPolicy: DockerRestartPolicy =
+      rawPolicy === 'no' ||
+      rawPolicy === 'always' ||
+      rawPolicy === 'unless-stopped' ||
+      rawPolicy === 'on-failure'
+        ? rawPolicy
+        : 'no';
+    return {
+      id: String(raw.id ?? `c-${idx}`),
+      name,
+      image: String(raw.image ?? 'unknown:latest'),
+      state,
+      statusText: String(raw.statusText ?? raw.status ?? (state === 'running' ? '运行中' : '已停止')),
+      ports: String(raw.ports ?? '-'),
+      cpuPercent: Number(raw.cpuPercent ?? raw.cpu_percent ?? 0),
+      memoryText: String(raw.memoryText ?? raw.memory ?? '0 B'),
+      restartPolicy,
+      protectedSystem: Boolean(raw.protectedSystem) || isProtectedDockerContainer(name),
+    };
+  });
+  const images: DockerImageItem[] = Array.isArray(obj.images)
+    ? obj.images.map((rawItem, idx) => {
+        const raw = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+        return {
+          id: String(raw.id ?? `img-${idx}`),
+          repository: String(raw.repository ?? '<none>'),
+          tag: String(raw.tag ?? 'latest'),
+          sizeText: String(raw.sizeText ?? '0 B'),
+          pulledAtMs: Number(raw.pulledAtMs ?? 0),
+          createdAtMs: Number(raw.createdAtMs ?? 0),
+          pulledAtLabel: String(raw.pulledAtLabel ?? '--'),
+          createdAtLabel: String(raw.createdAtLabel ?? '--'),
+          inUse: Boolean(raw.inUse),
+        };
+      })
+    : [];
+  const composeStacks: DockerComposeStackItem[] = Array.isArray(obj.composeStacks)
+    ? obj.composeStacks
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((raw) => ({
+          name: String(raw.name ?? ''),
+          updatedAt: Number(raw.updatedAt ?? 0),
+        }))
+        .filter((s) => Boolean(s.name))
+    : [];
+  return { containers, images, composeStacks };
+}
+
 export function isProtectedDockerContainer(containerName: string): boolean {
   const normalized = containerName.trim().toLowerCase().replace(/^\//, '');
   return normalized === 'miot_central';

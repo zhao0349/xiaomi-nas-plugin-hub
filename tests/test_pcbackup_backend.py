@@ -2022,6 +2022,199 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(len(d_tomb_rels), 1)
             self.assertLessEqual(len(Path(d_tomb_rels[0]).name.encode("utf-8")), 255)
 
+    def test_self_audit_15m_schedule_chunk_weight_conflict_preflight_dir_tombstone_and_companion_503(
+        self,
+    ) -> None:
+        import errno
+        import http.cookiejar
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+
+            # 1. Companion returns 503 FOLDER_PICKER_UNAVAILABLE with normalized CORS header on picker error/bad type
+            def broken_picker() -> str | None:
+                raise RuntimeError("display unavailable")
+
+            comp = PcBackupCompanionServer(
+                ("127.0.0.1", 0),
+                companion_token="pair-secret-2026",
+                allowed_origins={"https://192.168.31.100"},
+                folder_picker=broken_picker,
+            )
+            t_comp = threading.Thread(target=comp.serve_forever, daemon=True)
+            t_comp.start()
+            try:
+                req_503 = urllib.request.Request(
+                    f"http://127.0.0.1:{comp.server_address[1]}/api/select-folder",
+                    data=b"{}",
+                    headers={
+                        "Origin": "https://192.168.31.100/",
+                        "X-PCBackup-Companion-Token": "pair-secret-2026",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_503:
+                    urllib.request.urlopen(req_503, timeout=5)
+                self.assertEqual(ctx_503.exception.code, 503)
+                self.assertEqual(ctx_503.exception.headers.get("Access-Control-Allow-Origin"), "https://192.168.31.100")
+                err_503 = json.loads(ctx_503.exception.read().decode("utf-8"))
+                ctx_503.exception.close()
+                self.assertEqual(err_503["errorCode"], "FOLDER_PICKER_UNAVAILABLE")
+                self.assertFalse(err_503["cancelled"])
+            finally:
+                comp.shutdown()
+                comp.server_close()
+
+            # 2. Backend: "15m" schedule, pre-mkdir conflict rejection, and archivedDirDeletes recovery
+            backend = PcBackupBackend(
+                state_dir=root / "pb-audit-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job_15m = backend.create_job(
+                pc_name="WS-15M",
+                source_path="D:\\Quick",
+                nas_target_path="/nas/pool0/u10001/data/QuickBackup",
+                schedule="15m",
+            )
+            self.assertEqual(job_15m["schedule"], "15m")
+            self.assertIn("15", job_15m["scheduleLabel"])
+
+            # Nested conflicting target MUST fail BEFORE creating SubConflict directory on disk
+            with self.assertRaises(SecurityBoundaryError) as ctx_conf:
+                backend.create_job(
+                    pc_name="WS-Nest",
+                    source_path="D:\\Nest",
+                    nas_target_path="/nas/pool0/u10001/data/QuickBackup/SubConflict",
+                    schedule="manual",
+                )
+            self.assertEqual(ctx_conf.exception.code, "TARGET_PATH_CONFLICT")
+            self.assertFalse((pool_mount / "u10001" / "data" / "QuickBackup" / "SubConflict").exists())
+
+            # Round 1: create directory `box/item.txt`; Round 2: convert `box` into regular file while tombstones_file write fails
+            payload_item = b"nested-dir-file"
+            payload_flat = b"flattened-box-file"
+            p1 = backend.plan_incremental_sync(
+                job_id=job_15m["id"],
+                files=[{"relPath": "box/item.txt", "size": len(payload_item), "sha256": hashlib.sha256(payload_item).hexdigest()}],
+            )
+            backend.upload_chunk(job_id=job_15m["id"], session_id=p1["sessionId"], rel_path="box/item.txt", offset=0, chunk_bytes=payload_item)
+            backend.commit_incremental_sync(job_id=job_15m["id"], session_id=p1["sessionId"])
+
+            p2 = backend.plan_incremental_sync(
+                job_id=job_15m["id"],
+                files=[{"relPath": "box", "size": len(payload_flat), "sha256": hashlib.sha256(payload_flat).hexdigest()}],
+            )
+            backend.upload_chunk(job_id=job_15m["id"], session_id=p2["sessionId"], rel_path="box", offset=0, chunk_bytes=payload_flat)
+
+            orig_write_bounded = backend._write_bounded_json
+            tomb_target = backend._tombstones_file(job_15m["id"])
+
+            def fail_tomb_write(path: Path, doc: Any) -> None:
+                if path == tomb_target:
+                    raise OSError(errno.ENOSPC, "tombstones disk full")
+                orig_write_bounded(path, doc)
+
+            with mock.patch.object(backend, "_write_bounded_json", side_effect=fail_tomb_write):
+                with self.assertRaises(OSError):
+                    backend.commit_incremental_sync(job_id=job_15m["id"], session_id=p2["sessionId"])
+
+            # Simulate restart before tombstones.json persisted `dir.del`: -commit.json archivedDirDeletes restores it
+            restarted = PcBackupBackend(
+                state_dir=root / "pb-audit-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            restarted.commit_incremental_sync(job_id=job_15m["id"], session_id=p2["sessionId"])
+            target_dir = pool_mount / "u10001" / "data" / "QuickBackup"
+            dir_dels = [p.name for p in target_dir.iterdir() if p.name.startswith("box.") and p.name.endswith(".dir.del")]
+            self.assertEqual(len(dir_dels), 1)
+            restarted_tombs = restarted._tombstones.get(job_15m["id"], {}).get("dirs", {})
+            self.assertIn(dir_dels[0], restarted_tombs)
+
+            # 3. HTTP handler: non-str field returns 400 INVALID_FIELD_TYPE, and >70 chunk uploads do NOT trigger 429 cooldown
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=restarted,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/pcbackup"
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc"},
+                )
+                with opener.open(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess_tok = html.split('name="sess" content="')[1].split('"')[0]
+                auth_hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Pcbackup-Session": sess_tok,
+                    "X-CSRF-Token": csrf,
+                }
+
+                bad_type_req = urllib.request.Request(
+                    f"{base}/api/jobs",
+                    data=json.dumps({"pcName": 12345, "sourcePath": "D:\\X", "nasTargetPath": "/nas/pool0/u10001/data/X"}).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    opener.open(bad_type_req, timeout=5)
+                self.assertEqual(ctx_400.exception.code, 400)
+                self.assertEqual(json.loads(ctx_400.exception.read().decode("utf-8"))["errorCode"], "INVALID_FIELD_TYPE")
+                ctx_400.exception.close()
+
+                # Upload 70 chunks (would exceed cooldown_score_threshold=60 if weight >= 1!)
+                chunk_job = restarted.create_job(
+                    pc_name="WS-Chunks",
+                    source_path="D:\\Chunks",
+                    nas_target_path="/nas/pool0/u10001/data/ChunkFlood",
+                    schedule="manual",
+                )
+                big_payload = b"A" * 70
+                p_chunks = restarted.plan_incremental_sync(
+                    job_id=chunk_job["id"],
+                    files=[{"relPath": "big.bin", "size": len(big_payload), "sha256": hashlib.sha256(big_payload).hexdigest()}],
+                )
+                for offset in range(70):
+                    ch_req = urllib.request.Request(
+                        f"{base}/api/jobs/chunk",
+                        data=json.dumps(
+                            {
+                                "jobId": chunk_job["id"],
+                                "sessionId": p_chunks["sessionId"],
+                                "relPath": "big.bin",
+                                "offset": offset,
+                                "dataBase64": base64.b64encode(b"A").decode("ascii"),
+                            }
+                        ).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    )
+                    with opener.open(ch_req, timeout=5) as r_ch:
+                        self.assertEqual(r_ch.status, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

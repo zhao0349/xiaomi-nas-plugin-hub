@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -44,11 +45,21 @@ from ..security import (
 
 SCHEDULE_LABELS: dict[str, str] = {
     "manual": "仅手动触发增量同步",
+    "15m": "每 15 分钟增量同步",
     "1h": "每 1 小时增量同步",
     "6h": "每 6 小时增量同步",
     "24h": "每日凌晨增量同步",
 }
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _safe_int(value: Any, default: int | None = 0) -> int | None:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def format_bytes_human(num_bytes: int) -> str:
@@ -64,10 +75,20 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
     if not isinstance(raw_rel, str):
         raise SecurityBoundaryError("INVALID_REL_PATH", "备份相对路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
     cleaned = raw_rel.replace("\\", "/")
+    try:
+        encoded_full = cleaned.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_REL_PATH",
+            "备份文件相对路径包含无效的 UTF-8 代理字符",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
     if (
         not cleaned
         or len(cleaned) > 512
+        or len(encoded_full) > 1024
         or "\x00" in cleaned
+        or any(ord(c) < 32 for c in cleaned)
         or cleaned.startswith("/")
         or re.match(r"^[A-Za-z]:", cleaned)
     ):
@@ -83,10 +104,10 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
         or raw_parts[0] == ".pcbackup-staging"
     ):
         raise SecurityBoundaryError("REL_PATH_TRAVERSAL_DENIED", "备份文件相对路径禁止包含 .. 或保留暂存目录")
-    if any(seg == "" or seg.endswith(".del") for seg in raw_parts):
+    if any(seg == "" or seg.endswith(".del") or len(seg.encode("utf-8")) > 255 for seg in raw_parts):
         raise SecurityBoundaryError(
             "INVALID_REL_PATH",
-            "备份文件相对路径格式非法、超出长度上限或使用了受保护的 .del 后缀",
+            "备份文件相对路径格式非法、单段超出 255 字节上限或使用了受保护的 .del 后缀",
             int(HTTPStatus.BAD_REQUEST),
         )
     return "/".join(raw_parts)
@@ -107,6 +128,7 @@ class PcBackupBackend:
         "commitGeneration",
         "deletePlan",
         "archivedDeletes",
+        "archivedDirDeletes",
         "publishedFiles",
     )
 
@@ -183,12 +205,15 @@ class PcBackupBackend:
     def _extract_session_commit_doc(cls, sess: dict[str, Any]) -> dict[str, Any]:
         return {
             "commitStarted": bool(sess.get("commitStarted", False)),
-            "commitGeneration": (
-                int(sess["commitGeneration"]) if sess.get("commitGeneration") is not None else None
-            ),
+            "commitGeneration": _safe_int(sess.get("commitGeneration"), None),
             "deletePlan": dict(sess.get("deletePlan")) if isinstance(sess.get("deletePlan"), dict) else {},
             "archivedDeletes": (
                 dict(sess.get("archivedDeletes")) if isinstance(sess.get("archivedDeletes"), dict) else {}
+            ),
+            "archivedDirDeletes": (
+                dict(sess.get("archivedDirDeletes"))
+                if isinstance(sess.get("archivedDirDeletes"), dict)
+                else {}
             ),
             "publishedFiles": (
                 dict(sess.get("publishedFiles")) if isinstance(sess.get("publishedFiles"), dict) else {}
@@ -275,10 +300,14 @@ class PcBackupBackend:
                 continue
             p_job_id = str(plan_doc.get("jobId") or "")
             p_job = jobs_by_id.get(p_job_id)
+            job_gen = _safe_int(p_job.get("manifestGeneration", 0), None) if p_job is not None else None
+            plan_gen = _safe_int(plan_doc.get("baseGeneration", 0), None)
             is_orphan_session = p_job is None or (
                 sid in (p_job.get("supersededSessionIds") or [])
                 or p_job.get("activeSessionId") != sid
-                or int(p_job.get("manifestGeneration", 0)) > int(plan_doc.get("baseGeneration", 0))
+                or job_gen is None
+                or plan_gen is None
+                or job_gen > plan_gen
             )
             if is_orphan_session:
                 for p_clean in (
@@ -390,7 +419,12 @@ class PcBackupBackend:
             flags |= getattr(os, "O_BINARY")
         if part_file.is_symlink():
             raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
-        fd = os.open(part_file, flags, 0o600)
+        try:
+            fd = os.open(part_file, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", -1):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接") from exc
+            raise
         os.close(fd)
 
     @staticmethod
@@ -398,20 +432,24 @@ class PcBackupBackend:
         if not isinstance(expected_stat, list) or len(expected_stat) != 3:
             return False
         try:
+            expected = [int(expected_stat[0]), int(expected_stat[1]), int(expected_stat[2])]
+        except (TypeError, ValueError):
+            return False
+        try:
             lst = os.lstat(path)
         except OSError:
             return False
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
             return False
-        return [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)] == [
-            int(expected_stat[0]),
-            int(expected_stat[1]),
-            int(expected_stat[2]),
-        ]
+        return [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)] == expected
 
     @staticmethod
     def _lstat_matches_dir_tombstone(path: Path, expected_stat: Any) -> bool:
         if not isinstance(expected_stat, list) or len(expected_stat) != 2:
+            return False
+        try:
+            expected = [int(expected_stat[0]), int(expected_stat[1])]
+        except (TypeError, ValueError):
             return False
         try:
             lst = os.lstat(path)
@@ -419,7 +457,7 @@ class PcBackupBackend:
             return False
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
             return False
-        return [int(lst.st_mtime_ns), int(lst.st_ino)] == [int(expected_stat[0]), int(expected_stat[1])]
+        return [int(lst.st_mtime_ns), int(lst.st_ino)] == expected
 
     def _persist_locked(self) -> None:
         self._write_bounded_json(self.state_file, self._state)
@@ -433,12 +471,12 @@ class PcBackupBackend:
             "nasTargetPath": job["nasTargetPath"],
             "schedule": job.get("schedule", "6h"),
             "scheduleLabel": job["scheduleLabel"],
-            "addedFiles": int(job.get("addedFiles", 0)),
-            "modifiedFiles": int(job.get("modifiedFiles", 0)),
-            "unchangedFiles": int(job.get("unchangedFiles", 0)),
-            "deletedMarkedFiles": int(job.get("deletedMarkedFiles", 0)),
+            "addedFiles": _safe_int(job.get("addedFiles", 0), 0) or 0,
+            "modifiedFiles": _safe_int(job.get("modifiedFiles", 0), 0) or 0,
+            "unchangedFiles": _safe_int(job.get("unchangedFiles", 0), 0) or 0,
+            "deletedMarkedFiles": _safe_int(job.get("deletedMarkedFiles", 0), 0) or 0,
             "transferredBytesText": job.get("transferredBytesText", "0 B / 0 B"),
-            "percent": int(job.get("percent", 0)),
+            "percent": _safe_int(job.get("percent", 0), 0) or 0,
             "serverConfirmedCompleted": bool(job.get("serverConfirmedCompleted", False)),
             "status": job.get("status", "queued"),
             "lastSyncAt": job.get("lastSyncAt", "等待首次增量扫描"),
@@ -477,10 +515,12 @@ class PcBackupBackend:
                 "无效的备份调度周期",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+        self.sandbox.ensure_pool_ready()
+        norm_nas_target, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
 
         with self._lock:
             self._ensure_no_target_conflict_locked(norm_nas_target, host_target_root)
+            norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
             job_id = f"pc-job-{secrets.token_hex(6)}"
             job = {
                 "id": job_id,
@@ -612,11 +652,16 @@ class PcBackupBackend:
         ]
         if expected_size == 0:
             return cur_stat if expected_sha256 == cls.EMPTY_SHA256 else None
+        saved_vec: list[int] | None = None
+        if isinstance(saved_stat, list) and len(saved_stat) == 3:
+            try:
+                saved_vec = [int(saved_stat[0]), int(saved_stat[1]), int(saved_stat[2])]
+            except (TypeError, ValueError):
+                saved_vec = None
         if (
             expected_size > cls.STREAM_BUFFER_BYTES
-            and isinstance(saved_stat, list)
-            and len(saved_stat) == 3
-            and cur_stat == [int(saved_stat[0]), int(saved_stat[1]), int(saved_stat[2])]
+            and saved_vec is not None
+            and cur_stat == saved_vec
             and abs(time.time_ns() - cur_stat[1]) >= 200_000_000
         ):
             return cur_stat
@@ -797,6 +842,7 @@ class PcBackupBackend:
         target_manifest = active_sess.get("targetManifest") or {}
         delete_plan = active_sess.get("deletePlan") if isinstance(active_sess.get("deletePlan"), dict) else {}
         archived_deletes = active_sess.setdefault("archivedDeletes", {})
+        archived_dir_deletes = active_sess.setdefault("archivedDirDeletes", {})
         published_files = active_sess.setdefault("publishedFiles", {})
         committed = dict(self._manifests.get(job_id) or {})
         tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
@@ -806,7 +852,23 @@ class PcBackupBackend:
         tombs_dirty = False
         sess_dirty = False
 
+        if isinstance(archived_dir_deletes, dict):
+            for d_rel, d_stat in archived_dir_deletes.items():
+                if not isinstance(d_rel, str) or not isinstance(d_stat, list) or len(d_stat) != 2:
+                    continue
+                try:
+                    norm_dstat = [int(d_stat[0]), int(d_stat[1])]
+                except (TypeError, ValueError):
+                    continue
+                tomb_dir = self._locate_existing_dir_no_symlink(host_target_root, d_rel)
+                if tomb_dir is not None and self._lstat_matches_dir_tombstone(tomb_dir, norm_dstat):
+                    if dir_tombs.get(d_rel) != norm_dstat:
+                        dir_tombs[d_rel] = norm_dstat
+                        tombs_dirty = True
+
         for del_rel in active_sess.get("deletedPaths") or []:
+            if not isinstance(del_rel, str):
+                continue
             dplan = delete_plan.get(del_rel)
             if isinstance(dplan, dict) and dplan.get("noop"):
                 if del_rel in committed:
@@ -829,12 +891,17 @@ class PcBackupBackend:
             if isinstance(rec_entry, dict) and isinstance(rec_entry.get("path"), str):
                 rec_path = str(rec_entry["path"])
                 rec_stat = rec_entry.get("stat")
+                rec_vec: list[int] | None = None
+                if isinstance(rec_stat, list) and len(rec_stat) == 3:
+                    try:
+                        rec_vec = [int(rec_stat[0]), int(rec_stat[1]), int(rec_stat[2])]
+                    except (TypeError, ValueError):
+                        rec_vec = None
                 if (
-                    isinstance(rec_stat, list)
-                    and len(rec_stat) == 3
-                    and self._locate_matching_tombstone_file(host_target_root, rec_path, rec_stat) is not None
+                    rec_vec is not None
+                    and self._locate_matching_tombstone_file(host_target_root, rec_path, rec_vec) is not None
                 ):
-                    norm_rec = {"path": rec_path, "stat": [int(rec_stat[0]), int(rec_stat[1]), int(rec_stat[2])]}
+                    norm_rec = {"path": rec_path, "stat": rec_vec}
                     if file_tombs.get(del_rel) != norm_rec:
                         file_tombs[del_rel] = norm_rec
                         tombs_dirty = True
@@ -843,12 +910,18 @@ class PcBackupBackend:
                     tombs_dirty = True
             elif isinstance(dplan, dict) and isinstance(dplan.get("targetRel"), str):
                 target_rel = str(dplan["targetRel"])
-                tomb_verified = self._verify_target_regular_file(
-                    host_target_root,
-                    target_rel,
-                    int(dplan["sourceSize"]),
-                    str(dplan["sourceSha256"]),
-                    None,
+                dplan_sz = _safe_int(dplan.get("sourceSize"), None)
+                dplan_sha = dplan.get("sourceSha256")
+                tomb_verified = (
+                    self._verify_target_regular_file(
+                        host_target_root,
+                        target_rel,
+                        dplan_sz,
+                        str(dplan_sha),
+                        None,
+                    )
+                    if dplan_sz is not None and isinstance(dplan_sha, str) and dplan_sha
+                    else None
                 )
                 if tomb_verified is not None:
                     tomb_file = self._locate_existing_regular_file_no_symlink(host_target_root, target_rel)
@@ -862,11 +935,15 @@ class PcBackupBackend:
                             tombs_dirty = True
 
         for rel in active_sess.get("uploadPaths") or []:
+            if not isinstance(rel, str):
+                continue
             meta = target_manifest.get(rel)
             if not isinstance(meta, dict):
                 continue
-            exp_sz = int(meta["size"])
-            exp_sha = str(meta["sha256"])
+            exp_sz = _safe_int(meta.get("size"), None)
+            exp_sha = meta.get("sha256")
+            if exp_sz is None or not isinstance(exp_sha, str) or not exp_sha:
+                continue
             part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
             part_exists = bool(
                 staging_accessible
@@ -967,7 +1044,7 @@ class PcBackupBackend:
                 norm_nas_target, host_target_root, exclude_job_id=job_id
             )
             self._reconcile_interrupted_commit_locked(job, host_target_root)
-            base_generation = int(job.get("manifestGeneration", 0))
+            base_generation = _safe_int(job.get("manifestGeneration", 0), 0) or 0
             committed: dict[str, dict[str, Any]] = dict(self._manifests.get(job_id) or {})
 
             added_paths: list[str] = []
@@ -975,11 +1052,11 @@ class PcBackupBackend:
             unchanged_paths: list[str] = []
             for rel, meta in sorted(normalized_manifest.items()):
                 prev = committed.get(rel)
-                if prev is None:
+                if not isinstance(prev, dict):
                     added_paths.append(rel)
                 elif (
                     prev.get("sha256") == meta["sha256"]
-                    and int(prev.get("size", -1)) == meta["size"]
+                    and _safe_int(prev.get("size"), -1) == meta["size"]
                     and self._verify_target_regular_file(
                         host_target_root,
                         rel,
@@ -1173,6 +1250,8 @@ class PcBackupBackend:
             staging_dir = self._session_staging_dir(session_id)
             part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
             part_file = staging_dir / f"{part_key}.part"
+            if part_file.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "分片暂存目标不允许为符号链接")
             flags = (
                 os.O_WRONLY
                 | os.O_CREAT
@@ -1181,7 +1260,12 @@ class PcBackupBackend:
             )
             if hasattr(os, "O_BINARY"):
                 flags |= getattr(os, "O_BINARY")
-            fd = os.open(part_file, flags, 0o600)
+            try:
+                fd = os.open(part_file, flags, 0o600)
+            except OSError as exc:
+                if exc.errno == getattr(errno, "ELOOP", -1):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "分片暂存目标不允许为符号链接") from exc
+                raise
             try:
                 fst = os.fstat(fd)
                 if not stat.S_ISREG(fst.st_mode):
@@ -1259,7 +1343,11 @@ class PcBackupBackend:
 
     @staticmethod
     def _locate_existing_regular_file_no_symlink(root_dir: Path, rel_posix: str) -> Path | None:
+        if not rel_posix or rel_posix.startswith("/"):
+            return None
         parts = PurePosixPath(rel_posix).parts
+        if not parts or any(seg in ("", ".", "..", "/") or "/" in seg or "\\" in seg for seg in parts):
+            return None
         curr = root_dir
         for seg in parts[:-1]:
             curr = curr / seg
@@ -1279,6 +1367,35 @@ class PcBackupBackend:
         if stat.S_ISLNK(leaf_st.st_mode):
             raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝操作符号链接目标")
         if stat.S_ISREG(leaf_st.st_mode):
+            return leaf
+        return None
+
+    @staticmethod
+    def _locate_existing_dir_no_symlink(root_dir: Path, rel_posix: str) -> Path | None:
+        if not rel_posix or rel_posix.startswith("/"):
+            return None
+        parts = PurePosixPath(rel_posix).parts
+        if not parts or any(seg in ("", ".", "..", "/") or "/" in seg or "\\" in seg for seg in parts):
+            return None
+        curr = root_dir
+        for seg in parts[:-1]:
+            curr = curr / seg
+            try:
+                lst = os.lstat(curr)
+            except OSError:
+                return None
+            if stat.S_ISLNK(lst.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+            if not stat.S_ISDIR(lst.st_mode):
+                return None
+        leaf = curr / parts[-1]
+        try:
+            leaf_st = os.lstat(leaf)
+        except OSError:
+            return None
+        if stat.S_ISLNK(leaf_st.st_mode):
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝操作符号链接目标")
+        if stat.S_ISDIR(leaf_st.st_mode):
             return leaf
         return None
 
@@ -1480,7 +1597,10 @@ class PcBackupBackend:
                     int(HTTPStatus.CONFLICT),
                 )
         resolved_parent = curr.resolve()
-        resolved_parent.relative_to(root_dir.resolve())
+        try:
+            resolved_parent.relative_to(root_dir.resolve())
+        except ValueError as exc:
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录解析越界或包含符号链接") from exc
         return leaf
 
     @classmethod
@@ -1498,7 +1618,15 @@ class PcBackupBackend:
                 "分片暂存文件缺失或存在非法符号链接",
                 int(HTTPStatus.CONFLICT),
             )
-        fd = os.open(part_file, flags)
+        try:
+            fd = os.open(part_file, flags)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", -1):
+                raise SecurityBoundaryError(
+                    "SYMLINK_TARGET_DENIED",
+                    "分片暂存文件不允许为符号链接",
+                ) from exc
+            raise
         try:
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode):
@@ -1550,12 +1678,24 @@ class PcBackupBackend:
             wflags |= getattr(os, "O_BINARY")
             rflags |= getattr(os, "O_BINARY")
 
-        wfd = os.open(tmp_dest, wflags, 0o644)
+        try:
+            wfd = os.open(tmp_dest, wflags, 0o644)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", -1):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "暂存目标不允许为符号链接") from exc
+            raise
         try:
             hasher = hashlib.sha256()
             copied = 0
             if part_file is not None and expected_size > 0:
-                rfd = os.open(part_file, rflags)
+                if part_file.is_symlink():
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "分片暂存目标不允许为符号链接")
+                try:
+                    rfd = os.open(part_file, rflags)
+                except OSError as exc:
+                    if exc.errno == getattr(errno, "ELOOP", -1):
+                        raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "分片暂存目标不允许为符号链接") from exc
+                    raise
                 try:
                     fst = os.fstat(rfd)
                     if not stat.S_ISREG(fst.st_mode):
@@ -1658,7 +1798,7 @@ class PcBackupBackend:
                 prev_stat = (
                     prev_entry.get("nasStat")
                     if isinstance(prev_entry, dict)
-                    and int(prev_entry.get("size", -1)) == int(meta["size"])
+                    and _safe_int(prev_entry.get("size"), -1) == int(meta["size"])
                     and str(prev_entry.get("sha256") or "") == str(meta["sha256"])
                     else None
                 )
@@ -1686,6 +1826,7 @@ class PcBackupBackend:
                 dict(sess["deletePlan"]) if isinstance(sess.get("deletePlan"), dict) else {}
             )
             archived_deletes: dict[str, dict[str, Any]] = sess.setdefault("archivedDeletes", {})
+            archived_dir_deletes: dict[str, list[int]] = sess.setdefault("archivedDirDeletes", {})
             published_files: dict[str, list[int]] = sess.setdefault("publishedFiles", {})
 
             for del_rel in sess["deletedPaths"]:
@@ -1699,14 +1840,16 @@ class PcBackupBackend:
                 ):
                     src_meta = committed_prev.get(del_rel)
                     existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
-                    if existing_file is None or not isinstance(src_meta, dict):
+                    src_size = _safe_int(src_meta.get("size"), None) if isinstance(src_meta, dict) else None
+                    src_sha = src_meta.get("sha256") if isinstance(src_meta, dict) else None
+                    if existing_file is None or src_size is None or not isinstance(src_sha, str) or not src_sha:
                         delete_plan[del_rel] = {"noop": True}
                         continue
                     verified_src = self._verify_target_regular_file(
                         host_target_root,
                         del_rel,
-                        int(src_meta["size"]),
-                        str(src_meta["sha256"]),
+                        src_size,
+                        src_sha,
                         src_meta.get("nasStat"),
                     )
                     src_triple = self._lstat_file_triple(existing_file)
@@ -1751,8 +1894,8 @@ class PcBackupBackend:
                     delete_plan[del_rel] = {
                         "noop": False,
                         "sourceStat": src_triple,
-                        "sourceSize": int(src_meta["size"]),
-                        "sourceSha256": str(src_meta["sha256"]),
+                        "sourceSize": src_size,
+                        "sourceSha256": src_sha,
                         "targetRel": del_target.relative_to(host_target_root).as_posix(),
                         "prevOwnedRel": prev_owned_rel,
                         "prevOwnedStat": prev_owned_stat,
@@ -1826,6 +1969,7 @@ class PcBackupBackend:
                     "commitGeneration": next_gen,
                     "deletePlan": delete_plan,
                     "archivedDeletes": archived_deletes,
+                    "archivedDirDeletes": archived_dir_deletes,
                     "publishedFiles": published_files,
                 }
                 self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
@@ -1841,12 +1985,13 @@ class PcBackupBackend:
                     sess["deletedPaths"],
                     key=lambda p: (-len(PurePosixPath(p).parts), p),
                 ):
-                    working_manifest.pop(del_rel, None)
                     dplan = delete_plan.get(del_rel)
                     if not isinstance(dplan, dict) or dplan.get("noop") or del_rel in archived_deletes:
+                        working_manifest.pop(del_rel, None)
                         continue
                     existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
                     if existing_file is None:
+                        working_manifest.pop(del_rel, None)
                         continue
                     if self._lstat_file_triple(existing_file) != dplan.get("sourceStat"):
                         continue
@@ -1871,6 +2016,7 @@ class PcBackupBackend:
                             )
                     os.replace(existing_file, del_target)
                     mutated_on_nas = True
+                    working_manifest.pop(del_rel, None)
                     tomb_st = os.lstat(del_target)
                     allocated_rel = del_target.relative_to(host_target_root).as_posix()
                     if prev_owned_rel and prev_owned_rel != allocated_rel:
@@ -1901,6 +2047,7 @@ class PcBackupBackend:
                             for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
                                 dir_tombs.pop(child_dir_key, None)
                             dir_tombs[dir_tomb_rel] = dir_tomb_stat
+                            archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
                         dest_file = self._verify_safe_subpath(host_target_root, rel)
                         self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
                         mutated_on_nas = True
@@ -2112,6 +2259,15 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
     def pb_server(self) -> PcBackupHTTPServer:
         return self.server  # type: ignore[return-value]
 
+    @staticmethod
+    def _opt_str(body: dict[str, Any], key: str, *, default: str = "") -> str:
+        if key not in body or body[key] is None:
+            return default
+        val = body[key]
+        if not isinstance(val, str):
+            raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为字符串", int(HTTPStatus.BAD_REQUEST))
+        return val
+
     def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
         if sub_path == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-pcbackup"})
@@ -2175,10 +2331,10 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"parentPath", "name"})
-            parent = str(body.get("parentPath", "")).strip() or self.pb_server.backend.sandbox.default_logical_root
+            parent = self._opt_str(body, "parentPath").strip() or self.pb_server.backend.sandbox.default_logical_root
             created = self.pb_server.backend.sandbox.create_subdirectory(
                 parent,
-                str(body.get("name", "")),
+                self._opt_str(body, "name"),
             )
             self._send_json(
                 HTTPStatus.OK,
@@ -2197,10 +2353,10 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 allowed_keys={"pcName", "sourcePath", "nasTargetPath", "schedule"},
             )
             job = self.pb_server.backend.create_job(
-                pc_name=str(body.get("pcName", "PC-Client")),
-                source_path=str(body.get("sourcePath", "")),
-                nas_target_path=str(body.get("nasTargetPath", "")),
-                schedule=str(body.get("schedule", "6h")),
+                pc_name=self._opt_str(body, "pcName", default="PC-Client"),
+                source_path=self._opt_str(body, "sourcePath"),
+                nas_target_path=self._opt_str(body, "nasTargetPath"),
+                schedule=self._opt_str(body, "schedule", default="6h"),
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
             return
@@ -2212,13 +2368,13 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             if not isinstance(files, list):
                 raise SecurityBoundaryError("INVALID_MANIFEST", "files 字段必须为数组", int(HTTPStatus.BAD_REQUEST))
             res = self.pb_server.backend.plan_incremental_sync(
-                job_id=str(body.get("jobId", "")),
+                job_id=self._opt_str(body, "jobId"),
                 files=files,
             )
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/chunk":
-            if not self._require_auth(mutate=True, risk_weight=1):
+            if not self._require_auth(mutate=True, risk_weight=0):
                 return
             body = self._read_json_object(
                 allowed_keys={"jobId", "sessionId", "relPath", "offset", "dataBase64"}
@@ -2227,7 +2383,9 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
                 raise SecurityBoundaryError("INVALID_OFFSET", "offset 必须为非负整数", int(HTTPStatus.BAD_REQUEST))
             try:
-                raw_chunk = base64.b64decode(str(body.get("dataBase64", "")), validate=True)
+                raw_chunk = base64.b64decode(self._opt_str(body, "dataBase64"), validate=True)
+            except SecurityBoundaryError:
+                raise
             except Exception as exc:
                 raise SecurityBoundaryError(
                     "INVALID_BASE64",
@@ -2235,8 +2393,8 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                     int(HTTPStatus.BAD_REQUEST),
                 ) from exc
             res = self.pb_server.backend.upload_chunk(
-                job_id=str(body.get("jobId", "")),
-                session_id=str(body.get("sessionId", "")),
+                job_id=self._opt_str(body, "jobId"),
+                session_id=self._opt_str(body, "sessionId"),
                 rel_path=body.get("relPath"),
                 offset=offset,
                 chunk_bytes=raw_chunk,
@@ -2248,8 +2406,8 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "sessionId"})
             res = self.pb_server.backend.commit_incremental_sync(
-                job_id=str(body.get("jobId", "")),
-                session_id=str(body.get("sessionId", "")),
+                job_id=self._opt_str(body, "jobId"),
+                session_id=self._opt_str(body, "sessionId"),
             )
             self._send_json(HTTPStatus.OK, res)
             return
@@ -2258,8 +2416,8 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "action"})
             res = self.pb_server.backend.mutate_job(
-                job_id=str(body.get("jobId", "")),
-                action=str(body.get("action", "")),
+                job_id=self._opt_str(body, "jobId"),
+                action=self._opt_str(body, "action"),
             )
             self._send_json(HTTPStatus.OK, res)
             return
@@ -2268,87 +2426,109 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
 
 def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party PC Backup Service")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "9303")))
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "").strip() or "9303"))
     parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-pcbackup/http.sock"))
-    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "www-data"))
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
         type=Path,
-        default=Path(os.environ.get("PCBACKUP_DATA", "/data/backup/plugins/pcbackup/state")),
+        default=Path(os.environ.get("PCBACKUP_DATA", "").strip() or "/data/backup/plugins/pcbackup/state"),
     )
     parser.add_argument(
         "--ui-dir",
         type=Path,
-        default=Path(os.environ.get("STATIC_DIR", "/data/plugin/pcbackup/current/ui")),
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or "/data/plugin/pcbackup/current/ui"),
     )
-    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")))
-    parser.add_argument("--user-id", default=os.environ.get("PLUG_USER", os.environ.get("NAS_USER_ID", "u10001")))
-    parser.add_argument("--native-access-file", type=Path, default=os.environ.get("NATIVE_ACCESS_FILE"))
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
+    parser.add_argument(
+        "--user-id",
+        default=os.environ.get("PLUG_USER", "").strip() or os.environ.get("NAS_USER_ID", "").strip() or "u10001",
+    )
+    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
 
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     admin_users = None
     if args.native_access_file:
         access = json.loads(read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
-        if access.get("user_id") != args.user_id or not access.get("allowed_users"):
+        acc_uid_raw = str(access.get("user_id") or "").strip()
+        acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
+        allowed = access.get("allowed_users")
+        if not acc_uid_raw or acc_uid != owner_uid or not isinstance(allowed, list) or not allowed:
             raise SystemExit("Native access configuration does not match service owner")
-        admin_users = set(access["allowed_users"])
+        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+        if not admin_users:
+            raise SystemExit("Native access configuration has no valid allowed_users")
 
     backend = PcBackupBackend(
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
-        owner_id=args.user_id,
+        owner_id=owner_uid,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv = PcBackupHTTPServer(
-            args.unix_socket,
-            backend=backend,
-            ui_dir=args.ui_dir,
-            user_id=args.user_id,
-            admin_users=admin_users,
-            dev=False,
-            trusted_proxy=True,
-            socket_group=args.socket_group,
-            require_account_header=bool(args.native_access_file),
-        )
-        health_srv = PcBackupHTTPServer(
+        unix_srv: PcBackupHTTPServer | None = None
+        health_srv: PcBackupHTTPServer | None = None
+        health_started = False
+        try:
+            unix_srv = PcBackupHTTPServer(
+                args.unix_socket,
+                backend=backend,
+                ui_dir=args.ui_dir,
+                user_id=owner_uid,
+                admin_users=admin_users,
+                dev=False,
+                trusted_proxy=True,
+                socket_group=args.socket_group,
+                require_account_header=bool(args.native_access_file),
+            )
+            health_srv = PcBackupHTTPServer(
+                (args.host, args.port),
+                backend=backend,
+                ui_dir=args.ui_dir,
+                user_id=owner_uid,
+                dev=False,
+                trusted_proxy=False,
+                health_only=True,
+            )
+            t = threading.Thread(target=health_srv.serve_forever, name="pcbackup-health", daemon=True)
+            t.start()
+            health_started = True
+            try:
+                unix_srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        finally:
+            if unix_srv is not None:
+                unix_srv.server_close()
+            if health_started and health_srv is not None:
+                health_srv.shutdown()
+            if health_srv is not None:
+                health_srv.server_close()
+        return 0
+
+    srv: PcBackupHTTPServer | None = None
+    try:
+        srv = PcBackupHTTPServer(
             (args.host, args.port),
             backend=backend,
             ui_dir=args.ui_dir,
-            user_id=args.user_id,
-            dev=False,
-            trusted_proxy=False,
-            health_only=True,
+            user_id=owner_uid,
+            admin_users=admin_users,
+            dev=args.dev,
         )
-        t = threading.Thread(target=health_srv.serve_forever, name="pcbackup-health", daemon=True)
-        t.start()
         try:
-            unix_srv.serve_forever()
+            srv.serve_forever()
         except KeyboardInterrupt:
             pass
-        finally:
-            unix_srv.server_close()
-            health_srv.shutdown()
-            health_srv.server_close()
-        return 0
-
-    srv = PcBackupHTTPServer(
-        (args.host, args.port),
-        backend=backend,
-        ui_dir=args.ui_dir,
-        user_id=args.user_id,
-        admin_users=admin_users,
-        dev=args.dev,
-    )
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
-        srv.server_close()
+        if srv is not None:
+            srv.server_close()
     return 0

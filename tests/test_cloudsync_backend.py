@@ -5861,6 +5861,169 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_self_audit_15m_schedule_nested_dir_wipe_io_quiescence_and_cli_ui_dir(self) -> None:
+        from unittest import mock
+        from hub.services.cloudsync_service import run_cloudsync_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "SyncDocs" / "doc.txt").write_bytes(b"hello")
+            now_clock = [1_810_000_000.0]
+
+            class FastDoneGateway(StubCloudGateway):
+                def execute_resumable_sync(self, *_args: Any, **kwargs: Any) -> dict[str, Any]:
+                    kwargs["progress_callback"](100, 5, True)
+                    return {"aborted": False, "completedBytes": 5, "remoteConfirmed": True}
+
+            gw = FastDoneGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-audit-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                start_workers=False,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-audit-acct",
+                    "accountName": "审计测试账号",
+                    "accessToken": "tok-audit-1",
+                }
+                backend.poll_qr_session()
+
+                # 1. "15m" schedule advances nextRunAt by 900s and triggers tick_scheduler at +905s
+                t15 = backend.create_task(
+                    name="15分钟增量任务",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Sync15",
+                    schedule="15m",
+                )
+                raw_t15 = next(
+                    t for t in backend._state["accounts"]["115-audit-acct"]["tasks"] if t["id"] == t15["id"]
+                )
+                self.assertEqual(raw_t15["nextRunAt"], int(now_clock[0]) + 900)
+                now_clock[0] += 890.0
+                self.assertEqual(backend.tick_scheduler(), [])
+                now_clock[0] += 15.0
+                self.assertEqual(backend.tick_scheduler(), [t15["id"]])
+
+                # 2. mutate_task(delete) fails closed with 409 TASK_IO_BUSY when IO handles fail to quiesce
+                with mock.patch.object(backend, "_wait_for_task_io_quiescence_locked", return_value=False):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_busy:
+                        backend.mutate_task(task_id=t15["id"], action="delete")
+                    self.assertEqual(ctx_busy.exception.code, "TASK_IO_BUSY")
+                    self.assertEqual(ctx_busy.exception.status, 409)
+
+                # 3. Level-2 wipe cleans nested directory inside partials/ via rmtree
+                nested_dir = backend._account_work_dir("115-audit-acct") / "partials" / "nested-dir"
+                nested_dir.mkdir(parents=True)
+                (nested_dir / "chunk.part").write_bytes(b"chunk")
+                wipe_res = backend.logout_active_account(wipe_local_data=True)
+                self.assertTrue(wipe_res["ok"])
+                self.assertFalse(nested_dir.exists())
+
+                # 4. HTTP handler rejects non-string fields (400 INVALID_FIELD_TYPE) & invalid Content-Length on logout
+                ui_dir = root / "cs-ui"
+                ui_dir.mkdir()
+                (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+                cs_srv = CloudSyncHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    trusted_proxy=True,
+                )
+                t_cs = threading.Thread(target=cs_srv.serve_forever, daemon=True)
+                t_cs.start()
+                try:
+                    cs_base = f"http://127.0.0.1:{cs_srv.server_address[1]}/plugin/u10001/115sync"
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{cs_base}/index.html",
+                            headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.cs"},
+                        ),
+                        timeout=5,
+                    ) as r_cs:
+                        cs_html = r_cs.read().decode("utf-8")
+                    cs_csrf, cs_sess = cs_html.replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_app_type:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"{cs_base}/api/appid/verify",
+                                data=json.dumps({"appId": 999}).encode("utf-8"),
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "X-115sync-Session": cs_sess,
+                                    "X-CSRF-Token": cs_csrf,
+                                },
+                                method="POST",
+                            ),
+                            timeout=5,
+                        )
+                    try:
+                        self.assertEqual(ctx_app_type.exception.code, 400)
+                        self.assertEqual(
+                            json.loads(ctx_app_type.exception.read().decode("utf-8"))["errorCode"],
+                            "INVALID_FIELD_TYPE",
+                        )
+                    finally:
+                        ctx_app_type.exception.close()
+
+                    import http.client
+                    conn_raw = http.client.HTTPConnection("127.0.0.1", cs_srv.server_address[1], timeout=5)
+                    try:
+                        conn_raw.putrequest("POST", "/plugin/u10001/115sync/api/auth/logout", skip_accept_encoding=True)
+                        conn_raw.putheader("Host", f"127.0.0.1:{cs_srv.server_address[1]}")
+                        conn_raw.putheader("X-115sync-Session", cs_sess)
+                        conn_raw.putheader("X-CSRF-Token", cs_csrf)
+                        conn_raw.putheader("Content-Length", "not-an-int")
+                        conn_raw.endheaders()
+                        raw_resp = conn_raw.getresponse()
+                        raw_body = json.loads(raw_resp.read().decode("utf-8"))
+                        self.assertEqual(raw_resp.status, 400)
+                        self.assertEqual(raw_body["errorCode"], "INVALID_CONTENT_LENGTH")
+                    finally:
+                        conn_raw.close()
+                finally:
+                    cs_srv.shutdown()
+                    cs_srv.server_close()
+            finally:
+                backend.close()
+
+            # 5. run_cloudsync_cli defaults --ui-dir to /data/plugin/115-sync/current/web and handles empty env strings
+            captured_ui_dirs: list[Path] = []
+
+            class StopLoopServer:
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    captured_ui_dirs.append(Path(kwargs["ui_dir"]))
+
+                def serve_forever(self) -> None:
+                    return
+
+                def server_close(self) -> None:
+                    return
+
+            with (
+                mock.patch.dict("os.environ", {"PORT": "  ", "STATIC_DIR": "", "NAS_USER_ID": "10001"}, clear=False),
+                mock.patch("hub.services.cloudsync_service.CloudSyncHTTPServer", StopLoopServer),
+            ):
+                rc = run_cloudsync_cli(
+                    provider_id="115sync",
+                    default_port=18121,
+                    default_socket=str(root / "115.sock"),
+                    argv=["--dev", "--state-dir", str(root / "cli-st"), "--pool-mount", str(pool_mount)],
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_ui_dirs[0].as_posix(), "/data/plugin/115-sync/current/web")
+
 
 if __name__ == "__main__":
     unittest.main()

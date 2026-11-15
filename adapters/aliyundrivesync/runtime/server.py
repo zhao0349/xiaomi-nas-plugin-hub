@@ -6,7 +6,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-for candidate in (Path("/data/plugin/plugin-hub/current"), Path(__file__).resolve().parents[3]):
+_resolved = Path(__file__).resolve()
+_candidates = [Path("/data/plugin/plugin-hub/current")]
+if len(_resolved.parents) > 3:
+    _candidates.append(_resolved.parents[3])
+for candidate in _candidates:
     if (candidate / "hub" / "services" / "cloudsync_service.py").is_file():
         if str(candidate) not in sys.path:
             sys.path.insert(0, str(candidate))

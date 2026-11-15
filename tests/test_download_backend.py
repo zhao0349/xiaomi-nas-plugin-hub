@@ -2793,6 +2793,315 @@ class DownloadBackendTest(unittest.TestCase):
                 rej_srv.shutdown()
                 rej_srv.server_close()
 
+    def test_self_audit_download_ssrf_naming_qb_auth_reconcile_and_delete_protections(self) -> None:
+        from unittest import mock
+        from hub.services.download_service import (
+            DownloadRequestHandler,
+            infer_download_task_name,
+            validate_download_source_uri,
+        )
+
+        # 1. Invalid / out-of-range URL port rejected cleanly as SecurityBoundaryError
+        for bad_uri in ("https://93.184.216.34:99999/file.iso", "https://93.184.216.34:notaport/file.iso"):
+            with self.assertRaises(SecurityBoundaryError) as ctx_port:
+                validate_download_source_uri(bad_uri)
+            self.assertEqual(ctx_port.exception.code, "UNSUPPORTED_DOWNLOAD_SCHEME")
+
+        # 2. infer_download_task_name rejects "." / ".." and truncates multi-byte UTF-8 without exceeding 180 bytes
+        self.assertEqual(infer_download_task_name("https://93.184.216.34/.", fallback_index=7), "新建下载任务-7")
+        self.assertEqual(infer_download_task_name("https://93.184.216.34/..", fallback_index=8), "新建下载任务-8")
+        long_cjk = "测试" * 80
+        inferred_cjk = infer_download_task_name(f"https://93.184.216.34/{long_cjk}.iso", fallback_index=1)
+        self.assertLessEqual(len(inferred_cjk.encode("utf-8")), 180)
+        inferred_cjk.encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "ParentDir").mkdir(parents=True)
+
+            # 3. QbittorrentWebApiDriver: amount_left=None does NOT complete, and concurrent 403 serializes login
+            qb_login_count = [0]
+            qb_cookie_expired = [True]
+            qb_lock = threading.Lock()
+
+            class QbAuthAndTelemetryHandler(BaseHTTPRequestHandler):
+                def log_message(self, _fmt: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    if ln > 0:
+                        self.rfile.read(ln)
+                    if self.path == "/api/v2/auth/login":
+                        with qb_lock:
+                            qb_login_count[0] += 1
+                            qb_cookie_expired[0] = False
+                        self.send_response(200)
+                        self.send_header("Set-Cookie", "SID=fresh-sid; Path=/")
+                        self.send_header("Content-Length", "3")
+                        self.end_headers()
+                        self.wfile.write(b"Ok.")
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/api/v2/torrents/info"):
+                        if qb_cookie_expired[0] or "SID=fresh-sid" not in self.headers.get("Cookie", ""):
+                            self.send_response(403)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        payload = json.dumps([
+                            {
+                                "hash": "hash-none-left",
+                                "progress": 1.0,
+                                "amount_left": None,
+                                "size": 1024,
+                                "save_path": str(pool_mount / "u10001" / "data" / "ParentDir"),
+                                "state": "downloading",
+                            }
+                        ]).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    if self.path.startswith("/api/v2/torrents/files"):
+                        if qb_cookie_expired[0] or "SID=fresh-sid" not in self.headers.get("Cookie", ""):
+                            self.send_response(403)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        payload = json.dumps([
+                            {
+                                "name": "file.bin",
+                                "size": 1024,
+                                "progress": 1.0,
+                                "priority": 1,
+                            }
+                        ]).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            qb_srv = ThreadingHTTPServer(("127.0.0.1", 0), QbAuthAndTelemetryHandler)
+            threading.Thread(target=qb_srv.serve_forever, daemon=True).start()
+            try:
+                cred_file = root / "qb-creds.json"
+                atomic_write_private_json(cred_file, {"username": "admin", "password": "pw"}, mode=0o600)
+                qb_drv = QbittorrentWebApiDriver(
+                    api_url=f"http://127.0.0.1:{qb_srv.server_address[1]}",
+                    credentials_file=cred_file,
+                )
+                # Initial login + 403 re-login test under concurrency
+                qb_drv._authenticated = True
+                qb_drv._login_gen = 1
+                results_comp: list[dict[str, Any]] = []
+                barrier = threading.Barrier(2)
+
+                def _call_query() -> None:
+                    barrier.wait(timeout=3.0)
+                    results_comp.append(qb_drv.query_task_completion("hash-none-left"))
+
+                th1 = threading.Thread(target=_call_query)
+                th2 = threading.Thread(target=_call_query)
+                th1.start()
+                th2.start()
+                th1.join(timeout=5.0)
+                th2.join(timeout=5.0)
+                self.assertEqual(qb_login_count[0], 1)
+                self.assertEqual(len(results_comp), 2)
+                self.assertFalse(results_comp[0]["engineCompleted"])
+            finally:
+                qb_srv.shutdown()
+                qb_srv.server_close()
+
+            # 4. DownloadBackend: pre-mkdir cap check, cancelledPending missing-in-engine prune, live pause override,
+            #    deferred delete cleanup on unlink OSError, and completed sibling file protection
+            drv = StubDownloadDriver()
+            b = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "dl-audit-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            # Capacity rejection happens BEFORE creating BrandNewSaveDir
+            with mock.patch("hub.services.download_service.MAX_DOWNLOAD_STATE_BYTES", 0):
+                with self.assertRaises(SecurityBoundaryError) as ctx_cap:
+                    with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                        b.create_task(
+                            source_uri="https://93.184.216.34/a.bin",
+                            save_path="/nas/pool0/u10001/data/BrandNewSaveDir",
+                        )
+                self.assertEqual(ctx_cap.exception.code, "STATE_CAPACITY_EXCEEDED")
+            self.assertFalse((pool_mount / "u10001" / "data" / "BrandNewSaveDir").exists())
+
+            # Create two tasks sharing ParentDir and test live status override (paused -> transferring) + sibling protection
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                t_done = b.create_task(
+                    source_uri="https://93.184.216.34/shared.bin",
+                    save_path="/nas/pool0/u10001/data/ParentDir",
+                )
+                t_active = b.create_task(
+                    source_uri="https://93.184.216.34/other.bin",
+                    save_path="/nas/pool0/u10001/data/ParentDir",
+                )
+
+            shared_file = pool_mount / "u10001" / "data" / "ParentDir" / "shared.bin"
+            other_file = pool_mount / "u10001" / "data" / "ParentDir" / "other.bin"
+            shared_file.write_bytes(b"completed-sibling-data")
+            other_file.write_bytes(b"other-payload")
+
+            raw_done = next(t for t in b._state["tasks"] if t["id"] == t_done["id"])
+            raw_active = next(t for t in b._state["tasks"] if t["id"] == t_active["id"])
+            done_gid = str(raw_done["engineGid"])
+            active_gid = str(raw_active["engineGid"])
+
+            drv.completion_by_gid[done_gid] = {
+                "engineCompleted": True,
+                "totalBytes": len(b"completed-sibling-data"),
+                "files": [{"path": str(shared_file), "size": len(b"completed-sibling-data")}],
+            }
+            b.mutate_task(task_id=t_done["id"], action="verify_complete")
+
+            # Live reconcile overrides local "paused" when engine reports active "downloading"
+            with b._lock:
+                raw_active = next(t for t in b._state["tasks"] if t["id"] == t_active["id"])
+                raw_active["status"] = "paused"
+            drv.completion_by_gid[active_gid] = {
+                "engineCompleted": False,
+                "status": "downloading",
+                "totalBytes": 100,
+                "downloadedBytes": 40,
+                "downloadSpeed": 10,
+                "uploadSpeed": 0,
+                "files": [
+                    {
+                        "path": str(other_file),
+                        "size": len(b"other-payload"),
+                        "completedBytes": len(b"other-payload"),
+                        "progress": 1.0,
+                    },
+                    {
+                        "path": str(shared_file),
+                        "size": len(b"completed-sibling-data"),
+                        "completedBytes": len(b"completed-sibling-data"),
+                        "progress": 1.0,
+                    },
+                ],
+            }
+            live_view = next(t for t in b.get_status()["tasks"] if t["id"] == t_active["id"])
+            self.assertEqual(live_view["status"], "transferring")
+
+            # Deleting t_active with deleteWithFiles=True protects completed sibling shared.bin & handles unlink OSError via deferred cleanup
+            with mock.patch.object(Path, "unlink", side_effect=OSError("EBUSY")):
+                del_res = b.mutate_task(task_id=t_active["id"], action="delete", delete_with_files=True)
+            self.assertTrue(del_res["deferredFileCleanup"])
+            self.assertTrue(shared_file.exists())
+            self.assertTrue(other_file.exists())
+            # Once unlink recovers, reconciling pendingFileCleanup deletes other.bin while STILL preserving completed sibling shared.bin!
+            b.get_status()
+            self.assertTrue(shared_file.exists())
+            self.assertFalse(other_file.exists())
+
+            # cancelledPending prunes missing-in-engine entries when delete fails + probe raises KeyError, retains when still present
+            b._state["cancelledPending"] = [
+                {"pendingGid": "gid-missing", "resolvedGid": "gid-missing", "deleteWithFiles": False, "cancelledAt": 1},
+                {"pendingGid": "gid-present", "resolvedGid": "gid-present", "deleteWithFiles": False, "cancelledAt": 1},
+            ]
+            with (
+                mock.patch.object(drv, "apply_action", side_effect=RuntimeError("delete failed")),
+                mock.patch.object(
+                    drv,
+                    "query_task_completion",
+                    side_effect=lambda gid: (_ for _ in ()).throw(KeyError(gid))
+                    if gid == "gid-missing"
+                    else {"status": "paused", "totalBytes": 100},
+                ),
+            ):
+                with b._lock:
+                    b._reconcile_cancelled_pending_locked(poll_unresolved=True)
+            self.assertEqual([c["pendingGid"] for c in b._state["cancelledPending"]], ["gid-present"])
+
+            # 5. DownloadRequestHandler: non-str field returns 400 INVALID_FIELD_TYPE, destructive delete records weight=5
+            dl_ui = root / "dl-ui"
+            dl_ui.mkdir()
+            (dl_ui / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            dl_srv = DownloadHTTPServer(
+                ("127.0.0.1", 0),
+                backend=b,
+                ui_dir=dl_ui,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t_dl = threading.Thread(target=dl_srv.serve_forever, daemon=True)
+            t_dl.start()
+            try:
+                dl_base = f"http://127.0.0.1:{dl_srv.server_address[1]}/plugin/u10001/motrix"
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{dl_base}/index.html",
+                        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.dl"},
+                    ),
+                    timeout=5,
+                ) as r_dl:
+                    dl_html = r_dl.read().decode("utf-8")
+                dl_csrf, dl_sess = dl_html.replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_non_str:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{dl_base}/api/tasks",
+                            data=json.dumps({"sourceUri": 123, "savePath": "/nas/pool0/u10001/data/ParentDir"}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Motrix-Session": dl_sess,
+                                "X-CSRF-Token": dl_csrf,
+                            },
+                            method="POST",
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_non_str.exception.code, 400)
+                self.assertEqual(json.loads(ctx_non_str.exception.read().decode("utf-8"))["errorCode"], "INVALID_FIELD_TYPE")
+                ctx_non_str.exception.close()
+
+                recorded_weights: list[tuple[int, bool]] = []
+                orig_eval = dl_srv.risk_controller.evaluate_and_record
+
+                def spy_eval(*, source_fingerprint: str, weight: int, destructive: bool = False) -> None:
+                    recorded_weights.append((weight, destructive))
+                    orig_eval(source_fingerprint=source_fingerprint, weight=weight, destructive=destructive)
+
+                with mock.patch.object(dl_srv.risk_controller, "evaluate_and_record", side_effect=spy_eval):
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{dl_base}/api/tasks/action",
+                            data=json.dumps({"taskId": t_done["id"], "action": "delete", "deleteWithFiles": True}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Motrix-Session": dl_sess,
+                                "X-CSRF-Token": dl_csrf,
+                            },
+                            method="POST",
+                        ),
+                        timeout=5,
+                    ) as r_del:
+                        self.assertEqual(r_del.status, 200)
+                self.assertEqual(recorded_weights, [(5, True)])
+            finally:
+                dl_srv.shutdown()
+                dl_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,15 +101,39 @@ def _host_dirs_overlap(dir_a: Path, dir_b: Path) -> bool:
         return False
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _assert_public_host(
     raw_url: str,
     *,
     resolve_dns: bool = False,
     allowed_schemes: tuple[str, ...] = ("http", "https"),
 ) -> None:
-    parsed = urllib.parse.urlparse(raw_url)
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+        raw_hostname = parsed.hostname
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_DOWNLOAD_SCHEME",
+            "下载链接或磁力附属地址格式非法",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_DOWNLOAD_SCHEME",
+            "下载链接端口超出合法范围",
+            int(HTTPStatus.BAD_REQUEST),
+        )
     scheme = parsed.scheme.lower()
-    if scheme not in allowed_schemes or not parsed.hostname:
+    if scheme not in allowed_schemes or not raw_hostname:
         raise SecurityBoundaryError(
             "UNSUPPORTED_DOWNLOAD_SCHEME",
             "下载链接或磁力附属地址协议不受支持",
@@ -121,8 +145,8 @@ def _assert_public_host(
             "下载链接不允许内嵌敏感账号口令",
             int(HTTPStatus.BAD_REQUEST),
         )
-    host = parsed.hostname.lower().rstrip(".")
-    if not host or "%" in parsed.hostname:
+    host = raw_hostname.lower().rstrip(".")
+    if not host or "%" in raw_hostname:
         raise SecurityBoundaryError(
             "SSRF_INTERNAL_ADDRESS_DENIED",
             "安全基线禁止使用包含网卡作用域标识或空主机名的下载链接",
@@ -188,7 +212,7 @@ def _assert_public_host(
         if resolve_dns:
             default_port = {"https": 443, "wss": 443, "udp": 6969}.get(scheme, 80)
             try:
-                infos = socket.getaddrinfo(host, parsed.port or default_port)
+                infos = socket.getaddrinfo(host, raw_port or default_port)
                 for info in infos:
                     _check_ip(info[4][0])
             except SecurityBoundaryError:
@@ -250,6 +274,18 @@ def safe_decode_uri_component(raw: str) -> str:
         return raw
 
 
+def _sanitize_inferred_name(raw_name: str, fallback_index: int) -> str:
+    cleaned = re.sub(r"[/\\\x00]", "_", raw_name).strip()
+    if not cleaned or cleaned in (".", ".."):
+        return f"新建下载任务-{fallback_index}"
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > 180:
+        cleaned = encoded[:180].decode("utf-8", errors="ignore").rstrip()
+    if not cleaned or cleaned in (".", ".."):
+        return f"新建下载任务-{fallback_index}"
+    return cleaned
+
+
 def infer_download_task_name(raw_uri: str, fallback_index: int = 1) -> str:
     trimmed = (raw_uri or "").strip()
     if not trimmed:
@@ -261,7 +297,7 @@ def infer_download_task_name(raw_uri: str, fallback_index: int = 1) -> str:
             if eq and key.lower() == "dn":
                 decoded = safe_decode_uri_component(val.replace("+", "%20")).strip()
                 if decoded:
-                    return re.sub(r"[/\\\x00]", "_", decoded)[:180]
+                    return _sanitize_inferred_name(decoded, fallback_index)
         return f"新建下载任务-{fallback_index}"
     base_part = trimmed.split("#", 1)[0].split("?", 1)[0]
     without_scheme = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*", "", base_part)
@@ -269,7 +305,7 @@ def infer_download_task_name(raw_uri: str, fallback_index: int = 1) -> str:
     if segments:
         leaf = safe_decode_uri_component(segments[-1]).strip()
         if leaf:
-            return re.sub(r"[/\\\x00]", "_", leaf)[:180]
+            return _sanitize_inferred_name(leaf, fallback_index)
     return f"新建下载任务-{fallback_index}"
 
 
@@ -602,51 +638,55 @@ class QbittorrentWebApiDriver:
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
+        self._auth_lock = threading.RLock()
         self._authenticated = False
+        self._login_gen = 0
 
     def _login_if_configured(self) -> None:
         if self.credentials_file is None or not self.credentials_file.exists():
             return
-        try:
-            creds = json.loads(read_regular_file_bytes(self.credentials_file, max_bytes=8192).decode("utf-8"))
-        except SecurityBoundaryError:
-            raise
-        except Exception as exc:
-            raise SecurityBoundaryError(
-                "ENGINE_RPC_ERROR",
-                "本机 qBittorrent Web API 凭据文件读取或解析失败",
-                int(HTTPStatus.BAD_GATEWAY),
-            ) from exc
-        username = str(creds.get("username") or "admin")
-        password = str(creds.get("password") or "")
-        form = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.api_url}/api/v2/auth/login",
-            data=form,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Referer": self.api_url,
-            },
-            method="POST",
-        )
-        try:
-            with self._opener.open(req, timeout=self.timeout_sec) as resp:
-                txt = resp.read(1024).decode("utf-8", errors="replace").strip()
-        except Exception as exc:
-            if isinstance(exc, urllib.error.HTTPError):
-                exc.close()
-            raise SecurityBoundaryError(
-                "ENGINE_UNAVAILABLE",
-                "无法登录本机 qBittorrent Web API，请确认容器已启动",
-                int(HTTPStatus.SERVICE_UNAVAILABLE),
-            ) from exc
-        if txt.lower() != "ok.":
-            raise SecurityBoundaryError(
-                "ENGINE_RPC_ERROR",
-                "本机 qBittorrent Web API 凭据校验未通过",
-                int(HTTPStatus.BAD_GATEWAY),
+        with self._auth_lock:
+            try:
+                creds = json.loads(read_regular_file_bytes(self.credentials_file, max_bytes=8192).decode("utf-8"))
+            except SecurityBoundaryError:
+                raise
+            except Exception as exc:
+                raise SecurityBoundaryError(
+                    "ENGINE_RPC_ERROR",
+                    "本机 qBittorrent Web API 凭据文件读取或解析失败",
+                    int(HTTPStatus.BAD_GATEWAY),
+                ) from exc
+            username = str(creds.get("username") or "admin")
+            password = str(creds.get("password") or "")
+            form = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.api_url}/api/v2/auth/login",
+                data=form,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Referer": self.api_url,
+                },
+                method="POST",
             )
-        self._authenticated = True
+            try:
+                with self._opener.open(req, timeout=self.timeout_sec) as resp:
+                    txt = resp.read(1024).decode("utf-8", errors="replace").strip()
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                raise SecurityBoundaryError(
+                    "ENGINE_UNAVAILABLE",
+                    "无法登录本机 qBittorrent Web API，请确认容器已启动",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                ) from exc
+            if txt.lower() != "ok.":
+                raise SecurityBoundaryError(
+                    "ENGINE_RPC_ERROR",
+                    "本机 qBittorrent Web API 凭据校验未通过",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+            self._authenticated = True
+            self._login_gen += 1
 
     def _request(
         self,
@@ -668,12 +708,15 @@ class QbittorrentWebApiDriver:
             raise err
         if not self._authenticated and self.credentials_file is not None and self.credentials_file.exists():
             try:
-                self._login_if_configured()
+                with self._auth_lock:
+                    if not self._authenticated:
+                        self._login_if_configured()
             except Exception as exc:
                 if mark_add_rejected:
                     setattr(exc, "add_rejected", True)
                 raise
 
+        auth_gen = self._login_gen
         data = urllib.parse.urlencode(form_fields).encode("utf-8") if form_fields is not None else (b"" if method == "POST" else None)
         headers = {"Referer": self.api_url}
         if form_fields is not None or method == "POST":
@@ -696,7 +739,10 @@ class QbittorrentWebApiDriver:
                 return 404, b""
             if code == 403 and self.credentials_file is not None and self.credentials_file.exists():
                 try:
-                    self._login_if_configured()
+                    with self._auth_lock:
+                        if self._login_gen == auth_gen:
+                            self._authenticated = False
+                            self._login_if_configured()
                 except Exception as login_exc:
                     if mark_add_rejected:
                         setattr(login_exc, "add_rejected", True)
@@ -897,7 +943,14 @@ class QbittorrentWebApiDriver:
             return {"engineCompleted": False, "files": []}
         t_info = items[0]
         progress = float(t_info.get("progress") or 0.0)
-        amount_left = int(t_info.get("amount_left", 1))
+        raw_amount_left = t_info.get("amount_left")
+        if raw_amount_left is None or isinstance(raw_amount_left, bool):
+            amount_left = -1
+        else:
+            try:
+                amount_left = int(raw_amount_left)
+            except (TypeError, ValueError):
+                amount_left = -1
         total_size = int(t_info.get("size") or t_info.get("total_size") or 0)
         save_root = str(t_info.get("save_path") or "").strip()
 
@@ -962,17 +1015,17 @@ class QbittorrentWebApiDriver:
 
 def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
     if provider_id == "motrix":
-        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "/data/motrix-server/data/operator-token")
+        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "/data/motrix-server/data/operator-token").strip()
         tok_path = Path(op_tok_env) if op_tok_env else None
         return MotrixServerRpcDriver(
-            api_url=os.environ.get("MOTRIX_API_URL", "http://127.0.0.1:8080"),
+            api_url=os.environ.get("MOTRIX_API_URL", "").strip() or "http://127.0.0.1:8080",
             operator_token_file=tok_path,
         )
     if provider_id == "qbittorrent":
-        cred_env = os.environ.get("QBITTORRENT_CREDENTIALS_FILE", "")
+        cred_env = os.environ.get("QBITTORRENT_CREDENTIALS_FILE", "").strip()
         cred_path = Path(cred_env) if cred_env else None
         return QbittorrentWebApiDriver(
-            api_url=os.environ.get("QBITTORRENT_API_URL", "http://127.0.0.1:18088"),
+            api_url=os.environ.get("QBITTORRENT_API_URL", "").strip() or "http://127.0.0.1:18088",
             credentials_file=cred_path,
         )
     raise ValueError(f"Unsupported download provider: {provider_id!r}")
@@ -1019,8 +1072,20 @@ def _snapshot_save_dir_entries(
 ) -> tuple[dict[str, list[int]], bool]:
     snap: dict[str, list[int]] = {}
     complete = True
-    root = save_dir.resolve()
-    if not root.is_dir() or root.is_symlink():
+    try:
+        save_st = os.lstat(save_dir)
+    except FileNotFoundError:
+        return snap, True
+    except OSError:
+        return snap, False
+    if stat.S_ISLNK(save_st.st_mode) or not stat.S_ISDIR(save_st.st_mode):
+        return snap, True
+    try:
+        root = save_dir.resolve()
+        root_st = os.lstat(root)
+    except OSError:
+        return snap, False
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         return snap, True
 
     def _walk(cur: Path, depth: int) -> None:
@@ -1034,17 +1099,23 @@ def _snapshot_save_dir_entries(
                     if len(snap) >= max_entries:
                         complete = False
                         return
-                    if dent.is_symlink():
+                    try:
+                        if dent.is_symlink():
+                            continue
+                        if dent.is_file(follow_symlinks=False):
+                            st = os.lstat(dent.path)
+                            rel = Path(dent.path).relative_to(root).as_posix()
+                            snap[rel] = [int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)]
+                        elif dent.is_dir(follow_symlinks=False):
+                            if depth < max_depth:
+                                _walk(Path(dent.path), depth + 1)
+                            else:
+                                complete = False
+                    except FileNotFoundError:
                         continue
-                    if dent.is_file(follow_symlinks=False):
-                        st = os.lstat(dent.path)
-                        rel = Path(dent.path).relative_to(root).as_posix()
-                        snap[rel] = [int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)]
-                    elif dent.is_dir(follow_symlinks=False):
-                        if depth < max_depth:
-                            _walk(Path(dent.path), depth + 1)
-                        else:
-                            complete = False
+                    except OSError:
+                        complete = False
+                        continue
         except OSError:
             complete = False
             return
@@ -1067,17 +1138,23 @@ def _is_unmodified_preexisting_entry(
     if rec is None and isinstance(legacy_preexisting_target, dict) and rel_posix == task_name:
         rec = legacy_preexisting_target
     if isinstance(rec, (list, tuple)) and len(rec) == 3:
-        return (
-            int(lst.st_size) == int(rec[0])
-            and int(lst.st_mtime_ns) == int(rec[1])
-            and int(lst.st_ino) == int(rec[2])
-        )
+        try:
+            return (
+                int(lst.st_size) == int(rec[0])
+                and int(lst.st_mtime_ns) == int(rec[1])
+                and int(lst.st_ino) == int(rec[2])
+            )
+        except (TypeError, ValueError):
+            return False
     if isinstance(rec, dict):
-        return (
-            int(lst.st_size) == int(rec.get("size", -1))
-            and int(lst.st_mtime_ns) == int(rec.get("mtimeNs", -1))
-            and int(lst.st_ino) == int(rec.get("ino", -1))
-        )
+        try:
+            return (
+                int(lst.st_size) == _safe_int(rec.get("size"), -1)
+                and int(lst.st_mtime_ns) == _safe_int(rec.get("mtimeNs"), -1)
+                and int(lst.st_ino) == _safe_int(rec.get("ino"), -1)
+            )
+        except (TypeError, ValueError):
+            return False
     if snapshot_complete:
         return False
     if created_at_ns > 0:
@@ -1488,7 +1565,7 @@ class DownloadBackend:
                             "pendingGid": sub_gid,
                             "savePath": str(sub.get("savePath") or ""),
                             "deleteWithFiles": False,
-                            "cancelledAt": int(sub.get("cancelledAt") or 0),
+                            "cancelledAt": _safe_int(sub.get("cancelledAt"), 0),
                         }
                     )
                     seen_cancel_gids.add(sub_gid)
@@ -1526,8 +1603,8 @@ class DownloadBackend:
                 if cm_file.stem not in retained_cleanup_ids and not cm_file.is_symlink():
                     cm_file.unlink(missing_ok=True)
             return {
-                "downloadLimitMib": max(5, min(500, int(loaded.get("downloadLimitMib", default_dl)))),
-                "uploadLimitMib": max(1, min(200, int(loaded.get("uploadLimitMib", default_ul)))),
+                "downloadLimitMib": max(5, min(500, _safe_int(loaded.get("downloadLimitMib"), default_dl))),
+                "uploadLimitMib": max(1, min(200, _safe_int(loaded.get("uploadLimitMib"), default_ul))),
                 "tasks": tasks,
                 "cancelledPending": cancelled_pending,
                 "pendingFileCleanup": pending_file_cleanup,
@@ -1608,7 +1685,20 @@ class DownloadBackend:
         preexisting = task.get("preexistingTarget")
         verified_file_stats: dict[str, list[int]] = {}
         for rel_verified in verified_rel_paths:
-            lst_item = os.lstat(save_root / Path(rel_verified))
+            try:
+                lst_item = os.lstat(save_root / Path(rel_verified))
+            except OSError as exc:
+                raise SecurityBoundaryError(
+                    "PAYLOAD_NOT_ON_DISK",
+                    "目标文件状态校验失败或已从磁盘移除，拒绝标记为已完成",
+                    int(HTTPStatus.CONFLICT),
+                ) from exc
+            if stat.S_ISLNK(lst_item.st_mode) or not stat.S_ISREG(lst_item.st_mode):
+                raise SecurityBoundaryError(
+                    "NON_REGULAR_PAYLOAD",
+                    "下载落盘目标不是常规文件，拒绝标记为已完成",
+                    int(HTTPStatus.CONFLICT),
+                )
             if _is_unmodified_preexisting_entry(
                 rel_verified,
                 lst_item,
@@ -1652,12 +1742,13 @@ class DownloadBackend:
             for t in self._state["tasks"]
             if str(t.get("engineGid") or "") and not str(t.get("engineGid") or "").startswith(PENDING_TAG_PREFIX)
         }
-        deduped_tasks: list[dict[str, Any]] = []
+        deduped_rev: list[dict[str, Any]] = []
         dirty = False
         tasks_list = self._state["tasks"]
-        for idx, task in enumerate(tasks_list):
+        for idx in range(len(tasks_list) - 1, -1, -1):
+            task = tasks_list[idx]
             if task.get("serverConfirmedCompleted"):
-                deduped_tasks.append(task)
+                deduped_rev.append(task)
                 continue
             gid = str(task.get("engineGid") or "")
             if gid.startswith(PENDING_TAG_PREFIX):
@@ -1665,7 +1756,7 @@ class DownloadBackend:
                     resolved_gid = str(resolver(gid) or "")
                 except Exception as exc:
                     if _is_engine_unreachable_exc(exc):
-                        deduped_tasks.extend(tasks_list[idx:])
+                        deduped_rev.extend(tasks_list[idx::-1])
                         break
                     resolved_gid = gid
                 if resolved_gid and resolved_gid != gid:
@@ -1681,9 +1772,10 @@ class DownloadBackend:
                     task["engineGid"] = resolved_gid
                     seen_resolved_gids.add(resolved_gid)
                     dirty = True
-            deduped_tasks.append(task)
+            deduped_rev.append(task)
         if dirty:
-            self._state["tasks"] = deduped_tasks
+            deduped_rev.reverse()
+            self._state["tasks"] = deduped_rev
         return dirty
 
     def _enqueue_pending_file_cleanup_locked(
@@ -1805,14 +1897,47 @@ class DownloadBackend:
             try:
                 self.driver.apply_action(resolved_gid, "delete")
             except Exception as exc:
-                if item.get("resolvedGid") != resolved_gid:
-                    item = {**item, "resolvedGid": resolved_gid}
-                    dirty = True
-                remaining.append(item)
                 if _is_engine_unreachable_exc(exc):
+                    if item.get("resolvedGid") != resolved_gid:
+                        item = {**item, "resolvedGid": resolved_gid}
+                        dirty = True
+                    remaining.append(item)
                     remaining.extend(pending_list[idx + 1 :])
                     break
-                continue
+                missing_in_engine = False
+                try:
+                    probe = self.driver.query_task_completion(resolved_gid)
+                except KeyError:
+                    missing_in_engine = True
+                except Exception as probe_exc:
+                    if _is_engine_unreachable_exc(probe_exc):
+                        if item.get("resolvedGid") != resolved_gid:
+                            item = {**item, "resolvedGid": resolved_gid}
+                            dirty = True
+                        remaining.append(item)
+                        remaining.extend(pending_list[idx + 1 :])
+                        break
+                    if (
+                        isinstance(probe_exc, SecurityBoundaryError)
+                        and probe_exc.code == "ENGINE_RPC_ERROR"
+                        and "404" in probe_exc.message
+                    ):
+                        missing_in_engine = True
+                else:
+                    if isinstance(probe, dict) and not (
+                        probe.get("status")
+                        or probe.get("files")
+                        or probe.get("resolvedGid")
+                        or probe.get("engineCompleted")
+                        or int(probe.get("totalBytes") or 0) > 0
+                    ):
+                        missing_in_engine = True
+                if not missing_in_engine:
+                    if item.get("resolvedGid") != resolved_gid:
+                        item = {**item, "resolvedGid": resolved_gid}
+                        dirty = True
+                    remaining.append(item)
+                    continue
             if item.get("deleteWithFiles"):
                 if self._cleanup_task_files_locked(item, pre_delete_manifest):
                     if cleanup_ids is not None:
@@ -1889,20 +2014,27 @@ class DownloadBackend:
                         dirty = True
                         continue
 
+                eng_status = str(engine_state.get("status") or "").lower()
                 if "downloadedBytes" in engine_state and total_bytes > 0:
                     dl_bytes = max(0, min(total_bytes, int(engine_state.get("downloadedBytes") or 0)))
                     pct = min(99, (dl_bytes * 100) // total_bytes)
                 elif "progress" in engine_state:
                     pct = min(99, max(0, int(round(float(engine_state.get("progress") or 0.0) * 100))))
                     dl_bytes = int(round((pct / 100.0) * total_bytes)) if total_bytes > 0 else 0
+                elif "downloadedBytes" in engine_state or eng_status:
+                    dl_bytes = 0
+                    pct = 0
                 else:
                     continue
 
                 task["percent"] = pct
                 task["downloadSpeedText"] = _format_speed_compact(dl_speed)
                 task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-                eng_status = str(engine_state.get("status") or "").lower()
-                if task.get("status") == "paused" or any(k in eng_status for k in ("paused", "stopped")):
+                if eng_status:
+                    is_paused = any(k in eng_status for k in ("paused", "stopped", "error", "missingfiles"))
+                else:
+                    is_paused = task.get("status") == "paused"
+                if is_paused:
                     task["status"] = "paused"
                     task["category"] = "stopped"
                     task["downloadSpeedText"] = "0 B/s"
@@ -2086,7 +2218,7 @@ class DownloadBackend:
 
     def create_task(self, *, source_uri: str, save_path: str) -> dict[str, Any]:
         valid_uri = validate_download_source_uri(source_uri, resolve_dns=True)
-        norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(save_path)
+        norm_save_path, host_save_dir = self.sandbox.normalize_logical_and_host_path(save_path)
 
         with self._lock:
             self._reconcile_live_tasks_locked(poll_cancelled=False)
@@ -2124,7 +2256,6 @@ class DownloadBackend:
             idx = len(self._state["tasks"]) + 1
             inferred_name = infer_download_task_name(valid_uri, fallback_index=idx)
             preexisting_target = _snapshot_preexisting_target(host_save_dir / inferred_name)
-            preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
             created_at_ns = time.time_ns()
             prefix = "qb" if self.provider_id == "qbittorrent" else "mx"
             task_id = f"{prefix}-task-{secrets.token_hex(6)}"
@@ -2165,6 +2296,10 @@ class DownloadBackend:
                     "下载任务状态超出单文件安全存储上限，请先清理历史任务",
                     int(HTTPStatus.CONFLICT),
                 )
+
+            norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(norm_save_path)
+            task["savePath"] = norm_save_path
+            preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
 
             existing_engine_gids = {
                 str(t.get("engineGid") or "")
@@ -2253,7 +2388,21 @@ class DownloadBackend:
                 else:
                     self._state.pop("pendingSubmissions", None)
 
-            if engine_gid and not str(engine_gid).startswith(PENDING_TAG_PREFIX):
+            engine_gid = engine_gid.strip()
+            if not engine_gid:
+                if supports_corr:
+                    self._enqueue_cancelled_pending_locked(
+                        task_id=task_id,
+                        pending_gid=pre_pending_gid,
+                        norm_save_path=norm_save_path,
+                    )
+                raise SecurityBoundaryError(
+                    "ENGINE_RPC_ERROR",
+                    "下载引擎未返回有效的任务标识",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+
+            if not engine_gid.startswith(PENDING_TAG_PREFIX):
                 if engine_gid in existing_engine_gids:
                     if supports_corr:
                         try:
@@ -2376,11 +2525,7 @@ class DownloadBackend:
         has_overlapping_unknown_sibling = False
         cur_task_id = str(task.get("id") or "")
         for other in self._state.get("tasks") or []:
-            if (
-                not isinstance(other, dict)
-                or str(other.get("id") or "") == cur_task_id
-                or bool(other.get("serverConfirmedCompleted"))
-            ):
+            if not isinstance(other, dict) or str(other.get("id") or "") == cur_task_id:
                 continue
             try:
                 _, other_host_dir = self.sandbox.normalize_logical_and_host_path(
@@ -2391,8 +2536,28 @@ class DownloadBackend:
                 continue
             if not _host_dirs_overlap(save_root, other_save_root):
                 continue
+            if bool(other.get("serverConfirmedCompleted")):
+                other_verified = list(self._load_task_verified_stats_locked(other).keys()) or list(
+                    other.get("verifiedFiles") or []
+                )
+                if other_verified:
+                    for rel_ov in other_verified:
+                        rel_op = Path(str(rel_ov))
+                        if not rel_op.is_absolute() and ".." not in rel_op.parts and rel_op.parts:
+                            try:
+                                sibling_protected_paths.add(_norm_host_leaf(other_save_root / rel_op))
+                            except Exception:
+                                pass
+                else:
+                    other_name = str(other.get("name") or "").strip()
+                    if other_name and "\x00" not in other_name:
+                        try:
+                            sibling_protected_paths.add(_norm_host_leaf(other_save_root / other_name))
+                        except Exception:
+                            pass
+                continue
             other_name = str(other.get("name") or "").strip()
-            if other_name and "\x00" not in other_name:
+            if other_name and "\x00" not in other_name and other_name not in (".", ".."):
                 oname_cand = other_save_root / other_name
                 sibling_protected_paths.add(_norm_host_leaf(oname_cand))
                 sibling_protected_paths.add(
@@ -2520,12 +2685,13 @@ class DownloadBackend:
                     continue
                 if confirmed_done and not _is_sidecar:
                     rec_stat = verified_stats_raw.get(rel_target_posix)
-                    if (
-                        not isinstance(rec_stat, list)
-                        or len(rec_stat) != 3
-                        or [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)]
-                        != [int(rec_stat[0]), int(rec_stat[1]), int(rec_stat[2])]
-                    ):
+                    if not isinstance(rec_stat, list) or len(rec_stat) != 3:
+                        continue
+                    try:
+                        expected_vec = [int(rec_stat[0]), int(rec_stat[1]), int(rec_stat[2])]
+                    except (TypeError, ValueError):
+                        continue
+                    if [int(lst.st_size), int(lst.st_mtime_ns), int(lst.st_ino)] != expected_vec:
                         continue
 
                 if has_overlapping_unknown_sibling:
@@ -2779,13 +2945,9 @@ class DownloadBackend:
             del_prev = copy.deepcopy(self._state)
             del_cleanup_ids: set[str] = set()
             had_cm_before = self._task_cleanup_manifest_file(task_id).is_file()
-            cleaned_files = True
             try:
                 if delete_with_files:
-                    cleaned_files = self._cleanup_task_files_locked(task, pre_delete_manifest)
-                    if not cleaned_files:
-                        self._enqueue_pending_file_cleanup_locked(task, pre_delete_manifest)
-
+                    self._enqueue_pending_file_cleanup_locked(task, pre_delete_manifest)
                 self._state["tasks"] = other_active_tasks
                 self._reconcile_cancelled_pending_locked(poll_unresolved=False, cleanup_ids=del_cleanup_ids)
                 self._persist_locked()
@@ -2794,7 +2956,24 @@ class DownloadBackend:
                 if not had_cm_before:
                     self._delete_task_cleanup_manifest_locked(task_id)
                 raise
+
+            if not delete_with_files:
+                del_cleanup_ids.add(task_id)
+                self._purge_task_artifacts_locked(del_cleanup_ids)
+                return {"ok": True, "deletedTaskId": task_id}
+
+            cleaned_files = self._cleanup_task_files_locked(task, pre_delete_manifest)
             if cleaned_files:
+                prev_fcl = list(self._state.get("pendingFileCleanup") or [])
+                self._state["pendingFileCleanup"] = [
+                    f for f in prev_fcl if str(f.get("id") or "") != task_id
+                ]
+                try:
+                    self._persist_locked()
+                except Exception:
+                    self._state["pendingFileCleanup"] = prev_fcl
+                    self._purge_task_artifacts_locked(del_cleanup_ids)
+                    return {"ok": True, "deletedTaskId": task_id, "deferredFileCleanup": True}
                 del_cleanup_ids.add(task_id)
                 self._purge_task_artifacts_locked(del_cleanup_ids)
                 return {"ok": True, "deletedTaskId": task_id}
@@ -2849,6 +3028,15 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
     def dl_server(self) -> DownloadHTTPServer:
         return self.server  # type: ignore[return-value]
 
+    @staticmethod
+    def _opt_str(body: dict[str, Any], key: str, *, default: str = "") -> str:
+        if key not in body or body[key] is None:
+            return default
+        val = body[key]
+        if not isinstance(val, str):
+            raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为字符串", int(HTTPStatus.BAD_REQUEST))
+        return val
+
     def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
         params = urllib.parse.parse_qs(query)
         if sub_path in ("/api/status", "/api/tasks"):
@@ -2884,10 +3072,10 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
-            parent = str(body.get("parentPath", "")).strip() or self.dl_server.backend.sandbox.default_logical_root
+            parent = self._opt_str(body, "parentPath").strip() or self.dl_server.backend.sandbox.default_logical_root
             created = self.dl_server.backend.sandbox.create_subdirectory(
                 parent,
-                str(body.get("name", "")),
+                self._opt_str(body, "name"),
             )
             self._send_json(
                 HTTPStatus.OK,
@@ -2904,30 +3092,38 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(allowed_keys={"sourceUri", "savePath"})
             task = self.dl_server.backend.create_task(
-                source_uri=str(body.get("sourceUri", "")),
-                save_path=str(body.get("savePath", "")),
+                source_uri=self._opt_str(body, "sourceUri"),
+                save_path=self._opt_str(body, "savePath"),
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})
             return
 
         if sub_path == "/api/tasks/action":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True, risk_weight=0):
                 return
             body = self._read_json_object(
                 allowed_keys={"taskId", "action", "deleteWithFiles"}
             )
+            task_id_val = self._opt_str(body, "taskId")
+            action_val = self._opt_str(body, "action")
             del_files = body.get("deleteWithFiles", False)
             if not isinstance(del_files, bool):
                 raise SecurityBoundaryError("INVALID_BOOLEAN", "deleteWithFiles 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
-            if body.get("action") == "delete" and del_files:
+            if action_val == "delete" and del_files:
                 self.zt_server.risk_controller.evaluate_and_record(
                     source_fingerprint=self._source_fingerprint(),
-                    weight=4,
+                    weight=5,
                     destructive=True,
                 )
+            else:
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=2,
+                    destructive=False,
+                )
             res = self.dl_server.backend.mutate_task(
-                task_id=str(body.get("taskId", "")),
-                action=str(body.get("action", "")),
+                task_id=task_id_val,
+                action=action_val,
                 delete_with_files=del_files,
             )
             self._send_json(HTTPStatus.OK, res)
@@ -2943,43 +3139,62 @@ def run_download_cli(
     argv: list[str] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=f"Xiaomi NAS First-Party {provider_id} Service")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", str(default_port))))
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or str(default_port)))
     parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket))
-    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "www-data"))
+    parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
         type=Path,
-        default=Path(os.environ.get("STATE_DIR", f"/data/backup/plugins/{provider_id}/state")),
+        default=Path(os.environ.get("STATE_DIR", "").strip() or f"/data/backup/plugins/{provider_id}/state"),
     )
     parser.add_argument(
         "--ui-dir",
         type=Path,
-        default=Path(os.environ.get("STATIC_DIR", f"/data/plugin/{provider_id}/current/web")),
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{provider_id}/current/web"),
     )
-    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")))
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
-    parser.add_argument("--native-access-file", type=Path, default=os.environ.get("NATIVE_ACCESS_FILE"))
+    parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
+    _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
 
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     admin_users = None
     if args.native_access_file:
         access = json.loads(read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
-        if access.get("user_id") != args.user_id or not access.get("allowed_users"):
+        acc_uid_raw = str(access.get("user_id") or "").strip()
+        acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
+        allowed = access.get("allowed_users")
+        if not acc_uid_raw or acc_uid != owner_uid or not isinstance(allowed, list) or not allowed:
             raise SystemExit("Native access configuration does not match service owner")
-        admin_users = set(access["allowed_users"])
+        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+        if not admin_users:
+            raise SystemExit("Native access configuration has no valid allowed_users")
 
     driver = build_default_download_driver(provider_id)
     engine_api_url = str(getattr(driver, "api_url", "") or "")
     if engine_api_url:
-        parsed_engine = urllib.parse.urlparse(engine_api_url)
-        engine_port = parsed_engine.port or (443 if parsed_engine.scheme == "https" else 80)
+        try:
+            parsed_engine = urllib.parse.urlparse(engine_api_url)
+            raw_engine_port = parsed_engine.port
+            engine_host = (parsed_engine.hostname or "").lower()
+        except ValueError as exc:
+            raise SystemExit(
+                f"Invalid upstream {provider_id} engine API URL: {engine_api_url}"
+            ) from exc
+        engine_port = (
+            raw_engine_port
+            if raw_engine_port is not None
+            else (443 if parsed_engine.scheme.lower() == "https" else 80)
+        )
         loopback_hosts = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
         if (
             int(args.port) == int(engine_port)
-            and (parsed_engine.hostname or "").lower() in loopback_hosts
+            and engine_host in loopback_hosts
             and str(args.host).strip().lower() in loopback_hosts
         ):
             raise SystemExit(
@@ -2989,7 +3204,7 @@ def run_download_cli(
         provider_id=provider_id,
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
-        owner_id=args.user_id,
+        owner_id=owner_uid,
         driver=driver,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
@@ -2997,53 +3212,64 @@ def run_download_cli(
     )
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv = DownloadHTTPServer(
-            args.unix_socket,
-            backend=backend,
-            ui_dir=args.ui_dir,
-            user_id=args.user_id,
-            admin_users=admin_users,
-            dev=False,
-            trusted_proxy=True,
-            socket_group=args.socket_group,
-            require_account_header=bool(args.native_access_file),
-            default_dedicated_socket=default_socket,
-        )
-        health_srv = DownloadHTTPServer(
+        unix_srv: DownloadHTTPServer | None = None
+        health_srv: DownloadHTTPServer | None = None
+        health_started = False
+        try:
+            unix_srv = DownloadHTTPServer(
+                args.unix_socket,
+                backend=backend,
+                ui_dir=args.ui_dir,
+                user_id=owner_uid,
+                admin_users=admin_users,
+                dev=False,
+                trusted_proxy=True,
+                socket_group=args.socket_group,
+                require_account_header=bool(args.native_access_file),
+                default_dedicated_socket=default_socket,
+            )
+            health_srv = DownloadHTTPServer(
+                (args.host, args.port),
+                backend=backend,
+                ui_dir=args.ui_dir,
+                user_id=owner_uid,
+                dev=False,
+                trusted_proxy=False,
+                health_only=True,
+            )
+            t = threading.Thread(target=health_srv.serve_forever, name=f"{provider_id}-health", daemon=True)
+            t.start()
+            health_started = True
+            try:
+                unix_srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        finally:
+            backend.close()
+            if unix_srv is not None:
+                unix_srv.server_close()
+            if health_started and health_srv is not None:
+                health_srv.shutdown()
+            if health_srv is not None:
+                health_srv.server_close()
+        return 0
+
+    srv: DownloadHTTPServer | None = None
+    try:
+        srv = DownloadHTTPServer(
             (args.host, args.port),
             backend=backend,
             ui_dir=args.ui_dir,
-            user_id=args.user_id,
-            dev=False,
-            trusted_proxy=False,
-            health_only=True,
+            user_id=owner_uid,
+            admin_users=admin_users,
+            dev=args.dev,
         )
-        t = threading.Thread(target=health_srv.serve_forever, name=f"{provider_id}-health", daemon=True)
-        t.start()
         try:
-            unix_srv.serve_forever()
+            srv.serve_forever()
         except KeyboardInterrupt:
             pass
-        finally:
-            backend.close()
-            unix_srv.server_close()
-            health_srv.shutdown()
-            health_srv.server_close()
-        return 0
-
-    srv = DownloadHTTPServer(
-        (args.host, args.port),
-        backend=backend,
-        ui_dir=args.ui_dir,
-        user_id=args.user_id,
-        admin_users=admin_users,
-        dev=args.dev,
-    )
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         backend.close()
-        srv.server_close()
+        if srv is not None:
+            srv.server_close()
     return 0
