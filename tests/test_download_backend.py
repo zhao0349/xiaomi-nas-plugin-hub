@@ -2282,6 +2282,517 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertFalse(payload_file.exists())
             self.assertFalse(sidecar_file.exists())
 
+    def test_cleanup_manifest_offload_legacy_migration_and_deferred_artifact_purge(self) -> None:
+        import errno
+        from unittest import mock
+        from hub.services import download_service as dl_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            save_dir = pool_mount / "u10001" / "data" / "BigMedia"
+            save_dir.mkdir(parents=True)
+
+            # 1. >256-file (420 files) incomplete task deleted while pool is offline ->
+            #    offloaded to `cleanup_manifests/<task_id>.json`, state JSON stays compact, and ALL 420 files cleaned on remount!
+            state_dir = root / "dl-cleanup-offload"
+            stub = StubDownloadDriver()
+            b1 = DownloadBackend(
+                provider_id="motrix",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=stub,
+            )
+            t_big = b1.create_task(
+                source_uri="https://93.184.216.34/big-pack",
+                save_path="/nas/pool0/u10001/data/BigMedia",
+            )
+            gid_big = b1._state["tasks"][0]["engineGid"]
+            files_420: list[dict[str, Any]] = []
+            for idx in range(420):
+                fpath = save_dir / "pack" / f"part-{idx:03d}.bin"
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_bytes(b"chunk-data")
+                files_420.append({"path": str(fpath), "size": 100, "completedBytes": 10})
+            stub.completion_by_gid[gid_big] = {
+                "engineCompleted": False,
+                "totalBytes": 42000,
+                "downloadedBytes": 4200,
+                "files": files_420,
+            }
+
+            offline_mount = root / "pool_away"
+            pool_mount.rename(offline_mount)
+            # First simulate `_persist_locked()` failure during `mutate_task(delete)` ->
+            # `cleanup_manifests` MUST be rolled back if new, and snapshot MUST survive!
+            with mock.patch.object(b1, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    b1.mutate_task(task_id=t_big["id"], action="delete", delete_with_files=True)
+            self.assertTrue((state_dir / "snapshots" / f"{t_big['id']}.json").exists())
+            self.assertFalse((state_dir / "cleanup_manifests" / f"{t_big['id']}.json").exists())
+            self.assertEqual(len(b1._state["tasks"]), 1)
+
+            # Now `mutate_task(delete)` succeeds while pool offline -> offloads 420-file manifest cleanly
+            del_res = b1.mutate_task(task_id=t_big["id"], action="delete", delete_with_files=True)
+            self.assertTrue(del_res.get("deferredFileCleanup"))
+            cm_path = state_dir / "cleanup_manifests" / f"{t_big['id']}.json"
+            self.assertTrue(cm_path.is_file())
+            self.assertLess((state_dir / "motrix-state.json").stat().st_size, 16 * 1024)
+            cm_doc = json.loads(cm_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(cm_doc["files"]), 420)
+
+            # Remount pool & restart: if `_persist_locked()` fails during `reconcile_pending_file_cleanup`,
+            # artifacts MUST NOT be unlinked prematurely; on recovery, all 420 files & artifacts vanish!
+            offline_mount.rename(pool_mount)
+            with mock.patch.object(b1, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    b1.get_status()
+            self.assertTrue((state_dir / "snapshots" / f"{t_big['id']}.json").exists())
+            self.assertTrue(cm_path.exists())
+
+            b2 = DownloadBackend(
+                provider_id="motrix",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=stub,
+            )
+            self.assertEqual(b2._state["pendingFileCleanup"], [])
+            self.assertFalse(cm_path.exists())
+            self.assertFalse((state_dir / "snapshots" / f"{t_big['id']}.json").exists())
+            self.assertFalse((save_dir / "pack").exists())
+
+            # 2. Legacy inline `preDeleteManifest` in state JSON migrates to `cleanup_manifests/` on load
+            legacy_dir = root / "dl-legacy-cm"
+            legacy_file = save_dir / "legacy-leftover.bin"
+            b_leg_seed = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=legacy_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=StubDownloadDriver(),
+            )
+            t_leg = b_leg_seed.create_task(
+                source_uri="https://93.184.216.34/legacy-leftover.bin",
+                save_path="/nas/pool0/u10001/data/BigMedia",
+            )
+            legacy_file.write_bytes(b"old-partial")
+            raw_leg = {
+                "downloadLimitMib": 80,
+                "uploadLimitMib": 20,
+                "tasks": [],
+                "cancelledPending": [],
+                "pendingFileCleanup": [
+                    {
+                        "id": t_leg["id"],
+                        "name": "legacy-leftover.bin",
+                        "savePath": "/nas/pool0/u10001/data/BigMedia",
+                        "createdAtNs": 1,
+                        "serverConfirmedCompleted": False,
+                        "percent": 20,
+                        "preDeleteManifest": {
+                            "engineCompleted": False,
+                            "downloadedBytes": 11,
+                            "files": [{"path": str(legacy_file), "size": 100, "completedBytes": 11}],
+                        },
+                    }
+                ],
+            }
+            atomic_write_private_json(legacy_dir / "qbittorrent-state.json", raw_leg, mode=0o600)
+            b_leg = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=legacy_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=StubDownloadDriver(),
+            )
+            self.assertFalse(legacy_file.exists())
+            self.assertEqual(b_leg._state["pendingFileCleanup"], [])
+            persisted_leg = json.loads((legacy_dir / "qbittorrent-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted_leg["pendingFileCleanup"], [])
+
+            # 3. Oversized manifest truncation keeps `cleanup_manifests/<id>.json` <= MAX_CLEANUP_MANIFEST_BYTES
+            with mock.patch.object(dl_mod, "MAX_CLEANUP_MANIFEST_BYTES", 512):
+                b2._save_task_cleanup_manifest_locked(
+                    "qb-task-bounded01",
+                    {
+                        "engineCompleted": False,
+                        "downloadedBytes": 100,
+                        "files": [{"path": f"item-{i:03d}.bin", "size": 10, "completedBytes": 5} for i in range(40)],
+                    },
+                )
+                trunc_doc = json.loads((state_dir / "cleanup_manifests" / "qb-task-bounded01.json").read_text(encoding="utf-8"))
+                self.assertLessEqual(
+                    (state_dir / "cleanup_manifests" / "qb-task-bounded01.json").stat().st_size,
+                    512,
+                )
+                self.assertGreater(len(trunc_doc["files"]), 0)
+                self.assertLess(len(trunc_doc["files"]), 40)
+
+    def test_mounted_missing_save_dir_sibling_protection_reconciler_circuit_break_and_rollbacks(self) -> None:
+        import errno
+        from unittest import mock
+        from hub.services import download_service as dl_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_dir = pool_mount / "u10001" / "data"
+            parent_dir = data_dir / "ParentDir"
+            child_dir = parent_dir / "SubDir"
+            parent_dir.mkdir(parents=True)
+            child_dir.mkdir(parents=True)
+
+            # 1. Mounted pool with deleted/symlink `host_save_dir` completes immediately (not wedged),
+            #    while offline pool defers!
+            mounted_flag = [True]
+            stub = StubDownloadDriver()
+            b1 = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "dl-edge-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=stub,
+                require_pool_mount=True,
+                mount_checker=lambda _p: mounted_flag[0],
+            )
+            t_gone = b1.create_task(
+                source_uri="https://93.184.216.34/gone.iso",
+                save_path="/nas/pool0/u10001/data/ParentDir/SubDir",
+            )
+            gid_gone = b1._state["tasks"][0]["engineGid"]
+            (child_dir / "gone.iso").write_bytes(b"partial")
+            stub.completion_by_gid[gid_gone] = {
+                "engineCompleted": False,
+                "totalBytes": 100,
+                "downloadedBytes": 7,
+                "files": [{"path": str(child_dir / "gone.iso"), "size": 100, "completedBytes": 7}],
+            }
+            (child_dir / "gone.iso").unlink()
+            child_dir.rmdir()
+            del_gone = b1.mutate_task(task_id=t_gone["id"], action="delete", delete_with_files=True)
+            self.assertFalse(del_gone.get("deferredFileCleanup", False))
+            self.assertEqual(b1._state["pendingFileCleanup"], [])
+
+            # 2. Overlapping sibling with failed `query_task_completion` defers cleanup instead of deleting!
+            child_dir.mkdir(parents=True, exist_ok=True)
+            shared_file = child_dir / "shared-episode.mkv"
+
+            class FlakySiblingDriver(StubDownloadDriver):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.fail_gid: str | None = None
+                    self.query_calls: list[str] = []
+                    self.resolve_calls: list[str] = []
+                    self.supports_correlation_tag = True
+
+                def resolve_pending_gid(self, engine_gid: str) -> str:
+                    self.resolve_calls.append(engine_gid)
+                    if self.fail_gid == "__UNAVAIL__":
+                        raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "down", 503)
+                    return engine_gid
+
+                def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
+                    self.query_calls.append(engine_gid)
+                    if self.fail_gid == "__UNAVAIL__":
+                        raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "down", 503)
+                    if self.fail_gid == engine_gid:
+                        raise SecurityBoundaryError("ENGINE_RPC_ERROR", "sibling metadata error", 502)
+                    return super().query_task_completion(engine_gid)
+
+                def add_uri(
+                    self, uri: str, host_save_dir: Path, task_name: str, *, correlation_tag: str | None = None
+                ) -> str:
+                    return super().add_uri(uri, host_save_dir, task_name)
+
+            flaky = FlakySiblingDriver()
+            b_sib = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-sib-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=flaky,
+            )
+            t_parent = b_sib.create_task(
+                source_uri="https://93.184.216.34/shared-episode.mkv",
+                save_path="/nas/pool0/u10001/data/ParentDir",
+            )
+            t_child = b_sib.create_task(
+                source_uri="https://93.184.216.34/shared-episode.mkv",
+                save_path="/nas/pool0/u10001/data/ParentDir/SubDir",
+            )
+            shared_file.write_bytes(b"shared-partial-bytes")
+            gid_p = b_sib._state["tasks"][1]["engineGid"]
+            gid_c = b_sib._state["tasks"][0]["engineGid"]
+            flaky.completion_by_gid[gid_c] = {
+                "engineCompleted": False,
+                "totalBytes": 1000,
+                "downloadedBytes": 20,
+                "files": [{"path": str(shared_file), "size": 1000, "completedBytes": 20}],
+            }
+            flaky.fail_gid = gid_p
+            del_c = b_sib.mutate_task(task_id=t_child["id"], action="delete", delete_with_files=True)
+            self.assertTrue(del_c.get("deferredFileCleanup"))
+            self.assertTrue(shared_file.exists())
+
+            # Once parent sibling reports its own non-overlapping file, child's deferred cleanup completes!
+            flaky.fail_gid = None
+            flaky.completion_by_gid[gid_p] = {
+                "engineCompleted": False,
+                "totalBytes": 500,
+                "downloadedBytes": 10,
+                "files": [{"path": str(parent_dir / "other-only.iso"), "size": 500, "completedBytes": 10}],
+            }
+            b_sib.get_status()
+            self.assertFalse(shared_file.exists())
+            self.assertEqual(b_sib._state["pendingFileCleanup"], [])
+
+            # 3. Reconciler circuit-breaks on 1st ENGINE_UNAVAILABLE instead of polling all N tasks!
+            t_extra1 = b_sib.create_task(
+                source_uri="https://93.184.216.34/e1.iso",
+                save_path="/nas/pool0/u10001/data/ParentDir",
+            )
+            t_extra2 = b_sib.create_task(
+                source_uri="https://93.184.216.34/e2.iso",
+                save_path="/nas/pool0/u10001/data/ParentDir",
+            )
+            flaky.query_calls.clear()
+            flaky.fail_gid = "__UNAVAIL__"
+            # `get_status()` MUST stop on the 1st ENGINE_UNAVAILABLE and still return cached task views cleanly!
+            st_down = b_sib.get_status()
+            self.assertEqual(len(st_down["tasks"]), 3)
+            self.assertEqual(len(flaky.query_calls), 1)
+
+            # Offline `delete_with_files=True` MUST NOT wipe engine torrent if `query_task_completion` fails with ENGINE_UNAVAILABLE
+            actions_before = list(flaky.actions)
+            with self.assertRaises(SecurityBoundaryError) as ctx_unavail_del:
+                b_sib.mutate_task(task_id=t_extra1["id"], action="delete", delete_with_files=True)
+            self.assertEqual(ctx_unavail_del.exception.code, "ENGINE_UNAVAILABLE")
+            self.assertEqual(flaky.actions, actions_before)
+            flaky.fail_gid = None
+
+            # 4. Offline `mutate_task` on `pending-tag:` task: `delete` defers offline, `pause` raises ENGINE_UNAVAILABLE
+            pending_task_id = "qb-task-offlinepend1"
+            b_sib._state["tasks"].insert(
+                0,
+                {
+                    "id": pending_task_id,
+                    "engineGid": "pending-tag:xmhub-offlinetag1",
+                    "name": "offline.torrent",
+                    "sourceUri": "https://93.184.216.34/offline.torrent",
+                    "sizeText": "待解析",
+                    "expectedBytes": 0,
+                    "createdAtNs": 1,
+                    "preexistingTarget": None,
+                    "downloadSpeedText": "0 B/s",
+                    "uploadSpeedText": "0 B/s",
+                    "etaText": "待解析",
+                    "percent": 0,
+                    "serverConfirmedCompleted": False,
+                    "status": "transferring",
+                    "category": "downloading",
+                    "savePath": "/nas/pool0/u10001/data/ParentDir",
+                    "peersText": "",
+                },
+            )
+            flaky.fail_gid = "__UNAVAIL__"
+            with self.assertRaises(SecurityBoundaryError):
+                b_sib.mutate_task(task_id=pending_task_id, action="pause")
+            del_pend_res = b_sib.mutate_task(task_id=pending_task_id, action="delete", delete_with_files=False)
+            self.assertTrue(del_pend_res.get("deferredEngineCancel"))
+            flaky.fail_gid = None
+            b_sib._state["cancelledPending"] = []
+
+            # 4b. Deleting a resolved task with `files: []` (metadata empty) while another `pending-tag:` task exists
+            #     MUST NOT cache an empty cleanup manifest; once files arrive & pending sibling resolves, reconciler
+            #     re-queries `query_task_completion` and cleans up the downloaded file!
+            late_file = parent_dir / "late-meta-pack.bin"
+            t_meta_wait = b_sib.create_task(
+                source_uri="https://93.184.216.34/late-meta-pack.bin",
+                save_path="/nas/pool0/u10001/data/ParentDir",
+            )
+            gid_meta = next(t for t in b_sib._state["tasks"] if t["id"] == t_meta_wait["id"])["engineGid"]
+            late_file.write_bytes(b"late-arrived-payload")
+            flaky.completion_by_gid[gid_meta] = {"engineCompleted": False, "status": "metaDL", "files": []}
+            other_pend_id = "qb-task-waitother1"
+            b_sib._state["tasks"].insert(
+                0,
+                {
+                    "id": other_pend_id,
+                    "engineGid": "pending-tag:xmhub-waitother1",
+                    "name": "waitother.torrent",
+                    "sourceUri": "https://93.184.216.34/waitother.torrent",
+                    "sizeText": "待解析",
+                    "expectedBytes": 0,
+                    "createdAtNs": 1,
+                    "preexistingTarget": None,
+                    "downloadSpeedText": "0 B/s",
+                    "uploadSpeedText": "0 B/s",
+                    "etaText": "待解析",
+                    "percent": 0,
+                    "serverConfirmedCompleted": False,
+                    "status": "transferring",
+                    "category": "downloading",
+                    "savePath": "/nas/pool0/u10001/data/ParentDir",
+                    "peersText": "",
+                },
+            )
+            del_meta_res = b_sib.mutate_task(task_id=t_meta_wait["id"], action="delete", delete_with_files=True)
+            self.assertTrue(del_meta_res.get("deferredEngineCancel"))
+            self.assertFalse((b_sib.cleanup_manifests_dir / f"{t_meta_wait['id']}.json").exists())
+            # Now metadata files arrive and the other pending-tag task is removed
+            flaky.completion_by_gid[gid_meta] = {
+                "engineCompleted": False,
+                "totalBytes": 100,
+                "downloadedBytes": 20,
+                "files": [{"path": str(late_file), "size": 100, "completedBytes": 20}],
+            }
+            b_sib._state["tasks"] = [t for t in b_sib._state["tasks"] if t["id"] != other_pend_id]
+            b_sib.get_status()
+            self.assertFalse(late_file.exists())
+            self.assertEqual(b_sib._state["cancelledPending"], [])
+
+            # 5. `create_task` pre-check on `MAX_CANCELLED_PENDING_ENTRIES` prevents calling `driver.add_uri` when queue stays full
+            with mock.patch.object(dl_mod, "MAX_CANCELLED_PENDING_ENTRIES", 2):
+                b_sib._state["cancelledPending"] = [
+                    {"id": "c1", "pendingGid": "pending-tag:t1", "savePath": "/nas/pool0/u10001/data/ParentDir", "deleteWithFiles": False, "cancelledAt": 1},
+                    {"id": "c2", "pendingGid": "pending-tag:t2", "savePath": "/nas/pool0/u10001/data/ParentDir", "deleteWithFiles": False, "cancelledAt": 2},
+                ]
+                added_before_full = len(flaky.added)
+                with self.assertRaises(SecurityBoundaryError) as ctx_full:
+                    b_sib.create_task(
+                        source_uri="https://93.184.216.34/blocked-by-queue.iso",
+                        save_path="/nas/pool0/u10001/data/ParentDir",
+                    )
+                self.assertEqual(ctx_full.exception.code, "CANCEL_QUEUE_FULL")
+                self.assertEqual(len(flaky.added), added_before_full)
+                b_sib._state["cancelledPending"] = []
+
+            # 6. `_persist_locked()` failure rollbacks on `update_speed_limits`, `report_engine_progress`, and `mutate_task`
+            t_e2_mem = next(t for t in b_sib._state["tasks"] if t["id"] == t_extra2["id"])
+            flaky.completion_by_gid[t_e2_mem["engineGid"]] = {
+                "engineCompleted": False,
+                "totalBytes": 1000,
+                "downloadedBytes": 100,
+                "files": [],
+            }
+            b_sib.get_status()
+            t_e2_mem = next(t for t in b_sib._state["tasks"] if t["id"] == t_extra2["id"])
+            before_e2 = dict(t_e2_mem)
+            with mock.patch.object(b_sib, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    b_sib.update_speed_limits(download_limit_mib=150, upload_limit_mib=50)
+                self.assertEqual(b_sib._state["downloadLimitMib"], 80)
+                self.assertEqual(b_sib._state["uploadLimitMib"], 20)
+
+                with self.assertRaises(OSError):
+                    b_sib.report_engine_progress(task_id=t_extra2["id"], percent=75, size_text="100 MiB")
+                t_e2_after_prog = next(t for t in b_sib._state["tasks"] if t["id"] == t_extra2["id"])
+                self.assertEqual(t_e2_after_prog, before_e2)
+
+                with self.assertRaises(OSError):
+                    b_sib.mutate_task(task_id=t_extra2["id"], action="pause")
+                t_e2_after_pause = next(t for t in b_sib._state["tasks"] if t["id"] == t_extra2["id"])
+                self.assertEqual(t_e2_after_pause, before_e2)
+
+                with self.assertRaises(OSError):
+                    b_sib.mutate_task(task_id=t_extra2["id"], action="resume")
+                t_e2_after_resume = next(t for t in b_sib._state["tasks"] if t["id"] == t_extra2["id"])
+                self.assertEqual(t_e2_after_resume, before_e2)
+
+                with self.assertRaises(OSError):
+                    b_sib.mutate_task(task_id=t_extra2["id"], action="delete")
+                self.assertTrue(any(t["id"] == t_extra2["id"] for t in b_sib._state["tasks"]))
+
+            # 7. `QbittorrentWebApiDriver`: pre-connect ConnectionRefusedError / HTTP 400 / `"Fails."` sets `add_rejected=True`
+            #    (no `cancelledPending`), whereas post-connect TimeoutError keeps conservative `cancelledPending`!
+            import socket as _sock
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as closed_s:
+                closed_s.bind(("127.0.0.1", 0))
+                closed_port = closed_s.getsockname()[1]
+            down_qb = QbittorrentWebApiDriver(
+                api_url=f"http://127.0.0.1:{closed_port}",
+                timeout_sec=5.0,
+                poll_attempts=1,
+                poll_interval_sec=0.0,
+            )
+            b_qb_reject = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-qb-reject",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=down_qb,
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_refused:
+                b_qb_reject.create_task(
+                    source_uri="https://93.184.216.34/refused.torrent",
+                    save_path="/nas/pool0/u10001/data/ParentDir",
+                )
+            self.assertEqual(ctx_refused.exception.code, "ENGINE_UNAVAILABLE")
+            self.assertEqual(b_qb_reject._state["cancelledPending"], [])
+            self.assertNotIn("pendingSubmissions", b_qb_reject._state)
+
+            # HTTP 400 / `"Fails."` -> `add_rejected=True`, no `cancelledPending`
+            qb_mode = ["http400"]
+
+            class RejectHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > 0:
+                        self.rfile.read(length)
+                    if qb_mode[0] == "http400":
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if qb_mode[0] == "fails":
+                        self.send_response(200)
+                        self.send_header("Content-Length", "6")
+                        self.end_headers()
+                        self.wfile.write(b"Fails.")
+                        return
+                    # Post-connect timeout / drop: read request, sleep past socket timeout
+                    time.sleep(0.5)
+
+            rej_srv = ThreadingHTTPServer(("127.0.0.1", 0), RejectHandler)
+            threading.Thread(target=rej_srv.serve_forever, daemon=True).start()
+            try:
+                live_qb = QbittorrentWebApiDriver(
+                    api_url=f"http://127.0.0.1:{rej_srv.server_address[1]}",
+                    timeout_sec=2.0,
+                    poll_attempts=1,
+                    poll_interval_sec=0.0,
+                )
+                b_qb_reject.driver = live_qb
+
+                for mode in ("http400", "fails"):
+                    qb_mode[0] = mode
+                    with self.assertRaises(SecurityBoundaryError) as ctx_r:
+                        b_qb_reject.create_task(
+                            source_uri="https://93.184.216.34/bad.torrent",
+                            save_path="/nas/pool0/u10001/data/ParentDir",
+                        )
+                    self.assertEqual(ctx_r.exception.code, "ENGINE_RPC_ERROR")
+                    self.assertEqual(b_qb_reject._state["cancelledPending"], [])
+
+                # Post-connect timeout MUST keep conservative `cancelledPending` entry!
+                live_qb.timeout_sec = 0.2
+                qb_mode[0] = "timeout"
+                with self.assertRaises(SecurityBoundaryError) as ctx_to:
+                    b_qb_reject.create_task(
+                        source_uri="https://93.184.216.34/ambiguous.torrent",
+                        save_path="/nas/pool0/u10001/data/ParentDir",
+                    )
+                self.assertEqual(ctx_to.exception.code, "ENGINE_UNAVAILABLE")
+                self.assertEqual(len(b_qb_reject._state["cancelledPending"]), 1)
+            finally:
+                rej_srv.shutdown()
+                rej_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
