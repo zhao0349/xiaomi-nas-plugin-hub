@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from hub.security import SecurityBoundaryError
+from hub.security import SecurityBoundaryError, atomic_write_private_json
 from hub.services.pcbackup_companion import PcBackupCompanionServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 
@@ -1529,6 +1529,360 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue((target_2 / "empty.txt").exists())
             self.assertFalse((target_2 / "b.txt.del").exists())
             self.assertFalse((target_2 / "empty.txt.del").exists())
+
+    def test_split_commit_journal_premutation_guard_independent_recovery_and_tombstone_verify(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+
+            # 1. Split `-commit.json` survives `-plan.json` + commit journal > MAX_STATE_JSON_BYTES,
+            #    AND legacy inline commit fields in `-plan.json` migrate cleanly on restart!
+            state_1 = root / "split-commit-state"
+            b1 = PcBackupBackend(state_dir=state_1, pool_mount=pool_mount, owner_id="u10001")
+            job1 = b1.create_job(
+                pc_name="Split-Journal-PC",
+                source_path=r"C:\Split",
+                nas_target_path="/nas/pool0/u10001/data/SplitJournal",
+            )
+            init_files = []
+            for idx in range(24):
+                payload = f"payload-entry-{idx:02d}".encode("utf-8")
+                init_files.append(
+                    {
+                        "relPath": f"dir/item_{idx:02d}.txt",
+                        "size": len(payload),
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                    }
+                )
+            p_init = b1.plan_incremental_sync(job_id=job1["id"], files=init_files)
+            for idx in range(24):
+                b1.upload_chunk(
+                    job_id=job1["id"],
+                    session_id=p_init["sessionId"],
+                    rel_path=f"dir/item_{idx:02d}.txt",
+                    offset=0,
+                    chunk_bytes=f"payload-entry-{idx:02d}".encode("utf-8"),
+                )
+            b1.commit_incremental_sync(job_id=job1["id"], session_id=p_init["sessionId"])
+            self.assertFalse(b1._session_commit_file(p_init["sessionId"]).exists())
+
+            # Plan deletion of all 24 files + upload 1 new file: `-plan.json` stays < 4096 B,
+            # while `-commit.json` (`deletePlan` + `archivedDeletes`) exceeds 4096 B!
+            new_b = b"fresh-after-large-delete"
+            p_del = b1.plan_incremental_sync(
+                job_id=job1["id"],
+                files=[{"relPath": "dir/final.txt", "size": len(new_b), "sha256": hashlib.sha256(new_b).hexdigest()}],
+            )
+            sid_del = p_del["sessionId"]
+            b1.upload_chunk(
+                job_id=job1["id"],
+                session_id=sid_del,
+                rel_path="dir/final.txt",
+                offset=0,
+                chunk_bytes=new_b,
+            )
+
+            # 1a. Pre-mutation failure of `_write_commit_journal_json` MUST NOT freeze `commitStarted=True` in memory!
+            with mock.patch.object(
+                b1, "_write_commit_journal_json", side_effect=OSError(errno.ENOSPC, "commit journal full")
+            ):
+                with self.assertRaises(OSError):
+                    b1.commit_incremental_sync(job_id=job1["id"], session_id=sid_del)
+            self.assertFalse(b1._sessions[sid_del].get("commitStarted", False))
+            self.assertNotIn("deletePlan", b1._sessions[sid_del])
+
+            # 1b. With `MAX_STATE_JSON_BYTES=4096` and `MAX_COMMIT_JOURNAL_BYTES=32768`,
+            #     mid-commit failure on `dir/final.txt` where `-commit.json` also raises `SecurityBoundaryError`
+            #     MUST propagate the NAS `OSError` AND still persist `-tombstones.json` & `manifest.json`!
+            real_replace = PcBackupBackend._stream_atomic_replace
+
+            def fail_final_nas(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "final.txt":
+                    raise OSError(errno.ENOSPC, "No space for final.txt")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            orig_write_commit = PcBackupBackend._write_commit_journal_json
+            commit_writes = [0]
+
+            def fail_second_commit_journal(path: Path, data: Any) -> None:
+                commit_writes[0] += 1
+                if commit_writes[0] >= 2:
+                    raise SecurityBoundaryError("MANIFEST_TOO_LARGE", "simulated oversized commit journal", 400)
+                orig_write_commit(path, data)
+
+            with (
+                mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", 4096),
+                mock.patch.object(PcBackupBackend, "MAX_COMMIT_JOURNAL_BYTES", 32768),
+                mock.patch.object(b1, "_stream_atomic_replace", side_effect=fail_final_nas),
+                mock.patch.object(b1, "_write_commit_journal_json", side_effect=fail_second_commit_journal),
+            ):
+                with self.assertRaises(OSError) as ctx_nas:
+                    b1.commit_incremental_sync(job_id=job1["id"], session_id=sid_del)
+                self.assertEqual(ctx_nas.exception.errno, errno.ENOSPC)
+
+            # Verify `-commit.json` was written pre-mutation, NOT embedded in `-plan.json`,
+            # and independent `-tombstones.json` + `manifest.json` recovery writes BOTH succeeded!
+            self.assertTrue(b1._session_commit_file(sid_del).exists())
+            plan_raw = json.loads(b1._session_plan_file(sid_del).read_text(encoding="utf-8"))
+            self.assertNotIn("commitStarted", plan_raw)
+            self.assertNotIn("deletePlan", plan_raw)
+            self.assertEqual(json.loads(b1._manifest_file(job1["id"]).read_text(encoding="utf-8")), {})
+            tombs_disk = json.loads(b1._tombstones_file(job1["id"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(tombs_disk["files"]), 24)
+
+            # 1c. Final `_persist_locked()` failure MUST roll back `job` (`completed` / `activeSessionId`)
+            #     and leave session retryable!
+            b1_reloaded = PcBackupBackend(state_dir=state_1, pool_mount=pool_mount, owner_id="u10001")
+            with (
+                mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", 4096),
+                mock.patch.object(PcBackupBackend, "MAX_COMMIT_JOURNAL_BYTES", 32768),
+                mock.patch.object(b1_reloaded, "_persist_locked", side_effect=OSError(errno.ENOSPC, "jobs json full")),
+            ):
+                with self.assertRaises(OSError):
+                    b1_reloaded.commit_incremental_sync(job_id=job1["id"], session_id=sid_del)
+            j_view = b1_reloaded.list_jobs()[0]
+            self.assertFalse(j_view["serverConfirmedCompleted"])
+            self.assertNotEqual(j_view["status"], "completed")
+            self.assertTrue(b1_reloaded._session_plan_file(sid_del).exists())
+            self.assertTrue(b1_reloaded._session_commit_file(sid_del).exists())
+
+            # Retry now succeeds and cleans up `-plan.json`, `-offsets.json`, and `-commit.json`!
+            with (
+                mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", 4096),
+                mock.patch.object(PcBackupBackend, "MAX_COMMIT_JOURNAL_BYTES", 32768),
+            ):
+                res_ok = b1_reloaded.commit_incremental_sync(job_id=job1["id"], session_id=sid_del)
+            self.assertTrue(res_ok["job"]["serverConfirmedCompleted"])
+            self.assertFalse(b1_reloaded._session_plan_file(sid_del).exists())
+            self.assertFalse(b1_reloaded._session_offsets_file(sid_del).exists())
+            self.assertFalse(b1_reloaded._session_commit_file(sid_del).exists())
+
+            # 2. Legacy `-plan.json` with inline `commitStarted` migrates cleanly to `-commit.json` on restart,
+            #    AND `_reconcile_interrupted_commit_locked` MUST NOT restore `file_tombs` for a moved/replaced `.del`!
+            state_2 = root / "legacy-reconcile-tomb-state"
+            b2 = PcBackupBackend(state_dir=state_2, pool_mount=pool_mount, owner_id="u10001")
+            job2 = b2.create_job(
+                pc_name="Legacy-Tomb-Check-PC",
+                source_path=r"C:\LegacyTomb",
+                nas_target_path="/nas/pool0/u10001/data/LegacyTomb",
+            )
+            alpha = b"alpha-v1"
+            beta = b"beta-v1"
+            p2_init = b2.plan_incremental_sync(
+                job_id=job2["id"],
+                files=[{"relPath": "alpha.txt", "size": len(alpha), "sha256": hashlib.sha256(alpha).hexdigest()}],
+            )
+            b2.upload_chunk(job_id=job2["id"], session_id=p2_init["sessionId"], rel_path="alpha.txt", offset=0, chunk_bytes=alpha)
+            b2.commit_incremental_sync(job_id=job2["id"], session_id=p2_init["sessionId"])
+
+            p2_r2 = b2.plan_incremental_sync(
+                job_id=job2["id"],
+                files=[{"relPath": "beta.txt", "size": len(beta), "sha256": hashlib.sha256(beta).hexdigest()}],
+            )
+            sid2 = p2_r2["sessionId"]
+            b2.upload_chunk(job_id=job2["id"], session_id=sid2, rel_path="beta.txt", offset=0, chunk_bytes=beta)
+
+            hit_beta = [False]
+
+            def fail_beta(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "beta.txt":
+                    hit_beta[0] = True
+                    raise OSError(errno.ENOSPC, "stop before beta")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            def fail_tomb_json(path: Path, data: Any) -> None:
+                if hit_beta[0]:
+                    raise OSError(errno.ENOSPC, "stop recovery json")
+                PcBackupBackend._write_bounded_json(path, data)
+
+            with (
+                mock.patch.object(b2, "_stream_atomic_replace", side_effect=fail_beta),
+                mock.patch.object(b2, "_write_bounded_json", side_effect=fail_tomb_json),
+            ):
+                with self.assertRaises(OSError):
+                    b2.commit_incremental_sync(job_id=job2["id"], session_id=sid2)
+
+            # Simulate legacy inline `-plan.json` (move `-commit.json` fields into `-plan.json` and remove `-commit.json`),
+            # AND replace `alpha.txt.del` on NAS with a completely independent user file before restart!
+            target_2 = pool_mount / "u10001" / "data" / "LegacyTomb"
+            (target_2 / "alpha.txt.del").write_bytes(b"user-created-independent-del-archive")
+            commit_data = json.loads(b2._session_commit_file(sid2).read_text(encoding="utf-8"))
+            plan_data = json.loads(b2._session_plan_file(sid2).read_text(encoding="utf-8"))
+            plan_data.update(commit_data)
+            b2._session_plan_file(sid2).write_text(json.dumps(plan_data), encoding="utf-8")
+            b2._session_commit_file(sid2).unlink()
+
+            b2_restarted = PcBackupBackend(state_dir=state_2, pool_mount=pool_mount, owner_id="u10001")
+            self.assertTrue(b2_restarted._session_commit_file(sid2).exists())
+            p2_restore_alpha = b2_restarted.plan_incremental_sync(
+                job_id=job2["id"],
+                files=[{"relPath": "alpha.txt", "size": len(alpha), "sha256": hashlib.sha256(alpha).hexdigest()}],
+            )
+            self.assertNotIn("alpha.txt", b2_restarted._tombstones[job2["id"]]["files"])
+            b2_restarted.upload_chunk(
+                job_id=job2["id"],
+                session_id=p2_restore_alpha["sessionId"],
+                rel_path="alpha.txt",
+                offset=0,
+                chunk_bytes=alpha,
+            )
+            b2_restarted.commit_incremental_sync(job_id=job2["id"], session_id=p2_restore_alpha["sessionId"])
+            self.assertEqual((target_2 / "alpha.txt.del").read_bytes(), b"user-created-independent-del-archive")
+
+    def test_persist_failure_rollbacks_and_orphan_crash_sweep(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "pc-rollback-state"
+
+            backend = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+
+            # 1. `create_job` `_persist_locked` failure leaves zero phantom jobs/manifests/tombstones
+            with mock.patch.object(backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    backend.create_job(
+                        pc_name="Rollback-PC",
+                        source_path=r"C:\Docs",
+                        nas_target_path="/nas/pool0/u10001/data/RollbackDocs",
+                    )
+            self.assertEqual(backend.list_jobs(), [])
+            self.assertEqual(backend._manifests, {})
+            self.assertEqual(backend._tombstones, {})
+
+            job = backend.create_job(
+                pc_name="Rollback-PC",
+                source_path=r"C:\Docs",
+                nas_target_path="/nas/pool0/u10001/data/RollbackDocs",
+            )
+            jid = job["id"]
+            payload_a = b"alpha-chunk-payload"
+            p1 = backend.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "a.bin", "size": len(payload_a), "sha256": hashlib.sha256(payload_a).hexdigest()}],
+            )
+            sid1 = p1["sessionId"]
+            backend.upload_chunk(
+                job_id=jid,
+                session_id=sid1,
+                rel_path="a.bin",
+                offset=0,
+                chunk_bytes=payload_a[:6],
+            )
+
+            # 2. `plan_incremental_sync` failures (oversized plan + `_persist_locked` failure) MUST preserve
+            #    `sid1` `-plan.json`, `-offsets.json`, and pool `.part` files intact!
+            sessions_before = sorted(p.name for p in backend.sessions_dir.iterdir())
+            with mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", 64):
+                with self.assertRaises(SecurityBoundaryError) as ctx_large:
+                    backend.plan_incremental_sync(
+                        job_id=jid,
+                        files=[{"relPath": "b.bin", "size": 4, "sha256": hashlib.sha256(b"bbbb").hexdigest()}],
+                    )
+                self.assertEqual(ctx_large.exception.code, "MANIFEST_TOO_LARGE")
+
+            with mock.patch.object(backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    backend.plan_incremental_sync(
+                        job_id=jid,
+                        files=[{"relPath": "b.bin", "size": 4, "sha256": hashlib.sha256(b"bbbb").hexdigest()}],
+                    )
+
+            self.assertEqual(sorted(p.name for p in backend.sessions_dir.iterdir()), sessions_before)
+            self.assertIn(sid1, backend._sessions)
+            self.assertEqual(backend._find_job_locked(jid)["activeSessionId"], sid1)
+            self.assertTrue((backend._session_staging_dir(sid1)).exists())
+
+            # 3. `upload_chunk` failures (`-offsets.json` write error and `_persist_locked` error) roll back
+            #    `uploadedOffsets` & `job` progress so retrying at `offset=6` succeeds!
+            with mock.patch.object(backend, "_write_bounded_json", side_effect=OSError(errno.ENOSPC, "offsets full")):
+                with self.assertRaises(OSError):
+                    backend.upload_chunk(
+                        job_id=jid,
+                        session_id=sid1,
+                        rel_path="a.bin",
+                        offset=6,
+                        chunk_bytes=payload_a[6:10],
+                    )
+            self.assertEqual(backend._sessions[sid1]["uploadedOffsets"]["a.bin"], 6)
+
+            with mock.patch.object(backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "jobs full")):
+                with self.assertRaises(OSError):
+                    backend.upload_chunk(
+                        job_id=jid,
+                        session_id=sid1,
+                        rel_path="a.bin",
+                        offset=6,
+                        chunk_bytes=payload_a[6:],
+                    )
+            self.assertEqual(backend._sessions[sid1]["uploadedOffsets"]["a.bin"], 6)
+            self.assertNotEqual(backend.list_jobs()[0]["status"], "confirming")
+
+            # Retry at offset 6 now succeeds and commits!
+            up_ok = backend.upload_chunk(
+                job_id=jid,
+                session_id=sid1,
+                rel_path="a.bin",
+                offset=6,
+                chunk_bytes=payload_a[6:],
+            )
+            self.assertEqual(up_ok["nextOffset"], len(payload_a))
+            self.assertEqual(up_ok["job"]["status"], "confirming")
+
+            # 4. `mutate_job(action="delete")` `_persist_locked` failure keeps job, manifests, and sessions intact
+            with mock.patch.object(backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "delete persist fail")):
+                with self.assertRaises(OSError):
+                    backend.mutate_job(job_id=jid, action="delete")
+            self.assertEqual(len(backend.list_jobs()), 1)
+            self.assertTrue(backend._session_plan_file(sid1).exists())
+            self.assertTrue((backend._session_staging_dir(sid1)).exists())
+
+            # 5. Simulate crash right after initial `plan_incremental_sync` wrote orphan session files BEFORE
+            #    `activeSessionId` was persisted on the job (activeSessionId is None) -> restart sweeps them!
+            ghost_sid = "sync-ghost00000001"
+            atomic_write_private_json(
+                backend._session_plan_file(ghost_sid),
+                {
+                    "sessionId": ghost_sid,
+                    "jobId": jid,
+                    "baseGeneration": 0,
+                    "uploadPaths": ["ghost.bin"],
+                    "deletedPaths": [],
+                    "totalBytes": 4,
+                    "targetManifest": {"ghost.bin": {"size": 4, "sha256": hashlib.sha256(b"test").hexdigest()}},
+                },
+                mode=0o600,
+            )
+            atomic_write_private_json(backend._session_offsets_file(ghost_sid), {"ghost.bin": 0}, mode=0o600)
+            (backend._pool_staging_root() / ghost_sid).mkdir(parents=True, exist_ok=True)
+            saved_state_doc = json.loads(backend.state_file.read_text(encoding="utf-8"))
+            saved_state_doc["jobs"][0]["activeSessionId"] = None
+            saved_state_doc["jobs"][0]["manifestGeneration"] = 0
+            atomic_write_private_json(backend.state_file, saved_state_doc, mode=0o600)
+            b_ghost_swept = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertFalse(b_ghost_swept._session_plan_file(ghost_sid).exists())
+            self.assertFalse(b_ghost_swept._session_offsets_file(ghost_sid).exists())
+            self.assertFalse((b_ghost_swept._pool_staging_root() / ghost_sid).exists())
+
+            # 6. Simulate crash right after `mutate_job(delete)` persisted empty `jobs` list (before unlinking files):
+            #    restart sweeps orphan session files, manifests, tombstones, and pool staging dirs!
+            atomic_write_private_json(backend.state_file, {"jobs": [], "pendingStagingCleanup": []}, mode=0o600)
+            atomic_write_private_json(backend._manifest_file(jid), {"a.bin": {"size": 1}}, mode=0o600)
+            atomic_write_private_json(backend._tombstones_file(jid), {"files": {}, "dirs": {}}, mode=0o600)
+            b_restarted = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertEqual(b_restarted.list_jobs(), [])
+            self.assertEqual(list(b_restarted.sessions_dir.iterdir()), [])
+            self.assertEqual(list(b_restarted.manifests_dir.iterdir()), [])
+            staging_root = b_restarted.sandbox.verify_existing_pool_staging_dir("pcbackup")
+            if staging_root is not None:
+                self.assertEqual(list(staging_root.iterdir()), [])
 
 
 if __name__ == "__main__":

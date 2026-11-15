@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -92,6 +93,14 @@ class PcBackupBackend:
     MAX_CHUNK_BYTES = 8 * 1024 * 1024
     STREAM_BUFFER_BYTES = 65536
     MAX_STATE_JSON_BYTES = 16 * 1024 * 1024
+    MAX_COMMIT_JOURNAL_BYTES = 32 * 1024 * 1024
+    _COMMIT_JOURNAL_KEYS = (
+        "commitStarted",
+        "commitGeneration",
+        "deletePlan",
+        "archivedDeletes",
+        "publishedFiles",
+    )
 
     def __init__(
         self,
@@ -147,6 +156,37 @@ class PcBackupBackend:
     def _read_bounded_json(cls, path: Path, default: Any = None) -> Any:
         return read_private_json(path, default=default, max_bytes=cls.MAX_STATE_JSON_BYTES)
 
+    @classmethod
+    def _write_commit_journal_json(cls, path: Path, payload: Any) -> None:
+        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > cls.MAX_COMMIT_JOURNAL_BYTES:
+            raise SecurityBoundaryError(
+                "MANIFEST_TOO_LARGE",
+                "备份提交日志序列化体积超出安全持久化上限",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        atomic_write_private_bytes(path, encoded, mode=0o600)
+
+    @classmethod
+    def _read_commit_journal_json(cls, path: Path, default: Any = None) -> Any:
+        return read_private_json(path, default=default, max_bytes=cls.MAX_COMMIT_JOURNAL_BYTES)
+
+    @classmethod
+    def _extract_session_commit_doc(cls, sess: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "commitStarted": bool(sess.get("commitStarted", False)),
+            "commitGeneration": (
+                int(sess["commitGeneration"]) if sess.get("commitGeneration") is not None else None
+            ),
+            "deletePlan": dict(sess.get("deletePlan")) if isinstance(sess.get("deletePlan"), dict) else {},
+            "archivedDeletes": (
+                dict(sess.get("archivedDeletes")) if isinstance(sess.get("archivedDeletes"), dict) else {}
+            ),
+            "publishedFiles": (
+                dict(sess.get("publishedFiles")) if isinstance(sess.get("publishedFiles"), dict) else {}
+            ),
+        }
+
     def _manifest_file(self, job_id: str) -> Path:
         if not SAFE_STATE_ID_RE.fullmatch(job_id):
             raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
@@ -166,6 +206,11 @@ class PcBackupBackend:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
         return self.sessions_dir / f"{session_id}-offsets.json"
+
+    def _session_commit_file(self, session_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.sessions_dir / f"{session_id}-commit.json"
 
     def _load_state(self) -> dict[str, Any]:
         loaded = self._read_bounded_json(self.state_file, default=None)
@@ -197,12 +242,22 @@ class PcBackupBackend:
                 for sid, sdata in legacy_sessions.items():
                     if isinstance(sdata, dict) and SAFE_STATE_ID_RE.fullmatch(str(sid)):
                         offsets = dict(sdata.get("uploadedOffsets") or {})
-                        plan_doc = {k: v for k, v in sdata.items() if k != "uploadedOffsets"}
+                        commit_keys_set = set(self._COMMIT_JOURNAL_KEYS)
+                        plan_doc = {
+                            k: v for k, v in sdata.items() if k != "uploadedOffsets" and k not in commit_keys_set
+                        }
                         self._write_bounded_json(self._session_plan_file(sid), plan_doc)
                         self._write_bounded_json(self._session_offsets_file(sid), offsets)
+                        if any(k in sdata for k in self._COMMIT_JOURNAL_KEYS):
+                            self._write_commit_journal_json(
+                                self._session_commit_file(sid),
+                                self._extract_session_commit_doc(sdata),
+                            )
                         migrated_legacy = True
 
         # Load active split sessions from `sessions/`
+        jobs_by_id = {str(j["id"]): j for j in jobs_out}
+        commit_keys_set = set(self._COMMIT_JOURNAL_KEYS)
         for plan_path in sorted(self.sessions_dir.glob("*-plan.json")):
             sid = plan_path.name[: -len("-plan.json")]
             if not SAFE_STATE_ID_RE.fullmatch(sid):
@@ -210,9 +265,54 @@ class PcBackupBackend:
             plan_doc = self._read_bounded_json(plan_path, default=None)
             if not isinstance(plan_doc, dict):
                 continue
+            p_job_id = str(plan_doc.get("jobId") or "")
+            p_job = jobs_by_id.get(p_job_id)
+            is_orphan_session = p_job is None or (
+                sid in (p_job.get("supersededSessionIds") or [])
+                or p_job.get("activeSessionId") != sid
+                or int(p_job.get("manifestGeneration", 0)) > int(plan_doc.get("baseGeneration", 0))
+            )
+            if is_orphan_session:
+                for p_clean in (
+                    plan_path,
+                    self._session_offsets_file(sid),
+                    self._session_commit_file(sid),
+                ):
+                    if p_clean.exists() and not p_clean.is_symlink():
+                        p_clean.unlink(missing_ok=True)
+                continue
             offsets_doc = self._read_bounded_json(self._session_offsets_file(sid), default={})
             plan_doc["uploadedOffsets"] = offsets_doc if isinstance(offsets_doc, dict) else {}
+            commit_path = self._session_commit_file(sid)
+            commit_doc = self._read_commit_journal_json(commit_path, default=None)
+            if isinstance(commit_doc, dict):
+                for ck, cv in self._extract_session_commit_doc(commit_doc).items():
+                    plan_doc[ck] = cv
+            elif any(k in plan_doc for k in self._COMMIT_JOURNAL_KEYS):
+                extracted = self._extract_session_commit_doc(plan_doc)
+                self._write_commit_journal_json(commit_path, extracted)
+                stripped_plan = {
+                    k: v for k, v in plan_doc.items() if k != "uploadedOffsets" and k not in commit_keys_set
+                }
+                self._write_bounded_json(plan_path, stripped_plan)
             self._sessions[sid] = plan_doc
+
+        if isinstance(loaded, dict):
+            for m_path in sorted(self.manifests_dir.glob("*.json")):
+                if m_path.is_symlink():
+                    continue
+                if m_path.name.endswith("-tombstones.json"):
+                    m_jid = m_path.name[: -len("-tombstones.json")]
+                else:
+                    m_jid = m_path.stem
+                if SAFE_STATE_ID_RE.fullmatch(m_jid) and m_jid not in jobs_by_id:
+                    m_path.unlink(missing_ok=True)
+
+        for suffix in ("-offsets.json", "-commit.json"):
+            for stray_path in sorted(self.sessions_dir.glob(f"*{suffix}")):
+                sid = stray_path.name[: -len(suffix)]
+                if SAFE_STATE_ID_RE.fullmatch(sid) and sid not in self._sessions:
+                    stray_path.unlink(missing_ok=True)
 
         pending_cleanup: list[str] = []
         if isinstance(loaded, dict) and isinstance(loaded.get("pendingStagingCleanup"), list):
@@ -338,8 +438,13 @@ class PcBackupBackend:
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
+            prev_pending = list(self._state.get("pendingStagingCleanup") or [])
             if self._reclaim_orphan_staging_locked():
-                self._persist_locked()
+                try:
+                    self._persist_locked()
+                except Exception:
+                    self._state["pendingStagingCleanup"] = prev_pending
+                    raise
             return [self._public_job_view(j) for j in self._state["jobs"]]
 
     def create_job(
@@ -391,7 +496,13 @@ class PcBackupBackend:
             self._manifests[job_id] = {}
             self._tombstones[job_id] = {}
             self._state["jobs"].insert(0, job)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
+                self._manifests.pop(job_id, None)
+                self._tombstones.pop(job_id, None)
+                raise
             return self._public_job_view(job)
 
     @staticmethod
@@ -627,6 +738,24 @@ class PcBackupBackend:
                     self._state["pendingStagingCleanup"] = pending
             self._session_plan_file(session_id).unlink(missing_ok=True)
             self._session_offsets_file(session_id).unlink(missing_ok=True)
+            self._session_commit_file(session_id).unlink(missing_ok=True)
+
+    @classmethod
+    def _locate_matching_tombstone_file(
+        cls,
+        host_target_root: Path,
+        rec_path: str,
+        expected_stat: Any,
+    ) -> Path | None:
+        if not isinstance(rec_path, str) or not rec_path:
+            return None
+        try:
+            cand = cls._locate_existing_regular_file_no_symlink(host_target_root, rec_path)
+        except SecurityBoundaryError:
+            return None
+        if cand is None or not cls._lstat_matches_file_tombstone(cand, expected_stat):
+            return None
+        return cand
 
     def _reconcile_interrupted_commit_locked(self, job: dict[str, Any], host_target_root: Path) -> None:
         job_id = str(job["id"])
@@ -690,8 +819,19 @@ class PcBackupBackend:
                 dirty = True
             rec_entry = archived_deletes.get(del_rel)
             if isinstance(rec_entry, dict) and isinstance(rec_entry.get("path"), str):
-                if file_tombs.get(del_rel) != rec_entry:
-                    file_tombs[del_rel] = dict(rec_entry)
+                rec_path = str(rec_entry["path"])
+                rec_stat = rec_entry.get("stat")
+                if (
+                    isinstance(rec_stat, list)
+                    and len(rec_stat) == 3
+                    and self._locate_matching_tombstone_file(host_target_root, rec_path, rec_stat) is not None
+                ):
+                    norm_rec = {"path": rec_path, "stat": [int(rec_stat[0]), int(rec_stat[1]), int(rec_stat[2])]}
+                    if file_tombs.get(del_rel) != norm_rec:
+                        file_tombs[del_rel] = norm_rec
+                        tombs_dirty = True
+                elif file_tombs.get(del_rel) == rec_entry:
+                    file_tombs.pop(del_rel, None)
                     tombs_dirty = True
             elif isinstance(dplan, dict) and isinstance(dplan.get("targetRel"), str):
                 target_rel = str(dplan["targetRel"])
@@ -741,7 +881,8 @@ class PcBackupBackend:
                     dirty = True
                 if rel in file_tombs:
                     t_path = str(file_tombs[rel].get("path") or "")
-                    if t_path and self._locate_existing_regular_file_no_symlink(host_target_root, t_path) is None:
+                    t_stat = file_tombs[rel].get("stat")
+                    if t_path and self._locate_matching_tombstone_file(host_target_root, t_path, t_stat) is None:
                         file_tombs.pop(rel, None)
                         tombs_dirty = True
 
@@ -750,19 +891,21 @@ class PcBackupBackend:
             self._tombstones[job_id] = updated_tombs
             try:
                 self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
-            except OSError:
+            except (OSError, SecurityBoundaryError):
                 pass
         if dirty:
             self._manifests[job_id] = committed
             try:
                 self._write_bounded_json(self._manifest_file(job_id), committed)
-            except OSError:
+            except (OSError, SecurityBoundaryError):
                 pass
         if sess_dirty and SAFE_STATE_ID_RE.fullmatch(active_sid):
-            plan_doc = {k: v for k, v in active_sess.items() if k != "uploadedOffsets"}
             try:
-                self._write_bounded_json(self._session_plan_file(active_sid), plan_doc)
-            except OSError:
+                self._write_commit_journal_json(
+                    self._session_commit_file(active_sid),
+                    self._extract_session_commit_doc(active_sess),
+                )
+            except (OSError, SecurityBoundaryError):
                 pass
 
     def plan_incremental_sync(self, *, job_id: str, files: list[dict[str, Any]]) -> dict[str, Any]:
@@ -850,49 +993,83 @@ class PcBackupBackend:
             total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
 
             session_id = f"sync-{secrets.token_hex(8)}"
-            session_dir = self._session_staging_dir(session_id)
+            session_dir_path = self._pool_staging_root() / session_id
 
-            # Invalidate and reclaim staging artifacts for any prior uncommitted session on this job
+            stale_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
+            prev_job = copy.deepcopy(job)
+            prev_pending = list(self._state.get("pendingStagingCleanup") or [])
             superseded_ids = list(job.get("supersededSessionIds") or [])
-            for stale_sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
-                self._remove_session_artifacts_locked(stale_sid)
+            for stale_sid in stale_sids:
                 if stale_sid not in superseded_ids:
                     superseded_ids.append(stale_sid)
-            job["supersededSessionIds"] = superseded_ids[-16:]
 
             initial_offsets = {p: 0 for p in upload_paths}
             plan_doc = {
                 "sessionId": session_id,
                 "jobId": job_id,
                 "baseGeneration": base_generation,
-                "stagingDir": str(session_dir),
+                "stagingDir": str(session_dir_path),
                 "targetManifest": normalized_manifest,
                 "uploadPaths": upload_paths,
                 "deletedPaths": deleted_paths,
                 "totalBytes": total_upload_bytes,
                 "createdAt": int(self.wall_clock()),
             }
-            self._write_bounded_json(self._session_plan_file(session_id), plan_doc)
-            self._write_bounded_json(self._session_offsets_file(session_id), initial_offsets)
-            self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
-            job["activeSessionId"] = session_id
+            plan_file = self._session_plan_file(session_id)
+            offsets_file = self._session_offsets_file(session_id)
+            staging_created = False
+            popped_stale: dict[str, dict[str, Any]] = {}
+            try:
+                self._write_bounded_json(plan_file, plan_doc)
+                self._write_bounded_json(offsets_file, initial_offsets)
+                ensure_private_dir(session_dir_path, mode=0o700)
+                staging_created = True
+                for stale_sid in stale_sids:
+                    popped = self._sessions.pop(stale_sid, None)
+                    if popped is not None:
+                        popped_stale[stale_sid] = popped
+                self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
+                job["supersededSessionIds"] = superseded_ids[-16:]
+                job["activeSessionId"] = session_id
 
-            job["addedFiles"] = len(added_paths)
-            job["modifiedFiles"] = len(modified_paths)
-            job["unchangedFiles"] = len(unchanged_paths)
-            job["deletedMarkedFiles"] = len(deleted_paths)
-            job["serverConfirmedCompleted"] = False
-            if total_upload_bytes == 0:
-                job["percent"] = 100
-                job["status"] = "confirming"
-                job["transferredBytesText"] = "0 B / 0 B"
-                job["lastSyncAt"] = "增量比对完成（无新增字节）· 等待提交确认"
-            else:
-                job["percent"] = 0
-                job["status"] = "transferring"
-                job["transferredBytesText"] = f"0 B / {format_bytes_human(total_upload_bytes)}"
-                job["lastSyncAt"] = "正在传输增量分块 (0%)…"
-            self._persist_locked()
+                job["addedFiles"] = len(added_paths)
+                job["modifiedFiles"] = len(modified_paths)
+                job["unchangedFiles"] = len(unchanged_paths)
+                job["deletedMarkedFiles"] = len(deleted_paths)
+                job["serverConfirmedCompleted"] = False
+                if total_upload_bytes == 0:
+                    job["percent"] = 100
+                    job["status"] = "confirming"
+                    job["transferredBytesText"] = "0 B / 0 B"
+                    job["lastSyncAt"] = "增量比对完成（无新增字节）· 等待提交确认"
+                else:
+                    job["percent"] = 0
+                    job["status"] = "transferring"
+                    job["transferredBytesText"] = f"0 B / {format_bytes_human(total_upload_bytes)}"
+                    job["lastSyncAt"] = "正在传输增量分块 (0%)…"
+                self._persist_locked()
+            except Exception:
+                job.clear()
+                job.update(prev_job)
+                self._sessions.pop(session_id, None)
+                self._sessions.update(popped_stale)
+                self._state["pendingStagingCleanup"] = prev_pending
+                plan_file.unlink(missing_ok=True)
+                offsets_file.unlink(missing_ok=True)
+                if staging_created:
+                    try:
+                        self._purge_staging_dir_if_exists(self._pool_staging_root(), session_id)
+                    except SecurityBoundaryError:
+                        pass
+                raise
+
+            for stale_sid in stale_sids:
+                self._remove_session_artifacts_locked(stale_sid)
+            if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
+                try:
+                    self._persist_locked()
+                except (OSError, SecurityBoundaryError):
+                    pass
 
             return {
                 "ok": True,
@@ -945,8 +1122,13 @@ class PcBackupBackend:
             if int(sess.get("baseGeneration", 0)) != int(job.get("manifestGeneration", 0)) or (
                 job.get("activeSessionId") and job.get("activeSessionId") != session_id
             ):
+                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
                 self._remove_session_artifacts_locked(session_id)
-                self._persist_locked()
+                if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
                     "当前增量备份会话所基于的历史清单版本已过期，请重新生成增量清单",
@@ -1001,8 +1183,13 @@ class PcBackupBackend:
             finally:
                 os.close(fd)
 
+            prev_job = copy.deepcopy(job)
             sess["uploadedOffsets"][norm_rel] = new_offset
-            self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
+            try:
+                self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
+            except Exception:
+                sess["uploadedOffsets"][norm_rel] = current_offset
+                raise
             transferred = sum(int(v) for v in sess["uploadedOffsets"].values())
             total = int(sess["totalBytes"])
             pct = 100 if total == 0 else min(100, int((transferred * 100) // total))
@@ -1016,7 +1203,17 @@ class PcBackupBackend:
             else:
                 job["status"] = "transferring"
                 job["lastSyncAt"] = f"正在传输增量分块 ({pct}%)…"
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                job.clear()
+                job.update(prev_job)
+                sess["uploadedOffsets"][norm_rel] = current_offset
+                try:
+                    self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
+                except (OSError, SecurityBoundaryError):
+                    pass
+                raise
             return {
                 "ok": True,
                 "relPath": norm_rel,
@@ -1402,8 +1599,13 @@ class PcBackupBackend:
             if int(sess.get("baseGeneration", 0)) != int(job.get("manifestGeneration", 0)) or (
                 job.get("activeSessionId") and job.get("activeSessionId") != session_id
             ):
+                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
                 self._remove_session_artifacts_locked(session_id)
-                self._persist_locked()
+                if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
                     "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
@@ -1581,11 +1783,17 @@ class PcBackupBackend:
                 staged_plan.append((rel, part_file, expected_size, expected_sha, False))
 
             if not sess.get("commitStarted"):
+                commit_doc = {
+                    "commitStarted": True,
+                    "commitGeneration": next_gen,
+                    "deletePlan": delete_plan,
+                    "archivedDeletes": archived_deletes,
+                    "publishedFiles": published_files,
+                }
+                self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
                 sess["commitStarted"] = True
                 sess["commitGeneration"] = next_gen
                 sess["deletePlan"] = delete_plan
-                plan_doc = {k: v for k, v in sess.items() if k != "uploadedOffsets"}
-                self._write_bounded_json(self._session_plan_file(session_id), plan_doc)
 
             # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
             working_manifest: dict[str, dict[str, Any]] = dict(committed_prev)
@@ -1683,28 +1891,53 @@ class PcBackupBackend:
                     partial_tombs = {"files": file_tombs, "dirs": dir_tombs}
                     self._manifests[job_id] = working_manifest
                     self._tombstones[job_id] = partial_tombs
-                    plan_doc = {k: v for k, v in sess.items() if k != "uploadedOffsets"}
-                    try:
-                        self._write_bounded_json(self._session_plan_file(session_id), plan_doc)
-                        self._write_bounded_json(self._tombstones_file(job_id), partial_tombs)
-                        self._write_bounded_json(self._manifest_file(job_id), working_manifest)
-                    except OSError:
-                        pass
+                    commit_doc = self._extract_session_commit_doc(sess)
+                    for write_fn, target_path, payload in (
+                        (self._write_commit_journal_json, self._session_commit_file(session_id), commit_doc),
+                        (self._write_bounded_json, self._tombstones_file(job_id), partial_tombs),
+                        (self._write_bounded_json, self._manifest_file(job_id), working_manifest),
+                    ):
+                        try:
+                            write_fn(target_path, payload)
+                        except (OSError, SecurityBoundaryError):
+                            pass
                 raise
             updated_tombs_doc = {"files": file_tombs, "dirs": dir_tombs}
-            self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
+            try:
+                self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
+            except (OSError, SecurityBoundaryError):
+                self._tombstones[job_id] = updated_tombs_doc
+                try:
+                    self._write_commit_journal_json(
+                        self._session_commit_file(session_id),
+                        self._extract_session_commit_doc(sess),
+                    )
+                except (OSError, SecurityBoundaryError):
+                    pass
+                raise
             self._tombstones[job_id] = updated_tombs_doc
 
-            # 4. Persist per-job committed manifest, clean session/staging parts, and finalize Type B `serverConfirmedCompleted = True`
+            # 4. Persist per-job committed manifest, finalize Type B `serverConfirmedCompleted = True`, then clean session/staging parts
             target_manifest: dict[str, dict[str, Any]] = {}
             for rel, meta in sess["targetManifest"].items():
                 entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
                 if rel in verified_nas_stats:
                     entry["nasStat"] = verified_nas_stats[rel]
                 target_manifest[rel] = entry
-            self._write_bounded_json(self._manifest_file(job_id), target_manifest)
+            try:
+                self._write_bounded_json(self._manifest_file(job_id), target_manifest)
+            except (OSError, SecurityBoundaryError):
+                try:
+                    self._write_commit_journal_json(
+                        self._session_commit_file(session_id),
+                        self._extract_session_commit_doc(sess),
+                    )
+                except (OSError, SecurityBoundaryError):
+                    pass
+                raise
             self._manifests[job_id] = target_manifest
-            self._remove_session_artifacts_locked(session_id)
+
+            prev_job = dict(job)
             job["manifestGeneration"] = int(job.get("manifestGeneration", 0)) + 1
             job["activeSessionId"] = None
 
@@ -1714,7 +1947,19 @@ class PcBackupBackend:
             job["status"] = "completed"
             job["transferredBytesText"] = f"{format_bytes_human(total)} / {format_bytes_human(total)}"
             job["lastSyncAt"] = "刚刚完成 · 增量落盘与 SHA-256 校验通过"
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                job.clear()
+                job.update(prev_job)
+                raise
+            pending_before = list(self._state.get("pendingStagingCleanup") or [])
+            self._remove_session_artifacts_locked(session_id)
+            if list(self._state.get("pendingStagingCleanup") or []) != pending_before:
+                try:
+                    self._persist_locked()
+                except (OSError, SecurityBoundaryError):
+                    pass
             return {"ok": True, "job": self._public_job_view(job)}
 
     def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:
@@ -1723,16 +1968,29 @@ class PcBackupBackend:
         with self._lock:
             job = self._find_job_locked(job_id)
             if action == "delete":
-                for sid in [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]:
+                prev_jobs = list(self._state["jobs"])
+                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
+                job_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
+                self._state["jobs"] = [j for j in prev_jobs if j["id"] != job_id]
+                try:
+                    self._persist_locked()
+                except Exception:
+                    self._state["jobs"] = prev_jobs
+                    raise
+                for sid in job_sids:
                     self._remove_session_artifacts_locked(sid)
                 self._manifests.pop(job_id, None)
                 self._tombstones.pop(job_id, None)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)
                     self._tombstones_file(job_id).unlink(missing_ok=True)
-                self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
-                self._persist_locked()
+                if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
                 return {"ok": True, "deletedJobId": job_id}
+            prev_job = dict(job)
             if action == "pause":
                 job["status"] = "paused"
                 job["lastSyncAt"] = "已暂停 · 保留分片断点"
@@ -1754,7 +2012,12 @@ class PcBackupBackend:
                 else:
                     job["status"] = "queued"
                     job["lastSyncAt"] = "已恢复 · 等待桌面端提交增量清单"
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                job.clear()
+                job.update(prev_job)
+                raise
             return {"ok": True, "job": self._public_job_view(job)}
 
 
