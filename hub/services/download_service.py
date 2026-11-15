@@ -53,6 +53,7 @@ MAX_DOWNLOAD_STATE_BYTES = 1024 * 1024
 MAX_TASK_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_VERIFIED_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_ENGINE_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_CANCELLED_PENDING_ENTRIES = 1024
 
 
 def _assert_public_host(
@@ -723,11 +724,13 @@ class QbittorrentWebApiDriver:
         )
         txt = body.decode("utf-8", errors="replace").strip().lower()
         if "fail" in txt:
-            raise SecurityBoundaryError(
+            rej_exc = SecurityBoundaryError(
                 "ENGINE_RPC_ERROR",
                 "qBittorrent 引擎拒绝添加该下载链接",
                 int(HTTPStatus.BAD_GATEWAY),
             )
+            setattr(rej_exc, "add_rejected", True)
+            raise rej_exc
         if btih is not None:
             return btih
 
@@ -1165,14 +1168,23 @@ class DownloadBackend:
         self._wake_reconciler = threading.Event()
         self._reconcile_poll_sec = max(0.02, float(reconcile_poll_sec))
         self._state = self._load_state()
-        if self._state.pop("_promotedPendingSubmissions", False):
+        dirty_init = bool(self._state.pop("_promotedPendingSubmissions", False))
+        if self._state.get("cancelledPending"):
+            if self._resolve_active_pending_tasks_locked():
+                dirty_init = True
+            if self._reconcile_cancelled_pending_locked():
+                dirty_init = True
+        if self._state.get("pendingFileCleanup"):
+            if self._reconcile_pending_file_cleanup_locked():
+                dirty_init = True
+        if dirty_init:
             try:
                 self._persist_locked()
             except Exception:
                 pass
         self._reconciler_thread: threading.Thread | None = None
         if start_reconciler:
-            if self._state.get("cancelledPending"):
+            if self._state.get("cancelledPending") or self._state.get("pendingFileCleanup"):
                 self._wake_reconciler.set()
             self._reconciler_thread = threading.Thread(
                 target=self._reconciler_loop,
@@ -1196,12 +1208,13 @@ class DownloadBackend:
             with self._lock:
                 dirty_active = self._resolve_active_pending_tasks_locked()
                 dirty_cancel = self._reconcile_cancelled_pending_locked()
-                if dirty_active or dirty_cancel:
+                dirty_fcl = self._reconcile_pending_file_cleanup_locked()
+                if dirty_active or dirty_cancel or dirty_fcl:
                     try:
                         self._persist_locked()
                     except Exception:
                         pass
-                has_pending = bool(self._state.get("cancelledPending"))
+                has_pending = bool(self._state.get("cancelledPending") or self._state.get("pendingFileCleanup"))
                 if not has_pending:
                     self._wake_reconciler.clear()
             if has_pending:
@@ -1316,9 +1329,16 @@ class DownloadBackend:
                     )
                     seen_cancel_gids.add(sub_gid)
                     promoted_sub = True
-            retained_snap_ids = {str(t.get("id") or "") for t in tasks} | {
-                str(c.get("id") or "") for c in cancelled_pending if c.get("deleteWithFiles")
-            }
+            pending_file_cleanup = [
+                f
+                for f in list(loaded.get("pendingFileCleanup") or [])
+                if isinstance(f, dict) and str(f.get("id") or "")
+            ]
+            retained_snap_ids = (
+                {str(t.get("id") or "") for t in tasks}
+                | {str(c.get("id") or "") for c in cancelled_pending if c.get("deleteWithFiles")}
+                | {str(f.get("id") or "") for f in pending_file_cleanup}
+            )
             for snap_file in self.snapshots_dir.glob("*.json"):
                 if snap_file.stem not in retained_snap_ids and not snap_file.is_symlink():
                     snap_file.unlink(missing_ok=True)
@@ -1330,6 +1350,7 @@ class DownloadBackend:
                 "uploadLimitMib": max(1, min(200, int(loaded.get("uploadLimitMib", default_ul)))),
                 "tasks": tasks,
                 "cancelledPending": cancelled_pending,
+                "pendingFileCleanup": pending_file_cleanup,
                 "_promotedPendingSubmissions": promoted_sub,
             }
         return {
@@ -1337,6 +1358,7 @@ class DownloadBackend:
             "uploadLimitMib": default_ul,
             "tasks": [],
             "cancelledPending": [],
+            "pendingFileCleanup": [],
         }
 
     def _persist_locked(self) -> None:
@@ -1474,29 +1496,81 @@ class DownloadBackend:
             self._state["tasks"] = deduped_tasks
         return dirty
 
-    def _reconcile_cancelled_pending_locked(self) -> bool:
+    def _enqueue_pending_file_cleanup_locked(
+        self,
+        task: dict[str, Any],
+        pre_delete_manifest: dict[str, Any],
+    ) -> None:
+        cleanup_list = list(self._state.get("pendingFileCleanup") or [])
+        task_id = str(task.get("id") or "")
+        if not task_id or any(str(f.get("id") or "") == task_id for f in cleanup_list):
+            return
+        compact_manifest: dict[str, Any] = {}
+        if isinstance(pre_delete_manifest, dict) and not task.get("serverConfirmedCompleted"):
+            compact_manifest = {
+                "engineCompleted": bool(pre_delete_manifest.get("engineCompleted")),
+                "downloadedBytes": int(pre_delete_manifest.get("downloadedBytes") or 0),
+                "progress": float(pre_delete_manifest.get("progress") or 0.0),
+                "files": list(pre_delete_manifest.get("files") or [])[:256],
+            }
+        cleanup_list.append(
+            {
+                "id": task_id,
+                "name": str(task.get("name") or ""),
+                "savePath": str(task.get("savePath") or ""),
+                "createdAtNs": int(task.get("createdAtNs") or 0),
+                "preexistingTarget": task.get("preexistingTarget"),
+                "serverConfirmedCompleted": bool(task.get("serverConfirmedCompleted")),
+                "percent": int(task.get("percent") or 0),
+                "preDeleteManifest": compact_manifest,
+            }
+        )
+        self._state["pendingFileCleanup"] = cleanup_list
+        self._wake_reconciler.set()
+
+    def _reconcile_pending_file_cleanup_locked(self) -> bool:
+        cleanup_list = list(self._state.get("pendingFileCleanup") or [])
+        if not cleanup_list:
+            return False
+        remaining: list[dict[str, Any]] = []
+        dirty = False
+        for item in cleanup_list:
+            item_id = str(item.get("id") or "")
+            manifest = item.get("preDeleteManifest")
+            if self._cleanup_task_files_locked(item, manifest if isinstance(manifest, dict) else {}):
+                self._delete_task_snapshot_locked(item_id)
+                dirty = True
+            else:
+                remaining.append(item)
+        if dirty:
+            self._state["pendingFileCleanup"] = remaining
+        return dirty
+
+    def _reconcile_cancelled_pending_locked(self, *, poll_unresolved: bool = True) -> bool:
         pending_list = list(self._state.get("cancelledPending") or [])
         if not pending_list:
             return False
         resolver = getattr(self.driver, "resolve_pending_gid", None)
-        if not callable(resolver):
-            return False
         remaining: list[dict[str, Any]] = []
         dirty = False
         active_gids = {str(t.get("engineGid") or "") for t in self._state["tasks"]}
         has_unresolved_active_pending = any(g.startswith(PENDING_TAG_PREFIX) for g in active_gids)
+        allow_network_poll = poll_unresolved or len(pending_list) <= 4
         for item in pending_list:
             pending_gid = str(item.get("pendingGid") or "")
             item_id = str(item.get("id") or "")
             cached_resolved = str(item.get("resolvedGid") or "")
             if cached_resolved and not cached_resolved.startswith(PENDING_TAG_PREFIX):
                 resolved_gid = cached_resolved
-            else:
+            elif allow_network_poll and callable(resolver):
                 try:
                     resolved_gid = str(resolver(pending_gid) or "")
                 except Exception:
                     remaining.append(item)
                     continue
+            else:
+                remaining.append(item)
+                continue
             if not resolved_gid or resolved_gid.startswith(PENDING_TAG_PREFIX):
                 remaining.append(item)
                 continue
@@ -1510,8 +1584,12 @@ class DownloadBackend:
                     dirty = True
                 remaining.append(item)
                 continue
-            pre_delete_manifest: dict[str, Any] = {}
-            if item.get("deleteWithFiles"):
+            pre_delete_manifest: dict[str, Any] = (
+                dict(item["preDeleteManifest"])
+                if isinstance(item.get("preDeleteManifest"), dict) and item.get("preDeleteManifest")
+                else {}
+            )
+            if item.get("deleteWithFiles") and not pre_delete_manifest:
                 try:
                     queried = self.driver.query_task_completion(resolved_gid)
                     if isinstance(queried, dict):
@@ -1527,19 +1605,25 @@ class DownloadBackend:
                 remaining.append(item)
                 continue
             if item.get("deleteWithFiles"):
-                self._cleanup_task_files_locked(item, pre_delete_manifest)
-            self._delete_task_snapshot_locked(item_id)
+                if self._cleanup_task_files_locked(item, pre_delete_manifest):
+                    self._delete_task_snapshot_locked(item_id)
+                else:
+                    self._enqueue_pending_file_cleanup_locked(item, pre_delete_manifest)
+            else:
+                self._delete_task_snapshot_locked(item_id)
             dirty = True
         if dirty:
             self._state["cancelledPending"] = remaining
         return dirty
 
-    def _reconcile_live_tasks_locked(self) -> None:
+    def _reconcile_live_tasks_locked(self, *, poll_cancelled: bool = True) -> None:
         prev_state = copy.deepcopy(self._state)
         newly_verified_ids: list[str] = []
         try:
             dirty = self._resolve_active_pending_tasks_locked()
-            if self._reconcile_cancelled_pending_locked():
+            if self._reconcile_cancelled_pending_locked(poll_unresolved=poll_cancelled):
+                dirty = True
+            if self._reconcile_pending_file_cleanup_locked():
                 dirty = True
             for task in self._state["tasks"]:
                 if task.get("serverConfirmedCompleted"):
@@ -1689,11 +1773,15 @@ class DownloadBackend:
         norm_save_path: str,
         resolved_gid: str = "",
     ) -> None:
+        self._reconcile_cancelled_pending_locked(poll_unresolved=False)
         cancelled_list = list(self._state.get("cancelledPending") or [])
-        if not any(str(c.get("pendingGid") or "") == pending_gid for c in cancelled_list):
-            while len(cancelled_list) >= 128:
-                evicted = cancelled_list.pop(0)
-                self._delete_task_snapshot_locked(str(evicted.get("id") or ""))
+        if len(cancelled_list) >= MAX_CANCELLED_PENDING_ENTRIES:
+            self._reconcile_cancelled_pending_locked(poll_unresolved=True)
+            cancelled_list = list(self._state.get("cancelledPending") or [])
+        if (
+            not any(str(c.get("pendingGid") or "") == pending_gid for c in cancelled_list)
+            and len(cancelled_list) < MAX_CANCELLED_PENDING_ENTRIES
+        ):
             entry: dict[str, Any] = {
                 "id": task_id,
                 "pendingGid": pending_gid,
@@ -1768,7 +1856,7 @@ class DownloadBackend:
         norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(save_path)
 
         with self._lock:
-            self._reconcile_live_tasks_locked()
+            self._reconcile_live_tasks_locked(poll_cancelled=False)
             candidate_btih = _extract_btih_hex(valid_uri)
             if candidate_btih is not None:
                 for existing in self._state["tasks"]:
@@ -1876,7 +1964,7 @@ class DownloadBackend:
                         self._state["pendingSubmissions"] = rem_subs
                     else:
                         self._state.pop("pendingSubmissions", None)
-                    if add_exc.code == "ENGINE_UNAVAILABLE":
+                    if not getattr(add_exc, "add_rejected", False) and add_exc.code != "ENGINE_UNCONFIGURED":
                         self._enqueue_cancelled_pending_locked(
                             task_id=task_id,
                             pending_gid=pre_pending_gid,
@@ -1980,8 +2068,16 @@ class DownloadBackend:
             self._persist_locked()
             return self._public_task_view(task)
 
-    def _cleanup_task_files_locked(self, task: dict[str, Any], pre_delete_manifest: dict[str, Any]) -> None:
-        _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
+    def _cleanup_task_files_locked(self, task: dict[str, Any], pre_delete_manifest: dict[str, Any]) -> bool:
+        if not self.sandbox.is_pool_ready():
+            return False
+        try:
+            _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
+            lst_save_dir = os.lstat(host_save_dir)
+        except Exception:
+            return False
+        if stat.S_ISLNK(lst_save_dir.st_mode) or not stat.S_ISDIR(lst_save_dir.st_mode):
+            return False
         save_root = host_save_dir.resolve()
         created_at_ns = int(task.get("createdAtNs") or 0)
         preexisting = task.get("preexistingTarget")
@@ -2092,6 +2188,7 @@ class DownloadBackend:
                 delete_plan.append((cand_v, True, False))
 
         touched_dirs: set[Path] = set()
+        had_unlink_error = False
         for candidate_file, wrote_hint, _is_sidecar in delete_plan:
             try:
                 cand_parent = candidate_file.parent.resolve(strict=False)
@@ -2145,7 +2242,11 @@ class DownloadBackend:
                     ):
                         continue
 
-                target_file.unlink(missing_ok=True)
+                try:
+                    target_file.unlink(missing_ok=True)
+                except OSError:
+                    had_unlink_error = True
+                    continue
                 if walk_dir != save_root:
                     touched_dirs.add(walk_dir)
             except (FileNotFoundError, ValueError, OSError):
@@ -2160,6 +2261,7 @@ class DownloadBackend:
                 except OSError:
                     break
                 cur = cur.parent
+        return not had_unlink_error
 
     def mutate_task(
         self,
@@ -2174,7 +2276,7 @@ class DownloadBackend:
         with self._lock:
             had_task_before = any(t["id"] == task_id for t in self._state["tasks"])
             dirty_active = self._resolve_active_pending_tasks_locked()
-            dirty_cancel = self._reconcile_cancelled_pending_locked()
+            dirty_cancel = self._reconcile_cancelled_pending_locked(poll_unresolved=False)
             if dirty_active or dirty_cancel:
                 self._persist_locked()
             task = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
@@ -2248,25 +2350,62 @@ class DownloadBackend:
                 return {"ok": True, "task": self._public_task_view(task)}
 
             # action == "delete"
-            if gid.startswith(PENDING_TAG_PREFIX):
+            dirty_fcl = self._reconcile_pending_file_cleanup_locked()
+            if dirty_fcl:
+                self._persist_locked()
+
+            other_active_tasks = [t for t in self._state["tasks"] if t["id"] != task_id]
+            if not gid.startswith(PENDING_TAG_PREFIX) and any(
+                str(t.get("engineGid") or "") == gid for t in other_active_tasks
+            ):
+                self._state["tasks"] = other_active_tasks
+                self._persist_locked()
+                self._delete_task_snapshot_locked(task_id)
+                return {"ok": True, "deletedTaskId": task_id}
+
+            has_other_unresolved_pending = any(
+                str(t.get("engineGid") or "").startswith(PENDING_TAG_PREFIX) for t in other_active_tasks
+            )
+            if gid.startswith(PENDING_TAG_PREFIX) or has_other_unresolved_pending:
                 cancelled_list = list(self._state.get("cancelledPending") or [])
-                while len(cancelled_list) >= 128:
-                    evicted = cancelled_list.pop(0)
-                    self._delete_task_snapshot_locked(str(evicted.get("id") or ""))
-                cancelled_list.append(
-                    {
-                        "id": task_id,
-                        "pendingGid": gid,
-                        "savePath": task["savePath"],
-                        "name": task["name"],
-                        "createdAtNs": int(task.get("createdAtNs") or 0),
-                        "preexistingTarget": task.get("preexistingTarget"),
-                        "deleteWithFiles": bool(delete_with_files),
-                        "cancelledAt": int(self.wall_clock()),
-                    }
-                )
+                if len(cancelled_list) >= MAX_CANCELLED_PENDING_ENTRIES:
+                    self._reconcile_cancelled_pending_locked(poll_unresolved=True)
+                    cancelled_list = list(self._state.get("cancelledPending") or [])
+                if len(cancelled_list) >= MAX_CANCELLED_PENDING_ENTRIES:
+                    raise SecurityBoundaryError(
+                        "CANCEL_QUEUE_FULL",
+                        "待确认撤销的种子任务队列已满，请稍后重试",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                cancel_entry: dict[str, Any] = {
+                    "id": task_id,
+                    "pendingGid": gid if gid.startswith(PENDING_TAG_PREFIX) else f"{PENDING_TAG_PREFIX}resolved-{task_id}",
+                    "savePath": task["savePath"],
+                    "name": task["name"],
+                    "createdAtNs": int(task.get("createdAtNs") or 0),
+                    "preexistingTarget": task.get("preexistingTarget"),
+                    "serverConfirmedCompleted": bool(task.get("serverConfirmedCompleted")),
+                    "percent": int(task.get("percent") or 0),
+                    "deleteWithFiles": bool(delete_with_files),
+                    "cancelledAt": int(self.wall_clock()),
+                }
+                if not gid.startswith(PENDING_TAG_PREFIX):
+                    cancel_entry["resolvedGid"] = gid
+                    if delete_with_files and not task.get("serverConfirmedCompleted"):
+                        try:
+                            queried_p = self.driver.query_task_completion(gid)
+                            if isinstance(queried_p, dict):
+                                cancel_entry["preDeleteManifest"] = {
+                                    "engineCompleted": bool(queried_p.get("engineCompleted")),
+                                    "downloadedBytes": int(queried_p.get("downloadedBytes") or 0),
+                                    "progress": float(queried_p.get("progress") or 0.0),
+                                    "files": list(queried_p.get("files") or [])[:256],
+                                }
+                        except Exception:
+                            pass
+                cancelled_list.append(cancel_entry)
                 self._state["cancelledPending"] = cancelled_list
-                self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                self._state["tasks"] = other_active_tasks
                 self._persist_locked()
                 self._wake_reconciler.set()
                 if not delete_with_files:
@@ -2283,13 +2422,19 @@ class DownloadBackend:
                     pre_delete_manifest = {}
 
             self.driver.apply_action(gid, "delete")
+            cleaned_files = True
             if delete_with_files:
-                self._cleanup_task_files_locked(task, pre_delete_manifest)
+                cleaned_files = self._cleanup_task_files_locked(task, pre_delete_manifest)
+                if not cleaned_files:
+                    self._enqueue_pending_file_cleanup_locked(task, pre_delete_manifest)
 
-            self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+            self._state["tasks"] = other_active_tasks
+            self._reconcile_cancelled_pending_locked(poll_unresolved=False)
             self._persist_locked()
-            self._delete_task_snapshot_locked(task_id)
-            return {"ok": True, "deletedTaskId": task_id}
+            if cleaned_files:
+                self._delete_task_snapshot_locked(task_id)
+                return {"ok": True, "deletedTaskId": task_id}
+            return {"ok": True, "deletedTaskId": task_id, "deferredFileCleanup": True}
 
 
 class DownloadHTTPServer(ZeroTrustPluginHTTPServer):

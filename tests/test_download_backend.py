@@ -2074,6 +2074,214 @@ class DownloadBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_resolved_delete_defers_for_pending_sibling_post_add_503_and_offline_pool_file_cleanup(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+        from hub.services.download_service import QbittorrentWebApiDriver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            save_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            save_dir.mkdir(parents=True)
+
+            added_tags: list[str] = []
+            deleted_hashes: list[str] = []
+            tag_to_hash: dict[str, str] = {}
+            info_503_flag = [False]
+
+            class MockQbHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    if parsed.path == "/api/v2/torrents/info":
+                        if info_503_flag[0]:
+                            self.send_response(503)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        q_tag = (qs.get("tag") or [""])[0]
+                        if q_tag and q_tag in tag_to_hash:
+                            payload = json.dumps([{"hash": tag_to_hash[q_tag], "tags": q_tag}]).encode("utf-8")
+                        elif "hashes" in qs:
+                            h = qs["hashes"][0]
+                            payload = json.dumps(
+                                [{"hash": h, "progress": 0.4, "amount_left": 60, "size": 100, "state": "downloading"}]
+                            ).encode("utf-8")
+                        else:
+                            payload = b"[]"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    if parsed.path == "/api/v2/torrents/files":
+                        payload = b"[]"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                    form = parse_qs(raw)
+                    if self.path == "/api/v2/torrents/add":
+                        added_tags.append((form.get("tags") or [""])[0])
+                        self.send_response(200)
+                        self.send_header("Content-Length", "3")
+                        self.end_headers()
+                        self.wfile.write(b"Ok.")
+                        return
+                    if self.path == "/api/v2/torrents/delete":
+                        deleted_hashes.append((form.get("hashes") or [""])[0])
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), MockQbHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                qb_drv = QbittorrentWebApiDriver(
+                    api_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                    poll_attempts=1,
+                    poll_interval_sec=0.0,
+                )
+                state_dir = root / "qb-r6-state"
+                b1 = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=qb_drv,
+                )
+
+                # 1. P1 #5: Queue A and B; let A's tag resolve BEFORE deleting A while B is still pending ->
+                # deleting A MUST NOT immediately delete the engine hash; when B resolves to the same hash, 0 deletes!
+                t_a = b1.create_task(
+                    source_uri="https://93.184.216.34/normal-del-a.torrent",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                t_b = b1.create_task(
+                    source_uri="https://93.184.216.34/normal-del-b.torrent",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                tag_a, tag_b = added_tags[0], added_tags[1]
+                shared_hash = "1122" * 10
+                tag_to_hash[tag_a] = shared_hash  # A resolves before `mutate_task(A, "delete")`!
+                b1.mutate_task(task_id=t_a["id"], action="delete")
+                self.assertEqual(deleted_hashes, [])
+
+                tag_to_hash[tag_b] = shared_hash  # Now B resolves to `shared_hash`
+                st_b = b1.get_status()
+                self.assertEqual([t["id"] for t in st_b["tasks"]], [t_b["id"]])
+                self.assertEqual(deleted_hashes, [])
+                b1.mutate_task(task_id=t_b["id"], action="delete")
+                self.assertEqual(deleted_hashes, [shared_hash])
+                deleted_hashes.clear()
+
+                # 2. P2 #6 ①: `/api/v2/torrents/add` returns `Ok.`, then `/api/v2/torrents/info` returns HTTP 503
+                # (`ENGINE_RPC_ERROR`) -> after recovery and restart: 1 add, 0 active tasks, 1 engine delete!
+                adds_before_503 = len(added_tags)
+                info_503_flag[0] = True
+                with self.assertRaises(SecurityBoundaryError) as ctx_503:
+                    b1.create_task(
+                        source_uri="https://93.184.216.34/add-ok-info-503.torrent",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
+                    )
+                self.assertEqual(ctx_503.exception.code, "ENGINE_RPC_ERROR")
+                self.assertEqual(len(added_tags), adds_before_503 + 1)
+                tag_503 = added_tags[-1]
+                hash_503 = "5030" * 10
+                info_503_flag[0] = False
+                tag_to_hash[tag_503] = hash_503
+
+                b_restarted = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=qb_drv,
+                )
+                self.assertEqual(b_restarted.get_status()["tasks"], [])
+                self.assertEqual(deleted_hashes, [hash_503])
+                deleted_hashes.clear()
+
+                # 3. P2 #6 ②: Cancel 129 unresolved tasks in a row; earliest tag must NOT be evicted and must trigger delete!
+                cancelled_tags: list[str] = []
+                for idx in range(129):
+                    t_c = b_restarted.create_task(
+                        source_uri=f"https://93.184.216.34/batch-{idx}.torrent",
+                        save_path="/nas/pool0/u10001/data/MediaLibrary",
+                    )
+                    cancelled_tags.append(added_tags[-1])
+                    b_restarted.mutate_task(task_id=t_c["id"], action="delete")
+                self.assertEqual(len(b_restarted._state["cancelledPending"]), 129)
+                earliest_hash = "0001" * 10
+                tag_to_hash[cancelled_tags[0]] = earliest_hash
+                b_restarted.get_status()
+                self.assertEqual(deleted_hashes, [earliest_hash])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 4. P2 #7: Move away simulated data pool before `delete_with_files=True`;
+            # restore data pool and restart -> queue is empty AND payload + sidecar files are deleted!
+            offline_state_dir = root / "mx-offline-del-state"
+            mx_stub = StubDownloadDriver()
+            mx_b1 = DownloadBackend(
+                provider_id="motrix",
+                state_dir=offline_state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=mx_stub,
+            )
+            t_off = mx_b1.create_task(
+                source_uri="https://93.184.216.34/offline-movie.mkv",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            gid_off = mx_b1._state["tasks"][0]["engineGid"]
+            payload_file = save_dir / "offline-movie.mkv"
+            sidecar_file = save_dir / "offline-movie.mkv.aria2"
+            payload_file.write_bytes(b"incomplete-payload-bytes")
+            sidecar_file.write_bytes(b"aria2-control-data")
+            mx_stub.completion_by_gid[gid_off] = {
+                "engineCompleted": False,
+                "totalBytes": 1000,
+                "downloadedBytes": 24,
+                "files": [{"path": str(payload_file), "size": 1000, "completedBytes": 24}],
+            }
+
+            moved_pool = root / "nas_pool0_offline"
+            pool_mount.rename(moved_pool)
+            del_res = mx_b1.mutate_task(task_id=t_off["id"], action="delete", delete_with_files=True)
+            self.assertTrue(del_res["ok"])
+            self.assertTrue(del_res.get("deferredFileCleanup"))
+
+            # Restore simulated data pool and restart backend
+            moved_pool.rename(pool_mount)
+            mx_b2 = DownloadBackend(
+                provider_id="motrix",
+                state_dir=offline_state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=mx_stub,
+            )
+            self.assertEqual(mx_b2.get_status()["tasks"], [])
+            self.assertFalse(payload_file.exists())
+            self.assertFalse(sidecar_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
