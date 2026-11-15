@@ -67,6 +67,8 @@ SCHEDULE_INTERVAL_SECONDS: dict[str, int] = {
     "24h": 86400,
 }
 TRANSFER_CHUNK_BYTES = 65536
+PROGRESS_PERSIST_INTERVAL_BYTES = 4 * 1024 * 1024
+PROGRESS_PERSIST_INTERVAL_SEC = 2.0
 MAX_UPLOAD_STATE_JSON_BYTES = 16 * 1024 * 1024
 MAX_BACKEND_STATE_JSON_BYTES = 16 * 1024 * 1024
 TRANSFER_LEDGER_SHARD_COUNT = 16
@@ -4231,6 +4233,7 @@ class CloudSyncBackend:
         percent: int,
         offset_bytes: int,
         remote_confirmed: bool = False,
+        persist: bool = True,
     ) -> bool:
         """Update in-flight transfer progress ONLY if `worker_epoch` matches current active sessionEpoch."""
         with self._lock:
@@ -4279,7 +4282,8 @@ class CloudSyncBackend:
                 task["serverConfirmedCompleted"] = False
                 task["status"] = "transferring"
                 task["lastRunText"] = f"同步传输中 · {clamped}%"
-            self._persist_locked()
+            if persist:
+                self._persist_locked()
             return True
 
     def _prepare_task_enqueue_locked(
@@ -4839,7 +4843,12 @@ class CloudSyncBackend:
                 _record_partial_locked(part_path)
             return part_path
 
+        last_persisted_offset = max(0, int(resume_offset))
+        last_persisted_mono = time.monotonic()
+        dirty_progress = False
+
         def _on_progress(pct: int, offset_b: int, confirmed: bool) -> bool:
+            nonlocal last_persisted_offset, last_persisted_mono, dirty_progress
             if self._stop_event.is_set():
                 return False
             with self._lock:
@@ -4847,22 +4856,67 @@ class CloudSyncBackend:
                     return False
                 cur_acct = self._state["accounts"][account_id]
                 cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
+                clamped_pct = max(0, min(100, int(pct)))
+                cur_offset = max(0, int(offset_b))
+                now_mono = time.monotonic()
+                if clamped_pct >= 100 and confirmed:
+                    updated = self.update_worker_progress(
+                        worker_epoch=worker_epoch,
+                        account_id=account_id,
+                        task_id=task_id,
+                        percent=clamped_pct,
+                        offset_bytes=cur_offset,
+                        remote_confirmed=True,
+                        persist=False,
+                    )
+                    if updated:
+                        (cur_acct.get("checkpoints") or {}).pop(task_id, None)
+                        sched = str(cur_task.get("schedule") or "manual")
+                        if sched in SCHEDULE_INTERVAL_SECONDS:
+                            cur_task["nextRunAt"] = int(self.wall_clock()) + SCHEDULE_INTERVAL_SECONDS[sched]
+                        if self._state.get("exceptionType") == "network_unreachable":
+                            self._state["exceptionType"] = None
+                        self._persist_locked()
+                        last_persisted_offset = cur_offset
+                        last_persisted_mono = now_mono
+                        dirty_progress = False
+                    return updated
+                if clamped_pct >= 100:
+                    updated = self.update_worker_progress(
+                        worker_epoch=worker_epoch,
+                        account_id=account_id,
+                        task_id=task_id,
+                        percent=clamped_pct,
+                        offset_bytes=cur_offset,
+                        remote_confirmed=False,
+                        persist=True,
+                    )
+                    if updated:
+                        last_persisted_offset = cur_offset
+                        last_persisted_mono = now_mono
+                        dirty_progress = False
+                    return updated
+                should_persist = (
+                    cur_offset < last_persisted_offset
+                    or (cur_offset - last_persisted_offset) >= PROGRESS_PERSIST_INTERVAL_BYTES
+                    or (now_mono - last_persisted_mono) >= PROGRESS_PERSIST_INTERVAL_SEC
+                )
                 updated = self.update_worker_progress(
                     worker_epoch=worker_epoch,
                     account_id=account_id,
                     task_id=task_id,
-                    percent=pct,
-                    offset_bytes=offset_b,
-                    remote_confirmed=confirmed,
+                    percent=clamped_pct,
+                    offset_bytes=cur_offset,
+                    remote_confirmed=False,
+                    persist=should_persist,
                 )
-                if updated and confirmed:
-                    (cur_acct.get("checkpoints") or {}).pop(task_id, None)
-                    sched = str(cur_task.get("schedule") or "manual")
-                    if sched in SCHEDULE_INTERVAL_SECONDS:
-                        cur_task["nextRunAt"] = int(self.wall_clock()) + SCHEDULE_INTERVAL_SECONDS[sched]
-                    if self._state.get("exceptionType") == "network_unreachable":
-                        self._state["exceptionType"] = None
-                    self._persist_locked()
+                if updated:
+                    if should_persist:
+                        last_persisted_offset = cur_offset
+                        last_persisted_mono = now_mono
+                        dirty_progress = False
+                    elif cur_offset != last_persisted_offset:
+                        dirty_progress = True
                 return updated
 
         def _make_upload_state_file(session_key: str) -> Path:
@@ -4970,8 +5024,29 @@ class CloudSyncBackend:
                         max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
                     )
                     self._persist_locked()
+                    dirty_progress = False
                 except OSError:
                     pass
+        finally:
+            if dirty_progress and self._stop_event.is_set():
+                with self._lock:
+                    cur_acct = self._state["accounts"].get(account_id)
+                    if (
+                        isinstance(cur_acct, dict)
+                        and worker_epoch == int(self._state["sessionEpoch"])
+                        and self._state.get("activeAccountId") == account_id
+                        and not cur_acct.get("schedulerFrozen")
+                    ):
+                        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+                        if (
+                            isinstance(cur_task, dict)
+                            and int(cur_task.get("runSeq", 0)) == run_seq
+                            and cur_task.get("status") == "transferring"
+                        ):
+                            try:
+                                self._persist_locked()
+                            except (OSError, SecurityBoundaryError):
+                                pass
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():

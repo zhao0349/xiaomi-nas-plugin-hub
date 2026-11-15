@@ -5554,6 +5554,313 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_download_progress_persists_coalesced_and_flushes_on_pause_and_close(self) -> None:
+        from unittest import mock
+        from hub.services.cloudsync_service import CloudSyncBackend, RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "BigDownloads").mkdir(parents=True)
+            state_dir = root / "cs-coalesce-state"
+
+            payload_4m = (b"CLOUD-SYNC-4MIB-BLOCK-" * ((4 * 1024 * 1024) // 22 + 1))[: 4 * 1024 * 1024]
+            sha1_4m = hashlib.sha1(payload_4m).hexdigest().upper()
+            payload_2m = (b"CLOUD-SYNC-2MIB-PAUSE-" * ((2 * 1024 * 1024) // 22 + 1))[: 2 * 1024 * 1024]
+            sha1_2m = hashlib.sha1(payload_2m).hexdigest().upper()
+
+            active_file = {"name": "big4m.bin", "payload": payload_4m, "sha1": sha1_4m}
+            gate_mode = ["fast"]  # "fast" | "pause_mid" | "close_mid"
+            mid_reached = threading.Event()
+            release_stream = threading.Event()
+            sent_ranges: list[str] = []
+            bytes_sent_in_mid = [0]
+            srv_holder = [""]
+
+            class Mock115CdnHandler(BaseHTTPRequestHandler):
+                def log_message(self, _fmt: str, *args: Any) -> None:
+                    return
+
+                def _json(self, code: int, body: dict[str, Any]) -> None:
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/open/ufile/files":
+                        cur = active_file
+                        self._json(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "count": 1,
+                                "data": [
+                                    {
+                                        "fid": "fid-big-1",
+                                        "fc": "1",
+                                        "fn": cur["name"],
+                                        "fs": len(cur["payload"]),
+                                        "pc": "pc-big-1",
+                                        "sha1": cur["sha1"],
+                                        "fta": "1",
+                                    }
+                                ],
+                            },
+                        )
+                        return
+                    if parsed.path == "/cdn/big":
+                        data = active_file["payload"]
+                        rng = self.headers.get("Range", "")
+                        sent_ranges.append(rng)
+                        start = 0
+                        status_code = 200
+                        if rng.startswith("bytes="):
+                            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                            status_code = 206
+                        slice_data = data[start:]
+                        self.send_response(status_code)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(slice_data)))
+                        self.end_headers()
+                        if gate_mode[0] == "fast":
+                            self.wfile.write(slice_data)
+                            return
+                        chunk_size = 65536
+                        sent = 0
+                        while sent < len(slice_data):
+                            part = slice_data[sent : sent + chunk_size]
+                            try:
+                                self.wfile.write(part)
+                                self.wfile.flush()
+                            except OSError:
+                                break
+                            sent += len(part)
+                            bytes_sent_in_mid[0] = start + sent
+                            if sent >= 512 * 1024:
+                                mid_reached.set()
+                                release_stream.wait(timeout=3.0)
+                                time.sleep(0.02)
+                        return
+                    self._json(404, {"state": False, "code": 404})
+
+                def do_POST(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    _ = self.rfile.read(ln)
+                    if parsed.path == "/open/folder/get_info":
+                        self._json(200, {"state": True, "code": 0, "data": {"file_id": "cid-big", "file_category": "0"}})
+                        return
+                    if parsed.path == "/open/ufile/downurl":
+                        cur = active_file
+                        self._json(
+                            200,
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {
+                                    "fid-big-1": {
+                                        "file_name": cur["name"],
+                                        "file_size": len(cur["payload"]),
+                                        "pick_code": "pc-big-1",
+                                        "sha1": cur["sha1"],
+                                        "url": {"url": f"{srv_holder[0]}/cdn/big"},
+                                    }
+                                },
+                            },
+                        )
+                        return
+                    self._json(404, {"state": False, "code": 404})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Mock115CdnHandler)
+            srv_holder[0] = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+            gw = RealHttpCloudProviderGateway(
+                timeout_sec=3.0,
+                api_base_overrides={"115sync": srv_holder[0]},
+            )
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                with mock.patch.object(
+                    gw,
+                    "verify_and_start_device_auth",
+                    return_value={"qrCodeToken": "qr-big", "qrUrl": "https://115.example/qr", "expiresInSec": 180},
+                ):
+                    backend.verify_and_save_app_id("115-open-884210")
+                with mock.patch.object(
+                    gw,
+                    "poll_device_auth",
+                    return_value={
+                        "status": "authorized",
+                        "accountId": "115-big-acct",
+                        "accountName": "大文件节流测试账号",
+                        "accessToken": "tok-big-1",
+                    },
+                ):
+                    backend.poll_qr_session()
+
+                # 1. 4 MiB download (64 x 64 KiB chunks): state persist count stays tiny (coalesced), never 64+ times!
+                t4m = backend.create_task(
+                    name="4MiB合并写盘测试",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/BigDownloads",
+                    cloud_path="/CloudBig",
+                    schedule="manual",
+                )
+                persist_calls = [0]
+                progress_calls = [0]
+                progress_persist_calls = [0]
+                orig_persist = backend._persist_locked
+                orig_update_prog = backend.update_worker_progress
+
+                def counting_persist() -> None:
+                    persist_calls[0] += 1
+                    orig_persist()
+
+                def counting_progress(**kwargs: Any) -> bool:
+                    progress_calls[0] += 1
+                    if kwargs.get("persist", True):
+                        progress_persist_calls[0] += 1
+                    return orig_update_prog(**kwargs)
+
+                with mock.patch.object(backend, "_persist_locked", side_effect=counting_persist):
+                    with mock.patch.object(
+                        backend, "update_worker_progress", side_effect=counting_progress
+                    ):
+                        backend.mutate_task(task_id=t4m["id"], action="run_now")
+                        deadline = time.monotonic() + 8.0
+                        while time.monotonic() < deadline:
+                            cur = next(t for t in backend.get_status()["tasks"] if t["id"] == t4m["id"])
+                            if cur["serverConfirmedCompleted"]:
+                                break
+                            time.sleep(0.02)
+                        self.assertTrue(cur["serverConfirmedCompleted"])
+
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "BigDownloads" / "big4m.bin").read_bytes(),
+                    payload_4m,
+                )
+                # Chunk-level cancellation/progress checks still run per <= 64 KiB chunk (64+ updates),
+                # while disk persistence is coalesced to <= 4 progress saves / <= 12 total state saves (down from 68+)!
+                self.assertGreaterEqual(progress_calls[0], 64)
+                self.assertLessEqual(progress_persist_calls[0], 4)
+                self.assertLessEqual(persist_calls[0], 12)
+
+                # 2. Mid-transfer pause (< 4 MiB threshold) cancels within ~1 chunk and immediately persists checkpoint!
+                active_file = {"name": "big2m_pause.bin", "payload": payload_2m, "sha1": sha1_2m}
+                gate_mode[0] = "pause_mid"
+                mid_reached.clear()
+                release_stream.clear()
+                sent_ranges.clear()
+                t2m_pause = backend.create_task(
+                    name="2MiB中途暂停落盘",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/BigDownloads",
+                    cloud_path="/CloudPause",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=t2m_pause["id"], action="run_now")
+                self.assertTrue(mid_reached.wait(timeout=4.0))
+                deadline_mid = time.monotonic() + 3.0
+                while time.monotonic() < deadline_mid:
+                    cur_mid = next(t for t in backend.get_status()["tasks"] if t["id"] == t2m_pause["id"])
+                    if cur_mid["checkpointOffsetBytes"] >= 512 * 1024:
+                        break
+                    time.sleep(0.01)
+                backend.mutate_task(task_id=t2m_pause["id"], action="pause")
+                release_stream.set()
+
+                paused_view = next(t for t in backend.get_status()["tasks"] if t["id"] == t2m_pause["id"])
+                self.assertEqual(paused_view["status"], "paused")
+                self.assertGreaterEqual(paused_view["checkpointOffsetBytes"], 512 * 1024)
+                self.assertLess(paused_view["checkpointOffsetBytes"], len(payload_2m))
+
+                saved_state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+                saved_t = next(
+                    t for t in saved_state["accounts"]["115-big-acct"]["tasks"] if t["id"] == t2m_pause["id"]
+                )
+                self.assertEqual(saved_t["checkpointOffsetBytes"], paused_view["checkpointOffsetBytes"])
+
+                # Resume continues with Range header and completes cleanly!
+                gate_mode[0] = "fast"
+                backend.mutate_task(task_id=t2m_pause["id"], action="resume")
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    cur2 = next(t for t in backend.get_status()["tasks"] if t["id"] == t2m_pause["id"])
+                    if cur2["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(cur2["serverConfirmedCompleted"])
+                resumed_starts = [
+                    int(r.split("=", 1)[1].split("-", 1)[0])
+                    for r in sent_ranges
+                    if r.startswith("bytes=")
+                ]
+                self.assertTrue(
+                    any(paused_view["checkpointOffsetBytes"] <= s < len(payload_2m) for s in resumed_starts),
+                    f"Expected Range resume in [{paused_view['checkpointOffsetBytes']}, {len(payload_2m)}), got {sent_ranges}",
+                )
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "BigDownloads" / "big2m_pause.bin").read_bytes(),
+                    payload_2m,
+                )
+
+                # 3. Mid-transfer close() (< 4 MiB threshold) flushes dirty progress to disk before shutdown!
+                active_file = {"name": "big2m_close.bin", "payload": payload_2m, "sha1": sha1_2m}
+                gate_mode[0] = "close_mid"
+                mid_reached.clear()
+                release_stream.clear()
+                t2m_close = backend.create_task(
+                    name="2MiB优雅停机落盘",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/BigDownloads",
+                    cloud_path="/CloudClose",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=t2m_close["id"], action="run_now")
+                self.assertTrue(mid_reached.wait(timeout=4.0))
+                deadline_close = time.monotonic() + 3.0
+                while time.monotonic() < deadline_close:
+                    cur_close = next(t for t in backend.get_status()["tasks"] if t["id"] == t2m_close["id"])
+                    if cur_close["checkpointOffsetBytes"] >= 512 * 1024:
+                        break
+                    time.sleep(0.01)
+                release_stream.set()
+                backend.close()
+
+                backend_restarted = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=False,
+                )
+                try:
+                    re_t = next(t for t in backend_restarted.get_status()["tasks"] if t["id"] == t2m_close["id"])
+                    self.assertEqual(re_t["status"], "paused")
+                    self.assertGreaterEqual(re_t["checkpointOffsetBytes"], 512 * 1024)
+                finally:
+                    backend_restarted.close()
+            finally:
+                release_stream.set()
+                backend.close()
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
