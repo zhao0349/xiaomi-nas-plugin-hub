@@ -934,14 +934,34 @@ def audit_and_rewrite_compose_yaml(
     return json.dumps(sanitized_doc, ensure_ascii=False, indent=2) + "\n"
 
 
+_DOCKER_TS_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[T ](?P<time>\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<frac>\d+))?"
+    r"(?:\s*(?P<tz>[Zz]|[+-]\d{2}:?\d{2}))?"
+    r"(?:\s+[A-Za-z0-9_/+.:=-]+)*$"
+)
+
+
 def _parse_iso_timestamp_ms(raw_ts: str) -> int:
     cleaned = (raw_ts or "").strip()
     if not cleaned:
         return 0
     try:
-        # Handle Docker timestamps like "2026-11-02 10:20:30 +0800 CST" or ISO-8601
-        iso_part = cleaned.split(" ")[0] + "T" + cleaned.split(" ")[1] if " " in cleaned else cleaned
-        iso_part = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", iso_part.rstrip("Z"))
+        # Handle Docker timestamps like "2026-11-02 10:20:30 +0800 CST" and ISO-8601
+        m = _DOCKER_TS_RE.fullmatch(cleaned)
+        if m is not None:
+            frac = m.group("frac")
+            micro_part = f".{frac[:6].ljust(6, '0')}" if frac else ""
+            tz = m.group("tz") or ""
+            if tz.upper() == "Z":
+                tz_part = "+00:00"
+            elif tz and ":" not in tz:
+                tz_part = f"{tz[:3]}:{tz[3:]}"
+            else:
+                tz_part = tz
+            iso_part = f"{m.group('date')}T{m.group('time')}{micro_part}{tz_part}"
+        else:
+            iso_part = cleaned
         dt = datetime.datetime.fromisoformat(iso_part)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=datetime.timezone.utc)

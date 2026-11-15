@@ -1488,6 +1488,70 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 ["brand-new-stack", "media-stack"],
             )
 
+    def test_docker_image_timestamp_parsing_preserves_timezone_offsets_and_sorts_accurately(self) -> None:
+        from hub.services.dockerctl_service import _parse_iso_timestamp_ms
+
+        ts_cst = _parse_iso_timestamp_ms("2026-11-02 10:20:30 +0800 CST")
+        ts_utc = _parse_iso_timestamp_ms("2026-11-02 02:20:30 +0000 UTC")
+        ts_iso_z = _parse_iso_timestamp_ms("2026-11-02T02:20:30Z")
+        ts_iso_off = _parse_iso_timestamp_ms("2026-11-02T10:20:30+08:00")
+        ts_est = _parse_iso_timestamp_ms("2026-11-01 21:20:30 -0500 EST")
+        self.assertGreater(ts_cst, 0)
+        self.assertEqual(ts_cst, ts_utc)
+        self.assertEqual(ts_cst, ts_iso_z)
+        self.assertEqual(ts_cst, ts_iso_off)
+        self.assertEqual(ts_cst, ts_est)
+        self.assertEqual(_parse_iso_timestamp_ms("2026-11-02 10:20:30.5 +0800 CST"), ts_utc + 500)
+        self.assertEqual(_parse_iso_timestamp_ms("2026-11-02T02:20:30.123456789Z"), ts_utc + 123)
+        self.assertEqual(_parse_iso_timestamp_ms("not-a-timestamp"), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            def fake_docker(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if len(argv) >= 2 and argv[1] == "ps":
+                    return 0, "", ""
+                if len(argv) >= 2 and argv[1] == "images":
+                    lines = [
+                        json.dumps(
+                            {
+                                "ID": "sha256:aaaa111122223333",
+                                "Repository": "app/cst-earlier",
+                                "Tag": "1.0",
+                                "Size": "12MB",
+                                "CreatedAt": "2026-11-02 10:20:30 +0800 CST",
+                                "CreatedSince": "40 minutes ago",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ID": "sha256:bbbb111122223333",
+                                "Repository": "app/utc-later",
+                                "Tag": "1.0",
+                                "Size": "15MB",
+                                "CreatedAt": "2026-11-02 03:00:00 +0000 UTC",
+                                "CreatedSince": "10 minutes ago",
+                            }
+                        ),
+                    ]
+                    return 0, "\n".join(lines) + "\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-tz-state",
+                compose_dir=root / "dk-tz-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=fake_docker,
+            )
+            imgs_pulled = dk.list_images(sort_order="pulled_desc")
+            self.assertEqual([i["repository"] for i in imgs_pulled], ["app/utc-later", "app/cst-earlier"])
+            self.assertEqual(imgs_pulled[1]["pulledAtLabel"], "2026-11-02 02:20 UTC")
+            imgs_created = dk.list_images(sort_order="created_desc")
+            self.assertEqual([i["repository"] for i in imgs_created], ["app/utc-later", "app/cst-earlier"])
+
 
 if __name__ == "__main__":
     unittest.main()
