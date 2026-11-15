@@ -1403,6 +1403,91 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_compose_deploy_failure_restores_prior_definition_and_hides_uncommitted_new_stack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            compose_dir = root / "dk-rollback-compose"
+
+            mode = ["ok"]
+            entered_new = threading.Event()
+            release_new = threading.Event()
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if len(argv) >= 5 and argv[1] == "compose":
+                    if mode[0] == "fail_rc":
+                        return 1, "", "Bind for 0.0.0.0:8080 failed: port is already allocated"
+                    if mode[0] == "raise":
+                        raise RuntimeError("docker cli exploded")
+                    if mode[0] == "gate_then_fail":
+                        entered_new.set()
+                        release_new.wait(timeout=4.0)
+                        return 1, "", "compose startup error"
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-rollback-state",
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+            )
+
+            yaml_v1 = "name: media-stack\nservices:\n  app:\n    image: alpine:3.20\n"
+            yaml_v2 = "name: media-stack\nservices:\n  app:\n    image: alpine:3.21\n"
+            dk.deploy_compose_stack(stack_name="media-stack", yaml_text=yaml_v1)
+            compose_v1_path = compose_dir / "media-stack" / "compose.yaml"
+            v1_bytes = compose_v1_path.read_bytes()
+            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media-stack"])
+
+            # 1. Existing stack update failure (`rc != 0`) restores v1 bytes verbatim
+            mode[0] = "fail_rc"
+            with self.assertRaises(SecurityBoundaryError) as ctx_fail:
+                dk.deploy_compose_stack(stack_name="media-stack", yaml_text=yaml_v2)
+            self.assertEqual(ctx_fail.exception.code, "PORT_CONFLICT")
+            self.assertEqual(compose_v1_path.read_bytes(), v1_bytes)
+            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media-stack"])
+
+            # 2. Existing stack update failure via exception also restores v1 bytes verbatim
+            mode[0] = "raise"
+            with self.assertRaises(RuntimeError):
+                dk.deploy_compose_stack(stack_name="media-stack", yaml_text=yaml_v2)
+            self.assertEqual(compose_v1_path.read_bytes(), v1_bytes)
+
+            # 3. First-time deploy of `brand-new-stack` stays hidden while in-flight and cleans up on failure
+            mode[0] = "gate_then_fail"
+            new_yaml = "name: brand-new-stack\nservices:\n  web:\n    image: nginx:1.27\n"
+            deploy_err: list[Exception] = []
+
+            def run_new() -> None:
+                try:
+                    dk.deploy_compose_stack(stack_name="brand-new-stack", yaml_text=new_yaml)
+                except Exception as exc:
+                    deploy_err.append(exc)
+
+            th = threading.Thread(target=run_new)
+            th.start()
+            try:
+                self.assertTrue(entered_new.wait(timeout=3.0))
+                self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media-stack"])
+            finally:
+                release_new.set()
+                th.join(timeout=4.0)
+
+            self.assertEqual(len(deploy_err), 1)
+            self.assertFalse((compose_dir / "brand-new-stack").exists())
+            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media-stack"])
+
+            # 4. Subsequent clean deploy commits `brand-new-stack` and removes `.uncommitted`
+            mode[0] = "ok"
+            dk.deploy_compose_stack(stack_name="brand-new-stack", yaml_text=new_yaml)
+            self.assertFalse((compose_dir / "brand-new-stack" / ".uncommitted").exists())
+            self.assertEqual(
+                [s["name"] for s in dk.list_compose_stacks()],
+                ["brand-new-stack", "media-stack"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

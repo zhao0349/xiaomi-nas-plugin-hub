@@ -1163,7 +1163,13 @@ class DockerCtlBackend:
         for child in sorted(self.compose_dir.iterdir(), key=lambda p: p.name):
             if child.is_dir() and not child.is_symlink():
                 yml = child / "compose.yaml"
-                if yml.is_file() and not yml.is_symlink():
+                uncommitted = child / ".uncommitted"
+                if (
+                    yml.is_file()
+                    and not yml.is_symlink()
+                    and not uncommitted.exists()
+                    and not uncommitted.is_symlink()
+                ):
                     stacks.append({"name": child.name, "updatedAt": int(yml.stat().st_mtime)})
         return stacks
 
@@ -1351,16 +1357,53 @@ class DockerCtlBackend:
         with self._get_stack_lock(cleaned_stack):
             safe_yaml = audit_and_rewrite_compose_yaml(yaml_text, self.sandbox, stack_name=cleaned_stack)
             self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
-            stack_dir = ensure_private_dir(self.compose_dir / cleaned_stack, mode=0o700)
+            stack_path = self.compose_dir / cleaned_stack
+            stack_existed_before = stack_path.exists() or stack_path.is_symlink()
+            stack_dir = ensure_private_dir(stack_path, mode=0o700)
             compose_file = stack_dir / "compose.yaml"
-            atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
-
-            rc, _, err = self.cmd_runner(
-                [self.docker_bin, "compose", "-f", str(compose_file), "-p", cleaned_stack, "up", "-d"],
-                180.0,
+            uncommitted_marker = stack_dir / ".uncommitted"
+            if uncommitted_marker.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+            is_committed_prior = (
+                compose_file.is_file()
+                and not compose_file.is_symlink()
+                and not uncommitted_marker.exists()
             )
-            if rc != 0:
-                raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+            prev_compose_bytes: bytes | None = None
+            if is_committed_prior:
+                prev_compose_bytes = read_regular_file_bytes(compose_file, max_bytes=4 * 1024 * 1024)
+            elif not uncommitted_marker.exists():
+                atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
+
+            def _rollback_compose() -> None:
+                if prev_compose_bytes is not None:
+                    atomic_write_private_bytes(compose_file, prev_compose_bytes, mode=0o600)
+                else:
+                    compose_file.unlink(missing_ok=True)
+                    if not uncommitted_marker.is_symlink():
+                        uncommitted_marker.unlink(missing_ok=True)
+                    if not stack_existed_before:
+                        try:
+                            stack_dir.rmdir()
+                        except OSError:
+                            pass
+
+            try:
+                atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
+                rc, _, err = self.cmd_runner(
+                    [self.docker_bin, "compose", "-f", str(compose_file), "-p", cleaned_stack, "up", "-d"],
+                    180.0,
+                )
+                if rc != 0:
+                    raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+            except Exception:
+                try:
+                    _rollback_compose()
+                except (OSError, SecurityBoundaryError):
+                    pass
+                raise
+            if not uncommitted_marker.is_symlink():
+                uncommitted_marker.unlink(missing_ok=True)
         return {"ok": True, "stackName": cleaned_stack, "composeStacks": self.list_compose_stacks()}
 
 
