@@ -1875,6 +1875,205 @@ class DownloadBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_real_drivers_read_4500_file_manifests_and_qbittorrent_selective_priority_zero(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+        from hub.services.download_service import MotrixServerRpcDriver, QbittorrentWebApiDriver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            big_save = pool_mount / "u10001" / "data" / "Big4500"
+            sel_save = pool_mount / "u10001" / "data" / "QbSelective"
+            (big_save / "shards").mkdir(parents=True)
+            sel_save.mkdir(parents=True)
+
+            qb_files_json: list[dict[str, Any]] = []
+            mx_files_json: list[dict[str, Any]] = []
+            for idx in range(4500):
+                rel = f"shards/part-{idx:05d}.bin"
+                qb_files_json.append(
+                    {
+                        "index": idx,
+                        "name": rel,
+                        "size": 1,
+                        "progress": 1.0,
+                        "priority": 1,
+                        "is_seed": True,
+                        "availability": 1.0,
+                    }
+                )
+                mx_files_json.append(
+                    {"path": str(big_save / rel), "size": 1, "completedBytes": 1, "selected": True}
+                )
+
+            qb_corrupt_mode = [False]
+
+            class RealDriversHttpHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    if parsed.path == "/api/v2/torrents/info":
+                        h = (qs.get("hashes") or [""])[0]
+                        if h == "4500" * 10:
+                            doc = [
+                                {
+                                    "hash": h,
+                                    "progress": 1.0,
+                                    "amount_left": 0,
+                                    "size": 4500,
+                                    "save_path": str(big_save),
+                                    "state": "uploading",
+                                }
+                            ]
+                        else:
+                            doc = [
+                                {
+                                    "hash": h,
+                                    "progress": 1.0,
+                                    "amount_left": 0,
+                                    "size": 12,
+                                    "total_size": 1012,
+                                    "save_path": str(sel_save),
+                                    "state": "uploading",
+                                }
+                            ]
+                        payload = json.dumps(doc).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    if parsed.path == "/api/v2/torrents/files":
+                        h = (qs.get("hash") or [""])[0]
+                        if qb_corrupt_mode[0]:
+                            payload = b'[{"name": "truncated"'
+                        elif h == "4500" * 10:
+                            payload = json.dumps(qb_files_json).encode("utf-8")
+                            assert len(payload) > 400_000
+                        else:
+                            payload = json.dumps(
+                                [
+                                    {"name": "selected.bin", "size": 12, "progress": 1.0, "priority": 1},
+                                    {"name": "unselected.bin", "size": 1000, "progress": 0.0, "priority": 0},
+                                ]
+                            ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    _ = self.rfile.read(length) if length > 0 else b""
+                    if self.path == "/api/v2/torrents/add":
+                        self.send_response(200)
+                        self.send_header("Content-Length", "3")
+                        self.end_headers()
+                        self.wfile.write(b"Ok.")
+                        return
+                    if self.path == "/rpc/command/command%3AcreateTask":
+                        payload = json.dumps(
+                            {"protocol": "motrix-rpc-v1", "ok": True, "value": {"outcome": "created", "taskId": "mx-4500"}}
+                        ).encode("utf-8")
+                    elif self.path == "/rpc/query/query%3AgetTaskDetail":
+                        payload = json.dumps(
+                            {
+                                "protocol": "motrix-rpc-v1",
+                                "ok": True,
+                                "value": {
+                                    "status": "completed",
+                                    "transitionPhase": "idle",
+                                    "totalBytes": 4500,
+                                    "downloadedBytes": 4500,
+                                    "saveDir": str(big_save),
+                                },
+                            }
+                        ).encode("utf-8")
+                    elif self.path == "/rpc/query/query%3AgetTaskFiles":
+                        payload = json.dumps(
+                            {"protocol": "motrix-rpc-v1", "ok": True, "value": mx_files_json}
+                        ).encode("utf-8")
+                        assert len(payload) > 550_000
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RealDriversHttpHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=1, poll_interval_sec=0.0)
+                qb_backend = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=root / "qb-real-4500-state",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=qb_drv,
+                )
+                mx_drv = MotrixServerRpcDriver(api_url=base_url)
+                mx_backend = DownloadBackend(
+                    provider_id="motrix",
+                    state_dir=root / "mx-real-4500-state",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=mx_drv,
+                )
+                t_qb4500 = qb_backend.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{'4500' * 10}&dn=QbBig4500",
+                    save_path="/nas/pool0/u10001/data/Big4500",
+                )
+                t_mx4500 = mx_backend.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{'9999' * 10}&dn=MxBig4500",
+                    save_path="/nas/pool0/u10001/data/Big4500",
+                )
+                for idx in range(4500):
+                    (big_save / f"shards/part-{idx:05d}.bin").write_bytes(b"x")
+
+                # 1. Real QbittorrentWebApiDriver reads >450 KiB 4,500-file JSON and verifies completion
+                v_qb = qb_backend.mutate_task(task_id=t_qb4500["id"], action="verify_complete")["task"]
+                self.assertTrue(v_qb["serverConfirmedCompleted"])
+                self.assertEqual(v_qb["status"], "completed")
+
+                # Invalid JSON from qBittorrent converts to structured `ENGINE_RPC_ERROR`
+                qb_corrupt_mode[0] = True
+                with self.assertRaises(SecurityBoundaryError) as ctx_corrupt:
+                    qb_drv.query_task_completion("4500" * 10)
+                self.assertEqual(ctx_corrupt.exception.code, "ENGINE_RPC_ERROR")
+                qb_corrupt_mode[0] = False
+
+                # 2. Real QbittorrentWebApiDriver selective download (`priority=0` unselected file skipped)
+                t_sel = qb_backend.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{'beef' * 10}&dn=QbSelective",
+                    save_path="/nas/pool0/u10001/data/QbSelective",
+                )
+                (sel_save / "selected.bin").write_bytes(b"12BYTES_OK!!")
+                v_sel = qb_backend.mutate_task(task_id=t_sel["id"], action="verify_complete")["task"]
+                self.assertTrue(v_sel["serverConfirmedCompleted"])
+                self.assertEqual(v_sel["sizeText"], "12 B")
+
+                # 3. Real MotrixServerRpcDriver reads >600 KiB 4,500-file JSON and verifies completion
+                v_mx = mx_backend.mutate_task(task_id=t_mx4500["id"], action="verify_complete")["task"]
+                self.assertTrue(v_mx["serverConfirmedCompleted"])
+                self.assertEqual(v_mx["status"], "completed")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,7 @@ SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_DOWNLOAD_STATE_BYTES = 1024 * 1024
 MAX_TASK_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_VERIFIED_MANIFEST_BYTES = 8 * 1024 * 1024
+MAX_ENGINE_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 def _assert_public_host(
@@ -296,7 +297,13 @@ class MotrixServerRpcDriver:
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw_body = resp.read(524288)
+                raw_body = resp.read(MAX_ENGINE_RESPONSE_BYTES + 1)
+                if len(raw_body) > MAX_ENGINE_RESPONSE_BYTES:
+                    raise SecurityBoundaryError(
+                        "ENGINE_RESPONSE_TOO_LARGE",
+                        "Motrix Server 返回的控制面响应体积超出安全上限",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
         except urllib.error.HTTPError as exc:
             code = exc.code
             try:
@@ -608,7 +615,14 @@ class QbittorrentWebApiDriver:
         req = urllib.request.Request(f"{self.api_url}{path}", data=data, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=self.timeout_sec) as resp:
-                return resp.status, resp.read(262144)
+                raw_body = resp.read(MAX_ENGINE_RESPONSE_BYTES + 1)
+                if len(raw_body) > MAX_ENGINE_RESPONSE_BYTES:
+                    raise SecurityBoundaryError(
+                        "ENGINE_RESPONSE_TOO_LARGE",
+                        "qBittorrent 引擎返回的响应体积超出安全上限",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                return resp.status, raw_body
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
@@ -619,7 +633,14 @@ class QbittorrentWebApiDriver:
                 req_retry = urllib.request.Request(f"{self.api_url}{path}", data=data, headers=headers, method=method)
                 try:
                     with self._opener.open(req_retry, timeout=self.timeout_sec) as resp2:
-                        return resp2.status, resp2.read(262144)
+                        raw_body2 = resp2.read(MAX_ENGINE_RESPONSE_BYTES + 1)
+                        if len(raw_body2) > MAX_ENGINE_RESPONSE_BYTES:
+                            raise SecurityBoundaryError(
+                                "ENGINE_RESPONSE_TOO_LARGE",
+                                "qBittorrent 引擎返回的响应体积超出安全上限",
+                                int(HTTPStatus.BAD_GATEWAY),
+                            )
+                        return resp2.status, raw_body2
                 except urllib.error.HTTPError as exc2:
                     exc2.close()
                     raise SecurityBoundaryError(
@@ -632,6 +653,8 @@ class QbittorrentWebApiDriver:
                 f"qBittorrent 引擎响应异常 (HTTP {code})",
                 int(HTTPStatus.BAD_GATEWAY),
             ) from exc
+        except SecurityBoundaryError:
+            raise
         except Exception as exc:
             raise SecurityBoundaryError(
                 "ENGINE_UNAVAILABLE",
@@ -639,12 +662,26 @@ class QbittorrentWebApiDriver:
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             ) from exc
 
+    @staticmethod
+    def _parse_json_response(raw_bytes: bytes, default_empty: str = "[]") -> Any:
+        try:
+            return json.loads(raw_bytes.decode("utf-8") or default_empty)
+        except Exception as exc:
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "qBittorrent 引擎返回了无法解析的 JSON 响应",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+
     def _resolve_tag_to_hash(self, corr_tag: str) -> str | None:
         if not corr_tag:
             return None
         info_path = f"/api/v2/torrents/info?tag={urllib.parse.quote(corr_tag)}"
         _, raw_after = self._request("GET", info_path)
-        for item in json.loads(raw_after.decode("utf-8") or "[]"):
+        parsed = self._parse_json_response(raw_after, "[]")
+        if not isinstance(parsed, list):
+            return None
+        for item in parsed:
             if not isinstance(item, dict) or not item.get("hash"):
                 continue
             item_tags = {
@@ -761,7 +798,7 @@ class QbittorrentWebApiDriver:
             "GET",
             f"/api/v2/torrents/info?hashes={urllib.parse.quote(engine_gid)}",
         )
-        items = json.loads(raw_info.decode("utf-8") or "[]")
+        items = self._parse_json_response(raw_info, "[]")
         if not isinstance(items, list) or not items or not isinstance(items[0], dict):
             return {"engineCompleted": False, "files": []}
         t_info = items[0]
@@ -774,11 +811,18 @@ class QbittorrentWebApiDriver:
             "GET",
             f"/api/v2/torrents/files?hash={urllib.parse.quote(engine_gid)}",
         )
-        f_items = json.loads(raw_files.decode("utf-8") or "[]")
+        f_items = self._parse_json_response(raw_files, "[]")
         files_out: list[dict[str, Any]] = []
         if isinstance(f_items, list):
             for f_entry in f_items:
                 if isinstance(f_entry, dict) and f_entry.get("name"):
+                    raw_prio = f_entry.get("priority")
+                    if raw_prio is not None and not isinstance(raw_prio, bool):
+                        try:
+                            if int(raw_prio) == 0:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                     rel_name = str(f_entry["name"]).lstrip("/")
                     full_p = str(Path(save_root) / rel_name) if save_root else rel_name
                     raw_f_sz = f_entry.get("size")
@@ -802,17 +846,19 @@ class QbittorrentWebApiDriver:
         all_files_done = bool(files_out) and all(
             f["size"] >= 0 and f.get("progress", 0.0) >= 1.0 for f in files_out
         )
+        selected_total = sum(max(0, f["size"]) for f in files_out if f["size"] >= 0)
+        effective_total = selected_total if selected_total > 0 else total_size
         downloaded_bytes = (
-            max(0, total_size - amount_left)
-            if total_size > 0 and amount_left >= 0
-            else int(round(max(0.0, min(1.0, progress)) * total_size))
+            max(0, effective_total - amount_left)
+            if effective_total > 0 and amount_left >= 0
+            else int(round(max(0.0, min(1.0, progress)) * effective_total))
         )
         return {
             "resolvedGid": engine_gid,
-            "engineCompleted": progress >= 1.0 and amount_left == 0 and total_size > 0 and all_files_done,
+            "engineCompleted": progress >= 1.0 and amount_left == 0 and effective_total > 0 and all_files_done,
             "status": str(t_info.get("state") or "").strip(),
             "progress": progress,
-            "totalBytes": total_size,
+            "totalBytes": effective_total,
             "downloadedBytes": downloaded_bytes,
             "downloadSpeed": int(t_info.get("dlspeed") or 0),
             "uploadSpeed": int(t_info.get("upspeed") or 0),
