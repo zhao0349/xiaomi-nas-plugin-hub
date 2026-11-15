@@ -1402,6 +1402,134 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(sorted(p3["unchangedPaths"]), ["a_first.txt", "big.bin"])
             self.assertEqual(p3["uploadPaths"], [])
 
+    def test_commit_recovery_preserves_archived_tombstones_and_never_claims_unconsumed_foreign_files(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+
+            # Experiment 1: `gone` archived to `gone.del` in Step 2, Step 3 hits `ENOSPC` (including JSON write failure),
+            # independent file written to `gone` on NAS before restart+retry -> MUST NOT move new `gone` or overwrite `gone.del`!
+            state_1 = root / "exp1-tomb-state"
+            b1 = PcBackupBackend(state_dir=state_1, pool_mount=pool_mount, owner_id="u10001")
+            job1 = b1.create_job(
+                pc_name="Tomb-Owner-PC",
+                source_path=r"C:\TombOwner",
+                nas_target_path="/nas/pool0/u10001/data/TombOwner",
+            )
+            gone_orig = b"original-gone-backup-bytes"
+            other_bytes = b"other-file-in-round-2"
+            p1_init = b1.plan_incremental_sync(
+                job_id=job1["id"],
+                files=[{"relPath": "gone", "size": len(gone_orig), "sha256": hashlib.sha256(gone_orig).hexdigest()}],
+            )
+            b1.upload_chunk(job_id=job1["id"], session_id=p1_init["sessionId"], rel_path="gone", offset=0, chunk_bytes=gone_orig)
+            b1.commit_incremental_sync(job_id=job1["id"], session_id=p1_init["sessionId"])
+
+            p1_r2 = b1.plan_incremental_sync(
+                job_id=job1["id"],
+                files=[{"relPath": "other.txt", "size": len(other_bytes), "sha256": hashlib.sha256(other_bytes).hexdigest()}],
+            )
+            self.assertEqual(p1_r2["deletedPaths"], ["gone"])
+            b1.upload_chunk(job_id=job1["id"], session_id=p1_r2["sessionId"], rel_path="other.txt", offset=0, chunk_bytes=other_bytes)
+
+            real_replace = PcBackupBackend._stream_atomic_replace
+            real_write_json = PcBackupBackend._write_bounded_json
+            hit_enospc_1 = [False]
+
+            def fail_other(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "other.txt":
+                    hit_enospc_1[0] = True
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            def fail_json_1(path: Path, data: Any) -> None:
+                if hit_enospc_1[0]:
+                    raise OSError(errno.ENOSPC, "No space left for recovery json")
+                real_write_json(path, data)
+
+            with (
+                mock.patch.object(b1, "_stream_atomic_replace", side_effect=fail_other),
+                mock.patch.object(b1, "_write_bounded_json", side_effect=fail_json_1),
+            ):
+                with self.assertRaises(OSError):
+                    b1.commit_incremental_sync(job_id=job1["id"], session_id=p1_r2["sessionId"])
+
+            target_1 = pool_mount / "u10001" / "data" / "TombOwner"
+            self.assertEqual((target_1 / "gone.del").read_bytes(), gone_orig)
+            # Place a brand-new independent file at `gone` on NAS while interrupted
+            independent_gone = b"independent-foreign-file-placed-after-delete"
+            (target_1 / "gone").write_bytes(independent_gone)
+
+            b1_restarted = PcBackupBackend(state_dir=state_1, pool_mount=pool_mount, owner_id="u10001")
+            res1 = b1_restarted.commit_incremental_sync(job_id=job1["id"], session_id=p1_r2["sessionId"])
+            self.assertTrue(res1["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_1 / "gone").read_bytes(), independent_gone)
+            self.assertEqual((target_1 / "gone.del").read_bytes(), gone_orig)
+            self.assertEqual((target_1 / "other.txt").read_bytes(), other_bytes)
+
+            # Experiment 2: Interrupt before `b.txt` and 0-byte `empty.txt` are published; write same-path same-content
+            # files externally on NAS; replanning with only `[a.txt]` MUST NOT claim or delete `b.txt` or `empty.txt`!
+            state_2 = root / "exp2-claim-state"
+            b2 = PcBackupBackend(state_dir=state_2, pool_mount=pool_mount, owner_id="u10001")
+            job2 = b2.create_job(
+                pc_name="No-False-Claim-PC",
+                source_path=r"C:\NoClaim",
+                nas_target_path="/nas/pool0/u10001/data/NoClaim",
+            )
+            bytes_a = b"published-file-a"
+            bytes_b = b"unpublished-file-b-matching-external"
+            manifest_abe = [
+                {"relPath": "a.txt", "size": len(bytes_a), "sha256": hashlib.sha256(bytes_a).hexdigest()},
+                {"relPath": "b.txt", "size": len(bytes_b), "sha256": hashlib.sha256(bytes_b).hexdigest()},
+                {"relPath": "empty.txt", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+            ]
+            p2_init = b2.plan_incremental_sync(job_id=job2["id"], files=manifest_abe)
+            b2.upload_chunk(job_id=job2["id"], session_id=p2_init["sessionId"], rel_path="a.txt", offset=0, chunk_bytes=bytes_a)
+            b2.upload_chunk(job_id=job2["id"], session_id=p2_init["sessionId"], rel_path="b.txt", offset=0, chunk_bytes=bytes_b)
+
+            hit_enospc_2 = [False]
+
+            def fail_on_b_2(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "b.txt":
+                    hit_enospc_2[0] = True
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            def fail_json_2(path: Path, data: Any) -> None:
+                if hit_enospc_2[0]:
+                    raise OSError(errno.ENOSPC, "No space left for recovery json")
+                real_write_json(path, data)
+
+            with (
+                mock.patch.object(b2, "_stream_atomic_replace", side_effect=fail_on_b_2),
+                mock.patch.object(b2, "_write_bounded_json", side_effect=fail_json_2),
+            ):
+                with self.assertRaises(OSError):
+                    b2.commit_incremental_sync(job_id=job2["id"], session_id=p2_init["sessionId"])
+
+            target_2 = pool_mount / "u10001" / "data" / "NoClaim"
+            # Externally write `b.txt` and `empty.txt` with identical bytes on NAS outside the backup job
+            (target_2 / "b.txt").write_bytes(bytes_b)
+            (target_2 / "empty.txt").write_bytes(b"")
+
+            b2_restarted = PcBackupBackend(state_dir=state_2, pool_mount=pool_mount, owner_id="u10001")
+            p2_only_a = b2_restarted.plan_incremental_sync(
+                job_id=job2["id"],
+                files=[{"relPath": "a.txt", "size": len(bytes_a), "sha256": hashlib.sha256(bytes_a).hexdigest()}],
+            )
+            self.assertEqual(p2_only_a["unchangedPaths"], ["a.txt"])
+            self.assertEqual(p2_only_a["deletedPaths"], [])
+            res2 = b2_restarted.commit_incremental_sync(job_id=job2["id"], session_id=p2_only_a["sessionId"])
+            self.assertTrue(res2["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_2 / "b.txt").read_bytes(), bytes_b)
+            self.assertTrue((target_2 / "empty.txt").exists())
+            self.assertFalse((target_2 / "b.txt.del").exists())
+            self.assertFalse((target_2 / "empty.txt.del").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
