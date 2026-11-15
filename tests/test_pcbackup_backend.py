@@ -16,7 +16,7 @@ from pathlib import Path
 
 from hub.security import SecurityBoundaryError, atomic_write_private_json
 from hub.services.pcbackup_companion import PcBackupCompanionServer
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer, validate_backup_rel_path
 
 
 class PcBackupBackendTest(unittest.TestCase):
@@ -1883,6 +1883,73 @@ class PcBackupBackendTest(unittest.TestCase):
             staging_root = b_restarted.sandbox.verify_existing_pool_staging_dir("pcbackup")
             if staging_root is not None:
                 self.assertEqual(list(staging_root.iterdir()), [])
+
+    def test_rel_path_preserves_leading_trailing_spaces_and_rejects_duplicate_normalized_paths(self) -> None:
+        self.assertEqual(validate_backup_rel_path(" report.txt"), " report.txt")
+        self.assertEqual(validate_backup_rel_path("report.txt "), "report.txt ")
+        self.assertEqual(validate_backup_rel_path("sub / report.txt"), "sub / report.txt")
+        for bad_rel in (None, "", "a//b", "a/./b", "a/b/", "a.del/b.txt", " /../a"):
+            with self.assertRaises(SecurityBoundaryError):
+                validate_backup_rel_path(bad_rel)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            backend = PcBackupBackend(
+                state_dir=root / "pb-space-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="WS-Space",
+                source_path="D:\\SpaceBackup",
+                nas_target_path="/nas/pool0/u10001/data/SpaceBackup",
+                schedule="manual",
+            )
+            jid = job["id"]
+
+            # Colliding normalized targets (`a/b.txt` and `a\b.txt`, or duplicate `report.txt`) MUST be rejected before upload
+            with self.assertRaises(SecurityBoundaryError) as ctx_dup:
+                backend.plan_incremental_sync(
+                    job_id=jid,
+                    files=[
+                        {"relPath": "a/b.txt", "size": 3, "sha256": hashlib.sha256(b"one").hexdigest()},
+                        {"relPath": "a\\b.txt", "size": 3, "sha256": hashlib.sha256(b"two").hexdigest()},
+                    ],
+                )
+            self.assertEqual(ctx_dup.exception.code, "DUPLICATE_REL_PATH")
+
+            # Distinct valid filenames (`report.txt` and ` report.txt`) are planned, uploaded, and committed independently
+            plain_bytes = b"plain-report-content"
+            spaced_bytes = b"leading-space-report-content"
+            sub_spaced_bytes = b"nested-space-content"
+            plan = backend.plan_incremental_sync(
+                job_id=jid,
+                files=[
+                    {"relPath": "report.txt", "size": len(plain_bytes), "sha256": hashlib.sha256(plain_bytes).hexdigest()},
+                    {"relPath": " report.txt", "size": len(spaced_bytes), "sha256": hashlib.sha256(spaced_bytes).hexdigest()},
+                    {"relPath": " sub/ item.txt", "size": len(sub_spaced_bytes), "sha256": hashlib.sha256(sub_spaced_bytes).hexdigest()},
+                ],
+            )
+            self.assertEqual(
+                sorted(plan["uploadPaths"]),
+                sorted(["report.txt", " report.txt", " sub/ item.txt"]),
+            )
+            sid = plan["sessionId"]
+            for rel, payload in (
+                ("report.txt", plain_bytes),
+                (" report.txt", spaced_bytes),
+                (" sub/ item.txt", sub_spaced_bytes),
+            ):
+                backend.upload_chunk(job_id=jid, session_id=sid, rel_path=rel, offset=0, chunk_bytes=payload)
+            committed = backend.commit_incremental_sync(job_id=jid, session_id=sid)
+            self.assertTrue(committed["job"]["serverConfirmedCompleted"])
+
+            target_dir = pool_mount / "u10001" / "data" / "SpaceBackup"
+            self.assertEqual((target_dir / "report.txt").read_bytes(), plain_bytes)
+            self.assertEqual((target_dir / " report.txt").read_bytes(), spaced_bytes)
+            self.assertEqual((target_dir / " sub" / " item.txt").read_bytes(), sub_spaced_bytes)
 
 
 if __name__ == "__main__":

@@ -60,28 +60,36 @@ def format_bytes_human(num_bytes: int) -> str:
     return f"{val:.2f} TB"
 
 
-def validate_backup_rel_path(raw_rel: str) -> str:
+def validate_backup_rel_path(raw_rel: Any) -> str:
     if not isinstance(raw_rel, str):
         raise SecurityBoundaryError("INVALID_REL_PATH", "备份相对路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
-    cleaned = raw_rel.strip().replace("\\", "/")
+    cleaned = raw_rel.replace("\\", "/")
     if (
         not cleaned
         or len(cleaned) > 512
         or "\x00" in cleaned
         or cleaned.startswith("/")
         or re.match(r"^[A-Za-z]:", cleaned)
-        or cleaned.endswith(".del")
     ):
         raise SecurityBoundaryError(
             "INVALID_REL_PATH",
             "备份文件相对路径格式非法、超出长度上限或使用了受保护的 .del 后缀",
             int(HTTPStatus.BAD_REQUEST),
         )
-    posix = PurePosixPath(cleaned)
-    parts = posix.parts
-    if not parts or any(seg in ("", ".", "..") for seg in parts) or parts[0] == ".pcbackup-staging":
+    raw_parts = cleaned.split("/")
+    if (
+        not raw_parts
+        or any(seg in (".", "..") for seg in raw_parts)
+        or raw_parts[0] == ".pcbackup-staging"
+    ):
         raise SecurityBoundaryError("REL_PATH_TRAVERSAL_DENIED", "备份文件相对路径禁止包含 .. 或保留暂存目录")
-    return "/".join(parts)
+    if any(seg == "" or seg.endswith(".del") for seg in raw_parts):
+        raise SecurityBoundaryError(
+            "INVALID_REL_PATH",
+            "备份文件相对路径格式非法、超出长度上限或使用了受保护的 .del 后缀",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return "/".join(raw_parts)
 
 
 SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -919,7 +927,13 @@ class PcBackupBackend:
         for entry in files:
             if not isinstance(entry, dict):
                 raise SecurityBoundaryError("INVALID_MANIFEST_ENTRY", "清单条目必须为对象", int(HTTPStatus.BAD_REQUEST))
-            rel = validate_backup_rel_path(str(entry.get("relPath", "")))
+            rel = validate_backup_rel_path(entry.get("relPath"))
+            if rel in normalized_manifest:
+                raise SecurityBoundaryError(
+                    "DUPLICATE_REL_PATH",
+                    f"备份增量清单存在重复或冲突的目标路径: {rel}",
+                    int(HTTPStatus.CONFLICT),
+                )
             size = entry.get("size")
             sha256_hex = str(entry.get("sha256", "")).strip().lower()
             if not isinstance(size, int) or isinstance(size, bool) or size < 0 or not SHA256_HEX_RE.fullmatch(sha256_hex):
@@ -1086,7 +1100,7 @@ class PcBackupBackend:
         *,
         job_id: str,
         session_id: str,
-        rel_path: str,
+        rel_path: Any,
         offset: int,
         chunk_bytes: bytes,
     ) -> dict[str, Any]:
@@ -2195,7 +2209,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             res = self.pb_server.backend.upload_chunk(
                 job_id=str(body.get("jobId", "")),
                 session_id=str(body.get("sessionId", "")),
-                rel_path=str(body.get("relPath", "")),
+                rel_path=body.get("relPath"),
                 offset=offset,
                 chunk_bytes=raw_chunk,
             )
