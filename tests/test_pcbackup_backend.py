@@ -1951,6 +1951,77 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual((target_dir / " report.txt").read_bytes(), spaced_bytes)
             self.assertEqual((target_dir / " sub" / " item.txt").read_bytes(), sub_spaced_bytes)
 
+    def test_long_valid_filename_commits_and_tombstones_within_name_max(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            backend = PcBackupBackend(
+                state_dir=root / "pb-long-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = backend.create_job(
+                pc_name="WS-LongName",
+                source_path="D:\\LongNames",
+                nas_target_path="/nas/pool0/u10001/data/LongNames",
+                schedule="manual",
+            )
+            jid = job["id"]
+            long_240 = ("x" * 236) + ".bin"
+            long_253 = ("y" * 249) + ".bin"
+            long_dir_child = ("d" * 250) + "/item.txt"
+            self.assertEqual(len(long_240), 240)
+            self.assertEqual(len(long_253), 253)
+
+            payload_240 = b"long-240-payload-data"
+            payload_253 = b"long-253-payload-data"
+            payload_child = b"nested-child-data"
+            plan1 = backend.plan_incremental_sync(
+                job_id=jid,
+                files=[
+                    {"relPath": long_240, "size": len(payload_240), "sha256": hashlib.sha256(payload_240).hexdigest()},
+                    {"relPath": long_253, "size": len(payload_253), "sha256": hashlib.sha256(payload_253).hexdigest()},
+                    {"relPath": long_dir_child, "size": len(payload_child), "sha256": hashlib.sha256(payload_child).hexdigest()},
+                ],
+            )
+            sid1 = plan1["sessionId"]
+            for rel, data in ((long_240, payload_240), (long_253, payload_253), (long_dir_child, payload_child)):
+                backend.upload_chunk(job_id=jid, session_id=sid1, rel_path=rel, offset=0, chunk_bytes=data)
+            res1 = backend.commit_incremental_sync(job_id=jid, session_id=sid1)
+            self.assertTrue(res1["job"]["serverConfirmedCompleted"])
+
+            target_dir = pool_mount / "u10001" / "data" / "LongNames"
+            self.assertEqual((target_dir / long_240).read_bytes(), payload_240)
+            self.assertEqual((target_dir / long_253).read_bytes(), payload_253)
+            self.assertEqual((target_dir / long_dir_child).read_bytes(), payload_child)
+
+            # Delete 253-char file and convert 250-char directory into a 250-char file -> tombstones stay <= 255 UTF-8 bytes!
+            long_dir_as_file = "d" * 250
+            payload_dir_file = b"converted-dir-file"
+            plan2 = backend.plan_incremental_sync(
+                job_id=jid,
+                files=[
+                    {"relPath": long_240, "size": len(payload_240), "sha256": hashlib.sha256(payload_240).hexdigest()},
+                    {"relPath": long_dir_as_file, "size": len(payload_dir_file), "sha256": hashlib.sha256(payload_dir_file).hexdigest()},
+                ],
+            )
+            sid2 = plan2["sessionId"]
+            backend.upload_chunk(job_id=jid, session_id=sid2, rel_path=long_dir_as_file, offset=0, chunk_bytes=payload_dir_file)
+            res2 = backend.commit_incremental_sync(job_id=jid, session_id=sid2)
+            self.assertTrue(res2["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / long_dir_as_file).read_bytes(), payload_dir_file)
+
+            tomb_doc = backend._tombstones[jid]
+            y_tomb_rel = tomb_doc["files"][long_253]["path"]
+            self.assertLessEqual(len(Path(y_tomb_rel).name.encode("utf-8")), 255)
+            self.assertTrue(y_tomb_rel.endswith(".del"))
+            self.assertEqual((target_dir / y_tomb_rel).read_bytes(), payload_253)
+
+            d_tomb_rels = [k for k in tomb_doc["dirs"] if k.endswith(".dir.del")]
+            self.assertEqual(len(d_tomb_rels), 1)
+            self.assertLessEqual(len(Path(d_tomb_rels[0]).name.encode("utf-8")), 255)
+
 
 if __name__ == "__main__":
     unittest.main()

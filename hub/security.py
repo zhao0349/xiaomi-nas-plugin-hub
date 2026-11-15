@@ -186,6 +186,8 @@ def atomic_write_private_bytes(path: Path, payload: bytes, mode: int = 0o600) ->
         pass
 
     tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    if len(tmp_name.encode("utf-8")) > 255:
+        tmp_name = f".tmp-{os.getpid()}-{secrets.token_hex(10)}"
     tmp_path = path.parent / tmp_name
     flags = (
         os.O_WRONLY

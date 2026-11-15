@@ -1394,6 +1394,17 @@ class PcBackupBackend:
                         int(HTTPStatus.CONFLICT),
                     )
 
+    @staticmethod
+    def _bounded_tombstone_name(base_name: str, suffix: str) -> str:
+        candidate = f"{base_name}{suffix}"
+        if len(candidate.encode("utf-8")) <= 255:
+            return candidate
+        digest = hashlib.sha256(base_name.encode("utf-8")).hexdigest()[:8]
+        tagged_suffix = f".{digest}{suffix}"
+        max_prefix = max(1, 255 - len(tagged_suffix.encode("utf-8")))
+        prefix = base_name.encode("utf-8")[:max_prefix].decode("utf-8", errors="ignore")
+        return f"{prefix}{tagged_suffix}"
+
     @classmethod
     def _tombstone_directory_for_file_transition(
         cls,
@@ -1423,11 +1434,15 @@ class PcBackupBackend:
         if not stat.S_ISDIR(leaf_st.st_mode):
             return None
         cls._preflight_verify_no_symlinks(root_dir, rel_posix)
-        dir_tombstone = leaf.with_name(leaf.name + ".dir.del")
+        dir_tombstone = leaf.with_name(cls._bounded_tombstone_name(leaf.name, ".dir.del"))
         if dir_tombstone.exists() or dir_tombstone.is_symlink():
-            dir_tombstone = leaf.with_name(f"{leaf.name}.dir.{generation}.{secrets.token_hex(3)}.del")
+            dir_tombstone = leaf.with_name(
+                cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
+            )
             while dir_tombstone.exists() or dir_tombstone.is_symlink():
-                dir_tombstone = leaf.with_name(f"{leaf.name}.dir.{generation}.{secrets.token_hex(3)}.del")
+                dir_tombstone = leaf.with_name(
+                    cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
+                )
         os.rename(leaf, dir_tombstone)
         dir_st = os.lstat(dir_tombstone)
         return (
@@ -1518,7 +1533,7 @@ class PcBackupBackend:
         expected_size: int,
         expected_sha256: str,
     ) -> None:
-        tmp_dest = dest_file.parent / f".{dest_file.name}.tmp.{secrets.token_hex(8)}"
+        tmp_dest = dest_file.parent / f".pcbackup.{secrets.token_hex(12)}.tmp"
         wflags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -1701,15 +1716,20 @@ class PcBackupBackend:
                     prev_entry = file_tombs.get(del_rel)
                     prev_owned_rel = str(prev_entry["path"]) if isinstance(prev_entry, dict) else ""
                     prev_owned_stat = prev_entry.get("stat") if isinstance(prev_entry, dict) else None
-                    default_cand = existing_file.with_name(existing_file.name + ".del")
-                    default_rel = f"{del_rel}.del"
+                    default_name = self._bounded_tombstone_name(existing_file.name, ".del")
+                    default_cand = existing_file.with_name(default_name)
+                    default_rel = default_cand.relative_to(host_target_root).as_posix()
                     if default_cand.is_symlink():
                         del_target = existing_file.with_name(
-                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                            self._bounded_tombstone_name(
+                                existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                            )
                         )
                         while del_target.exists() or del_target.is_symlink():
                             del_target = existing_file.with_name(
-                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                                self._bounded_tombstone_name(
+                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                )
                             )
                     elif not default_cand.exists() or (
                         prev_owned_rel == default_rel
@@ -1718,11 +1738,15 @@ class PcBackupBackend:
                         del_target = default_cand
                     else:
                         del_target = existing_file.with_name(
-                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                            self._bounded_tombstone_name(
+                                existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                            )
                         )
                         while del_target.exists() or del_target.is_symlink():
                             del_target = existing_file.with_name(
-                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                                self._bounded_tombstone_name(
+                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                )
                             )
                     delete_plan[del_rel] = {
                         "noop": False,
@@ -1835,11 +1859,15 @@ class PcBackupBackend:
                         and self._lstat_matches_file_tombstone(del_target, prev_owned_stat)
                     ):
                         del_target = existing_file.with_name(
-                            f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                            self._bounded_tombstone_name(
+                                existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                            )
                         )
                         while del_target.exists() or del_target.is_symlink():
                             del_target = existing_file.with_name(
-                                f"{existing_file.name}.{next_gen}.{secrets.token_hex(4)}.del"
+                                self._bounded_tombstone_name(
+                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                )
                             )
                     os.replace(existing_file, del_target)
                     mutated_on_nas = True
