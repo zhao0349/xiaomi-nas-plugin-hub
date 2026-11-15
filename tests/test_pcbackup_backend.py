@@ -1337,6 +1337,71 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual((target_b / "a.txt").read_bytes(), bytes_a)
             self.assertEqual((target_b / "b.txt").read_bytes(), bytes_b)
 
+    def test_mid_commit_enospc_on_equal_length_large_file_update_publishes_new_bytes_on_retry(self) -> None:
+        import errno
+        import time
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            state_dir = root / "equal-len-large-state"
+
+            backend = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            job = backend.create_job(
+                pc_name="Large-Update-PC",
+                source_path=r"C:\LargeUpdate",
+                nas_target_path="/nas/pool0/u10001/data/LargeUpdate",
+            )
+            old_big = b"O" * (128 * 1024)
+            new_big = b"N" * (128 * 1024)
+            side_file = b"first-published-before-enospc"
+
+            # Round 1: Commit 128 KiB `big.bin` (> 64 KiB `STREAM_BUFFER_BYTES`) and wait >250ms past mtime window
+            p1 = backend.plan_incremental_sync(
+                job_id=job["id"],
+                files=[{"relPath": "big.bin", "size": len(old_big), "sha256": hashlib.sha256(old_big).hexdigest()}],
+            )
+            backend.upload_chunk(job_id=job["id"], session_id=p1["sessionId"], rel_path="big.bin", offset=0, chunk_bytes=old_big)
+            backend.commit_incremental_sync(job_id=job["id"], session_id=p1["sessionId"])
+            time.sleep(0.25)
+
+            # Round 2: Plan equal-length 128 KiB update of `big.bin` alongside `first.txt` (`first.txt` sorts before `big.bin`? No, `a_first.txt` sorts before `big.bin`!)
+            manifest_r2 = [
+                {"relPath": "a_first.txt", "size": len(side_file), "sha256": hashlib.sha256(side_file).hexdigest()},
+                {"relPath": "big.bin", "size": len(new_big), "sha256": hashlib.sha256(new_big).hexdigest()},
+            ]
+            p2 = backend.plan_incremental_sync(job_id=job["id"], files=manifest_r2)
+            backend.upload_chunk(job_id=job["id"], session_id=p2["sessionId"], rel_path="a_first.txt", offset=0, chunk_bytes=side_file)
+            backend.upload_chunk(job_id=job["id"], session_id=p2["sessionId"], rel_path="big.bin", offset=0, chunk_bytes=new_big)
+
+            real_replace = PcBackupBackend._stream_atomic_replace
+
+            def fail_on_big(part_f: Path | None, dest_f: Path, exp_sz: int, exp_sha: str) -> None:
+                if dest_f.name == "big.bin":
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_replace(part_f, dest_f, exp_sz, exp_sha)
+
+            with mock.patch.object(backend, "_stream_atomic_replace", side_effect=fail_on_big):
+                with self.assertRaises(OSError):
+                    backend.commit_incremental_sync(job_id=job["id"], session_id=p2["sessionId"])
+
+            target_dir = pool_mount / "u10001" / "data" / "LargeUpdate"
+            self.assertEqual((target_dir / "a_first.txt").read_bytes(), side_file)
+            self.assertEqual((target_dir / "big.bin").read_bytes(), old_big)
+
+            # Restart after freeing space and retry original session: MUST NOT hit `nasStat` fast-path on `old_big`!
+            restarted = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            res = restarted.commit_incremental_sync(job_id=job["id"], session_id=p2["sessionId"])
+            self.assertTrue(res["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_dir / "big.bin").read_bytes(), new_big)
+
+            # Next incremental plan confirms `big.bin` on disk matches `new_big`
+            p3 = restarted.plan_incremental_sync(job_id=job["id"], files=manifest_r2)
+            self.assertEqual(sorted(p3["unchangedPaths"]), ["a_first.txt", "big.bin"])
+            self.assertEqual(p3["uploadPaths"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

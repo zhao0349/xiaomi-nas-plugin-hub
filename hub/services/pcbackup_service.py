@@ -1253,6 +1253,11 @@ class PcBackupBackend:
         except Exception:
             tmp_dest.unlink(missing_ok=True)
             raise
+        if part_file is not None:
+            try:
+                part_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1301,7 +1306,13 @@ class PcBackupBackend:
                 if rel in upload_set:
                     continue
                 prev_entry = committed_prev.get(rel)
-                prev_stat = prev_entry.get("nasStat") if isinstance(prev_entry, dict) else None
+                prev_stat = (
+                    prev_entry.get("nasStat")
+                    if isinstance(prev_entry, dict)
+                    and int(prev_entry.get("size", -1)) == int(meta["size"])
+                    and str(prev_entry.get("sha256") or "") == str(meta["sha256"])
+                    else None
+                )
                 cur_stat = self._verify_target_regular_file(
                     host_target_root,
                     rel,
@@ -1336,14 +1347,22 @@ class PcBackupBackend:
                 expected = sess["targetManifest"][rel]
                 expected_size = int(expected["size"])
                 expected_sha = str(expected["sha256"])
-                if sess.get("commitStarted") and rel in committed_prev:
-                    prev_published = committed_prev[rel]
+                part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
+                part_cand = staging_dir / f"{part_key}.part"
+                prev_published = committed_prev.get(rel)
+                if (
+                    sess.get("commitStarted")
+                    and isinstance(prev_published, dict)
+                    and int(prev_published.get("size", -1)) == expected_size
+                    and str(prev_published.get("sha256") or "") == expected_sha
+                    and (expected_size == 0 or not part_cand.exists())
+                ):
                     already_stat = self._verify_target_regular_file(
                         host_target_root,
                         rel,
                         expected_size,
                         expected_sha,
-                        prev_published.get("nasStat") if isinstance(prev_published, dict) else None,
+                        None,
                     )
                     if already_stat is not None:
                         verified_nas_stats[rel] = already_stat
@@ -1360,8 +1379,7 @@ class PcBackupBackend:
                     part_file: Path | None = None
                     actual_sha = hashlib.sha256(b"").hexdigest()
                 else:
-                    part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
-                    part_file = staging_dir / f"{part_key}.part"
+                    part_file = part_cand
                     actual_sha = self._stream_verify_part_file(part_file, expected_size)
                 if actual_sha != expected_sha:
                     raise SecurityBoundaryError(
