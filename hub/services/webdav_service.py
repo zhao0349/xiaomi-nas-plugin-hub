@@ -789,11 +789,20 @@ class WebdavBackend:
         pw = self._resolve_connection_secret_locked(conn)
         remote_spec = f"remote:{task['remotePath'].lstrip('/')}"
         direction = str(task["direction"])
+        prev_task = dict(task)
         self._running_task_ids.add(task_id)
-        task["status"] = "running"
-        task["serverConfirmedCompleted"] = False
-        task["lastRunText"] = "正在同步 · 后台执行 rclone 传输中"
-        self._persist_locked()
+        try:
+            task["status"] = "running"
+            task["serverConfirmedCompleted"] = False
+            task["lastRunText"] = "正在同步 · 后台执行 rclone 传输中"
+            self._persist_locked()
+        except Exception:
+            self._running_task_ids.discard(task_id)
+            task.clear()
+            task.update(prev_task)
+            if raise_on_error:
+                raise
+            return None
         return dict(task), host_nas_dir, remote_spec, direction, dav_url, user, pw
 
     def _finish_prepared_task(
@@ -844,7 +853,11 @@ class WebdavBackend:
                         if rc == 124
                         else "同步失败 · 请核对远端 WebDAV 连通性或读写权限"
                     )
-                    self._persist_locked()
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        if raise_on_error:
+                            raise
                     if raise_on_error:
                         raise SecurityBoundaryError(
                             "RCLONE_SYNC_FAILED",
@@ -859,7 +872,15 @@ class WebdavBackend:
                     if scheduled
                     else "刚刚完成 · rclone 双向比对校验通过"
                 )
-                self._persist_locked()
+                try:
+                    self._persist_locked()
+                except Exception:
+                    if raise_on_error:
+                        raise
+                    task_ref["status"] = "failed"
+                    task_ref["serverConfirmedCompleted"] = False
+                    task_ref["lastRunText"] = "同步结果写入状态失败 · 请检查宿主机存储空间"
+                    return dict(task_ref)
                 return {"ok": True, "task": dict(task_ref)}
         finally:
             with self._lock:
@@ -913,7 +934,24 @@ class WebdavBackend:
                 daemon=True,
             )
             self._worker_threads.add(worker)
-        worker.start()
+        try:
+            worker.start()
+        except Exception:
+            with self._lock:
+                self._worker_threads.discard(worker)
+                self._running_task_ids.discard(task_id)
+                task_ref = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
+                if task_ref is not None:
+                    task_ref["status"] = "failed"
+                    task_ref["serverConfirmedCompleted"] = False
+                    task_ref["lastRunText"] = "同步启动失败 · 无法启动后台工作线程"
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        pass
+            if raise_on_error:
+                raise
+            return None
         return {"ok": True, "accepted": True, "task": task_snapshot}
 
     def tick_scheduler(self) -> list[str]:

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
+from typing import Any
 from unittest import mock
 import urllib.error
 import urllib.request
@@ -971,6 +973,71 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             self.assertIn("不存在或已被改名", t_after["lastRunText"])
             self.assertFalse(docs_dir.exists())
             self.assertEqual(rclone_calls, [])
+
+    def test_webdav_start_persist_failure_rolls_back_running_state_allowing_retry_and_delete(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            src_dir = pool_mount / "u10001" / "data" / "SyncDocs"
+            src_dir.mkdir(parents=True)
+            (src_dir / "doc.txt").write_bytes(b"hello")
+
+            rclone_calls: list[list[str]] = []
+
+            def fake_rclone(bin_p: str, args: list[str], **_kw: Any) -> tuple[int, str, str]:
+                if args and args[0] == "copy":
+                    rclone_calls.append(args)
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=root / "webdav-enospc-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+                auto_start_scheduler=False,
+            )
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                conn = backend.upsert_connection(
+                    name="CloudDAV",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="secret-password",
+                )
+                task = backend.create_task(
+                    name="文档备份",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    remote_path="/Backup",
+                    schedule="manual",
+                )
+
+                # Simulate disk full (`ENOSPC`) when persisting the `running` start state:
+                with mock.patch.object(
+                    backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "No space left on device")
+                ):
+                    with self.assertRaises(OSError):
+                        backend.run_or_delete_task(task_id=task["id"], action="run_now")
+
+                self.assertEqual(rclone_calls, [])
+                self.assertEqual(len(backend._running_task_ids), 0)
+                self.assertNotEqual(backend.get_status()["tasks"][0]["status"], "running")
+
+                # Once disk space recovers, retrying `run_now` and subsequently `delete` MUST succeed without `TASK_ALREADY_RUNNING`!
+                res = backend.run_or_delete_task(task_id=task["id"], action="run_now")
+                self.assertTrue(res["accepted"])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if backend.get_status()["tasks"][0]["status"] == "completed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(backend.get_status()["tasks"][0]["status"], "completed")
+                self.assertEqual(len(rclone_calls), 1)
+                backend.run_or_delete_task(task_id=task["id"], action="delete")
+                self.assertEqual(backend.get_status()["tasks"], [])
+            backend.close()
 
 
 if __name__ == "__main__":
