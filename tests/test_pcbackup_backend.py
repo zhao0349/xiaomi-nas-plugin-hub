@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from hub.security import SecurityBoundaryError, atomic_write_private_json
-from hub.services.pcbackup_companion import PcBackupCompanionServer
+from hub.services.pcbackup_companion import PcBackupCompanionServer, normalize_origin
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer, validate_backup_rel_path
 
 
@@ -2214,6 +2214,56 @@ class PcBackupBackendTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_pcbackup_companion_handles_malformed_ipv6_origin_and_path(self) -> None:
+        import socket
+
+        self.assertIsNone(normalize_origin("http://[::1"))
+        self.assertEqual(normalize_origin("https://192.168.1.10:8443/"), "https://192.168.1.10:8443")
+
+        comp_srv = PcBackupCompanionServer(
+            address=("127.0.0.1", 0),
+            companion_token="comp-tok-secret-1234",
+            allowed_origins=["https://nas.local:8443"],
+            folder_picker=lambda: "D:\\BackupSrc",
+        )
+        t_comp = threading.Thread(target=comp_srv.serve_forever, daemon=True)
+        t_comp.start()
+        try:
+            cport = comp_srv.server_address[1]
+            # 1. Malformed URL path on GET, OPTIONS, POST -> clean 403/404 JSON instead of 500
+            for method, expected_status, expected_code in (
+                ("GET", 403, "METHOD_OR_ROUTE_FORBIDDEN"),
+                ("OPTIONS", 403, "FORBIDDEN"),
+                ("POST", 404, "NOT_FOUND"),
+            ):
+                req_lines = [
+                    f"{method} http://[::1/bad HTTP/1.1",
+                    f"Host: 127.0.0.1:{cport}",
+                    "Origin: https://nas.local:8443",
+                    "Connection: close",
+                ]
+                if method == "POST":
+                    req_lines.append("Content-Length: 0")
+                with socket.create_connection(("127.0.0.1", cport), timeout=5) as sock:
+                    sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+                    resp = http.client.HTTPResponse(sock)
+                    resp.begin()
+                    self.assertEqual(resp.status, expected_status)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8"))["errorCode"], expected_code)
+
+            # 2. Malformed IPv6 Origin on OPTIONS /api/select-folder -> 403 ORIGIN_NOT_ALLOWLISTED
+            conn = http.client.HTTPConnection("127.0.0.1", cport, timeout=5)
+            try:
+                conn.request("OPTIONS", "/api/select-folder", headers={"Origin": "http://[::1"})
+                resp_orig = conn.getresponse()
+                self.assertEqual(resp_orig.status, 403)
+                self.assertEqual(json.loads(resp_orig.read().decode("utf-8"))["errorCode"], "ORIGIN_NOT_ALLOWLISTED")
+            finally:
+                conn.close()
+        finally:
+            comp_srv.shutdown()
+            comp_srv.server_close()
 
 
 if __name__ == "__main__":

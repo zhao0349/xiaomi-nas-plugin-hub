@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import secrets
+import stat
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -26,21 +28,57 @@ class RegistryError(RuntimeError):
 
 def atomic_write_json(target: Path, payload: Any, mode: int = 0o644) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f"{target.name}.hub-{os.getpid()}.tmp")
+    try:
+        existing = os.lstat(target)
+        if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
+            raise RegistryError(f"Refusing to overwrite non-regular target: {target}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{target.name}.hub-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+    if len(tmp_name.encode("utf-8")) > 255:
+        tmp_name = f".hub-{os.getpid()}-{secrets.token_hex(10)}.tmp"
+    tmp_path = target.parent / tmp_name
     content = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    with tmp_path.open("wb") as handle:
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(tmp_path, flags, mode)
     try:
-        os.chmod(tmp_path, mode)
-    except OSError:
-        pass
-    os.replace(tmp_path, target)
+        written = 0
+        while written < len(content):
+            n = os.write(fd, content[written:])
+            if n <= 0:
+                raise OSError("Short write while writing JSON file")
+            written += n
+        os.fsync(fd)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except Exception:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
     try:
-        os.chmod(target, mode)
-    except OSError:
-        pass
+        if os.name == "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+        if os.name == "nt":
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class RegistryCoordinator:

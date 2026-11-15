@@ -15,7 +15,12 @@ from pathlib import Path
 
 from hub.security import SecurityBoundaryError
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
-from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+from hub.services.webdav_service import (
+    WebdavBackend,
+    WebdavHTTPServer,
+    _webdav_origin_id,
+    validate_remote_webdav_url,
+)
 
 
 class DockerCtlAndWebdavBackendTest(unittest.TestCase):
@@ -1841,6 +1846,16 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     wd_srv.server_close()
             finally:
                 wd.close()
+
+    def test_webdav_malformed_ipv6_url_raises_invalid_webdav_url(self) -> None:
+        for bad_url in ("https://[::1/share", "http://[::1:99999/share"):
+            with self.assertRaises(SecurityBoundaryError) as ctx_val:
+                validate_remote_webdav_url(bad_url)
+            self.assertEqual(ctx_val.exception.code, "INVALID_WEBDAV_URL")
+            self.assertEqual(ctx_val.exception.status, 400)
+            with self.assertRaises(SecurityBoundaryError) as ctx_orig:
+                _webdav_origin_id(bad_url)
+            self.assertEqual(ctx_orig.exception.code, "INVALID_WEBDAV_URL")
 
 
 if __name__ == "__main__":

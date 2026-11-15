@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -127,7 +127,10 @@ def prepare_unix_socket_path(
 
 
 def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
-    parsed = urlparse(raw_path).path or "/"
+    try:
+        parsed = urlparse(raw_path).path or "/"
+    except ValueError:
+        return "", "/", None
     match = HUB_ROUTE_RE.match(parsed)
     if not match:
         return "", parsed, None
@@ -391,7 +394,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get("X-Hub-Session", "").strip()
         if hdr:
             return hdr
-        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
         morsel = cookie.get(COOKIE_NAME)
         return morsel.value if morsel else None
 
@@ -532,10 +538,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if origin:
             if origin.lower() == "null":
                 return False
-            parsed_origin = urlparse(origin)
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return False
             if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
                 return False
-            if host and parsed_origin.netloc.lower() != host.lower():
+            if not host or parsed_origin.netloc.lower() != host.lower():
                 return False
         return True
 
@@ -625,10 +634,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return sess
 
     def _resolve_static(self, base_dir: Path, rel_url: str) -> Path | None:
-        candidate = (base_dir / unquote(rel_url).lstrip("/")).resolve()
+        rel_clean = unquote(rel_url).lstrip("/")
+        if "\x00" in rel_clean:
+            return None
         try:
+            candidate = (base_dir / rel_clean).resolve()
             candidate.relative_to(base_dir.resolve())
-        except ValueError:
+        except (ValueError, OSError):
             return None
         return candidate if candidate.is_file() else None
 
@@ -704,7 +716,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return val
 
     def do_GET(self) -> None:
-        parsed_raw = urlparse(self.path)
+        try:
+            parsed_raw = urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path == "/healthz":
             self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
@@ -770,8 +789,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         "catalog": status_data,
                     },
                 )
-            except HubError as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            except HubError:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {
+                        "ok": False,
+                        "errorCode": "CATALOG_LOAD_FAILED",
+                        "error": "插件目录校验或加载失败，请检查宿主机插件仓库签名与配置",
+                    },
+                )
             return
 
         if req_path.startswith("/catalog/icons/"):
@@ -805,6 +831,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self) -> None:
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         if getattr(getattr(self, "server", None), "health_only", False):
             self._drain_small_request_body()
             self._send_json(
@@ -814,6 +849,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path == "/api/auth/login":
+            if not self._check_same_origin_headers():
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源登录请求"},
+                )
+                return
             if self._has_conflicting_client_identity():
                 self._drain_small_request_body()
                 self._send_json(
@@ -1011,8 +1053,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(body.get("id"), str):
                 raise HubError("Request body must provide string field 'id'")
             pkg_id = body["id"].strip()
-            if not MUTATION_LOCK.acquire(blocking=False):
-                raise HubError("另一个插件操作正在进行，请稍候")
+        except HubError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_REQUEST", "error": "插件请求参数无效"},
+            )
+            return
+
+        if not MUTATION_LOCK.acquire(blocking=False):
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"ok": False, "errorCode": "OPERATION_IN_PROGRESS", "error": "另一个插件操作正在进行，请稍候"},
+            )
+            return
+        try:
             try:
                 if req_path == "/api/install":
                     res = self.hub_server.installer.install(pkg_id)
@@ -1022,7 +1076,21 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 MUTATION_LOCK.release()
             self._send_json(HTTPStatus.OK, res)
         except HubError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            detail = str(exc)
+            if (
+                "Invalid plugin id" in detail
+                or "Package not found in catalog" in detail
+                or "is not managed by Plugin Hub" in detail
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "errorCode": "PLUGIN_NOT_AVAILABLE", "error": "目标插件不可用或未受社区插件中心托管"},
+                )
+            else:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "errorCode": "PLUGIN_OPERATION_FAILED", "error": "插件操作未完成，请检查宿主机服务状态后重试"},
+                )
         except Exception:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,

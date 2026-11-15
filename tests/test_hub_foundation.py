@@ -11,6 +11,7 @@ from unittest.mock import patch
 from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
 from hub.registry import RegistryCoordinator, RegistryError
+from hub.security import SecurityBoundaryError
 from hub.signing import (
     SignatureError,
     ensure_signing_key,
@@ -332,6 +333,24 @@ class HubFoundationTest(unittest.TestCase):
             with self.assertRaisesRegex(HubError, "manifest id mismatch"):
                 installer.uninstall("otherapp")
             self.assertTrue((installer.state_dir / "demoapp.json").is_file())
+
+            # Symlinked state/<id>.json MUST be rejected by both _read_state_file and uninstall()
+            outside_state = work / "outside-evilapp.json"
+            evil_doc = json.loads(json.dumps(demo_state))
+            evil_doc["manifest"]["id"] = "evilapp"
+            outside_state.write_text(json.dumps(evil_doc), encoding="utf-8")
+            sym_state = installer.state_dir / "evilapp.json"
+            try:
+                sym_state.symlink_to(outside_state)
+            except OSError:
+                sym_state = None
+            if sym_state is not None:
+                with self.assertRaises(SecurityBoundaryError):
+                    installer._read_state_file(sym_state)
+                with self.assertRaisesRegex(HubError, "not managed by Plugin Hub"):
+                    installer.uninstall("evilapp")
+                self.assertTrue((installer.state_dir / "demoapp.json").is_file())
+                self.assertTrue(outside_state.is_file())
 
 
 if __name__ == "__main__":

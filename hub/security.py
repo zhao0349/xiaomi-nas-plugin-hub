@@ -28,7 +28,7 @@ import struct
 import threading
 import time
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -576,16 +576,24 @@ class DataPoolSandbox:
         if stat.S_ISLNK(parent_lst.st_mode) or not stat.S_ISDIR(parent_lst.st_mode):
             return []
         discovered: set[str] = {norm_parent}
-        for child in sorted(parent_host.iterdir(), key=lambda p: p.name):
-            try:
-                lst = os.lstat(child)
-            except OSError:
-                continue
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
-                continue
+        try:
+            entries = sorted(parent_host.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return []
+        for child in entries:
             if child.name.startswith("."):
                 continue
-            rel = child.resolve().relative_to(self.data_root).as_posix()
+            try:
+                lst = os.lstat(child)
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                    continue
+                resolved_child = child.resolve(strict=True)
+                rel = resolved_child.relative_to(self.data_root).as_posix()
+                lst_after = os.lstat(child)
+                if stat.S_ISLNK(lst_after.st_mode) or not stat.S_ISDIR(lst_after.st_mode):
+                    continue
+            except (OSError, ValueError):
+                continue
             discovered.add(f"{self.default_logical_root}/{rel}")
         return sorted(discovered)
 
@@ -1082,24 +1090,36 @@ class LanAuthManager:
         cand_verifier = derive_domain_key(candidate, "lan-bootstrap-login")
         return secrets.compare_digest(cand_verifier, self._bootstrap_verifier)
 
-    def _verify_totp_locked(self, secret_b32: str, code: str) -> bool:
+    def _match_totp_step_locked(
+        self,
+        secret_b32: str,
+        code: str,
+        *,
+        enforce_last_step: bool = True,
+    ) -> int | None:
         cleaned = (code or "").strip()
         if not re.fullmatch(r"[0-9]{6}", cleaned):
-            return False
+            return None
         now = int(self.wall_clock())
         current_step = now // 30
         last_step = self._state.get("lastUsedTotpStep")
         for delta in (0, -1, 1):
             step = current_step + delta
-            if isinstance(last_step, int) and step <= last_step:
+            if enforce_last_step and isinstance(last_step, int) and step <= last_step:
                 continue
             expected = compute_totp_code(secret_b32, for_time=step * 30)
             if secrets.compare_digest(expected, cleaned):
-                prev_state = dict(self._state)
-                self._state["lastUsedTotpStep"] = step
-                self._persist_locked(prev_state)
-                return True
-        return False
+                return step
+        return None
+
+    def _verify_totp_locked(self, secret_b32: str, code: str) -> bool:
+        matched_step = self._match_totp_step_locked(secret_b32, code, enforce_last_step=True)
+        if matched_step is None:
+            return False
+        prev_state = dict(self._state)
+        self._state["lastUsedTotpStep"] = matched_step
+        self._persist_locked(prev_state)
+        return True
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
@@ -1244,16 +1264,21 @@ class LanAuthManager:
                     "当前没有待确认的 TOTP 绑定会话",
                     int(HTTPStatus.BAD_REQUEST),
                 )
-            if not self._verify_totp_locked(pending, code):
+            matched_step = self._match_totp_step_locked(pending, code, enforce_last_step=False)
+            if matched_step is None:
                 raise SecurityBoundaryError(
                     "INVALID_TOTP_CODE",
                     "TOTP 动态验证码核验未通过，原安全设置保持不变",
                     int(HTTPStatus.BAD_REQUEST),
                 )
             prev_state = dict(self._state)
+            prev_last = prev_state.get("lastUsedTotpStep")
             self._state["totpSecretB32"] = pending
             self._state["pendingTotpSecretB32"] = None
             self._state["totpEnabled"] = True
+            self._state["lastUsedTotpStep"] = (
+                max(prev_last, matched_step) if isinstance(prev_last, int) else matched_step
+            )
             self._persist_locked(prev_state)
 
     def disable_totp(self, *, current_secret: str, totp_code: str) -> None:
@@ -1540,7 +1565,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         return
 
     def parse_route(self) -> tuple[str, str, str | None]:
-        parsed = urlparse(self.path).path or "/"
+        try:
+            parsed = urlparse(self.path).path or "/"
+        except ValueError:
+            return "", "/", None
         m = self.zt_server._route_re.match(parsed)
         if not m:
             return "", parsed, None
@@ -1607,7 +1635,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get(self.zt_server.session_header_name, "").strip()
         if hdr:
             return hdr
-        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
         morsel = cookie.get(self.zt_server.cookie_name)
         return morsel.value if morsel else None
 
@@ -1722,10 +1753,13 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if origin:
             if origin.lower() == "null":
                 return False
-            parsed_origin = urlparse(origin)
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return False
             if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
                 return False
-            if host and parsed_origin.netloc.lower() != host.lower():
+            if not host or parsed_origin.netloc.lower() != host.lower():
                 return False
         return True
 
@@ -1900,10 +1934,14 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
             return
 
-        candidate = (ui_dir / unquote(sub_path).lstrip("/")).resolve()
+        rel_clean = unquote(sub_path).lstrip("/")
+        if "\x00" in rel_clean:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
         try:
+            candidate = (ui_dir / rel_clean).resolve()
             candidate.relative_to(ui_dir.resolve())
-        except ValueError:
+        except (ValueError, OSError):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         if not candidate.is_file():
@@ -1921,7 +1959,14 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), mime)
 
     def do_GET(self) -> None:
-        parsed_raw = urlparse(self.path)
+        try:
+            parsed_raw = urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         base_prefix, sub_path, _ = self.parse_route()
         if sub_path == "/healthz" or (
             self.zt_server.health_only and sub_path in self.zt_server.health_paths
@@ -1963,6 +2008,15 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self) -> None:
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         base_prefix, sub_path, _ = self.parse_route()
         if self.zt_server.health_only:
             self._drain_small_request_body()

@@ -95,8 +95,10 @@ const HubStoreScreen: React.FC = () => {
   const [requiresLanLogin, setRequiresLanLogin] = useState<boolean>(false);
   const [lanUserId, setLanUserId] = useState<string>('u10001');
   const [lanAdminToken, setLanAdminToken] = useState<string>('');
+  const [lanTotpCode, setLanTotpCode] = useState<string>('');
   const [lanLoginBusy, setLanLoginBusy] = useState<boolean>(false);
   const [lanLoginError, setLanLoginError] = useState<string | null>(null);
+  const totpInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -273,6 +275,7 @@ const HubStoreScreen: React.FC = () => {
     event.preventDefault();
     const trimmedUser = lanUserId.trim();
     const trimmedToken = lanAdminToken.trim();
+    const trimmedTotp = lanTotpCode.trim();
     if (!trimmedUser || !trimmedToken) {
       setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
       return;
@@ -281,20 +284,31 @@ const HubStoreScreen: React.FC = () => {
     setLanLoginBusy(true);
     setLanLoginError(null);
     try {
+      const loginPayload: { userId: string; token: string; totpCode?: string } = {
+        userId: trimmedUser,
+        token: trimmedToken,
+      };
+      if (trimmedTotp) {
+        loginPayload.totpCode = trimmedTotp;
+      }
       const resp = await fetch(hubUrl('api/auth/login'), {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: trimmedUser, token: trimmedToken }),
+        body: JSON.stringify(loginPayload),
       });
       const body = (await resp.json().catch(() => null)) as {
         ok?: boolean;
         sessionToken?: string;
         csrfToken?: string;
+        errorCode?: string;
         error?: string;
       } | null;
 
       if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
+        if (body?.errorCode === 'MFA_TOTP_REQUIRED' || body?.errorCode === 'INVALID_TOTP_CODE') {
+          totpInputRef.current?.focus();
+        }
         throw new Error(body?.error || '登录验证失败，请核对账号白名单与管理令牌');
       }
 
@@ -313,6 +327,7 @@ const HubStoreScreen: React.FC = () => {
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
+      setLanTotpCode('');
       setRequiresLanLogin(false);
       showToast('已通过局域网管理认证');
       await fetchCatalog(false, body.sessionToken);
@@ -529,7 +544,7 @@ const HubStoreScreen: React.FC = () => {
                   autoComplete="username"
                 />
               </div>
-              <div style={{ marginBottom: 16 }}>
+              <div style={{ marginBottom: 12 }}>
                 <label htmlFor="lan-admin-token" className="hg-field-label">
                   插件中心管理令牌（Admin Token）
                 </label>
@@ -541,6 +556,23 @@ const HubStoreScreen: React.FC = () => {
                   onChange={(e) => setLanAdminToken(e.target.value)}
                   placeholder="请输入 admin-token 文件内容"
                   autoComplete="current-password"
+                />
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label htmlFor="lan-totp-code" className="hg-field-label">
+                  动态验证码（仅启用 TOTP 双因素时填写）
+                </label>
+                <input
+                  ref={totpInputRef}
+                  id="lan-totp-code"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  className="hg-text-input"
+                  value={lanTotpCode}
+                  onChange={(e) => setLanTotpCode(e.target.value)}
+                  placeholder="6 位数字验证码（未启用可留空）"
+                  autoComplete="one-time-code"
                 />
               </div>
               {lanLoginError && (

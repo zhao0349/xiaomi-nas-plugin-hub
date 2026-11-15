@@ -1488,6 +1488,164 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_post_origin_empty_host_cookie_error_malformed_url_and_fail_closed_session_key(self) -> None:
+        import http.client
+        import socket
+        import threading
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ui_dir = work / "dm-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf-token" content="__CSRF_TOKEN__"><meta name="session-token" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+
+            # 1. health_only=True skips loading/creating session.key
+            health_state = work / "health-state"
+            health_backend = dm.DeviceMonitorBackend(
+                state_dir=health_state,
+                pool_mount=work / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+            health_srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=health_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                health_only=True,
+            )
+            try:
+                self.assertEqual(health_srv.secret_key, b"")
+                self.assertFalse((health_state / "session.key").exists())
+            finally:
+                health_srv.server_close()
+
+            # 2. _load_or_create_secret fails closed on truncated/corrupted or symlinked session.key
+            corrupt_key = work / "corrupt.key"
+            corrupt_key.write_bytes(b"too-short")
+            with self.assertRaises(OSError):
+                dm.DeviceManagerHTTPServer._load_or_create_secret(corrupt_key)
+
+            real_key = work / "real.key"
+            real_key.write_bytes(b"k" * 32)
+            sym_key = work / "sym.key"
+            can_symlink = True
+            try:
+                sym_key.symlink_to(real_key)
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                with self.assertRaises(OSError):
+                    dm.DeviceManagerHTTPServer._load_or_create_secret(sym_key)
+
+            # 3. HTTP boundary checks: POST Origin / empty Host, CookieError, INVALID_URL, and %00 static path
+            dm_backend = dm.DeviceMonitorBackend(
+                state_dir=work / "dm-state",
+                pool_mount=work / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+            srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                mtls_hdrs = {
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/devicemanager/index.html", headers=mtls_hdrs),
+                    timeout=5,
+                ) as resp_idx:
+                    html = resp_idx.read().decode("utf-8")
+                csrf_tok = html.split('name="csrf-token" content="')[1].split('"')[0]
+                sess_tok = html.split('name="session-token" content="')[1].split('"')[0]
+
+                # Malformed URL on GET & POST -> 400 INVALID_URL
+                for method in ("GET", "POST"):
+                    req_lines = [
+                        f"{method} http://[::1/bad HTTP/1.1",
+                        f"Host: 127.0.0.1:{port}",
+                        "Connection: close",
+                    ]
+                    body_bytes = b"{}" if method == "POST" else b""
+                    if method == "POST":
+                        req_lines.append(f"Content-Length: {len(body_bytes)}")
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii") + body_bytes)
+                        r_url = http.client.HTTPResponse(sock)
+                        r_url.begin()
+                        self.assertEqual(r_url.status, 400)
+                        self.assertEqual(json.loads(r_url.read().decode("utf-8"))["errorCode"], "INVALID_URL")
+
+                # %00 in static path -> 404
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/devicemanager/assets%00.js",
+                        headers={**mtls_hdrs, "X-DeviceManager-Session": sess_tok},
+                    )
+                    r_null = conn.getresponse()
+                    self.assertEqual(r_null.status, 404)
+                    r_null.read()
+                finally:
+                    conn.close()
+
+                # CookieError on malformed Cookie -> 401 cleanly
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/devicemanager/api/live",
+                        headers={"Cookie": "bad=1; $Port"},
+                    )
+                    r_cook = conn.getresponse()
+                    self.assertEqual(r_cook.status, 401)
+                    r_cook.read()
+                finally:
+                    conn.close()
+
+                # POST Origin mismatch / malformed Origin / empty Host -> 403 CROSS_ORIGIN_DENIED
+                payload = json.dumps({"enabled": False}).encode("utf-8")
+                for bad_origin, hdr_host in (
+                    ("https://evil.example", f"127.0.0.1:{port}"),
+                    ("null", f"127.0.0.1:{port}"),
+                    ("http://[::1", f"127.0.0.1:{port}"),
+                    (f"http://127.0.0.1:{port}", ""),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.putrequest("POST", "/plugin/10001/devicemanager/api/ups/policy", skip_host=True)
+                        conn.putheader("Host", hdr_host)
+                        conn.putheader("Origin", bad_origin)
+                        conn.putheader("Content-Type", "application/json")
+                        conn.putheader("Content-Length", str(len(payload)))
+                        conn.putheader("X-DeviceManager-Session", sess_tok)
+                        conn.putheader("X-CSRF-Token", csrf_tok)
+                        for hk, hv in mtls_hdrs.items():
+                            conn.putheader(hk, hv)
+                        conn.endheaders(payload)
+                        r_orig = conn.getresponse()
+                        self.assertEqual(r_orig.status, 403)
+                        self.assertEqual(json.loads(r_orig.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+                    finally:
+                        conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

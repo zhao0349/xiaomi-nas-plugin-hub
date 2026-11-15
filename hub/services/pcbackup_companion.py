@@ -47,7 +47,10 @@ def normalize_origin(origin: str) -> str | None:
     trimmed = (origin or "").strip().rstrip("/")
     if not trimmed:
         return None
-    parsed = urlparse(trimmed)
+    try:
+        parsed = urlparse(trimmed)
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path not in ("", "/"):
         return None
     if parsed.query or parsed.fragment or parsed.username or parsed.password:
@@ -203,8 +206,14 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _safe_request_path(self) -> str | None:
+        try:
+            return urlparse(self.path).path
+        except ValueError:
+            return None
+
     def do_OPTIONS(self) -> None:
-        req_path = urlparse(self.path).path
+        req_path = self._safe_request_path()
         if req_path != "/api/select-folder" or not self._is_valid_loopback_host():
             self._send_json(
                 HTTPStatus.FORBIDDEN,
@@ -237,7 +246,7 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        req_path = urlparse(self.path).path
+        req_path = self._safe_request_path()
         if req_path == "/healthz" and self._is_valid_loopback_host():
             self._send_json(
                 HTTPStatus.OK,
@@ -250,7 +259,7 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
-        req_path = urlparse(self.path).path
+        req_path = self._safe_request_path()
         self._drain_small_body()
         if not self._is_valid_loopback_host():
             self._send_json(

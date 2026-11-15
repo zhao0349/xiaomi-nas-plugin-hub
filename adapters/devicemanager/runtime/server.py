@@ -33,7 +33,7 @@ import threading
 import time
 from datetime import datetime
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -1371,7 +1371,10 @@ NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"
 
 def parse_plugin_route(raw_path: str) -> tuple[str, str, str | None]:
     """Parse optional `/plugin/<uid>/devicemanager` prefix into (base_prefix, sub_path, route_user)."""
-    parsed = urlparse(raw_path).path
+    try:
+        parsed = urlparse(raw_path).path
+    except ValueError:
+        return "", "/", None
     match = re.match(r"^(/plugin/([^/]+)/devicemanager)(/.*)?$", parsed)
     if match:
         base_prefix = match.group(1)
@@ -1453,7 +1456,11 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
             if admin_users is not None
             else {self.user_id, self.uid_num}
         )
-        self.secret_key = self._load_or_create_secret(backend.state_dir / "session.key")
+        self.secret_key = (
+            b""
+            if health_only
+            else self._load_or_create_secret(backend.state_dir / "session.key")
+        )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")
@@ -1513,18 +1520,13 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
 
     @staticmethod
     def _load_or_create_secret(key_file: Path) -> bytes:
-        try:
-            if key_file.exists() or key_file.is_symlink():
-                raw = _read_regular_file_bytes(key_file, max_bytes=4096)
-                if len(raw) >= 32:
-                    return hmac.new(raw, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
-        except OSError:
-            pass
+        if key_file.exists() or key_file.is_symlink():
+            raw = _read_regular_file_bytes(key_file, max_bytes=4096)
+            if len(raw) < 32:
+                raise OSError(f"Corrupted session key file: {key_file}")
+            return hmac.new(raw, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
         secret = secrets.token_bytes(32)
-        try:
-            _atomic_write_bytes(key_file, secret, mode=0o600)
-        except OSError:
-            pass
+        _atomic_write_bytes(key_file, secret, mode=0o600)
         return hmac.new(secret, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
 
 
@@ -1626,7 +1628,10 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get("X-DeviceManager-Session", "").strip()
         if hdr:
             return hdr
-        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
         morsel = cookie.get(COOKIE_NAME)
         return morsel.value if morsel else None
 
@@ -1745,6 +1750,25 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _check_same_origin_headers(self) -> bool:
+        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_site and sec_site not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin", "").strip()
+        host = self.headers.get("Host", "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return False
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return False
+            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
+                return False
+            if not host or parsed_origin.netloc.lower() != host.lower():
+                return False
+        return True
+
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):
             if mutate:
@@ -1772,12 +1796,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             )
             return None
         if mutate:
-            sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-            if sec_site and sec_site not in ("same-origin", "none"):
+            if not self._check_same_origin_headers():
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": "拒绝跨源状态变更请求"},
+                    {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源状态变更请求"},
                 )
                 return None
             csrf_hdr = self.headers.get("X-CSRF-Token", "").strip()
@@ -1791,10 +1814,13 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return sess
 
     def _resolve_static(self, rel_path: str) -> Path | None:
-        candidate = (self.dm_server.ui_dir / unquote(rel_path).lstrip("/")).resolve()
+        rel_clean = unquote(rel_path).lstrip("/")
+        if "\x00" in rel_clean:
+            return None
         try:
+            candidate = (self.dm_server.ui_dir / rel_clean).resolve()
             candidate.relative_to(self.dm_server.ui_dir.resolve())
-        except ValueError:
+        except (ValueError, OSError):
             return None
         return candidate if candidate.is_file() else None
 
@@ -1836,6 +1862,14 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         base_prefix, sub_path = normalize_plugin_route(self.path)
         if sub_path == "/healthz":
             self._send_json(
@@ -1878,6 +1912,15 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
 
     def do_POST(self) -> None:
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         if getattr(getattr(self, "server", None), "health_only", False):
             self._drain_small_request_body()
             self._send_json(

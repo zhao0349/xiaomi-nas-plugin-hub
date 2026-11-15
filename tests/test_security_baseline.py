@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import http.cookiejar
 import json
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -15,7 +17,9 @@ import urllib.request
 from pathlib import Path
 
 import adapters.devicemanager.runtime.server as dm_server
-from hub.installer import HubInstaller
+import hub.server as hub_server_mod
+from hub.installer import HubError, HubInstaller
+from hub.registry import RegistryError, atomic_write_json
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -1057,6 +1061,385 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 hub_srv.shutdown()
                 hub_srv.server_close()
+
+    def test_totp_same_step_rotation_http_malformed_inputs_sanitized_hub_errors_and_registry_atomic_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeMonotonicClock(1_760_001_200.0)  # step 58666706 + 40 -> clean step
+
+            # 1. Same-step TOTP rotation succeeds without waiting 30s, keeps monotonic step, and rolls back cleanly
+            auth_file = root / "security" / "lan-auth.json"
+            mgr = LanAuthManager(auth_file, bootstrap_secret="boot-secret-2026-long", wall_clock=clock)
+            secret_1 = mgr.begin_totp_enrollment(current_secret="boot-secret-2026-long")
+            code_1 = compute_totp_code(secret_1, for_time=int(clock()))
+            mgr.confirm_totp_enrollment(code=code_1)
+
+            clock.advance(60.0)
+            step_rot = int(clock()) // 30
+            code_1_rot = compute_totp_code(secret_1, for_time=int(clock()))
+            secret_2 = mgr.begin_totp_enrollment(
+                current_secret="boot-secret-2026-long",
+                totp_code=code_1_rot,
+            )
+            code_2_same_step = compute_totp_code(secret_2, for_time=int(clock()))
+            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("disk full")):
+                with self.assertRaises(SecurityBoundaryError) as ctx_rot_fail:
+                    mgr.confirm_totp_enrollment(code=code_2_same_step)
+                self.assertEqual(ctx_rot_fail.exception.code, "AUTH_PERSIST_FAILED")
+            # Rollback preserves original active secret_1 and pending secret_2
+            mgr.confirm_totp_enrollment(code=code_2_same_step)
+            self.assertEqual(json.loads(auth_file.read_text(encoding="utf-8"))["lastUsedTotpStep"], step_rot)
+            # Replay of code_2 within the same step is rejected; next step succeeds
+            ok_replay, _, _ = mgr.authenticate_login("boot-secret-2026-long", code_2_same_step)
+            self.assertFalse(ok_replay)
+            # Rotating via delta=-1 when lastUsedTotpStep is ahead MUST NOT regress lastUsedTotpStep
+            code_2_prev = compute_totp_code(secret_2, for_time=(step_rot - 1) * 30)
+            clock.advance(30.0)
+            code_2_next = compute_totp_code(secret_2, for_time=int(clock()))
+            secret_3 = mgr.begin_totp_enrollment(
+                current_secret="boot-secret-2026-long",
+                totp_code=code_2_next,
+            )
+            # At step_rot + 1, confirm secret_3 with delta=-1 (step_rot < lastUsedTotpStep == step_rot + 1)
+            code_3_delta_minus_1 = compute_totp_code(secret_3, for_time=step_rot * 30)
+            self.assertNotEqual(code_2_prev, "")
+            mgr.confirm_totp_enrollment(code=code_3_delta_minus_1)
+            self.assertEqual(json.loads(auth_file.read_text(encoding="utf-8"))["lastUsedTotpStep"], step_rot + 1)
+
+            # 2. DataPoolSandbox.list_directories skips symlinks and tolerates TOCTOU OSError/swap
+            pool_mount = root / "pool0"
+            good_dir = pool_mount / "u10001" / "data" / "Media"
+            outside_dir = root / "outside-secret"
+            good_dir.mkdir(parents=True)
+            outside_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
+            can_symlink = True
+            try:
+                (pool_mount / "u10001" / "data" / "SymLinkDir").symlink_to(outside_dir, target_is_directory=True)
+            except OSError:
+                can_symlink = False
+            self.assertEqual(
+                sandbox.list_directories(),
+                ["/nas/pool0/u10001/data", "/nas/pool0/u10001/data/Media"],
+            )
+            real_lstat = os.lstat
+            lstat_calls = {"count": 0}
+
+            def flaky_lstat(path_arg: os.PathLike[str] | str, *args: object, **kwargs: object) -> os.stat_result:
+                res = real_lstat(path_arg, *args, **kwargs)
+                if Path(path_arg) == good_dir:
+                    lstat_calls["count"] += 1
+                    if lstat_calls["count"] == 2:
+                        raise FileNotFoundError("vanished during TOCTOU race")
+                return res
+
+            with unittest.mock.patch("hub.security.os.lstat", side_effect=flaky_lstat):
+                self.assertEqual(sandbox.list_directories(), ["/nas/pool0/u10001/data"])
+
+            # 3. ZeroTrustPluginRequestHandler handles malformed URL, CookieError, %00, and empty Host + Origin
+            zt_ui = root / "zt-ui-2"
+            zt_ui.mkdir()
+            (zt_ui / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+
+            class ProbeHandler2(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=False):
+                            return
+                        self._send_json(200, {"ok": True})
+                        return
+                    super().handle_api_get(base_prefix, sub_path, query)
+
+                def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+                    if sub_path == "/api/ok":
+                        if not self._require_auth(mutate=True):
+                            return
+                        self._drain_small_request_body()
+                        self._send_json(200, {"ok": True})
+                        return
+                    super().handle_api_post(base_prefix, sub_path)
+
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                ProbeHandler2,
+                plugin_id="probe",
+                ui_key="probe",
+                cookie_name="xiaomi_probe_session",
+                session_header_name="X-Probe-Session",
+                state_dir=root / "zt-state-2",
+                ui_dir=zt_ui,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="proxy-tok-2",
+            )
+            t_zt = threading.Thread(target=zt_srv.serve_forever, daemon=True)
+            t_zt.start()
+            try:
+                port = zt_srv.server_address[1]
+                mtls_hdrs = {
+                    "X-Xiaomi-Proxy-Token": "proxy-tok-2",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/probe/index.html", headers=mtls_hdrs),
+                    timeout=5,
+                ) as resp_idx:
+                    zt_csrf, zt_sess = resp_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                for method, req_target in (("GET", "http://[::1/bad"), ("POST", "http://[::1/bad")):
+                    req_lines = [
+                        f"{method} {req_target} HTTP/1.1",
+                        f"Host: 127.0.0.1:{port}",
+                        "Connection: close",
+                    ]
+                    body_bytes = b"{}" if method == "POST" else b""
+                    if method == "POST":
+                        req_lines.append(f"Content-Length: {len(body_bytes)}")
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii") + body_bytes)
+                        resp = http.client.HTTPResponse(sock)
+                        resp.begin()
+                        self.assertEqual(resp.status, 400)
+                        self.assertEqual(json.loads(resp.read().decode("utf-8"))["errorCode"], "INVALID_URL")
+
+                # Null byte in static path -> 404 (not 500)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/plugin/10001/probe/evil%00.js", headers={**mtls_hdrs, "X-Probe-Session": zt_sess})
+                    resp_null = conn.getresponse()
+                    self.assertEqual(resp_null.status, 404)
+                    resp_null.read()
+                finally:
+                    conn.close()
+
+                # Malformed Cookie header (CookieError) -> 401 (no unhandled exception)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/plugin/10001/probe/api/ping", headers={"Cookie": "bad=1; $Port"})
+                    resp_cookie = conn.getresponse()
+                    self.assertEqual(resp_cookie.status, 401)
+                    resp_cookie.read()
+                finally:
+                    conn.close()
+
+                # Empty Host + Origin on POST mutation -> 403 CROSS_ORIGIN_DENIED
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("POST", "/plugin/10001/probe/api/ok", skip_host=True)
+                    conn.putheader("Host", "")
+                    conn.putheader("Origin", f"http://127.0.0.1:{port}")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", "2")
+                    conn.putheader("X-Probe-Session", zt_sess)
+                    conn.putheader("X-CSRF-Token", zt_csrf)
+                    for hk, hv in mtls_hdrs.items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders(b"{}")
+                    resp_empty_host = conn.getresponse()
+                    self.assertEqual(resp_empty_host.status, 403)
+                    self.assertEqual(json.loads(resp_empty_host.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+                finally:
+                    conn.close()
+            finally:
+                zt_srv.shutdown()
+                zt_srv.server_close()
+
+            # 4. HubRequestHandler enforces login Origin/empty-Host, CookieError, INVALID_URL, %00, and sanitized HubErrors
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat-2"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub2.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "hub-nas-2"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                trusted_proxy=False,
+            )
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                hport = hub_srv.server_address[1]
+                # Cross-origin & malformed Origin on /api/auth/login -> 403 CROSS_ORIGIN_DENIED
+                for bad_origin, hdr_host in (
+                    ("https://evil.example", f"127.0.0.1:{hport}"),
+                    ("http://[::1", f"127.0.0.1:{hport}"),
+                    (f"http://127.0.0.1:{hport}", ""),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", hport, timeout=5)
+                    try:
+                        conn.putrequest("POST", "/api/auth/login", skip_host=True)
+                        conn.putheader("Host", hdr_host)
+                        conn.putheader("Origin", bad_origin)
+                        conn.putheader("Content-Type", "application/json")
+                        payload_b = json.dumps({"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"}).encode("utf-8")
+                        conn.putheader("Content-Length", str(len(payload_b)))
+                        conn.endheaders(payload_b)
+                        r_orig = conn.getresponse()
+                        self.assertEqual(r_orig.status, 403)
+                        self.assertEqual(json.loads(r_orig.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+                    finally:
+                        conn.close()
+
+                # Malformed URL, %00 static, and CookieError
+                for method, path_arg in (("GET", "http://[::1/bad"), ("POST", "http://[::1/bad")):
+                    req_lines = [
+                        f"{method} {path_arg} HTTP/1.1",
+                        f"Host: 127.0.0.1:{hport}",
+                        "Connection: close",
+                    ]
+                    body_bytes = b"{}" if method == "POST" else b""
+                    if method == "POST":
+                        req_lines.append(f"Content-Length: {len(body_bytes)}")
+                    with socket.create_connection(("127.0.0.1", hport), timeout=5) as sock:
+                        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii") + body_bytes)
+                        r_url = http.client.HTTPResponse(sock)
+                        r_url.begin()
+                        self.assertEqual(r_url.status, 400)
+                        self.assertEqual(json.loads(r_url.read().decode("utf-8"))["errorCode"], "INVALID_URL")
+
+                conn = http.client.HTTPConnection("127.0.0.1", hport, timeout=5)
+                try:
+                    conn.request("GET", "/assets/hub-store%00.js")
+                    r_null = conn.getresponse()
+                    self.assertEqual(r_null.status, 404)
+                    r_null.read()
+                finally:
+                    conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", hport, timeout=5)
+                try:
+                    conn.request("GET", "/api/catalog", headers={"Cookie": "bad=1; $Port"})
+                    r_cook = conn.getresponse()
+                    self.assertEqual(r_cook.status, 401)
+                    r_cook.read()
+                finally:
+                    conn.close()
+
+                # Login legitimately via LAN direct endpoint to test sanitized HubError responses
+                login_req = urllib.request.Request(
+                    f"http://127.0.0.1:{hport}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(login_req, timeout=5) as r_log:
+                    auth_data = json.loads(r_log.read().decode("utf-8"))
+                hub_hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Hub-Session": auth_data["sessionToken"],
+                    "X-CSRF-Token": auth_data["csrfToken"],
+                }
+
+                with unittest.mock.patch.object(hub_inst, "catalog_status", side_effect=HubError("SECRET_INTERNAL_CATALOG_DIAG")):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_cat:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"http://127.0.0.1:{hport}/api/catalog", headers={"X-Hub-Session": auth_data["sessionToken"]}),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_cat.exception.code, 500)
+                    cat_raw = ctx_cat.exception.read().decode("utf-8")
+                    ctx_cat.exception.close()
+                    self.assertEqual(json.loads(cat_raw)["errorCode"], "CATALOG_LOAD_FAILED")
+                    self.assertNotIn("SECRET_INTERNAL_CATALOG_DIAG", cat_raw)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad_req:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"http://127.0.0.1:{hport}/api/install", data=b"{}", headers=hub_hdrs, method="POST"),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_bad_req.exception.code, 400)
+                self.assertEqual(json.loads(ctx_bad_req.exception.read().decode("utf-8"))["errorCode"], "INVALID_REQUEST")
+                ctx_bad_req.exception.close()
+
+                self.assertTrue(hub_server_mod.MUTATION_LOCK.acquire(blocking=False))
+                try:
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_busy:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"http://127.0.0.1:{hport}/api/install",
+                                data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
+                                headers=hub_hdrs,
+                                method="POST",
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_busy.exception.code, 409)
+                    self.assertEqual(json.loads(ctx_busy.exception.read().decode("utf-8"))["errorCode"], "OPERATION_IN_PROGRESS")
+                    ctx_busy.exception.close()
+                finally:
+                    hub_server_mod.MUTATION_LOCK.release()
+
+                with unittest.mock.patch.object(hub_inst, "install", side_effect=HubError("Package not found in catalog: nonexistent")):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_na:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"http://127.0.0.1:{hport}/api/install",
+                                data=json.dumps({"id": "nonexistent"}).encode("utf-8"),
+                                headers=hub_hdrs,
+                                method="POST",
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_na.exception.code, 400)
+                    na_raw = ctx_na.exception.read().decode("utf-8")
+                    ctx_na.exception.close()
+                    self.assertEqual(json.loads(na_raw)["errorCode"], "PLUGIN_NOT_AVAILABLE")
+
+                with unittest.mock.patch.object(hub_inst, "uninstall", side_effect=HubError("systemctl stderr /secret/unit/leak")):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_op:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"http://127.0.0.1:{hport}/api/uninstall",
+                                data=json.dumps({"id": "devicemanager"}).encode("utf-8"),
+                                headers=hub_hdrs,
+                                method="POST",
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_op.exception.code, 400)
+                    op_raw = ctx_op.exception.read().decode("utf-8")
+                    ctx_op.exception.close()
+                    self.assertEqual(json.loads(op_raw)["errorCode"], "PLUGIN_OPERATION_FAILED")
+                    self.assertNotIn("/secret/unit/leak", op_raw)
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+            # 5. hub.registry.atomic_write_json refuses directories/symlinks and leaves no leftover temp files
+            reg_dir = root / "reg-atomic"
+            reg_target = reg_dir / "demo.json"
+            atomic_write_json(reg_target, {"ok": 1})
+            self.assertEqual(json.loads(reg_target.read_text(encoding="utf-8")), {"ok": 1})
+            self.assertEqual([p.name for p in reg_dir.iterdir()], ["demo.json"])
+            with self.assertRaises(RegistryError):
+                atomic_write_json(reg_dir, {"bad": True})
+            if can_symlink:
+                outside_reg = root / "outside-reg.json"
+                outside_reg.write_text('{"keep":true}\n', encoding="utf-8")
+                sym_reg = reg_dir / "sym.json"
+                sym_reg.symlink_to(outside_reg)
+                with self.assertRaises(RegistryError):
+                    atomic_write_json(sym_reg, {"pwned": True})
+                self.assertEqual(outside_reg.read_text(encoding="utf-8"), '{"keep":true}\n')
 
 
 if __name__ == "__main__":

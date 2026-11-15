@@ -68,21 +68,21 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             "远程 WebDAV 地址不能为空或超出长度限制",
             int(HTTPStatus.BAD_REQUEST),
         )
-    parsed = urllib.parse.urlparse(trimmed)
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_WEBDAV_URL",
+            "远程 WebDAV 地址或端口格式无效",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise SecurityBoundaryError(
             "INVALID_WEBDAV_SCHEME",
             "远程 WebDAV 连接仅允许 http:// 或 https:// 协议",
             int(HTTPStatus.BAD_REQUEST),
         )
-    try:
-        parsed_port = parsed.port
-    except ValueError as exc:
-        raise SecurityBoundaryError(
-            "INVALID_WEBDAV_URL",
-            "远程 WebDAV 地址端口无效",
-            int(HTTPStatus.BAD_REQUEST),
-        ) from exc
     if parsed.username or parsed.password:
         raise SecurityBoundaryError(
             "URL_EMBEDDED_CREDENTIALS_DENIED",
@@ -161,17 +161,17 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
 
 
 def _webdav_origin_id(raw_url: str) -> str:
-    parsed = urllib.parse.urlparse(raw_url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
     try:
+        parsed = urllib.parse.urlparse(raw_url)
         parsed_port = parsed.port
     except ValueError as exc:
         raise SecurityBoundaryError(
             "INVALID_WEBDAV_URL",
-            "远程 WebDAV 地址端口无效",
+            "远程 WebDAV 地址或端口格式无效",
             int(HTTPStatus.BAD_REQUEST),
         ) from exc
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
     port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
     return f"{scheme}://{host}:{port}"
 

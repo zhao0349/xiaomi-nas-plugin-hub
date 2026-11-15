@@ -6024,6 +6024,248 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(captured_ui_dirs[0].as_posix(), "/data/plugin/115-sync/current/web")
 
+    def test_part_writer_oss_xml_escaping_provider_ints_and_qr_meta_cap(self) -> None:
+        import os
+        import stat
+        from unittest import mock
+
+        from hub.services.cloudsync_service import (
+            Open115TransferAdapter,
+            _build_oss_v1_url_and_headers,
+            _parse_provider_int,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_root = root / "pool0" / "u10001" / "data" / "SyncDest"
+            dest_file = save_root / "chunked.bin"
+            part_file = save_root / "chunked.bin.part"
+
+            # 1. open_part_writer uses O_RDWR (readable + writable) and closes fd on fdopen/fstat failure
+            guard = TransferIoGuard()
+            with guard.open_part_writer(
+                part_file,
+                dest_file,
+                save_root=save_root,
+                rel_posix="chunked.bin",
+            ) as pfh:
+                assert pfh is not None
+                pfh.write(b"HELLO")
+                pfh.seek(0)
+                self.assertEqual(pfh.read(), b"HELLO")
+
+            real_open = os.open
+            real_close = os.close
+            opened_fds: list[int] = []
+            closed_fds: list[int] = []
+
+            def tracking_open(path_arg: Any, flags: int, mode: int = 0o777) -> int:
+                fd = real_open(path_arg, flags, mode)
+                opened_fds.append(fd)
+                return fd
+
+            def tracking_close(fd: int) -> None:
+                closed_fds.append(fd)
+                real_close(fd)
+
+            with (
+                mock.patch("hub.services.cloudsync_service.os.open", side_effect=tracking_open),
+                mock.patch("hub.services.cloudsync_service.os.close", side_effect=tracking_close),
+                mock.patch("hub.services.cloudsync_service.os.fdopen", side_effect=OSError("fdopen failed")),
+            ):
+                with self.assertRaises(OSError):
+                    with guard.open_part_writer(
+                        part_file,
+                        dest_file,
+                        save_root=save_root,
+                        rel_posix="chunked.bin",
+                    ):
+                        pass
+            self.assertEqual(len(opened_fds), 1)
+            self.assertEqual(closed_fds, opened_fds)
+
+            opened_fds.clear()
+            closed_fds.clear()
+            fake_fifo_stat = mock.Mock(st_mode=stat.S_IFIFO | 0o600)
+            with (
+                mock.patch("hub.services.cloudsync_service.os.open", side_effect=tracking_open),
+                mock.patch("hub.services.cloudsync_service.os.close", side_effect=tracking_close),
+                mock.patch("hub.services.cloudsync_service.os.fstat", return_value=fake_fifo_stat),
+            ):
+                with self.assertRaises(SecurityBoundaryError) as ctx_fifo:
+                    with guard.open_part_writer(
+                        part_file,
+                        dest_file,
+                        save_root=save_root,
+                        rel_posix="chunked.bin",
+                    ):
+                        pass
+            self.assertEqual(ctx_fifo.exception.code, "SYMLINK_FORBIDDEN")
+            self.assertEqual(closed_fds, opened_fds)
+
+            # 2. Invalid provider integers & malformed OSS endpoints raise CloudProviderError
+            for bad_val in (True, "abc", "", None):
+                with self.assertRaises(CloudProviderError):
+                    _parse_provider_int(bad_val, field_name="count")
+            with self.assertRaises(CloudProviderError):
+                _build_oss_v1_url_and_headers(
+                    endpoint="http://[::1/bad",
+                    bucket="bkt",
+                    object_key="obj",
+                    subresource="",
+                    method="PUT",
+                    access_key_id="ak",
+                    access_key_secret="sk",
+                    security_token="sts",
+                )
+            with self.assertRaises(CloudProviderError):
+                _build_oss_v1_url_and_headers(
+                    endpoint="ftp://oss.example.com",
+                    bucket="bkt",
+                    object_key="obj",
+                    subresource="",
+                    method="PUT",
+                    access_key_id="ak",
+                    access_key_secret="sk",
+                    security_token="sts",
+                )
+
+            # 3. _qr_115_meta is strictly capped at 64 entries
+            gw_meta = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            for idx in range(70):
+                gw_meta.seed_qr_session_meta(
+                    f"tok-{idx}",
+                    {"qrTime": str(1000 + idx), "qrSign": f"sig-{idx}"},
+                )
+            self.assertEqual(len(gw_meta._qr_115_meta), 64)
+            self.assertNotIn("tok-0", gw_meta._qr_115_meta)
+            self.assertIn("tok-69", gw_meta._qr_115_meta)
+
+            # 4. CompleteMultipartUpload escapes XML special characters in part ETags
+            captured_xml: list[bytes] = []
+            bad_int_mode = [False]
+            port_box = [0]
+
+            class FakeOss115Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _json(self, payload: dict[str, Any]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/open/ufile/files"):
+                        if bad_int_mode[0]:
+                            self._json({"state": True, "code": 0, "count": "not-an-int", "data": []})
+                            return
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "count": 1,
+                                "data": [{"fid": "cid-1", "fn": "Up", "fc": "0"}],
+                            }
+                        )
+                        return
+                    if self.path.startswith("/open/upload/get_token"):
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {
+                                    "endpoint": f"http://127.0.0.1:{port_box[0]}",
+                                    "AccessKeyId": "ak",
+                                    "AccessKeySecret": "sk",
+                                    "SecurityToken": "sts",
+                                },
+                            }
+                        )
+                        return
+                    self.send_error(404)
+
+                def do_PUT(self) -> None:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                    self.rfile.read(clen)
+                    self.send_response(200)
+                    self.send_header("ETag", '"etag&<1>"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(clen)
+                    if self.path.startswith("/open/upload/init"):
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {
+                                    "status": 1,
+                                    "bucket": "bkt",
+                                    "object": "obj/test.bin",
+                                    "pick_code": "pc-1",
+                                    "callback": {"callback": "{}", "callback_var": "{}"},
+                                },
+                            }
+                        )
+                        return
+                    if "uploads" in self.path:
+                        xml_init = b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/xml")
+                        self.send_header("Content-Length", str(len(xml_init)))
+                        self.end_headers()
+                        self.wfile.write(xml_init)
+                        return
+                    if "uploadId=up-1" in self.path:
+                        captured_xml.append(body)
+                        self._json({"state": True, "code": 0, "data": {"file_id": "fid-1"}})
+                        return
+                    self.send_error(404)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeOss115Handler)
+            port_box[0] = srv.server_address[1]
+            t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                src_dir = root / "src-upload"
+                src_dir.mkdir()
+                (src_dir / "test.bin").write_bytes(b"PAYLOAD-123")
+                ledger_dir = root / "ledger"
+                ledger_dir.mkdir()
+                adapter = Open115TransferAdapter(
+                    api_base=f"http://127.0.0.1:{port_box[0]}",
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                res_up = adapter.execute_upload(
+                    access_token="tok-115",
+                    host_nas_dir=src_dir,
+                    cloud_path="/Up",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: ledger_dir / f"{k}.json",
+                )
+                self.assertTrue(res_up["completed"])
+                self.assertEqual(len(captured_xml), 1)
+                self.assertIn(b'&amp;&lt;1&gt;', captured_xml[0])
+                parsed_xml = ET.fromstring(captured_xml[0])
+                self.assertEqual(parsed_xml.findtext("./Part/ETag"), '"etag&<1>"')
+
+                bad_int_mode[0] = True
+                with self.assertRaises(CloudProviderError) as ctx_cnt:
+                    adapter._list_children("tok-115", "0")
+                self.assertEqual(ctx_cnt.exception.reason, "provider_error")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

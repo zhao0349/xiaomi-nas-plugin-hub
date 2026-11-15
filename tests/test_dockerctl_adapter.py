@@ -341,6 +341,70 @@ class DockerctlAdapterTest(unittest.TestCase):
             self.assertFalse(legacy_service_unit.exists())
             self.assertTrue(live_marker.is_file())
 
+    def test_legacy_data_migration_blocks_symlinked_roots_projects_and_nested_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["dockerctl"],
+            )
+
+            outside_dir = work / "outside-secret-dir"
+            outside_dir.mkdir(parents=True)
+            outside_file = outside_dir / "secret.txt"
+            outside_file.write_text("TOP_SECRET", encoding="utf-8")
+
+            # Case 1: symlinked /tmp/dockerctl/compose root is ignored completely
+            nas_sym_root = work / "nas-sym-root"
+            (nas_sym_root / "data/plugin").mkdir(parents=True)
+            (nas_sym_root / "tmp/dockerctl").mkdir(parents=True)
+            try:
+                (nas_sym_root / "tmp/dockerctl/compose").symlink_to(outside_dir, target_is_directory=True)
+            except OSError:
+                self.skipTest("Symlink creation requires elevated privileges on this Windows host")
+
+            inst_sym = HubInstaller(
+                catalog_dir, catalog_dir / "repository-public.pem", user_id="u10001", root=nas_sym_root, execute_system=False
+            )
+            created_sym: list[Path] = []
+            self.assertEqual(inst_sym._migrate_legacy_data("dockerctl", created_sym), [])
+            self.assertEqual(created_sym, [])
+            self.assertFalse((nas_sym_root / "data/backup/plugins/dockerctl/compose").exists())
+
+            # Case 2: real /tmp/dockerctl/compose ignores symlinked project dir and nested symlinks while migrating regular files
+            nas_root = work / "nas-real-root"
+            (nas_root / "data/plugin").mkdir(parents=True)
+            legacy_compose = nas_root / "tmp/dockerctl/compose"
+            legacy_compose.mkdir(parents=True)
+            (legacy_compose / "evil-proj").symlink_to(outside_dir, target_is_directory=True)
+
+            good_proj = legacy_compose / "good-proj"
+            good_proj.mkdir()
+            (good_proj / "docker-compose.yml").write_text("services:\n  app: {}\n", encoding="utf-8")
+            (good_proj / "nested-sym.txt").symlink_to(outside_file)
+            (good_proj / "nested-sym-dir").symlink_to(outside_dir, target_is_directory=True)
+
+            inst_real = HubInstaller(
+                catalog_dir, catalog_dir / "repository-public.pem", user_id="u10001", root=nas_root, execute_system=False
+            )
+            created_real: list[Path] = []
+            migrated = inst_real._migrate_legacy_data("dockerctl", created_real)
+            self.assertEqual(migrated, ["good-proj"])
+            dst_good = nas_root / "data/backup/plugins/dockerctl/compose/good-proj"
+            self.assertTrue((dst_good / "docker-compose.yml").is_file())
+            self.assertFalse((dst_good / "nested-sym.txt").exists())
+            self.assertFalse((dst_good / "nested-sym.txt").is_symlink())
+            self.assertFalse((dst_good / "nested-sym-dir").exists())
+            self.assertFalse((dst_good / "nested-sym-dir").is_symlink())
+            self.assertFalse((nas_root / "data/backup/plugins/dockerctl/compose/evil-proj").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

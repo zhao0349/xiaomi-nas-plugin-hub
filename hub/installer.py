@@ -28,6 +28,7 @@ from .manifest import (
     validate_manifest,
 )
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
+from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, extract_verified_bundle, sha256_digest, verify_detached
 
 
@@ -162,6 +163,57 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
                 pass
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def _copy_regular_tree_no_symlinks(src_dir: Path, dst_dir: Path) -> None:
+    """Copy only non-symlink regular files and directories from an untrusted source tree."""
+    _mkdir_traversable(dst_dir, 0o755)
+    for root_str, dir_names, file_names in os.walk(src_dir, topdown=True, followlinks=False):
+        root_path = Path(root_str)
+        if root_path.is_symlink():
+            dir_names[:] = []
+            continue
+        rel = root_path.relative_to(src_dir)
+        target_root = dst_dir if str(rel) == "." else (dst_dir / rel)
+        _mkdir_traversable(target_root, 0o755)
+        safe_dirs: list[str] = []
+        for dname in dir_names:
+            cand_dir = root_path / dname
+            try:
+                dlst = os.lstat(cand_dir)
+            except OSError:
+                continue
+            if not stat.S_ISLNK(dlst.st_mode) and stat.S_ISDIR(dlst.st_mode):
+                safe_dirs.append(dname)
+        dir_names[:] = safe_dirs
+        for fname in file_names:
+            cand_file = root_path / fname
+            try:
+                flst = os.lstat(cand_file)
+            except OSError:
+                continue
+            if stat.S_ISLNK(flst.st_mode) or not stat.S_ISREG(flst.st_mode):
+                continue
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            if hasattr(os, "O_BINARY"):
+                flags |= getattr(os, "O_BINARY")
+            fd = os.open(cand_file, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                out_file = target_root / fname
+                with os.fdopen(fd, "rb") as rf:
+                    fd = -1
+                    with out_file.open("wb") as wf:
+                        shutil.copyfileobj(rf, wf)
+                try:
+                    os.chmod(out_file, stat.S_IMODE(fst.st_mode) & 0o644)
+                except OSError:
+                    pass
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
 
 def _remove_path(target: Path) -> None:
@@ -880,30 +932,43 @@ class HubInstaller:
         """Migrate plugin-specific legacy runtime data into persistent storage before starting service."""
         migrated: list[str] = []
         if plugin_id == "dockerctl":
+            legacy_tmp_dir = self._host("/tmp/dockerctl")
             legacy_compose = self._host("/tmp/dockerctl/compose")
             persistent_compose = self._host("/data/backup/plugins/dockerctl/compose")
-            if legacy_compose.is_dir():
+            if (
+                not legacy_tmp_dir.is_symlink()
+                and not legacy_compose.is_symlink()
+                and legacy_compose.is_dir()
+            ):
                 persistent_compose.mkdir(parents=True, exist_ok=True)
                 for old_proj in sorted(legacy_compose.iterdir()):
-                    if not old_proj.is_dir():
+                    if old_proj.is_symlink() or not old_proj.is_dir() or old_proj.name in (".", ".."):
                         continue
                     dst_proj = persistent_compose / old_proj.name
                     if not dst_proj.exists() and not dst_proj.is_symlink():
                         created_paths.append(dst_proj)
-                        _replace_tree_or_file(old_proj, dst_proj)
+                        _copy_regular_tree_no_symlinks(old_proj, dst_proj)
                         migrated.append(old_proj.name)
         elif plugin_id == "pcbackup":
             target_state = self._host("/data/backup/plugins/pcbackup/state")
             if not target_state.exists() and not target_state.is_symlink():
                 legacy_etc = self._host(f"/home/{self.user_id}/plugin/pcbackup/etc")
                 backup_etc = self._host("/data/backup/plugins/pcbackup/pcbackup/etc")
-                source_etc = legacy_etc if legacy_etc.is_dir() else (backup_etc if backup_etc.is_dir() else None)
+                source_etc = (
+                    legacy_etc
+                    if (not legacy_etc.is_symlink() and legacy_etc.is_dir())
+                    else (
+                        backup_etc
+                        if (not backup_etc.is_symlink() and backup_etc.is_dir())
+                        else None
+                    )
+                )
                 parent_dir = target_state.parent
                 parent_dir.mkdir(parents=True, exist_ok=True)
                 temp_dir = Path(tempfile.mkdtemp(prefix=".state-migrate-", dir=str(parent_dir)))
                 try:
                     if source_etc is not None:
-                        shutil.copytree(source_etc, temp_dir, symlinks=True, dirs_exist_ok=True)
+                        _copy_regular_tree_no_symlinks(source_etc, temp_dir)
                     created_paths.append(target_state)
                     os.replace(temp_dir, target_state)
                     if source_etc is not None:
@@ -1300,13 +1365,24 @@ class HubInstaller:
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
+    @staticmethod
+    def _read_state_file(state_file: Path) -> dict[str, Any]:
+        raw = read_regular_file_bytes(state_file, max_bytes=1024 * 1024)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("Plugin state root must be a JSON object")
+        return parsed
+
     def uninstall(self, package_id: str) -> dict[str, Any]:
         if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
             raise HubError(f"Invalid plugin id: {package_id!r}")
         state_file = self.state_dir / f"{package_id}.json"
-        if not state_file.is_file():
+        if state_file.is_symlink() or not state_file.is_file():
             raise HubError(f"Plugin {package_id!r} is not managed by Plugin Hub")
-        state = json.loads(state_file.read_text(encoding="utf-8"))
+        try:
+            state = self._read_state_file(state_file)
+        except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError) as exc:
+            raise HubError(f"Invalid plugin state for {package_id!r}: {exc}") from exc
         manifest = validate_manifest(state.get("manifest"))
         if manifest["id"] != package_id:
             raise HubError(f"Plugin state manifest id mismatch for {package_id!r}")
@@ -1353,7 +1429,7 @@ class HubInstaller:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
         restored: list[str] = []
         for state_file in sorted(self.state_dir.glob("*.json")):
-            state = json.loads(state_file.read_text(encoding="utf-8"))
+            state = self._read_state_file(state_file)
             manifest = validate_manifest(state["manifest"])
             plugin_id = manifest["id"]
             ui_key = manifest["paths"]["uiKey"]
@@ -1386,7 +1462,7 @@ class HubInstaller:
         out: dict[str, str] = {}
         for state_file in sorted(self.state_dir.glob("*.json")):
             try:
-                state = json.loads(state_file.read_text(encoding="utf-8"))
+                state = self._read_state_file(state_file)
                 manifest = validate_manifest(state.get("manifest"))
                 out[manifest["id"]] = manifest["version"]
             except Exception:
@@ -1434,12 +1510,12 @@ class HubInstaller:
             if self.community_only:
                 bridge_active = raw_pkg.get("firstPartySocketBridge") is True
                 st_file = self.state_dir / f"{pkg_id}.json"
-                if st_file.is_file():
+                if st_file.is_file() and not st_file.is_symlink():
                     try:
-                        st_doc = json.loads(st_file.read_text(encoding="utf-8"))
+                        st_doc = self._read_state_file(st_file)
                         if isinstance(st_doc.get("manifest"), dict):
                             bridge_active = st_doc["manifest"].get("firstPartySocketBridge") is True
-                    except (OSError, json.JSONDecodeError):
+                    except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
                         bridge_active = False
                 if bridge_active:
                     pkg["entryUrl"] = f"/plugin/{self.uid_num}/pluginhub/apps/{pkg_id}/index.html#/"

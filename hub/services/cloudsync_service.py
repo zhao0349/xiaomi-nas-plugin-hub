@@ -44,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Protocol
@@ -97,6 +98,33 @@ def _write_bounded_private_json(path: Path, payload: Any, *, max_bytes: int) -> 
 
 def _read_bounded_private_json(path: Path, *, default: Any = None, max_bytes: int) -> Any:
     return read_private_json(path, default=default, max_bytes=max_bytes)
+
+
+def _parse_provider_int(
+    raw_value: Any,
+    *,
+    field_name: str,
+    default: int | None = None,
+) -> int:
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        if default is not None:
+            return default
+        raise CloudProviderError("provider_error", f"云盘接口响应缺少整数参数 {field_name}")
+    if isinstance(raw_value, bool):
+        raise CloudProviderError("provider_error", f"云盘接口响应参数 {field_name} 类型非法")
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise CloudProviderError("provider_error", f"云盘接口响应参数 {field_name} 不是有效整数") from exc
+
+
+def _safe_int(raw_value: Any, default: int = -1) -> int:
+    if isinstance(raw_value, bool):
+        return default
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _ledger_shard_index(rel_posix: str) -> int:
@@ -273,14 +301,22 @@ class TransferIoGuard:
         if part_path.is_symlink():
             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
         open_flags = (
-            os.O_WRONLY
+            os.O_RDWR
             | os.O_CREAT
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_BINARY", 0)
         )
         fd = os.open(part_path, open_flags, 0o600)
-        with os.fdopen(fd, "r+b") as pfh:
+        try:
+            st_fd = os.fstat(fd)
+            if not stat.S_ISREG(st_fd.st_mode):
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件必须为常规文件")
+            pfh = os.fdopen(fd, "r+b")
+        except Exception:
+            os.close(fd)
+            raise
+        with pfh:
             yield pfh
 
     def verify_and_commit_part(
@@ -1118,7 +1154,13 @@ def _build_oss_v1_url_and_headers(
     ep_norm = endpoint.strip()
     if "://" not in ep_norm:
         ep_norm = f"https://{ep_norm}"
-    parsed = urllib.parse.urlsplit(ep_norm)
+    try:
+        parsed = urllib.parse.urlsplit(ep_norm)
+        _ = parsed.port
+    except ValueError as exc:
+        raise CloudProviderError("provider_error", "OSS Endpoint 地址格式非法") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise CloudProviderError("provider_error", "OSS Endpoint 地址协议或主机名无效")
     host_only = (parsed.hostname or "").lower()
     clean_obj = object_key.lstrip("/")
     quoted_obj = urllib.parse.quote(clean_obj, safe="/")
@@ -1251,7 +1293,7 @@ class Open115TransferAdapter:
             )
             if "count" not in envelope:
                 raise CloudProviderError("provider_error", "115 文件列表响应缺少 count 字段")
-            total_count = int(envelope.get("count") or 0)
+            total_count = _parse_provider_int(envelope.get("count"), field_name="count", default=0)
             if not isinstance(data, list):
                 raise CloudProviderError("provider_error", "115 文件列表 data 不是数组")
             for item in data:
@@ -1507,7 +1549,7 @@ class Open115TransferAdapter:
             resuming_multipart = (
                 isinstance(saved_sess, dict)
                 and saved_sess.get("sha1") == file_sha1
-                and int(saved_sess.get("fileSize", -1)) == file_size
+                and _safe_int(saved_sess.get("fileSize"), -1) == file_size
                 and saved_sess.get("targetCid") == target_cid
                 and bool(saved_sess.get("uploadId"))
             )
@@ -1532,8 +1574,12 @@ class Open115TransferAdapter:
                 object_key = str(resume_data.get("object") or saved_sess.get("object") or "").strip()
                 cb_b64, cb_var_b64 = self._extract_callback_pair(resume_data.get("callback"))
                 upload_id = str(saved_sess["uploadId"])
+                raw_saved_parts = saved_sess.get("parts") or {}
+                if not isinstance(raw_saved_parts, dict):
+                    raise CloudProviderError("provider_error", "115 续传分片记录格式非法")
                 completed_parts: dict[int, str] = {
-                    int(k): str(v) for k, v in (saved_sess.get("parts") or {}).items()
+                    _parse_provider_int(k, field_name="partNumber"): str(v)
+                    for k, v in raw_saved_parts.items()
                 }
             else:
                 init_form: dict[str, str] = {
@@ -1546,7 +1592,7 @@ class Open115TransferAdapter:
                 _, init_data = self._request_115("POST", "/open/upload/init", access_token, form=init_form)
                 if not isinstance(init_data, dict):
                     raise CloudProviderError("provider_error", "115 上传初始化响应格式非法")
-                init_status = int(init_data.get("status") or 0)
+                init_status = _parse_provider_int(init_data.get("status"), field_name="status", default=0)
 
                 if init_status in (6, 7, 8):
                     sign_check = str(init_data.get("sign_check") or "").strip()
@@ -1554,13 +1600,17 @@ class Open115TransferAdapter:
                     if "-" not in sign_check or not sign_key:
                         raise CloudProviderError("provider_error", "115 二次签名挑战缺少 sign_check 或 sign_key")
                     s_raw, e_raw = sign_check.split("-", 1)
-                    sign_val = _compute_range_sha1_upper(file_path, int(s_raw), int(e_raw))
+                    sign_val = _compute_range_sha1_upper(
+                        file_path,
+                        _parse_provider_int(s_raw, field_name="sign_check.start"),
+                        _parse_provider_int(e_raw, field_name="sign_check.end"),
+                    )
                     init_form["sign_key"] = sign_key
                     init_form["sign_val"] = sign_val
                     _, init_data = self._request_115("POST", "/open/upload/init", access_token, form=init_form)
                     if not isinstance(init_data, dict):
                         raise CloudProviderError("provider_error", "115 二次签名上传初始化响应格式非法")
-                    init_status = int(init_data.get("status") or 0)
+                    init_status = _parse_provider_int(init_data.get("status"), field_name="status", default=0)
 
                 if init_status == 2:
                     # Server-confirmed rapid upload (秒传)
@@ -1666,7 +1716,18 @@ class Open115TransferAdapter:
                     if not ledger_state.flush_header_if_changed():
                         return {"aborted": True, "offsetBytes": global_cursor}
 
-            part_bytes = int(saved_sess.get("partBytes", self.part_bytes)) if isinstance(saved_sess, dict) else self.part_bytes
+            part_bytes = (
+                max(
+                    TRANSFER_CHUNK_BYTES,
+                    _parse_provider_int(
+                        saved_sess.get("partBytes"),
+                        field_name="partBytes",
+                        default=self.part_bytes,
+                    ),
+                )
+                if isinstance(saved_sess, dict)
+                else self.part_bytes
+            )
             num_parts = (file_size + part_bytes - 1) // part_bytes
             for part_num in range(1, num_parts + 1):
                 part_offset = (part_num - 1) * part_bytes
@@ -1733,7 +1794,7 @@ class Open115TransferAdapter:
                     return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
 
             parts_xml = "".join(
-                f"<Part><PartNumber>{pn}</PartNumber><ETag>{completed_parts[pn]}</ETag></Part>"
+                f"<Part><PartNumber>{pn}</PartNumber><ETag>{_xml_escape(str(completed_parts[pn]))}</ETag></Part>"
                 for pn in range(1, num_parts + 1)
             )
             complete_xml = f"<CompleteMultipartUpload>{parts_xml}</CompleteMultipartUpload>".encode("utf-8")
@@ -1825,7 +1886,7 @@ class Open115TransferAdapter:
                             "fid": fid,
                             "pickCode": pc,
                             "relPosix": rel_posix,
-                            "size": max(0, int(item.get("fs") or 0)),
+                            "size": max(0, _parse_provider_int(item.get("fs"), field_name="fs", default=0)),
                             "sha1": str(item.get("sha1") or "").strip().lower(),
                         }
                     )
@@ -2337,7 +2398,11 @@ class AliyunDriveOpenTransferAdapter:
             if not progress_callback(min(99, pct_start), global_cursor, False):
                 return {"aborted": True, "offsetBytes": global_cursor}
 
-            part_bytes = int(saved_sess.get("partBytes", self.part_bytes)) if isinstance(saved_sess, dict) else self.part_bytes
+            part_bytes = (
+                max(TRANSFER_CHUNK_BYTES, _parse_provider_int(saved_sess.get("partBytes"), field_name="partBytes", default=self.part_bytes))
+                if isinstance(saved_sess, dict)
+                else self.part_bytes
+            )
             num_parts = max(1, (file_size + part_bytes - 1) // part_bytes) if file_size > 0 else 1
 
             resuming_file = (
@@ -2345,7 +2410,7 @@ class AliyunDriveOpenTransferAdapter:
                 and saved_sess.get("driveId") == drive_id
                 and saved_sess.get("parentFolderId") == parent_folder_id
                 and saved_sess.get("sha1") == file_sha1
-                and int(saved_sess.get("fileSize", -1)) == file_size
+                and _safe_int(saved_sess.get("fileSize"), -1) == file_size
                 and bool(saved_sess.get("fileId"))
                 and bool(saved_sess.get("uploadId"))
             )
@@ -2354,7 +2419,13 @@ class AliyunDriveOpenTransferAdapter:
                 assert isinstance(saved_sess, dict)
                 file_id = str(saved_sess["fileId"])
                 upload_id = str(saved_sess["uploadId"])
-                completed_parts: set[int] = {int(x) for x in (saved_sess.get("completedParts") or [])}
+                raw_completed_parts = saved_sess.get("completedParts") or []
+                if not isinstance(raw_completed_parts, list):
+                    raise CloudProviderError("provider_error", "阿里云盘续传分片记录格式非法")
+                completed_parts: set[int] = {
+                    _parse_provider_int(x, field_name="partNumber")
+                    for x in raw_completed_parts
+                }
             else:
                 create_res = self._post_alipan(
                     "/adrive/v1.0/openFile/create",
@@ -2400,7 +2471,9 @@ class AliyunDriveOpenTransferAdapter:
                     raise CloudProviderError("provider_error", "阿里云盘创建分片上传未返回 upload_id")
                 for p_item in create_res.get("part_info_list") or []:
                     if isinstance(p_item, dict) and p_item.get("part_number") and p_item.get("upload_url"):
-                        part_urls[int(p_item["part_number"])] = str(p_item["upload_url"]).strip()
+                        part_urls[_parse_provider_int(p_item["part_number"], field_name="part_number")] = str(
+                            p_item["upload_url"]
+                        ).strip()
                 completed_parts = set()
                 if not guard.save_upload_state(
                     sess_key,
@@ -2570,7 +2643,7 @@ class AliyunDriveOpenTransferAdapter:
                             {
                                 "fileId": fid,
                                 "relPosix": rel_posix,
-                                "size": max(0, int(item.get("size") or 0)),
+                                "size": max(0, _parse_provider_int(item.get("size"), field_name="size", default=0)),
                                 "sha1": c_hash,
                             }
                         )
@@ -2793,6 +2866,8 @@ class RealHttpCloudProviderGateway:
                         self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
                     self._pkce_verifiers[qr_code_token] = code_verifier
                 if qr_time or qr_sign:
+                    if qr_code_token not in self._qr_115_meta and len(self._qr_115_meta) >= 64:
+                        self._qr_115_meta.pop(next(iter(self._qr_115_meta)))
                     entry = self._qr_115_meta.setdefault(qr_code_token, {})
                     if qr_time and not entry.get("time"):
                         entry["time"] = qr_time
@@ -2906,7 +2981,7 @@ class RealHttpCloudProviderGateway:
                 out_meta: dict[str, Any] = {
                     "qrCodeToken": token,
                     "qrUrl": qr_url,
-                    "expiresInSec": int(inner.get("expires_in") or 300),
+                    "expiresInSec": _parse_provider_int(inner.get("expires_in"), field_name="expires_in", default=300),
                     "codeVerifier": code_verifier,
                 }
                 if provider_id == "115sync":
@@ -4774,14 +4849,21 @@ class CloudSyncBackend:
                             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
                         _record_partial_locked(part_path)
                         open_flags = (
-                            os.O_WRONLY
+                            os.O_RDWR
                             | os.O_CREAT
                             | getattr(os, "O_NOFOLLOW", 0)
                             | getattr(os, "O_CLOEXEC", 0)
                             | getattr(os, "O_BINARY", 0)
                         )
                         fd = os.open(part_path, open_flags, 0o600)
-                        pfh = os.fdopen(fd, "r+b")
+                        try:
+                            st_fd = os.fstat(fd)
+                            if not stat.S_ISREG(st_fd.st_mode):
+                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件必须为常规文件")
+                            pfh = os.fdopen(fd, "r+b")
+                        except Exception:
+                            os.close(fd)
+                            raise
                         backend_ref._acquire_io_handle_locked(account_id, task_id)
 
                 if pfh is None:

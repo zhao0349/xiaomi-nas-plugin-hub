@@ -12,12 +12,13 @@ import shutil
 import socket
 import stat
 import sys
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .registry import atomic_write_json
+from .security import SecurityBoundaryError, read_regular_file_bytes
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
@@ -152,7 +153,10 @@ def _verify_gateway_origin_headers(env: Mapping[str, str], method: str) -> tuple
         if origin:
             if origin.lower() == 'null':
                 return False, {}
-            parsed_origin = urlsplit(origin)
+            try:
+                parsed_origin = urlsplit(origin)
+            except ValueError:
+                return False, {}
             if parsed_origin.scheme not in ('http', 'https') or not parsed_origin.netloc:
                 return False, {}
             if not effective_host or parsed_origin.netloc.lower() != effective_host.lower():
@@ -235,7 +239,10 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     account = env.get('USER', '')
     if account not in access['allowed_users']:
         return 403, [('Content-Type', 'text/plain; charset=utf-8')], '此账号不在社区市场白名单中'.encode()
-    parsed_uri = urlsplit(env.get('REQUEST_URI', '/'))
+    try:
+        parsed_uri = urlsplit(env.get('REQUEST_URI', '/'))
+    except ValueError:
+        return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     path = parsed_uri.path
     query = parsed_uri.query or env.get('QUERY_STRING', '')
     owner = access['user_id']
@@ -300,8 +307,12 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
             return 400, [], b'Invalid Content-Length'
     else:
         length = 0
-    max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else DEFAULT_MAX_BODY_BYTES
-    if length < 0 or length > max_body:
+    max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else 0
+    if length < 0:
+        return 400, [], b'Invalid Content-Length'
+    if method == 'GET' and length > 0:
+        return 400, [], b'GET requests must not include a body'
+    if length > max_body:
         return 413, [], b'Request too large'
     origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(env, method)
     if not origin_ok:
@@ -311,21 +322,25 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
             b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
         )
     headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
-    cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
+    try:
+        cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
+    except CookieError:
+        cookies = SimpleCookie()
     if cookie_name in cookies:
         headers['Cookie'] = cookie_name + '=' + cookies[cookie_name].coded_value
-    for cgi_name, header in (
-        session_header,
-        ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token'), ('CONTENT_TYPE', 'Content-Type'),
-    ):
+    forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')]
+    if method == 'POST':
+        forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
+    for cgi_name, header in forward_header_map:
         val = _clean_single_line(env.get(cgi_name), 512)
         if val:
             headers[header] = val
     forwarded_query = _sanitize_forwarded_query(query)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
+    req_body: bytes | None = stream.read(length) if method == 'POST' else None
     connection = UnixConnection('localhost', timeout=60, socket_path=socket_path)
     try:
-        connection.request(method, upstream_uri, stream.read(length), headers)
+        connection.request(method, upstream_uri, req_body, headers)
         response = connection.getresponse()
         allowed = {'content-type', 'set-cookie', 'content-security-policy', 'x-frame-options', 'x-content-type-options'}
         response_headers = [(k, v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/') if k.lower() == 'set-cookie' else v)
@@ -344,9 +359,9 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
 
 def cgi_main() -> None:
     try:
-        access = json.loads(ACCESS_FILE.read_text(encoding='utf-8'))
+        access = json.loads(read_regular_file_bytes(ACCESS_FILE, max_bytes=65536).decode('utf-8'))
         status, headers, body = page_request(os.environ, sys.stdin.buffer, access)
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
     output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()
     output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in headers)

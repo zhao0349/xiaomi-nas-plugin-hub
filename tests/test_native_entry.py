@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hub.native_entry import install, page_request, withdraw
+from hub.native_entry import cgi_main, install, page_request, withdraw
 from hub.server import HubRequestHandler
 
 
@@ -460,6 +460,90 @@ class NativeEntryTest(unittest.TestCase):
                         'REQUEST_URI': '/plugin/10001/pluginhub/apps/brokenapp/index.html',
                     }, io.BytesIO(), access, state_dir=state_dir)
                     self.assertEqual(status_corrupt, 404)
+
+    def test_native_entry_rejects_malformed_uri_origin_get_body_cookie_error_and_symlink_access_file(self):
+        access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / 'state'
+            state_dir.mkdir(parents=True)
+
+            with patch('hub.native_entry.UnixConnection') as connection:
+                response = connection.return_value.getresponse.return_value
+                response.status = 200
+                response.getheaders.return_value = [('Content-Type', 'application/json')]
+                response.read.return_value = b'{"ok":true}'
+
+                # 1. Malformed REQUEST_URI -> 400 cleanly without hitting Unix socket
+                st_uri, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'REQUEST_URI': 'http://[::1/bad',
+                }, io.BytesIO(), access, state_dir=state_dir)
+                self.assertEqual(st_uri, 400)
+                connection.assert_not_called()
+
+                # 2. Malformed Origin on POST -> 403 CROSS_ORIGIN_DENIED without hitting Unix socket
+                st_orig, _, body_orig = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': '2',
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'http://[::1',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/status',
+                }, io.BytesIO(b'{}'), access, state_dir=state_dir)
+                self.assertEqual(st_orig, 403)
+                self.assertEqual(json.loads(body_orig.decode('utf-8'))['errorCode'], 'CROSS_ORIGIN_DENIED')
+                connection.assert_not_called()
+
+                # 3. GET with CONTENT_LENGTH > 0 -> 400 without hitting Unix socket
+                st_get_body, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'CONTENT_LENGTH': '2',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/status',
+                }, io.BytesIO(b'{}'), access, state_dir=state_dir)
+                self.assertEqual(st_get_body, 400)
+                connection.assert_not_called()
+
+                # 4. Clean GET passes body=None, omits Content-Type, and ignores CookieError
+                st_ok, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'CONTENT_TYPE': 'application/json',
+                    'HTTP_COOKIE': 'bad=1; $Port',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/status',
+                }, io.BytesIO(), access, state_dir=state_dir)
+                self.assertEqual(st_ok, 200)
+                req_args = connection.return_value.request.call_args.args
+                self.assertEqual(req_args[0], 'GET')
+                self.assertIsNone(req_args[2])
+                self.assertNotIn('Content-Type', req_args[3])
+                self.assertNotIn('Cookie', req_args[3])
+
+            # 5. cgi_main rejects symlinked ACCESS_FILE fail-closed with 503
+            real_access = root / 'real-access.json'
+            real_access.write_text(json.dumps(access), encoding='utf-8')
+            sym_access = root / 'sym-access.json'
+            try:
+                sym_access.symlink_to(real_access)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                stdout_buf = io.BytesIO()
+                fake_stdout = SimpleNamespace(buffer=stdout_buf)
+                fake_stdin = SimpleNamespace(buffer=io.BytesIO())
+                with (
+                    patch('hub.native_entry.ACCESS_FILE', sym_access),
+                    patch.dict('os.environ', {'USER': 'u10001', 'REQUEST_URI': '/plugin/10001/pluginhub/api/status'}, clear=True),
+                    patch('sys.stdout', fake_stdout),
+                    patch('sys.stdin', fake_stdin),
+                ):
+                    cgi_main()
+                raw_cgi = stdout_buf.getvalue()
+                self.assertIn(b'Status: 503', raw_cgi)
+                self.assertIn(b'Community market unavailable', raw_cgi)
 
 
 if __name__ == '__main__':
