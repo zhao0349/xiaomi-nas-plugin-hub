@@ -477,14 +477,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
-        account = self.headers.get("X-Xiaomi-Authenticated-User", "").strip()
-        if self.hub_server.require_account_header:
-            return bool(account) and account in self.hub_server.admin_users
-        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
-        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
-        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
+        if self.hub_server.require_account_header:
+            account = (raw_account or "").strip()
+            return bool(account) and account in self.hub_server.admin_users
+        if raw_account is not None:
+            account = raw_account.strip()
+            if not account or account not in self.hub_server.admin_users:
+                return False
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
         if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
             return False
         return is_authorized_admin_dn(
@@ -496,21 +501,24 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if self.hub_server.require_account_header or self.headers.get("X-Xiaomi-Authenticated-User"):
+        if (
+            self.hub_server.require_account_header
+            or self.headers.get("X-Xiaomi-Authenticated-User") is not None
+        ):
             return not (self._is_trusted_proxy() and self._is_trusted_client())
         if not self.hub_server.dev and not self._is_trusted_proxy():
             if (
-                self.headers.get("X-Xiaomi-Client-Verify")
-                or self.headers.get("X-Xiaomi-Client-DN")
-                or self.headers.get("X-Xiaomi-Client-Role")
-                or self.headers.get("X-Xiaomi-Proxy-Token")
+                self.headers.get("X-Xiaomi-Client-Verify") is not None
+                or self.headers.get("X-Xiaomi-Client-DN") is not None
+                or self.headers.get("X-Xiaomi-Client-Role") is not None
+                or self.headers.get("X-Xiaomi-Proxy-Token") is not None
             ):
                 return True
             return False
         if (
-            self.headers.get("X-Xiaomi-Client-Verify")
-            or self.headers.get("X-Xiaomi-Client-DN")
-            or self.headers.get("X-Xiaomi-Client-Role")
+            self.headers.get("X-Xiaomi-Client-Verify") is not None
+            or self.headers.get("X-Xiaomi-Client-DN") is not None
+            or self.headers.get("X-Xiaomi-Client-Role") is not None
         ):
             return not self._is_trusted_client()
         return False
@@ -666,10 +674,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         max_bytes: int = 4096,
         allowed_keys: set[str] | None = None,
     ) -> dict[str, Any]:
-        content_len = int(self.headers.get("Content-Length", "0"))
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise HubError("Invalid request body length") from exc
         if content_len <= 0 or content_len > max_bytes:
             raise HubError("Invalid request body length")
-        body = json.loads(self.rfile.read(content_len).decode("utf-8"))
+        try:
+            body = json.loads(self.rfile.read(content_len).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise HubError("Invalid JSON request body") from exc
         if not isinstance(body, dict):
             raise HubError("Invalid JSON request object")
         if allowed_keys is not None:
@@ -677,6 +691,17 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if extra:
                 raise HubError(f"Unexpected request fields: {', '.join(sorted(extra))}")
         return body
+
+    @staticmethod
+    def _require_str_field(body: dict[str, Any], field: str, *, required: bool = True) -> str | None:
+        if field not in body or body[field] is None:
+            if required:
+                raise HubError(f"Missing string field {field!r}")
+            return None
+        val = body[field]
+        if not isinstance(val, str):
+            raise HubError(f"Field {field!r} must be a string")
+        return val
 
     def do_GET(self) -> None:
         parsed_raw = urlparse(self.path)
@@ -815,10 +840,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     max_bytes=4096,
                     allowed_keys={"userId", "token", "totpCode"},
                 )
-                user_id = str(body.get("userId", "")).strip()
-                provided_token = str(body.get("token", "")).strip()
-                totp_raw = body.get("totpCode")
-                totp_code = str(totp_raw).strip() if isinstance(totp_raw, str) else None
+                user_id_raw = self._require_str_field(body, "userId")
+                token_raw = self._require_str_field(body, "token")
+                totp_raw = self._require_str_field(body, "totpCode", required=False)
+                user_id = (user_id_raw or "").strip()
+                provided_token = (token_raw or "").strip()
+                totp_code = totp_raw.strip() if totp_raw is not None else None
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
                 return
@@ -833,13 +860,17 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             auth_ok, aal, err_code = self.hub_server.lan_auth.authenticate_login(provided_token, totp_code)
             if not auth_ok:
                 self.hub_server.login_limiter.record_failure(client_bucket)
-                if err_code == "AUTH_CONFIG_CORRUPTED":
+                if err_code in ("AUTH_CONFIG_CORRUPTED", "AUTH_PERSIST_FAILED"):
                     self._send_json(
                         HTTPStatus.SERVICE_UNAVAILABLE,
                         {
                             "ok": False,
                             "errorCode": err_code,
-                            "error": "认证安全配置文件已损坏，系统已拒绝降级登录；请通过宿主机恢复或重置 lan-auth.json",
+                            "error": (
+                                "认证安全配置文件已损坏，系统已拒绝降级登录；请通过宿主机恢复或重置 lan-auth.json"
+                                if err_code == "AUTH_CONFIG_CORRUPTED"
+                                else "认证安全状态持久化失败，请检查宿主机存储空间后重试"
+                            ),
                         },
                     )
                     return
@@ -911,9 +942,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             try:
                 if req_path == "/api/auth/totp/setup":
                     body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                    cur_tok = self._require_str_field(body, "currentToken") or ""
+                    totp_raw = self._require_str_field(body, "totpCode", required=False)
                     candidate_b32 = self.hub_server.lan_auth.begin_totp_enrollment(
-                        current_secret=str(body.get("currentToken", "")),
-                        totp_code=str(body["totpCode"]) if body.get("totpCode") else None,
+                        current_secret=cur_tok,
+                        totp_code=totp_raw if totp_raw else None,
                     )
                     self._send_json(
                         HTTPStatus.OK,
@@ -922,7 +955,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 elif req_path == "/api/auth/totp/confirm":
                     body = self._read_strict_json_dict(allowed_keys={"totpCode"})
                     self.hub_server.lan_auth.confirm_totp_enrollment(
-                        code=str(body.get("totpCode", "")),
+                        code=self._require_str_field(body, "totpCode") or "",
                     )
                     self._send_json(
                         HTTPStatus.OK,
@@ -931,8 +964,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 elif req_path == "/api/auth/totp/disable":
                     body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
                     self.hub_server.lan_auth.disable_totp(
-                        current_secret=str(body.get("currentToken", "")),
-                        totp_code=str(body.get("totpCode", "")),
+                        current_secret=self._require_str_field(body, "currentToken") or "",
+                        totp_code=self._require_str_field(body, "totpCode") or "",
                     )
                     self._send_json(
                         HTTPStatus.OK,
@@ -942,10 +975,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     body = self._read_strict_json_dict(
                         allowed_keys={"currentToken", "newPassword", "totpCode"}
                     )
+                    cur_tok = self._require_str_field(body, "currentToken") or ""
+                    new_pw = self._require_str_field(body, "newPassword") or ""
+                    totp_raw = self._require_str_field(body, "totpCode", required=False)
                     self.hub_server.lan_auth.set_custom_password(
-                        current_secret=str(body.get("currentToken", "")),
-                        new_password=str(body.get("newPassword", "")),
-                        totp_code=str(body["totpCode"]) if body.get("totpCode") else None,
+                        current_secret=cur_tok,
+                        new_password=new_pw,
+                        totp_code=totp_raw if totp_raw else None,
                     )
                     self._send_json(
                         HTTPStatus.OK,
@@ -996,8 +1032,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Plugin Hub web service")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18119")))
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or "18119"))
     parser.add_argument(
         "--unix-socket",
         default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
@@ -1005,43 +1041,56 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--socket-group",
-        default=os.environ.get("SOCKET_GROUP", DEFAULT_SOCKET_GROUP),
+        default=os.environ.get("SOCKET_GROUP", "").strip() or DEFAULT_SOCKET_GROUP,
         help="Group name or GID granted rw access to the Unix domain socket",
     )
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument(
         "--catalog-dir",
         type=Path,
-        default=Path(os.environ.get("CATALOG_DIR", "/data/plugin/plugin-hub/catalog")),
+        default=Path(os.environ.get("CATALOG_DIR", "").strip() or "/data/plugin/plugin-hub/catalog"),
     )
     parser.add_argument(
         "--public-key",
         type=Path,
         default=Path(
-            os.environ.get("PUBLIC_KEY", "/data/plugin/plugin-hub/catalog/repository-public.pem")
+            os.environ.get("PUBLIC_KEY", "").strip() or "/data/plugin/plugin-hub/catalog/repository-public.pem"
         ),
     )
-    parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "/")))
+    parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "").strip() or "/"))
     parser.add_argument(
         "--admin-token-file",
         type=Path,
-        default=Path(os.environ.get("ADMIN_TOKEN_FILE", "/data/plugin/plugin-hub/admin-token")),
+        default=Path(os.environ.get("ADMIN_TOKEN_FILE", "").strip() or "/data/plugin/plugin-hub/admin-token"),
     )
     parser.add_argument("--dev", action="store_true", help="Run in local read-only preview mode")
-    parser.add_argument("--native-access-file", type=Path, help="Authenticated NAS account whitelist for the native CGI bridge")
+    _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument(
+        "--native-access-file",
+        type=Path,
+        default=Path(_raw_native_access) if _raw_native_access else None,
+        help="Authenticated NAS account whitelist for the native CGI bridge",
+    )
     args = parser.parse_args(argv)
     os.umask(0o077)
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     admin_users = None
     if args.native_access_file:
         access = json.loads(read_regular_file_bytes(args.native_access_file, max_bytes=65536).decode("utf-8"))
-        if access["user_id"] != args.user_id or not access["allowed_users"]:
+        access_uid_raw = str(access.get("user_id") or "").strip()
+        access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
+        allowed = access.get("allowed_users")
+        if not access_uid_raw or access_uid != owner_uid or not isinstance(allowed, list) or not allowed:
             raise SystemExit("Native access configuration does not match the service owner")
-        admin_users = set(access["allowed_users"])
+        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+        if not admin_users:
+            raise SystemExit("Native access configuration has no valid allowed_users")
 
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,
         public_key=args.public_key,
-        user_id=args.user_id,
+        user_id=owner_uid,
         root=args.root,
         execute_system=not args.dev,
     )
@@ -1067,29 +1116,35 @@ def main(argv: list[str] | None = None) -> int:
             require_account_header=bool(args.native_access_file),
             session_signing_key=session_signing_key,
         )
-        health_srv = HubWebServer(
-            (args.host, args.port),
-            installer=installer,
-            admin_secret=secret,
-            dev=False,
-            trusted_proxy=False,
-            health_only=True,
-            session_signing_key=session_signing_key,
-        )
-        health_thread = threading.Thread(
-            target=health_srv.serve_forever,
-            name="hub-health-tcp",
-            daemon=True,
-        )
-        health_thread.start()
+        health_srv: HubWebServer | None = None
+        health_started = False
         try:
-            unix_srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
+            health_srv = HubWebServer(
+                (args.host, args.port),
+                installer=installer,
+                admin_secret=secret,
+                dev=False,
+                trusted_proxy=False,
+                health_only=True,
+                session_signing_key=session_signing_key,
+            )
+            health_thread = threading.Thread(
+                target=health_srv.serve_forever,
+                name="hub-health-tcp",
+                daemon=True,
+            )
+            health_thread.start()
+            health_started = True
+            try:
+                unix_srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
         finally:
             unix_srv.server_close()
-            health_srv.shutdown()
-            health_srv.server_close()
+            if health_started and health_srv is not None:
+                health_srv.shutdown()
+            if health_srv is not None:
+                health_srv.server_close()
         return 0
 
     srv = HubWebServer(
@@ -1097,6 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
         installer=installer,
         admin_secret=secret,
         dev=args.dev,
+        admin_users=admin_users,
         session_signing_key=session_signing_key,
     )
     try:

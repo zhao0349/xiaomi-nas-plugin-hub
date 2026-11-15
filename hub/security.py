@@ -607,8 +607,23 @@ class DataPoolSandbox:
         if self.require_ready or self.require_mount:
             norm_target, _ = self.ensure_host_dir(combined)
             return norm_target
+        try:
+            raw_lst = os.lstat(self._raw_pool_mount)
+        except FileNotFoundError:
+            self._raw_pool_mount.mkdir(parents=True, exist_ok=True)
+            self.pool_mount = self._raw_pool_mount.resolve()
+            self.owner_root = self.pool_mount / self.owner_id
+            self.data_root = self.owner_root / "data"
+            self.backup_root = self.owner_root / "bak"
+        else:
+            if stat.S_ISLNK(raw_lst.st_mode) or not stat.S_ISDIR(raw_lst.st_mode):
+                raise SecurityBoundaryError(
+                    "SYMLINK_ESCAPE_DENIED",
+                    "数据池挂载点不允许为符号链接或非常规目录",
+                )
         norm_target, host_target = self.normalize_logical_and_host_path(combined)
-        host_target.mkdir(parents=True, exist_ok=True)
+        self._verify_no_symlink_escape(host_target)
+        self._mkdir_segments_below_pool(host_target)
         return norm_target
 
 
@@ -1029,7 +1044,7 @@ class LanAuthManager:
             self._corrupted_reason = corrupted_msg
             return default_state
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self, prev_state: dict[str, Any] | None = None) -> None:
         if self.auth_file is None:
             return
         to_save = {
@@ -1039,7 +1054,16 @@ class LanAuthManager:
             "totpSecretB32": self._state.get("totpSecretB32"),
             "lastUsedTotpStep": self._state.get("lastUsedTotpStep"),
         }
-        atomic_write_private_json(self.auth_file, to_save, mode=0o600)
+        try:
+            atomic_write_private_json(self.auth_file, to_save, mode=0o600)
+        except (OSError, SecurityBoundaryError) as exc:
+            if prev_state is not None:
+                self._state = prev_state
+            raise SecurityBoundaryError(
+                "AUTH_PERSIST_FAILED",
+                "无法持久化认证安全配置，已回滚本次安全状态变更",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
 
     def _verify_password_locked(self, candidate: str) -> bool:
         if not candidate:
@@ -1071,8 +1095,9 @@ class LanAuthManager:
                 continue
             expected = compute_totp_code(secret_b32, for_time=step * 30)
             if secrets.compare_digest(expected, cleaned):
+                prev_state = dict(self._state)
                 self._state["lastUsedTotpStep"] = step
-                self._persist_locked()
+                self._persist_locked(prev_state)
                 return True
         return False
 
@@ -1105,7 +1130,11 @@ class LanAuthManager:
                 secret_b32 = self._state.get("totpSecretB32")
                 if not isinstance(secret_b32, str) or not totp_code:
                     return False, "none", "MFA_TOTP_REQUIRED"
-                if not self._verify_totp_locked(secret_b32, totp_code):
+                try:
+                    verified = self._verify_totp_locked(secret_b32, totp_code)
+                except SecurityBoundaryError as exc:
+                    return False, "none", exc.code
+                if not verified:
                     return False, "none", "INVALID_TOTP_CODE"
                 return True, "aal2", ""
             return True, "aal1", ""
@@ -1178,9 +1207,10 @@ class LanAuthManager:
                 salt,
                 self.PBKDF2_ITERATIONS,
             ).hex()
+            prev_state = dict(self._state)
             self._state["passwordSaltHex"] = salt.hex()
             self._state["passwordHashHex"] = digest
-            self._persist_locked()
+            self._persist_locked(prev_state)
 
     def begin_totp_enrollment(self, *, current_secret: str, totp_code: str | None = None) -> str:
         """Generate an in-memory candidate TOTP secret; does NOT overwrite active MFA until verified."""
@@ -1220,10 +1250,11 @@ class LanAuthManager:
                     "TOTP 动态验证码核验未通过，原安全设置保持不变",
                     int(HTTPStatus.BAD_REQUEST),
                 )
+            prev_state = dict(self._state)
             self._state["totpSecretB32"] = pending
             self._state["pendingTotpSecretB32"] = None
             self._state["totpEnabled"] = True
-            self._persist_locked()
+            self._persist_locked(prev_state)
 
     def disable_totp(self, *, current_secret: str, totp_code: str) -> None:
         """Disable TOTP ONLY after verifying both password and current active TOTP (anti-silent-downgrade)."""
@@ -1244,10 +1275,11 @@ class LanAuthManager:
                     "禁止静默关闭已启用的 TOTP 保护：必须提供当前有效的 6 位 TOTP 动态码（若遗失请通过宿主机 root SSH 重置）",
                     int(HTTPStatus.FORBIDDEN),
                 )
+            prev_state = dict(self._state)
             self._state["totpEnabled"] = False
             self._state["totpSecretB32"] = None
             self._state["pendingTotpSecretB32"] = None
-            self._persist_locked()
+            self._persist_locked(prev_state)
 
 
 # ============================================================================
@@ -1606,14 +1638,19 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
-        account = self.headers.get("X-Xiaomi-Authenticated-User", "").strip()
-        if self.zt_server.require_account_header:
-            return bool(account) and account in self.zt_server.admin_users
-        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
-        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
-        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
+        if self.zt_server.require_account_header:
+            account = (raw_account or "").strip()
+            return bool(account) and account in self.zt_server.admin_users
+        if raw_account is not None:
+            account = raw_account.strip()
+            if not account or account not in self.zt_server.admin_users:
+                return False
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
         if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
             return False
         return is_authorized_admin_dn(dn_hdr, self.zt_server.user_id, self.zt_server.admin_users)
@@ -1621,21 +1658,24 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if self.zt_server.require_account_header or self.headers.get("X-Xiaomi-Authenticated-User"):
+        if (
+            self.zt_server.require_account_header
+            or self.headers.get("X-Xiaomi-Authenticated-User") is not None
+        ):
             return not (self._is_trusted_proxy() and self._is_trusted_client())
         if not self.zt_server.dev and not self._is_trusted_proxy():
             if (
-                self.headers.get("X-Xiaomi-Client-Verify")
-                or self.headers.get("X-Xiaomi-Client-DN")
-                or self.headers.get("X-Xiaomi-Client-Role")
-                or self.headers.get("X-Xiaomi-Proxy-Token")
+                self.headers.get("X-Xiaomi-Client-Verify") is not None
+                or self.headers.get("X-Xiaomi-Client-DN") is not None
+                or self.headers.get("X-Xiaomi-Client-Role") is not None
+                or self.headers.get("X-Xiaomi-Proxy-Token") is not None
             ):
                 return True
             return False
         if (
-            self.headers.get("X-Xiaomi-Client-Verify")
-            or self.headers.get("X-Xiaomi-Client-DN")
-            or self.headers.get("X-Xiaomi-Client-Role")
+            self.headers.get("X-Xiaomi-Client-Verify") is not None
+            or self.headers.get("X-Xiaomi-Client-DN") is not None
+            or self.headers.get("X-Xiaomi-Client-Role") is not None
         ):
             return not self._is_trusted_client()
         return False
@@ -1706,7 +1746,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         self,
         *,
         mutate: bool = False,
-        risk_weight: int = 0,
+        risk_weight: int | None = None,
         destructive: bool = False,
     ) -> dict[str, Any] | None:
         if self.zt_server.health_only:
@@ -1761,7 +1801,11 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
 
-        effective_weight = risk_weight if risk_weight > 0 else (5 if destructive else (1 if mutate else 0))
+        effective_weight = (
+            max(0, int(risk_weight))
+            if risk_weight is not None
+            else (5 if destructive else (1 if mutate else 0))
+        )
         if effective_weight > 0:
             try:
                 self.zt_server.risk_controller.evaluate_and_record(

@@ -1249,4 +1249,33 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.equal(stateBox.live?.ups?.policyEnabled, false, 'State must remain synced with server false');
     ctrl3.stop();
   });
+
+  it('computes fallback maxCelsius/avgCelsius from sensor readings when summary fields are null', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: {
+            ok: true,
+            updatedAt: '15:00:00',
+            sensors: {
+              temperatures: [
+                { id: 'hwmon0:temp1', label: 'Core 0', celsius: 42.0, source: 'hwmon' },
+                { id: 'thermal_zone0', label: 'acpitz', celsius: 52.0, source: 'thermal' },
+              ],
+              fans: [
+                { id: 'hwmon0:fan1', label: 'Chassis Fan', rpm: 1200, source: 'hwmon' },
+              ],
+              summary: {
+                maxCelsius: null,
+                avgCelsius: null,
+              },
+            },
+          },
+        },
+      }),
+    );
+    assert.match(html, /52\.0°C/);
+    assert.match(html, /47\.0°C/);
+    assert.match(html, /1200 RPM/);
+  });
 });

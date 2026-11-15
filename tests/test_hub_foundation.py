@@ -310,6 +310,29 @@ class HubFoundationTest(unittest.TestCase):
             self.assertIn("otherapp", reg_after_upgrade_fail)
             self.assertIn("thirdapp", reg_after_upgrade_fail)
 
+    def test_uninstall_rejects_invalid_plugin_id_and_manifest_id_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            (nas_root / "data/plugin").mkdir(parents=True, exist_ok=True)
+            catalog_dir, pub_key = _build_sample_catalog(work, plugin_id="demoapp", version="0.1.0")
+            installer = HubInstaller(
+                catalog_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False
+            )
+            installer.install("demoapp")
+
+            for bad_id in ("../escape", "demo/app", "", "DEMOAPP"):
+                with self.assertRaises(HubError):
+                    installer.uninstall(bad_id)
+
+            # A state file whose manifest["id"] differs from package_id MUST fail before deleting demoapp
+            spoof_state = installer.state_dir / "otherapp.json"
+            demo_state = json.loads((installer.state_dir / "demoapp.json").read_text(encoding="utf-8"))
+            spoof_state.write_text(json.dumps(demo_state), encoding="utf-8")
+            with self.assertRaisesRegex(HubError, "manifest id mismatch"):
+                installer.uninstall("otherapp")
+            self.assertTrue((installer.state_dir / "demoapp.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

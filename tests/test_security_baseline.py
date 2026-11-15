@@ -841,6 +841,223 @@ class SecurityBaselineTest(unittest.TestCase):
             rev_corrupt = BoundedRevocationStore(backing_file=rev_file, wall_clock=clock)
             self.assertTrue(rev_corrupt.is_revoked("any-session-token"))
 
+    def test_self_audit_sandbox_auth_persistence_and_identity_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeMonotonicClock(1200.0)
+
+            # 1. DataPoolSandbox.create_subdirectory blocks symlinked/non-dir pool mount & intermediate symlinks
+            bad_pool_file = root / "not-a-dir-pool"
+            bad_pool_file.write_text("file", encoding="utf-8")
+            sb_bad_mount = DataPoolSandbox(pool_mount=bad_pool_file, owner_id="u10001")
+            with self.assertRaises(SecurityBoundaryError) as ctx_mount:
+                sb_bad_mount.create_subdirectory("/nas/pool0/u10001/data", "SubA")
+            self.assertEqual(ctx_mount.exception.code, "SYMLINK_ESCAPE_DENIED")
+
+            real_pool = root / "real-pool0"
+            (real_pool / "u10001" / "data").mkdir(parents=True)
+            (real_pool / "outside-target").mkdir(parents=True)
+            can_symlink = True
+            try:
+                (real_pool / "u10001" / "data" / "EscapeDir").symlink_to(
+                    real_pool / "outside-target", target_is_directory=True
+                )
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                sb_sym = DataPoolSandbox(pool_mount=real_pool, owner_id="u10001")
+                with self.assertRaises(SecurityBoundaryError) as ctx_esc:
+                    sb_sym.create_subdirectory("/nas/pool0/u10001/data/EscapeDir", "Nested")
+                self.assertEqual(ctx_esc.exception.code, "SYMLINK_ESCAPE_DENIED")
+                self.assertFalse((real_pool / "outside-target" / "Nested").exists())
+
+            # 2. LanAuthManager._persist_locked rolls back password, TOTP confirm/disable, and TOTP step replay
+            auth_file = root / "lan-auth-rollback.json"
+            mgr = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
+            pending_b32 = mgr.begin_totp_enrollment(current_secret="init-bootstrap-secret-2026")
+            valid_code = compute_totp_code(pending_b32, for_time=1200)
+            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
+                with self.assertRaises(SecurityBoundaryError) as ctx_pw:
+                    mgr.set_custom_password(
+                        current_secret="init-bootstrap-secret-2026",
+                        new_password="ChangedCustomPass#2026!",
+                    )
+                self.assertEqual(ctx_pw.exception.code, "AUTH_PERSIST_FAILED")
+                self.assertEqual(ctx_pw.exception.status, 503)
+                with self.assertRaises(SecurityBoundaryError) as ctx_totp:
+                    mgr.confirm_totp_enrollment(code=valid_code)
+                self.assertEqual(ctx_totp.exception.code, "AUTH_PERSIST_FAILED")
+            self.assertFalse(mgr.public_status()["customPasswordConfigured"])
+            self.assertFalse(mgr.public_status()["totpEnabled"])
+            ok_boot, aal_boot, _ = mgr.authenticate_login("init-bootstrap-secret-2026")
+            self.assertTrue(ok_boot)
+            self.assertEqual(aal_boot, "aal1")
+
+            mgr.confirm_totp_enrollment(code=valid_code)
+            clock.advance(60.0)
+            next_code = compute_totp_code(pending_b32, for_time=1260)
+            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
+                with self.assertRaises(SecurityBoundaryError) as ctx_dis:
+                    mgr.disable_totp(current_secret="init-bootstrap-secret-2026", totp_code=next_code)
+                self.assertEqual(ctx_dis.exception.code, "AUTH_PERSIST_FAILED")
+                ok_replay_fail, _, err_replay_fail = mgr.authenticate_login("init-bootstrap-secret-2026", next_code)
+                self.assertFalse(ok_replay_fail)
+                self.assertEqual(err_replay_fail, "AUTH_PERSIST_FAILED")
+            self.assertTrue(mgr.public_status()["totpEnabled"])
+            ok_after, aal_after, _ = mgr.authenticate_login("init-bootstrap-secret-2026", next_code)
+            self.assertTrue(ok_after)
+            self.assertEqual(aal_after, "aal2")
+
+            # 3. ZeroTrustPluginRequestHandler rejects empty/mismatched X-Xiaomi-Authenticated-User and honors risk_weight=0
+            zt_ui = root / "zt-ui"
+            zt_ui.mkdir()
+            (zt_ui / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+
+            class ProbePluginHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=False):
+                            return
+                        self._send_json(200, {"ok": True})
+                        return
+                    super().handle_api_get(base_prefix, sub_path, query)
+
+                def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+                    if sub_path == "/api/zero-weight":
+                        if not self._require_auth(mutate=True, risk_weight=0):
+                            return
+                        self._drain_small_request_body()
+                        self._send_json(200, {"ok": True})
+                        return
+                    super().handle_api_post(base_prefix, sub_path)
+
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                ProbePluginHandler,
+                plugin_id="probe",
+                ui_key="probe",
+                cookie_name="xiaomi_probe_session",
+                session_header_name="X-Probe-Session",
+                state_dir=root / "zt-state",
+                ui_dir=zt_ui,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="proxy-tok-1",
+                require_account_header=False,
+            )
+            t_zt = threading.Thread(target=zt_srv.serve_forever, daemon=True)
+            t_zt.start()
+            try:
+                zt_base = f"http://127.0.0.1:{zt_srv.server_address[1]}/plugin/10001/probe"
+                trusted_mtls = {
+                    "X-Xiaomi-Proxy-Token": "proxy-tok-1",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                }
+                for bad_acct in ("", "   ", "u10002"):
+                    req_bad = urllib.request.Request(
+                        f"{zt_base}/api/ping",
+                        headers={**trusted_mtls, "X-Xiaomi-Authenticated-User": bad_acct},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_id:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    self.assertEqual(ctx_id.exception.code, 403)
+                    ctx_id.exception.close()
+
+                # Bootstrap session via index.html with valid matching account header, then call risk_weight=0 POST
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                idx_req = urllib.request.Request(
+                    f"{zt_base}/index.html",
+                    headers={**trusted_mtls, "X-Xiaomi-Authenticated-User": "u10001"},
+                )
+                with opener.open(idx_req, timeout=5) as resp_idx:
+                    idx_html = resp_idx.read().decode("utf-8")
+                csrf_tok, sess_tok = idx_html.replace("<html>", "").replace("</html>", "").split(" ", 1)
+                with unittest.mock.patch.object(
+                    zt_srv.risk_controller,
+                    "evaluate_and_record",
+                    side_effect=AssertionError("risk_weight=0 must skip evaluate_and_record"),
+                ):
+                    post_req = urllib.request.Request(
+                        f"{zt_base}/api/zero-weight",
+                        data=b"{}",
+                        headers={
+                            **trusted_mtls,
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Probe-Session": sess_tok,
+                            "X-CSRF-Token": csrf_tok,
+                            "Content-Type": "application/json",
+                        },
+                        method="POST",
+                    )
+                    with opener.open(post_req, timeout=5) as resp_post:
+                        self.assertEqual(json.loads(resp_post.read().decode("utf-8"))["ok"], True)
+            finally:
+                zt_srv.shutdown()
+                zt_srv.server_close()
+
+            # 4. HubRequestHandler enforces empty account-header rejection & strict string JSON login fields
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "hub-nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="hub-proxy-tok",
+            )
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                hub_base = f"http://127.0.0.1:{hub_srv.server_address[1]}"
+                bad_hdr_req = urllib.request.Request(
+                    f"{hub_base}/plugin/10001/pluginhub/api/status",
+                    headers={
+                        "X-Xiaomi-Proxy-Token": "hub-proxy-tok",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        "X-Xiaomi-Authenticated-User": "",
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_hub_id:
+                    urllib.request.urlopen(bad_hdr_req, timeout=5)
+                self.assertEqual(ctx_hub_id.exception.code, 403)
+                ctx_hub_id.exception.close()
+
+                non_str_login = urllib.request.Request(
+                    f"{hub_base}/api/auth/login",
+                    data=json.dumps({"userId": ["u10001"], "token": 12345}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad_login:
+                    urllib.request.urlopen(non_str_login, timeout=5)
+                self.assertEqual(ctx_bad_login.exception.code, 400)
+                ctx_bad_login.exception.close()
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

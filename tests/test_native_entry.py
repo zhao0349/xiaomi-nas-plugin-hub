@@ -388,6 +388,79 @@ class NativeEntryTest(unittest.TestCase):
                     allow_unverified_source=True,
                 )
 
+    def test_native_bridge_rewrites_only_html_and_rejects_bad_content_length_or_corrupt_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / 'state'
+            state_dir.mkdir(parents=True)
+            (state_dir / 'devicemanager.json').write_text(
+                json.dumps({
+                    'managed': True,
+                    'userId': 'u10001',
+                    'manifest': {'id': 'devicemanager', 'firstPartySocketBridge': True},
+                }),
+                encoding='utf-8',
+            )
+            (state_dir / 'brokenapp.json').write_text('{corrupt', encoding='utf-8')
+            access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+
+            with patch('hub.native_entry.UnixConnection') as connection:
+                resp = connection.return_value.getresponse.return_value
+                # 1. JS bundle containing '__COMMUNITY_BASE_PATH__' literal MUST remain unmutated
+                js_payload = b'const sentinel = "__COMMUNITY_BASE_PATH__";'
+                resp.status = 200
+                resp.getheaders.return_value = [('Content-Type', 'application/javascript; charset=utf-8')]
+                resp.read.return_value = js_payload
+                status_js, _, body_js = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/assets/devicemanager.js',
+                }, io.BytesIO(), access, state_dir=state_dir)
+                self.assertEqual(status_js, 200)
+                self.assertEqual(body_js, js_payload)
+
+                # 2. HTML document DOES get rewritten to public_prefix
+                resp.getheaders.return_value = [('Content-Type', 'text/html; charset=utf-8')]
+                resp.read.return_value = b'<meta name="base" content="__COMMUNITY_BASE_PATH__">'
+                status_html, _, body_html = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/index.html',
+                }, io.BytesIO(), access, state_dir=state_dir)
+                self.assertEqual(status_html, 200)
+                self.assertEqual(body_html, b'<meta name="base" content="/plugin/10001/pluginhub/apps/devicemanager">')
+
+                # 3. Headerless HTML snippet still gets rewritten while headerless JSON does not
+                resp.getheaders.return_value = []
+                resp.read.return_value = b'  <html>__COMMUNITY_BASE_PATH__</html>'
+                status_hdrless, _, body_hdrless = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/index.html',
+                }, io.BytesIO(), access, state_dir=state_dir)
+                self.assertEqual(status_hdrless, 200)
+                self.assertEqual(body_hdrless, b'  <html>/plugin/10001/pluginhub</html>')
+
+                # 4. Malformed CONTENT_LENGTH returns 400 cleanly without hitting upstream socket
+                connection.reset_mock()
+                status_cl, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': 'not-an-int',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/status',
+                }, io.BytesIO(), access, state_dir=state_dir)
+                self.assertEqual(status_cl, 400)
+                connection.assert_not_called()
+
+                # 5. Corrupt child state JSON fails closed with 404 (assuming known id via patch or valid id)
+                with patch.dict('hub.native_entry.MANAGED_APP_BRIDGES', {'brokenapp': ('brokenapp', '/run/b.sock', ('H', 'H'), 'c')}):
+                    status_corrupt, _, _ = page_request({
+                        'USER': 'u10001',
+                        'REQUEST_METHOD': 'GET',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/brokenapp/index.html',
+                    }, io.BytesIO(), access, state_dir=state_dir)
+                    self.assertEqual(status_corrupt, 404)
+
 
 if __name__ == '__main__':
     unittest.main()

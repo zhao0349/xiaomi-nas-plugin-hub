@@ -1405,6 +1405,89 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 ]
             )
 
+    def test_read_sensors_includes_ids_and_summary_counts_and_rejects_empty_account_header(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            sys_root = work / "sys"
+            hw = sys_root / "class" / "hwmon" / "hwmon0"
+            hw.mkdir(parents=True)
+            (hw / "name").write_text("coretemp\n", encoding="utf-8")
+            (hw / "temp1_label").write_text("Package id 0\n", encoding="utf-8")
+            (hw / "temp1_input").write_text("42000\n", encoding="utf-8")
+            (hw / "fan1_label").write_text("Chassis Fan\n", encoding="utf-8")
+            (hw / "fan1_input").write_text("1250\n", encoding="utf-8")
+            tz = sys_root / "class" / "thermal" / "thermal_zone0"
+            tz.mkdir(parents=True)
+            (tz / "type").write_text("acpitz\n", encoding="utf-8")
+            (tz / "temp").write_text("50000\n", encoding="utf-8")
+
+            sensors = dm.read_sensors(sys_root)
+            self.assertEqual(sensors["temperatures"][0]["id"], "hwmon0:temp1")
+            self.assertEqual(sensors["temperatures"][1]["id"], "thermal_zone0")
+            self.assertEqual(sensors["fans"][0]["id"], "hwmon0:fan1")
+            self.assertEqual(sensors["summary"]["maxCelsius"], 50.0)
+            self.assertEqual(sensors["summary"]["avgCelsius"], 46.0)
+            self.assertEqual(sensors["summary"]["tempCount"], 2)
+            self.assertEqual(sensors["summary"]["fanCount"], 1)
+
+            empty_sensors = dm.read_sensors(work / "empty-sys")
+            self.assertEqual(
+                empty_sensors["summary"],
+                {
+                    "maxCelsius": None,
+                    "avgCelsius": None,
+                    "tempCount": 0,
+                    "fanCount": 0,
+                    "sensorLabel": None,
+                    "sensorSource": None,
+                    "chip": None,
+                },
+            )
+
+            # Empty X-Xiaomi-Authenticated-User MUST fail closed even with valid mTLS + require_account_header=False
+            dm_backend = dm.DeviceMonitorBackend(
+                state_dir=work / "dm-state",
+                pool_mount=work / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+            ui_dir = work / "dm-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>dm</html>", encoding="utf-8")
+            srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+                proxy_token="dm-proxy-tok",
+                require_account_header=False,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/10001/devicemanager"
+                req = urllib.request.Request(
+                    f"{base}/api/live",
+                    headers={
+                        "X-Xiaomi-Proxy-Token": "dm-proxy-tok",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        "X-Xiaomi-Authenticated-User": "",
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

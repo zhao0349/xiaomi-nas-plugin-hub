@@ -497,6 +497,7 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
                             label = f"{chip}:temp{idx}"
                     temperatures.append(
                         {
+                            "id": f"{hw_dir.name}:temp{idx}",
                             "source": "hwmon",
                             "chip": chip,
                             "label": label,
@@ -515,6 +516,7 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
                     label = _read_text(hw_dir / f"fan{idx}_label") or f"{chip}:fan{idx}"
                     fans.append(
                         {
+                            "id": f"{hw_dir.name}:fan{idx}",
                             "source": "hwmon",
                             "chip": chip,
                             "label": label,
@@ -538,6 +540,7 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
             tz_type = _read_text(tz_dir / "type") or tz_dir.name
             temperatures.append(
                 {
+                    "id": tz_dir.name,
                     "source": "thermal",
                     "chip": tz_dir.name,
                     "label": tz_type,
@@ -547,8 +550,12 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
 
     if temperatures:
         hottest = max(temperatures, key=lambda item: float(item["celsius"]))
+        avg_celsius = round(sum(float(item["celsius"]) for item in temperatures) / len(temperatures), 1)
         summary = {
             "maxCelsius": hottest["celsius"],
+            "avgCelsius": avg_celsius,
+            "tempCount": len(temperatures),
+            "fanCount": len(fans),
             "sensorLabel": hottest["label"],
             "sensorSource": hottest["source"],
             "chip": hottest["chip"],
@@ -556,6 +563,9 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
     else:
         summary = {
             "maxCelsius": None,
+            "avgCelsius": None,
+            "tempCount": 0,
+            "fanCount": len(fans),
             "sensorLabel": None,
             "sensorSource": None,
             "chip": None,
@@ -1681,13 +1691,19 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
-        if self.dm_server.require_account_header:
-            return self.headers.get('X-Xiaomi-Authenticated-User', '').strip() in self.dm_server.admin_users
-        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
+        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
-        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
-        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
+        if self.dm_server.require_account_header:
+            account = (raw_account or "").strip()
+            return bool(account) and account in self.dm_server.admin_users
+        if raw_account is not None:
+            account = raw_account.strip()
+            if not account or account not in self.dm_server.admin_users:
+                return False
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
         if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
             return False
         return is_authorized_admin_dn(
@@ -1699,21 +1715,24 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if self.dm_server.require_account_header:
-            return not self._is_trusted_client()
+        if (
+            self.dm_server.require_account_header
+            or self.headers.get("X-Xiaomi-Authenticated-User") is not None
+        ):
+            return not (self._is_trusted_proxy() and self._is_trusted_client())
         if not self.dm_server.dev and not self._is_trusted_proxy():
             if (
-                self.headers.get("X-Xiaomi-Client-Verify")
-                or self.headers.get("X-Xiaomi-Client-DN")
-                or self.headers.get("X-Xiaomi-Client-Role")
-                or self.headers.get("X-Xiaomi-Proxy-Token")
+                self.headers.get("X-Xiaomi-Client-Verify") is not None
+                or self.headers.get("X-Xiaomi-Client-DN") is not None
+                or self.headers.get("X-Xiaomi-Client-Role") is not None
+                or self.headers.get("X-Xiaomi-Proxy-Token") is not None
             ):
                 return True
             return False
         if (
-            self.headers.get("X-Xiaomi-Client-Verify")
-            or self.headers.get("X-Xiaomi-Client-DN")
-            or self.headers.get("X-Xiaomi-Client-Role")
+            self.headers.get("X-Xiaomi-Client-Verify") is not None
+            or self.headers.get("X-Xiaomi-Client-DN") is not None
+            or self.headers.get("X-Xiaomi-Client-Role") is not None
         ):
             return not self._is_trusted_client()
         return False
@@ -1969,8 +1988,8 @@ def start_background_workers(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Unified Device Manager")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18080")))
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or "18080"))
     parser.add_argument(
         "--unix-socket",
         default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
@@ -1978,45 +1997,53 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--socket-group",
-        default=os.environ.get("SOCKET_GROUP", DEFAULT_SOCKET_GROUP),
+        default=os.environ.get("SOCKET_GROUP", "").strip() or DEFAULT_SOCKET_GROUP,
         help="Group name or GID granted rw access to the Unix domain socket",
     )
     parser.add_argument(
         "--ui-dir",
         type=Path,
         default=Path(
-            os.environ.get("STATIC_DIR", str(Path(__file__).resolve().parent / "ui"))
+            os.environ.get("STATIC_DIR", "").strip() or str(Path(__file__).resolve().parent / "ui")
         ),
     )
     parser.add_argument(
         "--state-dir",
         type=Path,
         default=Path(
-            os.environ.get("STATE_DIR", "/data/plugin/xiaomi-device-manager/state")
+            os.environ.get("STATE_DIR", "").strip() or "/data/plugin/xiaomi-device-manager/state"
         ),
     )
     parser.add_argument(
         "--pool-mount",
         type=Path,
-        default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")),
+        default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"),
     )
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--dev", action="store_true")
-    parser.add_argument('--native-access-file', type=Path, default=os.environ.get('NATIVE_ACCESS_FILE'))
+    _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument('--native-access-file', type=Path, default=Path(_raw_native_access) if _raw_native_access else None)
     args = parser.parse_args(argv)
     os.umask(0o077)
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     admin_users = None
     if args.native_access_file:
         access = json.loads(_read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
-        if access['user_id'] != args.user_id or not access['allowed_users']:
+        access_uid_raw = str(access.get("user_id") or "").strip()
+        access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
+        allowed = access.get("allowed_users")
+        if not access_uid_raw or access_uid != owner_uid or not isinstance(allowed, list) or not allowed:
             raise SystemExit('Native access configuration does not match the service owner')
-        admin_users = set(access['allowed_users'])
+        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+        if not admin_users:
+            raise SystemExit('Native access configuration has no valid allowed_users')
 
     backend = DeviceMonitorBackend(
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
-        docker_bin=os.environ.get("DOCKER_BIN", "/data/docker/docker"),
-        smartctl_bin=os.environ.get("SMARTCTL_BIN", "/usr/sbin/smartctl"),
+        docker_bin=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker",
+        smartctl_bin=os.environ.get("SMARTCTL_BIN", "").strip() or "/usr/sbin/smartctl",
     )
     stop_event = threading.Event()
     backend.sample_live_snapshot()
@@ -2024,56 +2051,68 @@ def main(argv: list[str] | None = None) -> int:
     start_background_workers(backend, stop_event)
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv = DeviceManagerUnixHTTPServer(
-            args.unix_socket,
-            backend=backend,
-            ui_dir=args.ui_dir,
-            dev=False,
-            user_id=args.user_id,
-            socket_group=args.socket_group,
-            admin_users=admin_users,
-            require_account_header=bool(args.native_access_file),
-        )
-        health_srv = DeviceManagerHTTPServer(
+        unix_srv: DeviceManagerUnixHTTPServer | None = None
+        health_srv: DeviceManagerHTTPServer | None = None
+        health_started = False
+        try:
+            unix_srv = DeviceManagerUnixHTTPServer(
+                args.unix_socket,
+                backend=backend,
+                ui_dir=args.ui_dir,
+                dev=False,
+                user_id=owner_uid,
+                socket_group=args.socket_group,
+                admin_users=admin_users,
+                require_account_header=bool(args.native_access_file),
+            )
+            health_srv = DeviceManagerHTTPServer(
+                (args.host, args.port),
+                backend=backend,
+                ui_dir=args.ui_dir,
+                dev=False,
+                user_id=owner_uid,
+                trusted_proxy=False,
+                health_only=True,
+            )
+            health_thread = threading.Thread(
+                target=health_srv.serve_forever,
+                name="dm-health-tcp",
+                daemon=True,
+            )
+            health_thread.start()
+            health_started = True
+            try:
+                unix_srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        finally:
+            stop_event.set()
+            if unix_srv is not None:
+                unix_srv.server_close()
+            if health_started and health_srv is not None:
+                health_srv.shutdown()
+            if health_srv is not None:
+                health_srv.server_close()
+        return 0
+
+    server: DeviceManagerHTTPServer | None = None
+    try:
+        server = DeviceManagerHTTPServer(
             (args.host, args.port),
             backend=backend,
             ui_dir=args.ui_dir,
-            dev=False,
-            user_id=args.user_id,
-            trusted_proxy=False,
-            health_only=True,
+            dev=args.dev,
+            user_id=owner_uid,
+            admin_users=admin_users,
         )
-        health_thread = threading.Thread(
-            target=health_srv.serve_forever,
-            name="dm-health-tcp",
-            daemon=True,
-        )
-        health_thread.start()
         try:
-            unix_srv.serve_forever()
+            server.serve_forever()
         except KeyboardInterrupt:
             pass
-        finally:
-            stop_event.set()
-            unix_srv.server_close()
-            health_srv.shutdown()
-            health_srv.server_close()
-        return 0
-
-    server = DeviceManagerHTTPServer(
-        (args.host, args.port),
-        backend=backend,
-        ui_dir=args.ui_dir,
-        dev=args.dev,
-        user_id=args.user_id,
-    )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         stop_event.set()
-        server.server_close()
+        if server is not None:
+            server.server_close()
     return 0
 
 

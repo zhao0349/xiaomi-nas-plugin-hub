@@ -7,8 +7,10 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
+import stat
 import sys
 from http.cookies import SimpleCookie
 from pathlib import Path, PurePosixPath
@@ -27,7 +29,6 @@ DEFAULT_MAX_BODY_BYTES = 65536
 ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
     ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
-    ('dockerctl', '/api/compose'): 128 * 1024,
     ('dockerctl', '/api/compose/up'): 128 * 1024,
 }
 ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
@@ -255,9 +256,25 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
         app_id = child[1]
         ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
         state_file = state_dir / f'{app_id}.json'
-        if not state_file.is_file():
+        if state_file.is_symlink() or not state_file.is_file():
             return 404, [], b'Plugin is not installed'
-        state = json.loads(state_file.read_text(encoding='utf-8'))
+        try:
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            fd = os.open(state_file, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                    return 404, [], b'Plugin is not installed'
+                raw_state = os.read(fd, 1024 * 1024 + 1)
+            finally:
+                os.close(fd)
+            if len(raw_state) > 1024 * 1024:
+                return 404, [], b'Plugin is not installed'
+            state = json.loads(raw_state.decode('utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return 404, [], b'Plugin is not installed'
+        if not isinstance(state, dict):
+            return 404, [], b'Plugin is not installed'
         manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
         if not state.get('managed') or state.get('userId') != owner or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
@@ -275,7 +292,14 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
-    length = int(env.get('CONTENT_LENGTH') or 0)
+    raw_len = (env.get('CONTENT_LENGTH') or '').strip()
+    if raw_len:
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return 400, [], b'Invalid Content-Length'
+    else:
+        length = 0
     max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else DEFAULT_MAX_BODY_BYTES
     if length < 0 or length > max_body:
         return 413, [], b'Request too large'
@@ -306,7 +330,13 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
         allowed = {'content-type', 'set-cookie', 'content-security-policy', 'x-frame-options', 'x-content-type-options'}
         response_headers = [(k, v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/') if k.lower() == 'set-cookie' else v)
                             for k, v in response.getheaders() if k.lower() in allowed]
-        body = response.read().replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
+        raw_ct = next((v for k, v in response_headers if k.lower() == 'content-type'), '').lower()
+        ct_media = raw_ct.split(';', 1)[0].strip()
+        body = response.read()
+        if ct_media in ('text/html', 'application/xhtml+xml') or (
+            not ct_media and body.lstrip().startswith(b'<')
+        ):
+            body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
         return response.status, response_headers, body
     finally:
         connection.close()
@@ -342,14 +372,31 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'])
     for name in ('native-api.cgi', 'native-page.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
-    if not (base / 'admin-token').exists():
-        import secrets
-        (base / 'admin-token').write_text(secrets.token_urlsafe(48), encoding='ascii')
-        (base / 'admin-token').chmod(0o600)
-    if not (base / 'session-signing.key').exists():
-        import secrets
-        (base / 'session-signing.key').write_bytes(secrets.token_bytes(32))
-        (base / 'session-signing.key').chmod(0o600)
+    for name, generator in (
+        ('admin-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
+        ('session-signing.key', lambda: secrets.token_bytes(32)),
+    ):
+        secret_path = base / name
+        if secret_path.is_symlink():
+            raise RuntimeError(f'Refusing symlink secret path: {secret_path}')
+        if not secret_path.exists():
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, 'O_NOFOLLOW', 0)
+                | getattr(os, 'O_CLOEXEC', 0)
+            )
+            if hasattr(os, 'O_BINARY'):
+                flags |= getattr(os, 'O_BINARY')
+            try:
+                fd = os.open(secret_path, flags, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(fd, 'wb') as fh:
+                    fh.write(generator())
+            secret_path.chmod(0o600)
     service = (SOURCE / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
     service = service.replace('__NAS_USER_ID__', user_id).replace(
         '--socket-group www-data', '--socket-group www-data --native-access-file /data/plugin/plugin-hub/native-access.json')

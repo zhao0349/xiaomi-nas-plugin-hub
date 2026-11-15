@@ -911,14 +911,21 @@ export const DeviceManagerWorkbench: React.FC<{
   }, [live?.diskIo?.devices]);
 
   const thermalSummary = live?.sensors?.summary;
-  const maxTempText =
+  const tempItems = live?.sensors?.temperatures ?? [];
+  const maxTempValue =
     thermalSummary?.maxCelsius !== null && thermalSummary?.maxCelsius !== undefined
-      ? `${thermalSummary.maxCelsius.toFixed(1)}°C`
-      : '--°C';
-  const avgTempText =
+      ? thermalSummary.maxCelsius
+      : tempItems.length > 0
+        ? Math.max(...tempItems.map((item) => item.celsius))
+        : null;
+  const maxTempText = maxTempValue !== null ? `${maxTempValue.toFixed(1)}°C` : '--°C';
+  const avgTempValue =
     thermalSummary?.avgCelsius !== null && thermalSummary?.avgCelsius !== undefined
-      ? `${thermalSummary.avgCelsius.toFixed(1)}°C`
-      : '--°C';
+      ? thermalSummary.avgCelsius
+      : tempItems.length > 0
+        ? tempItems.reduce((sum, item) => sum + item.celsius, 0) / tempItems.length
+        : null;
+  const avgTempText = avgTempValue !== null ? `${avgTempValue.toFixed(1)}°C` : '--°C';
 
   const renderUpsSection = (placement: 'top-promoted' | 'normal') => (
     <section
@@ -1366,7 +1373,7 @@ export const DeviceManagerWorkbench: React.FC<{
                 {(live?.sensors?.temperatures ?? []).length === 0 ? (
                   <div className="hg-dm-empty-box">未检测到温度传感器通道</div>
                 ) : (
-                  (live?.sensors?.temperatures ?? []).map((t) => {
+                  (live?.sensors?.temperatures ?? []).map((t, idx) => {
                     const warn = t.celsius >= 70 && t.celsius < 85;
                     const danger = t.celsius >= 85;
                     const toneClass = danger
@@ -1375,8 +1382,11 @@ export const DeviceManagerWorkbench: React.FC<{
                         ? 'hg-tone-warn'
                         : 'hg-tone-ok';
                     return (
-                      <div key={t.id} className="hg-dm-sensor-chip">
-                        <span className="hg-dm-sensor-label">{t.label || t.id}</span>
+                      <div
+                        key={t.id || `${t.source || 'temp'}:${t.label || 'sensor'}:${idx}`}
+                        className="hg-dm-sensor-chip"
+                      >
+                        <span className="hg-dm-sensor-label">{t.label || t.id || `温度探头 ${idx + 1}`}</span>
                         <strong className={`hg-dm-sensor-val tabular-nums ${toneClass}`}>
                           {t.celsius.toFixed(1)}°C
                         </strong>
@@ -1396,9 +1406,12 @@ export const DeviceManagerWorkbench: React.FC<{
                 {(live?.sensors?.fans ?? []).length === 0 ? (
                   <div className="hg-dm-empty-box">未检测到转速传感器或风扇处于被动散热模式</div>
                 ) : (
-                  (live?.sensors?.fans ?? []).map((f) => (
-                    <div key={f.id} className="hg-dm-sensor-chip">
-                      <span className="hg-dm-sensor-label">{f.label || f.id}</span>
+                  (live?.sensors?.fans ?? []).map((f, idx) => (
+                    <div
+                      key={f.id || `${f.source || 'fan'}:${f.label || 'fan'}:${idx}`}
+                      className="hg-dm-sensor-chip"
+                    >
+                      <span className="hg-dm-sensor-label">{f.label || f.id || `风扇 ${idx + 1}`}</span>
                       <strong className="hg-dm-sensor-val tabular-nums">{f.rpm} RPM</strong>
                     </div>
                   ))

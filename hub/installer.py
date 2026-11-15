@@ -21,6 +21,7 @@ from typing import Any
 
 from .manifest import (
     CATEGORY_LABELS,
+    PLUGIN_ID_RE,
     SEMVER_RE,
     compare_semver,
     load_verified_catalog,
@@ -1300,11 +1301,15 @@ class HubInstaller:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
     def uninstall(self, package_id: str) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}")
         state_file = self.state_dir / f"{package_id}.json"
         if not state_file.is_file():
             raise HubError(f"Plugin {package_id!r} is not managed by Plugin Hub")
         state = json.loads(state_file.read_text(encoding="utf-8"))
         manifest = validate_manifest(state.get("manifest"))
+        if manifest["id"] != package_id:
+            raise HubError(f"Plugin state manifest id mismatch for {package_id!r}")
         release_root = self._host(manifest["paths"]["releaseRoot"])
         releases_root = (release_root / "releases").resolve()
         release_dir = Path(str(state.get("release", ""))).resolve()
