@@ -1674,6 +1674,39 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(shared_iso.exists())
             self.assertTrue(shared_ctrl.exists())
 
+            # 4. Parent/child savePath tasks pointing to the same active `sub/file.bin`:
+            # Task A in `/nas/pool0/u10001/data/MediaBox` and Task B in `/nas/pool0/u10001/data/MediaBox/sub`
+            (save_dir / "sub").mkdir(parents=True, exist_ok=True)
+            t_parent = backend.create_task(
+                source_uri="https://93.184.216.34/pkg/bundle.tar",
+                save_path="/nas/pool0/u10001/data/MediaBox",
+            )
+            t_child = backend.create_task(
+                source_uri="https://93.184.216.34/pkg/file.bin",
+                save_path="/nas/pool0/u10001/data/MediaBox/sub",
+            )
+            gid_parent = next(t["engineGid"] for t in backend._state["tasks"] if t["id"] == t_parent["id"])
+            gid_child = next(t["engineGid"] for t in backend._state["tasks"] if t["id"] == t_child["id"])
+            sub_file = save_dir / "sub" / "file.bin"
+            sub_ctrl = save_dir / "sub" / "file.bin.aria2"
+            sub_file.write_bytes(b"active-sub-payload")
+            sub_ctrl.write_bytes(b"active-sub-aria2")
+            drv.completion_by_gid[gid_parent] = {
+                "engineCompleted": False,
+                "totalBytes": 200,
+                "downloadedBytes": 18,
+                "files": [{"path": "sub/file.bin", "size": 200, "completedBytes": 18}],
+            }
+            drv.completion_by_gid[gid_child] = {
+                "engineCompleted": False,
+                "totalBytes": 200,
+                "downloadedBytes": 18,
+                "files": [{"path": "file.bin", "size": 200, "completedBytes": 18}],
+            }
+            backend.mutate_task(task_id=t_parent["id"], action="delete", delete_with_files=True)
+            self.assertTrue(sub_file.exists())
+            self.assertTrue(sub_ctrl.exists())
+
     def test_qbittorrent_staggered_shared_hash_post_24h_late_tag_and_persist_failure_recovery(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from unittest import mock

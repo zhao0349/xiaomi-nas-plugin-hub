@@ -1951,21 +1951,33 @@ class DownloadBackend:
         )
 
         own_sidecar_ext = ".!qB" if self.provider_id == "qbittorrent" else ".aria2"
-        sibling_protected_rels: set[str] = set()
+
+        def _norm_host_leaf(p: Path) -> str:
+            return os.path.normcase(str(p.parent.resolve(strict=False) / p.name))
+
+        sibling_protected_paths: set[str] = set()
         cur_task_id = str(task.get("id") or "")
-        cur_save_path = str(task.get("savePath") or "")
         for other in self._state.get("tasks") or []:
             if (
                 not isinstance(other, dict)
                 or str(other.get("id") or "") == cur_task_id
                 or bool(other.get("serverConfirmedCompleted"))
-                or str(other.get("savePath") or "") != cur_save_path
             ):
                 continue
+            try:
+                _, other_host_dir = self.sandbox.normalize_logical_and_host_path(
+                    str(other.get("savePath") or "")
+                )
+                other_save_root = other_host_dir.resolve(strict=False)
+            except Exception:
+                continue
             other_name = str(other.get("name") or "").strip()
-            if other_name:
-                sibling_protected_rels.add(other_name)
-                sibling_protected_rels.add(f"{other_name}{own_sidecar_ext}")
+            if other_name and "\x00" not in other_name:
+                oname_cand = other_save_root / other_name
+                sibling_protected_paths.add(_norm_host_leaf(oname_cand))
+                sibling_protected_paths.add(
+                    _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}{own_sidecar_ext}"))
+                )
             other_gid = str(other.get("engineGid") or "")
             if other_gid and not other_gid.startswith(PENDING_TAG_PREFIX):
                 try:
@@ -1976,17 +1988,19 @@ class DownloadBackend:
                     for of_entry in other_manifest.get("files") or []:
                         if not isinstance(of_entry, dict):
                             continue
-                        oraw = str(of_entry.get("path") or of_entry.get("relPath") or "").strip()
-                        if not oraw:
-                            continue
-                        op = Path(oraw)
-                        ocand = op if op.is_absolute() else (save_root / op)
-                        try:
-                            orel = (ocand.parent.resolve(strict=False) / ocand.name).relative_to(save_root).as_posix()
-                            sibling_protected_rels.add(orel)
-                            sibling_protected_rels.add(f"{orel}{own_sidecar_ext}")
-                        except ValueError:
-                            pass
+                        for key_name in ("path", "relPath"):
+                            oraw = str(of_entry.get(key_name) or "").strip()
+                            if not oraw or "\x00" in oraw:
+                                continue
+                            op = Path(oraw)
+                            ocand = op if op.is_absolute() else (other_save_root / op)
+                            try:
+                                sibling_protected_paths.add(_norm_host_leaf(ocand))
+                                sibling_protected_paths.add(
+                                    _norm_host_leaf(ocand.with_name(f"{ocand.name}{own_sidecar_ext}"))
+                                )
+                            except Exception:
+                                pass
 
         # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
         delete_plan: list[tuple[Path, bool, bool]] = []
@@ -2059,7 +2073,7 @@ class DownloadBackend:
                     continue
 
                 rel_target_posix = target_file.relative_to(save_root).as_posix()
-                if rel_target_posix in sibling_protected_rels:
+                if _norm_host_leaf(target_file) in sibling_protected_paths:
                     continue
                 # Never delete ANY unmodified pre-existing file OR sidecar (.!qB/.aria2)
                 # that existed before task creation, even after confirmed_done=True!
