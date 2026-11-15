@@ -4176,7 +4176,11 @@ class CloudSyncBackend:
                 "partialArtifacts": [],
             }
             acct.setdefault("tasks", []).insert(0, task)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                acct["tasks"] = [t for t in acct["tasks"] if t.get("id") != task_id]
+                raise
             return self._public_task_view(task)
 
     def create_tracked_partial_artifact(
@@ -4278,14 +4282,14 @@ class CloudSyncBackend:
             self._persist_locked()
             return True
 
-    def _enqueue_task_locked(
+    def _prepare_task_enqueue_locked(
         self,
         account_id: str,
         acct: dict[str, Any],
         task: dict[str, Any],
         *,
         reset_if_completed: bool,
-    ) -> None:
+    ) -> tuple[int, str, str, int]:
         task_id = str(task["id"])
         if reset_if_completed and task.get("serverConfirmedCompleted"):
             task["checkpointOffsetBytes"] = 0
@@ -4309,10 +4313,7 @@ class CloudSyncBackend:
         if sched in SCHEDULE_INTERVAL_SECONDS:
             task["nextRunAt"] = int(self.wall_clock()) + SCHEDULE_INTERVAL_SECONDS[sched]
 
-        self._job_queue.append(
-            (int(self._state["sessionEpoch"]), account_id, task_id, int(task["runSeq"]))
-        )
-        self._wake_event.set()
+        return (int(self._state["sessionEpoch"]), account_id, task_id, int(task["runSeq"]))
 
     def tick_scheduler(self) -> list[str]:
         """Evaluate due periodic schedules for the active connected account and dispatch transfers."""
@@ -4334,6 +4335,10 @@ class CloudSyncBackend:
                 return []
 
             now = int(self.wall_clock())
+            tasks_snap = copy.deepcopy(acct.get("tasks") or [])
+            ckpts_snap = copy.deepcopy(acct.get("checkpoints") or {})
+            dirty_schedule = False
+            prepared_jobs: list[tuple[int, str, str, int]] = []
             triggered: list[str] = []
             for task in acct.get("tasks", []):
                 sched = str(task.get("schedule") or "manual")
@@ -4347,13 +4352,24 @@ class CloudSyncBackend:
                 next_run = int(task.get("nextRunAt") or 0)
                 if next_run <= 0:
                     task["nextRunAt"] = now + SCHEDULE_INTERVAL_SECONDS[sched]
+                    dirty_schedule = True
                     continue
                 if now >= next_run:
-                    self._enqueue_task_locked(active_id, acct, task, reset_if_completed=True)
+                    prepared_jobs.append(
+                        self._prepare_task_enqueue_locked(active_id, acct, task, reset_if_completed=True)
+                    )
                     triggered.append(str(task["id"]))
 
-            if triggered:
-                self._persist_locked()
+            if triggered or dirty_schedule:
+                try:
+                    self._persist_locked()
+                except Exception:
+                    acct["tasks"] = tasks_snap
+                    acct["checkpoints"] = ckpts_snap
+                    raise
+            if prepared_jobs:
+                self._job_queue.extend(prepared_jobs)
+                self._wake_event.set()
             return triggered
 
     def _is_job_live_locked(
@@ -5016,22 +5032,45 @@ class CloudSyncBackend:
                     return {"ok": True, "deletedTaskId": task_id}
                 cur_tasks: list[dict[str, Any]] = acct.get("tasks", [])
                 cur_task = next((t for t in cur_tasks if t["id"] == task_id), task)
+                prev_tasks = list(cur_tasks)
+                prev_ckpts = copy.deepcopy(acct.get("checkpoints") or {})
+                prev_deferred = list(acct.get("deferredPartialCleanup") or [])
                 pool_ready = self.sandbox.is_pool_ready()
                 self._reclaim_deferred_partials_locked(acct, pool_ready=pool_ready)
                 deferred = list(acct.get("deferredPartialCleanup") or [])
+                online_removals: list[Path] = []
                 for raw_p in list(cur_task.get("partialArtifacts") or []):
                     p_obj = Path(raw_p)
                     if self._is_pool_path(p_obj) and not pool_ready:
                         if raw_p not in deferred:
                             deferred.append(raw_p)
-                        continue
+                    else:
+                        online_removals.append(p_obj)
+                acct["deferredPartialCleanup"] = deferred
+                acct["tasks"] = [t for t in cur_tasks if t["id"] != task_id]
+                acct.get("checkpoints", {}).pop(task_id, None)
+                try:
+                    self._persist_locked()
+                except Exception:
+                    acct["tasks"] = prev_tasks
+                    acct["checkpoints"] = prev_ckpts
+                    acct["deferredPartialCleanup"] = prev_deferred
+                    raise
+                post_deferred = list(acct.get("deferredPartialCleanup") or [])
+                for p_obj in online_removals:
                     try:
                         if p_obj.exists() or p_obj.is_symlink():
                             self._artifact_remover(p_obj)
                     except OSError:
-                        if raw_p not in deferred:
-                            deferred.append(raw_p)
-                acct["deferredPartialCleanup"] = deferred
+                        p_str = str(p_obj)
+                        if p_str not in post_deferred:
+                            post_deferred.append(p_str)
+                if post_deferred != list(acct.get("deferredPartialCleanup") or []):
+                    acct["deferredPartialCleanup"] = post_deferred
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
                 manifests_dir = (
                     self.state_dir / "accounts" / self._account_storage_slug(active_id) / "manifests"
                 )
@@ -5041,11 +5080,13 @@ class CloudSyncBackend:
                             self._artifact_remover(mf)
                         except OSError:
                             pass
-                acct["tasks"] = [t for t in cur_tasks if t["id"] != task_id]
-                acct.get("checkpoints", {}).pop(task_id, None)
-                self._persist_locked()
                 return {"ok": True, "deletedTaskId": task_id}
             if action == "pause":
+                prev_task = copy.deepcopy(task)
+                prev_queue = list(self._job_queue)
+                ckpts = acct.setdefault("checkpoints", {})
+                had_ckpt = task_id in ckpts
+                prev_ckpt = copy.deepcopy(ckpts.get(task_id)) if had_ckpt else None
                 task.pop("interruptedByRestart", None)
                 task.pop("retryOnSchedule", None)
                 task.pop("scheduleSuspendedOnLogout", None)
@@ -5056,19 +5097,46 @@ class CloudSyncBackend:
                 self._job_queue = [
                     j for j in self._job_queue if not (j[1] == active_id and j[2] == task_id)
                 ]
-                acct.setdefault("checkpoints", {})[task_id] = {
+                ckpts[task_id] = {
                     "offsetBytes": int(task.get("checkpointOffsetBytes", 0)),
                     "percent": int(task.get("percent", 0)),
                     "savedAt": int(self.wall_clock()),
                 }
+                try:
+                    self._persist_locked()
+                except Exception:
+                    task.clear()
+                    task.update(prev_task)
+                    self._job_queue = prev_queue
+                    if had_ckpt:
+                        ckpts[task_id] = prev_ckpt
+                    else:
+                        ckpts.pop(task_id, None)
+                    raise
+                return {"ok": True, "task": self._public_task_view(task)}
             elif action in ("resume", "run_now"):
-                self._enqueue_task_locked(
+                prev_task = copy.deepcopy(task)
+                ckpts = acct.setdefault("checkpoints", {})
+                had_ckpt = task_id in ckpts
+                prev_ckpt = copy.deepcopy(ckpts.get(task_id)) if had_ckpt else None
+                job_item = self._prepare_task_enqueue_locked(
                     active_id,
                     acct,
                     task,
                     reset_if_completed=(action == "run_now"),
                 )
-            self._persist_locked()
+                try:
+                    self._persist_locked()
+                except Exception:
+                    task.clear()
+                    task.update(prev_task)
+                    if had_ckpt:
+                        ckpts[task_id] = prev_ckpt
+                    else:
+                        ckpts.pop(task_id, None)
+                    raise
+                self._job_queue.append(job_item)
+                self._wake_event.set()
             return {"ok": True, "task": self._public_task_view(task)}
 
     def logout_active_account(self, *, wipe_local_data: bool = False) -> dict[str, Any]:

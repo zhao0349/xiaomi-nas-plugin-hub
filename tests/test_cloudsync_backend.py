@@ -5421,6 +5421,139 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_run_now_resume_and_tick_scheduler_never_enqueue_when_persist_fails(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            now_clock = [1_700_000_000.0]
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-persist-fail-enqueue",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-enospc-acct",
+                    "accountName": "写盘失败隔离账号",
+                    "accessToken": "tok-enospc-1",
+                }
+                backend.poll_qr_session()
+
+                manual_task = backend.create_task(
+                    name="手动运行失败不入队",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/CloudDocs",
+                    schedule="manual",
+                )
+                sched_task = backend.create_task(
+                    name="定时任务失败不入队",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/CloudSched",
+                    schedule="1h",
+                )
+                # Pause manual task with a checkpoint so `resume` also gets exercised
+                backend.update_worker_progress(
+                    worker_epoch=backend.current_epoch(),
+                    account_id="115-enospc-acct",
+                    task_id=manual_task["id"],
+                    percent=40,
+                    offset_bytes=8192,
+                )
+                backend.mutate_task(task_id=manual_task["id"], action="pause")
+                manual_snap = next(t for t in backend.get_status()["tasks"] if t["id"] == manual_task["id"])
+                sched_snap = next(t for t in backend.get_status()["tasks"] if t["id"] == sched_task["id"])
+                raw_tasks = backend._state["accounts"]["115-enospc-acct"]["tasks"]
+                raw_manual_snap = dict(next(t for t in raw_tasks if t["id"] == manual_task["id"]))
+                raw_sched_snap = dict(next(t for t in raw_tasks if t["id"] == sched_task["id"]))
+
+                gateway_calls: list[str] = []
+                done_event = threading.Event()
+
+                def tracking_sync(**kwargs: Any) -> dict[str, Any]:
+                    gateway_calls.append(kwargs["cloud_path"])
+                    kwargs["progress_callback"](100, 16384, True)
+                    done_event.set()
+                    return {"aborted": False, "offsetBytes": 16384}
+
+                with mock.patch.object(gw, "execute_resumable_sync", side_effect=tracking_sync):
+                    with mock.patch.object(
+                        backend, "_persist_locked", side_effect=OSError(errno.ENOSPC, "disk full")
+                    ):
+                        # 1. `run_now` fails on persist -> worker thread MUST NOT enter gateway, state stays paused!
+                        with self.assertRaises(OSError):
+                            backend.mutate_task(task_id=manual_task["id"], action="run_now")
+                        time.sleep(0.15)
+                        self.assertEqual(gateway_calls, [])
+                        self.assertEqual(backend._job_queue, [])
+                        self.assertFalse(backend._wake_event.is_set())
+
+                        # 2. `resume` fails on persist -> worker thread MUST NOT enter gateway!
+                        with self.assertRaises(OSError):
+                            backend.mutate_task(task_id=manual_task["id"], action="resume")
+                        time.sleep(0.15)
+                        self.assertEqual(gateway_calls, [])
+                        self.assertEqual(backend._job_queue, [])
+                        self.assertFalse(backend._wake_event.is_set())
+
+                        # 3. `tick_scheduler` fails on persist -> worker thread MUST NOT enter gateway!
+                        now_clock[0] += 3605.0
+                        with self.assertRaises(OSError):
+                            backend.tick_scheduler()
+                        time.sleep(0.15)
+                        self.assertEqual(gateway_calls, [])
+                        self.assertEqual(backend._job_queue, [])
+                        self.assertFalse(backend._wake_event.is_set())
+
+                        # 4. `create_task`, `pause`, and `delete` fail on persist -> tasks rolled back cleanly
+                        with self.assertRaises(OSError):
+                            backend.create_task(
+                                name="写盘失败任务",
+                                direction="download",
+                                nas_path="/nas/pool0/u10001/data/SyncDocs",
+                                cloud_path="/CloudDrop",
+                                schedule="manual",
+                            )
+                        with self.assertRaises(OSError):
+                            backend.mutate_task(task_id=sched_task["id"], action="pause")
+                        with self.assertRaises(OSError):
+                            backend.mutate_task(task_id=manual_task["id"], action="delete")
+
+                    st_rolled_back = backend.get_status()
+                    self.assertEqual(len(st_rolled_back["tasks"]), 2)
+                    cur_manual = next(t for t in st_rolled_back["tasks"] if t["id"] == manual_task["id"])
+                    cur_sched = next(t for t in st_rolled_back["tasks"] if t["id"] == sched_task["id"])
+                    self.assertEqual(cur_manual["status"], manual_snap["status"])
+                    self.assertEqual(cur_manual["checkpointOffsetBytes"], manual_snap["checkpointOffsetBytes"])
+                    self.assertEqual(cur_manual["lastRunText"], manual_snap["lastRunText"])
+                    self.assertEqual(cur_sched["status"], sched_snap["status"])
+                    raw_tasks_after = backend._state["accounts"]["115-enospc-acct"]["tasks"]
+                    raw_sched_after = next(t for t in raw_tasks_after if t["id"] == sched_task["id"])
+                    self.assertEqual(raw_sched_after["nextRunAt"], raw_sched_snap["nextRunAt"])
+                    self.assertEqual(raw_sched_after["runSeq"], raw_sched_snap["runSeq"])
+                    raw_manual_after = next(t for t in raw_tasks_after if t["id"] == manual_task["id"])
+                    self.assertEqual(raw_manual_after["lastRunText"], raw_manual_snap["lastRunText"])
+
+                    # 5. Once disk space recovers, `run_now` succeeds and executes normally!
+                    backend.mutate_task(task_id=manual_task["id"], action="run_now")
+                    self.assertTrue(done_event.wait(timeout=3.0))
+                    self.assertEqual(gateway_calls, ["/CloudDocs"])
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
