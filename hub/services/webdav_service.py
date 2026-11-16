@@ -242,7 +242,12 @@ def _default_rclone_runner(
     username: str,
     password: str,
     timeout_sec: float = 60.0,
+    stop_event: threading.Event | None = None,
+    active_procs: set[Any] | None = None,
+    active_procs_lock: threading.Lock | None = None,
 ) -> tuple[int, str, str]:
+    if stop_event is not None and stop_event.is_set():
+        return 130, "", "rclone aborted on service shutdown"
     env = {
         k: v
         for k, v in os.environ.items()
@@ -270,6 +275,8 @@ def _default_rclone_runner(
         if obs.returncode != 0:
             return obs.returncode, "", obs.stderr
         obscured = obs.stdout.strip()
+    if stop_event is not None and stop_event.is_set():
+        return 130, "", "rclone aborted on service shutdown"
     env["RCLONE_CONFIG_REMOTE_TYPE"] = "webdav"
     env["RCLONE_CONFIG_REMOTE_URL"] = dav_url
     env["RCLONE_CONFIG_REMOTE_VENDOR"] = "other"
@@ -302,6 +309,9 @@ def _default_rclone_runner(
             )
         except (FileNotFoundError, OSError) as exc:
             return 127, "", str(exc)
+        if active_procs is not None and active_procs_lock is not None:
+            with active_procs_lock:
+                active_procs.add(proc)
         progress_lock = threading.Lock()
         last_progress = [time.monotonic()]
         watermarks = {"bytes": 0, "checks": 0, "transfers": 0, "deletes": 0}
@@ -384,8 +394,20 @@ def _default_rclone_runner(
         err_thread.start()
         poll_step = min(0.2, max(0.02, stall_sec / 5.0))
         stalled = False
+        aborted = False
         try:
             while proc.poll() is None:
+                if stop_event is not None and stop_event.is_set():
+                    aborted = True
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+                    except OSError:
+                        pass
+                    break
                 with progress_lock:
                     idle_elapsed = time.monotonic() - last_progress[0]
                 if idle_elapsed >= stall_sec:
@@ -393,16 +415,27 @@ def _default_rclone_runner(
                     proc.kill()
                     proc.wait(timeout=5.0)
                     break
-                time.sleep(poll_step)
+                if stop_event is not None:
+                    stop_event.wait(poll_step)
+                else:
+                    time.sleep(poll_step)
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5.0)
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                except OSError:
+                    pass
+            if active_procs is not None and active_procs_lock is not None:
+                with active_procs_lock:
+                    active_procs.discard(proc)
             out_thread.join(timeout=1.0)
             err_thread.join(timeout=1.0)
 
         out_str = "".join(stdout_tail)
         err_str = "".join(stderr_tail)
+        if aborted:
+            return 130, out_str, (err_str + "\nrclone copy aborted on service shutdown").lstrip("\n")
         if stalled:
             return 124, out_str, (err_str + "\nrclone copy stalled without progress").lstrip("\n")
         return int(proc.returncode or 0), out_str, err_str
@@ -471,6 +504,8 @@ class WebdavBackend:
         self._lock = threading.RLock()
         self._running_task_ids: set[str] = set()
         self._worker_threads: set[threading.Thread] = set()
+        self._active_procs_lock = threading.Lock()
+        self._active_procs: set[Any] = set()
         self._stop_event = threading.Event()
         self._state = self._load_state()
         self._secrets, self._disk_secrets = self._load_secrets_for_state(self._state)
@@ -485,6 +520,14 @@ class WebdavBackend:
 
     def close(self) -> None:
         self._stop_event.set()
+        with self._active_procs_lock:
+            procs = list(self._active_procs)
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except OSError:
+                pass
         t = self._scheduler_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
@@ -493,6 +536,14 @@ class WebdavBackend:
         for wt in workers:
             if wt.is_alive() and wt is not threading.current_thread():
                 wt.join(timeout=2.0)
+        with self._active_procs_lock:
+            remaining_procs = list(self._active_procs)
+        for proc in remaining_procs:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
 
     def _scheduler_loop(self) -> None:
         while not self._stop_event.wait(self.scheduler_poll_sec):
@@ -803,7 +854,13 @@ class WebdavBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
         valid_url = validate_remote_webdav_url(url)
-        cleaned_user = username.strip()[:128]
+        cleaned_user = username.strip()
+        if len(cleaned_user) > 128:
+            raise SecurityBoundaryError(
+                "INVALID_CREDENTIALS",
+                "远程 WebDAV 用户名长度不得超过 128 个字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
 
         new_origin = _webdav_origin_id(valid_url)
         with self._lock:
@@ -1049,6 +1106,12 @@ class WebdavBackend:
                 continue
             dirs.append(f"{base}/{d_name}")
         return sorted(set(dirs))
+
+    def create_nas_subdirectory(self, *, parent_path: str, name: str) -> tuple[str, list[str]]:
+        with self._lock:
+            created = self.sandbox.create_subdirectory(parent_path, name)
+            dirs = self.sandbox.list_directories(parent_path)
+            return created, dirs
 
     def create_remote_subdirectory(self, *, connection_id: str, parent_path: str, name: str) -> str:
         if not isinstance(name, str):
@@ -1437,14 +1500,21 @@ class WebdavBackend:
             return record, target_matches
 
         try:
+            runner_kwargs: dict[str, Any] = {
+                "dav_url": dav_url,
+                "username": user,
+                "password": pw,
+                "timeout_sec": self.stall_timeout_sec,
+            }
+            if self.rclone_runner is _default_rclone_runner:
+                runner_kwargs["stop_event"] = self._stop_event
+                runner_kwargs["active_procs"] = self._active_procs
+                runner_kwargs["active_procs_lock"] = self._active_procs_lock
             try:
                 rc, _, _ = self.rclone_runner(
                     self.rclone_bin,
                     ["copy", "--links=false", src, dst],
-                    dav_url=dav_url,
-                    username=user,
-                    password=pw,
-                    timeout_sec=self.stall_timeout_sec,
+                    **runner_kwargs,
                 )
             except Exception:
                 if raise_on_error:
@@ -1489,6 +1559,24 @@ class WebdavBackend:
                     return None
                 prev_task_snap = copy.deepcopy(task_ref)
                 now = int(self.wall_clock())
+                if rc == 130 and self._stop_event.is_set():
+                    task_ref.pop("activeRunTarget", None)
+                    task_ref["status"] = "queued"
+                    task_ref["serverConfirmedCompleted"] = False
+                    task_ref["lastRunText"] = "服务正在停止 · 同步任务已安全中断，等待重新执行"
+                    task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        pass
+                    if raise_on_error:
+                        raise SecurityBoundaryError(
+                            "SERVICE_STOPPING",
+                            "WebDAV 服务正在停止，同步任务已安全中断",
+                            int(HTTPStatus.SERVICE_UNAVAILABLE),
+                        )
+                    self._running_task_ids.discard(task_id)
+                    return self._public_task_view_locked(task_ref)
                 interval = SCHEDULE_INTERVAL_SEC.get(str(task_ref.get("schedule") or ""))
                 if interval:
                     task_ref["nextRunAt"] = now + interval
@@ -1882,9 +1970,9 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "target": "remote", "path": created_rem})
                 return
             parent_nas = self._opt_str(body, "parentPath") or self.wd_server.backend.sandbox.default_logical_root
-            created_nas = self.wd_server.backend.sandbox.create_subdirectory(
-                parent_nas,
-                self._opt_str(body, "name"),
+            created_nas, dirs_nas = self.wd_server.backend.create_nas_subdirectory(
+                parent_path=parent_nas,
+                name=self._opt_str(body, "name"),
             )
             self._send_json(
                 HTTPStatus.OK,
@@ -1892,7 +1980,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                     "ok": True,
                     "target": "nas",
                     "path": created_nas,
-                    "directories": self.wd_server.backend.sandbox.list_directories(parent_nas),
+                    "directories": dirs_nas,
                 },
             )
             return
@@ -1915,12 +2003,26 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks/action":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True, risk_weight=0):
                 return
             body = self._read_json_object(allowed_keys={"taskId", "action"})
+            task_id_val = self._opt_str(body, "taskId")
+            action_val = self._opt_str(body, "action")
+            if action_val == "delete":
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=5,
+                    destructive=True,
+                )
+            else:
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=3,
+                    destructive=False,
+                )
             res = self.wd_server.backend.run_or_delete_task(
-                task_id=self._opt_str(body, "taskId"),
-                action=self._opt_str(body, "action"),
+                task_id=task_id_val,
+                action=action_val,
             )
             status_code = HTTPStatus.ACCEPTED if res.get("accepted") else HTTPStatus.OK
             self._send_json(status_code, res)
@@ -1949,7 +2051,7 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--rclone-bin", default=os.environ.get("RCLONE_BIN", "").strip() or "/data/plugin/webdav/current/bin/rclone")
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
+    parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
@@ -1958,10 +2060,16 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
 
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_na) if _raw_na else None)
+    )
     admin_users, proxy_token = load_native_access_and_proxy_token(
-        native_access_file=args.native_access_file,
+        native_access_file=effective_na,
         proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     backend = WebdavBackend(
@@ -1989,7 +2097,7 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
                 proxy_token=None,
                 cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
-                require_account_header=bool(args.native_access_file),
+                require_account_header=bool(admin_users is not None),
             )
             health_srv = WebdavHTTPServer(
                 (args.host, args.port),

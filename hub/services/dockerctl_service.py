@@ -305,8 +305,65 @@ def _split_yaml_mapping_kv(expr: str) -> tuple[str, str] | None:
                         "Compose 映射键名不能为空",
                         int(HTTPStatus.BAD_REQUEST),
                     )
-                if key.startswith(("'", '"')) and key.endswith(("'", '"')) and len(key) >= 2:
-                    key = key[1:-1]
+                if key.startswith('"'):
+                    if not key.endswith('"') or len(key) < 2:
+                        raise SecurityBoundaryError(
+                            "UNSUPPORTED_COMPOSE_SYNTAX",
+                            "Compose 双引号映射键语法无效",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    try:
+                        parsed_key = json.loads(key)
+                    except json.JSONDecodeError as exc:
+                        raise SecurityBoundaryError(
+                            "UNSUPPORTED_COMPOSE_SYNTAX",
+                            "Compose 双引号映射键转义无效",
+                            int(HTTPStatus.BAD_REQUEST),
+                        ) from exc
+                    if not isinstance(parsed_key, str):
+                        raise SecurityBoundaryError(
+                            "UNSUPPORTED_COMPOSE_SYNTAX",
+                            "Compose 映射键必须为字符串",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    key = parsed_key
+                elif key.startswith("'"):
+                    if not key.endswith("'") or len(key) < 2:
+                        raise SecurityBoundaryError(
+                            "UNSUPPORTED_COMPOSE_SYNTAX",
+                            "Compose 单引号映射键语法无效",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    inner = key[1:-1]
+                    chars: list[str] = []
+                    pos = 0
+                    while pos < len(inner):
+                        qch = inner[pos]
+                        if qch == "'":
+                            if pos + 1 >= len(inner) or inner[pos + 1] != "'":
+                                raise SecurityBoundaryError(
+                                    "UNSUPPORTED_COMPOSE_SYNTAX",
+                                    "Compose 单引号映射键引号转义无效",
+                                    int(HTTPStatus.BAD_REQUEST),
+                                )
+                            chars.append("'")
+                            pos += 2
+                        else:
+                            chars.append(qch)
+                            pos += 1
+                    key = "".join(chars)
+                elif key.endswith(("'", '"')):
+                    raise SecurityBoundaryError(
+                        "UNSUPPORTED_COMPOSE_SYNTAX",
+                        "Compose 映射键引号未匹配",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if not key:
+                    raise SecurityBoundaryError(
+                        "UNSUPPORTED_COMPOSE_SYNTAX",
+                        "Compose 映射键名不能为空",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
                 if key == "<<":
                     raise SecurityBoundaryError(
                         "UNSUPPORTED_COMPOSE_SYNTAX",
@@ -565,6 +622,78 @@ def _is_yaml_truthy(val: Any) -> bool:
     return False
 
 
+def _parse_strict_yaml_bool(val: Any, *, field_name: str) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "on"):
+            return True
+        if low in ("false", "no", "off"):
+            return False
+    raise SecurityBoundaryError(
+        "INVALID_COMPOSE_YAML",
+        f"Compose 字段 {field_name} 必须为布尔值 (true / false)",
+        int(HTTPStatus.BAD_REQUEST),
+    )
+
+
+def _audit_service_tmpfs_entry(raw_entry: Any, *, svc_name: str) -> str:
+    if not isinstance(raw_entry, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw_entry):
+        raise SecurityBoundaryError(
+            "INVALID_VOLUME_SPEC",
+            f"服务 {svc_name} 的 tmpfs 路径必须为合法字符串且不含控制字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    trimmed = raw_entry.strip()
+    if not trimmed:
+        raise SecurityBoundaryError(
+            "INVALID_VOLUME_SPEC",
+            f"服务 {svc_name} 的 tmpfs 挂载路径不能为空",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if ":" in trimmed:
+        target_part, opts_part = trimmed.split(":", 1)
+        if ":" in opts_part:
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                f"服务 {svc_name} 的 tmpfs 格式无效",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        opts = [o.strip() for o in opts_part.split(",") if o.strip()]
+        if not opts:
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                f"服务 {svc_name} 的 tmpfs 挂载选项不能为空",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        for opt in opts:
+            low_opt = opt.lower()
+            if low_opt in ("suid", "dev"):
+                raise SecurityBoundaryError(
+                    "SECURITY_OPT_DOWNGRADE_DENIED",
+                    f"安全基线禁止在 tmpfs 中启用 {opt} 权限选项",
+                )
+            if not re.fullmatch(
+                r"(?:ro|rw|nosuid|nodev|noexec|exec|async|sync|size=[0-9]+[kKmMgG]?|mode=0?[0-7]{3,4})",
+                low_opt,
+            ):
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    f"服务 {svc_name} 的 tmpfs 包含不允许的选项: {opt}",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+    else:
+        target_part = trimmed
+    if not target_part.startswith("/") or "/../" in f"{target_part}/" or target_part.endswith("/.."):
+        raise SecurityBoundaryError(
+            "INVALID_VOLUME_SPEC",
+            f"服务 {svc_name} 的 tmpfs 容器目标路径必须为绝对路径",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return trimmed
+
+
 def _audit_and_rewrite_service_volume(
     vol_entry: Any,
     declared_named_volumes: set[str],
@@ -646,7 +775,19 @@ def _audit_and_rewrite_service_volume(
                 int(HTTPStatus.BAD_REQUEST),
             )
         if v_type == "tmpfs":
-            return {"type": "tmpfs", "target": target}
+            if "source" in vol_entry and vol_entry["source"] not in (None, ""):
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "tmpfs 挂载不允许指定宿主机 source",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            out_tmpfs: dict[str, Any] = {"type": "tmpfs", "target": target}
+            if "read_only" in vol_entry:
+                out_tmpfs["read_only"] = _parse_strict_yaml_bool(
+                    vol_entry["read_only"],
+                    field_name="volumes[].read_only",
+                )
+            return out_tmpfs
         raw_src = vol_entry.get("source")
         src_raw = "" if raw_src is None else raw_src
         if not isinstance(src_raw, str) or any(ord(c) < 32 or ord(c) == 127 for c in src_raw):
@@ -658,7 +799,10 @@ def _audit_and_rewrite_service_volume(
         if v_type == "volume" and NAMED_VOLUME_RE.fullmatch(src_raw) and src_raw in declared_named_volumes:
             out_v: dict[str, Any] = {"type": "volume", "source": src_raw, "target": target}
             if "read_only" in vol_entry:
-                out_v["read_only"] = bool(vol_entry["read_only"])
+                out_v["read_only"] = _parse_strict_yaml_bool(
+                    vol_entry["read_only"],
+                    field_name="volumes[].read_only",
+                )
             return out_v
         if v_type not in ("bind", "volume"):
             raise SecurityBoundaryError("SYSTEM_MOUNT_DENIED", f"禁止使用挂载类型 {v_type}")
@@ -676,7 +820,10 @@ def _audit_and_rewrite_service_volume(
             "target": target,
         }
         if "read_only" in vol_entry:
-            out_bind["read_only"] = bool(vol_entry["read_only"])
+            out_bind["read_only"] = _parse_strict_yaml_bool(
+                vol_entry["read_only"],
+                field_name="volumes[].read_only",
+            )
         return out_bind
 
     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes 条目必须为字符串或映射对象", int(HTTPStatus.BAD_REQUEST))
@@ -877,9 +1024,54 @@ def audit_and_rewrite_compose_yaml(
                     raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", f"禁止引用外部已有 Docker 网络 ({n_name})")
                 if "name" in n_cfg:
                     raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", f"禁止自定义全局 Docker 网络名称 ({n_name})")
-                if str(n_cfg.get("driver") or "").strip().lower() == "host":
-                    raise SecurityBoundaryError("HOST_NAMESPACE_DENIED", "禁止在 networks 中声明 host 网络驱动")
+                allowed_net_keys = {
+                    "driver",
+                    "driver_opts",
+                    "internal",
+                    "attachable",
+                    "enable_ipv6",
+                    "ipam",
+                    "labels",
+                    "external",
+                }
+                unknown_net_keys = set(n_cfg.keys()) - allowed_net_keys
+                if unknown_net_keys:
+                    raise SecurityBoundaryError(
+                        "UNSUPPORTED_COMPOSE_FIELD",
+                        f"网络 {n_name} 包含不允许的配置项: {', '.join(sorted(unknown_net_keys))}",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
                 clean_net = dict(n_cfg)
+                if "driver" in clean_net and clean_net["driver"] is not None:
+                    if not isinstance(clean_net["driver"], str):
+                        raise SecurityBoundaryError(
+                            "INVALID_COMPOSE_YAML",
+                            f"网络 {n_name} 的 driver 必须为字符串",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    net_drv = clean_net["driver"].strip().lower()
+                    if net_drv not in ("bridge", "none"):
+                        raise SecurityBoundaryError(
+                            "HOST_NAMESPACE_DENIED",
+                            f"安全基线禁止在 networks 中声明 {net_drv or '(空)'} 网络驱动，仅允许 bridge 或 none",
+                        )
+                    clean_net["driver"] = net_drv
+                if "driver_opts" in clean_net and clean_net["driver_opts"] is not None:
+                    if not isinstance(clean_net["driver_opts"], dict):
+                        raise SecurityBoundaryError(
+                            "INVALID_COMPOSE_YAML",
+                            f"网络 {n_name} 的 driver_opts 必须为映射对象",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    for opt_k in clean_net["driver_opts"]:
+                        if str(opt_k).strip().lower() in (
+                            "parent",
+                            "com.docker.network.bridge.host_binding_ipv4",
+                        ):
+                            raise SecurityBoundaryError(
+                                "HOST_NAMESPACE_DENIED",
+                                f"安全基线禁止在网络 driver_opts 中配置宿主机绑定参数 ({opt_k})",
+                            )
                 clean_net.pop("external", None)
                 clean_top_nets[n_name] = clean_net
             else:
@@ -1031,6 +1223,34 @@ def audit_and_rewrite_compose_yaml(
                     int(HTTPStatus.BAD_REQUEST),
                 )
             clean_svc["restart"] = r_str
+
+        if "read_only" in clean_svc:
+            clean_svc["read_only"] = _parse_strict_yaml_bool(
+                clean_svc["read_only"],
+                field_name=f"services.{svc_name}.read_only",
+            )
+
+        if "tmpfs" in clean_svc:
+            raw_tmpfs = clean_svc["tmpfs"]
+            if raw_tmpfs is None:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    f"服务 {svc_name} 的 tmpfs 不能为空",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if isinstance(raw_tmpfs, str):
+                clean_svc["tmpfs"] = _audit_service_tmpfs_entry(raw_tmpfs, svc_name=svc_name)
+            elif isinstance(raw_tmpfs, list):
+                clean_svc["tmpfs"] = [
+                    _audit_service_tmpfs_entry(item, svc_name=svc_name)
+                    for item in raw_tmpfs
+                ]
+            else:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    f"服务 {svc_name} 的 tmpfs 必须为字符串或字符串列表",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
 
         if "volumes" in clean_svc and clean_svc["volumes"] is not None:
             raw_vols = clean_svc["volumes"]
@@ -1213,7 +1433,6 @@ class DockerCtlBackend:
             "errorCode": None,
             "errorMessage": None,
             "errorStatus": None,
-            "_exception": None,
         }
         with self._ops_lock:
             self._operations[op_id] = record
@@ -1243,7 +1462,6 @@ class DockerCtlBackend:
             if op is not None:
                 op["status"] = "failed"
                 op["finishedAtMs"] = now_ms
-                op["_exception"] = exc
                 if isinstance(exc, SecurityBoundaryError):
                     op["errorCode"] = exc.code
                     op["errorMessage"] = exc.message
@@ -1291,11 +1509,13 @@ class DockerCtlBackend:
     ) -> tuple[int, dict[str, Any]]:
         op_id, done_ev = self._create_operation(kind=kind, target=target)
         sync_result_box: list[dict[str, Any] | None] = [None]
+        sync_exc_box: list[Exception | None] = [None]
 
         def _worker() -> None:
             try:
                 res = runner_fn(op_id)
             except Exception as exc:
+                sync_exc_box[0] = exc
                 self._finish_operation_error(op_id, exc)
             else:
                 sync_result_box[0] = res
@@ -1316,11 +1536,8 @@ class DockerCtlBackend:
         )
         if done_ev.wait(timeout=wait_sec):
             th.join(timeout=1.0)
-            with self._ops_lock:
-                op = self._operations[op_id]
-                status = op["status"]
-                exc_obj = op.get("_exception")
-            if status == "failed" and isinstance(exc_obj, Exception):
+            exc_obj = sync_exc_box[0]
+            if exc_obj is not None:
                 raise exc_obj
             sync_result = sync_result_box[0]
             assert isinstance(sync_result, dict)
@@ -2200,13 +2417,14 @@ class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
 
     def server_close(self) -> None:
         try:
-            self.backend.close()
+            if not self.health_only:
+                self.backend.close()
         finally:
             super().server_close()
 
 
 class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
-    max_json_body_bytes = 128 * 1024
+    max_json_body_bytes = 256 * 1024
 
     @property
     def dk_server(self) -> DockerCtlHTTPServer:
@@ -2373,7 +2591,7 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker")
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
+    parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
@@ -2382,10 +2600,16 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
 
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_na) if _raw_na else None)
+    )
     admin_users, proxy_token = load_native_access_and_proxy_token(
-        native_access_file=args.native_access_file,
+        native_access_file=effective_na,
         proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     backend = DockerCtlBackend(
@@ -2414,7 +2638,7 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
                 proxy_token=None,
                 cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
-                require_account_header=bool(args.native_access_file),
+                require_account_header=bool(admin_users is not None),
             )
             health_srv = DockerCtlHTTPServer(
                 (args.host, args.port),

@@ -3793,6 +3793,390 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_round1_batch2_dockerctl_yaml_eviction_limit_and_webdav_hardening(self) -> None:
+        import subprocess as _sp
+        import sys as _sys
+        from hub.native_entry import ROUTE_MAX_BODY_BYTES
+        from hub.services import dockerctl_service, webdav_service
+        from hub.services.dockerctl_service import (
+            DockerCtlBackend,
+            DockerCtlHTTPServer,
+            DockerCtlRequestHandler,
+            MAX_RETAINED_OPERATIONS,
+            audit_and_rewrite_compose_yaml,
+            parse_compose_document,
+        )
+        from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer, _default_rclone_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "AppData").mkdir(parents=True)
+            sandbox_stub = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=lambda cmd, t: (0, "", ""),
+                http_long_op_wait_sec=5.0,
+            )
+
+            # 1. YAML key quote validation & unescaping
+            doc_escaped = parse_compose_document(
+                'services:\n'
+                '  web:\n'
+                '    image: alpine:latest\n'
+                '    labels:\n'
+                '      "com.example\\"key": "v1"\n'
+                "      'it''s': 'ok'\n"
+            )
+            self.assertEqual(doc_escaped["services"]["web"]["labels"]['com.example"key'], "v1")
+            self.assertEqual(doc_escaped["services"]["web"]["labels"]["it's"], "ok")
+            for bad_yaml in (
+                'services:\n  web:\n    image: alpine:latest\n    labels:\n      "": "v"\n',
+                'services:\n  web:\n    image: alpine:latest\n    labels:\n      \'a\' \'b\': "v"\n',
+                'services:\n  web:\n    image: alpine:latest\n    labels:\n      \'foo": "v"\n',
+            ):
+                with self.assertRaises(SecurityBoundaryError):
+                    parse_compose_document(bad_yaml)
+
+            # 2. Strict boolean read_only, tmpfs read_only preservation, service tmpfs & networks driver validation
+            rewritten = json.loads(
+                audit_and_rewrite_compose_yaml(
+                    "services:\n"
+                    "  app:\n"
+                    "    image: nginx:alpine\n"
+                    '    read_only: "false"\n'
+                    "    tmpfs:\n"
+                    "      - /run\n"
+                    "      - /tmp:size=32m,nosuid\n"
+                    "    volumes:\n"
+                    "      - type: tmpfs\n"
+                    "        target: /cache\n"
+                    "        read_only: true\n"
+                    "      - type: bind\n"
+                    "        source: /nas/pool0/u10001/data/AppData\n"
+                    "        target: /data\n"
+                    '        read_only: "false"\n'
+                    "networks:\n"
+                    "  appnet:\n"
+                    "    driver: bridge\n",
+                    sandbox_stub.sandbox,
+                    stack_name="goodstack",
+                    create_host_dirs=False,
+                )
+            )
+            svc_out = rewritten["services"]["app"]
+            self.assertIs(svc_out["read_only"], False)
+            self.assertEqual(svc_out["tmpfs"], ["/run", "/tmp:size=32m,nosuid"])
+            self.assertEqual(svc_out["volumes"][0], {"type": "tmpfs", "target": "/cache", "read_only": True})
+            self.assertIs(svc_out["volumes"][1]["read_only"], False)
+
+            for bad_compose in (
+                "services:\n  app:\n    image: nginx:alpine\n    read_only: bogus\n",
+                "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - type: tmpfs\n        source: /etc\n        target: /tmp\n",
+                "services:\n  app:\n    image: nginx:alpine\n    tmpfs: relative/path\n",
+                "services:\n  app:\n    image: nginx:alpine\n    tmpfs: /tmp:suid\n",
+                "services:\n  app:\n    image: nginx:alpine\nnetworks:\n  lan:\n    driver: macvlan\n",
+                "services:\n  app:\n    image: nginx:alpine\nnetworks:\n  lan:\n    driver: bridge\n    driver_opts:\n      parent: eth0\n",
+            ):
+                with self.assertRaises(SecurityBoundaryError):
+                    audit_and_rewrite_compose_yaml(
+                        bad_compose,
+                        sandbox_stub.sandbox,
+                        stack_name="badstack",
+                        create_host_dirs=False,
+                    )
+
+            # 3. _run_tracked_operation eviction safety & no _exception retention
+            gate = threading.Event()
+            worker_started = threading.Event()
+
+            def slow_runner(op_id: str) -> dict[str, Any]:
+                worker_started.set()
+                gate.wait(timeout=2.0)
+                return {"ok": True, "opId": op_id}
+
+            box_res: list[tuple[int, dict[str, Any]]] = []
+            box_err: list[Exception] = []
+
+            def run_slow() -> None:
+                try:
+                    box_res.append(
+                        sandbox_stub._run_tracked_operation(
+                            kind="pull",
+                            target="alpine:latest",
+                            wait_timeout_sec=5.0,
+                            runner_fn=slow_runner,
+                        )
+                    )
+                except Exception as exc:
+                    box_err.append(exc)
+
+            t_slow = threading.Thread(target=run_slow, daemon=True)
+            t_slow.start()
+            self.assertTrue(worker_started.wait(timeout=2.0))
+            for idx in range(MAX_RETAINED_OPERATIONS + 5):
+                sandbox_stub._run_tracked_operation(
+                    kind="pull",
+                    target=f"busybox:{idx}",
+                    wait_timeout_sec=1.0,
+                    runner_fn=lambda oid, i=idx: {"ok": True, "idx": i},
+                )
+            gate.set()
+            t_slow.join(timeout=3.0)
+            self.assertEqual(box_err, [])
+            self.assertEqual(len(box_res), 1)
+            self.assertEqual(box_res[0][0], 200)
+
+            with mock.patch.object(sandbox_stub, "_operations", sandbox_stub._operations):
+                with self.assertRaises(SecurityBoundaryError):
+                    sandbox_stub._run_tracked_operation(
+                        kind="pull",
+                        target="fail:latest",
+                        wait_timeout_sec=1.0,
+                        runner_fn=lambda _oid: (_ for _ in ()).throw(SecurityBoundaryError("FAIL_TEST", "err", 400)),
+                    )
+                for rec in sandbox_stub._operations.values():
+                    self.assertNotIn("_exception", rec)
+
+            # 4. DockerCtl body limits (256 KiB) & health_only server_close isolation
+            self.assertEqual(DockerCtlRequestHandler.max_json_body_bytes, 256 * 1024)
+            self.assertEqual(ROUTE_MAX_BODY_BYTES[("dockerctl", "/api/compose/up")], 256 * 1024)
+
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            with mock.patch.object(sandbox_stub, "close", wraps=sandbox_stub.close) as close_spy:
+                health_dk = DockerCtlHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=sandbox_stub,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=False,
+                    health_only=True,
+                )
+                health_dk.server_close()
+                close_spy.assert_not_called()
+
+            # Verify >128KiB JSON envelope carrying <128KiB YAML succeeds via HTTP on /api/compose/up
+            dk_http = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=sandbox_stub,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                cgi_proxy_token="dk-cgi-token-secret-2026",
+                require_account_header=True,
+            )
+            dt = threading.Thread(target=dk_http.serve_forever, daemon=True)
+            dt.start()
+            try:
+                base_dk = f"http://127.0.0.1:{dk_http.server_address[1]}/plugin/10001/dockerctl"
+                dk_hdr_get = {
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                    "X-Xiaomi-Proxy-Token": "dk-cgi-token-secret-2026",
+                }
+                with urllib.request.urlopen(urllib.request.Request(f"{base_dk}/index.html", headers=dk_hdr_get), timeout=5) as r_dk_idx:
+                    dk_html = r_dk_idx.read().decode("utf-8")
+                    dk_cookie = r_dk_idx.headers.get("Set-Cookie", "").split(";", 1)[0]
+                dk_csrf, dk_sess = dk_html.replace("<html>", "").replace("</html>", "").split()
+                big_comment = "# a\n"
+                large_yaml = (
+                    "services:\n  app:\n    image: alpine:latest\n"
+                    + (big_comment * 27000)
+                )
+                self.assertLess(len(large_yaml), 128 * 1024)
+                envelope = json.dumps({"stackName": "bigyaml", "yaml": large_yaml}).encode("utf-8")
+                self.assertGreater(len(envelope), 128 * 1024)
+                self.assertLess(len(envelope), 256 * 1024)
+                req_big = urllib.request.Request(
+                    f"{base_dk}/api/compose/up",
+                    data=envelope,
+                    headers={
+                        **dk_hdr_get,
+                        "Cookie": dk_cookie,
+                        "X-Dockerctl-Session": dk_sess,
+                        "X-CSRF-Token": dk_csrf,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_big, timeout=5) as r_big:
+                    self.assertEqual(r_big.status, 200)
+                    self.assertTrue(json.loads(r_big.read().decode("utf-8"))["ok"])
+            finally:
+                dk_http.shutdown()
+                dk_http.server_close()
+
+            # 5. optional_native_access env fallback in dockerctl and webdav CLI
+            missing_na = root / "missing-native-access.json"
+            for mod, cls_name, runner in (
+                (
+                    dockerctl_service,
+                    "DockerCtlHTTPServer",
+                    lambda: dockerctl_service.run_dockerctl_cli(
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "dk-cli-st"), "--compose-dir", str(root / "dk-cli-cmp"),
+                            "--pool-mount", str(pool_mount),
+                        ]
+                    ),
+                ),
+                (
+                    webdav_service,
+                    "WebdavHTTPServer",
+                    lambda: webdav_service.run_webdav_cli(
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "wd-cli-st"),
+                            "--pool-mount", str(pool_mount),
+                        ]
+                    ),
+                ),
+            ):
+                captured_srv: list[Any] = []
+
+                class _CaptureSrv(getattr(mod, cls_name)):
+                    def serve_forever(self, poll_interval: float = 0.5) -> None:
+                        captured_srv.append(self)
+                        raise KeyboardInterrupt
+
+                with (
+                    mock.patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(missing_na)}, clear=False),
+                    mock.patch.object(mod, cls_name, _CaptureSrv),
+                ):
+                    self.assertEqual(runner(), 0)
+                self.assertEqual(len(captured_srv), 1)
+                self.assertFalse(captured_srv[0].require_account_header)
+                captured_srv[0].server_close()
+
+            # 6. WebDAV username >128 rejection, delete destructive risk weight, lock-protected mkdir, and close() killing Popen
+            fake_rclone = root / "fake_rclone_abort.py"
+            fake_rclone.write_text(
+                "import sys, time\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            real_popen = _sp.Popen
+            spawned_procs: list[Any] = []
+
+            def _sleep_popen(cmd, **kw):
+                assert cmd[0] == "fake-rclone"
+                p = real_popen([_sys.executable, str(fake_rclone)], **kw)
+                spawned_procs.append(p)
+                return p
+
+            wd = WebdavBackend(
+                state_dir=root / "wd-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_bin="fake-rclone",
+                rclone_runner=_default_rclone_runner,
+                auto_start_scheduler=False,
+                stall_timeout_sec=30.0,
+            )
+            try:
+                with self.assertRaises(SecurityBoundaryError) as ctx_user:
+                    wd.upsert_connection(
+                        name="TooLongUser",
+                        url="https://93.184.216.34/dav",
+                        username="u" * 129,
+                        password="",
+                    )
+                self.assertEqual(ctx_user.exception.code, "INVALID_CREDENTIALS")
+
+                conn_ok = wd.upsert_connection(
+                    name="ValidNode",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="",
+                )
+                task_run = wd.create_task(
+                    name="AbortOnClose",
+                    direction="upload",
+                    connection_id=conn_ok["id"],
+                    nas_path="/nas/pool0/u10001/data/AppData",
+                    remote_path="/Remote",
+                    schedule="manual",
+                )
+
+                wd_srv = WebdavHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=wd,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=True,
+                    cgi_proxy_token="wd-cgi-token-secret-2026",
+                    require_account_header=True,
+                )
+                wt = threading.Thread(target=wd_srv.serve_forever, daemon=True)
+                wt.start()
+                try:
+                    base_wd = f"http://127.0.0.1:{wd_srv.server_address[1]}/plugin/10001/webdav"
+                    hdr_get = {
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                        "X-Xiaomi-Proxy-Token": "wd-cgi-token-secret-2026",
+                    }
+                    with urllib.request.urlopen(urllib.request.Request(f"{base_wd}/index.html", headers=hdr_get), timeout=5) as r_idx:
+                        html = r_idx.read().decode("utf-8")
+                        cookie_val = r_idx.headers.get("Set-Cookie", "").split(";", 1)[0]
+                    csrf_tok, sess_tok = html.replace("<html>", "").replace("</html>", "").split()
+                    hdr_post = {
+                        **hdr_get,
+                        "Cookie": cookie_val,
+                        "X-Webdav-Session": sess_tok,
+                        "X-CSRF-Token": csrf_tok,
+                        "Content-Type": "application/json",
+                    }
+                    task_del = wd.create_task(
+                        name="ToDelete",
+                        direction="upload",
+                        connection_id=conn_ok["id"],
+                        nas_path="/nas/pool0/u10001/data/AppData",
+                        remote_path="/Remote",
+                        schedule="manual",
+                    )
+                    with mock.patch.object(
+                        wd_srv.risk_controller,
+                        "evaluate_and_record",
+                        wraps=wd_srv.risk_controller.evaluate_and_record,
+                    ) as risk_spy:
+                        req_del = urllib.request.Request(
+                            f"{base_wd}/api/tasks/action",
+                            data=json.dumps({"taskId": task_del["id"], "action": "delete"}).encode("utf-8"),
+                            headers=hdr_post,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req_del, timeout=5) as r_del:
+                            self.assertTrue(json.loads(r_del.read().decode("utf-8"))["ok"])
+                        risk_spy.assert_called_once()
+                        self.assertTrue(risk_spy.call_args.kwargs["destructive"])
+                        self.assertEqual(risk_spy.call_args.kwargs["weight"], 5)
+
+                    with mock.patch("hub.services.webdav_service.subprocess.Popen", side_effect=_sleep_popen):
+                        res_start = wd.run_or_delete_task(task_id=task_run["id"], action="run_now")
+                        self.assertTrue(res_start["accepted"])
+                        deadline = time.monotonic() + 3.0
+                        while not spawned_procs and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertEqual(len(spawned_procs), 1)
+                        wd.close()
+                        self.assertIsNotNone(spawned_procs[0].poll())
+                        reloaded_tasks = {t["id"]: t for t in wd.get_status()["tasks"]}
+                        self.assertEqual(reloaded_tasks[task_run["id"]]["status"], "queued")
+                finally:
+                    wd_srv.shutdown()
+                    wd_srv.server_close()
+            finally:
+                wd.close()
+            sandbox_stub.close()
+
 
 if __name__ == "__main__":
     unittest.main()
