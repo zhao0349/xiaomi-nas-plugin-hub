@@ -6081,7 +6081,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
             parent = (
-                self._opt_str(body, "parentPath").strip()
+                self._opt_str(body, "parentPath")
                 or self.cs_server.backend.sandbox.default_logical_root
             )
             created = self.cs_server.backend.sandbox.create_subdirectory(

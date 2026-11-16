@@ -2331,7 +2331,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"parentPath", "name"})
-            parent = self._opt_str(body, "parentPath").strip() or self.pb_server.backend.sandbox.default_logical_root
+            parent = self._opt_str(body, "parentPath") or self.pb_server.backend.sandbox.default_logical_root
             created = self.pb_server.backend.sandbox.create_subdirectory(
                 parent,
                 self._opt_str(body, "name"),

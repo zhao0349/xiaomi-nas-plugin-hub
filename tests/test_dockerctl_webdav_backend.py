@@ -2714,6 +2714,145 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 [("fresh-commit-fail", "update")],
             )
 
+    def test_webdav_nas_path_and_http_mkdir_preserve_boundary_spaces(self) -> None:
+        import os
+        import urllib.parse
+        import urllib.request
+        from hub.services.webdav_service import WebdavHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            (data_root / " Photos").mkdir()
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-nas-space-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="Vault",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="pw",
+                )
+                t_lead = backend.create_task(
+                    name="WebDAV前导空格",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/ Photos",
+                    remote_path="/VaultPhotos",
+                    schedule="manual",
+                )
+                self.assertEqual(t_lead["nasPath"], "/nas/pool0/u10001/data/ Photos")
+
+                ui_dir = root / "wd-ui-space"
+                ui_dir.mkdir()
+                (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+                srv = WebdavHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=True,
+                    proxy_token="wd-proxy-tok",
+                )
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    port = srv.server_address[1]
+                    mtls_hdrs = {
+                        "X-Xiaomi-Proxy-Token": "wd-proxy-tok",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                    }
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/webdav/index.html", headers=mtls_hdrs),
+                        timeout=5,
+                    ) as resp_idx:
+                        csrf_tok, sess_tok = resp_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                    api_hdrs = {
+                        **mtls_hdrs,
+                        "Content-Type": "application/json",
+                        "X-Webdav-Session": sess_tok,
+                        "X-CSRF-Token": csrf_tok,
+                    }
+                    mk_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/webdav/api/directories/mkdir",
+                        data=json.dumps(
+                            {
+                                "target": "nas",
+                                "parentPath": "/nas/pool0/u10001/data/ Photos",
+                                "name": " Sub",
+                            }
+                        ).encode("utf-8"),
+                        headers=api_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(mk_req, timeout=5) as r_mk:
+                        mk_body = json.loads(r_mk.read().decode("utf-8"))
+                    self.assertEqual(mk_body["path"], "/nas/pool0/u10001/data/ Photos/ Sub")
+                    self.assertIn("/nas/pool0/u10001/data/ Photos/ Sub", mk_body["directories"])
+
+                    if os.name != "nt":
+                        (data_root / "Archive").mkdir()
+                        (data_root / "Archive ").mkdir()
+                        t_trail = backend.create_task(
+                            name="WebDAV尾随空格",
+                            direction="upload",
+                            connection_id=conn["id"],
+                            nas_path="/nas/pool0/u10001/data/Archive ",
+                            remote_path="/Archive",
+                            schedule="manual",
+                        )
+                        self.assertEqual(t_trail["nasPath"], "/nas/pool0/u10001/data/Archive ")
+                        self.assertEqual(
+                            t_trail["routeSummaryText"],
+                            "NAS (/nas/pool0/u10001/data/Archive ) → Vault (/Archive)",
+                        )
+                        mk_trail_req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/webdav/api/directories/mkdir",
+                            data=json.dumps(
+                                {
+                                    "target": "nas",
+                                    "parentPath": "/nas/pool0/u10001/data/Archive ",
+                                    "name": "2026 ",
+                                }
+                            ).encode("utf-8"),
+                            headers=api_hdrs,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(mk_trail_req, timeout=5) as r_mkt:
+                            mkt_body = json.loads(r_mkt.read().decode("utf-8"))
+                        self.assertEqual(mkt_body["path"], "/nas/pool0/u10001/data/Archive /2026 ")
+                        self.assertIn("/nas/pool0/u10001/data/Archive /2026 ", mkt_body["directories"])
+                        self.assertFalse((data_root / "Archive" / "2026 ").exists())
+
+                        q_parent = urllib.parse.quote("/nas/pool0/u10001/data/Archive ", safe="")
+                        with urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"http://127.0.0.1:{port}/plugin/10001/webdav/api/directories?target=nas&parent={q_parent}",
+                                headers=api_hdrs,
+                            ),
+                            timeout=5,
+                        ) as r_ls:
+                            ls_body = json.loads(r_ls.read().decode("utf-8"))
+                        self.assertEqual(
+                            ls_body["directories"],
+                            ["/nas/pool0/u10001/data/Archive ", "/nas/pool0/u10001/data/Archive /2026 "],
+                        )
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

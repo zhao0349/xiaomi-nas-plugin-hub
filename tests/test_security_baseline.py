@@ -1551,6 +1551,59 @@ class SecurityBaselineTest(unittest.TestCase):
                 hub_srv.shutdown()
                 hub_srv.server_close()
 
+    def test_data_pool_sandbox_preserves_valid_boundary_spaces_and_rejects_whitespace_segments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_mount = Path(tmp) / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
+
+            # Normalize preserves leading/trailing spaces inside segment names
+            norm_lead, _ = sandbox.normalize_logical_and_host_path("/nas/pool0/u10001/data/ Photos")
+            self.assertEqual(norm_lead, "/nas/pool0/u10001/data/ Photos")
+            norm_trail, _ = sandbox.normalize_logical_and_host_path("/nas/pool0/u10001/data/Archive ")
+            self.assertEqual(norm_trail, "/nas/pool0/u10001/data/Archive ")
+
+            # Reject leading space before `/`, whitespace-only segments, and invalid subfolder names
+            for bad_path in (
+                " /nas/pool0/u10001/data/Photos",
+                "/nas/pool0/u10001/data/   ",
+                "/nas/pool0/u10001/data/ /Nested",
+            ):
+                with self.assertRaises(SecurityBoundaryError):
+                    sandbox.normalize_logical_and_host_path(bad_path)
+
+            for bad_sub in ("", "   ", ".", "..", "/sub", "sub/", r"a\b"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_sub:
+                    sandbox.create_subdirectory("/nas/pool0/u10001/data", bad_sub)
+                self.assertEqual(ctx_sub.exception.code, "INVALID_SUBFOLDER_NAME")
+
+            with self.assertRaises(SecurityBoundaryError):
+                sandbox.list_directories("   ")
+
+            # Leading space works identically on Windows & Linux disks
+            lead_dir = sandbox.create_subdirectory("/nas/pool0/u10001/data", " Photos")
+            self.assertEqual(lead_dir, "/nas/pool0/u10001/data/ Photos")
+            lead_child = sandbox.create_subdirectory(lead_dir, " 2026")
+            self.assertEqual(lead_child, "/nas/pool0/u10001/data/ Photos/ 2026")
+            self.assertIn("/nas/pool0/u10001/data/ Photos/ 2026", sandbox.list_directories(lead_dir))
+
+            # Trailing space coexistence on disk (POSIX filesystems preserve trailing space; Win32 strips trailing space)
+            if os.name != "nt":
+                plain = sandbox.create_subdirectory("/nas/pool0/u10001/data", "Archive")
+                spaced = sandbox.create_subdirectory("/nas/pool0/u10001/data", "Archive ")
+                self.assertEqual(plain, "/nas/pool0/u10001/data/Archive")
+                self.assertEqual(spaced, "/nas/pool0/u10001/data/Archive ")
+                nested_spaced = sandbox.create_subdirectory(spaced, "2026 ")
+                self.assertEqual(nested_spaced, "/nas/pool0/u10001/data/Archive /2026 ")
+                self.assertEqual(
+                    sandbox.list_directories("/nas/pool0/u10001/data/Archive "),
+                    ["/nas/pool0/u10001/data/Archive ", "/nas/pool0/u10001/data/Archive /2026 "],
+                )
+                self.assertEqual(
+                    sandbox.list_directories("/nas/pool0/u10001/data/Archive"),
+                    ["/nas/pool0/u10001/data/Archive"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

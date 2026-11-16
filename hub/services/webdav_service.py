@@ -1779,7 +1779,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, "target": "remote", "path": created_rem})
                 return
-            parent_nas = self._opt_str(body, "parentPath").strip() or self.wd_server.backend.sandbox.default_logical_root
+            parent_nas = self._opt_str(body, "parentPath") or self.wd_server.backend.sandbox.default_logical_root
             created_nas = self.wd_server.backend.sandbox.create_subdirectory(
                 parent_nas,
                 self._opt_str(body, "name"),

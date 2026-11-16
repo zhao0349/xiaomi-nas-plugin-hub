@@ -438,21 +438,28 @@ class DataPoolSandbox:
         """Validate a frontend NAS path and return `(canonical_logical_path, resolved_host_path)`."""
         if not isinstance(raw_path, str):
             raise SecurityBoundaryError("INVALID_PATH", "目录路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
-        trimmed = raw_path.strip()
-        if not trimmed or "\x00" in trimmed or "\\" in trimmed:
+        if (
+            not raw_path
+            or not raw_path.strip()
+            or "\x00" in raw_path
+            or "\\" in raw_path
+            or any(ord(ch) < 32 for ch in raw_path)
+        ):
             raise SecurityBoundaryError("INVALID_PATH", "目录路径为空或包含非法字符", int(HTTPStatus.BAD_REQUEST))
-        if re.match(r"^[A-Za-z]:", trimmed):
+        if re.match(r"^[A-Za-z]:", raw_path):
             raise SecurityBoundaryError(
                 "LOCAL_PC_PATH_ON_NAS",
                 "NAS 存储目录不接受 Windows 盘符路径",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        if not trimmed.startswith("/"):
+        if not raw_path.startswith("/"):
             raise SecurityBoundaryError("INVALID_PATH", "NAS 目录路径必须以 / 开头", int(HTTPStatus.BAD_REQUEST))
 
-        raw_parts = [seg for seg in trimmed.split("/") if seg != ""]
+        raw_parts = [seg for seg in raw_path.split("/") if seg != ""]
         if any(seg in (".", "..") for seg in raw_parts):
             raise SecurityBoundaryError("PATH_TRAVERSAL_DENIED", "禁止包含路径穿越段 (..)")
+        if any(not seg.strip() for seg in raw_parts):
+            raise SecurityBoundaryError("INVALID_PATH", "目录路径禁止包含纯空白目录段", int(HTTPStatus.BAD_REQUEST))
 
         canonical_input = "/" + "/".join(raw_parts)
         lowered = canonical_input.lower()
@@ -565,7 +572,11 @@ class DataPoolSandbox:
                 )
 
     def list_directories(self, parent_logical: str | None = None) -> list[str]:
-        target_logical = (parent_logical or "").strip() or self.default_logical_root
+        target_logical = (
+            self.default_logical_root
+            if (parent_logical is None or parent_logical == "")
+            else parent_logical
+        )
         norm_parent, parent_host = self.normalize_logical_and_host_path(target_logical)
         if (self.require_ready or self.require_mount) and not self.is_pool_ready():
             return []
@@ -598,12 +609,20 @@ class DataPoolSandbox:
         return sorted(discovered)
 
     def create_subdirectory(self, parent_logical: str, name: str) -> str:
-        cleaned_name = name.strip().strip("/")
+        if not isinstance(name, str):
+            raise SecurityBoundaryError(
+                "INVALID_SUBFOLDER_NAME",
+                "新建子目录名称必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         if (
-            not cleaned_name
-            or cleaned_name in (".", "..")
-            or "/" in cleaned_name
-            or not SAFE_SUBFOLDER_NAME_RE.fullmatch(cleaned_name)
+            not name
+            or not name.strip()
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+            or any(ord(ch) < 32 for ch in name)
+            or not SAFE_SUBFOLDER_NAME_RE.fullmatch(name)
         ):
             raise SecurityBoundaryError(
                 "INVALID_SUBFOLDER_NAME",
@@ -611,7 +630,7 @@ class DataPoolSandbox:
                 int(HTTPStatus.BAD_REQUEST),
             )
         norm_parent, _ = self.normalize_logical_and_host_path(parent_logical)
-        combined = f"{norm_parent.rstrip('/')}/{cleaned_name}"
+        combined = f"{norm_parent}/{name}"
         if self.require_ready or self.require_mount:
             norm_target, _ = self.ensure_host_dir(combined)
             return norm_target

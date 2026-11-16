@@ -7412,6 +7412,132 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_cloudsync_nas_path_and_http_mkdir_preserve_boundary_spaces(self) -> None:
+        import os
+        import urllib.parse
+        import urllib.request
+        from hub.services.cloudsync_service import CloudSyncHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            (data_root / " Photos").mkdir()
+
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-nas-space-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-space-acct",
+                    "accountName": "空格目录账号",
+                    "accessToken": "tok-space-1",
+                }
+                backend.poll_qr_session()
+
+                t_lead = backend.create_task(
+                    name="前导空格上传",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/ Photos",
+                    cloud_path="/CloudLead",
+                    schedule="manual",
+                )
+                self.assertEqual(t_lead["nasPath"], "/nas/pool0/u10001/data/ Photos")
+
+                ui_dir = root / "cs-ui"
+                ui_dir.mkdir()
+                (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+                srv = CloudSyncHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=True,
+                    proxy_token="cs-proxy-tok",
+                )
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    port = srv.server_address[1]
+                    mtls_hdrs = {
+                        "X-Xiaomi-Proxy-Token": "cs-proxy-tok",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                    }
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/115sync/index.html", headers=mtls_hdrs),
+                        timeout=5,
+                    ) as resp_idx:
+                        csrf_tok, sess_tok = resp_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                    api_hdrs = {
+                        **mtls_hdrs,
+                        "Content-Type": "application/json",
+                        "X-115Sync-Session": sess_tok,
+                        "X-CSRF-Token": csrf_tok,
+                    }
+                    mkdir_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/directories/mkdir",
+                        data=json.dumps({"parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"}).encode("utf-8"),
+                        headers=api_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(mkdir_req, timeout=5) as r_mk:
+                        mk_body = json.loads(r_mk.read().decode("utf-8"))
+                    self.assertEqual(mk_body["path"], "/nas/pool0/u10001/data/ Photos/ Sub")
+                    self.assertIn("/nas/pool0/u10001/data/ Photos/ Sub", mk_body["directories"])
+
+                    if os.name != "nt":
+                        (data_root / "Archive").mkdir()
+                        (data_root / "Archive ").mkdir()
+                        t_trail_up = backend.create_task(
+                            name="尾随空格上传",
+                            direction="upload",
+                            nas_path="/nas/pool0/u10001/data/Archive ",
+                            cloud_path="/ArchiveTrail",
+                            schedule="manual",
+                        )
+                        self.assertEqual(t_trail_up["nasPath"], "/nas/pool0/u10001/data/Archive ")
+                        t_trail_dl = backend.create_task(
+                            name="尾随空格下载",
+                            direction="download",
+                            nas_path="/nas/pool0/u10001/data/Archive /2026 ",
+                            cloud_path="/ArchiveTrail",
+                            schedule="manual",
+                        )
+                        self.assertEqual(t_trail_dl["nasPath"], "/nas/pool0/u10001/data/Archive /2026 ")
+                        self.assertTrue((data_root / "Archive " / "2026 ").is_dir())
+                        self.assertFalse((data_root / "Archive" / "2026 ").exists())
+
+                        q_parent = urllib.parse.quote("/nas/pool0/u10001/data/Archive ", safe="")
+                        with urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"http://127.0.0.1:{port}/plugin/10001/115sync/api/directories?parent={q_parent}",
+                                headers=api_hdrs,
+                            ),
+                            timeout=5,
+                        ) as r_ls:
+                            ls_body = json.loads(r_ls.read().decode("utf-8"))
+                        self.assertEqual(
+                            ls_body["directories"],
+                            ["/nas/pool0/u10001/data/Archive ", "/nas/pool0/u10001/data/Archive /2026 "],
+                        )
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

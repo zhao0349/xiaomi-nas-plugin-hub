@@ -3072,7 +3072,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
-            parent = self._opt_str(body, "parentPath").strip() or self.dl_server.backend.sandbox.default_logical_root
+            parent = self._opt_str(body, "parentPath") or self.dl_server.backend.sandbox.default_logical_root
             created = self.dl_server.backend.sandbox.create_subdirectory(
                 parent,
                 self._opt_str(body, "name"),
