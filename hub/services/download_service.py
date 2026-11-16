@@ -40,6 +40,7 @@ from ..security import (
     ZeroTrustPluginRequestHandler,
     atomic_write_private_bytes,
     ensure_private_dir,
+    load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
 )
@@ -3234,23 +3235,19 @@ def run_download_cli(
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
     parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
+    _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
+    parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
 
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-    admin_users = None
-    if args.native_access_file:
-        access = json.loads(read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
-        acc_uid_raw = str(access.get("user_id") or "").strip()
-        acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
-        allowed = access.get("allowed_users")
-        if not acc_uid_raw or acc_uid != owner_uid or not isinstance(allowed, list) or not allowed:
-            raise SystemExit("Native access configuration does not match service owner")
-        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
-        if not admin_users:
-            raise SystemExit("Native access configuration has no valid allowed_users")
+    admin_users, proxy_token = load_native_access_and_proxy_token(
+        native_access_file=args.native_access_file,
+        proxy_token_file=args.proxy_token_file,
+        owner_uid=owner_uid,
+    )
 
     driver = build_default_download_driver(provider_id)
     engine_api_url = str(getattr(driver, "api_url", "") or "")
@@ -3301,6 +3298,7 @@ def run_download_cli(
                 admin_users=admin_users,
                 dev=False,
                 trusted_proxy=True,
+                proxy_token=proxy_token,
                 socket_group=args.socket_group,
                 require_account_header=bool(args.native_access_file),
                 default_dedicated_socket=default_socket,
@@ -3340,6 +3338,7 @@ def run_download_cli(
             user_id=owner_uid,
             admin_users=admin_users,
             dev=args.dev,
+            proxy_token=None if args.dev else proxy_token,
         )
         try:
             srv.serve_forever()

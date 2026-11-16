@@ -1562,7 +1562,6 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 mtls_hdrs = {
                     "X-Xiaomi-Client-Verify": "SUCCESS",
                     "X-Xiaomi-Client-DN": "CN=nas.10001.client",
-                    "X-Xiaomi-Authenticated-User": "u10001",
                 }
                 with urllib.request.urlopen(
                     urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/devicemanager/index.html", headers=mtls_hdrs),
@@ -1701,6 +1700,123 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             jelly = next(c for c in docker["containers"] if c["id"] == "c-user")
             self.assertFalse(jelly["system"])
             self.assertEqual(jelly["stats"]["cpuPercent"], "9.0%")
+
+    def test_devicemanager_proxy_token_binding_blocks_spoofed_account_header_and_allows_direct_mtls(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ui_dir = work / "dm-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            dm_backend = dm.DeviceMonitorBackend(
+                state_dir=work / "dm-auth-state",
+                pool_mount=work / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+
+            # 1. With proxy_token=None & require_account_header=True, forged X-Xiaomi-Authenticated-User is rejected (403)
+            #    while direct mTLS without account header succeeds (200).
+            srv_no_tok = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+                proxy_token=None,
+                require_account_header=True,
+            )
+            t1 = threading.Thread(target=srv_no_tok.serve_forever, daemon=True)
+            t1.start()
+            try:
+                base1 = f"http://127.0.0.1:{srv_no_tok.server_address[1]}/plugin/10001/devicemanager"
+                for bad_hdrs in (
+                    {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Client-Verify": "NONE"},
+                    {"X-Xiaomi-Authenticated-User": "u10001"},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_forged:
+                        urllib.request.urlopen(urllib.request.Request(f"{base1}/index.html", headers=bad_hdrs), timeout=5)
+                    self.assertEqual(ctx_forged.exception.code, 403)
+                    ctx_forged.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base1}/index.html",
+                        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                    ),
+                    timeout=5,
+                ) as r_mtls:
+                    self.assertEqual(r_mtls.status, 200)
+                    csrf_tok, sess_tok = r_mtls.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                self.assertTrue(csrf_tok and sess_tok)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base1}/api/live",
+                        headers={
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                            "X-DeviceManager-Session": sess_tok,
+                        },
+                    ),
+                    timeout=5,
+                ) as r_live:
+                    self.assertEqual(r_live.status, 200)
+            finally:
+                srv_no_tok.shutdown()
+                srv_no_tok.server_close()
+
+            # 2. With proxy_token configured & require_account_header=True:
+            #    wrong/missing X-Xiaomi-Proxy-Token -> 403; valid token + account -> 200; direct mTLS -> 200.
+            srv_tok = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+                proxy_token="dm-gw-secret-token-2026",
+                require_account_header=True,
+            )
+            t2 = threading.Thread(target=srv_tok.serve_forever, daemon=True)
+            t2.start()
+            try:
+                base2 = f"http://127.0.0.1:{srv_tok.server_address[1]}/plugin/10001/devicemanager"
+                for bad_hdrs in (
+                    {"X-Xiaomi-Authenticated-User": "u10001"},
+                    {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "wrong"},
+                    {"X-Xiaomi-Authenticated-User": "u10002", "X-Xiaomi-Proxy-Token": "dm-gw-secret-token-2026"},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                        urllib.request.urlopen(urllib.request.Request(f"{base2}/index.html", headers=bad_hdrs), timeout=5)
+                    self.assertEqual(ctx_bad.exception.code, 403)
+                    ctx_bad.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base2}/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "dm-gw-secret-token-2026",
+                        },
+                    ),
+                    timeout=5,
+                ) as r_cgi:
+                    self.assertEqual(r_cgi.status, 200)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base2}/index.html",
+                        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                    ),
+                    timeout=5,
+                ) as r_direct:
+                    self.assertEqual(r_direct.status, 200)
+            finally:
+                srv_tok.shutdown()
+                srv_tok.server_close()
 
 
 if __name__ == "__main__":

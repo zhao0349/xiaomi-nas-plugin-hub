@@ -1772,6 +1772,157 @@ class SecurityBaselineTest(unittest.TestCase):
                 read_private_json(bad_utf8)
             self.assertEqual(ctx_utf8.exception.code, "CORRUPTED_STATE_JSON")
 
+    def test_zero_trust_and_hub_bind_account_header_to_proxy_token_while_allowing_mtls(self) -> None:
+        from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler, load_native_access_and_proxy_token
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "zt-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+
+            # 1. load_native_access_and_proxy_token loads sibling gateway-proxy-token automatically and rejects symlinks
+            na_dir = root / "plugin-hub"
+            na_dir.mkdir()
+            na_file = na_dir / "native-access.json"
+            na_file.write_text(json.dumps({"user_id": "u10001", "allowed_users": ["u10001"]}), encoding="utf-8")
+            admins_none, tok_none = load_native_access_and_proxy_token(
+                native_access_file=na_file,
+                proxy_token_file=None,
+                owner_uid="u10001",
+            )
+            self.assertEqual(admins_none, {"u10001"})
+            self.assertIsNone(tok_none)
+
+            pt_file = na_dir / "gateway-proxy-token"
+            pt_file.write_text("gateway-secret-token-2026-abcdef\n", encoding="utf-8")
+            admins_ok, tok_ok = load_native_access_and_proxy_token(
+                native_access_file=na_file,
+                proxy_token_file=None,
+                owner_uid="u10001",
+            )
+            self.assertEqual(admins_ok, {"u10001"})
+            self.assertEqual(tok_ok, "gateway-secret-token-2026-abcdef")
+
+            class PingHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=False):
+                            return
+                        self._send_json(200, {"ok": True, "secret": "data"})
+                        return
+                    super().handle_api_get(base_prefix, sub_path, query)
+
+            # 2. ZeroTrustPluginHTTPServer with proxy_token=None & require_account_header=True
+            #    blocks forged X-Xiaomi-Authenticated-User on both /index.html and /api/ping while allowing mTLS.
+            srv_no_tok = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                PingHandler,
+                plugin_id="probe",
+                ui_key="probe",
+                cookie_name="xiaomi_probe_session",
+                session_header_name="X-Probe-Session",
+                state_dir=root / "zt-state-none",
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token=None,
+                require_account_header=True,
+            )
+            t_zt1 = threading.Thread(target=srv_no_tok.serve_forever, daemon=True)
+            t_zt1.start()
+            try:
+                base1 = f"http://127.0.0.1:{srv_no_tok.server_address[1]}/plugin/10001/probe"
+                for ep in ("/index.html", "/api/ping"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_forged:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"{base1}{ep}",
+                                headers={"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Client-Verify": "NONE"},
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_forged.exception.code, 403)
+                    ctx_forged.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base1}/api/ping",
+                        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                    ),
+                    timeout=5,
+                ) as r_mtls:
+                    self.assertEqual(json.loads(r_mtls.read().decode("utf-8")), {"ok": True, "secret": "data"})
+            finally:
+                srv_no_tok.shutdown()
+                srv_no_tok.server_close()
+
+            # 3. HubWebServer with proxy_token & require_account_header=True
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat-gw"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub-gw.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "hub-nas-gw"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token=tok_ok,
+                require_account_header=True,
+            )
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                hbase = f"http://127.0.0.1:{hub_srv.server_address[1]}/plugin/10001/pluginhub"
+                for bad_hdrs in (
+                    {"X-Xiaomi-Authenticated-User": "u10001"},
+                    {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "wrong"},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_h:
+                        urllib.request.urlopen(urllib.request.Request(f"{hbase}/index.html", headers=bad_hdrs), timeout=5)
+                    self.assertEqual(ctx_h.exception.code, 403)
+                    ctx_h.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{hbase}/index.html",
+                        headers={"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": tok_ok},
+                    ),
+                    timeout=5,
+                ) as r_hub_cgi:
+                    self.assertEqual(r_hub_cgi.status, 200)
+                    self.assertIn("Set-Cookie", r_hub_cgi.headers)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{hbase}/index.html",
+                        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                    ),
+                    timeout=5,
+                ) as r_hub_mtls:
+                    self.assertEqual(r_hub_mtls.status, 200)
+                    self.assertIn("Set-Cookie", r_hub_mtls.headers)
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

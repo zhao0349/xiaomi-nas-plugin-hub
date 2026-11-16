@@ -31,6 +31,8 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(entry['frontend']['url'][0]['url'], '/index.html#/')
             self.assertEqual(json.loads((base / 'current/hub/web/config').read_text(encoding='utf-8')), entry['frontend'])
             self.assertEqual(json.loads((base / 'native-access.json').read_text()), {'user_id': 'u10001', 'allowed_users': ['u10001']})
+            proxy_tok = (base / 'gateway-proxy-token').read_text(encoding='utf-8').strip()
+            self.assertGreaterEqual(len(proxy_tok), 32)
             config = (root / 'etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf').read_text()
             self.assertIn('location = /cgi-bin/luci/plugincenter/plugin_control', config)
             self.assertIn('NAS_AUTH_METHOD "3"', config)
@@ -60,11 +62,12 @@ class NativeEntryTest(unittest.TestCase):
                 'HTTP_X_CSRF_TOKEN': 'csrf', 'HTTP_X_HUB_SESSION': 'session',
                 'REQUEST_URI': '/plugin/10001/pluginhub/api/install',
                 'REQUEST_METHOD': 'POST', 'CONTENT_LENGTH': '2',
-            }, io.BytesIO(b'{}'), {'user_id': 'u10001', 'allowed_users': ['u10001']})
+            }, io.BytesIO(b'{}'), {'user_id': 'u10001', 'allowed_users': ['u10001']}, proxy_token='gw-shared-secret-token-2026')
             self.assertEqual(status, 200)
             method, path, body, headers = connection.return_value.request.call_args.args
             self.assertEqual((method, path, body), ('POST', '/plugin/u10001/pluginhub/api/install', b'{}'))
             self.assertEqual(headers['X-Xiaomi-Authenticated-User'], 'u10001')
+            self.assertEqual(headers['X-Xiaomi-Proxy-Token'], 'gw-shared-secret-token-2026')
             self.assertEqual(headers['X-CSRF-Token'], 'csrf')
             self.assertNotIn('X-Xiaomi-Client-DN', headers)
 
@@ -107,14 +110,42 @@ class NativeEntryTest(unittest.TestCase):
     def test_backend_rechecks_account_even_with_existing_market_session(self):
         handler = object.__new__(HubRequestHandler)
         handler.path = '/plugin/u10001/pluginhub/index.html'
-        handler.server = SimpleNamespace(user_id='u10001', uid_num='10001', admin_users={'u10001'},
-            dev=False, trusted_proxy=True, proxy_token=None, require_account_header=True)
-        for headers, denied in (({'X-Xiaomi-Authenticated-User': 'u10001'}, False),
-                                ({'X-Xiaomi-Authenticated-User': 'u10002'}, True),
-                                ({'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}, True)):
+        handler.server = SimpleNamespace(
+            user_id='u10001',
+            uid_num='10001',
+            admin_users={'u10001'},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=None,
+            require_account_header=True,
+        )
+        # With proxy_token=None, spoofed X-Xiaomi-Authenticated-User MUST fail closed even when require_account_header=True,
+        # while direct Nginx mTLS MUST still succeed.
+        for headers, denied in (
+            ({'X-Xiaomi-Authenticated-User': 'u10001'}, True),
+            ({'X-Xiaomi-Authenticated-User': 'u10002'}, True),
+            ({'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}, True),
+            ({'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}, False),
+        ):
             handler.headers = headers
             self.assertEqual(handler._has_conflicting_client_identity(), denied)
+
+        # With proxy_token configured, CGI channel succeeds ONLY with matching X-Xiaomi-Proxy-Token + allowed user,
+        # and direct mTLS channel ALSO coexists cleanly.
+        handler.server.proxy_token = 'gw-shared-proxy-token-2026'
+        for headers, denied in (
+            ({'X-Xiaomi-Authenticated-User': 'u10001'}, True),
+            ({'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': 'wrong-token'}, True),
+            ({'X-Xiaomi-Authenticated-User': 'u10002', 'X-Xiaomi-Proxy-Token': 'gw-shared-proxy-token-2026'}, True),
+            ({'X-Xiaomi-Proxy-Token': 'gw-shared-proxy-token-2026'}, True),
+            ({'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': 'gw-shared-proxy-token-2026'}, False),
+            ({'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}, False),
+        ):
+            handler.headers = headers
+            self.assertEqual(handler._has_conflicting_client_identity(), denied)
+
         handler.server.require_account_header = False
+        handler.server.proxy_token = None
         handler.headers = {'X-Xiaomi-Authenticated-User': 'u10001'}
         self.assertTrue(handler._has_conflicting_client_identity())
 
@@ -601,6 +632,59 @@ class NativeEntryTest(unittest.TestCase):
                 '/plugin/u10001/dockerctl/api/operations?id=dk-op-123456abcdef',
             )
             self.assertEqual(json.loads(body_poll.decode('utf-8'))['operationStatus'], 'succeeded')
+
+    def test_cgi_main_requires_valid_proxy_token_file_and_nginx_templates_strip_spoofed_headers(self):
+        from hub.native_entry import PROXY_TOKEN_FILE
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for conf_rel in (
+            'adapters/devicemanager/xiaomi-device-manager.conf',
+            'adapters/hub-store/xiaomi-plugin-hub.conf',
+        ):
+            conf_text = (repo_root / conf_rel).read_text(encoding='utf-8')
+            self.assertIn('proxy_set_header X-Xiaomi-Authenticated-User "";', conf_text)
+            self.assertIn('proxy_set_header X-Xiaomi-Client-Role "";', conf_text)
+            self.assertIn('proxy_set_header X-Xiaomi-Proxy-Token "";', conf_text)
+
+        access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            access_path = root / 'native-access.json'
+            access_path.write_text(json.dumps(access), encoding='utf-8')
+            missing_token_path = root / 'gateway-proxy-token'
+
+            # 1. Missing gateway-proxy-token fails closed with 503
+            stdout_buf = io.BytesIO()
+            with (
+                patch('hub.native_entry.ACCESS_FILE', access_path),
+                patch('hub.native_entry.PROXY_TOKEN_FILE', missing_token_path),
+                patch.dict('os.environ', {'USER': 'u10001', 'REQUEST_URI': '/plugin/10001/pluginhub/api/status'}, clear=True),
+                patch('sys.stdout', SimpleNamespace(buffer=stdout_buf)),
+                patch('sys.stdin', SimpleNamespace(buffer=io.BytesIO())),
+            ):
+                cgi_main()
+            self.assertIn(b'Status: 503', stdout_buf.getvalue())
+
+            # 2. Valid gateway-proxy-token passes X-Xiaomi-Proxy-Token + X-Xiaomi-Authenticated-User to Unix socket
+            missing_token_path.write_text('gw-token-with-sufficient-entropy-2026\n', encoding='utf-8')
+            stdout_ok = io.BytesIO()
+            with (
+                patch('hub.native_entry.ACCESS_FILE', access_path),
+                patch('hub.native_entry.PROXY_TOKEN_FILE', missing_token_path),
+                patch('hub.native_entry.UnixConnection') as connection,
+                patch.dict('os.environ', {'USER': 'u10001', 'REQUEST_URI': '/plugin/10001/pluginhub/api/status'}, clear=True),
+                patch('sys.stdout', SimpleNamespace(buffer=stdout_ok)),
+                patch('sys.stdin', SimpleNamespace(buffer=io.BytesIO())),
+            ):
+                resp = connection.return_value.getresponse.return_value
+                resp.status = 200
+                resp.getheaders.return_value = [('Content-Type', 'application/json')]
+                resp.read.return_value = b'{"ok":true}'
+                cgi_main()
+            self.assertIn(b'Status: 200', stdout_ok.getvalue())
+            forwarded_hdrs = connection.return_value.request.call_args.args[3]
+            self.assertEqual(forwarded_hdrs['X-Xiaomi-Authenticated-User'], 'u10001')
+            self.assertEqual(forwarded_hdrs['X-Xiaomi-Proxy-Token'], 'gw-token-with-sufficient-entropy-2026')
 
 
 if __name__ == '__main__':

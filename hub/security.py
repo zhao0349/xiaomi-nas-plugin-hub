@@ -263,6 +263,45 @@ def derive_domain_key(master_material: str | bytes, domain: str) -> bytes:
     return hmac.new(raw, f"xiaomi-nas-plugin-hub:{domain}:v1".encode("utf-8"), hashlib.sha256).digest()
 
 
+def load_native_access_and_proxy_token(
+    *,
+    native_access_file: Path | None,
+    proxy_token_file: Path | None,
+    owner_uid: str,
+) -> tuple[set[str] | None, str | None]:
+    admin_users: set[str] | None = None
+    if native_access_file is not None:
+        access = json.loads(
+            read_regular_file_bytes(Path(native_access_file), max_bytes=65536).decode("utf-8")
+        )
+        acc_uid_raw = str(access.get("user_id") or "").strip()
+        acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
+        allowed = access.get("allowed_users")
+        if not acc_uid_raw or acc_uid != owner_uid or not isinstance(allowed, list) or not allowed:
+            raise SystemExit("Native access configuration does not match service owner")
+        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+        if not admin_users:
+            raise SystemExit("Native access configuration has no valid allowed_users")
+
+    proxy_token: str | None = None
+    explicit_token_path = Path(proxy_token_file) if proxy_token_file is not None else None
+    candidate_token_path = explicit_token_path
+    if candidate_token_path is None and native_access_file is not None:
+        candidate_token_path = Path(native_access_file).parent / "gateway-proxy-token"
+
+    if candidate_token_path is not None:
+        if explicit_token_path is not None or candidate_token_path.exists() or candidate_token_path.is_symlink():
+            try:
+                tok = read_regular_file_bytes(candidate_token_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError) as exc:
+                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}") from exc
+            if len(tok) < 20:
+                raise SystemExit(f"Gateway proxy token file is too short: {candidate_token_path}")
+            proxy_token = tok
+
+    return admin_users, proxy_token
+
+
 # ============================================================================
 # 2. Owner-Scoped External Data Pool Sandbox (Dimension 4 §2)
 # ============================================================================
@@ -1703,13 +1742,27 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             or self.zt_server.uid_num in self.zt_server.admin_users
         )
 
+    def _has_valid_proxy_token(self) -> bool:
+        if not self.zt_server.trusted_proxy:
+            return False
+        if not self.zt_server.proxy_token:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(provided, str(self.zt_server.proxy_token))
+
     def _is_trusted_proxy(self) -> bool:
         if not self.zt_server.trusted_proxy:
             return False
-        if self.zt_server.proxy_token:
-            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
-            return bool(provided) and secrets.compare_digest(provided, str(self.zt_server.proxy_token))
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None:
+            return self._has_valid_proxy_token()
         return True
+
+    def _has_valid_mtls_headers(self) -> bool:
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        return is_authorized_admin_dn(dn_hdr, self.zt_server.user_id, self.zt_server.admin_users)
 
     def _is_trusted_client(self) -> bool:
         if not self._is_matching_route_user():
@@ -1722,41 +1775,36 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        if self.zt_server.require_account_header:
-            account = (raw_account or "").strip()
-            return bool(account) and account in self.zt_server.admin_users
+        has_mtls_hdrs = (
+            self.headers.get("X-Xiaomi-Client-Verify") is not None
+            or self.headers.get("X-Xiaomi-Client-DN") is not None
+        )
         if raw_account is not None:
+            if not self._has_valid_proxy_token():
+                return False
             account = raw_account.strip()
             if not account or account not in self.zt_server.admin_users:
                 return False
-        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
-        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
-        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
-            return False
-        return is_authorized_admin_dn(dn_hdr, self.zt_server.user_id, self.zt_server.admin_users)
+            if has_mtls_hdrs:
+                return self._has_valid_mtls_headers()
+            return True
+        return self._has_valid_mtls_headers()
 
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if (
-            self.zt_server.require_account_header
-            or self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        ):
-            return not (self._is_trusted_proxy() and self._is_trusted_client())
-        if not self.zt_server.dev and not self._is_trusted_proxy():
-            if (
-                self.headers.get("X-Xiaomi-Client-Verify") is not None
-                or self.headers.get("X-Xiaomi-Client-DN") is not None
-                or self.headers.get("X-Xiaomi-Client-Role") is not None
-                or self.headers.get("X-Xiaomi-Proxy-Token") is not None
-            ):
-                return True
+        if self.zt_server.dev:
             return False
-        if (
+        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
+        has_mtls_hdrs = (
             self.headers.get("X-Xiaomi-Client-Verify") is not None
             or self.headers.get("X-Xiaomi-Client-DN") is not None
             or self.headers.get("X-Xiaomi-Client-Role") is not None
-        ):
+        )
+        if not self._is_trusted_proxy():
+            return has_proxy_hdr or has_account_hdr or has_mtls_hdrs
+        if has_proxy_hdr or has_account_hdr or has_mtls_hdrs:
             return not self._is_trusted_client()
         return False
 

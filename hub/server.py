@@ -35,6 +35,7 @@ from .security import (
     LoginRateLimiter,
     SecurityBoundaryError,
     derive_domain_key,
+    load_native_access_and_proxy_token,
     load_or_create_plugin_secret,
     read_regular_file_bytes,
 )
@@ -413,14 +414,32 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             or self.hub_server.uid_num in self.hub_server.admin_users
         )
 
-    def _is_trusted_proxy(self) -> bool:
+    def _has_valid_proxy_token(self) -> bool:
         if not getattr(self.hub_server, "trusted_proxy", True):
             return False
         proxy_token = getattr(self.hub_server, "proxy_token", None)
-        if proxy_token:
-            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
-            return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        if not proxy_token:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+
+    def _is_trusted_proxy(self) -> bool:
+        if not getattr(self.hub_server, "trusted_proxy", True):
+            return False
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None:
+            return self._has_valid_proxy_token()
         return True
+
+    def _has_valid_mtls_headers(self) -> bool:
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        return is_authorized_admin_dn(
+            dn_hdr,
+            self.hub_server.user_id,
+            self.hub_server.admin_users,
+        )
 
     def _prune_revoked_tokens(self, now: int) -> None:
         revoked = getattr(self.hub_server, "revoked_tokens", None)
@@ -487,45 +506,36 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        if self.hub_server.require_account_header:
-            account = (raw_account or "").strip()
-            return bool(account) and account in self.hub_server.admin_users
+        has_mtls_hdrs = (
+            self.headers.get("X-Xiaomi-Client-Verify") is not None
+            or self.headers.get("X-Xiaomi-Client-DN") is not None
+        )
         if raw_account is not None:
+            if not self._has_valid_proxy_token():
+                return False
             account = raw_account.strip()
             if not account or account not in self.hub_server.admin_users:
                 return False
-        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
-        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
-        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
-            return False
-        return is_authorized_admin_dn(
-            dn_hdr,
-            self.hub_server.user_id,
-            self.hub_server.admin_users,
-        )
+            if has_mtls_hdrs:
+                return self._has_valid_mtls_headers()
+            return True
+        return self._has_valid_mtls_headers()
 
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if (
-            self.hub_server.require_account_header
-            or self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        ):
-            return not (self._is_trusted_proxy() and self._is_trusted_client())
-        if not self.hub_server.dev and not self._is_trusted_proxy():
-            if (
-                self.headers.get("X-Xiaomi-Client-Verify") is not None
-                or self.headers.get("X-Xiaomi-Client-DN") is not None
-                or self.headers.get("X-Xiaomi-Client-Role") is not None
-                or self.headers.get("X-Xiaomi-Proxy-Token") is not None
-            ):
-                return True
+        if self.hub_server.dev:
             return False
-        if (
+        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
+        has_mtls_hdrs = (
             self.headers.get("X-Xiaomi-Client-Verify") is not None
             or self.headers.get("X-Xiaomi-Client-DN") is not None
             or self.headers.get("X-Xiaomi-Client-Role") is not None
-        ):
+        )
+        if not self._is_trusted_proxy():
+            return has_proxy_hdr or has_account_hdr or has_mtls_hdrs
+        if has_proxy_hdr or has_account_hdr or has_mtls_hdrs:
             return not self._is_trusted_client()
         return False
 
@@ -1140,21 +1150,22 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(_raw_native_access) if _raw_native_access else None,
         help="Authenticated NAS account whitelist for the native CGI bridge",
     )
+    _raw_proxy_token_file = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
+    parser.add_argument(
+        "--proxy-token-file",
+        type=Path,
+        default=Path(_raw_proxy_token_file) if _raw_proxy_token_file else None,
+        help="Shared gateway proxy token file for native CGI bridge",
+    )
     args = parser.parse_args(argv)
     os.umask(0o077)
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-    admin_users = None
-    if args.native_access_file:
-        access = json.loads(read_regular_file_bytes(args.native_access_file, max_bytes=65536).decode("utf-8"))
-        access_uid_raw = str(access.get("user_id") or "").strip()
-        access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
-        allowed = access.get("allowed_users")
-        if not access_uid_raw or access_uid != owner_uid or not isinstance(allowed, list) or not allowed:
-            raise SystemExit("Native access configuration does not match the service owner")
-        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
-        if not admin_users:
-            raise SystemExit("Native access configuration has no valid allowed_users")
+    admin_users, proxy_token = load_native_access_and_proxy_token(
+        native_access_file=args.native_access_file,
+        proxy_token_file=args.proxy_token_file,
+        owner_uid=owner_uid,
+    )
 
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,
@@ -1180,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
             installer=installer,
             admin_secret=secret,
             dev=False,
+            proxy_token=proxy_token,
             socket_group=args.socket_group,
             admin_users=admin_users,
             require_account_header=bool(args.native_access_file),
@@ -1222,6 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
         admin_secret=secret,
         dev=args.dev,
         admin_users=admin_users,
+        proxy_token=None if args.dev else proxy_token,
         session_signing_key=session_signing_key,
     )
     try:

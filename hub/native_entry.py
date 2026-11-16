@@ -22,6 +22,7 @@ from .security import SecurityBoundaryError, read_regular_file_bytes
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
+PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
 SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
@@ -235,7 +236,13 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
-def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_dir: Path = Path(BASE / 'state')) -> tuple[int, list, bytes]:
+def page_request(
+    env: Mapping[str, str],
+    stream: BinaryIO,
+    access: dict,
+    state_dir: Path = Path(BASE / 'state'),
+    proxy_token: str | None = None,
+) -> tuple[int, list, bytes]:
     # USER is set by fcgi-cgi after NAS_AUTH_METHOD=3, never from an HTTP header.
     account = env.get('USER', '')
     if account not in access['allowed_users']:
@@ -323,6 +330,13 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
             b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
         )
     headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
+    effective_proxy_token = (
+        proxy_token
+        if proxy_token is not None
+        else str(access.get('proxy_token') or '')
+    ).strip()
+    if effective_proxy_token:
+        headers['X-Xiaomi-Proxy-Token'] = effective_proxy_token
     try:
         cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
     except CookieError:
@@ -362,7 +376,10 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
 def cgi_main() -> None:
     try:
         access = json.loads(read_regular_file_bytes(ACCESS_FILE, max_bytes=65536).decode('utf-8'))
-        status, headers, body = page_request(os.environ, sys.stdin.buffer, access)
+        proxy_token = read_regular_file_bytes(PROXY_TOKEN_FILE, max_bytes=4096).decode('utf-8').strip()
+        if len(proxy_token) < 20:
+            raise ValueError('Invalid gateway proxy token')
+        status, headers, body = page_request(os.environ, sys.stdin.buffer, access, proxy_token=proxy_token)
     except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
     output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()
@@ -392,6 +409,7 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     for name, generator in (
         ('admin-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
         ('session-signing.key', lambda: secrets.token_bytes(32)),
+        ('gateway-proxy-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
     ):
         secret_path = base / name
         if secret_path.is_symlink():
