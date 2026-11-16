@@ -563,6 +563,23 @@ class WebdavBackend:
             "hasPassword": bool(self._resolve_connection_secret_locked(conn)),
         }
 
+    def _compute_route_summary_locked(self, task: dict[str, Any]) -> str:
+        cid = str(task.get("connectionId") or "")
+        conn = next((c for c in self._state.get("connections", []) if c.get("id") == cid), None)
+        conn_name = str(conn.get("name") or "") if isinstance(conn, dict) else ""
+        if not conn_name:
+            conn_name = cid or "已移除连接"
+        nas_ep = f"NAS ({str(task.get('nasPath') or '')})"
+        rem_ep = f"{conn_name} ({str(task.get('remotePath') or '')})"
+        if str(task.get("direction") or "") == "upload":
+            return f"{nas_ep} → {rem_ep}"
+        return f"{rem_ep} → {nas_ep}"
+
+    def _public_task_view_locked(self, task: dict[str, Any]) -> dict[str, Any]:
+        view = copy.deepcopy(task)
+        view["routeSummaryText"] = self._compute_route_summary_locked(task)
+        return view
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -575,7 +592,7 @@ class WebdavBackend:
                     "sandboxRoot": self.sandbox.default_logical_root,
                 },
                 "connections": [self._public_connection_view(c) for c in self._state["connections"]],
-                "tasks": copy.deepcopy(self._state["tasks"]),
+                "tasks": [self._public_task_view_locked(t) for t in self._state["tasks"]],
                 "nasDirectories": self.sandbox.list_directories(),
             }
 
@@ -663,11 +680,21 @@ class WebdavBackend:
                     self._secrets[connection_id] = {"origin": new_origin, "password": password}
                 elif connection_id in self._secrets and not target.get("secretRef"):
                     target["secretRef"] = f"sec-{secrets.token_hex(8)}"
+                prev_task_summaries: list[tuple[dict[str, Any], Any]] = []
+                for task_item in self._state["tasks"]:
+                    if isinstance(task_item, dict) and task_item.get("connectionId") == connection_id:
+                        prev_task_summaries.append((task_item, task_item.get("routeSummaryText")))
+                        task_item["routeSummaryText"] = self._compute_route_summary_locked(task_item)
                 try:
                     self._persist_locked()
                 except Exception:
                     target.clear()
                     target.update(prev_target)
+                    for task_item, prev_summary in prev_task_summaries:
+                        if prev_summary is None:
+                            task_item.pop("routeSummaryText", None)
+                        else:
+                            task_item["routeSummaryText"] = prev_summary
                     if had_prev_secret_key:
                         self._secrets[connection_id] = prev_secret_val
                     else:
@@ -900,7 +927,7 @@ class WebdavBackend:
             except Exception:
                 self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
                 raise
-            return dict(task)
+            return self._public_task_view_locked(task)
 
     def _prepare_task_run(
         self,
@@ -1046,7 +1073,7 @@ class WebdavBackend:
                     if raise_on_error:
                         raise
                     return None
-                return dict(task), host_nas_dir, remote_spec, direction, dav_url, user, pw
+                return self._public_task_view_locked(task), host_nas_dir, remote_spec, direction, dav_url, user, pw
 
         if raise_on_error:
             raise SecurityBoundaryError(
@@ -1130,7 +1157,7 @@ class WebdavBackend:
                             "WebDAV 同步传输失败，请检查远端节点与凭据设置",
                             int(HTTPStatus.BAD_GATEWAY),
                         )
-                    return dict(task_ref)
+                    return self._public_task_view_locked(task_ref)
                 task_ref["status"] = "completed"
                 task_ref["serverConfirmedCompleted"] = True
                 task_ref["lastRunText"] = (
@@ -1146,8 +1173,8 @@ class WebdavBackend:
                     task_ref["lastRunText"] = "同步结果写入状态失败 · 请检查宿主机存储空间"
                     if raise_on_error:
                         raise
-                    return dict(task_ref)
-                return {"ok": True, "task": dict(task_ref)}
+                    return self._public_task_view_locked(task_ref)
+                return {"ok": True, "task": self._public_task_view_locked(task_ref)}
         finally:
             with self._lock:
                 self._running_task_ids.discard(task_id)

@@ -2120,6 +2120,157 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_webdav_connection_update_refreshes_existing_task_route_summary_and_rolls_back_on_persist_fail(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "Docs").mkdir(parents=True)
+            state_dir = root / "wd-summary-refresh"
+            executed_urls: list[str] = []
+
+            def fake_rclone(
+                _bin: str,
+                args: list[str],
+                *,
+                dav_url: str,
+                username: str,
+                password: str,
+                timeout_sec: float = 60.0,
+            ) -> tuple[int, str, str]:
+                if args[0] == "copy":
+                    executed_urls.append(dav_url)
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+                auto_start_scheduler=False,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="Personal",
+                    url="https://dav.personal.example/webdav",
+                    username="alice",
+                    password="pw-personal",
+                )
+                up_task = backend.create_task(
+                    name="Upload Photos",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    remote_path="/Backup/Photos",
+                    schedule="manual",
+                )
+                down_task = backend.create_task(
+                    name="Download Docs",
+                    direction="download",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Docs",
+                    remote_path="/Docs",
+                    schedule="manual",
+                )
+                self.assertEqual(
+                    up_task["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → Personal (/Backup/Photos)",
+                )
+                self.assertEqual(
+                    down_task["routeSummaryText"],
+                    "Personal (/Docs) → NAS (/nas/pool0/u10001/data/Docs)",
+                )
+
+                # Failed persist while renaming MUST roll back stored & returned routeSummaryText
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        backend.upsert_connection(
+                            connection_id=conn["id"],
+                            name="Family",
+                            url="https://dav.family.example/webdav",
+                            username="family_user",
+                            password="pw-family",
+                        )
+                st_rollback = backend.get_status()
+                self.assertEqual(st_rollback["connections"][0]["name"], "Personal")
+                by_id_rb = {t["id"]: t for t in st_rollback["tasks"]}
+                self.assertEqual(
+                    by_id_rb[up_task["id"]]["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → Personal (/Backup/Photos)",
+                )
+                self.assertEqual(
+                    by_id_rb[down_task["id"]]["routeSummaryText"],
+                    "Personal (/Docs) → NAS (/nas/pool0/u10001/data/Docs)",
+                )
+
+                # Successful connection update refreshes routeSummaryText everywhere (status, disk, run_now)
+                updated_conn = backend.upsert_connection(
+                    connection_id=conn["id"],
+                    name="Family",
+                    url="https://dav.family.example/webdav",
+                    username="family_user",
+                    password="pw-family",
+                )
+                self.assertEqual(updated_conn["name"], "Family")
+                st_updated = backend.get_status()
+                by_id_up = {t["id"]: t for t in st_updated["tasks"]}
+                self.assertEqual(
+                    by_id_up[up_task["id"]]["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → Family (/Backup/Photos)",
+                )
+                self.assertEqual(
+                    by_id_up[down_task["id"]]["routeSummaryText"],
+                    "Family (/Docs) → NAS (/nas/pool0/u10001/data/Docs)",
+                )
+
+                run_res = backend.run_or_delete_task(task_id=up_task["id"], action="run_now")
+                self.assertEqual(
+                    run_res["task"]["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → Family (/Backup/Photos)",
+                )
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    st_now = backend.get_status()
+                    t_now = next(t for t in st_now["tasks"] if t["id"] == up_task["id"])
+                    if t_now["status"] == "completed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(executed_urls, ["https://dav.family.example/webdav"])
+            finally:
+                backend.close()
+
+            # Simulate legacy state JSON on disk with stale routeSummaryText -> dynamic view still shows Family!
+            disk_state = json.loads((state_dir / "webdav-state.json").read_text(encoding="utf-8"))
+            for t in disk_state["tasks"]:
+                t["routeSummaryText"] = t["routeSummaryText"].replace("Family", "Personal")
+            (state_dir / "webdav-state.json").write_text(
+                json.dumps(disk_state, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            backend2 = WebdavBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                by_id_restarted = {t["id"]: t for t in backend2.get_status()["tasks"]}
+                self.assertEqual(
+                    by_id_restarted[up_task["id"]]["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → Family (/Backup/Photos)",
+                )
+                self.assertEqual(
+                    by_id_restarted[down_task["id"]]["routeSummaryText"],
+                    "Family (/Docs) → NAS (/nas/pool0/u10001/data/Docs)",
+                )
+            finally:
+                backend2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
