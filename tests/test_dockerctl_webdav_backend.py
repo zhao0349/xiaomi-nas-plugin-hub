@@ -3045,6 +3045,146 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 wd.close()
 
+    def test_compose_retry_failure_preserves_prior_unconfirmed_candidate_for_create_and_update(self) -> None:
+        import errno
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "dk-state"
+            compose_dir = root / "dk-compose"
+
+            runner_mode = ["ok"]
+            invoked_compose_files: list[Path] = []
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if len(argv) >= 5 and argv[1] == "compose" and argv[2] == "-f":
+                    invoked_compose_files.append(Path(argv[3]))
+                    if runner_mode[0] == "fail":
+                        return 1, "", "Error response from daemon: pull access denied"
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=state_dir,
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+            )
+
+            real_os_replace = os.replace
+
+            def fail_compose_commit_replace(src: Any, dst: Any) -> None:
+                if Path(dst).name == "compose.yaml":
+                    raise OSError(errno.ENOSPC, "disk full")
+                real_os_replace(src, dst)
+
+            # 1. Fresh deploy: compose up succeeds, local commit fails -> candidate & .uncommitted exist
+            yaml_fresh_v1 = (
+                "name: retry-fresh\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.20\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/RetryFresh:/data:rw\n"
+            )
+            yaml_fresh_v2 = (
+                "name: retry-fresh\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.21\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/RetryFresh:/data:rw\n"
+            )
+            with mock.patch("os.replace", side_effect=fail_compose_commit_replace):
+                with self.assertRaises(SecurityBoundaryError) as ctx_1:
+                    dk.deploy_compose_stack(stack_name="retry-fresh", yaml_text=yaml_fresh_v1)
+            self.assertEqual(ctx_1.exception.code, "COMPOSE_COMMIT_FAILED")
+            fresh_dir = compose_dir / "retry-fresh"
+            prior_candidate_bytes = (fresh_dir / "compose.candidate.yaml").read_bytes()
+            self.assertEqual(
+                [(u["name"], u["kind"]) for u in dk.list_unconfirmed_compose_deployments()],
+                [("retry-fresh", "create")],
+            )
+
+            # Retry with failing docker compose up: prior candidate, .uncommitted, and unconfirmed entry MUST stay intact
+            runner_mode[0] = "fail"
+            with self.assertRaises(SecurityBoundaryError) as ctx_retry_fail:
+                dk.deploy_compose_stack(stack_name="retry-fresh", yaml_text=yaml_fresh_v2)
+            self.assertEqual(ctx_retry_fail.exception.code, "COMPOSE_DEPLOY_FAILED")
+            self.assertTrue(invoked_compose_files[-1].name.startswith(".compose.attempt."))
+            self.assertFalse(invoked_compose_files[-1].exists())
+            self.assertEqual((fresh_dir / "compose.candidate.yaml").read_bytes(), prior_candidate_bytes)
+            self.assertTrue((fresh_dir / ".uncommitted").is_file())
+            self.assertTrue((pool_mount / "u10001" / "data" / "RetryFresh").is_dir())
+            self.assertEqual(dk.list_compose_stacks(), [])
+            self.assertEqual(
+                [(u["name"], u["kind"]) for u in dk.list_unconfirmed_compose_deployments()],
+                [("retry-fresh", "create")],
+            )
+
+            # Clean retry commits cleanly and removes candidate/attempt markers
+            runner_mode[0] = "ok"
+            dk.deploy_compose_stack(stack_name="retry-fresh", yaml_text=yaml_fresh_v2)
+            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["retry-fresh"])
+            self.assertEqual(dk.list_unconfirmed_compose_deployments(), [])
+            self.assertFalse((fresh_dir / "compose.candidate.yaml").exists())
+            self.assertFalse(list(fresh_dir.glob(".compose.attempt.*.yaml")))
+
+            # 2. Existing stack update: v2 committed -> v3 up succeeds, local commit fails -> v4 retry fails
+            yaml_upd_v3 = (
+                "name: retry-fresh\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.22\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/RetryFresh:/data:rw\n"
+            )
+            yaml_upd_v4 = (
+                "name: retry-fresh\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.23\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/RetryFresh:/data:rw\n"
+            )
+            with mock.patch("os.replace", side_effect=fail_compose_commit_replace):
+                with self.assertRaises(SecurityBoundaryError) as ctx_upd_1:
+                    dk.deploy_compose_stack(stack_name="retry-fresh", yaml_text=yaml_upd_v3)
+            self.assertEqual(ctx_upd_1.exception.code, "COMPOSE_COMMIT_FAILED")
+            v2_committed_bytes = (fresh_dir / "compose.yaml").read_bytes()
+            v3_candidate_bytes = (fresh_dir / "compose.candidate.yaml").read_bytes()
+            self.assertEqual(json.loads(v2_committed_bytes.decode("utf-8"))["services"]["app"]["image"], "alpine:3.21")
+            self.assertEqual(json.loads(v3_candidate_bytes.decode("utf-8"))["services"]["app"]["image"], "alpine:3.22")
+
+            runner_mode[0] = "fail"
+            with self.assertRaises(SecurityBoundaryError) as ctx_upd_retry_fail:
+                dk.deploy_compose_stack(stack_name="retry-fresh", yaml_text=yaml_upd_v4)
+            self.assertEqual(ctx_upd_retry_fail.exception.code, "COMPOSE_DEPLOY_FAILED")
+            self.assertEqual((fresh_dir / "compose.yaml").read_bytes(), v2_committed_bytes)
+            self.assertEqual((fresh_dir / "compose.candidate.yaml").read_bytes(), v3_candidate_bytes)
+            stacks = dk.list_compose_stacks()
+            self.assertEqual(len(stacks), 1)
+            self.assertTrue(stacks[0].get("pendingUpdate"))
+            self.assertEqual(
+                [(u["name"], u["kind"]) for u in dk.list_unconfirmed_compose_deployments()],
+                [("retry-fresh", "update")],
+            )
+
+            # Subsequent clean recovery commits v4 and clears pendingUpdate
+            runner_mode[0] = "ok"
+            dk.deploy_compose_stack(stack_name="retry-fresh", yaml_text=yaml_upd_v4)
+            self.assertEqual(
+                json.loads((fresh_dir / "compose.yaml").read_text(encoding="utf-8"))["services"]["app"]["image"],
+                "alpine:3.23",
+            )
+            self.assertFalse((fresh_dir / "compose.candidate.yaml").exists())
+            self.assertFalse(dk.list_compose_stacks()[0].get("pendingUpdate"))
+            self.assertEqual(dk.list_unconfirmed_compose_deployments(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

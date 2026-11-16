@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -1742,17 +1743,22 @@ class DockerCtlBackend:
             compose_file = stack_path / "compose.yaml"
             candidate_file = stack_path / "compose.candidate.yaml"
             uncommitted_marker = stack_path / ".uncommitted"
+            attempt_file: Path | None = None
+            had_prior_candidate = False
+            had_prior_uncommitted = False
             is_committed_prior = False
             compose_up_succeeded = False
 
             def _rollback_compose() -> None:
                 if stack_dir is not None:
-                    if not candidate_file.is_symlink():
+                    if attempt_file is not None and not attempt_file.is_symlink():
+                        attempt_file.unlink(missing_ok=True)
+                    if not had_prior_candidate and not candidate_file.is_symlink():
                         candidate_file.unlink(missing_ok=True)
                     if not is_committed_prior:
                         if not compose_file.is_symlink():
                             compose_file.unlink(missing_ok=True)
-                        if not uncommitted_marker.is_symlink():
+                        if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
                             uncommitted_marker.unlink(missing_ok=True)
                         if not stack_existed_before or not any(stack_dir.iterdir()):
                             try:
@@ -1782,28 +1788,47 @@ class DockerCtlBackend:
                 uncommitted_marker = stack_dir / ".uncommitted"
                 if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
                     raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                is_committed_prior = compose_file.is_file() and not uncommitted_marker.exists()
-                if not is_committed_prior and not uncommitted_marker.exists():
+                had_prior_candidate = candidate_file.exists()
+                had_prior_uncommitted = uncommitted_marker.exists()
+                is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
+                if not is_committed_prior and not had_prior_uncommitted:
                     atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
 
-                atomic_write_private_bytes(candidate_file, safe_yaml.encode("utf-8"), mode=0o600)
+                if had_prior_candidate:
+                    attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
+                    if attempt_file.is_symlink():
+                        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                else:
+                    attempt_file = candidate_file
+
+                atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
                 rc, _, err = self.cmd_runner(
-                    [self.docker_bin, "compose", "-f", str(candidate_file), "-p", cleaned_stack, "up", "-d"],
+                    [self.docker_bin, "compose", "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
                     180.0,
                 )
                 if rc != 0:
                     raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
                 compose_up_succeeded = True
                 try:
-                    os.replace(candidate_file, compose_file)
+                    os.replace(attempt_file, compose_file)
                     if os.name == "nt":
                         try:
                             os.chmod(compose_file, 0o600)
                         except OSError:
                             pass
+                    if attempt_file != candidate_file and not candidate_file.is_symlink():
+                        candidate_file.unlink(missing_ok=True)
                     if not uncommitted_marker.is_symlink():
                         uncommitted_marker.unlink(missing_ok=True)
+                    for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
+                        if not stale_attempt.is_symlink():
+                            stale_attempt.unlink(missing_ok=True)
                 except OSError as exc:
+                    if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
+                        try:
+                            os.replace(attempt_file, candidate_file)
+                        except OSError:
+                            pass
                     raise SecurityBoundaryError(
                         "COMPOSE_COMMIT_FAILED",
                         "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
