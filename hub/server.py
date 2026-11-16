@@ -16,7 +16,6 @@ import stat
 import threading
 import time
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -34,9 +33,12 @@ from .security import (
     LanAuthManager,
     LoginRateLimiter,
     SecurityBoundaryError,
+    account_in_admin_users,
     derive_domain_key,
+    extract_cookie_value,
     load_native_access_and_proxy_token,
     load_or_create_plugin_secret,
+    normalize_admin_users,
     read_regular_file_bytes,
 )
 
@@ -148,7 +150,8 @@ def is_authorized_admin_dn(
     uid_num = user_id.lstrip("u")
     if not uid_num:
         return False
-    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+    norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
+    if admin_users is not None and not account_in_admin_users(norm_user, admin_users):
         return False
     for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
         if ou.lower() in NON_ADMIN_ROLES:
@@ -157,18 +160,18 @@ def is_authorized_admin_dn(
     if not cns:
         return False
     valid_exact = {
-        user_id,
+        norm_user,
         uid_num,
         f"nas.{uid_num}",
-        f"nas.{user_id}",
+        f"nas.{norm_user}",
         f"admin.{uid_num}",
-        f"admin.{user_id}",
+        f"admin.{norm_user}",
     }
     valid_prefixes = (
         f"nas.{uid_num}.",
-        f"nas.{user_id}.",
+        f"nas.{norm_user}.",
         f"admin.{uid_num}.",
-        f"admin.{user_id}.",
+        f"admin.{norm_user}.",
     )
     return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
 
@@ -196,11 +199,7 @@ class HubWebServer(ThreadingHTTPServer):
         self.installer = installer
         self.user_id = installer.user_id
         self.uid_num = installer.uid_num
-        self.admin_users = (
-            {str(u) for u in admin_users}
-            if admin_users is not None
-            else {self.user_id, self.uid_num}
-        )
+        self.admin_users = normalize_admin_users(admin_users, self.user_id)
         self.dev = dev
         self.require_account_header = require_account_header
         self.health_only = health_only
@@ -399,12 +398,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get("X-Hub-Session", "").strip()
         if hdr:
             return hdr
-        try:
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return None
-        morsel = cookie.get(COOKIE_NAME)
-        return morsel.value if morsel else None
+        return extract_cookie_value(self.headers.get("Cookie", ""), COOKIE_NAME)
 
     def _is_matching_route_user(self) -> bool:
         _, _, route_user = normalize_hub_route(getattr(self, "path", "/"))
@@ -413,10 +407,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.hub_server.uid_num,
         }:
             return False
-        return (
-            self.hub_server.user_id in self.hub_server.admin_users
-            or self.hub_server.uid_num in self.hub_server.admin_users
-        )
+        return account_in_admin_users(self.hub_server.user_id, self.hub_server.admin_users)
 
     def _has_valid_proxy_token(self) -> bool:
         if not getattr(self.hub_server, "trusted_proxy", True):
@@ -532,7 +523,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if not self._has_valid_cgi_proxy_token():
                 return False
             account = raw_account.strip()
-            if not account or account not in self.hub_server.admin_users:
+            if not account or not account_in_admin_users(account, self.hub_server.admin_users):
                 return False
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
@@ -920,7 +911,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             if (
                 not user_id
-                or user_id not in self.hub_server.admin_users
+                or not account_in_admin_users(user_id, self.hub_server.admin_users)
                 or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
             ):
                 self.hub_server.login_limiter.record_failure(client_bucket)
@@ -1164,7 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--native-access-file",
         type=Path,
-        default=Path(_raw_native_access) if _raw_native_access else None,
+        default=None,
         help="Authenticated NAS account whitelist for the native CGI bridge",
     )
     _raw_proxy_token_file = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
@@ -1178,10 +1169,16 @@ def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_native_access = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_native_access) if _raw_native_access else None)
+    )
     admin_users, proxy_token = load_native_access_and_proxy_token(
-        native_access_file=args.native_access_file,
+        native_access_file=effective_native_access,
         proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
+        optional_native_access=(args.native_access_file is None and bool(_raw_native_access)),
     )
 
     installer = HubInstaller(
@@ -1212,7 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
             cgi_proxy_token=proxy_token,
             socket_group=args.socket_group,
             admin_users=admin_users,
-            require_account_header=bool(args.native_access_file),
+            require_account_header=bool(admin_users is not None),
             session_signing_key=session_signing_key,
         )
         health_srv: HubWebServer | None = None

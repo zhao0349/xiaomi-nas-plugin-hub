@@ -4,7 +4,7 @@
   "version": "1.6.4-hub.1",
   "category": "backup",
   "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，电脑上已删除的文件在 NAS 端标记为 .del",
-  "upstream": "minas_plugin",
+  "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-pcbackup",
   "pluginId": 96,
   "port": 9303,

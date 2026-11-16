@@ -1980,6 +1980,52 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_parse_meminfo_swap_and_optional_env_native_access_without_file(self) -> None:
+        mem = dm.parse_meminfo(
+            "MemTotal:        8000000 kB\n"
+            "MemAvailable:    6000000 kB\n"
+            "Cached:           500000 kB\n"
+            "SwapTotal:       2000000 kB\n"
+            "SwapFree:        1500000 kB\n"
+        )
+        self.assertTrue(mem["available"])
+        self.assertEqual(mem["availBytes"], mem["availableBytes"])
+        self.assertEqual(mem["cachedBytes"], 500000 * 1024)
+        self.assertEqual(mem["swapTotalBytes"], 2000000 * 1024)
+        self.assertEqual(mem["swapUsedBytes"], 500000 * 1024)
+        self.assertEqual(mem["swapPercent"], 25.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            captured: list[dm.DeviceManagerHTTPServer] = []
+
+            class CapturingDM(dm.DeviceManagerHTTPServer):
+                def serve_forever(self, poll_interval: float = 0.5) -> None:
+                    captured.append(self)
+                    raise KeyboardInterrupt
+
+            missing_na = root / "nonexistent-native-access.json"
+            with (
+                patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(missing_na)}, clear=False),
+                patch.object(dm, "DeviceManagerHTTPServer", CapturingDM),
+            ):
+                rc = dm.main([
+                    "--host", "127.0.0.1",
+                    "--port", "0",
+                    "--unix-socket", "",
+                    "--user-id", "u10001",
+                    "--ui-dir", str(ui_dir),
+                    "--state-dir", str(root / "state"),
+                    "--pool-mount", str(root / "pool0"),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured), 1)
+            self.assertFalse(captured[0].require_account_header)
+            captured[0].server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

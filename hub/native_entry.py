@@ -236,6 +236,36 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
+def _norm_uid(value: str | None) -> str:
+    cleaned = (value or '').strip()
+    if re.fullmatch(r'u?[0-9]+', cleaned):
+        return f"u{cleaned.lstrip('u')}"
+    return cleaned
+
+
+def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
+    if not raw_cookie or not cookie_name:
+        return None
+    try:
+        parsed = SimpleCookie(raw_cookie)
+        morsel = parsed.get(cookie_name)
+        if morsel is not None:
+            return morsel.coded_value
+    except CookieError:
+        pass
+    for segment in raw_cookie.split(';'):
+        if '=' not in segment:
+            continue
+        k, v = segment.split('=', 1)
+        if k.strip() != cookie_name:
+            continue
+        cleaned = v.strip()
+        if _has_control_chars(cleaned) or ';' in cleaned:
+            return None
+        return cleaned
+    return None
+
+
 def page_request(
     env: Mapping[str, str],
     stream: BinaryIO,
@@ -244,8 +274,9 @@ def page_request(
     proxy_token: str | None = None,
 ) -> tuple[int, list, bytes]:
     # USER is set by fcgi-cgi after NAS_AUTH_METHOD=3, never from an HTTP header.
-    account = env.get('USER', '')
-    if account not in access['allowed_users']:
+    account = (env.get('USER') or '').strip()
+    allowed_set = {_norm_uid(str(u)) for u in (access.get('allowed_users') or []) if str(u).strip()}
+    if not account or _norm_uid(account) not in allowed_set:
         return 403, [('Content-Type', 'text/plain; charset=utf-8')], '此账号不在社区市场白名单中'.encode()
     try:
         parsed_uri = urlsplit(env.get('REQUEST_URI', '/'))
@@ -253,13 +284,15 @@ def page_request(
         return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     path = parsed_uri.path
     query = parsed_uri.query or env.get('QUERY_STRING', '')
-    owner = access['user_id']
-    match = re.fullmatch(r'/plugin/(?:' + re.escape(owner) + '|' + re.escape(owner[1:]) + r')/pluginhub(/.*)?', path)
+    owner = str(access['user_id'])
+    owner_u = _norm_uid(owner)
+    owner_num = owner_u.lstrip('u')
+    match = re.fullmatch(r'/plugin/(?:' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/pluginhub(/.*)?', path)
     if not match:
         return 404, [], b'Not found'
     subpath = match[1] or '/'
     public_prefix = path[:len(path) - len(match[1])] if match[1] else path
-    backend_prefix = f'/plugin/{owner}/pluginhub'
+    backend_prefix = f'/plugin/{owner_u}/pluginhub'
     socket_path = SOCKET
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
     cookie_name = 'xiaomi_plugin_hub_session'
@@ -291,12 +324,12 @@ def page_request(
         if not isinstance(state, dict):
             return 404, [], b'Plugin is not installed'
         manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
-        if not state.get('managed') or state.get('userId') != owner or manifest.get('id') != app_id:
+        if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
         if manifest.get('firstPartySocketBridge') is not True:
             return 404, [], b'Plugin native socket bridge is not active'
         public_prefix += f'/apps/{app_id}'
-        backend_prefix = f'/plugin/{owner}/{ui_key}'
+        backend_prefix = f'/plugin/{owner_u}/{ui_key}'
         subpath = child[2] or '/'
         socket_path = app_sock
         session_header = app_hdr
@@ -337,12 +370,9 @@ def page_request(
     ).strip()
     if effective_proxy_token:
         headers['X-Xiaomi-Proxy-Token'] = effective_proxy_token
-    try:
-        cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
-    except CookieError:
-        cookies = SimpleCookie()
-    if cookie_name in cookies:
-        headers['Cookie'] = cookie_name + '=' + cookies[cookie_name].coded_value
+    cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
+    if cookie_val is not None:
+        headers['Cookie'] = cookie_name + '=' + cookie_val
     forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')]
     if method == 'POST':
         forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
@@ -353,14 +383,39 @@ def page_request(
     forwarded_query = _sanitize_forwarded_query(query)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     req_body: bytes | None = stream.read(length) if method == 'POST' else None
-    upstream_timeout = 75 if (app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up')) else 60
+    if app_id is None and subpath in ('/api/install', '/api/uninstall'):
+        upstream_timeout = 85
+    elif app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up'):
+        upstream_timeout = 75
+    else:
+        upstream_timeout = 60
     connection = UnixConnection('localhost', timeout=upstream_timeout, socket_path=socket_path)
     try:
         connection.request(method, upstream_uri, req_body, headers)
         response = connection.getresponse()
-        allowed = {'content-type', 'set-cookie', 'content-security-policy', 'x-frame-options', 'x-content-type-options'}
-        response_headers = [(k, v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/') if k.lower() == 'set-cookie' else v)
-                            for k, v in response.getheaders() if k.lower() in allowed]
+        allowed = {
+            'content-type',
+            'set-cookie',
+            'location',
+            'retry-after',
+            'content-security-policy',
+            'x-frame-options',
+            'x-content-type-options',
+        }
+        response_headers: list[tuple[str, str]] = []
+        for k, v in response.getheaders():
+            kl = k.lower()
+            if kl not in allowed:
+                continue
+            if kl == 'set-cookie':
+                v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
+            elif kl == 'location' and (
+                v == backend_prefix
+                or v.startswith(backend_prefix + '/')
+                or v.startswith(backend_prefix + '?')
+            ):
+                v = public_prefix + v[len(backend_prefix):]
+            response_headers.append((k, v))
         raw_ct = next((v for k, v in response_headers if k.lower() == 'content-type'), '').lower()
         ct_media = raw_ct.split(';', 1)[0].strip()
         body = response.read()

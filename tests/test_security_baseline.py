@@ -2289,6 +2289,116 @@ class SecurityBaselineTest(unittest.TestCase):
                 finally:
                     srv_obj.server_close()
 
+    def test_cookie_error_tolerance_uid_normalization_and_sandbox_mkdir_containment(self) -> None:
+        from hub.security import DataPoolSandbox, ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
+        from hub.server import HubWebServer
+        from hub.installer import HubInstaller
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u10001")
+            with self.assertRaises(SecurityBoundaryError):
+                sandbox._mkdir_segments_below_pool(pool / "u10001" / "bak" / "secret")
+
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+
+            class _Ping(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=False):
+                            return
+                        self._send_json(200, {"ok": True})
+                        return
+                    super().handle_api_get(base_prefix, sub_path, query)
+
+            srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                _Ping,
+                plugin_id="probe",
+                ui_key="probe",
+                cookie_name="xiaomi_probe_session",
+                session_header_name="X-Probe-Session",
+                state_dir=root / "zt-st",
+                ui_dir=ui_dir,
+                user_id="u10001",
+                admin_users={"u10001"},
+                dev=False,
+                trusted_proxy=True,
+                cgi_proxy_token="gw-cgi-token-long-enough-2026",
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/10001/probe"
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "10001",
+                            "X-Xiaomi-Proxy-Token": "gw-cgi-token-long-enough-2026",
+                        },
+                    ),
+                    timeout=5,
+                ) as idx_resp:
+                    raw_cookie = idx_resp.headers.get("Set-Cookie", "")
+                    sess_kv = raw_cookie.split(";", 1)[0]
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/ping",
+                        headers={
+                            "Cookie": f"bad=1; $Port; {sess_kv}",
+                            "X-Xiaomi-Authenticated-User": "10001",
+                            "X-Xiaomi-Proxy-Token": "gw-cgi-token-long-enough-2026",
+                        },
+                    ),
+                    timeout=5,
+                ) as api_resp:
+                    self.assertEqual(json.loads(api_resp.read().decode("utf-8")), {"ok": True})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False),
+                admin_secret="lan-secret-token-2026-abc",
+                dev=False,
+                admin_users={"u10001"},
+            )
+            ht = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            ht.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{hub_srv.server_address[1]}/plugin/10001/pluginhub/api/auth/login",
+                    data=json.dumps({"userId": "10001", "token": "lan-secret-token-2026-abc"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as login_resp:
+                    login_doc = json.loads(login_resp.read().decode("utf-8"))
+                    self.assertTrue(login_doc["ok"])
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -263,30 +263,91 @@ def derive_domain_key(master_material: str | bytes, domain: str) -> bytes:
     return hmac.new(raw, f"xiaomi-nas-plugin-hub:{domain}:v1".encode("utf-8"), hashlib.sha256).digest()
 
 
+def extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
+    if not raw_cookie or not cookie_name:
+        return None
+    try:
+        parsed = SimpleCookie(raw_cookie)
+        morsel = parsed.get(cookie_name)
+        if morsel is not None:
+            return morsel.value
+    except CookieError:
+        pass
+    for segment in raw_cookie.split(";"):
+        if "=" not in segment:
+            continue
+        k, v = segment.split("=", 1)
+        if k.strip() != cookie_name:
+            continue
+        cleaned = v.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
+        return cleaned
+    return None
+
+
+def normalize_admin_users(admin_users: set[str] | list[str] | tuple[str, ...] | None, user_id: str) -> set[str]:
+    raw_owner = (user_id or "u10001").strip() or "u10001"
+    base_uid = raw_owner if raw_owner.startswith("u") else f"u{raw_owner}"
+    base_num = base_uid.lstrip("u")
+    if admin_users is None:
+        return {base_uid, base_num}
+    normalized: set[str] = set()
+    for raw in admin_users:
+        entry = str(raw).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if re.fullmatch(r"u?[0-9]+", entry):
+            num = entry.lstrip("u")
+            normalized.add(f"u{num}")
+            normalized.add(num)
+    return normalized
+
+
+def account_in_admin_users(account: str | None, admin_users: set[str]) -> bool:
+    cleaned = (account or "").strip()
+    if not cleaned:
+        return False
+    if cleaned in admin_users:
+        return True
+    if re.fullmatch(r"u?[0-9]+", cleaned):
+        num = cleaned.lstrip("u")
+        return (f"u{num}" in admin_users) or (num in admin_users)
+    return False
+
+
 def load_native_access_and_proxy_token(
     *,
     native_access_file: Path | None,
     proxy_token_file: Path | None,
     owner_uid: str,
+    optional_native_access: bool = False,
 ) -> tuple[set[str] | None, str | None]:
+    raw_owner = (owner_uid or "").strip()
+    owner_norm = raw_owner if raw_owner.startswith("u") else f"u{raw_owner}"
     admin_users: set[str] | None = None
+    na_loaded = False
     if native_access_file is not None:
-        access = json.loads(
-            read_regular_file_bytes(Path(native_access_file), max_bytes=65536).decode("utf-8")
-        )
-        acc_uid_raw = str(access.get("user_id") or "").strip()
-        acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
-        allowed = access.get("allowed_users")
-        if not acc_uid_raw or acc_uid != owner_uid or not isinstance(allowed, list) or not allowed:
-            raise SystemExit("Native access configuration does not match service owner")
-        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
-        if not admin_users:
-            raise SystemExit("Native access configuration has no valid allowed_users")
+        na_path = Path(native_access_file)
+        if not (optional_native_access and not na_path.exists() and not na_path.is_symlink()):
+            access = json.loads(
+                read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8")
+            )
+            acc_uid_raw = str(access.get("user_id") or "").strip()
+            acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
+            allowed = access.get("allowed_users")
+            if not acc_uid_raw or acc_uid != owner_norm or not isinstance(allowed, list) or not allowed:
+                raise SystemExit("Native access configuration does not match service owner")
+            admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+            if not admin_users:
+                raise SystemExit("Native access configuration has no valid allowed_users")
+            na_loaded = True
 
     proxy_token: str | None = None
     explicit_token_path = Path(proxy_token_file) if proxy_token_file is not None else None
     candidate_token_path = explicit_token_path
-    if candidate_token_path is None and native_access_file is not None:
+    if candidate_token_path is None and native_access_file is not None and na_loaded:
         candidate_token_path = Path(native_access_file).parent / "gateway-proxy-token"
 
     if candidate_token_path is not None:
@@ -378,6 +439,33 @@ class DataPoolSandbox:
             return False
 
     def _mkdir_segments_below_pool(self, resolved_target: Path) -> None:
+        try:
+            mount_lst = os.lstat(self._raw_pool_mount)
+            resolved_mount_lst = os.lstat(self.pool_mount)
+        except OSError as exc:
+            raise SecurityBoundaryError(
+                "DATA_POOL_NOT_READY",
+                "外挂存储数据池挂载点状态异常",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            ) from exc
+        if (
+            stat.S_ISLNK(mount_lst.st_mode)
+            or not stat.S_ISDIR(mount_lst.st_mode)
+            or stat.S_ISLNK(resolved_mount_lst.st_mode)
+            or not stat.S_ISDIR(resolved_mount_lst.st_mode)
+        ):
+            raise SecurityBoundaryError(
+                "SYMLINK_ESCAPE_DENIED",
+                "数据池挂载点不允许为符号链接或非常规目录",
+            )
+        self._verify_no_symlink_escape(resolved_target)
+        try:
+            resolved_target.relative_to(self.data_root)
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "OUTSIDE_DATA_POOL",
+                f"业务目录必须位于机主常规数据目录 {self.default_logical_root} 内",
+            ) from exc
         rel_parts = resolved_target.relative_to(self.pool_mount).parts
         curr = self.pool_mount
         for seg in rel_parts:
@@ -414,6 +502,15 @@ class DataPoolSandbox:
                     "SYMLINK_ESCAPE_DENIED",
                     "数据池子目录包含符号链接或非常规目录节点",
                 )
+        try:
+            final_data_root = self.data_root.resolve(strict=True)
+            final_target = resolved_target.resolve(strict=True)
+            final_target.relative_to(final_data_root)
+        except (OSError, ValueError) as exc:
+            raise SecurityBoundaryError(
+                "SYMLINK_ESCAPE_DENIED",
+                "检测到数据池目标目录越界逃逸出机主数据目录",
+            ) from exc
 
     def ensure_host_dir(self, raw_path: str) -> tuple[str, Path]:
         self.normalize_logical_and_host_path(raw_path)
@@ -1482,7 +1579,8 @@ def is_authorized_admin_dn(
     uid_num = user_id.lstrip("u")
     if not uid_num:
         return False
-    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+    norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
+    if admin_users is not None and not account_in_admin_users(norm_user, admin_users):
         return False
     for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
         if ou.lower() in NON_ADMIN_ROLES:
@@ -1491,18 +1589,18 @@ def is_authorized_admin_dn(
     if not cns:
         return False
     valid_exact = {
-        user_id,
+        norm_user,
         uid_num,
         f"nas.{uid_num}",
-        f"nas.{user_id}",
+        f"nas.{norm_user}",
         f"admin.{uid_num}",
-        f"admin.{user_id}",
+        f"admin.{norm_user}",
     }
     valid_prefixes = (
         f"nas.{uid_num}.",
-        f"nas.{user_id}.",
+        f"nas.{norm_user}.",
         f"admin.{uid_num}.",
-        f"admin.{user_id}.",
+        f"admin.{norm_user}.",
     )
     return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
 
@@ -1545,11 +1643,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         raw_uid = (user_id or "u10001").strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id.lstrip("u")
-        self.admin_users = (
-            {str(u) for u in admin_users}
-            if admin_users is not None
-            else {self.user_id, self.uid_num}
-        )
+        self.admin_users = normalize_admin_users(admin_users, self.user_id)
         self.dev = dev
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
@@ -1725,12 +1819,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get(self.zt_server.session_header_name, "").strip()
         if hdr:
             return hdr
-        try:
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return None
-        morsel = cookie.get(self.zt_server.cookie_name)
-        return morsel.value if morsel else None
+        return extract_cookie_value(self.headers.get("Cookie", ""), self.zt_server.cookie_name)
 
     def _is_matching_route_user(self) -> bool:
         _, _, route_user = self.parse_route()
@@ -1739,10 +1828,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             self.zt_server.uid_num,
         }:
             return False
-        return (
-            self.zt_server.user_id in self.zt_server.admin_users
-            or self.zt_server.uid_num in self.zt_server.admin_users
-        )
+        return account_in_admin_users(self.zt_server.user_id, self.zt_server.admin_users)
 
     def _has_valid_proxy_token(self) -> bool:
         if not self.zt_server.trusted_proxy:
@@ -1797,7 +1883,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             if not self._has_valid_cgi_proxy_token():
                 return False
             account = raw_account.strip()
-            if not account or account not in self.zt_server.admin_users:
+            if not account or not account_in_admin_users(account, self.zt_server.admin_users):
                 return False
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()

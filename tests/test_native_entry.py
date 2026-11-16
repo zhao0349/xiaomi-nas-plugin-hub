@@ -876,6 +876,62 @@ class NativeEntryTest(unittest.TestCase):
             )
             self.assertEqual(json.loads(cli_ok.stdout.strip()), {'ok': True, 'restored': ['devicemanager']})
 
+    def test_native_entry_forwards_location_retry_after_malformed_cookie_uid_and_install_timeout(self):
+        access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            (state_dir / 'devicemanager.json').write_text(
+                json.dumps({
+                    'managed': True,
+                    'userId': 'u10001',
+                    'manifest': {'id': 'devicemanager', 'firstPartySocketBridge': True},
+                }),
+                encoding='utf-8',
+            )
+            resp = connection.return_value.getresponse.return_value
+            resp.status = 302
+            resp.getheaders.return_value = [
+                ('Location', '/plugin/u10001/devicemanager/?tab=1'),
+                ('Retry-After', '12'),
+            ]
+            resp.read.return_value = b''
+            st, hdrs, _ = page_request(
+                {
+                    'USER': '10001',
+                    'REQUEST_METHOD': 'GET',
+                    'HTTP_COOKIE': 'bad=1; $Port; xiaomi_devicemanager_session=child-tok-123',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                },
+                io.BytesIO(),
+                access,
+                state_dir=state_dir,
+            )
+            self.assertEqual(st, 302)
+            hdr_dict = dict(hdrs)
+            self.assertEqual(hdr_dict['Location'], '/plugin/10001/pluginhub/apps/devicemanager/?tab=1')
+            self.assertEqual(hdr_dict['Retry-After'], '12')
+            req_hdrs = connection.return_value.request.call_args.args[3]
+            self.assertEqual(req_hdrs['Cookie'], 'xiaomi_devicemanager_session=child-tok-123')
+
+            connection.reset_mock()
+            resp.status = 200
+            resp.getheaders.return_value = [('Content-Type', 'application/json')]
+            resp.read.return_value = b'{"ok":true}'
+            st_inst, _, _ = page_request(
+                {
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': '2',
+                    'CONTENT_TYPE': 'application/json',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/install',
+                },
+                io.BytesIO(b'{}'),
+                access,
+                state_dir=state_dir,
+            )
+            self.assertEqual(st_inst, 200)
+            self.assertEqual(connection.call_args.kwargs['timeout'], 85)
+
 
 if __name__ == '__main__':
     unittest.main()

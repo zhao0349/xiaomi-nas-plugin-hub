@@ -281,7 +281,11 @@ class HubInstaller:
             registry_path=self._host(f"/data/plugin/{self.user_id}.list"),
             lock_path=self._host("/run/lock/minas-plugin-restore.lock"),
         )
-        self.community_only = self._host('/data/plugin/plugin-hub/native-access.json').is_file()
+
+    @property
+    def community_only(self) -> bool:
+        native_access = self._host("/data/plugin/plugin-hub/native-access.json")
+        return not native_access.is_symlink() and native_access.is_file()
 
     def _publish_plugin(self, manifest: dict[str, Any]) -> None:
         if self.community_only:
@@ -1228,6 +1232,7 @@ class HubInstaller:
             state_file = self.state_dir / f"{manifest['id']}.json"
             hub_current = self.hub_root / "current"
             hub_restore_unit = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
+            will_update_hub_current = not _is_same_dir(hub_current / "hub", HUB_PACKAGE_DIR)
 
             tracked = {
                 "ui": ui_target,
@@ -1238,9 +1243,10 @@ class HubInstaller:
                 "nginx": nginx_target,
                 "current": current_link,
                 "state": state_file,
-                "hub_current": hub_current,
                 "hub_restore_unit": hub_restore_unit,
             }
+            if will_update_hub_current:
+                tracked["hub_current"] = hub_current
             had_existing: dict[str, bool] = {}
             for key, path in tracked.items():
                 had_existing[key] = path.exists() or path.is_symlink()

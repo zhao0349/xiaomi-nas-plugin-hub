@@ -27,13 +27,18 @@ from hub.signing import (
 
 
 def _copy_entry(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise RuntimeError(f"Refusing symlink in upstream source path: {src}")
     if not src.exists():
         raise RuntimeError(f"Required upstream source path does not exist: {src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        for entry in src.rglob("*"):
+            if entry.is_symlink():
+                raise RuntimeError(f"Refusing symlink inside upstream source directory: {entry}")
+        shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
     else:
-        shutil.copy2(src, dst)
+        shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def verify_upstream_checkout(checkout_dir: Path, expected_commit: str) -> str:
@@ -221,6 +226,19 @@ def build_catalog(
     output_dir = output_dir.resolve()
     pub_key = output_dir / "repository-public.pem"
     fingerprint = ensure_signing_key(signing_key.resolve(), pub_key, create=create_key)
+    for stale_dir in (output_dir / "bundles", output_dir / "icons"):
+        if stale_dir.is_symlink():
+            stale_dir.unlink()
+        elif stale_dir.exists():
+            shutil.rmtree(stale_dir)
+    for stale_file in (
+        output_dir / "catalog.json",
+        output_dir / "catalog.json.sig",
+        output_dir / "SHA256SUMS.txt",
+        output_dir / "verification.json",
+    ):
+        if stale_file.is_symlink() or stale_file.is_file():
+            stale_file.unlink()
     (output_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
 
     default_candidates = ALL_PLUGIN_IDS if market_dir is not None else DEFAULT_PLUGIN_IDS

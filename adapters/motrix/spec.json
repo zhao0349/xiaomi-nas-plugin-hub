@@ -4,7 +4,7 @@
   "version": "0.3.30-hub.1",
   "category": "download",
   "summary": "Motrix Server 下载管理器",
-  "upstream": "minas_plugin",
+  "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-motrix",
   "pluginId": 95,
   "port": 8080,

@@ -3236,7 +3236,7 @@ def run_download_cli(
     parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
+    parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
@@ -3245,10 +3245,12 @@ def run_download_cli(
 
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = args.native_access_file if args.native_access_file is not None else (Path(_raw_na) if _raw_na else None)
     admin_users, proxy_token = load_native_access_and_proxy_token(
-        native_access_file=args.native_access_file,
+        native_access_file=effective_na,
         proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     driver = build_default_download_driver(provider_id)
@@ -3303,7 +3305,7 @@ def run_download_cli(
                 proxy_token=None,
                 cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
-                require_account_header=bool(args.native_access_file),
+                require_account_header=bool(admin_users is not None),
                 default_dedicated_socket=default_socket,
             )
             health_srv = DownloadHTTPServer(

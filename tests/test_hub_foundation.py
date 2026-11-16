@@ -352,6 +352,104 @@ class HubFoundationTest(unittest.TestCase):
                 self.assertTrue((installer.state_dir / "demoapp.json").is_file())
                 self.assertTrue(outside_state.is_file())
 
+    def test_registry_rejects_symlinks_installer_community_only_live_and_catalog_build_verify(self) -> None:
+        from hub.registry import RegistryCoordinator, RegistryError
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            target_file = work / "outside.txt"
+            target_file.write_text("secret", encoding="utf-8")
+            lock_sym = work / "lock.sym"
+            reg_sym = work / "reg.sym"
+            reg_real = work / "reg.list"
+            lock_real = work / "real.lock"
+            try:
+                lock_sym.symlink_to(target_file)
+                reg_sym.symlink_to(target_file)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+
+            if can_symlink:
+                coord_lock_sym = RegistryCoordinator(reg_real, lock_sym)
+                with self.assertRaises(RegistryError):
+                    coord_lock_sym.load()
+                coord_reg_sym = RegistryCoordinator(reg_sym, lock_real)
+                with self.assertRaises(RegistryError):
+                    coord_reg_sym.load()
+                with self.assertRaises(RegistryError):
+                    coord_reg_sym.restore_plugin_entry("demoapp", None)
+
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager", "dockerctl"],
+            )
+            self.assertTrue((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").is_file())
+
+            # Partial rebuild into the same output_dir cleans stale bundles and icons
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            self.assertFalse((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").exists())
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # Injecting an undeclared .zip into SHA256SUMS.txt MUST be rejected by verify_release_catalog
+            rogue_zip = cat_dir / "bundles" / "rogue.bundle.zip"
+            rogue_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            from hub.signing import sha256_digest
+            sums_path = cat_dir / "SHA256SUMS.txt"
+            sums_path.write_text(
+                sums_path.read_text(encoding="utf-8") + f"{sha256_digest(rogue_zip)}  bundles/rogue.bundle.zip\n",
+                encoding="ascii",
+            )
+            with self.assertRaisesRegex(VerificationError, "Undeclared artifacts"):
+                verify_release_catalog(cat_dir, repo_root=None)
+
+            nas_root = work / "nas-root"
+            (nas_root / "data" / "plugin" / "plugin-hub").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False)
+            self.assertFalse(inst.community_only)
+            (nas_root / "data" / "plugin" / "plugin-hub" / "native-access.json").write_text(
+                json.dumps({"user_id": "u10001", "allowed_users": ["u10001"]}),
+                encoding="utf-8",
+            )
+            self.assertTrue(inst.community_only)
+
+            # Running HubInstaller from hub_current MUST NOT remove/backup hub_current even on install failure
+            import hub.installer as installer_mod
+            hub_current = nas_root / "data" / "plugin" / "plugin-hub" / "current"
+            (hub_current / "hub").mkdir(parents=True, exist_ok=True)
+            removed_paths: list[Path] = []
+            orig_remove = installer_mod._remove_path
+
+            def spy_remove(p: Path) -> None:
+                removed_paths.append(p)
+                orig_remove(p)
+
+            with (
+                patch.object(installer_mod, "HUB_PACKAGE_DIR", hub_current / "hub"),
+                patch.object(installer_mod, "_remove_path", side_effect=spy_remove),
+                patch.object(inst, "_run_cmd", side_effect=HubError("simulated nginx -t fail")),
+            ):
+                with self.assertRaises(HubError):
+                    inst.install("devicemanager")
+            self.assertNotIn(hub_current, removed_paths)
+            self.assertTrue((hub_current / "hub").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -336,10 +336,16 @@ def parse_loadavg(text: str | None) -> dict[str, float | None]:
 def parse_meminfo(text: str | None) -> dict[str, Any]:
     if not text:
         return {
+            "available": False,
             "percent": None,
             "totalBytes": None,
             "usedBytes": None,
+            "availBytes": None,
             "availableBytes": None,
+            "cachedBytes": None,
+            "swapTotalBytes": None,
+            "swapUsedBytes": None,
+            "swapPercent": None,
             "source": "unavailable",
         }
     values_kb: dict[str, int] = {}
@@ -354,10 +360,16 @@ def parse_meminfo(text: str | None) -> dict[str, Any]:
     total_kb = values_kb.get("MemTotal", 0)
     if total_kb <= 0:
         return {
+            "available": False,
             "percent": None,
             "totalBytes": None,
             "usedBytes": None,
+            "availBytes": None,
             "availableBytes": None,
+            "cachedBytes": None,
+            "swapTotalBytes": None,
+            "swapUsedBytes": None,
+            "swapPercent": None,
             "source": "unavailable",
         }
     if "MemAvailable" in values_kb:
@@ -371,11 +383,28 @@ def parse_meminfo(text: str | None) -> dict[str, Any]:
     avail_bytes = min(total_bytes, avail_kb * 1024)
     used_bytes = max(0, total_bytes - avail_bytes)
     percent = round((used_bytes / total_bytes) * 100.0, 1)
+    cached_bytes = max(0, values_kb.get("Cached", 0)) * 1024 if "Cached" in values_kb else None
+    swap_total_kb = max(0, values_kb.get("SwapTotal", 0))
+    swap_total_bytes = swap_total_kb * 1024
+    if "SwapTotal" in values_kb and swap_total_bytes > 0:
+        swap_free_kb = max(0, values_kb.get("SwapFree", 0))
+        swap_free_bytes = min(swap_total_bytes, swap_free_kb * 1024)
+        swap_used_bytes = max(0, swap_total_bytes - swap_free_bytes)
+        swap_percent: float | None = round((swap_used_bytes / swap_total_bytes) * 100.0, 1)
+    else:
+        swap_used_bytes = 0
+        swap_percent = None
     return {
+        "available": True,
         "percent": percent,
         "totalBytes": total_bytes,
         "usedBytes": used_bytes,
+        "availBytes": avail_bytes,
         "availableBytes": avail_bytes,
+        "cachedBytes": cached_bytes,
+        "swapTotalBytes": swap_total_bytes,
+        "swapUsedBytes": swap_used_bytes,
+        "swapPercent": swap_percent,
         "source": "proc_meminfo",
     }
 
@@ -1400,6 +1429,60 @@ def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
     return base_prefix, sub_path
 
 
+def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
+    if not raw_cookie or not cookie_name:
+        return None
+    try:
+        parsed = SimpleCookie(raw_cookie)
+        morsel = parsed.get(cookie_name)
+        if morsel is not None:
+            return morsel.value
+    except CookieError:
+        pass
+    for segment in raw_cookie.split(";"):
+        if "=" not in segment:
+            continue
+        k, v = segment.split("=", 1)
+        if k.strip() != cookie_name:
+            continue
+        cleaned = v.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
+        return cleaned
+    return None
+
+
+def _normalize_admin_users(admin_users: set[str] | list[str] | tuple[str, ...] | None, user_id: str) -> set[str]:
+    raw_owner = (user_id or "u10001").strip() or "u10001"
+    base_uid = raw_owner if raw_owner.startswith("u") else f"u{raw_owner}"
+    base_num = base_uid.lstrip("u")
+    if admin_users is None:
+        return {base_uid, base_num}
+    normalized: set[str] = set()
+    for raw in admin_users:
+        entry = str(raw).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if re.fullmatch(r"u?[0-9]+", entry):
+            num = entry.lstrip("u")
+            normalized.add(f"u{num}")
+            normalized.add(num)
+    return normalized
+
+
+def _account_in_admin_users(account: str | None, admin_users: set[str]) -> bool:
+    cleaned = (account or "").strip()
+    if not cleaned:
+        return False
+    if cleaned in admin_users:
+        return True
+    if re.fullmatch(r"u?[0-9]+", cleaned):
+        num = cleaned.lstrip("u")
+        return (f"u{num}" in admin_users) or (num in admin_users)
+    return False
+
+
 def is_authorized_admin_dn(
     dn: str,
     user_id: str,
@@ -1408,7 +1491,8 @@ def is_authorized_admin_dn(
     uid_num = user_id.lstrip("u")
     if not uid_num:
         return False
-    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+    norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
+    if admin_users is not None and not _account_in_admin_users(norm_user, admin_users):
         return False
     for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
         if ou.lower() in NON_ADMIN_ROLES:
@@ -1417,18 +1501,18 @@ def is_authorized_admin_dn(
     if not cns:
         return False
     valid_exact = {
-        user_id,
+        norm_user,
         uid_num,
         f"nas.{uid_num}",
-        f"nas.{user_id}",
+        f"nas.{norm_user}",
         f"admin.{uid_num}",
-        f"admin.{user_id}",
+        f"admin.{norm_user}",
     }
     valid_prefixes = (
         f"nas.{uid_num}.",
-        f"nas.{user_id}.",
+        f"nas.{norm_user}.",
         f"admin.{uid_num}.",
-        f"admin.{user_id}.",
+        f"admin.{norm_user}.",
     )
     return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
 
@@ -1463,11 +1547,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id.lstrip("u")
-        self.admin_users = (
-            {str(u) for u in admin_users}
-            if admin_users is not None
-            else {self.user_id, self.uid_num}
-        )
+        self.admin_users = _normalize_admin_users(admin_users, self.user_id)
         self.secret_key = (
             b""
             if health_only
@@ -1642,12 +1722,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get("X-DeviceManager-Session", "").strip()
         if hdr:
             return hdr
-        try:
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return None
-        morsel = cookie.get(COOKIE_NAME)
-        return morsel.value if morsel else None
+        return _extract_cookie_value(self.headers.get("Cookie", ""), COOKIE_NAME)
 
     def _is_matching_route_user(self) -> bool:
         _, _, route_user = parse_plugin_route(getattr(self, "path", "/"))
@@ -1656,10 +1731,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             self.dm_server.uid_num,
         }:
             return False
-        return (
-            self.dm_server.user_id in self.dm_server.admin_users
-            or self.dm_server.uid_num in self.dm_server.admin_users
-        )
+        return _account_in_admin_users(self.dm_server.user_id, self.dm_server.admin_users)
 
     def _has_valid_proxy_token(self) -> bool:
         if not getattr(self.dm_server, "trusted_proxy", True):
@@ -1754,7 +1826,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if not self._has_valid_cgi_proxy_token():
                 return False
             account = raw_account.strip()
-            if not account or account not in self.dm_server.admin_users:
+            if not account or not _account_in_admin_users(account, self.dm_server.admin_users):
                 return False
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
@@ -2124,30 +2196,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--dev", action="store_true")
     _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument('--native-access-file', type=Path, default=Path(_raw_native_access) if _raw_native_access else None)
+    parser.add_argument('--native-access-file', type=Path, default=None)
     _raw_proxy_token_file = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument('--proxy-token-file', type=Path, default=Path(_raw_proxy_token_file) if _raw_proxy_token_file else None)
     args = parser.parse_args(argv)
     os.umask(0o077)
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_native_access = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_native_access) if _raw_native_access else None)
+    )
+    optional_native_access = args.native_access_file is None and bool(_raw_native_access)
     admin_users = None
-    if args.native_access_file:
-        access = json.loads(_read_regular_file_bytes(Path(args.native_access_file), max_bytes=65536).decode("utf-8"))
-        access_uid_raw = str(access.get("user_id") or "").strip()
-        access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
-        allowed = access.get("allowed_users")
-        if not access_uid_raw or access_uid != owner_uid or not isinstance(allowed, list) or not allowed:
-            raise SystemExit('Native access configuration does not match the service owner')
-        admin_users = {str(u).strip() for u in allowed if str(u).strip()}
-        if not admin_users:
-            raise SystemExit('Native access configuration has no valid allowed_users')
+    na_loaded = False
+    if effective_native_access is not None:
+        na_path = Path(effective_native_access)
+        if not (optional_native_access and not na_path.exists() and not na_path.is_symlink()):
+            try:
+                access = json.loads(_read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise SystemExit(f"Invalid native access configuration {na_path}: {exc}") from exc
+            access_uid_raw = str(access.get("user_id") or "").strip()
+            access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
+            allowed = access.get("allowed_users")
+            if not access_uid_raw or access_uid != owner_uid or not isinstance(allowed, list) or not allowed:
+                raise SystemExit('Native access configuration does not match the service owner')
+            admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+            if not admin_users:
+                raise SystemExit('Native access configuration has no valid allowed_users')
+            na_loaded = True
 
     proxy_token: str | None = None
     explicit_token_path = Path(args.proxy_token_file) if args.proxy_token_file is not None else None
     candidate_token_path = explicit_token_path
-    if candidate_token_path is None and args.native_access_file is not None:
-        candidate_token_path = Path(args.native_access_file).parent / "gateway-proxy-token"
+    if candidate_token_path is None and effective_native_access is not None and na_loaded:
+        candidate_token_path = Path(effective_native_access).parent / "gateway-proxy-token"
     if candidate_token_path is not None:
         if explicit_token_path is not None or candidate_token_path.exists() or candidate_token_path.is_symlink():
             try:
@@ -2184,7 +2269,7 @@ def main(argv: list[str] | None = None) -> int:
                 cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
                 admin_users=admin_users,
-                require_account_header=bool(args.native_access_file),
+                require_account_header=bool(admin_users is not None),
             )
             health_srv = DeviceManagerHTTPServer(
                 (args.host, args.port),

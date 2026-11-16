@@ -4,7 +4,7 @@
   "version": "1.0.0-hub.1",
   "category": "container",
   "summary": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
-  "upstream": "minas_plugin",
+  "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-dockerctl",
   "pluginId": 97,
   "port": 9302,

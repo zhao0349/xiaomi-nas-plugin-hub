@@ -45,7 +45,18 @@ FORBIDDEN_NAMES = {
     "operator-token",
     "ws-ticket",
 }
-EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "artifacts", "node_modules"}
+EXCLUDED_DIRS = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "artifacts",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".ruff_cache",
+}
 UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_browser/htdocs"
 
 
@@ -125,6 +136,9 @@ def verify_release_catalog(
         validate_rel_posix_path(rel_name)
         recorded_sums[rel_name] = digest
 
+    for p in catalog_dir.rglob("*"):
+        if p.is_symlink():
+            raise VerificationError(f"Symlink is not allowed in catalog directory: {p.relative_to(catalog_dir).as_posix()}")
     actual_files = {
         p.relative_to(catalog_dir).as_posix()
         for p in catalog_dir.rglob("*")
@@ -149,6 +163,20 @@ def verify_release_catalog(
 
     catalog = load_verified_catalog(catalog_dir, pub_key)
     packages = catalog["packages"]
+    declared_artifacts = {
+        "catalog.json",
+        "catalog.json.sig",
+        "repository-public.pem",
+        "repository-public.sha256",
+    }
+    for pkg in packages:
+        declared_artifacts.add(pkg["bundle"])
+        declared_artifacts.add(pkg["signature"])
+        if pkg.get("icon"):
+            declared_artifacts.add(pkg["icon"])
+    undeclared_files = sorted(actual_files - declared_artifacts)
+    if undeclared_files:
+        raise VerificationError(f"Undeclared artifacts in catalog directory: {undeclared_files}")
     for pkg in packages:
         pkg_id = pkg["id"]
         if pkg.get("category") not in CATEGORY_LABELS:
