@@ -4,8 +4,8 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import {
   buildPcBackupCompanionRequestHeaders,
+  buildPcBackupDraftJob,
   DEFAULT_NAS_DIRECTORIES,
-  formatWorkbenchMutationFeedback,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
@@ -218,38 +218,20 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   };
 
   const handleCreateJob = () => {
-    const trimmedSource = localPcPath.trim();
-    const trimmedTarget = nasTargetPath.trim();
-    if (!trimmedSource || !trimmedTarget) {
-      return;
-    }
-    const feedback = formatWorkbenchMutationFeedback(
+    const draft = buildPcBackupDraftJob({
+      sourcePath: localPcPath,
+      nasTargetPath,
+      schedule,
       executionMode,
-      '启动 PC 增量备份任务',
-      `已创建 PC 备份任务：${trimmedSource} → NAS (${trimmedTarget})`,
-    );
-    if (!feedback.allowedInFrontend) {
-      setNotice(feedback.message);
+    });
+    if (!draft.ok || !draft.job) {
+      if (draft.notice) {
+        setNotice(draft.notice);
+      }
       return;
     }
-    const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === schedule);
-    const newJob: PcBackupJobItem = {
-      id: `pc-job-${Date.now()}`,
-      pcName: 'Current-PC-Client',
-      sourcePath: trimmedSource,
-      nasTargetPath: trimmedTarget,
-      scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
-      addedFiles: 19,
-      modifiedFiles: 4,
-      unchangedFiles: 640,
-      transferredBytesText: '480 MB / 505 MB',
-      percent: 95,
-      serverConfirmedCompleted: false,
-      status: 'transferring',
-      lastSyncAt: '正在传输增量分块 (95%)…',
-    };
-    setJobs((prev) => [newJob, ...prev]);
-    setNotice(feedback.message);
+    setJobs((prev) => [draft.job!, ...prev]);
+    setNotice(draft.notice);
   };
 
   return (

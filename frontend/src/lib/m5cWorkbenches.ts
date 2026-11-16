@@ -749,7 +749,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
   status?: number | null;
   companionToken?: string | null;
 }): PcBackupFolderBridgeOutcome {
-  const cleanedPath = typeof response.path === 'string' ? response.path.trim() : '';
+  const rawPath = typeof response.path === 'string' ? response.path : '';
   const hasCompanionToken =
     typeof response.companionToken === 'string' && response.companionToken.trim().length > 0;
 
@@ -783,7 +783,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     };
   }
 
-  if (response.ok && cleanedPath.length > 0) {
+  if (response.ok && rawPath.trim().length > 0) {
     if (response.deviceScope !== 'local_pc') {
       return {
         ok: false,
@@ -795,9 +795,9 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     }
     return {
       ok: true,
-      selectedPath: cleanedPath,
+      selectedPath: rawPath,
       error: null,
-      notice: `已从这台电脑选择源目录：${cleanedPath}`,
+      notice: `已从这台电脑选择源目录：${rawPath}`,
     };
   }
 
@@ -824,6 +824,50 @@ export interface PcBackupJobItem {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   lastSyncAt: string;
+}
+
+export function buildPcBackupDraftJob(input: {
+  sourcePath: string;
+  nasTargetPath: string;
+  schedule: WebdavSchedule;
+  executionMode: WorkbenchExecutionMode;
+  nowMs?: number;
+}): {
+  ok: boolean;
+  notice: string | null;
+  job: PcBackupJobItem | null;
+} {
+  if (!input.sourcePath.trim() || !input.nasTargetPath.trim()) {
+    return { ok: false, notice: null, job: null };
+  }
+  const feedback = formatWorkbenchMutationFeedback(
+    input.executionMode,
+    '启动 PC 增量备份任务',
+    `已创建 PC 备份任务：${input.sourcePath} → NAS (${input.nasTargetPath})`,
+  );
+  if (!feedback.allowedInFrontend) {
+    return { ok: false, notice: feedback.message, job: null };
+  }
+  const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === input.schedule);
+  return {
+    ok: true,
+    notice: feedback.message,
+    job: {
+      id: `pc-job-${input.nowMs ?? Date.now()}`,
+      pcName: 'Current-PC-Client',
+      sourcePath: input.sourcePath,
+      nasTargetPath: input.nasTargetPath,
+      scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
+      addedFiles: 19,
+      modifiedFiles: 4,
+      unchangedFiles: 640,
+      transferredBytesText: '480 MB / 505 MB',
+      percent: 95,
+      serverConfirmedCompleted: false,
+      status: 'transferring',
+      lastSyncAt: '正在传输增量分块 (95%)…',
+    },
+  };
 }
 
 // ============================================================================

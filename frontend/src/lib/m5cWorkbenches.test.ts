@@ -45,6 +45,7 @@ import {
   resolveInitialWorkbenchExecutionMode,
   resolvePluginOpenRoute,
   buildPcBackupCompanionRequestHeaders,
+  buildPcBackupDraftJob,
   PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
   PC_BACKUP_COMPANION_TOKEN_HEADER,
   resolvePcBackupCompanionToken,
@@ -1008,5 +1009,92 @@ test('round3: isProtectedDockerContainer matches comma-separated aliases and res
   });
   assert.equal(emptyBaseRes.allowed, false);
   assert.equal(emptyBaseRes.nextPath, null);
+});
+
+test('PcBackup folder bridge and draft job preserve trailing/leading boundary spaces without trimming', () => {
+  const blankOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '   ',
+    deviceScope: 'local_pc',
+    bridgeSource: 'native_host',
+  });
+  assert.equal(blankOutcome.ok, false);
+  assert.equal(blankOutcome.selectedPath, '');
+
+  const noSpaceOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '/home/Archive',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  const trailingSpaceOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '/home/Archive ',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  assert.equal(noSpaceOutcome.ok, true);
+  assert.equal(noSpaceOutcome.selectedPath, '/home/Archive');
+  assert.equal(trailingSpaceOutcome.ok, true);
+  assert.equal(trailingSpaceOutcome.selectedPath, '/home/Archive ');
+  assert.equal(trailingSpaceOutcome.notice, '已从这台电脑选择源目录：/home/Archive ');
+  assert.notEqual(noSpaceOutcome.selectedPath, trailingSpaceOutcome.selectedPath);
+
+  const nasNoSpace = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: 'Archive',
+    availableDirs: ['/nas/pool0/u10001/data/Photos'],
+  });
+  const nasTrailingSpace = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: 'Archive ',
+    availableDirs: ['/nas/pool0/u10001/data/Photos'],
+  });
+  assert.equal(nasNoSpace.nextPath, '/nas/pool0/u10001/data/Photos/Archive');
+  assert.equal(nasTrailingSpace.nextPath, '/nas/pool0/u10001/data/Photos/Archive ');
+
+  const blankDraft = buildPcBackupDraftJob({
+    sourcePath: '   ',
+    nasTargetPath: '/nas/pool0/u10001/data/Photos/Archive ',
+    schedule: '6h',
+    executionMode: 'demo',
+    nowMs: 1001,
+  });
+  assert.equal(blankDraft.ok, false);
+  assert.equal(blankDraft.job, null);
+
+  const draftNoSpace = buildPcBackupDraftJob({
+    sourcePath: noSpaceOutcome.selectedPath,
+    nasTargetPath: nasNoSpace.nextPath!,
+    schedule: '6h',
+    executionMode: 'demo',
+    nowMs: 1002,
+  });
+  const draftTrailingSpace = buildPcBackupDraftJob({
+    sourcePath: trailingSpaceOutcome.selectedPath,
+    nasTargetPath: nasTrailingSpace.nextPath!,
+    schedule: '6h',
+    executionMode: 'demo',
+    nowMs: 1003,
+  });
+  assert.equal(draftNoSpace.ok, true);
+  assert.equal(draftNoSpace.job?.sourcePath, '/home/Archive');
+  assert.equal(draftNoSpace.job?.nasTargetPath, '/nas/pool0/u10001/data/Photos/Archive');
+  assert.equal(draftTrailingSpace.ok, true);
+  assert.equal(draftTrailingSpace.job?.sourcePath, '/home/Archive ');
+  assert.equal(draftTrailingSpace.job?.nasTargetPath, '/nas/pool0/u10001/data/Photos/Archive ');
+  assert.ok(
+    draftTrailingSpace.notice?.includes('/home/Archive  → NAS (/nas/pool0/u10001/data/Photos/Archive )') ||
+      draftTrailingSpace.notice?.includes('/home/Archive  →') ||
+      draftTrailingSpace.notice?.includes('/home/Archive '),
+  );
+  assert.equal(
+    draftTrailingSpace.notice,
+    '[演示模拟] 已创建 PC 备份任务：/home/Archive  → NAS (/nas/pool0/u10001/data/Photos/Archive )（仅前端交互沙箱演示，未修改真实 NAS 或云端数据）',
+  );
 });
 
