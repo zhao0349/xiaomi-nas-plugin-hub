@@ -916,6 +916,7 @@ test('normalizeDockerOverviewPayload and DockerWorkbench preserve restarting sta
   assert.equal(normalized.images.length, 1);
   assert.equal(normalized.images[0].inUse, true);
   assert.deepEqual(normalized.composeStacks, [{ name: 'media-stack', updatedAt: 1700000000 }]);
+  assert.deepEqual(normalized.unconfirmedComposeDeployments, []);
 
   const liveHtml = renderToStaticMarkup(
     React.createElement(DockerWorkbench, {
@@ -928,5 +929,38 @@ test('normalizeDockerOverviewPayload and DockerWorkbench preserve restarting sta
   assert.ok(liveHtml.includes('已同步真实镜像快照 · 1 个使用中'));
   assert.ok(liveHtml.includes('1 栈'));
   assert.ok(liveHtml.includes('已部署栈：media-stack'));
+  assert.ok(!liveHtml.includes('data-testid="docker-unconfirmed-compose-banner"'));
+
+  const pendingNormalized = normalizeDockerOverviewPayload({
+    containers: [],
+    images: [],
+    composeStacks: [
+      { name: 'media-stack', updatedAt: 1700000100, pendingUpdate: true },
+    ],
+    unconfirmedComposeDeployments: [
+      { name: 'fresh-stack', kind: 'create', updatedAt: 1700000200 },
+      { name: 'media-stack', kind: 'update', updatedAt: 1700000300 },
+    ],
+  });
+  assert.ok(pendingNormalized !== null);
+  assert.deepEqual(pendingNormalized.composeStacks, [
+    { name: 'media-stack', updatedAt: 1700000100, pendingUpdate: true },
+  ]);
+  assert.deepEqual(pendingNormalized.unconfirmedComposeDeployments, [
+    { name: 'fresh-stack', kind: 'create', updatedAt: 1700000200 },
+    { name: 'media-stack', kind: 'update', updatedAt: 1700000300 },
+  ]);
+
+  const pendingHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: pendingNormalized,
+    }),
+  );
+  assert.ok(pendingHtml.includes('1 栈 · 2 待确认'));
+  assert.ok(pendingHtml.includes('media-stack（有待确认更新）'));
+  assert.ok(pendingHtml.includes('data-testid="docker-unconfirmed-compose-banner"'));
+  assert.ok(pendingHtml.includes('fresh-stack（新建待确认）'));
+  assert.ok(pendingHtml.includes('media-stack（更新待确认）'));
 });
 

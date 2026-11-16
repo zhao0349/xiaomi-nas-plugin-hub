@@ -15,6 +15,7 @@ import {
   resolveDockerContainersEmptyState,
   sortDockerImages,
   type DockerComposeStackItem,
+  type DockerUnconfirmedComposeDeploymentItem,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
 
@@ -22,6 +23,7 @@ export interface DockerLiveSnapshotSeed {
   containers: DockerContainerItem[];
   images?: DockerImageItem[];
   composeStacks?: DockerComposeStackItem[];
+  unconfirmedComposeDeployments?: DockerUnconfirmedComposeDeploymentItem[];
 }
 
 export interface DockerWorkbenchProps {
@@ -156,6 +158,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     return initialLiveSnapshot?.composeStacks ?? [];
   });
+  const [unconfirmedComposeDeployments, setUnconfirmedComposeDeployments] = useState<
+    DockerUnconfirmedComposeDeploymentItem[]
+  >(() =>
+    executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
+  );
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(() =>
     executionMode === 'live' && initialLiveSnapshot !== null,
   );
@@ -215,6 +222,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           ]
         : (initialLiveSnapshot?.composeStacks ?? []),
     );
+    setUnconfirmedComposeDeployments(
+      executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
+    );
     setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
     setSelectedIds([]);
     setStatusNotice(null);
@@ -243,6 +253,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           setContainers(normalized.containers);
           setImages(normalized.images);
           setComposeStacks(normalized.composeStacks);
+          setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
         }
       })
       .catch(() => {
@@ -411,20 +422,46 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             {executionMode === 'demo'
               ? '2 栈 · 3 网络'
               : liveSnapshotLoaded
-                ? `${composeStacks.length} 栈`
+                ? `${composeStacks.length} 栈${unconfirmedComposeDeployments.length > 0 ? ` · ${unconfirmedComposeDeployments.length} 待确认` : ''}`
                 : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
             {executionMode === 'demo'
               ? '演示沙箱拓扑状态'
               : liveSnapshotLoaded
-                ? (composeStacks.length > 0
-                    ? `已部署栈：${composeStacks.map((s) => s.name).join('、')}`
-                    : '当前尚未通过本面板部署 Compose 栈')
+                ? (() => {
+                    const stackSummary =
+                      composeStacks.length > 0
+                        ? `已部署栈：${composeStacks
+                            .map((s) => `${s.name}${s.pendingUpdate ? '（有待确认更新）' : ''}`)
+                            .join('、')}`
+                        : '当前尚未通过本面板部署 Compose 栈';
+                    if (unconfirmedComposeDeployments.length === 0) {
+                      return stackSummary;
+                    }
+                    const unconfirmedText = unconfirmedComposeDeployments
+                      .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+                      .join('、');
+                    return `${stackSummary} · 待核对部署：${unconfirmedText}`;
+                  })()
                 : '尚未连接 Docker 守护进程接口'}
           </div>
         </article>
       </section>
+
+      {executionMode === 'live' && unconfirmedComposeDeployments.length > 0 ? (
+        <div
+          className="hg-modal-info-box"
+          role="status"
+          data-testid="docker-unconfirmed-compose-banner"
+        >
+          检测到未确认提交的 Compose 编排记录：
+          {unconfirmedComposeDeployments
+            .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+            .join('、')}
+          。请在「Compose 编排」中核对并重新验证提交。
+        </div>
+      ) : null}
 
       {statusNotice ? (
         <div className="hg-modal-info-box" role="status" data-testid="docker-status-notice">
@@ -706,6 +743,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <span>验证并部署 Compose</span>
               </button>
             </div>
+            {executionMode === 'live' &&
+            (composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0) ? (
+              <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
+                待核对 Compose 候选更新/未提交部署：
+                {unconfirmedComposeDeployments.length > 0
+                  ? unconfirmedComposeDeployments
+                      .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+                      .join('、')
+                  : composeStacks
+                      .filter((s) => s.pendingUpdate)
+                      .map((s) => `${s.name}（更新待确认）`)
+                      .join('、')}
+              </div>
+            ) : null}
             <textarea
               className="hg-recessed-code"
               value={composeYaml}

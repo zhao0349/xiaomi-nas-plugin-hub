@@ -515,12 +515,20 @@ export interface DockerImageItem {
 export interface DockerComposeStackItem {
   name: string;
   updatedAt: number;
+  pendingUpdate?: boolean;
+}
+
+export interface DockerUnconfirmedComposeDeploymentItem {
+  name: string;
+  kind: 'create' | 'update';
+  updatedAt: number;
 }
 
 export interface DockerOverviewSnapshot {
   containers: DockerContainerItem[];
   images: DockerImageItem[];
   composeStacks: DockerComposeStackItem[];
+  unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[];
 }
 
 export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSnapshot | null {
@@ -577,13 +585,31 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
   const composeStacks: DockerComposeStackItem[] = Array.isArray(obj.composeStacks)
     ? obj.composeStacks
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((raw) => ({
-          name: String(raw.name ?? ''),
-          updatedAt: Number(raw.updatedAt ?? 0),
-        }))
+        .map((raw) => {
+          const entry: DockerComposeStackItem = {
+            name: String(raw.name ?? ''),
+            updatedAt: Number(raw.updatedAt ?? 0),
+          };
+          if (raw.pendingUpdate === true) {
+            entry.pendingUpdate = true;
+          }
+          return entry;
+        })
         .filter((s) => Boolean(s.name))
     : [];
-  return { containers, images, composeStacks };
+  const unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[] = Array.isArray(
+    obj.unconfirmedComposeDeployments,
+  )
+    ? obj.unconfirmedComposeDeployments
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((raw) => ({
+          name: String(raw.name ?? ''),
+          kind: raw.kind === 'update' ? ('update' as const) : ('create' as const),
+          updatedAt: Number(raw.updatedAt ?? 0),
+        }))
+        .filter((u) => Boolean(u.name))
+    : [];
+  return { containers, images, composeStacks, unconfirmedComposeDeployments };
 }
 
 export function isProtectedDockerContainer(containerName: string): boolean {
