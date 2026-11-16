@@ -6944,6 +6944,212 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend2.close()
 
+    def test_create_task_serialized_under_lifecycle_lock_survives_logout_timeout_and_rejects_after_logout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            state_dir = root / "cs-create-vs-logout"
+
+            entered_io = threading.Event()
+            release_io = threading.Event()
+
+            def holding_sync(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+                guard = kwargs["io_guard"]
+                part_path = kwargs["partial_file_factory"]("hold.bin")
+                with guard.open_part_writer(
+                    part_path,
+                    kwargs["host_nas_dir"] / "hold.bin",
+                    save_root=kwargs["host_nas_dir"],
+                    rel_posix="hold.bin",
+                ) as pfh:
+                    if pfh is not None:
+                        pfh.write(b"abc")
+                        pfh.flush()
+                        entered_io.set()
+                        release_io.wait(timeout=3.0)
+                return {"aborted": True, "offsetBytes": 0}
+
+            gw = StubCloudGateway()
+            gw.execute_resumable_sync = holding_sync  # type: ignore[method-assign]
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+                worker_quiesce_timeout_sec=0.35,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-concurrent-acct",
+                    "accountName": "并发建任务账号",
+                    "accessToken": "tok-conc-1",
+                }
+                backend.poll_qr_session()
+                inflight_task = backend.create_task(
+                    name="在途阻塞任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Docs/Hold",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=inflight_task["id"], action="run_now")
+                self.assertTrue(entered_io.wait(timeout=3.0))
+
+                # Hook `_wait_for_account_io_quiescence_locked` to signal once logout is inside its quiescence wait
+                quiesce_entered = threading.Event()
+                orig_wait = backend._wait_for_account_io_quiescence_locked
+
+                def signaling_wait(acct_id: str) -> bool:
+                    quiesce_entered.set()
+                    return orig_wait(acct_id)
+
+                backend._wait_for_account_io_quiescence_locked = signaling_wait  # type: ignore[method-assign]
+
+                logout_err: list[Exception] = []
+                created_box: list[dict[str, Any]] = []
+                create_err: list[Exception] = []
+
+                def do_logout() -> None:
+                    try:
+                        backend.logout_active_account(wipe_local_data=False)
+                    except Exception as exc:
+                        logout_err.append(exc)
+
+                def do_create() -> None:
+                    try:
+                        created_box.append(
+                            backend.create_task(
+                                name="并发新建任务",
+                                direction="download",
+                                nas_path="/nas/pool0/u10001/data/SyncDocs",
+                                cloud_path="/Docs/Concurrent",
+                                schedule="manual",
+                            )
+                        )
+                    except Exception as exc:
+                        create_err.append(exc)
+
+                t_logout = threading.Thread(target=do_logout)
+                t_logout.start()
+                self.assertTrue(quiesce_entered.wait(timeout=2.0))
+
+                t_create = threading.Thread(target=do_create)
+                t_create.start()
+                t_logout.join(timeout=4.0)
+                t_create.join(timeout=4.0)
+
+                self.assertEqual(len(logout_err), 1)
+                self.assertIsInstance(logout_err[0], SecurityBoundaryError)
+                self.assertEqual(logout_err[0].code, "pause_failed")  # type: ignore[attr-defined]
+                self.assertEqual(create_err, [])
+                self.assertEqual(len(created_box), 1)
+                new_id = created_box[0]["id"]
+
+                # Created task MUST remain present in memory, survive another save, AND survive restart!
+                self.assertIn(new_id, {t["id"] for t in backend.get_status()["tasks"]})
+                backend.check_connection_health()
+                self.assertIn(new_id, {t["id"] for t in backend.get_status()["tasks"]})
+            finally:
+                release_io.set()
+                backend.close()
+
+            backend_restarted = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                self.assertIn(new_id, {t["id"] for t in backend_restarted.get_status()["tasks"]})
+            finally:
+                backend_restarted.close()
+
+            # Case 2: If logout finishes cleanly while `create_task` waits on `_lifecycle_lock`,
+            # `create_task` MUST observe logged-out state and reject with `ACCOUNT_NOT_CONNECTED`.
+            entered_io.clear()
+            release_io.clear()
+            backend2 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-create-after-logout-ok",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+                worker_quiesce_timeout_sec=2.0,
+            )
+            try:
+                backend2.verify_and_save_app_id("115-open-884210")
+                backend2.poll_qr_session()
+                t2 = backend2.create_task(
+                    name="在途即将退出任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Docs/Hold2",
+                    schedule="manual",
+                )
+                backend2.mutate_task(task_id=t2["id"], action="run_now")
+                self.assertTrue(entered_io.wait(timeout=3.0))
+
+                q2_entered = threading.Event()
+                orig_wait2 = backend2._wait_for_account_io_quiescence_locked
+
+                def sig_wait2(acct_id: str) -> bool:
+                    q2_entered.set()
+                    return orig_wait2(acct_id)
+
+                backend2._wait_for_account_io_quiescence_locked = sig_wait2  # type: ignore[method-assign]
+                create2_ok: list[dict[str, Any]] = []
+                create2_err: list[Exception] = []
+                logout2_err: list[Exception] = []
+
+                tl2 = threading.Thread(target=lambda: _run_capture(lambda: backend2.logout_active_account(wipe_local_data=False), logout2_err))
+                tc2 = threading.Thread(
+                    target=lambda: _run_capture(
+                        lambda: create2_ok.append(
+                            backend2.create_task(
+                                name="应被拒任务",
+                                direction="download",
+                                nas_path="/nas/pool0/u10001/data/SyncDocs",
+                                cloud_path="/Docs/ShouldReject",
+                                schedule="manual",
+                            )
+                        ),
+                        create2_err,
+                    )
+                )
+                tl2.start()
+                self.assertTrue(q2_entered.wait(timeout=2.0))
+                tc2.start()
+                time.sleep(0.05)
+                release_io.set()
+                tl2.join(timeout=4.0)
+                tc2.join(timeout=4.0)
+
+                self.assertEqual(logout2_err, [])
+                self.assertEqual(create2_ok, [])
+                self.assertEqual(len(create2_err), 1)
+                self.assertIsInstance(create2_err[0], SecurityBoundaryError)
+                self.assertEqual(create2_err[0].code, "ACCOUNT_NOT_CONNECTED")  # type: ignore[attr-defined]
+            finally:
+                release_io.set()
+                backend2.close()
+
+
+def _run_capture(fn: Any, err_box: list[Exception]) -> None:
+    try:
+        fn()
+    except Exception as exc:
+        err_box.append(exc)
+
 
 if __name__ == "__main__":
     unittest.main()

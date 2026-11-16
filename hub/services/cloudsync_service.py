@@ -4061,7 +4061,7 @@ class CloudSyncBackend:
         try:
             qr_meta = self.gateway.verify_and_start_device_auth(self.provider_id, saved_app_id)
         except CloudProviderError as exc:
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if (
                     int(self._state["sessionEpoch"]) == expected_epoch
                     and str(self._state.get("savedAppId") or "").strip() == saved_app_id
@@ -4081,7 +4081,7 @@ class CloudSyncBackend:
             )
             raise SecurityBoundaryError(exc.reason, exc.message, status_code) from exc
 
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             if (
                 int(self._state["sessionEpoch"]) != expected_epoch
                 or str(self._state.get("savedAppId") or "").strip() != saved_app_id
@@ -4157,7 +4157,7 @@ class CloudSyncBackend:
         try:
             poll_res = self.gateway.poll_device_auth(self.provider_id, saved_app_id, qr_token)
         except CloudProviderError as exc:
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
                 if exc.reason == "invalid_app_id":
@@ -4175,7 +4175,7 @@ class CloudSyncBackend:
 
         status_str = str(poll_res.get("status") or "pending")
         if status_str == "expired":
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
                 if isinstance(self._state.get("pendingQr"), dict):
@@ -4190,7 +4190,7 @@ class CloudSyncBackend:
                         raise
                 return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
         if status_str != "authorized":
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
                 return {**self.get_status(), "pollStatus": "pending"}
@@ -4423,7 +4423,7 @@ class CloudSyncBackend:
                 used_access_tok = renewed_tok
                 self.gateway.probe_account_health(self.provider_id, saved_app_id, renewed_tok)
 
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if (
                     int(self._state["sessionEpoch"]) == expected_epoch
                     and self._state.get("activeAccountId") == active_id
@@ -4449,7 +4449,7 @@ class CloudSyncBackend:
                 "invalid_app_id": "app_id_invalid",
                 "auth_expired": "auth_expired",
             }.get(exc.reason, "network_unreachable")
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if (
                     int(self._state["sessionEpoch"]) == expected_epoch
                     and self._state.get("activeAccountId") == active_id
@@ -4500,7 +4500,7 @@ class CloudSyncBackend:
             norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
         norm_cloud_path = normalize_cloud_remote_path(cloud_path)
 
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                 raise SecurityBoundaryError(
@@ -4509,10 +4509,10 @@ class CloudSyncBackend:
                     int(HTTPStatus.CONFLICT),
                 )
             acct = self._state["accounts"][active_id]
-            if acct.get("cleanupPendingArtifacts"):
+            if acct.get("cleanupPendingArtifacts") or acct.get("schedulerFrozen"):
                 raise SecurityBoundaryError(
                     "CLEANUP_INCOMPLETE_LOCKED",
-                    "当前账号正在等待继续清理未完成缓存，暂不能新增任务",
+                    "当前账号正在等待继续清理未完成缓存或切换状态，暂不能新增任务",
                     int(HTTPStatus.CONFLICT),
                 )
             task_id = f"{self.provider_id}-task-{secrets.token_hex(6)}"
@@ -4561,7 +4561,7 @@ class CloudSyncBackend:
         if not safe_name:
             raise ValueError("Invalid partial artifact filename")
         name_digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                 raise SecurityBoundaryError("ACCOUNT_NOT_CONNECTED", "当前无活跃账号")
@@ -4701,59 +4701,66 @@ class CloudSyncBackend:
         """Evaluate due periodic schedules for the active connected account and dispatch transfers."""
         if self._stop_event.is_set():
             return []
-        with self._lock:
-            active_id = self._state.get("activeAccountId")
-            if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
-                return []
-            if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid"):
-                return []
-            acct = self._state["accounts"][active_id]
-            dirty_reclaim = self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready())
-            if dirty_reclaim or acct.get("tokenPersistPending"):
-                try:
-                    self._persist_locked()
-                except (OSError, SecurityBoundaryError):
-                    pass
-            if acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts") or not acct.get("accessToken"):
-                return []
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return []
+        try:
+            with self._lock:
+                active_id = self._state.get("activeAccountId")
+                if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                    return []
+                if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid"):
+                    return []
+                acct = self._state["accounts"][active_id]
+                if acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                    return []
+                dirty_reclaim = self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready())
+                if dirty_reclaim or acct.get("tokenPersistPending"):
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
+                if not acct.get("accessToken"):
+                    return []
 
-            now = int(self.wall_clock())
-            tasks_snap = copy.deepcopy(acct.get("tasks") or [])
-            ckpts_snap = copy.deepcopy(acct.get("checkpoints") or {})
-            dirty_schedule = False
-            prepared_jobs: list[tuple[int, str, str, int]] = []
-            triggered: list[str] = []
-            for task in acct.get("tasks", []):
-                sched = str(task.get("schedule") or "manual")
-                if sched not in SCHEDULE_INTERVAL_SECONDS:
-                    continue
-                st_cur = task.get("status")
-                if st_cur in ("transferring", "confirming"):
-                    continue
-                if st_cur == "paused" and not task.get("interruptedByRestart") and not task.get("retryOnSchedule"):
-                    continue
-                next_run = int(task.get("nextRunAt") or 0)
-                if next_run <= 0:
-                    task["nextRunAt"] = now + SCHEDULE_INTERVAL_SECONDS[sched]
-                    dirty_schedule = True
-                    continue
-                if now >= next_run:
-                    prepared_jobs.append(
-                        self._prepare_task_enqueue_locked(active_id, acct, task, reset_if_completed=True)
-                    )
-                    triggered.append(str(task["id"]))
+                now = int(self.wall_clock())
+                tasks_snap = copy.deepcopy(acct.get("tasks") or [])
+                ckpts_snap = copy.deepcopy(acct.get("checkpoints") or {})
+                dirty_schedule = False
+                prepared_jobs: list[tuple[int, str, str, int]] = []
+                triggered: list[str] = []
+                for task in acct.get("tasks", []):
+                    sched = str(task.get("schedule") or "manual")
+                    if sched not in SCHEDULE_INTERVAL_SECONDS:
+                        continue
+                    st_cur = task.get("status")
+                    if st_cur in ("transferring", "confirming"):
+                        continue
+                    if st_cur == "paused" and not task.get("interruptedByRestart") and not task.get("retryOnSchedule"):
+                        continue
+                    next_run = int(task.get("nextRunAt") or 0)
+                    if next_run <= 0:
+                        task["nextRunAt"] = now + SCHEDULE_INTERVAL_SECONDS[sched]
+                        dirty_schedule = True
+                        continue
+                    if now >= next_run:
+                        prepared_jobs.append(
+                            self._prepare_task_enqueue_locked(active_id, acct, task, reset_if_completed=True)
+                        )
+                        triggered.append(str(task["id"]))
 
-            if triggered or dirty_schedule:
-                try:
-                    self._persist_locked()
-                except Exception:
-                    acct["tasks"] = tasks_snap
-                    acct["checkpoints"] = ckpts_snap
-                    raise
-            if prepared_jobs:
-                self._job_queue.extend(prepared_jobs)
-                self._wake_event.set()
-            return triggered
+                if triggered or dirty_schedule:
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        acct["tasks"] = tasks_snap
+                        acct["checkpoints"] = ckpts_snap
+                        raise
+                if prepared_jobs:
+                    self._job_queue.extend(prepared_jobs)
+                    self._wake_event.set()
+                return triggered
+        finally:
+            self._lifecycle_lock.release()
 
     def _is_job_live_locked(
         self,
