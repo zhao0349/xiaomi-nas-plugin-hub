@@ -442,6 +442,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 }
 
                 # Reject /etc system partition path on task creation
+                st_http = backend.get_status()
                 bad_task_req = urllib.request.Request(
                     f"{base}/api/tasks",
                     data=json.dumps(
@@ -450,6 +451,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                             "direction": "upload",
                             "nasPath": "/etc",
                             "cloudPath": "/Leak",
+                            "expectedAccountId": st_http["activeAccount"]["accountId"],
+                            "expectedSessionEpoch": st_http["sessionEpoch"],
                         }
                     ).encode("utf-8"),
                     headers=auth_headers,
@@ -7798,13 +7801,73 @@ class CloudSyncBackendTest(unittest.TestCase):
                         "X-115Sync-Session": sess_tok,
                         "X-CSRF-Token": csrf_tok,
                     }
+                    # Missing or blank expectedAccountId / expectedSessionEpoch -> 400 with zero task or directory created
+                    for bad_label, bad_payload, expected_err_code in (
+                        (
+                            "missing-account",
+                            {
+                                "name": "HTTP-Missing-Acct",
+                                "direction": "download",
+                                "nasPath": "/nas/pool0/u10001/data/MissingAcctDir",
+                                "cloudPath": "/CloudB",
+                                "schedule": "6h",
+                                "expectedSessionEpoch": epoch_b2,
+                            },
+                            "MISSING_EXPECTED_ACCOUNT",
+                        ),
+                        (
+                            "blank-account",
+                            {
+                                "name": "HTTP-Blank-Acct",
+                                "direction": "download",
+                                "nasPath": "/nas/pool0/u10001/data/BlankAcctDir",
+                                "cloudPath": "/CloudB",
+                                "schedule": "6h",
+                                "expectedAccountId": "   ",
+                                "expectedSessionEpoch": epoch_b2,
+                            },
+                            "MISSING_EXPECTED_ACCOUNT",
+                        ),
+                        (
+                            "missing-epoch",
+                            {
+                                "name": "HTTP-Missing-Epoch",
+                                "direction": "download",
+                                "nasPath": "/nas/pool0/u10001/data/MissingEpochDir",
+                                "cloudPath": "/CloudB",
+                                "schedule": "6h",
+                                "expectedAccountId": "acct-B",
+                            },
+                            "MISSING_EXPECTED_SESSION_EPOCH",
+                        ),
+                    ):
+                        req_bad = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks",
+                            data=json.dumps(bad_payload).encode("utf-8"),
+                            headers=api_hdrs,
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError, msg=bad_label) as bad_err:
+                            urllib.request.urlopen(req_bad, timeout=5)
+                        try:
+                            self.assertEqual(bad_err.exception.code, 400)
+                            self.assertEqual(
+                                json.loads(bad_err.exception.read().decode("utf-8"))["errorCode"],
+                                expected_err_code,
+                            )
+                        finally:
+                            bad_err.exception.close()
+                    self.assertFalse((data_root / "MissingAcctDir").exists())
+                    self.assertFalse((data_root / "BlankAcctDir").exists())
+                    self.assertFalse((data_root / "MissingEpochDir").exists())
+
                     req_stale = urllib.request.Request(
                         f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks",
                         data=json.dumps(
                             {
                                 "name": "HTTP-Stale-A",
-                                "direction": "upload",
-                                "nasPath": "/nas/pool0/u10001/data/PhotosB",
+                                "direction": "download",
+                                "nasPath": "/nas/pool0/u10001/data/StaleAcctDownloadDir",
                                 "cloudPath": "/CloudB",
                                 "schedule": "6h",
                                 "expectedAccountId": "acct-A",
@@ -7822,14 +7885,15 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.assertEqual(err_doc["errorCode"], "ACCOUNT_CHANGED")
                     finally:
                         http_err.exception.close()
+                    self.assertFalse((data_root / "StaleAcctDownloadDir").exists())
 
                     req_ok = urllib.request.Request(
                         f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks",
                         data=json.dumps(
                             {
                                 "name": "HTTP-Valid-B",
-                                "direction": "upload",
-                                "nasPath": "/nas/pool0/u10001/data/PhotosB",
+                                "direction": "download",
+                                "nasPath": "/nas/pool0/u10001/data/ValidBDownloadDir",
                                 "cloudPath": "/CloudB",
                                 "schedule": "6h",
                                 "expectedAccountId": "acct-B",
@@ -7843,6 +7907,135 @@ class CloudSyncBackendTest(unittest.TestCase):
                         ok_doc = json.loads(ok_resp.read().decode("utf-8"))
                     self.assertTrue(ok_doc["ok"])
                     self.assertEqual(ok_doc["task"]["accountId"], "acct-B")
+                    self.assertTrue((data_root / "ValidBDownloadDir").is_dir())
+                    created_b_task_id = ok_doc["task"]["id"]
+
+                    # HTTP /api/tasks/action enforces expectedAccountId & expectedSessionEpoch
+                    for action_payload, exp_status, exp_code in (
+                        ({"taskId": created_b_task_id, "action": "pause"}, 400, "MISSING_EXPECTED_ACCOUNT"),
+                        (
+                            {
+                                "taskId": created_b_task_id,
+                                "action": "pause",
+                                "expectedAccountId": "acct-A",
+                                "expectedSessionEpoch": epoch_a,
+                            },
+                            409,
+                            "ACCOUNT_CHANGED",
+                        ),
+                        (
+                            {
+                                "taskId": created_b_task_id,
+                                "action": "pause",
+                                "expectedAccountId": "acct-B",
+                                "expectedSessionEpoch": epoch_b,
+                            },
+                            409,
+                            "ACCOUNT_SESSION_CHANGED",
+                        ),
+                    ):
+                        req_act_bad = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks/action",
+                            data=json.dumps(action_payload).encode("utf-8"),
+                            headers=api_hdrs,
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as act_err:
+                            urllib.request.urlopen(req_act_bad, timeout=5)
+                        try:
+                            self.assertEqual(act_err.exception.code, exp_status)
+                            self.assertEqual(
+                                json.loads(act_err.exception.read().decode("utf-8"))["errorCode"],
+                                exp_code,
+                            )
+                        finally:
+                            act_err.exception.close()
+                    b_task_before = next(t for t in backend.get_status()["tasks"] if t["id"] == created_b_task_id)
+                    self.assertEqual(b_task_before["status"], "queued")
+
+                    req_act_ok = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks/action",
+                        data=json.dumps(
+                            {
+                                "taskId": created_b_task_id,
+                                "action": "pause",
+                                "expectedAccountId": "acct-B",
+                                "expectedSessionEpoch": epoch_b2,
+                            }
+                        ).encode("utf-8"),
+                        headers=api_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_act_ok, timeout=5) as act_ok_resp:
+                        act_ok_doc = json.loads(act_ok_resp.read().decode("utf-8"))
+                    self.assertTrue(act_ok_doc["ok"])
+                    self.assertEqual(act_ok_doc["task"]["status"], "paused")
+
+                    # HTTP /api/auth/logout and /api/auth/unbind enforce expectedAccountId & expectedSessionEpoch
+                    for ep, logout_body, exp_status, exp_code in (
+                        ("/api/auth/logout", b"", 400, "MISSING_EXPECTED_ACCOUNT"),
+                        ("/api/auth/logout", json.dumps({"wipeLocalData": False}).encode("utf-8"), 400, "MISSING_EXPECTED_ACCOUNT"),
+                        (
+                            "/api/auth/logout",
+                            json.dumps(
+                                {
+                                    "wipeLocalData": True,
+                                    "expectedAccountId": "acct-A",
+                                    "expectedSessionEpoch": epoch_a,
+                                }
+                            ).encode("utf-8"),
+                            409,
+                            "ACCOUNT_CHANGED",
+                        ),
+                        (
+                            "/api/auth/unbind",
+                            json.dumps(
+                                {
+                                    "wipeLocalData": False,
+                                    "expectedAccountId": "acct-B",
+                                    "expectedSessionEpoch": epoch_b,
+                                }
+                            ).encode("utf-8"),
+                            409,
+                            "ACCOUNT_SESSION_CHANGED",
+                        ),
+                    ):
+                        req_lo_bad = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/115sync{ep}",
+                            data=logout_body,
+                            headers=api_hdrs,
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as lo_err:
+                            urllib.request.urlopen(req_lo_bad, timeout=5)
+                        try:
+                            self.assertEqual(lo_err.exception.code, exp_status)
+                            self.assertEqual(
+                                json.loads(lo_err.exception.read().decode("utf-8"))["errorCode"],
+                                exp_code,
+                            )
+                        finally:
+                            lo_err.exception.close()
+                    st_still_b = backend.get_status()
+                    self.assertEqual(st_still_b["activeAccount"]["accountId"], "acct-B")
+                    self.assertEqual(len(st_still_b["tasks"]), 2)
+
+                    req_lo_ok = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/auth/logout",
+                        data=json.dumps(
+                            {
+                                "wipeLocalData": False,
+                                "expectedAccountId": "acct-B",
+                                "expectedSessionEpoch": epoch_b2,
+                            }
+                        ).encode("utf-8"),
+                        headers=api_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_lo_ok, timeout=5) as lo_ok_resp:
+                        lo_ok_doc = json.loads(lo_ok_resp.read().decode("utf-8"))
+                    self.assertTrue(lo_ok_doc["ok"])
+                    self.assertIsNone(lo_ok_doc["activeAccount"])
                 finally:
                     srv.shutdown()
                     srv.server_close()

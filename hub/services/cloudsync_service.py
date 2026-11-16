@@ -4481,6 +4481,79 @@ class CloudSyncBackend:
                             self._state["exceptionType"] = prev_exc
                 return self.get_status()
 
+    @staticmethod
+    def _validate_expected_identity_args(
+        expected_account_id: str | None,
+        expected_session_epoch: int | None,
+        *,
+        require: bool = False,
+    ) -> tuple[str | None, int | None]:
+        cleaned_acct: str | None = None
+        if expected_account_id is None:
+            if require:
+                raise SecurityBoundaryError(
+                    "MISSING_EXPECTED_ACCOUNT",
+                    "请求必须携带目标云盘账号标识 expectedAccountId",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+        else:
+            if not isinstance(expected_account_id, str):
+                raise SecurityBoundaryError(
+                    "INVALID_FIELD_TYPE",
+                    "字段 expectedAccountId 必须为字符串",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            cleaned_acct = expected_account_id.strip()
+            if not cleaned_acct:
+                raise SecurityBoundaryError(
+                    "MISSING_EXPECTED_ACCOUNT",
+                    "字段 expectedAccountId 不能为空",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+        if expected_session_epoch is None:
+            if require:
+                raise SecurityBoundaryError(
+                    "MISSING_EXPECTED_SESSION_EPOCH",
+                    "请求必须携带目标账号会话序号 expectedSessionEpoch",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+        elif type(expected_session_epoch) is not int or expected_session_epoch < 1:
+            raise SecurityBoundaryError(
+                "INVALID_FIELD_TYPE",
+                "字段 expectedSessionEpoch 必须为正整数",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        return cleaned_acct, expected_session_epoch
+
+    def _assert_expected_identity_locked(
+        self,
+        *,
+        active_id: str,
+        expected_account_id: str | None,
+        expected_session_epoch: int | None,
+        require: bool,
+        action_hint: str,
+    ) -> None:
+        if require and (not expected_account_id or expected_session_epoch is None):
+            raise SecurityBoundaryError(
+                "MISSING_EXPECTED_ACCOUNT" if not expected_account_id else "MISSING_EXPECTED_SESSION_EPOCH",
+                "请求缺少有效的目标账号或会话身份标识",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if expected_account_id is not None and expected_account_id != active_id:
+            raise SecurityBoundaryError(
+                "ACCOUNT_CHANGED",
+                f"当前云盘账号已切换，请刷新页面核对后再{action_hint}",
+                int(HTTPStatus.CONFLICT),
+            )
+        current_epoch = int(self._state.get("sessionEpoch") or 1)
+        if expected_session_epoch is not None and expected_session_epoch != current_epoch:
+            raise SecurityBoundaryError(
+                "ACCOUNT_SESSION_CHANGED",
+                f"当前云盘账号会话已更新，请刷新页面核对后再{action_hint}",
+                int(HTTPStatus.CONFLICT),
+            )
+
     def create_task(
         self,
         *,
@@ -4491,21 +4564,13 @@ class CloudSyncBackend:
         schedule: str = "6h",
         expected_account_id: str | None = None,
         expected_session_epoch: int | None = None,
+        require_expected_identity: bool = False,
     ) -> dict[str, Any]:
-        if expected_account_id is not None and not isinstance(expected_account_id, str):
-            raise SecurityBoundaryError(
-                "INVALID_FIELD_TYPE",
-                "字段 expectedAccountId 必须为字符串",
-                int(HTTPStatus.BAD_REQUEST),
-            )
-        if expected_session_epoch is not None and (
-            type(expected_session_epoch) is not int or expected_session_epoch < 1
-        ):
-            raise SecurityBoundaryError(
-                "INVALID_FIELD_TYPE",
-                "字段 expectedSessionEpoch 必须为正整数",
-                int(HTTPStatus.BAD_REQUEST),
-            )
+        cleaned_expected_acct, checked_expected_epoch = self._validate_expected_identity_args(
+            expected_account_id,
+            expected_session_epoch,
+            require=require_expected_identity,
+        )
         if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
             raise SecurityBoundaryError(
                 "INVALID_TASK_NAME",
@@ -4543,19 +4608,13 @@ class CloudSyncBackend:
                     "请先扫码连接云盘账号后再创建任务",
                     int(HTTPStatus.CONFLICT),
                 )
-            if expected_account_id is not None and expected_account_id != active_id:
-                raise SecurityBoundaryError(
-                    "ACCOUNT_CHANGED",
-                    "当前云盘账号已切换，请刷新页面核对目标账号与路径后再创建任务",
-                    int(HTTPStatus.CONFLICT),
-                )
-            current_epoch = int(self._state.get("sessionEpoch") or 1)
-            if expected_session_epoch is not None and expected_session_epoch != current_epoch:
-                raise SecurityBoundaryError(
-                    "ACCOUNT_SESSION_CHANGED",
-                    "当前云盘账号会话已更新，请刷新页面核对后再创建任务",
-                    int(HTTPStatus.CONFLICT),
-                )
+            self._assert_expected_identity_locked(
+                active_id=active_id,
+                expected_account_id=cleaned_expected_acct,
+                expected_session_epoch=checked_expected_epoch,
+                require=require_expected_identity,
+                action_hint="创建任务",
+            )
             acct = self._state["accounts"][active_id]
             if acct.get("cleanupPendingArtifacts") or acct.get("schedulerFrozen"):
                 raise SecurityBoundaryError(
@@ -5611,13 +5670,26 @@ class CloudSyncBackend:
             except Exception:
                 pass
 
-    def mutate_task(self, *, task_id: str, action: str) -> dict[str, Any]:
+    def mutate_task(
+        self,
+        *,
+        task_id: str,
+        action: str,
+        expected_account_id: str | None = None,
+        expected_session_epoch: int | None = None,
+        require_expected_identity: bool = False,
+    ) -> dict[str, Any]:
         if action not in ("pause", "resume", "run_now", "delete"):
             raise SecurityBoundaryError(
                 "INVALID_TASK_ACTION",
                 "不支持的任务操作意图",
                 int(HTTPStatus.BAD_REQUEST),
             )
+        cleaned_expected_acct, checked_expected_epoch = self._validate_expected_identity_args(
+            expected_account_id,
+            expected_session_epoch,
+            require=require_expected_identity,
+        )
         with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
@@ -5626,6 +5698,13 @@ class CloudSyncBackend:
                     "当前无已连接账号",
                     int(HTTPStatus.CONFLICT),
                 )
+            self._assert_expected_identity_locked(
+                active_id=active_id,
+                expected_account_id=cleaned_expected_acct,
+                expected_session_epoch=checked_expected_epoch,
+                require=require_expected_identity,
+                action_hint="操作任务",
+            )
             acct = self._state["accounts"][active_id]
             tasks: list[dict[str, Any]] = acct.get("tasks", [])
             task = next((t for t in tasks if t["id"] == task_id and t["accountId"] == active_id), None)
@@ -5771,7 +5850,14 @@ class CloudSyncBackend:
                 self._wake_event.set()
             return {"ok": True, "task": self._public_task_view(task)}
 
-    def logout_active_account(self, *, wipe_local_data: bool = False) -> dict[str, Any]:
+    def logout_active_account(
+        self,
+        *,
+        wipe_local_data: bool = False,
+        expected_account_id: str | None = None,
+        expected_session_epoch: int | None = None,
+        require_expected_identity: bool = False,
+    ) -> dict[str, Any]:
         """Execute Level-1 (pause & save checkpoints) or Level-2 (wipe account metadata & partials) logout."""
         if type(wipe_local_data) is not bool:
             raise SecurityBoundaryError(
@@ -5779,13 +5865,31 @@ class CloudSyncBackend:
                 "wipeLocalData 参数必须为严格的 JSON 布尔值 (true/false)",
                 int(HTTPStatus.BAD_REQUEST),
             )
+        cleaned_expected_acct, checked_expected_epoch = self._validate_expected_identity_args(
+            expected_account_id,
+            expected_session_epoch,
+            require=require_expected_identity,
+        )
         with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                if cleaned_expected_acct is not None or checked_expected_epoch is not None:
+                    raise SecurityBoundaryError(
+                        "ACCOUNT_NOT_CONNECTED",
+                        "当前无已连接账号或账号已退出，请刷新页面核对",
+                        int(HTTPStatus.CONFLICT),
+                    )
                 return {
                     **self.get_status(),
                     "alreadyLoggedOut": True,
                 }
+            self._assert_expected_identity_locked(
+                active_id=active_id,
+                expected_account_id=cleaned_expected_acct,
+                expected_session_epoch=checked_expected_epoch,
+                require=require_expected_identity,
+                action_hint="执行退出或清理",
+            )
 
             acct = self._state["accounts"][active_id]
             if not wipe_local_data:
@@ -6000,6 +6104,43 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为字符串", int(HTTPStatus.BAD_REQUEST))
         return val
 
+    @staticmethod
+    def _req_expected_identity(body: dict[str, Any]) -> tuple[str, int]:
+        if "expectedAccountId" not in body or body["expectedAccountId"] is None:
+            raise SecurityBoundaryError(
+                "MISSING_EXPECTED_ACCOUNT",
+                "请求必须携带目标云盘账号标识 expectedAccountId",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        raw_acct = body["expectedAccountId"]
+        if not isinstance(raw_acct, str):
+            raise SecurityBoundaryError(
+                "INVALID_FIELD_TYPE",
+                "字段 expectedAccountId 必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned_acct = raw_acct.strip()
+        if not cleaned_acct:
+            raise SecurityBoundaryError(
+                "MISSING_EXPECTED_ACCOUNT",
+                "字段 expectedAccountId 不能为空",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if "expectedSessionEpoch" not in body or body["expectedSessionEpoch"] is None:
+            raise SecurityBoundaryError(
+                "MISSING_EXPECTED_SESSION_EPOCH",
+                "请求必须携带目标账号会话序号 expectedSessionEpoch",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        raw_epoch = body["expectedSessionEpoch"]
+        if type(raw_epoch) is not int or raw_epoch < 1:
+            raise SecurityBoundaryError(
+                "INVALID_FIELD_TYPE",
+                "字段 expectedSessionEpoch 必须为正整数",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        return cleaned_acct, raw_epoch
+
     def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
         if sub_path == "/api/status":
             if not self._require_auth(mutate=False):
@@ -6091,29 +6232,42 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                     "请求长度头无效",
                     int(HTTPStatus.BAD_REQUEST),
                 )
-            if content_len > 0:
-                body = self._read_json_object(allowed_keys={"wipeLocalData", "actionType"})
-                if "wipeLocalData" in body:
-                    raw_wipe = body["wipeLocalData"]
-                    if type(raw_wipe) is not bool:
-                        raise SecurityBoundaryError(
-                            "INVALID_BOOLEAN",
-                            "wipeLocalData 参数必须为严格的 JSON 布尔值 (true/false)",
-                            int(HTTPStatus.BAD_REQUEST),
-                        )
-                    body_preview_wipe = raw_wipe
-                if "actionType" in body:
-                    raw_action = body["actionType"]
-                    if not isinstance(raw_action, str) or raw_action not in ("", "logout", "continue_cleanup"):
-                        raise SecurityBoundaryError(
-                            "INVALID_ACTION_TYPE",
-                            "actionType 参数无效",
-                            int(HTTPStatus.BAD_REQUEST),
-                        )
-                    if raw_action == "continue_cleanup":
-                        body_preview_wipe = True
+            if content_len == 0:
+                raise SecurityBoundaryError(
+                    "MISSING_EXPECTED_ACCOUNT",
+                    "请求必须携带目标云盘账号标识 expectedAccountId",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            body = self._read_json_object(
+                allowed_keys={"wipeLocalData", "actionType", "expectedAccountId", "expectedSessionEpoch"}
+            )
+            if "wipeLocalData" in body:
+                raw_wipe = body["wipeLocalData"]
+                if type(raw_wipe) is not bool:
+                    raise SecurityBoundaryError(
+                        "INVALID_BOOLEAN",
+                        "wipeLocalData 参数必须为严格的 JSON 布尔值 (true/false)",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                body_preview_wipe = raw_wipe
+            if "actionType" in body:
+                raw_action = body["actionType"]
+                if not isinstance(raw_action, str) or raw_action not in ("", "logout", "continue_cleanup"):
+                    raise SecurityBoundaryError(
+                        "INVALID_ACTION_TYPE",
+                        "actionType 参数无效",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if raw_action == "continue_cleanup":
+                    body_preview_wipe = True
+            expected_acct, expected_epoch = self._req_expected_identity(body)
             try:
-                res = self.cs_server.backend.logout_active_account(wipe_local_data=body_preview_wipe)
+                res = self.cs_server.backend.logout_active_account(
+                    wipe_local_data=body_preview_wipe,
+                    expected_account_id=expected_acct,
+                    expected_session_epoch=expected_epoch,
+                    require_expected_identity=True,
+                )
             except SecurityBoundaryError as exc:
                 self._send_json(
                     exc.status,
@@ -6156,30 +6310,16 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                     "expectedSessionEpoch",
                 }
             )
-            raw_expected_acct = body.get("expectedAccountId")
-            if raw_expected_acct is not None and not isinstance(raw_expected_acct, str):
-                raise SecurityBoundaryError(
-                    "INVALID_FIELD_TYPE",
-                    "字段 expectedAccountId 必须为字符串",
-                    int(HTTPStatus.BAD_REQUEST),
-                )
-            raw_expected_epoch = body.get("expectedSessionEpoch")
-            if raw_expected_epoch is not None and (
-                type(raw_expected_epoch) is not int or raw_expected_epoch < 1
-            ):
-                raise SecurityBoundaryError(
-                    "INVALID_FIELD_TYPE",
-                    "字段 expectedSessionEpoch 必须为正整数",
-                    int(HTTPStatus.BAD_REQUEST),
-                )
+            expected_acct, expected_epoch = self._req_expected_identity(body)
             task = self.cs_server.backend.create_task(
                 name=self._opt_str(body, "name"),
                 direction=self._opt_str(body, "direction", default="upload"),
                 nas_path=self._opt_str(body, "nasPath"),
                 cloud_path=self._opt_str(body, "cloudPath"),
                 schedule=self._opt_str(body, "schedule", default="6h"),
-                expected_account_id=raw_expected_acct,
-                expected_session_epoch=raw_expected_epoch,
+                expected_account_id=expected_acct,
+                expected_session_epoch=expected_epoch,
+                require_expected_identity=True,
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})
             return
@@ -6188,10 +6328,16 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             body_peek_auth = self._require_auth(mutate=True, risk_weight=3)
             if not body_peek_auth:
                 return
-            body = self._read_json_object(allowed_keys={"taskId", "action"})
+            body = self._read_json_object(
+                allowed_keys={"taskId", "action", "expectedAccountId", "expectedSessionEpoch"}
+            )
+            expected_acct, expected_epoch = self._req_expected_identity(body)
             res = self.cs_server.backend.mutate_task(
                 task_id=self._opt_str(body, "taskId"),
                 action=self._opt_str(body, "action"),
+                expected_account_id=expected_acct,
+                expected_session_epoch=expected_epoch,
+                require_expected_identity=True,
             )
             self._send_json(HTTPStatus.OK, res)
             return
