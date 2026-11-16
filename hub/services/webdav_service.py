@@ -57,7 +57,9 @@ SCHEDULE_INTERVAL_SEC: dict[str, int] = {
     "6h": 21600,
     "24h": 86400,
 }
-SAFE_SUBFOLDER_RE = re.compile(r"^[^/\x00\\]{1,120}$")
+SAFE_SUBFOLDER_RE = re.compile(r"^[^/\x00-\x1f\x7f\\]{1,120}$")
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 MAX_WEBDAV_STATE_JSON_BYTES = 16 * 1024 * 1024
 MAX_WEBDAV_SECRETS_JSON_BYTES = 16 * 1024 * 1024
 
@@ -78,7 +80,13 @@ def _write_bounded_private_json(path: Path, payload: Any, *, max_bytes: int, lab
 
 
 def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> str:
-    trimmed = (raw_url or "").strip()
+    if not isinstance(raw_url, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw_url):
+        raise SecurityBoundaryError(
+            "INVALID_WEBDAV_URL",
+            "远程 WebDAV 地址格式非法或包含控制字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    trimmed = raw_url.strip()
     if not trimmed or len(trimmed) > 512:
         raise SecurityBoundaryError(
             "INVALID_WEBDAV_URL",
@@ -94,6 +102,12 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             "远程 WebDAV 地址或端口格式无效",
             int(HTTPStatus.BAD_REQUEST),
         ) from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise SecurityBoundaryError(
+            "INVALID_WEBDAV_URL",
+            "远程 WebDAV 端口超出合法范围",
+            int(HTTPStatus.BAD_REQUEST),
+        )
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise SecurityBoundaryError(
             "INVALID_WEBDAV_SCHEME",
@@ -112,22 +126,27 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             "SSRF_ADDRESS_DENIED",
             "禁止使用包含网卡作用域标识或空主机名的远端地址",
         )
-    if host in ("localhost", "localhost.localdomain", "ip6-localhost"):
+    if (
+        host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback")
+        or host.endswith(".localhost")
+    ):
         raise SecurityBoundaryError("SSRF_LOOPBACK_DENIED", "禁止将远程 WebDAV 地址指向宿主机回环地址")
 
-    def _unwrap_ip(
+    def _unwrap_ips(
         ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    ) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+        out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
         if isinstance(ip_obj, ipaddress.IPv6Address):
             if ip_obj.ipv4_mapped is not None:
-                return ip_obj.ipv4_mapped
+                out.append(ip_obj.ipv4_mapped)
             if ip_obj.sixtofour is not None:
-                return ip_obj.sixtofour
+                out.append(ip_obj.sixtofour)
             if ip_obj.teredo is not None:
-                return ip_obj.teredo[1]
+                out.append(ip_obj.teredo[0])
+                out.append(ip_obj.teredo[1])
             if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000:
-                return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
-        return ip_obj
+                out.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+        return out
 
     def _is_forbidden_dav_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         return bool(
@@ -135,13 +154,14 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             or ip_obj.is_unspecified
             or ip_obj.is_link_local
             or ip_obj.is_multicast
+            or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
+            or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _IPV6_COMPAT_NETWORK)
         )
 
     def _check_ip(ip_str: str) -> None:
         clean_ip = ip_str.split("%", 1)[0]
         ip_obj = ipaddress.ip_address(clean_ip)
-        inner_ip = _unwrap_ip(ip_obj)
-        if _is_forbidden_dav_ip(ip_obj) or _is_forbidden_dav_ip(inner_ip):
+        if any(_is_forbidden_dav_ip(candidate) for candidate in _unwrap_ips(ip_obj)):
             raise SecurityBoundaryError(
                 "SSRF_ADDRESS_DENIED",
                 "禁止连接回环地址、未指定地址或链路本地元数据网段",
@@ -196,7 +216,12 @@ def _webdav_origin_id(raw_url: str) -> str:
 def normalize_remote_dav_path(raw_path: str) -> str:
     if not isinstance(raw_path, str):
         raise SecurityBoundaryError("INVALID_REMOTE_PATH", "远端目录路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
-    if not raw_path or "\x00" in raw_path or "\\" in raw_path or not raw_path.startswith("/"):
+    if (
+        not raw_path
+        or "\\" in raw_path
+        or not raw_path.startswith("/")
+        or any(ord(c) < 32 or ord(c) == 127 for c in raw_path)
+    ):
         raise SecurityBoundaryError(
             "INVALID_REMOTE_PATH",
             "远端 WebDAV 目录路径必须以 / 开头且不含非法字符",
@@ -217,7 +242,11 @@ def _default_rclone_runner(
     password: str,
     timeout_sec: float = 60.0,
 ) -> tuple[int, str, str]:
-    env = dict(os.environ)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("RCLONE_CONFIG_REMOTE_")
+    }
     # Obscure password via `rclone obscure -` over stdin so raw password NEVER appears in process argv!
     obscured = ""
     if password:
@@ -225,8 +254,11 @@ def _default_rclone_runner(
             obs = subprocess.run(
                 [rclone_bin, "obscure", "-"],
                 input=password,
+                env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10.0,
                 check=False,
             )
@@ -260,6 +292,7 @@ def _default_rclone_runner(
             proc = subprocess.Popen(
                 [rclone_bin, *copy_args],
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -377,6 +410,7 @@ def _default_rclone_runner(
         res = subprocess.run(
             [rclone_bin, *args],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -745,14 +779,30 @@ class WebdavBackend:
         connection_id: str | None = None,
     ) -> dict[str, Any]:
         cleaned_name = (name or "").strip()
-        if not cleaned_name or len(cleaned_name) > 80:
+        if (
+            not cleaned_name
+            or len(cleaned_name) > 80
+            or any(ord(c) < 32 or ord(c) == 127 for c in cleaned_name)
+        ):
             raise SecurityBoundaryError(
                 "INVALID_CONNECTION_NAME",
-                "连接名称长度需在 1 到 80 个字符之间",
+                "连接名称长度需在 1 到 80 个字符之间且不得包含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if not isinstance(username, str) or any(ord(c) < 32 or ord(c) == 127 for c in username):
+            raise SecurityBoundaryError(
+                "INVALID_CREDENTIALS",
+                "远程 WebDAV 用户名不得包含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if not isinstance(password, str) or any(ord(c) < 32 or ord(c) == 127 for c in password):
+            raise SecurityBoundaryError(
+                "INVALID_CREDENTIALS",
+                "远程 WebDAV 密码不得包含控制字符",
                 int(HTTPStatus.BAD_REQUEST),
             )
         valid_url = validate_remote_webdav_url(url)
-        cleaned_user = (username or "").strip()[:128]
+        cleaned_user = username.strip()[:128]
 
         new_origin = _webdav_origin_id(valid_url)
         with self._lock:
@@ -992,7 +1042,7 @@ class WebdavBackend:
                 or not d_name.strip()
                 or "/" in d_name
                 or "\\" in d_name
-                or "\x00" in d_name
+                or any(ord(c) < 32 or ord(c) == 127 for c in d_name)
                 or d_name in (".", "..")
             ):
                 continue
@@ -1057,10 +1107,14 @@ class WebdavBackend:
         schedule: str = "6h",
     ) -> dict[str, Any]:
         cleaned_name = (name or "").strip()
-        if not cleaned_name or len(cleaned_name) > 120:
+        if (
+            not cleaned_name
+            or len(cleaned_name) > 120
+            or any(ord(c) < 32 or ord(c) == 127 for c in cleaned_name)
+        ):
             raise SecurityBoundaryError(
                 "INVALID_TASK_NAME",
-                "任务名称长度需在 1 到 120 个字符之间",
+                "任务名称长度需在 1 到 120 个字符之间且不得包含控制字符",
                 int(HTTPStatus.BAD_REQUEST),
             )
         if direction not in ("upload", "download"):
@@ -1429,9 +1483,13 @@ class WebdavBackend:
                     except Exception:
                         task_ref.clear()
                         task_ref.update(prev_task_snap)
+                        if interval:
+                            task_ref["nextRunAt"] = now + interval
+                        task_ref["lastRunAt"] = now
                         task_ref.pop("activeRunTarget", None)
                         task_ref["status"] = "failed"
                         task_ref["serverConfirmedCompleted"] = False
+                        task_ref["lastRunText"] = "同步失败且状态写入失败 · 请检查宿主机存储空间"
                         task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                         if raise_on_error:
                             raise
@@ -1471,6 +1529,9 @@ class WebdavBackend:
                 except Exception:
                     task_ref.clear()
                     task_ref.update(prev_task_snap)
+                    if interval:
+                        task_ref["nextRunAt"] = now + interval
+                    task_ref["lastRunAt"] = now
                     task_ref.pop("activeRunTarget", None)
                     task_ref["status"] = "failed"
                     task_ref["serverConfirmedCompleted"] = False

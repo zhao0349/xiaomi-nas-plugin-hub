@@ -2853,6 +2853,198 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_round3_dockerctl_multi_names_bind_rollback_and_webdav_ssrf_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            (data_root / " SpacedVol").mkdir()
+
+            docker_calls: list[list[str]] = []
+
+            def fake_docker_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                docker_calls.append(list(argv))
+                if argv[1:3] == ["ps", "-a"]:
+                    rows = [
+                        json.dumps(
+                            {
+                                "ID": "aaa111bbb222333444",
+                                "Names": "/sidecar,/miot_central",
+                                "Image": "docker.io/library/alpine:latest",
+                                "State": "running",
+                                "Status": "Up 1h",
+                                "Ports": "",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ID": "ccc111ddd222333444",
+                                "Names": "/user-app",
+                                "Image": "myorg/app@sha256:" + "a" * 64,
+                                "State": "running",
+                                "Status": "Up 2m",
+                                "Ports": "",
+                            }
+                        ),
+                    ]
+                    return 0, "\n".join(rows) + "\n", ""
+                if argv[1] == "stats":
+                    return 0, json.dumps({"Name": "miot_central", "CPUPerc": "1.5%", "MemUsage": "32MiB / 1GiB"}) + "\n", ""
+                if argv[1] == "inspect":
+                    return 0, json.dumps([{"Id": "aaa111bbb222333444", "HostConfig": {"RestartPolicy": {"Name": "always"}}}]), ""
+                if argv[1] == "images":
+                    imgs = [
+                        {"ID": "sha256:" + "1" * 64, "Repository": "alpine", "Tag": "latest", "Size": "7MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"},
+                        {"ID": "sha256:" + "a" * 64, "Repository": "myorg/app", "Tag": "<none>", "Size": "12MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"},
+                    ]
+                    return 0, "\n".join(json.dumps(x) for x in imgs) + "\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-r3-state",
+                compose_dir=root / "dk-r3-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=fake_docker_runner,
+            )
+
+            # 1. Comma-separated `Names` protects `miot_central` under any alias & matches stats
+            ctrs = dk.list_containers()
+            miot = next(c for c in ctrs if c["id"] == "aaa111bbb222")
+            self.assertTrue(miot["protectedSystem"])
+            self.assertEqual(miot["cpuPercent"], 1.5)
+            for ref in ("sidecar", "miot_central", "aaa111bbb222"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_prot:
+                    dk.container_action(targets=[ref], action="stop")
+                self.assertEqual(ctx_prot.exception.code, "PROTECTED_CONTAINER")
+
+            # 2. Image metadata normalization (`docker.io/library/` & non-hex prefix safety)
+            imgs = dk.list_images()
+            self.assertTrue(all(img["inUse"] for img in imgs))
+            dk.wall_clock = lambda: 2000.0  # type: ignore[method-assign]
+            pulled_res = dk.pull_image(image_ref="docker.io/library/alpine")
+            self.assertEqual(pulled_res["pulledImage"], "alpine:latest")
+            self.assertEqual(dk._pulled_at_map["sha256:" + "1" * 64], 2_000_000)
+
+            dk._pulled_at_map["sha256:" + "a" * 64] = 67890
+            dk.remove_image(image_ref="other/repo")
+            self.assertEqual(dk._pulled_at_map.get("sha256:" + "a" * 64), 67890)
+            dk.remove_image(image_ref="aaaa")
+            self.assertNotIn("sha256:" + "a" * 64, dk._pulled_at_map)
+
+            # 3. Compose bind-dir boundary space preserved, DEL control char rejected, and bind dirs rolled back on mkdir fail
+            vol_yaml = (
+                "name: r3-space\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:latest\n"
+                "    volumes:\n"
+                "      - \"/nas/pool0/u10001/data/ SpacedVol:/data:rw\"\n"
+            )
+            dk.deploy_compose_stack(stack_name="r3-space", yaml_text=vol_yaml)
+            written_compose = json.loads((root / "dk-r3-compose" / "r3-space" / "compose.yaml").read_text(encoding="utf-8"))
+            self.assertTrue(written_compose["services"]["app"]["volumes"][0].endswith("/ SpacedVol:/data:rw"))
+
+            bad_del_yaml = (
+                "name: r3-del\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:latest\n"
+                "    volumes:\n"
+                "      - \"/nas/pool0/u10001/data/Bad\x7fVol:/data:rw\"\n"
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_vdel:
+                dk.deploy_compose_stack(stack_name="r3-del", yaml_text=bad_del_yaml)
+            self.assertEqual(ctx_vdel.exception.code, "INVALID_VOLUME_SPEC")
+
+            rollback_yaml = (
+                "name: r3-rb\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:latest\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/NewRollbackDir/Sub:/data:rw\n"
+            )
+            with mock.patch("hub.services.dockerctl_service.ensure_private_dir", side_effect=OSError("mkdir fail")):
+                with self.assertRaises(OSError):
+                    dk.deploy_compose_stack(stack_name="r3-rb", yaml_text=rollback_yaml)
+            self.assertFalse((data_root / "NewRollbackDir").exists())
+
+            # 4. WebDAV SSRF (`*.localhost`, `ip6-loopback`, `0.0.0.0/8`, `::/96`, Teredo), DEL control chars, & interval backoff
+            from hub.services.webdav_service import normalize_remote_dav_path, validate_remote_webdav_url
+
+            for bad_url in (
+                "https://sub.localhost/dav",
+                "https://ip6-loopback/dav",
+                "http://0.1.2.3/dav",
+                "http://[::ffff:0.1.2.3]/dav",
+                "http://[::127.0.0.1]/dav",
+                "http://[2001:0000:7f00:0001:0000:0000:aabb:ccdd]/dav",
+                "https://93.184.216.34/dav\x7fbad",
+            ):
+                with self.assertRaises(SecurityBoundaryError):
+                    validate_remote_webdav_url(bad_url)
+            self.assertEqual(validate_remote_webdav_url("http://192.168.31.200:5005/dav"), "http://192.168.31.200:5005/dav")
+            with self.assertRaises(SecurityBoundaryError):
+                normalize_remote_dav_path("/bad\x7fpath")
+
+            wd = WebdavBackend(
+                state_dir=root / "wd-r3-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=lambda *_a, **_kw: (0, "", ""),
+                auto_start_scheduler=False,
+            )
+            try:
+                with mock.patch("hub.services.webdav_service.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                    for bad_kw in (
+                        {"name": "bad\x7f", "url": "https://93.184.216.34/dav", "username": "u", "password": "p"},
+                        {"name": "ok", "url": "https://93.184.216.34/dav", "username": "u\x7f", "password": "p"},
+                        {"name": "ok", "url": "https://93.184.216.34/dav", "username": "u", "password": "p\x7f"},
+                    ):
+                        with self.assertRaises(SecurityBoundaryError):
+                            wd.upsert_connection(**bad_kw)
+                    conn = wd.upsert_connection(name="OK", url="https://93.184.216.34/dav", username="u", password="p")
+                with self.assertRaises(SecurityBoundaryError):
+                    wd.create_task(
+                        name="bad\x7ftask",
+                        direction="download",
+                        connection_id=conn["id"],
+                        nas_path="/nas/pool0/u10001/data",
+                        remote_path="/Remote",
+                    )
+                wd.wall_clock = lambda: 1000.0  # type: ignore[method-assign]
+                sched_task = wd.create_task(
+                    name="PersistFailBackoff",
+                    direction="download",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data",
+                    remote_path="/Remote",
+                    schedule="1h",
+                )
+                prepared = wd._prepare_task_run(sched_task["id"], scheduled=True, raise_on_error=False)
+                self.assertIsNotNone(prepared)
+                assert prepared is not None
+                _, host_nas_dir, remote_spec, direction, dav_url, user, pw = prepared
+                with mock.patch.object(wd, "_persist_locked", side_effect=OSError("disk full")):
+                    wd._finish_prepared_task(
+                        task_id=sched_task["id"],
+                        host_nas_dir=host_nas_dir,
+                        remote_spec=remote_spec,
+                        direction=direction,
+                        dav_url=dav_url,
+                        user=user,
+                        pw=pw,
+                        raise_on_error=False,
+                        scheduled=True,
+                    )
+                raw_sched = wd._state["tasks"][0]
+                self.assertEqual(raw_sched["status"], "failed")
+                self.assertEqual(raw_sched["nextRunAt"], 1000 + 3600)
+            finally:
+                wd.close()
+
 
 if __name__ == "__main__":
     unittest.main()

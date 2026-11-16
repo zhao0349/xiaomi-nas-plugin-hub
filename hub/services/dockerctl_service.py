@@ -126,8 +126,32 @@ def _default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> tuple[int
         ) from exc
 
 
+def _parse_docker_names(raw_names: Any) -> list[str]:
+    return [
+        part.strip().lstrip("/")
+        for part in str(raw_names or "").split(",")
+        if part.strip().lstrip("/")
+    ]
+
+
+def _strip_docker_io_prefix(repo: str) -> str:
+    if repo.startswith("docker.io/library/"):
+        return repo.removeprefix("docker.io/library/")
+    if repo.startswith("docker.io/"):
+        return repo.removeprefix("docker.io/")
+    return repo
+
+
+def _normalize_image_ref_key(cleaned_ref: str) -> str:
+    no_digest = cleaned_ref.split("@", 1)[0]
+    short_base = _strip_docker_io_prefix(no_digest)
+    if "@" in cleaned_ref and ":" not in short_base.split("/")[-1]:
+        return f"{short_base}:<none>"
+    return short_base if ":" in short_base.split("/")[-1] else f"{short_base}:latest"
+
+
 def is_protected_container_name(name: str) -> bool:
-    return name.strip().lower().lstrip("/") == "miot_central"
+    return any(n.lower() == "miot_central" for n in _parse_docker_names(name))
 
 
 def classify_docker_cli_error(stderr: str, default_code: str = "DOCKER_COMMAND_FAILED") -> SecurityBoundaryError:
@@ -542,7 +566,13 @@ def _audit_and_rewrite_service_volume(
     pending_host_dirs: list[str],
 ) -> str | dict[str, Any]:
     if isinstance(vol_entry, str):
-        raw_spec = vol_entry.strip()
+        if any(ord(c) < 32 or ord(c) == 127 for c in vol_entry):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "卷挂载配置包含非法控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        raw_spec = vol_entry
         if ":" not in raw_spec:
             raise SecurityBoundaryError(
                 "INVALID_VOLUME_SPEC",
@@ -557,8 +587,8 @@ def _audit_and_rewrite_service_volume(
                 "短语法卷挂载仅支持 source:target[:ro|rw]",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        src_spec = parts[0].strip()
-        dst_spec = parts[1].strip()
+        src_spec = parts[0]
+        dst_spec = parts[1]
         mode_spec = parts[2].strip() if len(parts) == 3 else ""
         if not dst_spec.startswith("/"):
             raise SecurityBoundaryError(
@@ -595,7 +625,14 @@ def _audit_and_rewrite_service_volume(
                 int(HTTPStatus.BAD_REQUEST),
             )
         v_type = str(vol_entry.get("type") or "bind").strip().lower()
-        target = str(vol_entry.get("target") or "").strip()
+        raw_target = vol_entry.get("target")
+        if not isinstance(raw_target, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw_target):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "容器内挂载 target 必须为合法字符串且不含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        target = raw_target
         if not target.startswith("/"):
             raise SecurityBoundaryError(
                 "INVALID_VOLUME_SPEC",
@@ -604,7 +641,14 @@ def _audit_and_rewrite_service_volume(
             )
         if v_type == "tmpfs":
             return {"type": "tmpfs", "target": target}
-        src_raw = str(vol_entry.get("source") or "").strip()
+        raw_src = vol_entry.get("source")
+        src_raw = "" if raw_src is None else raw_src
+        if not isinstance(src_raw, str) or any(ord(c) < 32 or ord(c) == 127 for c in src_raw):
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "卷挂载 source 必须为合法字符串且不含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         if v_type == "volume" and NAMED_VOLUME_RE.fullmatch(src_raw) and src_raw in declared_named_volumes:
             out_v: dict[str, Any] = {"type": "volume", "source": src_raw, "target": target}
             if "read_only" in vol_entry:
@@ -1070,14 +1114,14 @@ class DockerCtlBackend:
         self.cmd_runner = cmd_runner
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
-        self._stack_locks: dict[str, threading.Lock] = {}
+        self._stack_locks: dict[str, threading.RLock] = {}
         self._pulled_at_map: dict[str, int] = self._load_image_meta()
 
-    def _get_stack_lock(self, stack_name: str) -> threading.Lock:
+    def _get_stack_lock(self, stack_name: str) -> threading.RLock:
         with self._lock:
             lock = self._stack_locks.get(stack_name)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 self._stack_locks[stack_name] = lock
             return lock
 
@@ -1139,14 +1183,18 @@ class DockerCtlBackend:
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("ID") or "").strip()
-            cname = str(item.get("Names") or "").strip().lstrip("/")
+            cnames = _parse_docker_names(item.get("Names"))
+            cname = cnames[0] if cnames else ""
             raw_state = str(item.get("State") or "").strip().lower()
             norm_state = (
                 "running"
                 if raw_state == "running"
                 else ("restarting" if raw_state == "restarting" else "exited")
             )
-            cpu_pct, mem_txt = stats_by_name.get(cname, (0.0, "0 B"))
+            cpu_pct, mem_txt = next(
+                (stats_by_name[n] for n in cnames if n in stats_by_name),
+                (0.0, "0 B"),
+            )
             if cid:
                 ids_to_inspect.append(cid)
             raw_containers.append(
@@ -1164,7 +1212,7 @@ class DockerCtlBackend:
                     "memory": mem_txt,
                     "memoryText": mem_txt,
                     "restartPolicy": "no",
-                    "protectedSystem": is_protected_container_name(cname),
+                    "protectedSystem": any(is_protected_container_name(n) for n in cnames),
                 }
             )
 
@@ -1200,15 +1248,28 @@ class DockerCtlBackend:
         containers = self.list_containers() if containers_snapshot is None else containers_snapshot
         used_images = {c["image"] for c in containers}
         norm_used: set[str] = set()
+        digest_repo_used: set[str] = set()
         for u_img in used_images:
             u_clean = str(u_img or "").strip()
             if not u_clean:
                 continue
             norm_used.add(u_clean)
-            if u_clean.startswith("docker.io/library/"):
-                norm_used.add(u_clean.removeprefix("docker.io/library/"))
-            elif u_clean.startswith("docker.io/"):
-                norm_used.add(u_clean.removeprefix("docker.io/"))
+            norm_used.add(_strip_docker_io_prefix(u_clean))
+            if "@" in u_clean:
+                u_no_digest, u_digest = u_clean.split("@", 1)
+                if u_digest:
+                    norm_used.add(u_digest)
+                u_short_no_digest = _strip_docker_io_prefix(u_no_digest)
+                if ":" in u_short_no_digest.split("/")[-1]:
+                    if u_no_digest:
+                        norm_used.add(u_no_digest)
+                    if u_short_no_digest:
+                        norm_used.add(u_short_no_digest)
+                else:
+                    if u_no_digest:
+                        digest_repo_used.add(u_no_digest)
+                    if u_short_no_digest:
+                        digest_repo_used.add(u_short_no_digest)
 
         rc, out, err = self.cmd_runner([self.docker_bin, "images", "--no-trunc", "--format", "{{json .}}"], 15.0)
         if rc != 0:
@@ -1236,15 +1297,24 @@ class DockerCtlBackend:
                 repo = str(item.get("Repository") or "<none>").strip()
                 raw_tag = str(item.get("Tag") or "").strip()
                 tag = raw_tag or ("<none>" if repo == "<none>" else "latest")
+                repo_short = _strip_docker_io_prefix(repo)
                 ref_key = f"{repo}:{tag}"
+                short_ref_key = f"{repo_short}:{tag}"
                 if img_id:
                     live_meta_keys.add(img_id)
                 if repo != "<none>" and tag != "<none>":
                     live_meta_keys.add(ref_key)
+                    live_meta_keys.add(short_ref_key)
+                elif repo != "<none>":
+                    live_meta_keys.add(f"{repo_short}:<none>")
                 created_at_str = str(item.get("CreatedAt") or "")
                 created_ms = _parse_iso_timestamp_ms(created_at_str) or now_ms
-                if ref_key in self._pulled_at_map:
-                    pulled_ms = int(self._pulled_at_map.pop(ref_key))
+                meta_candidates = [ref_key, short_ref_key]
+                if repo != "<none>" and tag == "<none>":
+                    meta_candidates.extend([f"{repo}:<none>", f"{repo_short}:<none>"])
+                matched_meta_key = next((ck for ck in meta_candidates if ck in self._pulled_at_map), None)
+                if matched_meta_key is not None:
+                    pulled_ms = int(self._pulled_at_map.pop(matched_meta_key))
                     if img_id:
                         self._pulled_at_map[img_id] = pulled_ms
                     dirty_meta = True
@@ -1254,14 +1324,10 @@ class DockerCtlBackend:
                     pulled_ms = created_ms
 
                 raw_hex_id = img_id.removeprefix("sha256:")
-                repo_short = (
-                    repo.removeprefix("docker.io/library/")
-                    if repo.startswith("docker.io/library/")
-                    else (repo.removeprefix("docker.io/") if repo.startswith("docker.io/") else repo)
-                )
                 in_use = (
-                    (repo != "<none>" and tag != "<none>" and (ref_key in norm_used or f"{repo_short}:{tag}" in norm_used))
+                    (repo != "<none>" and tag != "<none>" and (ref_key in norm_used or short_ref_key in norm_used))
                     or (repo != "<none>" and tag == "latest" and (repo in norm_used or repo_short in norm_used))
+                    or (repo != "<none>" and tag == "<none>" and (repo in digest_repo_used or repo_short in digest_repo_used))
                     or bool(img_id and img_id in norm_used)
                     or bool(raw_hex_id and (raw_hex_id in norm_used or raw_hex_id[:12] in norm_used))
                 )
@@ -1302,23 +1368,28 @@ class DockerCtlBackend:
         if not self.compose_dir.is_dir():
             return stacks
         for child in sorted(self.compose_dir.iterdir(), key=lambda p: p.name):
-            if child.is_dir() and not child.is_symlink():
-                yml = child / "compose.yaml"
-                candidate_yml = child / "compose.candidate.yaml"
-                uncommitted = child / ".uncommitted"
-                if (
-                    yml.is_file()
-                    and not yml.is_symlink()
-                    and not uncommitted.exists()
-                    and not uncommitted.is_symlink()
-                ):
-                    entry: dict[str, Any] = {
-                        "name": child.name,
-                        "updatedAt": int(yml.stat().st_mtime),
-                    }
-                    if candidate_yml.is_file() and not candidate_yml.is_symlink():
-                        entry["pendingUpdate"] = True
-                    stacks.append(entry)
+            with self._get_stack_lock(child.name):
+                try:
+                    if not child.is_dir() or child.is_symlink():
+                        continue
+                    yml = child / "compose.yaml"
+                    candidate_yml = child / "compose.candidate.yaml"
+                    uncommitted = child / ".uncommitted"
+                    if (
+                        yml.is_file()
+                        and not yml.is_symlink()
+                        and not uncommitted.exists()
+                        and not uncommitted.is_symlink()
+                    ):
+                        entry: dict[str, Any] = {
+                            "name": child.name,
+                            "updatedAt": int(yml.stat().st_mtime),
+                        }
+                        if candidate_yml.is_file() and not candidate_yml.is_symlink():
+                            entry["pendingUpdate"] = True
+                        stacks.append(entry)
+                except FileNotFoundError:
+                    continue
         return stacks
 
     def list_unconfirmed_compose_deployments(self) -> list[dict[str, Any]]:
@@ -1326,27 +1397,31 @@ class DockerCtlBackend:
         if not self.compose_dir.is_dir():
             return pending
         for child in sorted(self.compose_dir.iterdir(), key=lambda p: p.name):
-            if not child.is_dir() or child.is_symlink():
-                continue
-            yml = child / "compose.yaml"
-            candidate_yml = child / "compose.candidate.yaml"
-            uncommitted = child / ".uncommitted"
-            has_candidate = candidate_yml.is_file() and not candidate_yml.is_symlink()
-            has_uncommitted = uncommitted.exists() and not uncommitted.is_symlink()
-            if has_candidate or has_uncommitted:
-                is_update = (
-                    yml.is_file()
-                    and not yml.is_symlink()
-                    and not has_uncommitted
-                )
-                ts_path = candidate_yml if has_candidate else uncommitted
-                pending.append(
-                    {
-                        "name": child.name,
-                        "kind": "update" if is_update else "create",
-                        "updatedAt": int(ts_path.stat().st_mtime),
-                    }
-                )
+            with self._get_stack_lock(child.name):
+                try:
+                    if not child.is_dir() or child.is_symlink():
+                        continue
+                    yml = child / "compose.yaml"
+                    candidate_yml = child / "compose.candidate.yaml"
+                    uncommitted = child / ".uncommitted"
+                    has_candidate = candidate_yml.is_file() and not candidate_yml.is_symlink()
+                    has_uncommitted = uncommitted.exists() and not uncommitted.is_symlink()
+                    if has_candidate or has_uncommitted:
+                        is_update = (
+                            yml.is_file()
+                            and not yml.is_symlink()
+                            and not has_uncommitted
+                        )
+                        ts_path = candidate_yml if has_candidate else uncommitted
+                        pending.append(
+                            {
+                                "name": child.name,
+                                "kind": "update" if is_update else "create",
+                                "updatedAt": int(ts_path.stat().st_mtime),
+                            }
+                        )
+                except FileNotFoundError:
+                    continue
         return pending
 
     def list_presets(self) -> list[dict[str, Any]]:
@@ -1375,7 +1450,7 @@ class DockerCtlBackend:
         )
         if rc != 0:
             raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
-        protected_rows: list[tuple[str, str, str]] = []
+        protected_rows: list[tuple[str, str, set[str]]] = []
         non_protected_exact: set[str] = set()
         for line in out.splitlines():
             if not line.strip():
@@ -1392,12 +1467,12 @@ class DockerCtlBackend:
                 continue
             full_id = str(item.get("ID") or "").strip().lower()
             short_id = full_id[:12]
-            cname = str(item.get("Names") or "").strip().lstrip("/")
-            if is_protected_container_name(cname):
-                protected_rows.append((full_id, short_id, cname.lower()))
+            cnames = _parse_docker_names(item.get("Names"))
+            if any(is_protected_container_name(n) for n in cnames):
+                protected_rows.append((full_id, short_id, {n.lower() for n in cnames}))
             else:
-                if cname:
-                    non_protected_exact.add(cname.lower())
+                for n in cnames:
+                    non_protected_exact.add(n.lower())
                 if full_id:
                     non_protected_exact.add(full_id)
                 if short_id:
@@ -1407,9 +1482,9 @@ class DockerCtlBackend:
             cleaned = raw.strip().lstrip("/").lower()
             if not cleaned:
                 continue
-            for full_id, short_id, cname_low in protected_rows:
+            for full_id, short_id, cname_lows in protected_rows:
                 if (
-                    cleaned == cname_low
+                    cleaned in cname_lows
                     or (full_id and cleaned == full_id)
                     or (short_id and cleaned == short_id)
                 ):
@@ -1481,7 +1556,7 @@ class DockerCtlBackend:
         if rc != 0:
             raise classify_docker_cli_error(err, "PULL_FAILED")
         now_ms = int(self.wall_clock() * 1000)
-        norm_ref = cleaned_ref if ":" in cleaned_ref.split("/")[-1] else f"{cleaned_ref}:latest"
+        norm_ref = _normalize_image_ref_key(cleaned_ref)
         with self._lock:
             self._pulled_at_map[norm_ref] = now_ms
             self._save_image_meta_locked()
@@ -1494,26 +1569,26 @@ class DockerCtlBackend:
         rc, _, err = self.cmd_runner([self.docker_bin, "rmi", cleaned_ref], 30.0)
         if rc != 0:
             raise classify_docker_cli_error(err)
-        norm_ref = cleaned_ref if ":" in cleaned_ref.split("/")[-1] else f"{cleaned_ref}:latest"
+        norm_ref = _normalize_image_ref_key(cleaned_ref)
+        hex_candidate = cleaned_ref.lower()
+        is_hex_id_ref = bool(re.fullmatch(r"(?:sha256:)?[0-9a-f]{4,64}", hex_candidate))
+        hex_prefix = hex_candidate.removeprefix("sha256:")
         with self._lock:
             changed = False
-            for key in (cleaned_ref, norm_ref):
+            for key in (cleaned_ref, norm_ref, _strip_docker_io_prefix(cleaned_ref)):
                 if key in self._pulled_at_map:
                     self._pulled_at_map.pop(key, None)
                     changed = True
-            for k in [
-                existing
-                for existing in self._pulled_at_map
-                if existing == cleaned_ref
-                or (
-                    existing.startswith("sha256:")
-                    and (
-                        existing == cleaned_ref
-                        or existing.removeprefix("sha256:").startswith(cleaned_ref.removeprefix("sha256:"))
+            if is_hex_id_ref:
+                for k in [
+                    existing
+                    for existing in self._pulled_at_map
+                    if existing == cleaned_ref
+                    or (
+                        existing.startswith("sha256:")
+                        and existing.removeprefix("sha256:").lower().startswith(hex_prefix)
                     )
-                )
-            ]:
-                if len(cleaned_ref.removeprefix("sha256:")) >= 4:
+                ]:
                     self._pulled_at_map.pop(k, None)
                     changed = True
             if changed:
@@ -1593,12 +1668,16 @@ class DockerCtlBackend:
                         )
                 if "device" in opts:
                     dev_raw = opts.get("device")
-                    if not isinstance(dev_raw, str) or not dev_raw.strip():
+                    if (
+                        not isinstance(dev_raw, str)
+                        or not dev_raw.strip()
+                        or any(ord(c) < 32 or ord(c) == 127 for c in dev_raw)
+                    ):
                         raise SecurityBoundaryError(
                             "SYSTEM_MOUNT_DENIED",
                             f"已有命名卷 {vol_name} 的 device 路径无效",
                         )
-                    dev_str = dev_raw.strip()
+                    dev_str = dev_raw
                     try:
                         dev_check_input = dev_str
                         if not dev_str.startswith("/nas/pool0/"):
@@ -1657,61 +1736,56 @@ class DockerCtlBackend:
             self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
 
             created_bind_dirs: list[Path] = []
+            stack_path = self.compose_dir / cleaned_stack
+            stack_existed_before = stack_path.exists() or stack_path.is_symlink()
+            stack_dir: Path | None = None
+            compose_file = stack_path / "compose.yaml"
+            candidate_file = stack_path / "compose.candidate.yaml"
+            uncommitted_marker = stack_path / ".uncommitted"
+            is_committed_prior = False
+            compose_up_succeeded = False
+
+            def _rollback_compose() -> None:
+                if stack_dir is not None:
+                    if not candidate_file.is_symlink():
+                        candidate_file.unlink(missing_ok=True)
+                    if not is_committed_prior:
+                        if not compose_file.is_symlink():
+                            compose_file.unlink(missing_ok=True)
+                        if not uncommitted_marker.is_symlink():
+                            uncommitted_marker.unlink(missing_ok=True)
+                        if not stack_existed_before or not any(stack_dir.iterdir()):
+                            try:
+                                stack_dir.rmdir()
+                            except OSError:
+                                pass
+                for created_dir in reversed(created_bind_dirs):
+                    try:
+                        created_dir.rmdir()
+                    except OSError:
+                        pass
+
             try:
                 for logical_dir in pending_host_dirs:
                     _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
                     rel_segs = host_target.relative_to(self.sandbox.data_root).parts
                     probe = self.sandbox.data_root
-                    missing_segs: list[Path] = []
                     for seg in rel_segs:
                         probe = probe / seg
-                        if not probe.exists() and not probe.is_symlink():
-                            missing_segs.append(probe)
+                        if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
+                            created_bind_dirs.append(probe)
                     self.sandbox.ensure_host_dir(logical_dir)
-                    for seg_path in missing_segs:
-                        if seg_path not in created_bind_dirs:
-                            created_bind_dirs.append(seg_path)
-            except Exception:
-                for created_dir in reversed(created_bind_dirs):
-                    try:
-                        created_dir.rmdir()
-                    except OSError:
-                        pass
-                raise
 
-            stack_path = self.compose_dir / cleaned_stack
-            stack_existed_before = stack_path.exists() or stack_path.is_symlink()
-            stack_dir = ensure_private_dir(stack_path, mode=0o700)
-            compose_file = stack_dir / "compose.yaml"
-            candidate_file = stack_dir / "compose.candidate.yaml"
-            uncommitted_marker = stack_dir / ".uncommitted"
-            if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
-                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-            is_committed_prior = compose_file.is_file() and not uncommitted_marker.exists()
-            if not is_committed_prior and not uncommitted_marker.exists():
-                atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
+                stack_dir = ensure_private_dir(stack_path, mode=0o700)
+                compose_file = stack_dir / "compose.yaml"
+                candidate_file = stack_dir / "compose.candidate.yaml"
+                uncommitted_marker = stack_dir / ".uncommitted"
+                if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
+                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                is_committed_prior = compose_file.is_file() and not uncommitted_marker.exists()
+                if not is_committed_prior and not uncommitted_marker.exists():
+                    atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
 
-            def _rollback_compose() -> None:
-                if not candidate_file.is_symlink():
-                    candidate_file.unlink(missing_ok=True)
-                if not is_committed_prior:
-                    if not compose_file.is_symlink():
-                        compose_file.unlink(missing_ok=True)
-                    if not uncommitted_marker.is_symlink():
-                        uncommitted_marker.unlink(missing_ok=True)
-                    if not stack_existed_before or not any(stack_dir.iterdir()):
-                        try:
-                            stack_dir.rmdir()
-                        except OSError:
-                            pass
-                for created_dir in reversed(created_bind_dirs):
-                    try:
-                        created_dir.rmdir()
-                    except OSError:
-                        pass
-
-            compose_up_succeeded = False
-            try:
                 atomic_write_private_bytes(candidate_file, safe_yaml.encode("utf-8"), mode=0o600)
                 rc, _, err = self.cmd_runner(
                     [self.docker_bin, "compose", "-f", str(candidate_file), "-p", cleaned_stack, "up", "-d"],
