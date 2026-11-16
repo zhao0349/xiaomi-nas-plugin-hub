@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   resolveHubBasePrefix,
   buildHubResourceUrl,
+  buildLanLoginPayload,
   detectHostEnvironment,
   detectRuntimeCapabilities,
 } from './navigation';
@@ -70,4 +71,24 @@ test('detectRuntimeCapabilities marks clipboard and directoryPicker as insecure_
   assert.equal(caps.entryMode, 'lan-direct');
   assert.equal(caps.clipboardWrite, 'insecure_context');
   assert.equal(caps.directoryPicker, 'insecure_context');
+});
+
+test('buildLanLoginPayload preserves leading/trailing spaces in password token while trimming userId and totpCode', () => {
+  assert.deepEqual(
+    buildLanLoginPayload(' u10001 ', '  Passphrase#2026!  ', ' 123456 '),
+    {
+      userId: 'u10001',
+      token: '  Passphrase#2026!  ',
+      totpCode: '123456',
+    },
+  );
+  assert.deepEqual(
+    buildLanLoginPayload('u10001', ' leading-only-secret', '   '),
+    {
+      userId: 'u10001',
+      token: ' leading-only-secret',
+    },
+  );
+  assert.equal(buildLanLoginPayload('u10001', '    '), null);
+  assert.equal(buildLanLoginPayload('   ', 'valid-secret-token'), null);
 });

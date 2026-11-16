@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildHubResourceUrl,
+  buildLanLoginPayload,
   detectRuntimeCapabilities,
   resolveHubBasePrefix,
 } from './lib/navigation';
@@ -273,10 +274,8 @@ const HubStoreScreen: React.FC = () => {
 
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const trimmedUser = lanUserId.trim();
-    const trimmedToken = lanAdminToken.trim();
-    const trimmedTotp = lanTotpCode.trim();
-    if (!trimmedUser || !trimmedToken) {
+    const loginPayload = buildLanLoginPayload(lanUserId, lanAdminToken, lanTotpCode);
+    if (!loginPayload) {
       setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
       return;
     }
@@ -284,13 +283,6 @@ const HubStoreScreen: React.FC = () => {
     setLanLoginBusy(true);
     setLanLoginError(null);
     try {
-      const loginPayload: { userId: string; token: string; totpCode?: string } = {
-        userId: trimmedUser,
-        token: trimmedToken,
-      };
-      if (trimmedTotp) {
-        loginPayload.totpCode = trimmedTotp;
-      }
       const resp = await fetch(hubUrl('api/auth/login'), {
         method: 'POST',
         credentials: 'same-origin',

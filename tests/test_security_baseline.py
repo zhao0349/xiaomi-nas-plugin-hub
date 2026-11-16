@@ -1441,6 +1441,116 @@ class SecurityBaselineTest(unittest.TestCase):
                     atomic_write_json(sym_reg, {"pwned": True})
                 self.assertEqual(outside_reg.read_text(encoding="utf-8"), '{"keep":true}\n')
 
+    def test_hub_password_and_http_login_preserve_boundary_spaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat-pw-spaces"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub-spaces.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "hub-nas-pw-spaces"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "bootstrap-secret-token-long-enough"
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=False,
+            )
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                hport = hub_srv.server_address[1]
+                base = f"http://127.0.0.1:{hport}"
+
+                # 1. Login with bootstrap secret
+                boot_req = urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(boot_req, timeout=5) as r_boot:
+                    boot_auth = json.loads(r_boot.read().decode("utf-8"))
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Hub-Session": boot_auth["sessionToken"],
+                    "X-CSRF-Token": boot_auth["csrfToken"],
+                }
+
+                # 2. Whitespace-only password is still rejected as WEAK_PASSWORD
+                with self.assertRaises(urllib.error.HTTPError) as ctx_ws:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/auth/password",
+                            data=json.dumps({"currentToken": boot_secret, "newPassword": " " * 16}).encode("utf-8"),
+                            headers=hdrs,
+                            method="POST",
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_ws.exception.code, 400)
+                self.assertEqual(json.loads(ctx_ws.exception.read().decode("utf-8"))["errorCode"], "WEAK_PASSWORD")
+                ctx_ws.exception.close()
+
+                # 3. Set valid custom password with leading and trailing spaces
+                spaced_pw = "  OwnerPass#2026!  "
+                set_req = urllib.request.Request(
+                    f"{base}/api/auth/password",
+                    data=json.dumps({"currentToken": boot_secret, "newPassword": spaced_pw}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(set_req, timeout=5) as r_set:
+                    self.assertTrue(json.loads(r_set.read().decode("utf-8"))["customPasswordConfigured"])
+
+                # 4. Stripped version MUST fail; verbatim password with boundary spaces MUST succeed!
+                with self.assertRaises(urllib.error.HTTPError) as ctx_stripped:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/auth/login",
+                            data=json.dumps({"userId": "u10001", "token": spaced_pw.strip()}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_stripped.exception.code, 401)
+                self.assertEqual(
+                    json.loads(ctx_stripped.exception.read().decode("utf-8"))["errorCode"],
+                    "INVALID_CREDENTIALS",
+                )
+                ctx_stripped.exception.close()
+
+                spaced_req = urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=json.dumps({"userId": " u10001 ", "token": spaced_pw}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(spaced_req, timeout=5) as r_spaced:
+                    spaced_auth = json.loads(r_spaced.read().decode("utf-8"))
+                self.assertTrue(spaced_auth["ok"])
+                self.assertEqual(spaced_auth["userId"], "u10001")
+                self.assertTrue(spaced_auth["sessionToken"])
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

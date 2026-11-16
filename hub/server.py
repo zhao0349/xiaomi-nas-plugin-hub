@@ -886,7 +886,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 token_raw = self._require_str_field(body, "token")
                 totp_raw = self._require_str_field(body, "totpCode", required=False)
                 user_id = (user_id_raw or "").strip()
-                provided_token = (token_raw or "").strip()
+                provided_token = token_raw or ""
                 totp_code = totp_raw.strip() if totp_raw is not None else None
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
