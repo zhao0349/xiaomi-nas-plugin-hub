@@ -226,13 +226,22 @@ def validate_alipan_api_payload(
             "accesstoken" in combined_lower
             or "tokenexpired" in combined_lower
             or "invalid_token" in combined_lower
+            or "refreshtoken" in combined_lower
+            or "invalid_grant" in combined_lower
+            or "invalidgrant" in combined_lower
             or "unauthorized" in combined_lower
             or code_str.startswith("401")
         ):
             raise CloudProviderError("auth_expired", f"阿里云盘登录授权已失效 ({code_str or err_str})")
         if "clientid" in combined_lower or "client_id" in combined_lower or "appid" in combined_lower or "invalid_client" in combined_lower:
             raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
-        if code_str in ("NotFound.File", "NotFound.FileId", "NotFound.ParentFileId"):
+        if code_str in (
+            "NotFound.File",
+            "NotFound.FileId",
+            "NotFound.ParentFileId",
+            "NotFound.UploadId",
+            "UploadIdNotExist",
+        ):
             raise CloudProviderError("not_found", msg_str)
         raise CloudProviderError("provider_error", f"阿里云盘业务接口返回错误：{msg_str}")
 
@@ -1117,6 +1126,29 @@ def _verify_downloaded_local_file(
         os.close(fd)
 
 
+def _map_storage_http_error(
+    exc: Exception,
+    *,
+    fallback_mapper: Callable[[Exception], CloudProviderError] | None = None,
+    allow_not_found: bool = False,
+) -> CloudProviderError:
+    """Map OSS / CDN storage node errors without falsely treating presigned 401/403 as OAuth expiry."""
+    if isinstance(exc, CloudProviderError):
+        return exc
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code
+        try:
+            err_body = exc.read(8192).decode("utf-8", errors="ignore").lower()
+        finally:
+            exc.close()
+        if allow_not_found and (code == 404 or "nosuchupload" in err_body):
+            return CloudProviderError("not_found", f"远端上传会话或文件不存在或已过期 (HTTP {code})")
+        return CloudProviderError("network_error", f"云端存储节点响应异常 (HTTP {code})")
+    if fallback_mapper is not None:
+        return fallback_mapper(exc)
+    return CloudProviderError("network_error", "暂时无法连接云端存储传输节点")
+
+
 def _stream_download_with_range_and_verify(
     *,
     dl_url: str,
@@ -1153,6 +1185,17 @@ def _stream_download_with_range_and_verify(
                 raise CloudProviderError("network_error", f"下载数据流返回非预期状态码 ({status_code})")
 
             write_offset = local_start if status_code == 206 else 0
+            raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+            if raw_cl is not None:
+                try:
+                    declared_len = int(str(raw_cl).strip())
+                except ValueError:
+                    declared_len = -1
+                if declared_len >= 0 and (write_offset + declared_len) > expected_size:
+                    raise CloudProviderError(
+                        "provider_error",
+                        f"远端下载响应头 Content-Length 超出声明大小 ({write_offset + declared_len}/{expected_size} B)",
+                    )
             with guard.open_part_writer(
                 part_path,
                 dest_file,
@@ -1195,6 +1238,12 @@ def _stream_download_with_range_and_verify(
                         continue
                     if not chunk:
                         break
+                    if cur_pos + len(chunk) > expected_size:
+                        pfh.flush()
+                        raise CloudProviderError(
+                            "provider_error",
+                            f"远端下载数据流超出声明大小 ({cur_pos + len(chunk)}/{expected_size} B)",
+                        )
                     chunk_deadline = time.monotonic() + timeout_sec
                     pfh.write(chunk)
                     pfh.flush()
@@ -1206,7 +1255,7 @@ def _stream_download_with_range_and_verify(
     except (SecurityBoundaryError, CloudProviderError):
         raise
     except Exception as exc:
-        raise map_http_error(exc) from exc
+        raise _map_storage_http_error(exc, fallback_mapper=map_http_error) from exc
 
     if not guard.verify_and_commit_part(
         part_path,
@@ -1344,6 +1393,27 @@ class Open115TransferAdapter:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 raw = resp.read(524288)
+        except urllib.error.HTTPError as exc:
+            http_code = exc.code
+            try:
+                err_raw = exc.read(16384)
+            finally:
+                exc.close()
+            if err_raw:
+                try:
+                    validate_115_api_envelope(json.loads(err_raw.decode("utf-8")), context=route)
+                except CloudProviderError:
+                    raise
+                except Exception:
+                    pass
+                err_lower = err_raw.decode("utf-8", errors="ignore").lower()
+                if "client_id" in err_lower or "invalid_app" in err_lower or "app_id" in err_lower:
+                    raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入") from exc
+            if http_code in (401, 403):
+                raise CloudProviderError("auth_expired", "登录授权已过期，请重新扫码授权") from exc
+            if http_code == 404:
+                raise CloudProviderError("not_found", f"115 接口 ({route}) 返回资源不存在 (HTTP 404)") from exc
+            raise CloudProviderError("network_error", f"远端云盘接口响应异常 (HTTP {http_code})") from exc
         except Exception as exc:
             raise self._map_http_error(exc) from exc
         if not raw:
@@ -1388,7 +1458,9 @@ class Open115TransferAdapter:
         by_name: dict[str, list[dict[str, Any]]] = {}
         by_fid: dict[str, dict[str, Any]] = {}
         for item in self._list_children(access_token, cid):
-            if str(item.get("fc") or "").strip() != "1":
+            raw_fc = item.get("fc")
+            fc_str = str(raw_fc).strip() if raw_fc is not None else ""
+            if fc_str != "1":
                 continue
             fname = str(item.get("fn") or "")
             if not fname:
@@ -1454,7 +1526,9 @@ class Open115TransferAdapter:
             if not found_cid:
                 children = self._list_children(access_token, cur_cid)
                 for child in children:
-                    if str(child.get("fc") or "") == "0" and str(child.get("fn") or "") == seg:
+                    raw_fc = child.get("fc")
+                    fc_str = str(raw_fc).strip() if raw_fc is not None else ""
+                    if fc_str == "0" and str(child.get("fn") or "") == seg:
                         found_cid = str(child.get("fid") or "").strip()
                         break
             if not found_cid:
@@ -1637,17 +1711,24 @@ class Open115TransferAdapter:
             if resuming_multipart:
                 assert isinstance(saved_sess, dict)
                 pick_code = str(saved_sess.get("pickCode") or "")
-                _, resume_data = self._request_115(
-                    "POST",
-                    "/open/upload/resume",
-                    access_token,
-                    form={
-                        "file_size": str(file_size),
-                        "target": f"U_1_{target_cid}",
-                        "fileid": file_sha1,
-                        "pick_code": pick_code,
-                    },
-                )
+                try:
+                    _, resume_data = self._request_115(
+                        "POST",
+                        "/open/upload/resume",
+                        access_token,
+                        form={
+                            "file_size": str(file_size),
+                            "target": f"U_1_{target_cid}",
+                            "fileid": file_sha1,
+                            "pick_code": pick_code,
+                        },
+                    )
+                except CloudProviderError as exc:
+                    if exc.reason == "not_found":
+                        guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
+                        active_partials.discard(rel_posix)
+                        ledger_state.flush_header_if_changed()
+                    raise
                 if not isinstance(resume_data, dict):
                     raise CloudProviderError("provider_error", "115 续传初始化响应格式非法")
                 bucket = str(resume_data.get("bucket") or saved_sess.get("bucket") or "").strip()
@@ -1746,8 +1827,10 @@ class Open115TransferAdapter:
                         cb_raw = resp_zero.read(65536)
                     cb_parsed = json.loads(cb_raw.decode("utf-8")) if cb_raw else None
                     validate_115_api_envelope(cb_parsed, context="oss/callback")
+                except CloudProviderError:
+                    raise
                 except Exception as exc:
-                    raise self._map_http_error(exc) from exc
+                    raise _map_storage_http_error(exc, fallback_mapper=self._map_http_error) from exc
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
                 if not ledger_state.record_completed(
@@ -1773,8 +1856,10 @@ class Open115TransferAdapter:
                 try:
                     with urllib.request.urlopen(req_mp, timeout=self.timeout_sec) as resp_mp:
                         upload_id = _parse_oss_initiate_upload_id(resp_mp.read(65536))
+                except CloudProviderError:
+                    raise
                 except Exception as exc:
-                    raise self._map_http_error(exc) from exc
+                    raise _map_storage_http_error(exc, fallback_mapper=self._map_http_error) from exc
                 if not guard.save_upload_state(
                     sess_key,
                     {
@@ -1847,7 +1932,16 @@ class Open115TransferAdapter:
                             etag = str(resp_part.headers.get("ETag") or "").strip()
                             resp_part.read(4096)
                 except Exception as exc:
-                    raise self._map_http_error(exc) from exc
+                    mapped_part_exc = _map_storage_http_error(
+                        exc,
+                        fallback_mapper=self._map_http_error,
+                        allow_not_found=resuming_multipart,
+                    )
+                    if resuming_multipart and mapped_part_exc.reason == "not_found":
+                        guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
+                        active_partials.discard(rel_posix)
+                        ledger_state.flush_header_if_changed()
+                    raise mapped_part_exc from exc
 
                 if not etag:
                     raise CloudProviderError("provider_error", f"OSS 分片 {part_num} 响应缺少 ETag")
@@ -1899,8 +1993,19 @@ class Open115TransferAdapter:
                 cb_data = validate_115_api_envelope(cb_json, context="oss/callback")
                 if not isinstance(cb_data, dict):
                     raise CloudProviderError("provider_error", "115 OSS 回调未返回文件元数据对象")
+            except CloudProviderError:
+                raise
             except Exception as exc:
-                raise self._map_http_error(exc) from exc
+                mapped_comp_exc = _map_storage_http_error(
+                    exc,
+                    fallback_mapper=self._map_http_error,
+                    allow_not_found=resuming_multipart,
+                )
+                if resuming_multipart and mapped_comp_exc.reason == "not_found":
+                    guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
+                    active_partials.discard(rel_posix)
+                    ledger_state.flush_header_if_changed()
+                raise mapped_comp_exc from exc
 
             cb_fid = str(cb_data.get("file_id") or cb_data.get("fid") or "").strip()
             done_meta_115: dict[str, Any] = {
@@ -1953,7 +2058,8 @@ class Open115TransferAdapter:
             for item in self._list_children(access_token, cid):
                 name = _validate_safe_remote_entry_name(str(item.get("fn") or ""))
                 rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
-                fc = str(item.get("fc") or "").strip()
+                raw_fc = item.get("fc")
+                fc = str(raw_fc).strip() if raw_fc is not None else ""
                 fid = str(item.get("fid") or "").strip()
                 if not fid:
                     raise CloudProviderError("provider_error", f"115 目录项 ({rel_posix}) 缺少 fid")
@@ -2057,6 +2163,10 @@ class Open115TransferAdapter:
                     is_live=guard.is_live,
                 )
             ):
+                if rel_posix in partial_files:
+                    partial_files.pop(rel_posix, None)
+                    if not dl_ledger_state.flush_header_if_changed():
+                        return {"aborted": True, "offsetBytes": global_cursor}
                 global_cursor += f_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                 if pct_done != last_skip_pct:
@@ -2212,6 +2322,8 @@ class AliyunDriveOpenTransferAdapter:
                     pass
             if code in (401, 403):
                 raise CloudProviderError("auth_expired", f"阿里云盘授权已失效 (HTTP {code})") from exc
+            if code == 404:
+                raise CloudProviderError("not_found", f"阿里云盘远端资源或上传会话不存在或已过期 (HTTP {code})") from exc
             raise CloudProviderError("network_error", f"阿里云盘接口响应异常 (HTTP {code})") from exc
         except Exception as exc:
             raise self._map_http_error(exc) from exc
@@ -2277,6 +2389,8 @@ class AliyunDriveOpenTransferAdapter:
                 },
                 required_keys=("file_id",),
             )
+            if created.get("type") is not None and str(created.get("type")).strip() != "folder":
+                raise CloudProviderError("provider_error", f"阿里云盘目标路径不是目录: {seg}")
             fid = str(created.get("file_id") or "").strip()
             if not fid:
                 raise CloudProviderError("provider_error", f"阿里云盘目录创建未返回 file_id: {seg}")
@@ -2316,6 +2430,7 @@ class AliyunDriveOpenTransferAdapter:
         by_name: dict[str, list[dict[str, Any]]] = {}
         by_fid: dict[str, dict[str, Any]] = {}
         marker: str | None = None
+        seen_markers: set[str] = set()
         while True:
             req_body: dict[str, Any] = {
                 "drive_id": drive_id,
@@ -2358,6 +2473,9 @@ class AliyunDriveOpenTransferAdapter:
             next_marker = str(res.get("next_marker") or "").strip()
             if not next_marker:
                 break
+            if next_marker in seen_markers:
+                raise CloudProviderError("provider_error", "阿里云盘文件列表分页游标出现重复循环")
+            seen_markers.add(next_marker)
             marker = next_marker
         return {"by_name": by_name, "by_fid": by_fid}
 
@@ -2543,7 +2661,40 @@ class AliyunDriveOpenTransferAdapter:
                 file_id = str(create_res.get("file_id") or "").strip()
                 if not file_id:
                     raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
-                if create_res.get("rapid_upload") is True or create_res.get("exist") is True:
+                is_rapid = create_res.get("rapid_upload") is True
+                is_exist = create_res.get("exist") is True
+                if is_rapid or is_exist:
+                    if is_rapid:
+                        rapid_hash_name = str(create_res.get("content_hash_name") or "sha1").strip().lower()
+                        rapid_hash = str(create_res.get("content_hash") or "").strip().upper()
+                        if rapid_hash and (rapid_hash_name != "sha1" or rapid_hash != file_sha1):
+                            raise CloudProviderError(
+                                "provider_error",
+                                f"阿里云盘秒传校验哈希不一致: {rel_obj.name}",
+                            )
+                    else:
+                        meta_doc = create_res
+                        if "content_hash" not in meta_doc or "size" not in meta_doc:
+                            meta_doc = self._post_alipan(
+                                "/adrive/v1.0/openFile/get",
+                                access_token,
+                                {"drive_id": drive_id, "file_id": file_id},
+                                required_keys=("file_id",),
+                            )
+                        meta_type = str(meta_doc.get("type") or "file").strip()
+                        meta_size = _safe_int(meta_doc.get("size"), -1)
+                        meta_hash_name = str(meta_doc.get("content_hash_name") or "sha1").strip().lower()
+                        meta_hash = str(meta_doc.get("content_hash") or "").strip().upper()
+                        if (
+                            meta_type != "file"
+                            or meta_size != file_size
+                            or meta_hash_name != "sha1"
+                            or meta_hash != file_sha1
+                        ):
+                            raise CloudProviderError(
+                                "provider_error",
+                                f"阿里云盘远端已存在同名条目且内容校验不一致: {rel_obj.name}",
+                            )
                     guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                     active_partials.discard(rel_posix)
                     if not ali_up_ledger.record_completed(
@@ -2592,67 +2743,78 @@ class AliyunDriveOpenTransferAdapter:
                     if not ali_up_ledger.flush_header_if_changed():
                         return {"aborted": True, "offsetBytes": global_cursor}
 
-            for part_num in range(1, num_parts + 1):
-                part_offset = (part_num - 1) * part_bytes
-                part_len = min(part_bytes, file_size - part_offset) if file_size > 0 else 0
-                if part_num in completed_parts:
-                    pct_skip = int((global_cursor + part_offset + part_len) * 100 // max(1, total_bytes))
-                    if not progress_callback(min(99, pct_skip), global_cursor + part_offset + part_len, False):
-                        return {"aborted": True, "offsetBytes": global_cursor + part_offset + part_len}
-                    continue
+            try:
+                for part_num in range(1, num_parts + 1):
+                    part_offset = (part_num - 1) * part_bytes
+                    part_len = min(part_bytes, file_size - part_offset) if file_size > 0 else 0
+                    if part_num in completed_parts:
+                        pct_skip = int((global_cursor + part_offset + part_len) * 100 // max(1, total_bytes))
+                        if not progress_callback(min(99, pct_skip), global_cursor + part_offset + part_len, False):
+                            return {"aborted": True, "offsetBytes": global_cursor + part_offset + part_len}
+                        continue
 
-                pct_before = int((global_cursor + part_offset) * 100 // max(1, total_bytes))
-                if not progress_callback(min(99, pct_before), global_cursor + part_offset, False):
-                    return {"aborted": True, "offsetBytes": global_cursor + part_offset}
+                    pct_before = int((global_cursor + part_offset) * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_before), global_cursor + part_offset, False):
+                        return {"aborted": True, "offsetBytes": global_cursor + part_offset}
 
-                upload_url = part_urls.get(part_num) or self._get_part_upload_url(
-                    access_token, drive_id, file_id, upload_id, part_num
+                    upload_url = part_urls.get(part_num) or self._get_part_upload_url(
+                        access_token, drive_id, file_id, upload_id, part_num
+                    )
+                    put_headers = {
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(part_len),
+                        "User-Agent": PROVIDER_USER_AGENT,
+                    }
+                    try:
+                        with _BoundedFileSliceReader(file_path, part_offset, part_len) as slice_reader:
+                            put_req = urllib.request.Request(
+                                upload_url,
+                                data=slice_reader,  # type: ignore[arg-type]
+                                headers=put_headers,
+                                method="PUT",
+                            )
+                            with urllib.request.urlopen(put_req, timeout=self.timeout_sec) as resp_put:
+                                resp_put.read(4096)
+                    except Exception as exc:
+                        raise _map_storage_http_error(
+                            exc,
+                            fallback_mapper=self._map_http_error,
+                            allow_not_found=resuming_file,
+                        ) from exc
+
+                    completed_parts.add(part_num)
+                    if not guard.save_upload_state(
+                        sess_key,
+                        {
+                            "driveId": drive_id,
+                            "parentFolderId": parent_folder_id,
+                            "fileId": file_id,
+                            "uploadId": upload_id,
+                            "sha1": file_sha1,
+                            "fileSize": file_size,
+                            "partBytes": part_bytes,
+                            "completedParts": sorted(completed_parts),
+                        },
+                        upload_state_factory=upload_state_factory,
+                    ):
+                        return {"aborted": True, "offsetBytes": global_cursor + part_offset}
+                    done_in_file = part_offset + part_len
+                    pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
+                    if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
+                        return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
+
+                comp_res = self._post_alipan(
+                    "/adrive/v1.0/openFile/complete",
+                    access_token,
+                    {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
+                    required_keys=("file_id",),
                 )
-                put_headers = {
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(part_len),
-                    "User-Agent": PROVIDER_USER_AGENT,
-                }
-                try:
-                    with _BoundedFileSliceReader(file_path, part_offset, part_len) as slice_reader:
-                        put_req = urllib.request.Request(
-                            upload_url,
-                            data=slice_reader,  # type: ignore[arg-type]
-                            headers=put_headers,
-                            method="PUT",
-                        )
-                        with urllib.request.urlopen(put_req, timeout=self.timeout_sec) as resp_put:
-                            resp_put.read(4096)
-                except Exception as exc:
-                    raise self._map_http_error(exc) from exc
-
-                completed_parts.add(part_num)
-                if not guard.save_upload_state(
-                    sess_key,
-                    {
-                        "driveId": drive_id,
-                        "parentFolderId": parent_folder_id,
-                        "fileId": file_id,
-                        "uploadId": upload_id,
-                        "sha1": file_sha1,
-                        "fileSize": file_size,
-                        "partBytes": part_bytes,
-                        "completedParts": sorted(completed_parts),
-                    },
-                    upload_state_factory=upload_state_factory,
-                ):
-                    return {"aborted": True, "offsetBytes": global_cursor + part_offset}
-                done_in_file = part_offset + part_len
-                pct_after = int((global_cursor + done_in_file) * 100 // max(1, total_bytes))
-                if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
-                    return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
-
-            comp_res = self._post_alipan(
-                "/adrive/v1.0/openFile/complete",
-                access_token,
-                {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
-                required_keys=("file_id",),
-            )
+            except CloudProviderError as exc:
+                if resuming_file and exc.reason == "not_found":
+                    guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
+                    active_partials.discard(rel_posix)
+                    ali_up_ledger.flush_header_if_changed()
+                raise
             comp_fid = str(comp_res.get("file_id") or "").strip()
             if not comp_fid:
                 raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
@@ -2707,6 +2869,7 @@ class AliyunDriveOpenTransferAdapter:
 
         def _walk_alipan(folder_id: str, rel_prefix: str) -> None:
             marker: str | None = None
+            seen_markers: set[str] = set()
             while True:
                 req_body: dict[str, Any] = {
                     "drive_id": drive_id,
@@ -2762,6 +2925,9 @@ class AliyunDriveOpenTransferAdapter:
                 next_marker = str(res.get("next_marker") or "").strip()
                 if not next_marker:
                     break
+                if next_marker in seen_markers:
+                    raise CloudProviderError("provider_error", "阿里云盘目录分页游标出现重复循环")
+                seen_markers.add(next_marker)
                 marker = next_marker
 
         _walk_alipan(root_folder_id, "")
@@ -2835,6 +3001,10 @@ class AliyunDriveOpenTransferAdapter:
                     is_live=guard.is_live,
                 )
             ):
+                if rel_posix in partial_files:
+                    partial_files.pop(rel_posix, None)
+                    if not ali_dl_ledger.flush_header_if_changed():
+                        return {"aborted": True, "offsetBytes": global_cursor}
                 global_cursor += f_size
                 pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
                 if pct_done != last_skip_pct:
@@ -2975,18 +3145,26 @@ class RealHttpCloudProviderGateway:
         code_verifier = str(meta.get("codeVerifier") or "").strip()
         if qr_time or qr_sign or code_verifier:
             with self._pkce_lock:
-                if code_verifier and qr_code_token not in self._pkce_verifiers:
-                    if len(self._pkce_verifiers) >= 64:
-                        self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
-                    self._pkce_verifiers[qr_code_token] = code_verifier
+                if code_verifier:
+                    if qr_code_token in self._pkce_verifiers:
+                        existing_v = self._pkce_verifiers.pop(qr_code_token)
+                        self._pkce_verifiers[qr_code_token] = existing_v or code_verifier
+                    else:
+                        if len(self._pkce_verifiers) >= 64:
+                            self._pkce_verifiers.pop(next(iter(self._pkce_verifiers)))
+                        self._pkce_verifiers[qr_code_token] = code_verifier
                 if qr_time or qr_sign:
-                    if qr_code_token not in self._qr_115_meta and len(self._qr_115_meta) >= 64:
-                        self._qr_115_meta.pop(next(iter(self._qr_115_meta)))
-                    entry = self._qr_115_meta.setdefault(qr_code_token, {})
+                    if qr_code_token in self._qr_115_meta:
+                        entry = self._qr_115_meta.pop(qr_code_token)
+                    else:
+                        if len(self._qr_115_meta) >= 64:
+                            self._qr_115_meta.pop(next(iter(self._qr_115_meta)))
+                        entry = {}
                     if qr_time and not entry.get("time"):
                         entry["time"] = qr_time
                     if qr_sign and not entry.get("sign"):
                         entry["sign"] = qr_sign
+                    self._qr_115_meta[qr_code_token] = entry
 
     def _oauth_urls(self, provider_id: str) -> tuple[str, str]:
         if provider_id not in self.ENDPOINTS:
@@ -3366,6 +3544,9 @@ class RealHttpCloudProviderGateway:
             status_str = str(data.get("status") or "").lower()
             code_str = str(data.get("code") or data.get("errno") or "").strip()
             if status_str in ("expired", "qrcodeexpired") or code_str in ("40140119",):
+                with self._pkce_lock:
+                    self._pkce_verifiers.pop(qr_code_token, None)
+                    self._qr_115_meta.pop(qr_code_token, None)
                 return {"status": "expired"}
             inner = data.get("data") if isinstance(data.get("data"), dict) else data
             access_tok = str(inner.get("access_token") or data.get("access_token") or "").strip()
@@ -3675,16 +3856,19 @@ class CloudSyncBackend:
         )
         self.gateway: CloudProviderGateway = gateway or RealHttpCloudProviderGateway()
         self.wall_clock = wall_clock
+        self._has_custom_artifact_remover = artifact_remover is not None
         self._artifact_remover = artifact_remover or (lambda p: p.unlink(missing_ok=True))
         self._checkpoint_saver_hook = checkpoint_saver_hook
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
         self._refresh_locks: dict[str, threading.Lock] = {}
+        self._qr_poll_locks: dict[str, threading.Lock] = {}
         self._job_cond = threading.Condition(self._lock)
         self._active_io_handles: dict[str, int] = {}
         self._active_task_io_handles: dict[tuple[str, str], int] = {}
         self._worker_quiesce_timeout_sec = max(0.2, float(worker_quiesce_timeout_sec))
         self._job_queue: list[tuple[int, str, str, int]] = []
+        self._active_job: tuple[int, str, str, int] | None = None
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._scheduler_poll_sec = max(0.05, float(scheduler_poll_sec))
@@ -3947,7 +4131,40 @@ class CloudSyncBackend:
                 "tokenPersistPending": token_persist_pending,
             }
 
-    def _pause_and_checkpoint_account_locked(self, account_id: str) -> None:
+    def _fence_and_quiesce_account_locked(self, account_id: str) -> None:
+        acct = self._state["accounts"].get(account_id)
+        if isinstance(acct, dict):
+            acct["schedulerFrozen"] = True
+            for task in acct.get("tasks") or []:
+                task["runSeq"] = int(task.get("runSeq", 0)) + 1
+        self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+        self._job_queue = [j for j in self._job_queue if j[1] != account_id]
+        if not self._wait_for_account_io_quiescence_locked(account_id):
+            raise RuntimeError("account io did not quiesce")
+
+    def _transfer_pending_cleanup_to_deferred_locked(self, account_id: str, acct: dict[str, Any]) -> None:
+        pending = list(acct.get("cleanupPendingArtifacts") or [])
+        if not pending:
+            acct["cleanupPendingArtifacts"] = []
+            return
+        acct_dir = self.state_dir / "accounts" / self._account_storage_slug(account_id)
+        protected = {str(acct_dir), str(acct_dir / "checkpoints.json")}
+        deferred = list(acct.get("deferredPartialCleanup") or [])
+        moved_set: set[str] = set()
+        for raw_item in pending:
+            if not isinstance(raw_item, str) or not raw_item or raw_item in protected:
+                continue
+            moved_set.add(raw_item)
+            if raw_item not in deferred:
+                deferred.append(raw_item)
+        if moved_set:
+            for task in acct.get("tasks") or []:
+                if isinstance(task, dict) and isinstance(task.get("partialArtifacts"), list):
+                    task["partialArtifacts"] = [p for p in task["partialArtifacts"] if p not in moved_set]
+        acct["deferredPartialCleanup"] = deferred
+        acct["cleanupPendingArtifacts"] = []
+
+    def _pause_and_checkpoint_account_locked(self, account_id: str, *, bump_run_seq: bool = True) -> None:
         acct = self._state["accounts"].get(account_id)
         if not isinstance(acct, dict):
             return
@@ -3957,7 +4174,8 @@ class CloudSyncBackend:
         acct["schedulerFrozen"] = True
         checkpoints: dict[str, Any] = dict(acct.get("checkpoints") or {})
         for task in acct.get("tasks") or []:
-            task["runSeq"] = int(task.get("runSeq", 0)) + 1
+            if bump_run_seq:
+                task["runSeq"] = int(task.get("runSeq", 0)) + 1
             if task.get("serverConfirmedCompleted"):
                 continue
             status = task.get("status")
@@ -4014,16 +4232,14 @@ class CloudSyncBackend:
             prev_queue = list(self._job_queue)
             try:
                 if isinstance(active_id, str) and active_id in self._state["accounts"]:
-                    self._pause_and_checkpoint_account_locked(active_id)
-                    self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
-                    self._job_queue = [j for j in self._job_queue if j[1] != active_id]
-                    if not self._wait_for_account_io_quiescence_locked(active_id):
-                        raise RuntimeError("account io did not quiesce before switching App ID")
+                    self._fence_and_quiesce_account_locked(active_id)
+                    self._pause_and_checkpoint_account_locked(active_id, bump_run_seq=False)
                     # Invalidate old app tokens — never carry old app user tokens into new App ID
-                    self._state["accounts"][active_id]["accessToken"] = ""
-                    self._state["accounts"][active_id]["refreshToken"] = ""
-                    self._state["accounts"][active_id]["authorizedAppId"] = old_app_id
-                    self._state["accounts"][active_id]["cleanupPendingArtifacts"] = []
+                    active_acct = self._state["accounts"][active_id]
+                    active_acct["accessToken"] = ""
+                    active_acct["refreshToken"] = ""
+                    active_acct["authorizedAppId"] = old_app_id
+                    self._transfer_pending_cleanup_to_deferred_locked(active_id, active_acct)
                 else:
                     self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
                 self._state["activeAccountId"] = None
@@ -4128,6 +4344,19 @@ class CloudSyncBackend:
             and str(cur_pending.get("qrCodeToken") or "") == expected_qr_token
         )
 
+    def _get_qr_poll_lock(self, qr_token: str) -> threading.Lock:
+        with self._lock:
+            lock = self._qr_poll_locks.get(qr_token)
+            if lock is None:
+                if len(self._qr_poll_locks) >= 64:
+                    for stale_k, stale_lock in list(self._qr_poll_locks.items()):
+                        if not stale_lock.locked():
+                            self._qr_poll_locks.pop(stale_k, None)
+                            break
+                lock = threading.Lock()
+                self._qr_poll_locks[qr_token] = lock
+            return lock
+
     def poll_qr_session(self) -> dict[str, Any]:
         with self._lock:
             expected_epoch = int(self._state["sessionEpoch"])
@@ -4153,165 +4382,173 @@ class CloudSyncBackend:
                         pending["qrSign"] = prev_sign
                 return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
             qr_token = str(pending["qrCodeToken"])
-            pending_snapshot = dict(pending)
 
-        seed_fn = getattr(self.gateway, "seed_qr_session_meta", None)
-        if callable(seed_fn):
-            seed_fn(qr_token, pending_snapshot)
-        try:
-            poll_res = self.gateway.poll_device_auth(self.provider_id, saved_app_id, qr_token)
-        except CloudProviderError as exc:
+        with self._get_qr_poll_lock(qr_token):
+            with self._lock:
+                if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                    return {**self.get_status(), "pollStatus": "stale"}
+                pending_cur = self._state.get("pendingQr")
+                assert isinstance(pending_cur, dict)
+                now_cur = int(self.wall_clock())
+                if int(pending_cur.get("expiresAt") or 0) < now_cur:
+                    return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
+                pending_snapshot = dict(pending_cur)
+
+            seed_fn = getattr(self.gateway, "seed_qr_session_meta", None)
+            if callable(seed_fn):
+                seed_fn(qr_token, pending_snapshot)
+            try:
+                poll_res = self.gateway.poll_device_auth(self.provider_id, saved_app_id, qr_token)
+            except CloudProviderError as exc:
+                with self._lifecycle_lock, self._lock:
+                    if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                        return {**self.get_status(), "pollStatus": "stale"}
+                    if exc.reason == "invalid_app_id":
+                        prev_exc = self._state.get("exceptionType")
+                        self._state["exceptionType"] = "app_id_invalid"
+                        try:
+                            self._persist_locked()
+                        except (OSError, SecurityBoundaryError):
+                            self._state["exceptionType"] = prev_exc
+                raise SecurityBoundaryError(
+                    exc.reason,
+                    exc.message,
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                ) from exc
+
+            status_str = str(poll_res.get("status") or "pending")
+            if status_str == "expired":
+                with self._lifecycle_lock, self._lock:
+                    if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                        return {**self.get_status(), "pollStatus": "stale"}
+                    if isinstance(self._state.get("pendingQr"), dict):
+                        prev_pending = copy.deepcopy(self._state["pendingQr"])
+                        self._state["pendingQr"]["expiresAt"] = int(self.wall_clock()) - 1
+                        self._state["pendingQr"]["codeVerifier"] = ""
+                        self._state["pendingQr"]["qrSign"] = ""
+                        try:
+                            self._persist_locked()
+                        except Exception:
+                            self._state["pendingQr"] = prev_pending
+                            raise
+                    return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
+            if status_str != "authorized":
+                with self._lifecycle_lock, self._lock:
+                    if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
+                        return {**self.get_status(), "pollStatus": "stale"}
+                    return {**self.get_status(), "pollStatus": "pending"}
+
+            acct_id = str(poll_res.get("accountId") or "").strip()
+            if not SAFE_ACCOUNT_ID_RE.fullmatch(acct_id):
+                raise SecurityBoundaryError(
+                    "INVALID_PROVIDER_ACCOUNT_ID",
+                    "云盘平台返回的稳定账号标识无效",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+
             with self._lifecycle_lock, self._lock:
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
-                if exc.reason == "invalid_app_id":
-                    prev_exc = self._state.get("exceptionType")
-                    self._state["exceptionType"] = "app_id_invalid"
+                state_snapshot = copy.deepcopy(self._state)
+                prev_queue = list(self._job_queue)
+                old_active_id = self._state.get("activeAccountId")
+                epoch_advanced = False
+                if isinstance(old_active_id, str) and old_active_id in self._state["accounts"]:
                     try:
-                        self._persist_locked()
-                    except (OSError, SecurityBoundaryError):
-                        self._state["exceptionType"] = prev_exc
-            raise SecurityBoundaryError(
-                exc.reason,
-                exc.message,
-                int(HTTPStatus.SERVICE_UNAVAILABLE),
-            ) from exc
+                        self._fence_and_quiesce_account_locked(old_active_id)
+                        epoch_advanced = True
+                        self._pause_and_checkpoint_account_locked(old_active_id, bump_run_seq=False)
+                        if old_active_id != acct_id:
+                            old_acct = self._state["accounts"][old_active_id]
+                            old_acct["accessToken"] = ""
+                            old_acct["refreshToken"] = ""
+                            self._transfer_pending_cleanup_to_deferred_locked(old_active_id, old_acct)
+                    except Exception as exc:
+                        self._state = state_snapshot
+                        self._job_queue = prev_queue
+                        self._reconcile_restored_jobs_locked()
+                        raise SecurityBoundaryError(
+                            "pause_failed",
+                            "暂停当前传输任务或保存断点失败，无法完成账号切换或重授权",
+                            int(HTTPStatus.CONFLICT),
+                        ) from exc
 
-        status_str = str(poll_res.get("status") or "pending")
-        if status_str == "expired":
-            with self._lifecycle_lock, self._lock:
-                if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
-                    return {**self.get_status(), "pollStatus": "stale"}
-                if isinstance(self._state.get("pendingQr"), dict):
-                    prev_pending = copy.deepcopy(self._state["pendingQr"])
-                    self._state["pendingQr"]["expiresAt"] = int(self.wall_clock()) - 1
-                    self._state["pendingQr"]["codeVerifier"] = ""
-                    self._state["pendingQr"]["qrSign"] = ""
-                    try:
-                        self._persist_locked()
-                    except Exception:
-                        self._state["pendingQr"] = prev_pending
-                        raise
-                return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
-        if status_str != "authorized":
-            with self._lifecycle_lock, self._lock:
-                if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
-                    return {**self.get_status(), "pollStatus": "stale"}
-                return {**self.get_status(), "pollStatus": "pending"}
+                existing = self._state["accounts"].get(acct_id)
+                if isinstance(existing, dict):
+                    existing["accountName"] = str(poll_res.get("accountName") or existing.get("accountName") or acct_id)
+                    existing["quotaUsedText"] = str(poll_res.get("quotaUsedText") or existing.get("quotaUsedText") or "0 B")
+                    existing["quotaTotalText"] = str(poll_res.get("quotaTotalText") or existing.get("quotaTotalText") or "--")
+                    existing["accessToken"] = str(poll_res.get("accessToken") or "")
+                    existing["refreshToken"] = str(poll_res.get("refreshToken") or "")
+                    existing["authorizedAppId"] = saved_app_id
+                    existing["schedulerFrozen"] = False
+                    self._transfer_pending_cleanup_to_deferred_locked(acct_id, existing)
+                    self._reclaim_deferred_partials_locked(existing, pool_ready=self.sandbox.is_pool_ready())
+                    existing.pop("tokenPersistPending", None)
+                    for t in existing.get("tasks") or []:
+                        suspended_sched = bool(t.pop("scheduleSuspendedOnLogout", False))
+                        if (
+                            t.pop("wasQueuedBeforeLogout", False)
+                            and t.get("status") == "paused"
+                            and int(t.get("checkpointOffsetBytes", 0)) == 0
+                        ):
+                            t["status"] = "queued"
+                            t["lastRunText"] = "已恢复周期调度"
+                        elif (
+                            suspended_sched
+                            and t.get("status") == "paused"
+                            and str(t.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
+                        ):
+                            t["retryOnSchedule"] = True
+                            t["lastRunText"] = "账号已恢复连接 · 等待周期自动续传"
+                else:
+                    self._state["accounts"][acct_id] = {
+                        "providerId": self.provider_id,
+                        "accountId": acct_id,
+                        "accountName": str(poll_res.get("accountName") or acct_id),
+                        "quotaUsedText": str(poll_res.get("quotaUsedText") or "0 B"),
+                        "quotaTotalText": str(poll_res.get("quotaTotalText") or "--"),
+                        "accessToken": str(poll_res.get("accessToken") or ""),
+                        "refreshToken": str(poll_res.get("refreshToken") or ""),
+                        "authorizedAppId": saved_app_id,
+                        "schedulerFrozen": False,
+                        "completedPaths": [],
+                        "tasks": [],
+                        "checkpoints": {},
+                        "directoryCache": {},
+                        "incrementalManifest": {},
+                        "logs": [],
+                        "cleanupPendingArtifacts": [],
+                        "deferredPartialCleanup": [],
+                    }
 
-        acct_id = str(poll_res.get("accountId") or "").strip()
-        if not SAFE_ACCOUNT_ID_RE.fullmatch(acct_id):
-            raise SecurityBoundaryError(
-                "INVALID_PROVIDER_ACCOUNT_ID",
-                "云盘平台返回的稳定账号标识无效",
-                int(HTTPStatus.BAD_GATEWAY),
-            )
-
-        with self._lifecycle_lock, self._lock:
-            if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
-                return {**self.get_status(), "pollStatus": "stale"}
-            state_snapshot = copy.deepcopy(self._state)
-            prev_queue = list(self._job_queue)
-            old_active_id = self._state.get("activeAccountId")
-            epoch_advanced = False
-            if isinstance(old_active_id, str) and old_active_id in self._state["accounts"]:
-                try:
-                    self._pause_and_checkpoint_account_locked(old_active_id)
+                if not epoch_advanced:
                     self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
-                    epoch_advanced = True
-                    self._job_queue = [j for j in self._job_queue if j[1] != old_active_id]
-                    if not self._wait_for_account_io_quiescence_locked(old_active_id):
-                        raise RuntimeError("account io did not quiesce before qr authorization commit")
-                    if old_active_id != acct_id:
-                        old_acct = self._state["accounts"][old_active_id]
-                        old_acct["accessToken"] = ""
-                        old_acct["refreshToken"] = ""
-                        old_acct["cleanupPendingArtifacts"] = []
-                except Exception as exc:
+                self._state["activeAccountId"] = acct_id
+                self._state["pendingQr"] = None
+                self._state["exceptionType"] = None
+                acct_work_path = self.state_dir / "accounts" / self._account_storage_slug(acct_id)
+                acct_work_existed = acct_work_path.exists() or acct_work_path.is_symlink()
+                try:
+                    if not isinstance(existing, dict):
+                        self._account_work_dir(acct_id)
+                    self._persist_locked()
+                except Exception:
                     self._state = state_snapshot
                     self._job_queue = prev_queue
                     self._reconcile_restored_jobs_locked()
-                    raise SecurityBoundaryError(
-                        "pause_failed",
-                        "暂停当前传输任务或保存断点失败，无法完成账号切换或重授权",
-                        int(HTTPStatus.CONFLICT),
-                    ) from exc
-
-            existing = self._state["accounts"].get(acct_id)
-            if isinstance(existing, dict):
-                existing["accountName"] = str(poll_res.get("accountName") or existing.get("accountName") or acct_id)
-                existing["quotaUsedText"] = str(poll_res.get("quotaUsedText") or existing.get("quotaUsedText") or "0 B")
-                existing["quotaTotalText"] = str(poll_res.get("quotaTotalText") or existing.get("quotaTotalText") or "--")
-                existing["accessToken"] = str(poll_res.get("accessToken") or "")
-                existing["refreshToken"] = str(poll_res.get("refreshToken") or "")
-                existing["authorizedAppId"] = saved_app_id
-                existing["schedulerFrozen"] = False
-                existing["cleanupPendingArtifacts"] = []
-                existing.pop("tokenPersistPending", None)
-                for t in existing.get("tasks") or []:
-                    suspended_sched = bool(t.pop("scheduleSuspendedOnLogout", False))
                     if (
-                        t.pop("wasQueuedBeforeLogout", False)
-                        and t.get("status") == "paused"
-                        and int(t.get("checkpointOffsetBytes", 0)) == 0
+                        not isinstance(existing, dict)
+                        and not acct_work_existed
+                        and acct_work_path.is_dir()
+                        and not acct_work_path.is_symlink()
                     ):
-                        t["status"] = "queued"
-                        t["lastRunText"] = "已恢复周期调度"
-                    elif (
-                        suspended_sched
-                        and t.get("status") == "paused"
-                        and str(t.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
-                    ):
-                        t["retryOnSchedule"] = True
-                        t["lastRunText"] = "账号已恢复连接 · 等待周期自动续传"
-            else:
-                self._state["accounts"][acct_id] = {
-                    "providerId": self.provider_id,
-                    "accountId": acct_id,
-                    "accountName": str(poll_res.get("accountName") or acct_id),
-                    "quotaUsedText": str(poll_res.get("quotaUsedText") or "0 B"),
-                    "quotaTotalText": str(poll_res.get("quotaTotalText") or "--"),
-                    "accessToken": str(poll_res.get("accessToken") or ""),
-                    "refreshToken": str(poll_res.get("refreshToken") or ""),
-                    "authorizedAppId": saved_app_id,
-                    "schedulerFrozen": False,
-                    "completedPaths": [],
-                    "tasks": [],
-                    "checkpoints": {},
-                    "directoryCache": {},
-                    "incrementalManifest": {},
-                    "logs": [],
-                    "cleanupPendingArtifacts": [],
-                    "deferredPartialCleanup": [],
-                }
-
-            if not epoch_advanced:
-                self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
-            self._state["activeAccountId"] = acct_id
-            self._state["pendingQr"] = None
-            self._state["exceptionType"] = None
-            acct_work_path = self.state_dir / "accounts" / self._account_storage_slug(acct_id)
-            acct_work_existed = acct_work_path.exists() or acct_work_path.is_symlink()
-            try:
-                if not isinstance(existing, dict):
-                    self._account_work_dir(acct_id)
-                self._persist_locked()
-            except Exception:
-                self._state = state_snapshot
-                self._job_queue = prev_queue
-                self._reconcile_restored_jobs_locked()
-                if (
-                    not isinstance(existing, dict)
-                    and not acct_work_existed
-                    and acct_work_path.is_dir()
-                    and not acct_work_path.is_symlink()
-                ):
-                    try:
-                        acct_work_path.rmdir()
-                    except OSError:
-                        pass
-                raise
-            return {**self.get_status(), "pollStatus": "authorized"}
+                        try:
+                            acct_work_path.rmdir()
+                        except OSError:
+                            pass
+                    raise
+                return {**self.get_status(), "pollStatus": "authorized"}
 
     def _get_refresh_lock(self, account_id: str) -> threading.Lock:
         with self._lock:
@@ -5010,11 +5247,18 @@ class CloudSyncBackend:
                     pass
         return False
 
+    def create_nas_subdirectory(self, *, parent_path: str, name: str) -> tuple[str, list[str]]:
+        with self._lock:
+            created = self.sandbox.create_subdirectory(parent_path, name)
+            dirs = self.sandbox.list_directories(parent_path)
+            return created, dirs
+
     def _reclaim_deferred_partials_locked(self, acct: dict[str, Any], *, pool_ready: bool) -> bool:
         pending = list(acct.get("deferredPartialCleanup") or [])
         if not pending:
             return False
         remaining: list[str] = []
+        dir_candidates: list[Path] = []
         for raw_p in pending:
             if not isinstance(raw_p, str) or not raw_p:
                 continue
@@ -5022,11 +5266,29 @@ class CloudSyncBackend:
             if self._is_pool_path(p_obj) and not pool_ready:
                 remaining.append(raw_p)
                 continue
+            if p_obj.is_dir() and not p_obj.is_symlink():
+                dir_candidates.append(p_obj)
+                continue
             try:
                 if p_obj.exists() or p_obj.is_symlink():
                     self._artifact_remover(p_obj)
             except OSError:
                 remaining.append(raw_p)
+        for dir_path in dir_candidates:
+            if any(Path(f) == dir_path or dir_path in Path(f).parents for f in remaining):
+                remaining.append(str(dir_path))
+                continue
+            try:
+                if dir_path.exists() and not dir_path.is_symlink():
+                    if self._has_custom_artifact_remover:
+                        try:
+                            self._artifact_remover(dir_path)
+                        except IsADirectoryError:
+                            shutil.rmtree(dir_path)
+                    else:
+                        shutil.rmtree(dir_path)
+            except OSError:
+                remaining.append(str(dir_path))
         if remaining != pending:
             acct["deferredPartialCleanup"] = remaining
             return True
@@ -5105,9 +5367,11 @@ class CloudSyncBackend:
     ) -> None:
         if self._stop_event.is_set():
             return
+        job_key = (worker_epoch, account_id, task_id, run_seq)
         with self._lock:
             if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                 return
+            self._active_job = job_key
             acct = self._state["accounts"][account_id]
             task = next(t for t in acct.get("tasks", []) if t["id"] == task_id)
             saved_app_id = str(self._state.get("savedAppId") or "")
@@ -5128,8 +5392,6 @@ class CloudSyncBackend:
                     return
                 cur_acct = self._state["accounts"][account_id]
                 cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
-                prev_task = copy.deepcopy(cur_task)
-                prev_ckpts = copy.deepcopy(cur_acct.get("checkpoints") or {})
                 cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
                 cur_pct = int(cur_task.get("percent", 0))
                 cur_task["status"] = "paused"
@@ -5145,18 +5407,19 @@ class CloudSyncBackend:
                     "percent": cur_pct,
                     "savedAt": int(self.wall_clock()),
                 }
-                ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
                 try:
+                    ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
                     _write_bounded_private_json(
                         ckpt_file,
                         cur_acct["checkpoints"],
                         max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
                     )
+                except (OSError, SecurityBoundaryError):
+                    pass
+                try:
                     self._persist_locked()
                 except (OSError, SecurityBoundaryError):
-                    cur_task.clear()
-                    cur_task.update(prev_task)
-                    cur_acct["checkpoints"] = prev_ckpts
+                    cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
             return
         acct_slug = self._account_storage_slug(account_id)
         backend_ref = self
@@ -5619,20 +5882,25 @@ class CloudSyncBackend:
                 elif isinstance(exc, OSError) and not isinstance(exc, SecurityBoundaryError):
                     if str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
                         cur_task["retryOnSchedule"] = True
-                ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
                 try:
+                    ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
                     _write_bounded_private_json(
                         ckpt_file,
                         cur_acct["checkpoints"],
                         max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
                     )
+                except (OSError, SecurityBoundaryError):
+                    pass
+                try:
                     self._persist_locked()
                     dirty_progress = False
                 except (OSError, SecurityBoundaryError):
-                    pass
+                    cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
         finally:
-            if dirty_progress and self._stop_event.is_set():
-                with self._lock:
+            with self._lock:
+                if self._active_job == job_key:
+                    self._active_job = None
+                if dirty_progress and self._stop_event.is_set():
                     cur_acct = self._state["accounts"].get(account_id)
                     if (
                         isinstance(cur_acct, dict)
@@ -5725,15 +5993,21 @@ class CloudSyncBackend:
                     int(HTTPStatus.NOT_FOUND),
                 )
             if action == "delete":
+                prev_task = copy.deepcopy(task)
+                prev_queue = list(self._job_queue)
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 self._job_queue = [
                     j for j in self._job_queue if not (j[1] == active_id and j[2] == task_id)
                 ]
                 if not self._wait_for_task_io_quiescence_locked(active_id, task_id):
+                    task.clear()
+                    task.update(prev_task)
+                    self._job_queue = prev_queue
+                    self._reconcile_restored_jobs_locked()
                     raise SecurityBoundaryError(
                         "TASK_IO_BUSY",
-                        "该任务当前仍有正在写入磁盘的传输句柄未能停止，已通知暂停，请稍后重试删除",
+                        "该任务当前仍有正在写入磁盘的传输句柄未能停止，请稍后重试删除",
                         int(HTTPStatus.CONFLICT),
                     )
                 acct = self._state["accounts"].get(active_id)
@@ -5836,6 +6110,15 @@ class CloudSyncBackend:
                         "已完成同步校验的任务不可恢复续传，请改用立即运行",
                         int(HTTPStatus.CONFLICT),
                     )
+                if action == "resume" and task.get("status") in ("transferring", "confirming"):
+                    cur_job_key = (
+                        int(self._state["sessionEpoch"]),
+                        active_id,
+                        task_id,
+                        int(task.get("runSeq", 0)),
+                    )
+                    if self._active_job == cur_job_key or any(j == cur_job_key for j in self._job_queue):
+                        return {"ok": True, "task": self._public_task_view(task)}
                 prev_task = copy.deepcopy(task)
                 ckpts = acct.setdefault("checkpoints", {})
                 had_ckpt = task_id in ckpts
@@ -5906,14 +6189,12 @@ class CloudSyncBackend:
                 snapshot_before = copy.deepcopy(self._state)
                 prev_queue = list(self._job_queue)
                 try:
-                    self._pause_and_checkpoint_account_locked(active_id)
-                    self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
-                    self._job_queue = [j for j in self._job_queue if j[1] != active_id]
-                    if not self._wait_for_account_io_quiescence_locked(active_id):
-                        raise RuntimeError("account io did not quiesce before logout")
+                    self._fence_and_quiesce_account_locked(active_id)
+                    self._pause_and_checkpoint_account_locked(active_id, bump_run_seq=False)
+                    acct = self._state["accounts"][active_id]
                     acct["accessToken"] = ""
                     acct["refreshToken"] = ""
-                    acct["cleanupPendingArtifacts"] = []
+                    self._transfer_pending_cleanup_to_deferred_locked(active_id, acct)
                     self._state["activeAccountId"] = None
                     self._state["pendingQr"] = None
                     self._state["exceptionType"] = None
@@ -6010,15 +6291,16 @@ class CloudSyncBackend:
 
             if failed_artifacts:
                 # Keep activeAccountId bound so user can click "继续清理" (`continue_cleanup`) for the same account!
-                prev_pending = list(acct.get("cleanupPendingArtifacts") or [])
-                prev_deferred = list(acct.get("deferredPartialCleanup") or [])
                 acct["cleanupPendingArtifacts"] = failed_artifacts
                 acct["deferredPartialCleanup"] = []
                 try:
                     self._persist_locked()
                 except Exception:
-                    acct["cleanupPendingArtifacts"] = prev_pending
-                    acct["deferredPartialCleanup"] = prev_deferred
+                    acct.clear()
+                    acct.update(acct_snapshot)
+                    self._state["sessionEpoch"] = prev_epoch
+                    self._job_queue = prev_queue
+                    self._reconcile_restored_jobs_locked()
                     raise
                 return {
                     "ok": False,
@@ -6196,6 +6478,39 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
         super().handle_api_get(base_prefix, sub_path, query)
 
+    def _read_optional_empty_json_object(self, *, max_bytes: int = 4096) -> None:
+        if "Transfer-Encoding" in self.headers and "Content-Length" not in self.headers:
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "不支持无 Content-Length 的分块请求体",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        raw_cl = (self.headers.get("Content-Length") or "").strip()
+        if not raw_cl:
+            return
+        try:
+            content_len = int(raw_cl)
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "请求长度头格式无效",
+                int(HTTPStatus.BAD_REQUEST),
+            ) from exc
+        if content_len < 0:
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "请求长度头无效",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if content_len > max_bytes:
+            raise SecurityBoundaryError(
+                "PAYLOAD_OUT_OF_BOUNDS",
+                f"请求体大小不得超过 {max_bytes} 字节",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if content_len > 0:
+            self._read_json_object(max_bytes=max_bytes, allowed_keys=set())
+
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/appid/verify":
             if not self._require_auth(mutate=True, risk_weight=3):
@@ -6208,15 +6523,15 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/auth/qr/start":
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
-            self._drain_small_request_body()
+            self._read_optional_empty_json_object()
             res = self.cs_server.backend.start_qr_session()
             self._send_json(HTTPStatus.OK, res)
             return
 
         if sub_path == "/api/auth/qr/poll":
-            if not self._require_auth(mutate=True, risk_weight=1):
+            if not self._require_auth(mutate=True, risk_weight=0):
                 return
-            self._drain_small_request_body()
+            self._read_optional_empty_json_object()
             res = self.cs_server.backend.poll_qr_session()
             self._send_json(HTTPStatus.OK, res)
             return
@@ -6224,7 +6539,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/auth/health-check":
             if not self._require_auth(mutate=True, risk_weight=1):
                 return
-            self._drain_small_request_body()
+            self._read_optional_empty_json_object()
             res = self.cs_server.backend.check_connection_health()
             self._send_json(HTTPStatus.OK, res)
             return
@@ -6276,6 +6591,12 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                         int(HTTPStatus.BAD_REQUEST),
                     )
                 if raw_action == "continue_cleanup":
+                    if "wipeLocalData" in body and body["wipeLocalData"] is False:
+                        raise SecurityBoundaryError(
+                            "CONFLICTING_LOGOUT_INTENT",
+                            "continue_cleanup 仅可用于继续执行清理并退出，不能与 wipeLocalData=false 同时指定",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
                     body_preview_wipe = True
             expected_acct, expected_epoch = self._req_expected_identity(body)
             try:
@@ -6305,11 +6626,10 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                 self._opt_str(body, "parentPath")
                 or self.cs_server.backend.sandbox.default_logical_root
             )
-            created = self.cs_server.backend.sandbox.create_subdirectory(
-                parent,
-                self._opt_str(body, "name"),
+            created, dirs = self.cs_server.backend.create_nas_subdirectory(
+                parent_path=parent,
+                name=self._opt_str(body, "name"),
             )
-            dirs = self.cs_server.backend.sandbox.list_directories(parent)
             self._send_json(HTTPStatus.OK, {"ok": True, "path": created, "directories": dirs})
             return
 
@@ -6342,16 +6662,29 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks/action":
-            body_peek_auth = self._require_auth(mutate=True, risk_weight=3)
-            if not body_peek_auth:
+            if not self._require_auth(mutate=True, risk_weight=0):
                 return
             body = self._read_json_object(
                 allowed_keys={"taskId", "action", "expectedAccountId", "expectedSessionEpoch"}
             )
+            task_id_val = self._opt_str(body, "taskId")
+            action_val = self._opt_str(body, "action")
             expected_acct, expected_epoch = self._req_expected_identity(body)
+            if action_val == "delete":
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=5,
+                    destructive=True,
+                )
+            else:
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=3,
+                    destructive=False,
+                )
             res = self.cs_server.backend.mutate_task(
-                task_id=self._opt_str(body, "taskId"),
-                action=self._opt_str(body, "action"),
+                task_id=task_id_val,
+                action=action_val,
                 expected_account_id=expected_acct,
                 expected_session_epoch=expected_epoch,
                 require_expected_identity=True,
@@ -6382,7 +6715,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
-    parser.add_argument("--native-access-file", type=Path, default=Path(_raw_na) if _raw_na else None)
+    parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
@@ -6391,10 +6724,16 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
 
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_na = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_na) if _raw_na else None)
+    )
     admin_users, proxy_token = load_native_access_and_proxy_token(
-        native_access_file=args.native_access_file,
+        native_access_file=effective_na,
         proxy_token_file=args.proxy_token_file,
         owner_uid=owner_uid,
+        optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
     backend = CloudSyncBackend(
@@ -6422,7 +6761,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
                 proxy_token=None,
                 cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
-                require_account_header=bool(args.native_access_file),
+                require_account_header=bool(admin_users is not None),
                 default_dedicated_socket=default_socket,
             )
             health_srv = CloudSyncHTTPServer(
@@ -6442,13 +6781,17 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
             except KeyboardInterrupt:
                 pass
         finally:
-            backend.close()
-            if unix_srv is not None:
-                unix_srv.server_close()
-            if health_started and health_srv is not None:
-                health_srv.shutdown()
-            if health_srv is not None:
-                health_srv.server_close()
+            try:
+                if unix_srv is not None:
+                    unix_srv.server_close()
+            finally:
+                try:
+                    if health_started and health_srv is not None:
+                        health_srv.shutdown()
+                    if health_srv is not None:
+                        health_srv.server_close()
+                finally:
+                    backend.close()
         return 0
 
     srv: CloudSyncHTTPServer | None = None
@@ -6469,7 +6812,9 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         except KeyboardInterrupt:
             pass
     finally:
-        backend.close()
-        if srv is not None:
-            srv.server_close()
+        try:
+            if srv is not None:
+                srv.server_close()
+        finally:
+            backend.close()
     return 0
