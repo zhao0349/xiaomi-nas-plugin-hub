@@ -1604,6 +1604,146 @@ class SecurityBaselineTest(unittest.TestCase):
                     ["/nas/pool0/u10001/data/Archive"],
                 )
 
+    def test_hub_login_rate_limiter_excludes_totp_prompt_and_server_storage_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat-limiter"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub-lim.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "hub-nas-limiter"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "bootstrap-secret-token-limiter-2026"
+            fake_clock = FakeMonotonicClock(1_000.0)
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=False,
+            )
+            hub_srv.login_limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, clock=fake_clock)
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                hport = hub_srv.server_address[1]
+                base = f"http://127.0.0.1:{hport}"
+
+                def post_login(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                    req = urllib.request.Request(
+                        f"{base}/api/auth/login",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        body = json.loads(exc.read().decode("utf-8"))
+                        exc.close()
+                        return exc.code, body
+
+                # Enroll TOTP using step-up bootstrap login
+                st0, _auth0 = post_login({"userId": "u10001", "token": boot_secret})
+                self.assertEqual(st0, 200)
+                secret_b32 = hub_srv.lan_auth.begin_totp_enrollment(current_secret=boot_secret)
+                step0 = 50_000_000
+                hub_srv.lan_auth.wall_clock = lambda: float(step0 * 30 + 5)  # type: ignore[method-assign]
+                hub_srv.lan_auth.confirm_totp_enrollment(code=compute_totp_code(secret_b32, for_time=step0 * 30))
+
+                # 1. Exhaust 4 of 5 allowed failures with wrong passwords -> 5th request WITHOUT TOTP gets MFA_TOTP_REQUIRED (NOT 429),
+                #    and subsequent request WITH valid TOTP succeeds cleanly!
+                for _ in range(4):
+                    st_bad, body_bad = post_login({"userId": "u10001", "token": "wrong-password-12345"})
+                    self.assertEqual(st_bad, 401)
+                    self.assertEqual(body_bad["errorCode"], "INVALID_CREDENTIALS")
+
+                st_prompt, body_prompt = post_login({"userId": "u10001", "token": boot_secret})
+                self.assertEqual(st_prompt, 401)
+                self.assertEqual(body_prompt["errorCode"], "MFA_TOTP_REQUIRED")
+
+                # Repeated TOTP prompt without TOTP code also MUST NOT trip rate limit!
+                st_prompt2, body_prompt2 = post_login({"userId": "u10001", "token": boot_secret})
+                self.assertEqual(st_prompt2, 401)
+                self.assertEqual(body_prompt2["errorCode"], "MFA_TOTP_REQUIRED")
+
+                step1 = step0 + 1
+                hub_srv.lan_auth.wall_clock = lambda: float(step1 * 30 + 5)  # type: ignore[method-assign]
+                st_ok, body_ok = post_login(
+                    {
+                        "userId": "u10001",
+                        "token": boot_secret,
+                        "totpCode": compute_totp_code(secret_b32, for_time=step1 * 30),
+                    }
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(body_ok["ok"])
+                self.assertEqual(body_ok["assurance"], "aal2")
+
+                # 2. Repeated AUTH_PERSIST_FAILED (e.g. disk full while persisting TOTP replay watermark) MUST NOT trip rate limit!
+                step2 = step1 + 1
+                hub_srv.lan_auth.wall_clock = lambda: float(step2 * 30 + 5)  # type: ignore[method-assign]
+                valid_code2 = compute_totp_code(secret_b32, for_time=step2 * 30)
+                with unittest.mock.patch(
+                    "hub.security.atomic_write_private_json",
+                    side_effect=OSError("disk full"),
+                ):
+                    for _ in range(6):
+                        st_pf, body_pf = post_login(
+                            {"userId": "u10001", "token": boot_secret, "totpCode": valid_code2}
+                        )
+                        self.assertEqual(st_pf, 503)
+                        self.assertEqual(body_pf["errorCode"], "AUTH_PERSIST_FAILED")
+
+                # Once storage recovers, valid login succeeds immediately without 429
+                st_rec, body_rec = post_login(
+                    {"userId": "u10001", "token": boot_secret, "totpCode": valid_code2}
+                )
+                self.assertEqual(st_rec, 200)
+                self.assertTrue(body_rec["ok"])
+
+                # 3. Repeated AUTH_CONFIG_CORRUPTED MUST NOT trip rate limit either
+                prev_corrupt = hub_srv.lan_auth._corrupted_reason
+                hub_srv.lan_auth._corrupted_reason = "corrupted test state"
+                try:
+                    for _ in range(6):
+                        st_cor, body_cor = post_login({"userId": "u10001", "token": boot_secret})
+                        self.assertEqual(st_cor, 503)
+                        self.assertEqual(body_cor["errorCode"], "AUTH_CONFIG_CORRUPTED")
+                finally:
+                    hub_srv.lan_auth._corrupted_reason = prev_corrupt
+
+                # 4. 5 actual INVALID_TOTP_CODE attempts STILL trigger 429 LOGIN_RATE_LIMITED
+                for _ in range(5):
+                    st_bad_totp, body_bad_totp = post_login(
+                        {"userId": "u10001", "token": boot_secret, "totpCode": "000000"}
+                    )
+                    self.assertEqual(st_bad_totp, 401)
+                    self.assertEqual(body_bad_totp["errorCode"], "INVALID_TOTP_CODE")
+
+                st_limited, body_limited = post_login(
+                    {"userId": "u10001", "token": boot_secret, "totpCode": "000000"}
+                )
+                self.assertEqual(st_limited, 429)
+                self.assertEqual(body_limited["errorCode"], "LOGIN_RATE_LIMITED")
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -901,7 +901,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             auth_ok, aal, err_code = self.hub_server.lan_auth.authenticate_login(provided_token, totp_code)
             if not auth_ok:
-                self.hub_server.login_limiter.record_failure(client_bucket)
+                if err_code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE"):
+                    self.hub_server.login_limiter.record_failure(client_bucket)
                 if err_code in ("AUTH_CONFIG_CORRUPTED", "AUTH_PERSIST_FAILED"):
                     self._send_json(
                         HTTPStatus.SERVICE_UNAVAILABLE,
