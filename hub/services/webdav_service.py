@@ -58,6 +58,23 @@ SCHEDULE_INTERVAL_SEC: dict[str, int] = {
     "24h": 86400,
 }
 SAFE_SUBFOLDER_RE = re.compile(r"^[^/\x00\\]{1,120}$")
+MAX_WEBDAV_STATE_JSON_BYTES = 16 * 1024 * 1024
+MAX_WEBDAV_SECRETS_JSON_BYTES = 16 * 1024 * 1024
+
+
+def _assert_bounded_private_json(payload: Any, *, max_bytes: int, label: str) -> None:
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise SecurityBoundaryError(
+            "FILE_TOO_LARGE",
+            f"WebDAV {label}序列化体积超出安全读写上限",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+
+def _write_bounded_private_json(path: Path, payload: Any, *, max_bytes: int, label: str) -> None:
+    _assert_bounded_private_json(payload, max_bytes=max_bytes, label=label)
+    atomic_write_private_json(path, payload, mode=0o600)
 
 
 def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> str:
@@ -394,7 +411,13 @@ class WebdavBackend:
         require_pool_ready: bool = True,
         require_pool_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
+        max_state_bytes: int = MAX_WEBDAV_STATE_JSON_BYTES,
+        max_secrets_bytes: int = MAX_WEBDAV_SECRETS_JSON_BYTES,
     ) -> None:
+        if max_state_bytes <= 0 or max_secrets_bytes <= 0:
+            raise ValueError("max_state_bytes and max_secrets_bytes must be positive integers")
+        self.max_state_bytes = int(max_state_bytes)
+        self.max_secrets_bytes = int(max_secrets_bytes)
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.state_file = self.state_dir / "webdav-state.json"
         self.secrets_file = self.state_dir / "webdav-secrets.json"
@@ -444,7 +467,11 @@ class WebdavBackend:
                 pass
 
     def _load_state(self) -> dict[str, Any]:
-        loaded = read_private_json(self.state_file, default=None)
+        loaded = read_private_json(
+            self.state_file,
+            default=None,
+            max_bytes=self.max_state_bytes,
+        )
         if isinstance(loaded, dict):
             now = int(self.wall_clock())
             tasks: list[dict[str, Any]] = []
@@ -477,7 +504,11 @@ class WebdavBackend:
     def _load_secrets_for_state(
         self, state: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        loaded = read_private_json(self.secrets_file, default={})
+        loaded = read_private_json(
+            self.secrets_file,
+            default={},
+            max_bytes=self.max_secrets_bytes,
+        )
         raw_disk: dict[str, Any] = {}
         if isinstance(loaded, dict):
             for k, v in loaded.items():
@@ -508,7 +539,12 @@ class WebdavBackend:
 
         if raw_disk != referenced_disk and self.secrets_file.exists():
             try:
-                atomic_write_private_json(self.secrets_file, referenced_disk, mode=0o600)
+                _write_bounded_private_json(
+                    self.secrets_file,
+                    referenced_disk,
+                    max_bytes=self.max_secrets_bytes,
+                    label="凭据存储",
+                )
                 raw_disk = referenced_disk
             except (OSError, SecurityBoundaryError):
                 pass
@@ -540,16 +576,55 @@ class WebdavBackend:
             for k, v in referenced_secrets.items()
             if self._disk_secrets.get(k) != v
         }
-        if new_or_changed:
-            staged_secrets = {**self._disk_secrets, **new_or_changed}
-            atomic_write_private_json(self.secrets_file, staged_secrets, mode=0o600)
+        staged_secrets = (
+            {**self._disk_secrets, **new_or_changed}
+            if new_or_changed
+            else None
+        )
+
+        # Pre-validate all candidate files before replacing any persisted file on disk,
+        # including the two-phase staged secrets payload that temporarily holds old + new secretRefs.
+        if staged_secrets is not None:
+            _assert_bounded_private_json(
+                staged_secrets,
+                max_bytes=self.max_secrets_bytes,
+                label="凭据存储",
+            )
+        _assert_bounded_private_json(
+            self._state,
+            max_bytes=self.max_state_bytes,
+            label="状态配置",
+        )
+        _assert_bounded_private_json(
+            referenced_secrets,
+            max_bytes=self.max_secrets_bytes,
+            label="凭据存储",
+        )
+
+        if staged_secrets is not None:
+            _write_bounded_private_json(
+                self.secrets_file,
+                staged_secrets,
+                max_bytes=self.max_secrets_bytes,
+                label="凭据存储",
+            )
             self._disk_secrets = staged_secrets
 
-        atomic_write_private_json(self.state_file, self._state, mode=0o600)
+        _write_bounded_private_json(
+            self.state_file,
+            self._state,
+            max_bytes=self.max_state_bytes,
+            label="状态配置",
+        )
 
         if self._disk_secrets != referenced_secrets:
             try:
-                atomic_write_private_json(self.secrets_file, referenced_secrets, mode=0o600)
+                _write_bounded_private_json(
+                    self.secrets_file,
+                    referenced_secrets,
+                    max_bytes=self.max_secrets_bytes,
+                    label="凭据存储",
+                )
                 self._disk_secrets = referenced_secrets
             except (OSError, SecurityBoundaryError):
                 pass

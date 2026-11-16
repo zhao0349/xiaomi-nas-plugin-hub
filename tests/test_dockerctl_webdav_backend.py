@@ -2271,6 +2271,167 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 backend2.close()
 
+    def test_webdav_enforces_symmetric_read_write_size_bounds_including_two_phase_staged_secrets(self) -> None:
+        from unittest import mock
+        from hub.services.webdav_service import (
+            MAX_WEBDAV_SECRETS_JSON_BYTES,
+            MAX_WEBDAV_STATE_JSON_BYTES,
+        )
+
+        self.assertEqual(MAX_WEBDAV_STATE_JSON_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(MAX_WEBDAV_SECRETS_JSON_BYTES, 16 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
+
+            # 1. Default 16 MiB bounds allow persisting & restarting with >1 MiB state and >1 MiB secrets
+            state_dir_1m = root / "wd-over-1mib"
+            b_large = WebdavBackend(
+                state_dir=state_dir_1m,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                # Write ~1.1 MiB of secrets across connections and >1 MiB state with many tasks
+                big_pw = "p" * (1_100_000)
+                conn = b_large.upsert_connection(
+                    name="BigSecretConn",
+                    url="https://dav.example.com/root",
+                    username="alice",
+                    password=big_pw,
+                )
+                # Populate >1 MiB state directly via tasks list and trigger a clean create_task persist
+                long_rem = "/" + ("a" * 2000)
+                b_large._state["tasks"] = [
+                    {
+                        "id": f"webdav-task-pad-{i}",
+                        "name": f"pad-{i}",
+                        "direction": "upload",
+                        "connectionId": conn["id"],
+                        "nasPath": "/nas/pool0/u10001/data/Photos",
+                        "remotePath": long_rem,
+                        "schedule": "manual",
+                        "scheduleLabel": "仅手动触发",
+                        "nextRunAt": None,
+                        "routeSummaryText": "",
+                        "status": "queued",
+                        "serverConfirmedCompleted": False,
+                        "lastRunText": "已保存",
+                    }
+                    for i in range(520)
+                ]
+                b_large.create_task(
+                    name="final-task",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    remote_path="/Photos",
+                    schedule="manual",
+                )
+                self.assertGreater((state_dir_1m / "webdav-state.json").stat().st_size, 1024 * 1024)
+                self.assertGreater((state_dir_1m / "webdav-secrets.json").stat().st_size, 1024 * 1024)
+            finally:
+                b_large.close()
+
+            b_reloaded = WebdavBackend(
+                state_dir=state_dir_1m,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                self.assertEqual(len(b_reloaded.get_status()["tasks"]), 521)
+                self.assertEqual(
+                    b_reloaded._resolve_connection_secret_locked(b_reloaded._state["connections"][0]),
+                    big_pw,
+                )
+            finally:
+                b_reloaded.close()
+
+            # 2. Tight limits enforce pre-write FILE_TOO_LARGE on state AND on two-phase staged_secrets
+            state_dir_tight = root / "wd-tight-bounds"
+            b_tight = WebdavBackend(
+                state_dir=state_dir_tight,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+                max_state_bytes=1800,
+                max_secrets_bytes=900,
+            )
+            try:
+                c1 = b_tight.upsert_connection(
+                    name="TightConn",
+                    url="https://dav.example.com/root",
+                    username="alice",
+                    password="A" * 450,
+                )
+                # Rotating to a 450-char password fits alone (<900 B) yet two-phase staged_secrets
+                # (old secretRef + new secretRef) exceeds 900 B -> rejected BEFORE touching disk!
+                before_secrets_raw = (state_dir_tight / "webdav-secrets.json").read_bytes()
+                before_state_raw = (state_dir_tight / "webdav-state.json").read_bytes()
+                with self.assertRaises(SecurityBoundaryError) as ctx_staged:
+                    b_tight.upsert_connection(
+                        connection_id=c1["id"],
+                        name="TightConn",
+                        url="https://dav.example.com/root",
+                        username="alice",
+                        password="B" * 450,
+                    )
+                self.assertEqual(ctx_staged.exception.code, "FILE_TOO_LARGE")
+                self.assertEqual((state_dir_tight / "webdav-secrets.json").read_bytes(), before_secrets_raw)
+                self.assertEqual((state_dir_tight / "webdav-state.json").read_bytes(), before_state_raw)
+                self.assertEqual(
+                    b_tight._resolve_connection_secret_locked(b_tight._state["connections"][0]),
+                    "A" * 450,
+                )
+
+                # Adding tasks beyond max_state_bytes rejects with FILE_TOO_LARGE & rolls back in-memory
+                t1 = b_tight.create_task(
+                    name="task-one",
+                    direction="upload",
+                    connection_id=c1["id"],
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    remote_path="/P1",
+                    schedule="manual",
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_state_full:
+                    b_tight.create_task(
+                        name="task-overflow-" + ("x" * 100),
+                        direction="upload",
+                        connection_id=c1["id"],
+                        nas_path="/nas/pool0/u10001/data/Photos",
+                        remote_path="/P2/" + ("y" * 200),
+                        schedule="manual",
+                    )
+                self.assertEqual(ctx_state_full.exception.code, "FILE_TOO_LARGE")
+                self.assertEqual([t["id"] for t in b_tight.get_status()["tasks"]], [t1["id"]])
+            finally:
+                b_tight.close()
+
+            # Restart with exact same tight bounds succeeds without FILE_TOO_LARGE
+            b_tight_restart = WebdavBackend(
+                state_dir=state_dir_tight,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+                max_state_bytes=1800,
+                max_secrets_bytes=900,
+            )
+            try:
+                self.assertEqual([t["id"] for t in b_tight_restart.get_status()["tasks"]], [t1["id"]])
+                self.assertEqual(
+                    b_tight_restart._resolve_connection_secret_locked(b_tight_restart._state["connections"][0]),
+                    "A" * 450,
+                )
+            finally:
+                b_tight_restart.close()
+
 
 if __name__ == "__main__":
     unittest.main()
