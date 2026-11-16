@@ -719,6 +719,74 @@ async function verifyContainedOpening() {
   const dmAppSource = fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8');
   assert.equal(/\bstyle\s*=/.test(dmAppSource), false, 'adapters/devicemanager/ui/app.js must not emit inline style= attributes under style-src self CSP');
 
+  // Verify Windows /C: drive prefix stripping in hub/web/navigation.js and fallback adapters/devicemanager/ui/app.js
+  const nav = require('../hub/web/navigation.js');
+  assert.equal(nav.basePrefix('/C:/plugin/10001/pluginhub/index.html', '/C:/plugin/10001/pluginhub/'), '/plugin/10001/pluginhub');
+  assert.equal(nav.basePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
+  assert.equal(nav.resourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'), '/plugin/10001/pluginhub/api/catalog');
+
+  const winPrefixRequests = [];
+  const winPrefixCtx = vm.createContext({
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: {
+      location: Object.freeze({ pathname: '/C:/index.html' }),
+      setInterval() { return ++nextTimer; },
+      clearInterval() {},
+    },
+    fetch(url, options) { winPrefixRequests.push({ url, options }); return new Promise(() => {}); },
+  });
+  vm.runInContext(dmAppSource, winPrefixCtx);
+  const winPrefixRoot = makeRoot();
+  winPrefixRoot.querySelector = sel =>
+    String(sel).indexOf('meta[') === 0 ? null : makeRoot().querySelector(sel);
+  const stopWin = winPrefixCtx.DeviceManagerUI.mount(winPrefixRoot, {});
+  assert.equal(winPrefixRequests[0].url, '/api/live');
+  stopWin();
+
+  // Verify hub/web/app.js reads updated meta tokens dynamically (not frozen at boot) and isolates Hub token from standalone plugins
+  let currentMetaTokens = { 'plugin-base-path': '/plugin/10001/pluginhub', 'session-token': '', 'csrf-token': '' };
+  const hubCalls = [];
+  const dynHubCtx = vm.createContext({
+    document: {
+      createElement: element,
+      querySelector(sel) {
+        const m = String(sel).match(/name="([^"]+)"/);
+        return m ? { content: currentMetaTokens[m[1]] || '' } : null;
+      },
+      getElementById() { return element('div'); },
+    },
+    window: {
+      location: Object.freeze({ pathname: '/C:/plugin/10001/pluginhub/index.html' }),
+      addEventListener() {},
+      setTimeout() { return 1; },
+      clearTimeout() {},
+    },
+    HubNavigation: nav,
+    fetch(url, options) {
+      hubCalls.push({ url, options });
+      return Promise.resolve({ ok: true, json: async () => ({ ok: true, catalog: { categories: [], packages: [], officialApps: [] } }), text: async () => '<html></html>' });
+    },
+  });
+  vm.runInContext(hubAppSource, dynHubCtx);
+  currentMetaTokens['session-token'] = 'fresh-hub-sess-2026';
+  currentMetaTokens['csrf-token'] = 'fresh-hub-csrf-2026';
+  await dynHubCtx.refreshCatalog();
+  assert.equal(hubCalls[hubCalls.length - 1].options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
+  await dynHubCtx.runMutation('install', { id: 'dockerctl', name: 'Docker' }, { disabled: false, textContent: '安装' });
+  const mutCall = hubCalls.find(c => c.url.endsWith('/api/install'));
+  assert.equal(mutCall.options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
+  assert.equal(mutCall.options.headers['X-CSRF-Token'], 'fresh-hub-csrf-2026');
+
+  // Verify openManagedPlugin sends X-Hub-Session ONLY to Hub-scoped /pluginhub/ routes, never to standalone plugin routes
+  dynHubCtx.DOMParser = class { parseFromString() { return { querySelector() { return null; } }; } };
+  await dynHubCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', installedVersion: '1.0', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
+  const standaloneFetch = hubCalls[hubCalls.length - 1];
+  assert.equal(standaloneFetch.url, '/plugin/10001/pcbackup/index.html');
+  assert.equal(standaloneFetch.options.headers, undefined);
+  await dynHubCtx.openManagedPlugin({ id: 'devicemanager', name: 'DM', installedVersion: '1.0', entryUrl: '/plugin/10001/pluginhub/apps/devicemanager/index.html#/' });
+  const hubChildFetch = hubCalls[hubCalls.length - 1];
+  assert.equal(hubChildFetch.options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
+
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 

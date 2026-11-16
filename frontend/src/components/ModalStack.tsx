@@ -28,13 +28,36 @@ export function ModalStackHost<TPayload = unknown>({
   renderFooter,
   busy = false,
 }: ModalStackHostProps<TPayload>): React.ReactElement | null {
+  const stackRootRef = useRef<HTMLDivElement | null>(null);
+  const rootNodeRef = useRef<
+    (Document & { getElementById?: (id: string) => HTMLElement | null })
+    | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+    | null
+  >(null);
   const topDialogRef = useRef<HTMLDivElement | null>(null);
   const prevStackLengthRef = useRef<number>(stack.length);
+
+  // Capture owning Document or ShadowRoot while mounted so focus restoration still finds trigger inside ShadowRoot after stack empties
+  useEffect(() => {
+    if (stack.length > 0) {
+      const node = (stackRootRef.current?.getRootNode?.() ??
+        topDialogRef.current?.getRootNode?.()) as
+        | (Document & { getElementById?: (id: string) => HTMLElement | null })
+        | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+        | undefined;
+      if (node) {
+        rootNodeRef.current = node;
+      }
+    }
+  }, [stack.length]);
 
   // Restore focus to the trigger control when a modal layer is popped
   useEffect(() => {
     if (stack.length < prevStackLengthRef.current && lastRestoredTriggerId) {
-      const triggerEl = document.getElementById(lastRestoredTriggerId);
+      const rootNode = rootNodeRef.current;
+      const triggerEl =
+        rootNode?.getElementById?.(lastRestoredTriggerId) ??
+        (typeof document !== 'undefined' ? document.getElementById(lastRestoredTriggerId) : null);
       if (triggerEl && typeof triggerEl.focus === 'function') {
         triggerEl.focus();
       }
@@ -44,7 +67,7 @@ export function ModalStackHost<TPayload = unknown>({
 
   // Lock background body scroll while any modal is open
   useEffect(() => {
-    if (stack.length === 0) {
+    if (stack.length === 0 || typeof document === 'undefined' || !document.body) {
       return;
     }
     const prevOverflow = document.body.style.overflow;
@@ -91,7 +114,12 @@ export function ModalStackHost<TPayload = unknown>({
           event.preventDefault();
           return;
         }
-        const activeEl = document.activeElement as HTMLElement | null;
+        const currentRoot = topDialogRef.current.getRootNode?.() as
+          | (Document | ShadowRoot)
+          | undefined;
+        const activeEl =
+          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+            (typeof document !== 'undefined' ? document.activeElement : null)) as HTMLElement | null;
         const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
         const nextIndex = cycleFocusIndex(
           currentIndex,
@@ -114,7 +142,7 @@ export function ModalStackHost<TPayload = unknown>({
   }
 
   return (
-    <div className="hg-modal-stack-root">
+    <div ref={stackRootRef} className="hg-modal-stack-root">
       {stack.map((entry, index) => {
         const isTop = index === stack.length - 1;
         const titleId = `hg-modal-title-${entry.id}`;

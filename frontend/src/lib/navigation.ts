@@ -22,11 +22,12 @@ export function resolveHubBasePrefix(
   pathname: string,
   injectedPrefix?: string | null,
 ): string {
-  const trimmedInjected = (injectedPrefix ?? '').trim();
+  const trimmedInjected = (injectedPrefix ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
   if (trimmedInjected.startsWith('/plugin/')) {
     return trimmedInjected.replace(/\/+$/, '');
   }
-  const match = (pathname || '').match(HUB_PATH_REGEX);
+  const cleanPathname = (pathname || '').replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+  const match = cleanPathname.match(HUB_PATH_REGEX);
   return match ? match[1] : '';
 }
 

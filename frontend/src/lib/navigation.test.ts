@@ -19,7 +19,7 @@ test('resolveHubBasePrefix prefers valid injected /plugin/ prefix and strips tra
   );
 });
 
-test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname', () => {
+test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname and injectedPrefix', () => {
   const paths = [
     '/plugin/10001/pluginhub/index.html',
     '/C:/plugin/10001/pluginhub/index.html',
@@ -33,6 +33,11 @@ test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname', 
       '/plugin/u10001/pluginhub/api/catalog',
     ],
   );
+  assert.equal(
+    resolveHubBasePrefix('/C:/plugin/10001/pluginhub/index.html', '/C:/plugin/10001/pluginhub/'),
+    '/plugin/10001/pluginhub',
+  );
+  assert.equal(resolveHubBasePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
 });
 
 test('buildHubResourceUrl resolves relative paths when prefix is empty (direct LAN root)', () => {

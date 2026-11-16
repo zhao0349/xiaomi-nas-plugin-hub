@@ -140,21 +140,27 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
 
   const canSave = useMemo(() => canSaveWebdavTask(formState), [formState]);
 
+  const { restoreTriggerFocus: restoreTaskTriggerFocus } = useModalKeyboardFocus({
+    layerId: 'webdav-parent-task-modal',
+    isOpen: taskModalOpen,
+    dialogRef: parentTaskDialogRef,
+    triggerElementId: 'webdav-open-task-modal-btn',
+    disabled: folderPickerTarget !== null,
+    onCancel: () => {
+      if (folderPickerTarget === null) {
+        setTaskModalOpen(false);
+      }
+    },
+  });
+
   const handleCloseParentTaskModal = () => {
     if (folderPickerTarget !== null) {
       // Child modal is on top; do not close parent
       return;
     }
     setTaskModalOpen(false);
+    restoreTaskTriggerFocus();
   };
-
-  useModalKeyboardFocus({
-    layerId: 'webdav-parent-task-modal',
-    isOpen: taskModalOpen,
-    dialogRef: parentTaskDialogRef,
-    triggerElementId: 'webdav-open-task-modal-btn',
-    onCancel: handleCloseParentTaskModal,
-  });
 
   const handleSaveTask = () => {
     if (!canSave) {
@@ -167,6 +173,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     );
     if (!feedback.allowedInFrontend) {
       setTaskModalOpen(false);
+      restoreTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
@@ -185,6 +192,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     };
     setSavedTasks((prev) => [nextTask, ...prev]);
     setTaskModalOpen(false);
+    restoreTaskTriggerFocus();
     setNotice(feedback.message);
   };
 

@@ -179,13 +179,26 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
 
-  useModalKeyboardFocus({
+  const { restoreTriggerFocus: restoreNewTaskTriggerFocus } = useModalKeyboardFocus({
     layerId: `download-new-task-modal-${providerId}`,
     isOpen: newTaskModalOpen,
     dialogRef: newTaskDialogRef,
     triggerElementId: 'download-open-new-task-btn',
-    onCancel: () => setNewTaskModalOpen(false),
+    disabled: folderModalOpen,
+    onCancel: () => {
+      if (!folderModalOpen) {
+        setNewTaskModalOpen(false);
+      }
+    },
   });
+
+  const handleCloseNewTaskModal = () => {
+    if (folderModalOpen) {
+      return;
+    }
+    setNewTaskModalOpen(false);
+    restoreNewTaskTriggerFocus();
+  };
 
   const visibleTasks = filterDownloadTasks(tasks, filter);
 
@@ -301,6 +314,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
     if (!feedback.allowedInFrontend) {
       setNewTaskModalOpen(false);
+      restoreNewTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
@@ -321,6 +335,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
     setTasks((prev) => [created, ...prev]);
     setNewTaskModalOpen(false);
+    restoreNewTaskTriggerFocus();
     setNotice(feedback.message);
   };
 
@@ -549,17 +564,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       {newTaskModalOpen ? (
         <div
           className="hg-modal-backdrop"
-          role="dialog"
-          aria-modal={folderModalOpen ? undefined : 'true'}
-          aria-labelledby="download-new-task-modal-title"
+          role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget && !folderModalOpen) {
-              setNewTaskModalOpen(false);
+              handleCloseNewTaskModal();
             }
           }}
           data-testid="download-new-task-modal"
         >
-          <div ref={newTaskDialogRef} className="hg-modal-dialog" tabIndex={-1}>
+          <div
+            ref={newTaskDialogRef}
+            className="hg-modal-dialog"
+            role="dialog"
+            aria-modal={folderModalOpen ? undefined : 'true'}
+            aria-labelledby="download-new-task-modal-title"
+            tabIndex={-1}
+          >
             <div className="hg-modal-header">
               <h3 id="download-new-task-modal-title" className="hg-modal-title">
                 新建{isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务
@@ -568,7 +588,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-modal-close-btn"
                 aria-label="关闭新建下载弹窗"
-                onClick={() => setNewTaskModalOpen(false)}
+                onClick={handleCloseNewTaskModal}
                 data-testid="download-new-task-close-btn"
               >
                 <HyperGlassIcon name="close" size={16} />
@@ -617,7 +637,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-ghost"
-                onClick={() => setNewTaskModalOpen(false)}
+                onClick={handleCloseNewTaskModal}
               >
                 取消
               </button>

@@ -194,7 +194,7 @@ export function resolveDeviceManagerBasePath(
   explicitBase?: string,
   shadowHost?: ShadowRoot | HTMLElement | null,
 ): string {
-  const cleanedExplicit = (explicitBase ?? '').trim();
+  const cleanedExplicit = (explicitBase ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
   if (
     cleanedExplicit &&
     cleanedExplicit !== '__COMMUNITY_BASE_PATH__' &&
@@ -211,14 +211,14 @@ export function resolveDeviceManagerBasePath(
       : null;
   if (metaRoot) {
     const metaVal =
-      metaRoot.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ??
-      '';
+      (metaRoot.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ?? '')
+        .replace(/^\/[A-Za-z]:(?=\/|$)/, '');
     if (metaVal && metaVal !== '__COMMUNITY_BASE_PATH__' && !metaVal.startsWith('__')) {
       return metaVal.replace(/\/+$/, '');
     }
   }
   if (!shadowHost && typeof window !== 'undefined') {
-    const pathname = (window.location.pathname || '').replace(/^\/[A-Za-z]:(?=\/)/, '');
+    const pathname = (window.location.pathname || '').replace(/^\/[A-Za-z]:(?=\/|$)/, '');
     const appSubRoute = pathname.match(/^(\/plugin\/[^/]+\/pluginhub\/apps\/[^/]+)/);
     if (appSubRoute) {
       return appSubRoute[1];
@@ -1568,7 +1568,7 @@ export const DeviceManagerWorkbench: React.FC<{
 export const DeviceManagerApp: React.FC<{
   context?: DeviceManagerMountContext;
 }> = ({ context }) => (
-  <ThemeProvider>
+  <ThemeProvider themeTarget={context?.shadowHost}>
     <DeviceManagerWorkbench context={context} />
   </ThemeProvider>
 );

@@ -88,19 +88,51 @@ export function AdaptivePicker<T extends string = string>({
     }
   }, [value, options]);
 
-  // Close desktop popover on outside click
   useEffect(() => {
-    if (!desktopOpen) {
+    if (isMobile) {
+      setDesktopOpen(false);
+    } else {
+      setMobileDraft((prev) => (prev.isOpen ? cancelMobilePickerDraft(prev) : prev));
+    }
+  }, [isMobile]);
+
+  // Close desktop popover on outside click (ShadowRoot-safe) and capture Escape before parent modals
+  useEffect(() => {
+    if (!desktopOpen || isMobile) {
       return;
     }
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+    const rootNode = (containerRef.current?.getRootNode?.() ??
+      (typeof document !== 'undefined' ? document : null)) as Document | ShadowRoot | null;
+    const handlePointerDown = (event: Event) => {
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      const container = containerRef.current;
+      if (
+        container &&
+        !path.includes(container) &&
+        !(event.target instanceof Node && container.contains(event.target))
+      ) {
         setDesktopOpen(false);
       }
     };
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, [desktopOpen]);
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setDesktopOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    rootNode?.addEventListener('mousedown', handlePointerDown);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', handleCaptureKeyDown, true);
+    }
+    return () => {
+      rootNode?.removeEventListener('mousedown', handlePointerDown);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      }
+    };
+  }, [desktopOpen, isMobile]);
 
   const selectedOption = useMemo(
     () => options.find((item) => item.value === value) ?? options[0],

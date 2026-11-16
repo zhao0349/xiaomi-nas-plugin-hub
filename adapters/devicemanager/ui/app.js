@@ -81,10 +81,14 @@
     return el ? (el.getAttribute("content") || "") : "";
   }
 
+  function stripWinDrivePrefix(p) {
+    return String(p || "").replace(/^\/[A-Za-z]:(?=\/|$)/, "");
+  }
+
   function resolveApiUrl(subPath) {
-    var injected = metaContent('plugin-base-path');
+    var injected = stripWinDrivePrefix(metaContent('plugin-base-path')).replace(/\/+$/, "");
     if (injected.indexOf('/plugin/') === 0) return injected + '/api/' + subPath.replace(/^\/+/, '');
-    var pathname = window.location.pathname || "/";
+    var pathname = stripWinDrivePrefix(window.location.pathname || "/");
     var match = pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
     var prefix = match
       ? match[1]
@@ -92,7 +96,7 @@
     return prefix + "/api/" + subPath.replace(/^\/+/, "");
   }
 
-  var communityPrefix = metaContent('plugin-base-path');
+  var communityPrefix = stripWinDrivePrefix(metaContent('plugin-base-path')).replace(/\/+$/, "");
   var returnLink = $('returnToMarket');
   if (returnLink && communityPrefix.indexOf('/plugin/') === 0) {
     var returnUrl = communityPrefix.replace(/\/apps\/devicemanager$/, '') + '/index.html#/';

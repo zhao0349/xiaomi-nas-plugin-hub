@@ -104,8 +104,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     isOpen: newTaskModalOpen,
     dialogRef: newTaskDialogRef,
     triggerElementId: 'cloudsync-open-new-task-btn',
+    disabled: folderPickerTarget !== null,
     onCancel: () => {
-      setNewTaskModalOpen(false);
+      if (folderPickerTarget === null) {
+        setNewTaskModalOpen(false);
+      }
     },
   });
 
@@ -1025,7 +1028,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             ref={newTaskDialogRef}
             className="hg-modal-dialog"
             role="dialog"
-            aria-modal="true"
+            aria-modal={folderPickerTarget === null ? 'true' : undefined}
             aria-labelledby="cloudsync-new-task-modal-title"
           >
             <div className="hg-modal-header">

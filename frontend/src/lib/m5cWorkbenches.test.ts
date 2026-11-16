@@ -1098,3 +1098,50 @@ test('PcBackup folder bridge and draft job preserve trailing/leading boundary sp
   );
 });
 
+test('round1 batch4: modal backdrop z-index, ShadowRoot theme/focus isolation, child modal gating, and AdaptivePicker breakpoint reset', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const indexCss = fs.readFileSync(path.resolve(currentDir, '../index.css'), 'utf8');
+  const themeSrc = fs.readFileSync(path.resolve(currentDir, '../components/ThemeProvider.tsx'), 'utf8');
+  const modalStackSrc = fs.readFileSync(path.resolve(currentDir, '../components/ModalStack.tsx'), 'utf8');
+  const focusHookSrc = fs.readFileSync(path.resolve(currentDir, '../components/useModalKeyboardFocus.ts'), 'utf8');
+  const pickerSrc = fs.readFileSync(path.resolve(currentDir, '../components/AdaptivePicker.tsx'), 'utf8');
+  const dlSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/DownloadWorkbench.tsx'), 'utf8');
+  const csSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/CloudSyncWorkbench.tsx'), 'utf8');
+  const wdSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/WebdavWorkbench.tsx'), 'utf8');
+  const dmSrc = fs.readFileSync(path.resolve(currentDir, '../DeviceManagerApp.tsx'), 'utf8');
+
+  const backdropMatch = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/);
+  assert.ok(backdropMatch !== null, 'Expected .hg-modal-backdrop CSS block');
+  assert.match(backdropMatch[0], /z-index:\s*190;/, '.hg-modal-backdrop must set z-index: 190 above .hg-topbar');
+
+  assert.ok(themeSrc.includes('themeTarget'), 'ThemeProvider must accept optional ShadowRoot themeTarget');
+  assert.ok(dmSrc.includes('themeTarget={context?.shadowHost}'), 'DeviceManagerApp must isolate ThemeProvider via shadowHost');
+
+  assert.ok(modalStackSrc.includes('rootNodeRef'), 'ModalStackHost must preserve owning ShadowRoot across close');
+  assert.ok(modalStackSrc.includes('currentRoot.activeElement'), 'ModalStackHost Tab trap must check ShadowRoot activeElement');
+
+  assert.ok(focusHookSrc.includes('rootNodeRef'), 'useModalKeyboardFocus must cache owning ShadowRoot across close');
+  assert.ok(
+    focusHookSrc.includes("currentRoot && 'activeElement' in currentRoot"),
+    'useModalKeyboardFocus must check ShadowRoot activeElement before focusing fallback',
+  );
+
+  assert.ok(pickerSrc.includes('composedPath'), 'AdaptivePicker outside-click must use composedPath for ShadowRoot');
+  assert.ok(
+    pickerSrc.includes('cancelMobilePickerDraft(prev)'),
+    'AdaptivePicker must reset open desktop/mobile draft when crossing 640px breakpoint',
+  );
+
+  assert.ok(dlSrc.includes('restoreNewTaskTriggerFocus'), 'DownloadWorkbench must restore trigger focus on close');
+  assert.ok(dlSrc.includes('disabled: folderModalOpen'), 'DownloadWorkbench must gate parent modal focus trap while child folder modal is open');
+  assert.ok(
+    csSrc.includes('disabled: folderPickerTarget !== null') &&
+      csSrc.includes("aria-modal={folderPickerTarget === null ? 'true' : undefined}"),
+    'CloudSyncWorkbench must gate parent modal while FolderBrowserModal is open',
+  );
+  assert.ok(
+    wdSrc.includes('restoreTaskTriggerFocus') && wdSrc.includes('disabled: folderPickerTarget !== null'),
+    'WebdavWorkbench must restore trigger focus and gate parent modal while child modal is open',
+  );
+});
+

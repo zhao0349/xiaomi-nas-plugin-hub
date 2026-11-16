@@ -1,5 +1,3 @@
-const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
-const sessionToken = document.querySelector('meta[name="session-token"]')?.content || '';
 const hubPrefix = HubNavigation.basePrefix(window.location.pathname, document.querySelector('meta[name="plugin-base-path"]')?.content);
 const hubUrl = path => HubNavigation.resourceUrl(hubPrefix, path);
 const categoryFilterBar = document.getElementById('categoryFilterBar');
@@ -8,10 +6,23 @@ const officialAppList = document.getElementById('officialAppList');
 const summaryBadge = document.getElementById('hubSummaryBadge');
 const toastBanner = document.getElementById('toastBanner');
 
+function readHubToken(metaName, storageKind) {
+  const raw = document.querySelector(`meta[name="${metaName}"]`)?.content?.trim() || '';
+  if (raw && raw !== '__CSRF_TOKEN__' && raw !== '__SESSION_TOKEN__') {
+    return raw;
+  }
+  try {
+    return window.sessionStorage?.getItem(`hg_${storageKind}:${hubPrefix || '/'}`)?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
 let catalogState = { categories: [], packages: [], officialApps: [] };
 let activeCategory = 'all';
 let isPreview = false;
 let closeManagedView = null;
+let openPluginSeq = 0;
 const loadedPluginScriptVersions = new Map();
 
 function inferPluginId(pkg, basePath, pluginUrl) {
@@ -80,6 +91,7 @@ function mountStandalonePluginFrame(root, container, market, pkg) {
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    openPluginSeq++;
     frame.src = 'about:blank';
     root.replaceChildren();
     container.hidden = true;
@@ -95,12 +107,21 @@ function mountStandalonePluginFrame(root, container, market, pkg) {
 
 async function openManagedPlugin(pkg) {
   if (!pkg || !pkg.entryUrl) return;
-  const pluginUrl = pkg.entryUrl.split('#')[0];
+  const seq = ++openPluginSeq;
+  const pluginUrl = pkg.entryUrl.split('#')[0].replace(/^\/[A-Za-z]:(?=\/|$)/, '');
   try {
-    const response = await fetch(pluginUrl, { credentials: 'same-origin', cache: 'no-store' });
+    const fetchOpts = { credentials: 'same-origin', cache: 'no-store' };
+    if (hubPrefix && pluginUrl.startsWith(`${hubPrefix}/`)) {
+      const hubSession = readHubToken('session-token', 'session');
+      if (hubSession) {
+        fetchOpts.headers = { 'X-Hub-Session': hubSession };
+      }
+    }
+    const response = await fetch(pluginUrl, fetchOpts);
+    if (seq !== openPluginSeq) return;
     if (!response.ok) throw new Error('无法打开插件');
     const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-    const basePathMeta = page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '';
+    const basePathMeta = (page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '').replace(/^\/[A-Za-z]:(?=\/|$)/, '');
     const session = page.querySelector('meta[name="session-token"]')?.content || '';
     const csrf = page.querySelector('meta[name="csrf-token"]')?.content || '';
     const shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '';
@@ -135,6 +156,7 @@ async function openManagedPlugin(pkg) {
         if (rawSrc) {
           const modUrl = new URL(`${basePathMeta}/${rawSrc}?v=${assetVersion}`, assetBase).href;
           await loadExternalScript(modUrl, true, '无法加载插件前端模块');
+          if (seq !== openPluginSeq) return;
         }
       }
       loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
@@ -144,6 +166,7 @@ async function openManagedPlugin(pkg) {
     if (!uiAdapter || loadedPluginScriptVersions.get(cacheKey) !== versionKey) {
       const scriptUrl = new URL(`${basePathMeta}/app.js?v=${assetVersion}`, assetBase).href;
       await loadExternalScript(scriptUrl, false, '无法加载插件界面');
+      if (seq !== openPluginSeq) return;
       loadedPluginScriptVersions.set(cacheKey, versionKey);
       uiAdapter = resolvePluginUiAdapter(pluginId);
     }
@@ -162,6 +185,7 @@ async function openManagedPlugin(pkg) {
       session,
       csrf,
       onReturn: () => {
+        openPluginSeq++;
         stop();
         root.replaceChildren();
         container.hidden = true;
@@ -173,11 +197,16 @@ async function openManagedPlugin(pkg) {
     container.hidden = false;
     closeManagedView = stop;
   } catch (err) {
-    showToast(err.message);
+    if (seq !== openPluginSeq) return;
+    showToast((err && err.message) || '无法打开插件');
   }
 }
 
-window.addEventListener('unmount', () => closeManagedView?.());
+window.addEventListener('unmount', () => {
+  openPluginSeq++;
+  closeManagedView?.();
+  closeManagedView = null;
+});
 
 function showToast(msg) {
   if (typeof globalThis.__hgShowToast === 'function') {
@@ -373,10 +402,12 @@ function renderPluginGrid() {
 
 async function refreshCatalog() {
   try {
+    const activeSession = readHubToken('session-token', 'session');
+    const headers = activeSession ? { 'X-Hub-Session': activeSession } : {};
     const resp = await fetch(hubUrl('api/catalog'), {
       credentials: 'same-origin',
       cache: 'no-store',
-      headers: { 'X-Hub-Session': sessionToken },
+      headers,
     });
     const body = await resp.json();
     if (!resp.ok || !body.ok) {
@@ -403,14 +434,15 @@ async function runMutation(action, pkg, btn) {
   btn.disabled = true;
   btn.textContent = action === 'install' ? '处理中…' : '卸载中…';
   try {
+    const activeSession = readHubToken('session-token', 'session');
+    const activeCsrf = readHubToken('csrf-token', 'csrf');
+    const headers = { 'Content-Type': 'application/json' };
+    if (activeSession) headers['X-Hub-Session'] = activeSession;
+    if (activeCsrf) headers['X-CSRF-Token'] = activeCsrf;
     const resp = await fetch(hubUrl(`api/${action}`), {
       method: 'POST',
       credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Hub-Session': sessionToken,
-        'X-CSRF-Token': csrfToken,
-      },
+      headers,
       body: JSON.stringify({ id: pkg.id }),
     });
     const body = await resp.json();
