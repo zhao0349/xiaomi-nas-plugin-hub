@@ -1167,6 +1167,14 @@ class WebdavBackend:
                 raise
             return self._public_task_view_locked(task)
 
+    @staticmethod
+    def _is_schedule_due_locked(task: dict[str, Any], now_ts: int) -> bool:
+        return (
+            str(task.get("schedule") or "") in SCHEDULE_INTERVAL_SEC
+            and isinstance(task.get("nextRunAt"), (int, float))
+            and now_ts >= int(task["nextRunAt"])
+        )
+
     def _prepare_task_run(
         self,
         task_id: str,
@@ -1195,6 +1203,8 @@ class WebdavBackend:
                 if task_id in self._running_task_ids or task.get("status") == "running":
                     if raise_on_error:
                         raise SecurityBoundaryError("TASK_ALREADY_RUNNING", "该同步任务正在执行中", int(HTTPStatus.CONFLICT))
+                    return None
+                if scheduled and not self._is_schedule_due_locked(task, int(self.wall_clock())):
                     return None
                 conn = next((c for c in self._state["connections"] if c["id"] == task["connectionId"]), None)
                 if conn is None:
@@ -1239,6 +1249,8 @@ class WebdavBackend:
                 if task_id in self._running_task_ids or task.get("status") == "running":
                     if raise_on_error:
                         raise SecurityBoundaryError("TASK_ALREADY_RUNNING", "该同步任务正在执行中", int(HTTPStatus.CONFLICT))
+                    return None
+                if scheduled and not self._is_schedule_due_locked(task, int(self.wall_clock())):
                     return None
                 conn = next((c for c in self._state["connections"] if c["id"] == task["connectionId"]), None)
                 if conn is None:
@@ -1499,6 +1511,7 @@ class WebdavBackend:
                             "WebDAV 同步传输失败，请检查远端节点与凭据设置",
                             int(HTTPStatus.BAD_GATEWAY),
                         )
+                    self._running_task_ids.discard(task_id)
                     return self._public_task_view_locked(task_ref)
 
                 exec_text = (
@@ -1539,7 +1552,9 @@ class WebdavBackend:
                     task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                     if raise_on_error:
                         raise
+                    self._running_task_ids.discard(task_id)
                     return self._public_task_view_locked(task_ref)
+                self._running_task_ids.discard(task_id)
                 return {"ok": True, "task": self._public_task_view_locked(task_ref)}
         finally:
             with self._lock:
@@ -1644,11 +1659,9 @@ class WebdavBackend:
             due_ids = [
                 str(t["id"])
                 for t in self._state["tasks"]
-                if str(t.get("schedule") or "") in SCHEDULE_INTERVAL_SEC
-                and str(t.get("id") or "") not in self._running_task_ids
+                if str(t.get("id") or "") not in self._running_task_ids
                 and t.get("status") != "running"
-                and isinstance(t.get("nextRunAt"), (int, float))
-                and now >= int(t["nextRunAt"])
+                and self._is_schedule_due_locked(t, now)
             ]
         triggered: list[str] = []
         for tid in due_ids:

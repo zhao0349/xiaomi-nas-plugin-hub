@@ -3023,6 +3023,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     remote_path="/Remote",
                     schedule="1h",
                 )
+                wd.wall_clock = lambda: 4600.0  # type: ignore[method-assign]
                 prepared = wd._prepare_task_run(sched_task["id"], scheduled=True, raise_on_error=False)
                 self.assertIsNotNone(prepared)
                 assert prepared is not None
@@ -3041,7 +3042,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     )
                 raw_sched = wd._state["tasks"][0]
                 self.assertEqual(raw_sched["status"], "failed")
-                self.assertEqual(raw_sched["nextRunAt"], 1000 + 3600)
+                self.assertEqual(raw_sched["nextRunAt"], 4600 + 3600)
             finally:
                 wd.close()
 
@@ -3184,6 +3185,129 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             self.assertFalse((fresh_dir / "compose.candidate.yaml").exists())
             self.assertFalse(dk.list_compose_stacks()[0].get("pendingUpdate"))
             self.assertEqual(dk.list_unconfirmed_compose_deployments(), [])
+
+    def test_webdav_scheduler_skips_task_already_completed_manually_after_due_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Src1").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "Src2").mkdir(parents=True)
+
+            exec_log: list[str] = []
+            exec_lock = threading.Lock()
+
+            def runner(
+                _rclone_bin: str,
+                argv: list[str],
+                *,
+                dav_url: str,
+                username: str,
+                password: str,
+                timeout_sec: float,
+            ) -> tuple[int, str, str]:
+                with exec_lock:
+                    exec_log.append(argv[2])
+                return 0, "", ""
+
+            cur_now = [1000.0]
+            wd = WebdavBackend(
+                state_dir=root / "wd-sched-race",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=runner,
+                wall_clock=lambda: cur_now[0],
+                auto_start_scheduler=False,
+            )
+            try:
+                with mock.patch(
+                    "hub.services.webdav_service.socket.getaddrinfo",
+                    return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+                ):
+                    conn = wd.upsert_connection(
+                        name="Vault",
+                        url="https://93.184.216.34/dav",
+                        username="u",
+                        password="p",
+                    )
+                    # create_task inserts at index 0 -> create t2 first so due_ids == [t1, t2]
+                    t2 = wd.create_task(
+                        name="TaskTwo",
+                        direction="upload",
+                        connection_id=conn["id"],
+                        nas_path="/nas/pool0/u10001/data/Src2",
+                        remote_path="/Two",
+                        schedule="15m",
+                    )
+                    t1 = wd.create_task(
+                        name="TaskOne",
+                        direction="upload",
+                        connection_id=conn["id"],
+                        nas_path="/nas/pool0/u10001/data/Src1",
+                        remote_path="/One",
+                        schedule="15m",
+                    )
+                    # Make both tasks due at t=2000
+                    cur_now[0] = 2000.0
+
+                    entered_t1 = threading.Event()
+                    release_t1 = threading.Event()
+                    orig_start = wd._start_task_async
+
+                    def intercepted_start(task_id: str, *, raise_on_error: bool, scheduled: bool) -> dict[str, Any] | None:
+                        if scheduled and task_id == t1["id"] and not entered_t1.is_set():
+                            entered_t1.set()
+                            release_t1.wait(timeout=5.0)
+                        return orig_start(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
+
+                    wd._start_task_async = intercepted_start  # type: ignore[method-assign]
+                    tick_box: list[list[str]] = []
+                    t_tick = threading.Thread(target=lambda: tick_box.append(wd.tick_scheduler()), daemon=True)
+                    t_tick.start()
+                    self.assertTrue(entered_t1.wait(timeout=5.0))
+
+                    # While tick_scheduler holds due_ids=[t1, t2], user manually runs t2 and it completes
+                    wd.run_or_delete_task(task_id=t2["id"], action="run_now")
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        st_t2 = next(t for t in wd.get_status()["tasks"] if t["id"] == t2["id"])
+                        if st_t2["status"] == "completed":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(
+                        next(t for t in wd.get_status()["tasks"] if t["id"] == t2["id"])["status"],
+                        "completed",
+                    )
+                    t2_raw = next(t for t in wd._state["tasks"] if t["id"] == t2["id"])
+                    self.assertEqual(t2_raw["nextRunAt"], 2000 + 900)
+
+                    # Release scheduler: t1 should run, stale scheduled t2 must be skipped
+                    release_t1.set()
+                    t_tick.join(timeout=5.0)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        st_t1 = next(t for t in wd.get_status()["tasks"] if t["id"] == t1["id"])
+                        if st_t1["status"] == "completed":
+                            break
+                        time.sleep(0.02)
+
+                    self.assertEqual(tick_box, [[t1["id"]]])
+                    src1_runs = [s for s in exec_log if s.endswith("Src1")]
+                    src2_runs = [s for s in exec_log if s.endswith("Src2")]
+                    self.assertEqual(len(src1_runs), 1)
+                    self.assertEqual(len(src2_runs), 1)
+
+                    # Manual immediate run on t2 remains unaffected even while nextRunAt is in the future
+                    wd.run_or_delete_task(task_id=t2["id"], action="run_now")
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        with exec_lock:
+                            if len([s for s in exec_log if s.endswith("Src2")]) >= 2:
+                                break
+                        time.sleep(0.02)
+                    with exec_lock:
+                        self.assertEqual(len([s for s in exec_log if s.endswith("Src2")]), 2)
+            finally:
+                wd.close()
 
 
 if __name__ == "__main__":
