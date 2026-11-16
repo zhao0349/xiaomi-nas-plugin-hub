@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -680,20 +681,22 @@ class UpsMonitor:
 
     def _load_policy(self) -> bool:
         try:
-            data = json.loads(self.config_file.read_text(encoding="utf-8"))
+            raw = _read_regular_file_bytes(self.config_file, max_bytes=65536).decode("utf-8")
+            data = json.loads(raw)
             if isinstance(data, dict) and isinstance(data.get("upsAutoShutdown"), bool):
                 return data["upsAutoShutdown"]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
         return False
 
     def _save_policy(self, enabled: bool) -> None:
         payload: dict[str, Any] = {}
         try:
-            existing = json.loads(self.config_file.read_text(encoding="utf-8"))
+            raw = _read_regular_file_bytes(self.config_file, max_bytes=65536).decode("utf-8")
+            existing = json.loads(raw)
             if isinstance(existing, dict):
                 payload.update(existing)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
         payload["upsAutoShutdown"] = bool(enabled)
         _atomic_write_json(self.config_file, payload)
@@ -703,17 +706,24 @@ class UpsMonitor:
             self._unlink_timer_file()
             return
         try:
-            saved = json.loads(self.timer_file.read_text(encoding="utf-8"))
+            raw = _read_regular_file_bytes(self.timer_file, max_bytes=16384).decode("utf-8")
+            saved = json.loads(raw)
             if not isinstance(saved, dict):
                 self._unlink_timer_file()
                 return
             saved_boot = saved.get("boot_id")
-            started_bt = float(saved["started_boottime"])
-            started_at = int(saved["started_at"])
+            raw_bt = saved["started_boottime"]
+            raw_at = saved["started_at"]
+            if isinstance(raw_bt, bool) or isinstance(raw_at, bool):
+                self._unlink_timer_file()
+                return
+            started_bt = float(raw_bt)
+            started_at = int(raw_at)
             now_bt = self.clock()
             if (
                 not self._boot_id
                 or saved_boot != self._boot_id
+                or not math.isfinite(started_bt)
                 or started_bt < 0
                 or started_bt > now_bt
             ):
@@ -721,7 +731,7 @@ class UpsMonitor:
                 return
             self._started_boottime = started_bt
             self._started_at = started_at
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
             self._unlink_timer_file()
 
     def _save_timer(self) -> None:
@@ -946,10 +956,11 @@ class DeviceMonitorBackend:
 
     def _load_history(self) -> list[dict[str, Any]]:
         try:
-            raw = json.loads(self.history_file.read_text(encoding="utf-8"))
+            raw_bytes = _read_regular_file_bytes(self.history_file, max_bytes=4 * 1024 * 1024)
+            raw = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(raw, list):
                 return [item for item in raw if isinstance(item, dict)][-self.max_history_points :]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
         return []
 
@@ -2163,10 +2174,10 @@ def start_background_workers(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Unified Device Manager")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or "18080"))
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument(
         "--unix-socket",
-        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
+        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET).strip(),
         help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
     )
     parser.add_argument(
@@ -2200,6 +2211,18 @@ def main(argv: list[str] | None = None) -> int:
     _raw_proxy_token_file = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument('--proxy-token-file', type=Path, default=Path(_raw_proxy_token_file) if _raw_proxy_token_file else None)
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = 18080
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
@@ -2252,11 +2275,12 @@ def main(argv: list[str] | None = None) -> int:
     stop_event = threading.Event()
     backend.sample_live_snapshot()
     backend.ups.tick()
-    start_background_workers(backend, stop_event)
+    worker_threads = start_background_workers(backend, stop_event)
 
     if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
         unix_srv: DeviceManagerUnixHTTPServer | None = None
         health_srv: DeviceManagerHTTPServer | None = None
+        health_thread: threading.Thread | None = None
         health_started = False
         try:
             unix_srv = DeviceManagerUnixHTTPServer(
@@ -2293,10 +2317,14 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         finally:
             stop_event.set()
+            for wt in worker_threads:
+                wt.join(timeout=3.0)
             if unix_srv is not None:
                 unix_srv.server_close()
             if health_started and health_srv is not None:
                 health_srv.shutdown()
+            if health_thread is not None and health_started:
+                health_thread.join(timeout=2.0)
             if health_srv is not None:
                 health_srv.server_close()
         return 0
@@ -2320,6 +2348,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
     finally:
         stop_event.set()
+        for wt in worker_threads:
+            wt.join(timeout=3.0)
         if server is not None:
             server.server_close()
     return 0

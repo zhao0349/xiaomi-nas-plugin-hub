@@ -19,6 +19,7 @@ import copy
 import http.cookiejar
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -103,12 +104,37 @@ def _host_dirs_overlap(dir_a: Path, dir_b: Path) -> bool:
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _safe_finite_float(
+    value: Any,
+    default: float = 0.0,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> float:
+    if isinstance(value, bool) or value is None:
+        res = default
+    else:
+        try:
+            res = float(value)
+        except (TypeError, ValueError, OverflowError):
+            res = default
+    if not math.isfinite(res):
+        res = default
+    if lo is not None:
+        res = max(lo, res)
+    if hi is not None:
+        res = min(hi, res)
+    return res
 
 
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
@@ -564,8 +590,8 @@ class MotrixServerRpcDriver:
 
         status_str = str(detail.get("status") or "").strip().lower()
         transition_phase = str(detail.get("transitionPhase") or "idle").strip().lower()
-        total_bytes = int(detail.get("totalBytes") or 0)
-        downloaded_bytes = int(detail.get("downloadedBytes") or 0)
+        total_bytes = max(0, _safe_int(detail.get("totalBytes"), 0))
+        downloaded_bytes = max(0, _safe_int(detail.get("downloadedBytes"), 0))
         raw_save_dir = detail.get("saveDir")
         save_dir = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
         raw_final_path = detail.get("finalPath")
@@ -592,18 +618,14 @@ class MotrixServerRpcDriver:
                     else rel_or_abs
                 )
                 raw_sz = f_entry.get("size")
-                has_valid_sz = raw_sz is not None and not isinstance(raw_sz, bool)
-                try:
-                    parsed_sz = int(raw_sz) if has_valid_sz else -1
-                except (TypeError, ValueError):
-                    has_valid_sz = False
-                    parsed_sz = -1
+                parsed_sz = _safe_int(raw_sz, -1)
+                has_valid_sz = parsed_sz >= 0
                 selected_files.append(
                     {
                         "path": resolved_str,
                         "size": parsed_sz,
-                        "hasValidSize": has_valid_sz and parsed_sz >= 0,
-                        "completedBytes": int(f_entry.get("completedBytes") or 0),
+                        "hasValidSize": has_valid_sz,
+                        "completedBytes": max(0, _safe_int(f_entry.get("completedBytes"), 0)),
                     }
                 )
 
@@ -638,8 +660,8 @@ class MotrixServerRpcDriver:
             "status": status_str,
             "totalBytes": effective_total,
             "downloadedBytes": downloaded_bytes,
-            "downloadSpeed": int(detail.get("downloadSpeed") or 0),
-            "uploadSpeed": int(detail.get("uploadSpeed") or 0),
+            "downloadSpeed": max(0, _safe_int(detail.get("downloadSpeed"), 0)),
+            "uploadSpeed": max(0, _safe_int(detail.get("uploadSpeed"), 0)),
             "files": [
                 {
                     "path": f["path"],
@@ -979,16 +1001,9 @@ class QbittorrentWebApiDriver:
         if not isinstance(items, list) or not items or not isinstance(items[0], dict):
             return {"engineCompleted": False, "files": []}
         t_info = items[0]
-        progress = float(t_info.get("progress") or 0.0)
-        raw_amount_left = t_info.get("amount_left")
-        if raw_amount_left is None or isinstance(raw_amount_left, bool):
-            amount_left = -1
-        else:
-            try:
-                amount_left = int(raw_amount_left)
-            except (TypeError, ValueError):
-                amount_left = -1
-        total_size = int(t_info.get("size") or t_info.get("total_size") or 0)
+        progress = _safe_finite_float(t_info.get("progress"), 0.0, lo=0.0, hi=1.0)
+        amount_left = _safe_int(t_info.get("amount_left"), -1)
+        total_size = max(0, _safe_int(t_info.get("size") or t_info.get("total_size"), 0))
         raw_save_root = t_info.get("save_path")
         save_root = raw_save_root if isinstance(raw_save_root, str) and raw_save_root.strip() else ""
 
@@ -1003,29 +1018,19 @@ class QbittorrentWebApiDriver:
                 if isinstance(f_entry, dict) and f_entry.get("name"):
                     raw_prio = f_entry.get("priority")
                     if raw_prio is not None and not isinstance(raw_prio, bool):
-                        try:
-                            if int(raw_prio) == 0:
-                                continue
-                        except (TypeError, ValueError):
-                            pass
+                        if _safe_int(raw_prio, -1) == 0:
+                            continue
                     rel_name = str(f_entry["name"]).lstrip("/")
                     full_p = str(Path(save_root) / rel_name) if save_root else rel_name
-                    raw_f_sz = f_entry.get("size")
-                    if raw_f_sz is None or isinstance(raw_f_sz, bool):
-                        f_sz = -1
-                    else:
-                        try:
-                            f_sz = int(raw_f_sz)
-                        except (TypeError, ValueError):
-                            f_sz = -1
-                    f_prog = float(f_entry.get("progress") or 0.0)
+                    f_sz = _safe_int(f_entry.get("size"), -1)
+                    f_prog = _safe_finite_float(f_entry.get("progress"), 0.0, lo=0.0, hi=1.0)
                     files_out.append(
                         {
                             "path": full_p,
                             "relPath": rel_name,
                             "size": f_sz,
                             "progress": f_prog,
-                            "completedBytes": int(round(max(0.0, min(1.0, f_prog)) * max(0, f_sz))),
+                            "completedBytes": int(round(f_prog * max(0, f_sz))),
                         }
                     )
         all_files_done = bool(files_out) and all(
@@ -1036,7 +1041,7 @@ class QbittorrentWebApiDriver:
         downloaded_bytes = (
             max(0, effective_total - amount_left)
             if effective_total > 0 and amount_left >= 0
-            else int(round(max(0.0, min(1.0, progress)) * effective_total))
+            else int(round(progress * effective_total))
         )
         return {
             "resolvedGid": engine_gid,
@@ -1045,8 +1050,8 @@ class QbittorrentWebApiDriver:
             "progress": progress,
             "totalBytes": effective_total,
             "downloadedBytes": downloaded_bytes,
-            "downloadSpeed": int(t_info.get("dlspeed") or 0),
-            "uploadSpeed": int(t_info.get("upspeed") or 0),
+            "downloadSpeed": max(0, _safe_int(t_info.get("dlspeed"), 0)),
+            "uploadSpeed": max(0, _safe_int(t_info.get("upspeed"), 0)),
             "files": files_out,
         }
 
@@ -1536,8 +1541,8 @@ class DownloadBackend:
         files = list(manifest.get("files") or [])
         base_doc: dict[str, Any] = {
             "engineCompleted": bool(manifest.get("engineCompleted")),
-            "downloadedBytes": int(manifest.get("downloadedBytes") or 0),
-            "progress": float(manifest.get("progress") or 0.0),
+            "downloadedBytes": max(0, _safe_int(manifest.get("downloadedBytes"), 0)),
+            "progress": _safe_finite_float(manifest.get("progress"), 0.0, lo=0.0, hi=1.0),
             "files": files,
         }
         encoded = (json.dumps(base_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1695,7 +1700,7 @@ class DownloadBackend:
                 "下载引擎尚未完成全部数据分片接收，拒绝标记为已完成",
                 int(HTTPStatus.CONFLICT),
             )
-        engine_total = int(engine_state.get("totalBytes") or 0)
+        engine_total = _safe_int(engine_state.get("totalBytes"), 0)
         if engine_total <= 0:
             raise SecurityBoundaryError(
                 "ENGINE_MANIFEST_INVALID",
@@ -1770,7 +1775,7 @@ class DownloadBackend:
         task["status"] = "completed"
         task["category"] = "completed"
         task["downloadSpeedText"] = "0 B/s"
-        task["uploadSpeedText"] = _format_speed_compact(int(engine_state.get("uploadSpeed") or 0))
+        task["uploadSpeedText"] = _format_speed_compact(max(0, _safe_int(engine_state.get("uploadSpeed"), 0)))
         task["etaText"] = "已完成落盘完整性校验"
         task["peersText"] = "已完成 · 落盘校验一致"
 
@@ -1970,7 +1975,7 @@ class DownloadBackend:
                         or probe.get("files")
                         or probe.get("resolvedGid")
                         or probe.get("engineCompleted")
-                        or int(probe.get("totalBytes") or 0) > 0
+                        or _safe_int(probe.get("totalBytes"), 0) > 0
                     ):
                         missing_in_engine = True
                 if not missing_in_engine:
@@ -2023,72 +2028,87 @@ class DownloadBackend:
                     continue
                 if not isinstance(engine_state, dict):
                     continue
-                if engine_state.get("resolvedGid") and str(engine_state["resolvedGid"]) != gid:
-                    task["engineGid"] = str(engine_state["resolvedGid"])
-                    dirty = True
-
-                total_bytes = int(engine_state.get("totalBytes") or 0)
-                dl_speed = int(engine_state.get("downloadSpeed") or 0)
-                ul_speed = int(engine_state.get("uploadSpeed") or 0)
-                engine_done = bool(engine_state.get("engineCompleted"))
-
-                if total_bytes > 0:
-                    task["sizeText"] = _format_bytes_compact(total_bytes)
-
-                if engine_done:
-                    try:
-                        self._verify_and_finalize_task_locked(task, engine_state)
-                        newly_verified_ids.append(str(task["id"]))
+                task_prev = copy.deepcopy(task)
+                try:
+                    if engine_state.get("resolvedGid") and str(engine_state["resolvedGid"]) != gid:
+                        task["engineGid"] = str(engine_state["resolvedGid"])
                         dirty = True
-                        continue
-                    except SecurityBoundaryError as exc:
-                        if exc.code == "STATE_CAPACITY_EXCEEDED":
-                            raise
-                        # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
-                        task["percent"] = 100
-                        task["serverConfirmedCompleted"] = False
-                        task["status"] = "confirming"
-                        task["category"] = "downloading"
-                        task["downloadSpeedText"] = "0 B/s"
-                        task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-                        task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
-                        dirty = True
-                        continue
 
-                eng_status = str(engine_state.get("status") or "").lower()
-                if "downloadedBytes" in engine_state and total_bytes > 0:
-                    dl_bytes = max(0, min(total_bytes, int(engine_state.get("downloadedBytes") or 0)))
-                    pct = min(99, (dl_bytes * 100) // total_bytes)
-                elif "progress" in engine_state:
-                    pct = min(99, max(0, int(round(float(engine_state.get("progress") or 0.0) * 100))))
-                    dl_bytes = int(round((pct / 100.0) * total_bytes)) if total_bytes > 0 else 0
-                elif "downloadedBytes" in engine_state or eng_status:
-                    dl_bytes = 0
-                    pct = 0
-                else:
-                    continue
+                    total_bytes = max(0, _safe_int(engine_state.get("totalBytes"), 0))
+                    dl_speed = max(0, _safe_int(engine_state.get("downloadSpeed"), 0))
+                    ul_speed = max(0, _safe_int(engine_state.get("uploadSpeed"), 0))
+                    engine_done = bool(engine_state.get("engineCompleted"))
 
-                task["percent"] = pct
-                task["downloadSpeedText"] = _format_speed_compact(dl_speed)
-                task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-                if eng_status:
-                    is_paused = any(k in eng_status for k in ("paused", "stopped", "error", "missingfiles"))
-                else:
-                    is_paused = task.get("status") == "paused"
-                if is_paused:
-                    task["status"] = "paused"
-                    task["category"] = "stopped"
-                    task["downloadSpeedText"] = "0 B/s"
-                    task["etaText"] = "已暂停"
-                else:
-                    task["status"] = "transferring"
-                    task["category"] = "downloading"
-                    if dl_speed > 0 and total_bytes > dl_bytes:
-                        rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
-                        task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
+                    if total_bytes > 0:
+                        task["sizeText"] = _format_bytes_compact(total_bytes)
+
+                    if engine_done:
+                        try:
+                            self._verify_and_finalize_task_locked(task, engine_state)
+                            newly_verified_ids.append(str(task["id"]))
+                            dirty = True
+                            continue
+                        except SecurityBoundaryError as exc:
+                            if exc.code == "STATE_CAPACITY_EXCEEDED":
+                                raise
+                            # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
+                            task["percent"] = 100
+                            task["serverConfirmedCompleted"] = False
+                            task["status"] = "confirming"
+                            task["category"] = "downloading"
+                            task["downloadSpeedText"] = "0 B/s"
+                            task["uploadSpeedText"] = _format_speed_compact(ul_speed)
+                            task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
+                            dirty = True
+                            continue
+
+                    eng_status = str(engine_state.get("status") or "").lower()
+                    if "downloadedBytes" in engine_state and total_bytes > 0:
+                        dl_bytes = max(0, min(total_bytes, _safe_int(engine_state.get("downloadedBytes"), 0)))
+                        pct = min(99, (dl_bytes * 100) // total_bytes)
+                    elif "progress" in engine_state:
+                        pct = min(
+                            99,
+                            max(0, int(round(_safe_finite_float(engine_state.get("progress"), 0.0, lo=0.0, hi=1.0) * 100))),
+                        )
+                        dl_bytes = int(round((pct / 100.0) * total_bytes)) if total_bytes > 0 else 0
+                    elif "downloadedBytes" in engine_state or eng_status:
+                        dl_bytes = 0
+                        pct = 0
                     else:
-                        task["etaText"] = f"下载进行中 ({pct}%)"
-                dirty = True
+                        continue
+
+                    task["percent"] = pct
+                    task["downloadSpeedText"] = _format_speed_compact(dl_speed)
+                    task["uploadSpeedText"] = _format_speed_compact(ul_speed)
+                    if eng_status:
+                        is_paused = any(k in eng_status for k in ("paused", "stopped", "error", "missingfiles"))
+                    else:
+                        is_paused = task.get("status") == "paused"
+                    if is_paused:
+                        task["status"] = "paused"
+                        task["category"] = "stopped"
+                        task["downloadSpeedText"] = "0 B/s"
+                        task["etaText"] = "已暂停"
+                    else:
+                        task["status"] = "transferring"
+                        task["category"] = "downloading"
+                        if dl_speed > 0 and total_bytes > dl_bytes:
+                            rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
+                            task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
+                        else:
+                            task["etaText"] = f"下载进行中 ({pct}%)"
+                    dirty = True
+                except SecurityBoundaryError as exc:
+                    if exc.code == "STATE_CAPACITY_EXCEEDED":
+                        raise
+                    task.clear()
+                    task.update(task_prev)
+                    continue
+                except Exception:
+                    task.clear()
+                    task.update(task_prev)
+                    continue
 
             if dirty:
                 self._persist_locked()
@@ -2579,9 +2599,9 @@ class DownloadBackend:
         task_any_progress = (
             confirmed_done
             or engine_done
-            or int(pre_delete_manifest.get("downloadedBytes") or 0) > 0
-            or float(pre_delete_manifest.get("progress") or 0.0) > 0.0
-            or int(task.get("percent") or 0) > 0
+            or max(0, _safe_int(pre_delete_manifest.get("downloadedBytes"), 0)) > 0
+            or _safe_finite_float(pre_delete_manifest.get("progress"), 0.0, lo=0.0, hi=1.0) > 0.0
+            or _safe_int(task.get("percent"), 0) > 0
         )
 
         own_sidecar_ext = ".!qB" if self.provider_id == "qbittorrent" else ".aria2"
@@ -2691,9 +2711,9 @@ class DownloadBackend:
                     continue
                 raw_p = Path(raw_f)
                 cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
-                f_sz = int(f_entry.get("size") or 0)
-                f_done_b = int(f_entry.get("completedBytes") or 0)
-                f_prog = float(f_entry.get("progress") or 0.0)
+                f_sz = _safe_int(f_entry.get("size"), 0)
+                f_done_b = _safe_int(f_entry.get("completedBytes"), 0)
+                f_prog = _safe_finite_float(f_entry.get("progress"), 0.0, lo=0.0, hi=1.0)
                 wrote_hint = engine_done or f_done_b > 0 or f_prog > 0.0
                 delete_plan.append((cand, wrote_hint, False))
                 file_still_incomplete = (
@@ -3220,8 +3240,8 @@ def run_download_cli(
 ) -> int:
     parser = argparse.ArgumentParser(description=f"Xiaomi NAS First-Party {provider_id} Service")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or str(default_port)))
-    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket))
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket).strip())
     parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
@@ -3241,6 +3261,18 @@ def run_download_cli(
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = default_port
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
     raw_uid = (args.user_id or "").strip() or "u10001"

@@ -1040,11 +1040,17 @@ class PcBackupBackend:
                     committed[rel] = new_entry
                     dirty = True
                 if rel in file_tombs:
-                    t_path = str(file_tombs[rel].get("path") or "")
-                    t_stat = file_tombs[rel].get("stat")
-                    if t_path and self._locate_matching_tombstone_file(host_target_root, t_path, t_stat) is None:
-                        file_tombs.pop(rel, None)
-                        tombs_dirty = True
+                    t_entry = file_tombs.pop(rel, None)
+                    tombs_dirty = True
+                    if isinstance(t_entry, dict):
+                        t_path = str(t_entry.get("path") or "")
+                        t_stat = t_entry.get("stat")
+                        if t_path:
+                            stale_tomb = self._locate_matching_tombstone_file(
+                                host_target_root, t_path, t_stat
+                            )
+                            if stale_tomb is not None:
+                                stale_tomb.unlink(missing_ok=True)
 
         if tombs_dirty:
             updated_tombs = {"files": file_tombs, "dirs": dir_tombs}
@@ -1636,6 +1642,7 @@ class PcBackupBackend:
         generation: int,
         *,
         preferred_target_rel: str | None = None,
+        before_rename: Callable[[str, list[int]], None] | None = None,
     ) -> tuple[str, list[int]] | None:
         parts = PurePosixPath(rel_posix).parts
         curr = root_dir
@@ -1674,6 +1681,9 @@ class PcBackupBackend:
                     dir_tombstone = leaf.with_name(
                         cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
                     )
+        resolved_tomb_rel = dir_tombstone.relative_to(root_dir).as_posix()
+        if before_rename is not None and resolved_tomb_rel != preferred_target_rel:
+            before_rename(resolved_tomb_rel, [int(leaf_st.st_mtime_ns), int(leaf_st.st_ino)])
         os.rename(leaf, dir_tombstone)
         dir_st = os.lstat(dir_tombstone)
         return (
@@ -2158,6 +2168,13 @@ class PcBackupBackend:
                                     existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
                                 )
                             )
+                        dplan["targetRel"] = del_target.relative_to(host_target_root).as_posix()
+                        delete_plan[del_rel] = dplan
+                        sess["deletePlan"] = delete_plan
+                        self._write_commit_journal_json(
+                            self._session_commit_file(session_id),
+                            self._extract_session_commit_doc(sess),
+                        )
                     os.replace(existing_file, del_target)
                     mutated_on_nas = True
                     working_manifest.pop(del_rel, None)
@@ -2187,11 +2204,28 @@ class PcBackupBackend:
                             if isinstance(planned_dir_entry, dict) and isinstance(planned_dir_entry.get("targetRel"), str)
                             else None
                         )
+
+                        def _persist_fallback_dir_tomb(
+                            new_tomb_rel: str,
+                            src_stat: list[int],
+                            target_key: str = rel,
+                        ) -> None:
+                            dir_delete_plan[target_key] = {
+                                "sourceStat": src_stat,
+                                "targetRel": new_tomb_rel,
+                            }
+                            sess["dirDeletePlan"] = dir_delete_plan
+                            self._write_commit_journal_json(
+                                self._session_commit_file(session_id),
+                                self._extract_session_commit_doc(sess),
+                            )
+
                         archived_dir = self._tombstone_directory_for_file_transition(
                             host_target_root,
                             rel,
                             next_gen,
                             preferred_target_rel=preferred_dir_tomb,
+                            before_rename=_persist_fallback_dir_tomb,
                         )
                         if archived_dir is not None:
                             mutated_on_nas = True
@@ -2593,8 +2627,8 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
 def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party PC Backup Service")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "").strip() or "9303"))
-    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-pcbackup/http.sock"))
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-pcbackup/http.sock").strip())
     parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
@@ -2617,6 +2651,18 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PLUG_PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PLUG_PORT environment value: {raw_port!r}")
+        else:
+            args.port = 9303
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
     raw_uid = (args.user_id or "").strip() or "u10001"

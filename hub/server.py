@@ -224,6 +224,7 @@ class HubWebServer(ThreadingHTTPServer):
         )
         self.login_limiter = LoginRateLimiter()
         self.revoked_tokens: set[str] = set()
+        self._revoked_tokens_lock = threading.Lock()
         self.revocation_store = BoundedRevocationStore(
             max_entries=1024,
             backing_file=(effective_state_dir / "revoked-sessions.json")
@@ -389,7 +390,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
         channel = self._current_entrypoint_channel()
-        body = f"{expires}.{self.hub_server.user_id}.{channel}.{aal}.{secrets.token_urlsafe(24)}"
+        session_epoch = self.hub_server.lan_auth.session_epoch
+        body = (
+            f"{expires}.{self.hub_server.user_id}.{channel}.{aal}.{session_epoch}.{secrets.token_urlsafe(24)}"
+        )
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")
         return token, csrf
@@ -447,7 +451,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.hub_server.admin_users,
         )
 
-    def _prune_revoked_tokens(self, now: int) -> None:
+    def _prune_revoked_tokens_locked(self, now: int) -> None:
         revoked = getattr(self.hub_server, "revoked_tokens", None)
         if not revoked:
             return
@@ -470,19 +474,27 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if not token or len(token) > 320:
             return None
         now = int(time.time())
-        self._prune_revoked_tokens(now)
-        if token in getattr(self.hub_server, "revoked_tokens", set()):
-            return None
+        rev_lock = getattr(self.hub_server, "_revoked_tokens_lock", None)
+        if rev_lock is not None:
+            with rev_lock:
+                self._prune_revoked_tokens_locked(now)
+                if token in getattr(self.hub_server, "revoked_tokens", set()):
+                    return None
+        else:
+            self._prune_revoked_tokens_locked(now)
+            if token in getattr(self.hub_server, "revoked_tokens", set()):
+                return None
         rev_store = getattr(self.hub_server, "revocation_store", None)
         if rev_store is not None and rev_store.is_revoked(token):
             return None
         try:
             body, sig = token.rsplit(".", 1)
             parts = body.split(".")
-            if len(parts) != 5:
+            if len(parts) != 6:
                 return None
-            expires_str, token_user, channel, aal, _nonce = parts
+            expires_str, token_user, channel, aal, epoch_str, _nonce = parts
             expires = int(expires_str)
+            token_epoch = int(epoch_str)
         except (ValueError, TypeError):
             return None
         if token_user != self.hub_server.user_id:
@@ -493,6 +505,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         if channel != self._current_entrypoint_channel():
             return None
+        if channel == "lan_direct":
+            corrupted, totp_enabled, current_epoch = self.hub_server.lan_auth.session_guard_snapshot()
+            if corrupted:
+                return None
+            if totp_enabled and aal != "aal2":
+                return None
+            if token_epoch != current_epoch:
+                return None
         return {
             "token": token,
             "csrf": self._sign_text(f"csrf:{token}"),
@@ -970,9 +990,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             self._drain_small_request_body()
             now = int(time.time())
-            self._prune_revoked_tokens(now)
-            self.hub_server.revoked_tokens.add(str(sess["token"]))
-            self._prune_revoked_tokens(now)
+            rev_lock = getattr(self.hub_server, "_revoked_tokens_lock", None)
+            if rev_lock is not None:
+                with rev_lock:
+                    self._prune_revoked_tokens_locked(now)
+                    self.hub_server.revoked_tokens.add(str(sess["token"]))
+                    self._prune_revoked_tokens_locked(now)
+            else:
+                self._prune_revoked_tokens_locked(now)
+                self.hub_server.revoked_tokens.add(str(sess["token"]))
+                self._prune_revoked_tokens_locked(now)
             secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
@@ -998,8 +1025,38 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "/api/auth/totp/disable",
             "/api/auth/password",
         ):
-            if not self._require_auth(mutate=True, risk_weight=3):
+            sess = self._require_auth(mutate=True, risk_weight=3)
+            if not sess:
                 return
+            client_bucket = self._effective_client_ip()
+            allowed, retry_after = self.hub_server.login_limiter.check_allowed(client_bucket)
+            if not allowed:
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {
+                        "ok": False,
+                        "errorCode": "LOGIN_RATE_LIMITED",
+                        "retryAfterSec": retry_after,
+                        "error": f"安全验证尝试过于频繁，请等待 {retry_after} 秒后重试",
+                    },
+                )
+                return
+
+            def _send_lan_rotated_response(payload: dict[str, Any], next_aal: str) -> None:
+                extra_headers: dict[str, str] | None = None
+                if sess.get("channel") == "lan_direct":
+                    new_token, new_csrf = self._issue_session(aal=next_aal)
+                    secure_flag = "" if self.hub_server.dev else "; Secure"
+                    cookie_path = self._cookie_path_for(base_prefix)
+                    extra_headers = {
+                        "Set-Cookie": (
+                            f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
+                        )
+                    }
+                    payload = {**payload, "sessionToken": new_token, "csrfToken": new_csrf}
+                self._send_json(HTTPStatus.OK, payload, extra_headers)
+
             try:
                 if req_path == "/api/auth/totp/setup":
                     body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
@@ -1009,6 +1066,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         current_secret=cur_tok,
                         totp_code=totp_raw if totp_raw else None,
                     )
+                    self.hub_server.login_limiter.record_success(client_bucket)
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "totpSecretB32": candidate_b32},
@@ -1018,9 +1076,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self.hub_server.lan_auth.confirm_totp_enrollment(
                         code=self._require_str_field(body, "totpCode") or "",
                     )
-                    self._send_json(
-                        HTTPStatus.OK,
+                    self.hub_server.login_limiter.record_success(client_bucket)
+                    _send_lan_rotated_response(
                         {"ok": True, **self.hub_server.lan_auth.public_status()},
+                        "aal2",
                     )
                 elif req_path == "/api/auth/totp/disable":
                     body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
@@ -1028,9 +1087,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         current_secret=self._require_str_field(body, "currentToken") or "",
                         totp_code=self._require_str_field(body, "totpCode") or "",
                     )
-                    self._send_json(
-                        HTTPStatus.OK,
+                    self.hub_server.login_limiter.record_success(client_bucket)
+                    _send_lan_rotated_response(
                         {"ok": True, **self.hub_server.lan_auth.public_status()},
+                        "aal1",
                     )
                 else:
                     body = self._read_strict_json_dict(
@@ -1044,11 +1104,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         new_password=new_pw,
                         totp_code=totp_raw if totp_raw else None,
                     )
-                    self._send_json(
-                        HTTPStatus.OK,
+                    self.hub_server.login_limiter.record_success(client_bucket)
+                    _, totp_on, _ = self.hub_server.lan_auth.session_guard_snapshot()
+                    _send_lan_rotated_response(
                         {"ok": True, **self.hub_server.lan_auth.public_status()},
+                        "aal2" if totp_on else "aal1",
                     )
             except SecurityBoundaryError as exc:
+                if exc.code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE", "MFA_STEP_UP_REQUIRED"):
+                    self.hub_server.login_limiter.record_failure(client_bucket)
+                    self.hub_server.risk_controller.record_authenticated_anomaly(self._source_fingerprint())
                 self._send_json(
                     exc.status,
                     {"ok": False, "errorCode": exc.code, "error": exc.message},
@@ -1120,10 +1185,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Plugin Hub web service")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or "18119"))
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument(
         "--unix-socket",
-        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
+        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET).strip(),
         help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
     )
     parser.add_argument(
@@ -1166,6 +1231,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Shared gateway proxy token file for native CGI bridge",
     )
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = 18119
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"

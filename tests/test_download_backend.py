@@ -3231,6 +3231,87 @@ class DownloadBackendTest(unittest.TestCase):
                 b.mutate_task(task_id=t_trail["id"], action="delete", delete_with_files=True)
                 self.assertFalse(trail_file.exists())
 
+    def test_round2_audit_nan_inf_non_numeric_engine_fields_and_per_task_isolation(self) -> None:
+        from unittest import mock
+        from hub.services.download_service import MotrixServerRpcDriver, QbittorrentWebApiDriver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            # 1. QbittorrentWebApiDriver handles NaN / Inf / bad strings safely without amplifying NaN to 1.0
+            qb = QbittorrentWebApiDriver(api_url="http://127.0.0.1:18088")
+            with mock.patch.object(
+                qb,
+                "_request",
+                side_effect=[
+                    (200, json.dumps([{"progress": float("nan"), "size": "bad", "amount_left": None, "dlspeed": float("inf"), "upspeed": True, "state": "downloading"}]).encode("utf-8")),
+                    (200, json.dumps([{"name": "movie.mkv", "size": 1000, "progress": float("nan"), "priority": "bad"}]).encode("utf-8")),
+                ],
+            ):
+                res_qb = qb.query_task_completion("a" * 40)
+            self.assertFalse(res_qb["engineCompleted"])
+            self.assertEqual(res_qb["progress"], 0.0)
+            self.assertEqual(res_qb["downloadedBytes"], 0)
+            self.assertEqual(res_qb["downloadSpeed"], 0)
+            self.assertEqual(res_qb["uploadSpeed"], 0)
+            self.assertEqual(res_qb["files"][0]["completedBytes"], 0)
+
+            # 2. MotrixServerRpcDriver handles non-numeric / Inf / bool fields safely
+            mot = MotrixServerRpcDriver(api_url="http://127.0.0.1:8080")
+            with mock.patch.object(
+                mot,
+                "_call_query",
+                side_effect=[
+                    {"status": "active", "totalBytes": "abc", "downloadedBytes": float("inf"), "downloadSpeed": "fast", "uploadSpeed": None},
+                    [{"path": "a.bin", "size": "bad", "completedBytes": float("nan"), "selected": True}],
+                ],
+            ):
+                res_mot = mot.query_task_completion("gid-1")
+            self.assertFalse(res_mot["engineCompleted"])
+            self.assertEqual(res_mot["totalBytes"], 0)
+            self.assertEqual(res_mot["downloadedBytes"], 0)
+            self.assertEqual(res_mot["downloadSpeed"], 0)
+            self.assertEqual(res_mot["files"][0]["completedBytes"], 0)
+
+            # 3. _reconcile_live_tasks_locked isolates a bad task & guards NaN progress without crashing get_status()
+            drv = StubDownloadDriver()
+            b = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-r2-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                t_bad = b.create_task(source_uri="https://93.184.216.34/bad.bin", save_path="/nas/pool0/u10001/data/Bad")
+                t_good = b.create_task(source_uri="https://93.184.216.34/good.bin", save_path="/nas/pool0/u10001/data/Good")
+            gid_bad = next(t["engineGid"] for t in b._state["tasks"] if t["id"] == t_bad["id"])
+            gid_good = next(t["engineGid"] for t in b._state["tasks"] if t["id"] == t_good["id"])
+            drv.completion_by_gid[gid_bad] = {
+                "engineCompleted": False,
+                "status": "downloading",
+                "progress": float("nan"),
+                "totalBytes": float("inf"),
+                "downloadedBytes": "bad",
+                "downloadSpeed": "bad",
+                "uploadSpeed": None,
+            }
+            drv.completion_by_gid[gid_good] = {
+                "engineCompleted": False,
+                "status": "downloading",
+                "progress": 0.5,
+                "totalBytes": 1000,
+                "downloadedBytes": 500,
+                "downloadSpeed": 100,
+                "uploadSpeed": 10,
+            }
+            st = b.get_status()
+            self.assertTrue(st["ok"])
+            good_view = next(t for t in st["tasks"] if t["id"] == t_good["id"])
+            self.assertEqual(good_view["percent"], 50)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6699,8 +6699,8 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     default_ui_slug = "115-sync" if provider_id == "115sync" else "aliyundrive-sync"
     parser = argparse.ArgumentParser(description=f"Xiaomi NAS First-Party {provider_id} Service")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "").strip() or str(default_port)))
-    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket))
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", default_socket).strip())
     parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
@@ -6720,6 +6720,18 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = default_port
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
     raw_uid = (args.user_id or "").strip() or "u10001"

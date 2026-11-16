@@ -249,6 +249,11 @@ def load_or_create_plugin_secret(key_file: Path) -> bytes:
         raw = read_regular_file_bytes(key_file, max_bytes=4096)
         if len(raw) >= 32:
             return raw[:64]
+        raise SecurityBoundaryError(
+            "CORRUPTED_SECRET_KEY",
+            "插件会话签名密钥文件已损坏或长度不足，系统已拒绝静默重置",
+            int(HTTPStatus.SERVICE_UNAVAILABLE),
+        )
     secret = secrets.token_bytes(32)
     atomic_write_private_bytes(key_file, secret, mode=0o600)
     return secret
@@ -1178,6 +1183,7 @@ class LanAuthManager:
             "totpSecretB32": None,
             "pendingTotpSecretB32": None,
             "lastUsedTotpStep": None,
+            "sessionEpoch": 0,
         }
         if self.auth_file is None or (not self.auth_file.exists() and not self.auth_file.is_symlink()):
             return default_state
@@ -1226,12 +1232,17 @@ class LanAuthManager:
             if last_step is not None and (type(last_step) is not int or last_step < 0):
                 raise ValueError("invalid lastUsedTotpStep")
 
+            session_epoch = loaded.get("sessionEpoch", 0)
+            if type(session_epoch) is not int or session_epoch < 0:
+                raise ValueError("invalid sessionEpoch")
+
             merged = dict(default_state)
             merged["passwordHashHex"] = pw_hash
             merged["passwordSaltHex"] = pw_salt
             merged["totpEnabled"] = totp_on
             merged["totpSecretB32"] = totp_sec
             merged["lastUsedTotpStep"] = last_step
+            merged["sessionEpoch"] = session_epoch
             return merged
         except Exception:
             self._corrupted_reason = corrupted_msg
@@ -1246,6 +1257,7 @@ class LanAuthManager:
             "totpEnabled": bool(self._state.get("totpEnabled")),
             "totpSecretB32": self._state.get("totpSecretB32"),
             "lastUsedTotpStep": self._state.get("lastUsedTotpStep"),
+            "sessionEpoch": int(self._state.get("sessionEpoch", 0)),
         }
         try:
             atomic_write_private_json(self.auth_file, to_save, mode=0o600)
@@ -1305,6 +1317,18 @@ class LanAuthManager:
         self._state["lastUsedTotpStep"] = matched_step
         self._persist_locked(prev_state)
         return True
+
+    def session_guard_snapshot(self) -> tuple[bool, bool, int]:
+        """Return `(corrupted, totp_enabled, session_epoch)` atomically for session verification."""
+        with self._lock:
+            if self._corrupted_reason:
+                return True, True, int(self._state.get("sessionEpoch", 0))
+            return False, bool(self._state.get("totpEnabled")), int(self._state.get("sessionEpoch", 0))
+
+    @property
+    def session_epoch(self) -> int:
+        with self._lock:
+            return int(self._state.get("sessionEpoch", 0))
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
@@ -1415,6 +1439,7 @@ class LanAuthManager:
             prev_state = dict(self._state)
             self._state["passwordSaltHex"] = salt.hex()
             self._state["passwordHashHex"] = digest
+            self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
             self._persist_locked(prev_state)
 
     def begin_totp_enrollment(self, *, current_secret: str, totp_code: str | None = None) -> str:
@@ -1464,6 +1489,7 @@ class LanAuthManager:
             self._state["lastUsedTotpStep"] = (
                 max(prev_last, matched_step) if isinstance(prev_last, int) else matched_step
             )
+            self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
             self._persist_locked(prev_state)
 
     def disable_totp(self, *, current_secret: str, totp_code: str) -> None:
@@ -1489,6 +1515,7 @@ class LanAuthManager:
             self._state["totpEnabled"] = False
             self._state["totpSecretB32"] = None
             self._state["pendingTotpSecretB32"] = None
+            self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
             self._persist_locked(prev_state)
 
 

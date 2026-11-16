@@ -2026,6 +2026,62 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             self.assertFalse(captured[0].require_account_header)
             captured[0].server_close()
 
+    def test_round2_audit_ups_and_history_reject_symlinks_bad_utf8_and_nan_boottime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "dm-r2-state"
+            state_dir.mkdir(parents=True)
+
+            # Bad UTF-8 bytes in config.json & history.json MUST not crash initialization
+            (state_dir / "config.json").write_bytes(b"\xff\xfeinvalid")
+            (state_dir / "history.json").write_bytes(b"\xff\xfeinvalid")
+            backend = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                pool_mount=root / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+                boot_id_reader=lambda: "boot-r2",
+            )
+            self.assertFalse(backend.ups._policy_enabled)
+            self.assertEqual(backend._history, [])
+
+            # NaN started_boottime in ups-timer.json MUST be discarded cleanly instead of crashing _format_snapshot_locked
+            (state_dir / "config.json").write_text(json.dumps({"upsAutoShutdown": True}), encoding="utf-8")
+            (state_dir / "ups-timer.json").write_text(
+                '{"boot_id":"boot-r2","started_boottime":NaN,"started_at":1000}',
+                encoding="utf-8",
+            )
+            ups = dm.UpsMonitor(
+                state_dir=state_dir,
+                cmd_runner=lambda cmd, timeout=5.0: (0, "UPS", "") if "state" in cmd else (0, "OK", ""),
+                clock=lambda: 200.0,
+                boot_id_reader=lambda: "boot-r2",
+            )
+            self.assertIsNone(ups._started_boottime)
+            self.assertFalse((state_dir / "ups-timer.json").exists())
+            snap = ups.snapshot()
+            self.assertFalse(snap["timer"]["active"])
+
+            # Symlinked config.json / history.json / ups-timer.json are safely ignored (O_NOFOLLOW)
+            outside = root / "outside.txt"
+            outside.write_text('{"upsAutoShutdown": true}', encoding="utf-8")
+            sym_state = root / "dm-r2-sym"
+            sym_state.mkdir()
+            try:
+                (sym_state / "config.json").symlink_to(outside)
+                (sym_state / "history.json").symlink_to(outside)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                b_sym = dm.DeviceMonitorBackend(
+                    state_dir=sym_state,
+                    pool_mount=root / "pool0",
+                    cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+                    boot_id_reader=lambda: "boot-r2",
+                )
+                self.assertFalse(b_sym.ups._policy_enabled)
+                self.assertEqual(b_sym._history, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,7 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     if "requirements" in data:
         if not isinstance(data["requirements"], str) or not REQUIREMENTS_RE.fullmatch(data["requirements"]):
             raise SignatureError("Invalid manifest requirements path")
+        validate_rel_posix_path(data["requirements"])
     if "firstPartySocketBridge" in data and type(data["firstPartySocketBridge"]) is not bool:
         raise SignatureError("Invalid manifest firstPartySocketBridge flag")
     if not isinstance(data["registry"], dict):

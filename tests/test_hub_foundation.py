@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
@@ -449,6 +452,127 @@ class HubFoundationTest(unittest.TestCase):
                     inst.install("devicemanager")
             self.assertNotIn(hub_current, removed_paths)
             self.assertTrue((hub_current / "hub").is_dir())
+
+    def test_round2_audit_installer_manifest_service_and_verify_release_hardening(self) -> None:
+        from hub.manifest import validate_manifest
+        from hub.signing import SignatureError
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import FORBIDDEN_NAMES, VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        # 1. hub-store systemd unit passes NATIVE_ACCESS_FILE
+        unit_text = (REPO_ROOT / "adapters" / "hub-store" / "xiaomi-plugin-hub.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json", unit_text)
+
+        # 2. verify_release FORBIDDEN_NAMES blocks M5 credential & state files
+        for name in (
+            "gateway-proxy-token",
+            "session-signing.key",
+            "native-access.json",
+            "lan-auth.json",
+            "revoked-sessions.json",
+            "risk-freeze.json",
+            "webdav-secrets.json",
+            "cloudsync-state.json",
+        ):
+            self.assertIn(name, FORBIDDEN_NAMES)
+
+        # 3. validate_manifest and _install_requirements reject traversal / symlink in requirements
+        bad_manifest = {
+            "schemaVersion": 1,
+            "id": "demoplugin",
+            "name": "Demo",
+            "version": "1.0.0",
+            "pluginId": 1001,
+            "port": 18888,
+            "paths": {
+                "releaseRoot": "/data/plugin/demoplugin",
+                "uiKey": "demoplugin",
+                "iconName": "demo.icon",
+            },
+            "service": "xiaomi-demo.service",
+            "nginx": "xiaomi-demo.conf",
+            "healthPath": "/healthz",
+            "requirements": "runtime/../outside.txt",
+            "registry": {},
+        }
+        with self.assertRaises(SignatureError):
+            validate_manifest(bad_manifest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            fake_repo = work / "fake-repo"
+            fake_repo.mkdir()
+            (fake_repo / "gateway-proxy-token").write_text("secret-token", encoding="utf-8")
+            with self.assertRaisesRegex(VerificationError, "forbidden file name"):
+                verify_release_catalog(cat_dir, repo_root=fake_repo)
+
+            nas_root = work / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False)
+
+            # _install_requirements rejects symlinked requirements file
+            stage = work / "stage-req"
+            (stage / "runtime").mkdir(parents=True)
+            outside_req = work / "outside-req.txt"
+            outside_req.write_text("requests==2.32.0\n", encoding="utf-8")
+            try:
+                (stage / "runtime" / "requirements.txt").symlink_to(outside_req)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                with self.assertRaisesRegex(HubError, "Refusing symlink"):
+                    inst._install_requirements(
+                        stage,
+                        {**bad_manifest, "requirements": "runtime/requirements.txt"},
+                        work / "rel-out",
+                    )
+
+            # 4. install() prunes superseded releases after upgrade, and fresh-install rollback runs systemctl disable
+            res1 = inst.install("devicemanager")
+            self.assertTrue(res1["ok"])
+            dm_releases = nas_root / "data" / "plugin" / "xiaomi-device-manager" / "releases"
+            first_dirs = list(dm_releases.iterdir())
+            self.assertEqual(len(first_dirs), 1)
+            time.sleep(0.01)
+            res2 = inst.install("devicemanager")
+            self.assertTrue(res2["ok"])
+            second_dirs = list(dm_releases.iterdir())
+            self.assertEqual(len(second_dirs), 1)
+            self.assertNotEqual(second_dirs[0].name, first_dirs[0].name)
+
+            # Fresh install rollback disables units that were enabled before failure
+            fresh_root = work / "fresh-nas-root"
+            (fresh_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_fresh = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=fresh_root, execute_system=True)
+            cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd: list[str]) -> None:
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "restart"]:
+                    raise HubError("simulated start failure")
+
+            with (
+                patch.object(inst_fresh, "_unit_query", return_value=False),
+                patch.object(inst_fresh, "_run_cmd", side_effect=fake_run_cmd),
+                patch.object(inst_fresh, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                patch.object(inst_fresh, "_detect_nas_ip", return_value="127.0.0.1"),
+            ):
+                with self.assertRaises(HubError):
+                    inst_fresh.install("devicemanager")
+            self.assertIn(["systemctl", "disable", "xiaomi-device-manager.service"], cmds)
+            self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
 
 
 if __name__ == "__main__":

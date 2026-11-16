@@ -2542,6 +2542,102 @@ class PcBackupBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_round2_audit_fallback_del_journal_and_stale_tombstone_reconcile_cleanup(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+
+            b1 = PcBackupBackend(
+                state_dir=root / "pc-r2-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job = b1.create_job(
+                pc_name="TombstoneCrashJob",
+                source_path="D:\\Docs",
+                nas_target_path="/nas/pool0/u10001/data/DocsBackup",
+            )
+            jid = job["id"]
+            host_root = data_root / "DocsBackup"
+
+            # 1. Seed initial file `a.txt`
+            raw_a1 = b"alpha-v1"
+            p1 = b1.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "a.txt", "size": len(raw_a1), "sha256": hashlib.sha256(raw_a1).hexdigest()}],
+            )
+            sid1 = p1["sessionId"]
+            b1.upload_chunk(job_id=jid, session_id=sid1, rel_path="a.txt", offset=0, chunk_bytes=raw_a1)
+            b1.commit_incremental_sync(job_id=jid, session_id=sid1)
+
+            # 2. Delete `a.txt`, occupying `a.txt.del` beforehand to trigger fallback `.del` rename, and simulate crash right after os.replace
+            (host_root / "a.txt.del").write_bytes(b"foreign-blocker")
+            p2 = b1.plan_incremental_sync(job_id=jid, files=[])
+            sid2 = p2["sessionId"]
+            orig_replace = os.replace
+            crash_calls = [0]
+
+            def crash_after_del_replace(src: object, dst: object, *args: object, **kwargs: object) -> None:
+                orig_replace(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+                if str(dst).endswith(".del"):
+                    crash_calls[0] += 1
+                    raise RuntimeError("simulated crash after fallback .del rename")
+
+            with mock.patch("os.replace", side_effect=crash_after_del_replace):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    b1.commit_incremental_sync(job_id=jid, session_id=sid2)
+            self.assertEqual(crash_calls[0], 1)
+
+            # Restart backend -> _reconcile_interrupted_commit_locked MUST recover the fallback `.del` path!
+            b2 = PcBackupBackend(
+                state_dir=root / "pc-r2-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            b2.plan_incremental_sync(job_id=jid, files=[])
+            tomb_a = b2._tombstones[jid]["files"].get("a.txt")
+            self.assertIsNotNone(tomb_a)
+            fallback_del_rel = tomb_a["path"]
+            self.assertNotEqual(fallback_del_rel, "a.txt.del")
+            self.assertTrue((host_root / fallback_del_rel).is_file())
+
+            # 3. Now re-upload `a.txt` and simulate crash right after _stream_atomic_replace (before stale `.del` unlink)
+            raw_a2 = b"alpha-v2"
+            p3 = b2.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "a.txt", "size": len(raw_a2), "sha256": hashlib.sha256(raw_a2).hexdigest()}],
+            )
+            sid3 = p3["sessionId"]
+            b2.upload_chunk(job_id=jid, session_id=sid3, rel_path="a.txt", offset=0, chunk_bytes=raw_a2)
+            orig_stream_replace = b2._stream_atomic_replace
+
+            def crash_after_publish(part_file: Path | None, dest_file: Path, expected_size: int, expected_sha256: str) -> None:
+                orig_stream_replace(part_file, dest_file, expected_size, expected_sha256)
+                raise RuntimeError("simulated crash after publish before stale .del cleanup")
+
+            with mock.patch.object(b2, "_stream_atomic_replace", side_effect=crash_after_publish):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    b2.commit_incremental_sync(job_id=jid, session_id=sid3)
+
+            # Restart backend -> _reconcile_interrupted_commit_locked claims `a.txt` AND cleans up the stale fallback `.del`!
+            b3 = PcBackupBackend(
+                state_dir=root / "pc-r2-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            b3.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "a.txt", "size": len(raw_a2), "sha256": hashlib.sha256(raw_a2).hexdigest()}],
+            )
+            self.assertNotIn("a.txt", b3._tombstones[jid]["files"])
+            self.assertFalse((host_root / fallback_del_rel).exists())
+            self.assertEqual((host_root / "a.txt").read_bytes(), raw_a2)
+
 
 if __name__ == "__main__":
     unittest.main()

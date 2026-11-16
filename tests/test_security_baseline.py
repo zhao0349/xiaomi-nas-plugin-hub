@@ -2399,6 +2399,220 @@ class SecurityBaselineTest(unittest.TestCase):
                 hub_srv.shutdown()
                 hub_srv.server_close()
 
+    def test_round2_audit_totp_rate_limit_session_epoch_aal_and_secret_fail_closed(self) -> None:
+        from hub.security import load_or_create_plugin_secret
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. load_or_create_plugin_secret fails closed on truncated/empty secret file
+            trunc_key = root / "session-signing.key"
+            trunc_key.write_bytes(b"short")
+            with self.assertRaises(SecurityBoundaryError) as ctx_key:
+                load_or_create_plugin_secret(trunc_key)
+            self.assertEqual(ctx_key.exception.code, "CORRUPTED_SECRET_KEY")
+            self.assertEqual(trunc_key.read_bytes(), b"short")
+
+            # 2. LanAuthManager sessionEpoch + HubWebServer aal2/epoch enforcement & totp/password rate limiting
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "r2.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "bootstrap-secret-r2-audit-2026"
+            fake_clock = FakeMonotonicClock(1000.0)
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=False,
+            )
+            hub_srv.login_limiter = LoginRateLimiter(max_failures=3, window_sec=60.0, clock=fake_clock)
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                base = f"http://127.0.0.1:{hub_srv.server_address[1]}"
+
+                def call_api(path: str, payload: dict[str, Any], hdrs: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", **(hdrs or {})},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        body = json.loads(exc.read().decode("utf-8"))
+                        exc.close()
+                        return exc.code, body
+
+                st_l1, body_l1 = call_api("/api/auth/login", {"userId": "u10001", "token": boot_secret})
+                self.assertEqual(st_l1, 200)
+                tok_1 = body_l1["sessionToken"]
+                csrf_1 = body_l1["csrfToken"]
+
+                # Second concurrent session before password change
+                st_l2, body_l2 = call_api("/api/auth/login", {"userId": "u10001", "token": boot_secret})
+                self.assertEqual(st_l2, 200)
+                tok_2 = body_l2["sessionToken"]
+
+                # Changing password invalidates BOTH prior tokens (sessionEpoch bumped) and returns rotated token
+                st_pw, body_pw = call_api(
+                    "/api/auth/password",
+                    {"currentToken": boot_secret, "newPassword": "UpdatedOwnerPass#2026"},
+                    {"X-Hub-Session": tok_1, "X-CSRF-Token": csrf_1},
+                )
+                self.assertEqual(st_pw, 200)
+                tok_after_pw = body_pw["sessionToken"]
+                csrf_after_pw = body_pw["csrfToken"]
+                self.assertNotEqual(tok_after_pw, tok_1)
+
+                for old_tok in (tok_1, tok_2):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_old:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": old_tok}),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_old.exception.code, 401)
+                    ctx_old.exception.close()
+
+                # New token works; enable TOTP on session 1 while an extra aal1 session exists
+                _, extra_aal1 = call_api(
+                    "/api/auth/login",
+                    {"userId": "u10001", "token": "UpdatedOwnerPass#2026"},
+                )
+                st_setup, body_setup = call_api(
+                    "/api/auth/totp/setup",
+                    {"currentToken": "UpdatedOwnerPass#2026"},
+                    {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
+                )
+                self.assertEqual(st_setup, 200)
+                totp_b32 = body_setup["totpSecretB32"]
+
+                step0 = 55_000_000
+                hub_srv.lan_auth.wall_clock = lambda: float(step0 * 30 + 5)  # type: ignore[method-assign]
+                # Brute-force wrong TOTP codes on /api/auth/totp/confirm triggers 429 + anomaly tracking
+                for _ in range(3):
+                    st_bad_c, body_bad_c = call_api(
+                        "/api/auth/totp/confirm",
+                        {"totpCode": "000000"},
+                        {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
+                    )
+                    self.assertEqual(st_bad_c, 400)
+                    self.assertEqual(body_bad_c["errorCode"], "INVALID_TOTP_CODE")
+                st_lim_c, body_lim_c = call_api(
+                    "/api/auth/totp/confirm",
+                    {"totpCode": "000000"},
+                    {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
+                )
+                self.assertEqual(st_lim_c, 429)
+                self.assertEqual(body_lim_c["errorCode"], "LOGIN_RATE_LIMITED")
+
+                # Advance monotonic clock past cooldown -> confirm valid TOTP succeeds & invalidates prior aal1 sessions
+                fake_clock.advance(40.0)
+                st_conf, body_conf = call_api(
+                    "/api/auth/totp/confirm",
+                    {"totpCode": compute_totp_code(totp_b32, for_time=step0 * 30)},
+                    {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
+                )
+                self.assertEqual(st_conf, 200)
+                self.assertTrue(body_conf["totpEnabled"])
+                tok_aal2 = body_conf["sessionToken"]
+                csrf_aal2 = body_conf["csrfToken"]
+
+                for stale_tok in (tok_after_pw, extra_aal1["sessionToken"]):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_stale:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": stale_tok}),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_stale.exception.code, 401)
+                    ctx_stale.exception.close()
+
+                # New aal2 session works; even if an attacker somehow forged an aal1 token with current epoch, it is rejected
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": tok_aal2}),
+                    timeout=5,
+                ) as r_ok:
+                    self.assertEqual(r_ok.status, 200)
+
+                epoch_now = hub_srv.lan_auth.session_epoch
+                forged_body = f"{2_000_000_000}.u10001.lan_direct.aal1.{epoch_now}.nonce123"
+                import hmac as _hmac, hashlib as _hashlib
+                forged_sig = _hmac.new(hub_srv.secret_key, forged_body.encode("ascii"), _hashlib.sha256).hexdigest()
+                with self.assertRaises(urllib.error.HTTPError) as ctx_aal1:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": f"{forged_body}.{forged_sig}"}),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_aal1.exception.code, 401)
+                ctx_aal1.exception.close()
+
+                # Disable TOTP in next window invalidates tok_aal2 and rotates to new aal1 token
+                step1 = step0 + 1
+                hub_srv.lan_auth.wall_clock = lambda: float(step1 * 30 + 5)  # type: ignore[method-assign]
+                st_dis, body_dis = call_api(
+                    "/api/auth/totp/disable",
+                    {
+                        "currentToken": "UpdatedOwnerPass#2026",
+                        "totpCode": compute_totp_code(totp_b32, for_time=step1 * 30),
+                    },
+                    {"X-Hub-Session": tok_aal2, "X-CSRF-Token": csrf_aal2},
+                )
+                self.assertEqual(st_dis, 200)
+                self.assertFalse(body_dis["totpEnabled"])
+                with self.assertRaises(urllib.error.HTTPError) as ctx_old_aal2:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": tok_aal2}),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_old_aal2.exception.code, 401)
+                ctx_old_aal2.exception.close()
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": body_dis["sessionToken"]}),
+                    timeout=5,
+                ) as r_after_dis:
+                    self.assertEqual(r_after_dis.status, 200)
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+            # 3. CLI deferred PORT/PLUG_PORT parsing & whitespace UNIX_SOCKET handling
+            from hub.services import cloudsync_service, download_service, pcbackup_service
+            ui_dir = root / "cli-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            pool_dir = root / "cli-pool0"
+            (pool_dir / "u10001" / "data").mkdir(parents=True)
+
+            with unittest.mock.patch.dict("os.environ", {"PORT": "not-a-number", "PLUG_PORT": "not-a-number", "UNIX_SOCKET": "   "}, clear=False):
+                for cli_fn, extra_args in (
+                    (hub_server_mod.main, ["--host", "127.0.0.1", "--port", "0", "--dev", "--user-id", "u10001", "--catalog-dir", str(cat_dir), "--public-key", str(cat_dir / "repository-public.pem"), "--root", str(nas_root)]),
+                    (dm_server.main, ["--host", "127.0.0.1", "--port", "0", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dm-st"), "--pool-mount", str(pool_dir)]),
+                    (pcbackup_service.run_pcbackup_cli, ["--host", "127.0.0.1", "--port", "0", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "pc-st"), "--pool-mount", str(pool_dir)]),
+                    (lambda av: download_service.run_download_cli("motrix", 19304, "/run/xiaomi-motrix/http.sock", av), ["--host", "127.0.0.1", "--port", "0", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "dl-st"), "--pool-mount", str(pool_dir)]),
+                    (lambda av: cloudsync_service.run_cloudsync_cli("115sync", 19306, "/run/xiaomi-115-sync/http.sock", av), ["--host", "127.0.0.1", "--port", "0", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "cs-st"), "--pool-mount", str(pool_dir)]),
+                ):
+                    with unittest.mock.patch("os.path.ismount", return_value=True):
+                        with unittest.mock.patch("socketserver.TCPServer.serve_forever", side_effect=KeyboardInterrupt):
+                            self.assertEqual(cli_fn(extra_args), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

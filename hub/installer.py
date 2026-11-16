@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .manifest import (
@@ -29,7 +29,13 @@ from .manifest import (
 )
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .security import SecurityBoundaryError, read_regular_file_bytes
-from .signing import SignatureError, extract_verified_bundle, sha256_digest, verify_detached
+from .signing import (
+    SignatureError,
+    extract_verified_bundle,
+    sha256_digest,
+    validate_rel_posix_path,
+    verify_detached,
+)
 
 
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
@@ -432,7 +438,22 @@ class HubInstaller:
         requirements = manifest.get("requirements")
         if not requirements:
             return
-        req_path = staging_dir / str(requirements)
+        req_rel = str(requirements)
+        try:
+            validate_rel_posix_path(req_rel)
+        except SignatureError as exc:
+            raise HubError(f"Invalid manifest requirements path: {exc}") from exc
+        staging_resolved = staging_dir.resolve()
+        curr = staging_dir
+        for part in PurePosixPath(req_rel).parts:
+            curr = curr / part
+            if curr.is_symlink():
+                raise HubError(f"Refusing symlink in requirements path: {requirements}")
+        req_path = (staging_dir / req_rel).resolve()
+        try:
+            req_path.relative_to(staging_resolved)
+        except ValueError as exc:
+            raise HubError(f"Requirements path escaped staging directory: {requirements}") from exc
         if not req_path.is_file():
             raise HubError(f"Declared requirements file is missing in bundle: {requirements}")
         if not self.execute_system:
@@ -1260,6 +1281,18 @@ class HubInstaller:
             motrix_container_started = False
             new_service_started = False
             registry_modified = False
+            was_hub_restore_enabled = (
+                self._unit_query("is-enabled", HUB_RESTORE_UNIT_NAME)
+                if had_existing["hub_restore_unit"]
+                else False
+            )
+            was_service_enabled = (
+                self._unit_query("is-enabled", manifest["service"])
+                if had_existing["service"]
+                else False
+            )
+            hub_restore_enabled_here = False
+            service_enabled_here = False
 
             try:
                 migration_info = self._disarm_legacy_restore(
@@ -1313,7 +1346,9 @@ class HubInstaller:
                 self._run_cmd(["nginx", "-t"])
                 self._run_cmd(["systemctl", "daemon-reload"])
                 self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
+                hub_restore_enabled_here = True
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
+                service_enabled_here = True
                 if manifest["id"] == "motrix":
                     motrix_container_was_running = self._container_query_running(
                         MOTRIX_CONTAINER_NAME
@@ -1347,6 +1382,56 @@ class HubInstaller:
                 for item in legacy_rollback_journal:
                     if item["prev_archive_backup"] is not None:
                         _remove_path(item["prev_archive_backup"])
+                # Prune superseded release directories now that the new release is active and recorded.
+                releases_root = release_root / "releases"
+                if releases_root.is_dir():
+                    keep_releases: set[Path] = {release_dir}
+                    try:
+                        keep_releases.add(release_dir.resolve())
+                    except OSError:
+                        pass
+                    if current_link.exists() or current_link.is_symlink():
+                        try:
+                            keep_releases.add(current_link.resolve())
+                        except OSError:
+                            pass
+                    for child in list(releases_root.iterdir()):
+                        if child in keep_releases:
+                            continue
+                        try:
+                            if child.resolve() in keep_releases:
+                                continue
+                        except OSError:
+                            pass
+                        try:
+                            _remove_path(child)
+                        except OSError:
+                            pass
+                if created_hub_release is not None:
+                    hub_releases_root = self.hub_root / "releases"
+                    if hub_releases_root.is_dir():
+                        keep_hub_releases: set[Path] = {created_hub_release}
+                        for candidate_keep in (
+                            created_hub_release,
+                            hub_current,
+                            HUB_PACKAGE_DIR.parent,
+                        ):
+                            try:
+                                keep_hub_releases.add(candidate_keep.resolve())
+                            except OSError:
+                                pass
+                        for child in list(hub_releases_root.iterdir()):
+                            if child in keep_hub_releases:
+                                continue
+                            try:
+                                if child.resolve() in keep_hub_releases:
+                                    continue
+                            except OSError:
+                                pass
+                            try:
+                                _remove_path(child)
+                            except OSError:
+                                pass
             except Exception as exc:
                 if new_service_started:
                     # Confirm the running new writer is stopped BEFORE touching program files or starting legacy writer
@@ -1373,6 +1458,11 @@ class HubInstaller:
                             f"container {MOTRIX_CONTAINER_NAME} could not be confirmed stopped ({stop_exc}); "
                             f"current program and user data were preserved to prevent orphaned download writer"
                         ) from exc
+                if self.execute_system:
+                    if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
+                        self._run_cmd_best_effort(["systemctl", "disable", manifest["service"]])
+                    if hub_restore_enabled_here and not had_existing["hub_restore_unit"] and not was_hub_restore_enabled:
+                        self._run_cmd_best_effort(["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
                 for key, path in tracked.items():
                     _remove_path(path)
                     if had_existing[key]:
