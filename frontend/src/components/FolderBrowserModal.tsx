@@ -33,7 +33,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const [selectedPath, setSelectedPath] = useState<string>(
-    initialPath.trim() || directories[0] || '',
+    initialPath.trim() ? initialPath : (directories[0] ?? ''),
   );
   const [customSubfolder, setCustomSubfolder] = useState<string>('');
   const [availableDirs, setAvailableDirs] = useState<string[]>(() => [...directories]);
@@ -41,7 +41,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
 
   useEffect(() => {
     setAvailableDirs([...directories]);
-    setSelectedPath(initialPath.trim() || directories[0] || '');
+    setSelectedPath(initialPath.trim() ? initialPath : (directories[0] ?? ''));
   }, [directories, initialPath]);
 
   const { restoreTriggerFocus } = useModalKeyboardFocus({

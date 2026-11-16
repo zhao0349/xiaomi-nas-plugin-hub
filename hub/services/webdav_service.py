@@ -179,16 +179,15 @@ def _webdav_origin_id(raw_url: str) -> str:
 def normalize_remote_dav_path(raw_path: str) -> str:
     if not isinstance(raw_path, str):
         raise SecurityBoundaryError("INVALID_REMOTE_PATH", "远端目录路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
-    trimmed = raw_path.strip()
-    if not trimmed or "\x00" in trimmed or "\\" in trimmed or not trimmed.startswith("/"):
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path or not raw_path.startswith("/"):
         raise SecurityBoundaryError(
             "INVALID_REMOTE_PATH",
             "远端 WebDAV 目录路径必须以 / 开头且不含非法字符",
             int(HTTPStatus.BAD_REQUEST),
         )
-    parts = [seg for seg in trimmed.split("/") if seg != ""]
-    if any(seg in (".", "..") for seg in parts):
-        raise SecurityBoundaryError("REMOTE_PATH_TRAVERSAL_DENIED", "远端目录路径禁止包含 ..")
+    parts = [seg for seg in raw_path.split("/") if seg != ""]
+    if any(seg in (".", "..") or not seg.strip() for seg in parts):
+        raise SecurityBoundaryError("REMOTE_PATH_TRAVERSAL_DENIED", "远端目录路径禁止包含 .. 或空白目录段")
     return "/" + "/".join(parts) if parts else "/"
 
 
@@ -739,7 +738,7 @@ class WebdavBackend:
         rclone_spec = f"remote:{norm_parent.lstrip('/')}"
         rc, out, err = self.rclone_runner(
             self.rclone_bin,
-            ["lsf", "--dirs-only", rclone_spec],
+            ["lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", rclone_spec],
             dav_url=dav_url,
             username=user,
             password=pw,
@@ -751,21 +750,57 @@ class WebdavBackend:
                 "连接远端 WebDAV 存储节点失败，请核对地址或凭据",
                 int(HTTPStatus.BAD_GATEWAY),
             )
+        try:
+            entries = json.loads(out) if out.strip() else []
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "REMOTE_WEBDAV_ERROR",
+                "远端 WebDAV 返回的目录数据格式无效",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+        if not isinstance(entries, list):
+            raise SecurityBoundaryError(
+                "REMOTE_WEBDAV_ERROR",
+                "远端 WebDAV 返回的目录数据格式无效",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
         dirs: list[str] = []
         base = "" if norm_parent == "/" else norm_parent
-        for line in out.splitlines():
-            d_name = line.strip().rstrip("/")
-            if d_name and "/" not in d_name and d_name not in (".", ".."):
-                dirs.append(f"{base}/{d_name}")
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if "IsDir" in item and not item.get("IsDir"):
+                continue
+            d_name = item.get("Name")
+            if d_name is None and isinstance(item.get("Path"), str):
+                d_name = item["Path"]
+            if not isinstance(d_name, str):
+                continue
+            if (
+                not d_name
+                or not d_name.strip()
+                or "/" in d_name
+                or "\\" in d_name
+                or "\x00" in d_name
+                or d_name in (".", "..")
+            ):
+                continue
+            dirs.append(f"{base}/{d_name}")
         return sorted(set(dirs))
 
     def create_remote_subdirectory(self, *, connection_id: str, parent_path: str, name: str) -> str:
-        cleaned_name = (name or "").strip().strip("/")
+        if not isinstance(name, str):
+            raise SecurityBoundaryError(
+                "INVALID_SUBFOLDER_NAME",
+                "新建远端子目录名称必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         if (
-            not cleaned_name
-            or cleaned_name in (".", "..")
-            or "/" in cleaned_name
-            or not SAFE_SUBFOLDER_RE.fullmatch(cleaned_name)
+            not name
+            or not name.strip()
+            or name in (".", "..")
+            or "/" in name
+            or not SAFE_SUBFOLDER_RE.fullmatch(name)
         ):
             raise SecurityBoundaryError(
                 "INVALID_SUBFOLDER_NAME",
@@ -773,7 +808,8 @@ class WebdavBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
         norm_parent = normalize_remote_dav_path(parent_path)
-        target_path = normalize_remote_dav_path(f"{norm_parent.rstrip('/')}/{cleaned_name}")
+        base = "" if norm_parent == "/" else norm_parent
+        target_path = normalize_remote_dav_path(f"{base}/{name}")
         with self._lock:
             conn = next((c for c in self._state["connections"] if c["id"] == connection_id), None)
             if conn is None:

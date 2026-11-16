@@ -401,19 +401,18 @@ export function setWebdavDirectoryPath(
   target: 'nas' | 'remote',
   selectedPath: string,
 ): WebdavTaskFormState {
-  const normalized = selectedPath.trim();
-  if (!normalized) {
+  if (!selectedPath.trim()) {
     return state;
   }
   if (target === 'nas') {
     return {
       ...state,
-      nasPath: normalized,
+      nasPath: selectedPath,
     };
   }
   return {
     ...state,
-    remotePath: normalized,
+    remotePath: selectedPath,
   };
 }
 
@@ -422,9 +421,9 @@ export function computeWebdavRouteSummary(
   connections: readonly WebdavConnection[],
 ): WebdavRouteSummary {
   const conn = connections.find((item) => item.id === state.connectionId);
-  const nasEndpoint = state.nasPath.trim() ? `NAS (${state.nasPath.trim()})` : '待选择';
+  const nasEndpoint = state.nasPath.trim() ? `NAS (${state.nasPath})` : '待选择';
   const remoteEndpoint =
-    state.remotePath.trim() && conn ? `${conn.name} (${state.remotePath.trim()})` : '待选择';
+    state.remotePath.trim() && conn ? `${conn.name} (${state.remotePath})` : '待选择';
 
   if (state.direction === 'upload') {
     return {

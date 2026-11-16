@@ -168,6 +168,21 @@ test('WebDAV task form direction toggle swaps route summary endpoints while conn
     computeWebdavRouteSummary(reselectedForm, SEED_WEBDAV_CONNECTIONS).destination,
     '工作盘 (/Projects/2026)',
   );
+
+  // Leading/trailing spaces in remote folder names MUST be preserved verbatim across selection & summary
+  const spacePathForm = setWebdavDirectoryPath(switchedForm, 'remote', '/Archive ');
+  assert.equal(spacePathForm.remotePath, '/Archive ');
+  assert.equal(canSaveWebdavTask(spacePathForm), true);
+  assert.equal(
+    computeWebdavRouteSummary(spacePathForm, SEED_WEBDAV_CONNECTIONS).destination,
+    '工作盘 (/Archive )',
+  );
+  const leadingSpaceForm = setWebdavDirectoryPath(switchedForm, 'remote', '/ Photos');
+  assert.equal(leadingSpaceForm.remotePath, '/ Photos');
+  assert.equal(
+    computeWebdavRouteSummary(leadingSpaceForm, SEED_WEBDAV_CONNECTIONS).destination,
+    '工作盘 (/ Photos)',
+  );
 });
 
 test('Docker workbench image sorting, restart policy dual-line options, and miot_central protection', () => {

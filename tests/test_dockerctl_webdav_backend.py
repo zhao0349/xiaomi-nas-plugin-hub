@@ -342,8 +342,17 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 timeout_sec: float = 60.0,
             ) -> tuple[int, str, str]:
                 rclone_calls.append((args, dav_url, username, password))
-                if args[0] == "lsf":
-                    return 0, "Backup/\nArchive/\n", ""
+                if args[0] == "lsjson":
+                    return (
+                        0,
+                        json.dumps(
+                            [
+                                {"Name": "Backup", "IsDir": True},
+                                {"Name": "Archive", "IsDir": True},
+                            ]
+                        ),
+                        "",
+                    )
                 if args[0] == "copy":
                     copy_entered.set()
                     copy_release.wait(timeout=5.0)
@@ -2000,6 +2009,116 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 [(u["name"], u["kind"]) for u in dk2.list_unconfirmed_compose_deployments()],
                 [("fresh-stack", "create")],
             )
+
+    def test_webdav_remote_directory_listing_and_task_preserve_valid_spaces(self) -> None:
+        from unittest import mock
+        from hub.services.webdav_service import normalize_remote_dav_path
+
+        self.assertEqual(normalize_remote_dav_path("/Archive "), "/Archive ")
+        self.assertEqual(normalize_remote_dav_path("/ Photos/Sub "), "/ Photos/Sub ")
+        with self.assertRaises(SecurityBoundaryError) as ctx_ws:
+            normalize_remote_dav_path("/   ")
+        self.assertEqual(ctx_ws.exception.code, "REMOTE_PATH_TRAVERSAL_DENIED")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
+            rclone_calls: list[list[str]] = []
+
+            def fake_rclone(
+                _bin: str,
+                args: list[str],
+                *,
+                dav_url: str,
+                username: str,
+                password: str,
+                timeout_sec: float = 60.0,
+            ) -> tuple[int, str, str]:
+                rclone_calls.append(list(args))
+                if args[0] == "lsjson":
+                    target_spec = args[-1]
+                    if target_spec == "remote:":
+                        return (
+                            0,
+                            json.dumps(
+                                [
+                                    {"Path": " Photos", "Name": " Photos", "IsDir": True},
+                                    {"Path": "Photos", "Name": "Photos", "IsDir": True},
+                                    {"Path": "Archive ", "Name": "Archive ", "IsDir": True},
+                                    {"Path": "readme.txt", "Name": "readme.txt", "IsDir": False},
+                                ]
+                            ),
+                            "",
+                        )
+                    if target_spec == "remote: Photos":
+                        return (
+                            0,
+                            json.dumps([{"Path": "Sub ", "Name": "Sub ", "IsDir": True}]),
+                            "",
+                        )
+                    return 0, "[]", ""
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-spaces-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    connection_id=None,
+                    name="空间盘",
+                    url="https://dav.example.com/root",
+                    username="u1",
+                    password="pw1",
+                )
+                listed = backend.list_remote_directories(connection_id=conn["id"], parent_path="/")
+                self.assertEqual(listed, ["/ Photos", "/Archive ", "/Photos"])
+                self.assertEqual(rclone_calls[0][0:4], ["lsjson", "--dirs-only", "--no-modtime", "--no-mimetype"])
+
+                sub_listed = backend.list_remote_directories(connection_id=conn["id"], parent_path="/ Photos")
+                self.assertEqual(sub_listed, ["/ Photos/Sub "])
+
+                created_sub = backend.create_remote_subdirectory(
+                    connection_id=conn["id"],
+                    parent_path="/Archive ",
+                    name="2026 ",
+                )
+                self.assertEqual(created_sub, "/Archive /2026 ")
+                self.assertEqual(rclone_calls[-1], ["mkdir", "remote:Archive /2026 "])
+
+                task = backend.create_task(
+                    name="尾部空格路径同步",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    remote_path="/Archive ",
+                    schedule="manual",
+                )
+                self.assertEqual(task["remotePath"], "/Archive ")
+                self.assertEqual(
+                    task["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → 空间盘 (/Archive )",
+                )
+
+                backend.run_or_delete_task(task_id=task["id"], action="run_now")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    st = backend.get_status()
+                    if st["tasks"][0]["status"] == "completed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(backend.get_status()["tasks"][0]["status"], "completed")
+                copy_calls = [c for c in rclone_calls if c[0] == "copy"]
+                self.assertEqual(len(copy_calls), 1)
+                self.assertEqual(copy_calls[0][-1], "remote:Archive ")
+            finally:
+                backend.close()
 
 
 if __name__ == "__main__":
