@@ -3892,6 +3892,7 @@ class CloudSyncBackend:
         with self._lock:
             saved_app_id = str(self._state.get("savedAppId") or "")
             active_id = self._state.get("activeAccountId")
+            session_epoch = int(self._state.get("sessionEpoch") or 1)
             exc_type = self._state.get("exceptionType")
             pending_qr = self._state.get("pendingQr")
             now = int(self.wall_clock())
@@ -3931,6 +3932,7 @@ class CloudSyncBackend:
                 "poolReady": self.sandbox.is_pool_ready(),
                 "phase": phase,
                 "savedAppId": saved_app_id,
+                "sessionEpoch": session_epoch,
                 "qrCodeToken": qr_token,
                 "qrUrl": qr_url,
                 "qrExpired": qr_expired,
@@ -4487,7 +4489,23 @@ class CloudSyncBackend:
         nas_path: str,
         cloud_path: str,
         schedule: str = "6h",
+        expected_account_id: str | None = None,
+        expected_session_epoch: int | None = None,
     ) -> dict[str, Any]:
+        if expected_account_id is not None and not isinstance(expected_account_id, str):
+            raise SecurityBoundaryError(
+                "INVALID_FIELD_TYPE",
+                "字段 expectedAccountId 必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if expected_session_epoch is not None and (
+            type(expected_session_epoch) is not int or expected_session_epoch < 1
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_FIELD_TYPE",
+                "字段 expectedSessionEpoch 必须为正整数",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
             raise SecurityBoundaryError(
                 "INVALID_TASK_NAME",
@@ -4523,6 +4541,19 @@ class CloudSyncBackend:
                 raise SecurityBoundaryError(
                     "ACCOUNT_NOT_CONNECTED",
                     "请先扫码连接云盘账号后再创建任务",
+                    int(HTTPStatus.CONFLICT),
+                )
+            if expected_account_id is not None and expected_account_id != active_id:
+                raise SecurityBoundaryError(
+                    "ACCOUNT_CHANGED",
+                    "当前云盘账号已切换，请刷新页面核对目标账号与路径后再创建任务",
+                    int(HTTPStatus.CONFLICT),
+                )
+            current_epoch = int(self._state.get("sessionEpoch") or 1)
+            if expected_session_epoch is not None and expected_session_epoch != current_epoch:
+                raise SecurityBoundaryError(
+                    "ACCOUNT_SESSION_CHANGED",
+                    "当前云盘账号会话已更新，请刷新页面核对后再创建任务",
                     int(HTTPStatus.CONFLICT),
                 )
             acct = self._state["accounts"][active_id]
@@ -5986,6 +6017,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                     "reconciliationStatus": st["reconciliationStatus"],
                     "cleanupIncomplete": st["cleanupIncomplete"],
                     "phase": st["phase"],
+                    "sessionEpoch": st["sessionEpoch"],
                     "activeAccount": st["activeAccount"],
                 },
             )
@@ -6114,14 +6146,40 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True, risk_weight=2):
                 return
             body = self._read_json_object(
-                allowed_keys={"name", "direction", "nasPath", "cloudPath", "schedule"}
+                allowed_keys={
+                    "name",
+                    "direction",
+                    "nasPath",
+                    "cloudPath",
+                    "schedule",
+                    "expectedAccountId",
+                    "expectedSessionEpoch",
+                }
             )
+            raw_expected_acct = body.get("expectedAccountId")
+            if raw_expected_acct is not None and not isinstance(raw_expected_acct, str):
+                raise SecurityBoundaryError(
+                    "INVALID_FIELD_TYPE",
+                    "字段 expectedAccountId 必须为字符串",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            raw_expected_epoch = body.get("expectedSessionEpoch")
+            if raw_expected_epoch is not None and (
+                type(raw_expected_epoch) is not int or raw_expected_epoch < 1
+            ):
+                raise SecurityBoundaryError(
+                    "INVALID_FIELD_TYPE",
+                    "字段 expectedSessionEpoch 必须为正整数",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
             task = self.cs_server.backend.create_task(
                 name=self._opt_str(body, "name"),
                 direction=self._opt_str(body, "direction", default="upload"),
                 nas_path=self._opt_str(body, "nasPath"),
                 cloud_path=self._opt_str(body, "cloudPath"),
                 schedule=self._opt_str(body, "schedule", default="6h"),
+                expected_account_id=raw_expected_acct,
+                expected_session_epoch=raw_expected_epoch,
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})
             return

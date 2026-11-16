@@ -7605,6 +7605,250 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_create_task_rejects_stale_account_and_session_epoch_during_qr_switch(self) -> None:
+        import urllib.error
+        import urllib.request
+        from hub.services.cloudsync_service import CloudSyncHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "PhotosA").mkdir(parents=True)
+            (data_root / "PhotosB").mkdir(parents=True)
+
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-acct-switch-race",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-A",
+                    "accountName": "账号A",
+                    "accessToken": "tok-A",
+                    "refreshToken": "ref-A",
+                }
+                backend.poll_qr_session()
+                st_a = backend.get_status()
+                self.assertEqual(st_a["activeAccount"]["accountId"], "acct-A")
+                epoch_a = st_a["sessionEpoch"]
+                self.assertGreaterEqual(epoch_a, 1)
+
+                # Start a transfer on A so A has an active task before switching to B
+                existing_a = backend.create_task(
+                    name="A-InFlight",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/PhotosA",
+                    cloud_path="/CloudA",
+                    schedule="manual",
+                    expected_account_id="acct-A",
+                    expected_session_epoch=epoch_a,
+                )
+                backend.mutate_task(task_id=existing_a["id"], action="run_now")
+
+                # Start QR switch to B; pause poll_qr_session inside lifecycle lock while A is switching
+                backend.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-B",
+                    "accountName": "账号B",
+                    "accessToken": "tok-B",
+                    "refreshToken": "ref-B",
+                }
+                in_switch = threading.Event()
+                allow_switch_finish = threading.Event()
+                create_about_to_run = threading.Event()
+
+                def _hook(_acct_id: str) -> None:
+                    in_switch.set()
+                    allow_switch_finish.wait(timeout=5.0)
+
+                backend._checkpoint_saver_hook = _hook
+                switch_errors: list[Exception] = []
+                create_errors: list[Exception] = []
+                created_box: list[dict[str, Any]] = []
+
+                def _do_switch() -> None:
+                    try:
+                        backend.poll_qr_session()
+                    except Exception as exc:
+                        switch_errors.append(exc)
+
+                def _do_stale_create() -> None:
+                    try:
+                        create_about_to_run.set()
+                        created_box.append(
+                            backend.create_task(
+                                name="Scheduled-For-A",
+                                direction="download",
+                                nas_path="/nas/pool0/u10001/data/ShouldNotExistForB",
+                                cloud_path="/CloudA",
+                                schedule="6h",
+                                expected_account_id="acct-A",
+                                expected_session_epoch=epoch_a,
+                            )
+                        )
+                    except Exception as exc:
+                        create_errors.append(exc)
+
+                t_switch = threading.Thread(target=_do_switch, daemon=True)
+                t_switch.start()
+                self.assertTrue(in_switch.wait(timeout=5.0))
+
+                t_create = threading.Thread(target=_do_stale_create, daemon=True)
+                t_create.start()
+                self.assertTrue(create_about_to_run.wait(timeout=5.0))
+                time.sleep(0.05)
+                allow_switch_finish.set()
+
+                t_switch.join(timeout=5.0)
+                t_create.join(timeout=5.0)
+                backend._checkpoint_saver_hook = None
+                self.assertEqual(switch_errors, [])
+                self.assertEqual(created_box, [])
+                self.assertEqual(len(create_errors), 1)
+                self.assertIsInstance(create_errors[0], SecurityBoundaryError)
+                self.assertEqual(create_errors[0].code, "ACCOUNT_CHANGED")
+                self.assertEqual(create_errors[0].status, 409)
+                self.assertFalse((data_root / "ShouldNotExistForB").exists())
+
+                st_b = backend.get_status()
+                self.assertEqual(st_b["activeAccount"]["accountId"], "acct-B")
+                self.assertEqual(st_b["tasks"], [])
+                epoch_b = st_b["sessionEpoch"]
+                self.assertGreater(epoch_b, epoch_a)
+
+                # Resubmitting under B succeeds cleanly
+                b_task = backend.create_task(
+                    name="Scheduled-For-B",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/PhotosB",
+                    cloud_path="/CloudB",
+                    schedule="6h",
+                    expected_account_id="acct-B",
+                    expected_session_epoch=epoch_b,
+                )
+                self.assertEqual(b_task["accountId"], "acct-B")
+
+                # Re-authorizing the same account B advances sessionEpoch; stale epoch is rejected
+                backend.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-B",
+                    "accountName": "账号B",
+                    "accessToken": "tok-B-2",
+                    "refreshToken": "ref-B-2",
+                }
+                backend.poll_qr_session()
+                st_b2 = backend.get_status()
+                epoch_b2 = st_b2["sessionEpoch"]
+                self.assertGreater(epoch_b2, epoch_b)
+
+                with self.assertRaises(SecurityBoundaryError) as ctx_epoch:
+                    backend.create_task(
+                        name="Stale-Epoch-Same-Acct",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/PhotosB",
+                        cloud_path="/CloudB",
+                        schedule="6h",
+                        expected_account_id="acct-B",
+                        expected_session_epoch=epoch_b,
+                    )
+                self.assertEqual(ctx_epoch.exception.code, "ACCOUNT_SESSION_CHANGED")
+                self.assertEqual(ctx_epoch.exception.status, 409)
+
+                # HTTP /api/tasks contract check
+                ui_dir = root / "cs-ui"
+                ui_dir.mkdir()
+                (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+                srv = CloudSyncHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=True,
+                    proxy_token="cs-proxy-tok",
+                )
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    port = srv.server_address[1]
+                    mtls_hdrs = {
+                        "X-Xiaomi-Proxy-Token": "cs-proxy-tok",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                    }
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/115sync/index.html", headers=mtls_hdrs),
+                        timeout=5,
+                    ) as resp_idx:
+                        csrf_tok, sess_tok = resp_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                    api_hdrs = {
+                        **mtls_hdrs,
+                        "Content-Type": "application/json",
+                        "X-115Sync-Session": sess_tok,
+                        "X-CSRF-Token": csrf_tok,
+                    }
+                    req_stale = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks",
+                        data=json.dumps(
+                            {
+                                "name": "HTTP-Stale-A",
+                                "direction": "upload",
+                                "nasPath": "/nas/pool0/u10001/data/PhotosB",
+                                "cloudPath": "/CloudB",
+                                "schedule": "6h",
+                                "expectedAccountId": "acct-A",
+                                "expectedSessionEpoch": epoch_a,
+                            }
+                        ).encode("utf-8"),
+                        headers=api_hdrs,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as http_err:
+                        urllib.request.urlopen(req_stale, timeout=5)
+                    try:
+                        self.assertEqual(http_err.exception.code, 409)
+                        err_doc = json.loads(http_err.exception.read().decode("utf-8"))
+                        self.assertEqual(err_doc["errorCode"], "ACCOUNT_CHANGED")
+                    finally:
+                        http_err.exception.close()
+
+                    req_ok = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks",
+                        data=json.dumps(
+                            {
+                                "name": "HTTP-Valid-B",
+                                "direction": "upload",
+                                "nasPath": "/nas/pool0/u10001/data/PhotosB",
+                                "cloudPath": "/CloudB",
+                                "schedule": "6h",
+                                "expectedAccountId": "acct-B",
+                                "expectedSessionEpoch": epoch_b2,
+                            }
+                        ).encode("utf-8"),
+                        headers=api_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_ok, timeout=5) as ok_resp:
+                        ok_doc = json.loads(ok_resp.read().decode("utf-8"))
+                    self.assertTrue(ok_doc["ok"])
+                    self.assertEqual(ok_doc["task"]["accountId"], "acct-B")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:
