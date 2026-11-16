@@ -1294,6 +1294,7 @@ class DeviceMonitorBackend:
             }
 
         raw_containers: list[dict[str, Any]] = []
+        container_aliases: list[list[str]] = []
         counts = {"total": 0, "running": 0, "exited": 0, "other": 0}
         for line in out.splitlines():
             if not line.strip():
@@ -1304,7 +1305,12 @@ class DeviceMonitorBackend:
                 continue
             if not isinstance(row, dict):
                 continue
-            name = str(row.get("Names") or "").strip().lstrip("/")
+            cnames = [
+                part.strip().lstrip("/")
+                for part in str(row.get("Names") or "").split(",")
+                if part.strip().lstrip("/")
+            ]
+            name = cnames[0] if cnames else ""
             state = str(row.get("State") or "").strip().lower()
             counts["total"] += 1
             if state == "running":
@@ -1313,6 +1319,7 @@ class DeviceMonitorBackend:
                 counts["exited"] += 1
             else:
                 counts["other"] += 1
+            container_aliases.append(cnames)
             raw_containers.append(
                 {
                     "id": str(row.get("ID") or ""),
@@ -1322,7 +1329,7 @@ class DeviceMonitorBackend:
                     "status": str(row.get("Status") or ""),
                     "ports": str(row.get("Ports") or ""),
                     "runningFor": str(row.get("RunningFor") or ""),
-                    "system": name == "miot_central",
+                    "system": any(n.lower() == "miot_central" for n in cnames),
                     "stats": None,
                 }
             )
@@ -1331,9 +1338,12 @@ class DeviceMonitorBackend:
         cached_ms: int | None = int(self.wall_clock() * 1000)
         if counts["running"] > 0:
             stats_map, cached_ms = self._get_docker_stats()
-            for container in raw_containers:
+            for container, cnames in zip(raw_containers, container_aliases):
                 if container["state"] == "running":
-                    container["stats"] = stats_map.get(container["name"])
+                    container["stats"] = next(
+                        (stats_map[n] for n in cnames if n in stats_map),
+                        None,
+                    )
 
         ver_rc, ver_out, _ = self.cmd_runner(
             [self.docker_bin, "version", "--format", "{{.Server.Version}}"],

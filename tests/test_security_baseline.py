@@ -1744,6 +1744,34 @@ class SecurityBaselineTest(unittest.TestCase):
                 hub_srv.shutdown()
                 hub_srv.server_close()
 
+    def test_round3_del_control_char_and_corrupted_json_fail_closed(self) -> None:
+        from hub.security import read_private_json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
+
+            with self.assertRaises(SecurityBoundaryError):
+                sandbox.normalize_logical_and_host_path("/nas/pool0/u10001/data/bad\x7fdir")
+            with self.assertRaises(SecurityBoundaryError) as ctx_sub:
+                sandbox.create_subdirectory("/nas/pool0/u10001/data", "bad\x7fsub")
+            self.assertEqual(ctx_sub.exception.code, "INVALID_SUBFOLDER_NAME")
+
+            bad_json = root / "corrupt.json"
+            bad_json.write_bytes(b"{broken-json")
+            with self.assertRaises(SecurityBoundaryError) as ctx_json:
+                read_private_json(bad_json)
+            self.assertEqual(ctx_json.exception.code, "CORRUPTED_STATE_JSON")
+            self.assertEqual(ctx_json.exception.status, 500)
+
+            bad_utf8 = root / "bad-utf8.json"
+            bad_utf8.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(SecurityBoundaryError) as ctx_utf8:
+                read_private_json(bad_utf8)
+            self.assertEqual(ctx_utf8.exception.code, "CORRUPTED_STATE_JSON")
+
 
 if __name__ == "__main__":
     unittest.main()

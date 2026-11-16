@@ -1646,6 +1646,62 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_round3_collect_docker_comma_separated_names_and_stats_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pool0").mkdir(parents=True)
+
+            def fake_cmd(cmd: list[str], _timeout: float = 5.0) -> tuple[int, str, str]:
+                if cmd[1:3] == ["ps", "-a"]:
+                    rows = [
+                        json.dumps(
+                            {
+                                "ID": "c-miot",
+                                "Names": "/helper,/miot_central",
+                                "Image": "registry.mi.com/nas/miot-central:latest",
+                                "State": "running",
+                                "Status": "Up 1 hour",
+                                "Ports": "",
+                                "RunningFor": "1 hour ago",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ID": "c-user",
+                                "Names": "/jellyfin",
+                                "Image": "jellyfin/jellyfin:latest",
+                                "State": "running",
+                                "Status": "Up 2 hours",
+                                "Ports": "8096",
+                                "RunningFor": "2 hours ago",
+                            }
+                        ),
+                    ]
+                    return 0, "\n".join(rows) + "\n", ""
+                if cmd[1] == "stats":
+                    rows = [
+                        json.dumps({"Name": "miot_central", "CPUPerc": "2.4%", "MemPerc": "1.0%", "MemUsage": "40MiB / 4GiB", "NetIO": "1B / 1B", "BlockIO": "0B / 0B", "PIDs": "12"}),
+                        json.dumps({"Name": "jellyfin", "CPUPerc": "9.0%", "MemPerc": "5.0%", "MemUsage": "200MiB / 4GiB", "NetIO": "2B / 2B", "BlockIO": "0B / 0B", "PIDs": "24"}),
+                    ]
+                    return 0, "\n".join(rows) + "\n", ""
+                if cmd[1] == "version":
+                    return 0, "27.0.0\n", ""
+                return 1, "", ""
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "dm-r3-state",
+                pool_mount=root / "pool0",
+                cmd_runner=fake_cmd,
+            )
+            docker = backend.collect_docker()
+            self.assertTrue(docker["available"])
+            miot = next(c for c in docker["containers"] if c["id"] == "c-miot")
+            self.assertTrue(miot["system"])
+            self.assertEqual(miot["stats"]["cpuPercent"], "2.4%")
+            jelly = next(c for c in docker["containers"] if c["id"] == "c-user")
+            self.assertFalse(jelly["system"])
+            self.assertEqual(jelly["stats"]["cpuPercent"], "9.0%")
+
 
 if __name__ == "__main__":
     unittest.main()

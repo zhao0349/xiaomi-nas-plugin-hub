@@ -63,7 +63,7 @@ FORBIDDEN_SYSTEM_PREFIXES = (
     "/data/docker",
     "/data/plugin",
 )
-SAFE_SUBFOLDER_NAME_RE = re.compile(r"^[^/\x00\\]{1,120}$")
+SAFE_SUBFOLDER_NAME_RE = re.compile(r"^[^/\x00-\x1f\x7f\\]{1,120}$")
 
 
 class SecurityBoundaryError(RuntimeError):
@@ -169,7 +169,14 @@ def read_private_json(path: Path, default: Any = None, max_bytes: int = 1024 * 1
     if not path.exists() and not path.is_symlink():
         return default
     raw = read_regular_file_bytes(path, max_bytes=max_bytes)
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SecurityBoundaryError(
+            "CORRUPTED_STATE_JSON",
+            "敏感状态配置文件内容损坏或编码无效，系统已拒绝静默降级或覆盖",
+            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+        ) from exc
 
 
 def atomic_write_private_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -336,15 +343,38 @@ class DataPoolSandbox:
         curr = self.pool_mount
         for seg in rel_parts:
             curr = curr / seg
-            if curr.exists() or curr.is_symlink():
+            try:
                 lst = os.lstat(curr)
-                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            except FileNotFoundError:
+                try:
+                    curr.mkdir()
+                except FileExistsError:
+                    pass
+                except OSError as exc:
                     raise SecurityBoundaryError(
-                        "SYMLINK_ESCAPE_DENIED",
-                        "数据池子目录包含符号链接或非常规目录节点",
-                    )
-            else:
-                curr.mkdir(exist_ok=True)
+                        "DATA_POOL_WRITE_FAILED",
+                        "无法在机主数据池中创建目标子目录",
+                        int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    ) from exc
+                try:
+                    lst = os.lstat(curr)
+                except OSError as exc:
+                    raise SecurityBoundaryError(
+                        "DATA_POOL_WRITE_FAILED",
+                        "创建后无法安全校验数据池子目录状态",
+                        int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    ) from exc
+            except OSError as exc:
+                raise SecurityBoundaryError(
+                    "DATA_POOL_WRITE_FAILED",
+                    "无法安全检查数据池子目录状态",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                ) from exc
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                raise SecurityBoundaryError(
+                    "SYMLINK_ESCAPE_DENIED",
+                    "数据池子目录包含符号链接或非常规目录节点",
+                )
 
     def ensure_host_dir(self, raw_path: str) -> tuple[str, Path]:
         self.normalize_logical_and_host_path(raw_path)
@@ -443,7 +473,7 @@ class DataPoolSandbox:
             or not raw_path.strip()
             or "\x00" in raw_path
             or "\\" in raw_path
-            or any(ord(ch) < 32 for ch in raw_path)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
         ):
             raise SecurityBoundaryError("INVALID_PATH", "目录路径为空或包含非法字符", int(HTTPStatus.BAD_REQUEST))
         if re.match(r"^[A-Za-z]:", raw_path):
@@ -621,7 +651,7 @@ class DataPoolSandbox:
             or name in (".", "..")
             or "/" in name
             or "\\" in name
-            or any(ord(ch) < 32 for ch in name)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
             or not SAFE_SUBFOLDER_NAME_RE.fullmatch(name)
         ):
             raise SecurityBoundaryError(
