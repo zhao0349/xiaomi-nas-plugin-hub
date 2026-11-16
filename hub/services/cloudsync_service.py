@@ -4278,19 +4278,32 @@ class CloudSyncBackend:
                     "cleanupPendingArtifacts": [],
                     "deferredPartialCleanup": [],
                 }
-                self._account_work_dir(acct_id)
 
             if not epoch_advanced:
                 self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
             self._state["activeAccountId"] = acct_id
             self._state["pendingQr"] = None
             self._state["exceptionType"] = None
+            acct_work_path = self.state_dir / "accounts" / self._account_storage_slug(acct_id)
+            acct_work_existed = acct_work_path.exists() or acct_work_path.is_symlink()
             try:
+                if not isinstance(existing, dict):
+                    self._account_work_dir(acct_id)
                 self._persist_locked()
             except Exception:
                 self._state = state_snapshot
                 self._job_queue = prev_queue
                 self._reconcile_restored_jobs_locked()
+                if (
+                    not isinstance(existing, dict)
+                    and not acct_work_existed
+                    and acct_work_path.is_dir()
+                    and not acct_work_path.is_symlink()
+                ):
+                    try:
+                        acct_work_path.rmdir()
+                    except OSError:
+                        pass
                 raise
             return {**self.get_status(), "pollStatus": "authorized"}
 

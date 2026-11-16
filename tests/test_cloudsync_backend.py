@@ -7143,6 +7143,176 @@ class CloudSyncBackendTest(unittest.TestCase):
                 release_io.set()
                 backend2.close()
 
+    def test_qr_switch_to_new_account_rolls_back_old_account_session_and_jobs_on_workdir_enospc(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            now_clock = [1_850_000_000.0]
+
+            # Case 1: Queued job still in `_job_queue` when switching A -> brand-new B fails in `_account_work_dir(B)`
+            gw = StubCloudGateway()
+            b_q = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-qr-switch-q",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                start_workers=False,
+            )
+            try:
+                b_q.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-A",
+                    "accountName": "旧账号A",
+                    "accessToken": "tok-A",
+                    "refreshToken": "ref-A",
+                }
+                b_q.poll_qr_session()
+                task_a = b_q.create_task(
+                    name="账号A待传任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Docs/A",
+                    schedule="1h",
+                )
+                now_clock[0] += 3605.0
+                self.assertEqual(b_q.tick_scheduler(), [task_a["id"]])
+                orig_job = b_q._job_queue[0]
+
+                b_q.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-B-new",
+                    "accountName": "新账号B",
+                    "accessToken": "tok-B",
+                    "refreshToken": "ref-B",
+                }
+                orig_work_dir = b_q._account_work_dir
+
+                def fail_b_workdir(acct_id: str) -> Path:
+                    if acct_id == "acct-B-new":
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return orig_work_dir(acct_id)
+
+                with mock.patch.object(b_q, "_account_work_dir", side_effect=fail_b_workdir):
+                    with self.assertRaises(OSError):
+                        b_q.poll_qr_session()
+
+                # Account A session, tokens, unfrozen scheduler, and executable queue MUST be intact!
+                self.assertEqual(b_q._state["activeAccountId"], "acct-A")
+                self.assertNotIn("acct-B-new", b_q._state["accounts"])
+                acct_a = b_q._state["accounts"]["acct-A"]
+                self.assertEqual(acct_a["accessToken"], "tok-A")
+                self.assertEqual(acct_a["refreshToken"], "ref-A")
+                self.assertFalse(acct_a["schedulerFrozen"])
+                self.assertEqual(b_q._job_queue, [orig_job])
+
+                seen_tokens: list[str] = []
+
+                def exec_ok(**kwargs: Any) -> dict[str, Any]:
+                    seen_tokens.append(kwargs["access_token"])
+                    kwargs["progress_callback"](100, 1024, True)
+                    return {"aborted": False, "completedBytes": 1024, "remoteConfirmed": True}
+
+                with mock.patch.object(gw, "execute_resumable_sync", side_effect=exec_ok):
+                    b_q._execute_transfer_job(*b_q._job_queue.pop(0))
+                self.assertEqual(seen_tokens, ["tok-A"])
+                self.assertTrue(b_q.get_status()["tasks"][0]["serverConfirmedCompleted"])
+            finally:
+                b_q.close()
+
+            # Case 2: In-flight job aborted during quiesce wait, then `_account_work_dir(B)` fails -> A recovers & completes!
+            entered_run1 = threading.Event()
+            release_run1 = threading.Event()
+            run_counter = [0]
+
+            def abort_then_finish(**kwargs: Any) -> dict[str, Any]:
+                run_counter[0] += 1
+                if run_counter[0] == 1:
+                    entered_run1.set()
+                    release_run1.wait(timeout=3.0)
+                    while kwargs["io_guard"].is_live():
+                        time.sleep(0.01)
+                    return {"aborted": True, "offsetBytes": 0}
+                kwargs["progress_callback"](100, 2048, True)
+                return {"aborted": False, "completedBytes": 2048, "remoteConfirmed": True}
+
+            gw2 = StubCloudGateway()
+            gw2.execute_resumable_sync = abort_then_finish  # type: ignore[method-assign]
+            b_live = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-qr-switch-live",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw2,
+                wall_clock=lambda: now_clock[0],
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                b_live.verify_and_save_app_id("115-open-884210")
+                gw2.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-A-live",
+                    "accountName": "在途A",
+                    "accessToken": "tok-A-live",
+                    "refreshToken": "ref-A-live",
+                }
+                b_live.poll_qr_session()
+                t_live = b_live.create_task(
+                    name="在途切号回滚任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Docs/ALive",
+                    schedule="manual",
+                )
+                b_live.mutate_task(task_id=t_live["id"], action="run_now")
+                self.assertTrue(entered_run1.wait(timeout=3.0))
+                release_run1.set()
+
+                b_live.start_qr_session()
+                gw2.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-B-live-new",
+                    "accountName": "新账号B2",
+                    "accessToken": "tok-B2",
+                    "refreshToken": "ref-B2",
+                }
+                orig_wd2 = b_live._account_work_dir
+                with mock.patch.object(
+                    b_live,
+                    "_account_work_dir",
+                    side_effect=lambda aid: (
+                        (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device"))
+                        if aid == "acct-B-live-new"
+                        else orig_wd2(aid)
+                    ),
+                ):
+                    with self.assertRaises(OSError):
+                        b_live.poll_qr_session()
+
+                self.assertEqual(b_live._state["activeAccountId"], "acct-A-live")
+                self.assertEqual(b_live._state["accounts"]["acct-A-live"]["accessToken"], "tok-A-live")
+                self.assertFalse(b_live._state["accounts"]["acct-A-live"]["schedulerFrozen"])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if b_live.get_status()["tasks"][0]["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(b_live.get_status()["tasks"][0]["serverConfirmedCompleted"])
+                self.assertFalse(
+                    (root / "cs-qr-switch-live" / "accounts" / b_live._account_storage_slug("acct-B-live-new")).exists()
+                )
+            finally:
+                release_run1.set()
+                b_live.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:
