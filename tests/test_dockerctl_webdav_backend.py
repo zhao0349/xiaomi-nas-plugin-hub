@@ -3562,9 +3562,175 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 self.assertTrue(fast_doc["ok"])
                 self.assertEqual(fast_doc["operationStatus"], "succeeded")
                 self.assertEqual(fast_doc["stackName"], "fast-stack")
+                self.assertIn("composeStacks", fast_doc)
             finally:
                 compose_gate_release.set()
                 pull_gate_release.set()
+                srv.shutdown()
+                srv.server_close()
+
+    def test_dockerctl_overview_lightweight_operation_history_and_single_yaml_audit(self) -> None:
+        from hub.services import dockerctl_service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            sample_images = [
+                {
+                    "ID": f"sha256:{idx:064x}",
+                    "Repository": f"repo/img-{idx}",
+                    "Tag": "latest",
+                    "Size": "12MB",
+                    "CreatedAt": "2026-11-01 00:00:00 +0000 UTC",
+                }
+                for idx in range(5)
+            ]
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if argv[1] == "images":
+                    return 0, "\n".join(json.dumps(item) for item in sample_images) + "\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-lite-state",
+                compose_dir=root / "dk-lite-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                http_long_op_wait_sec=5.0,
+            )
+            ui_dir = root / "dk-lite-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="dk-lite-proxy",
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                port = srv.server_address[1]
+                hdrs = {
+                    "X-Xiaomi-Proxy-Token": "dk-lite-proxy",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/dockerctl/index.html", headers=hdrs),
+                    timeout=5,
+                ) as r_idx:
+                    csrf_tok, sess_tok = r_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                post_hdrs = {
+                    **hdrs,
+                    "Content-Type": "application/json",
+                    "X-Dockerctl-Session": sess_tok,
+                    "X-CSRF-Token": csrf_tok,
+                }
+                get_hdrs = hdrs | {"X-Dockerctl-Session": sess_tok}
+
+                # Complete two consecutive image pulls synchronously
+                pulled_ops: list[str] = []
+                for ref in ("alpine:3.20", "busybox:1.36"):
+                    req_pull = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/images/pull",
+                        data=json.dumps({"image": ref}).encode("utf-8"),
+                        headers=post_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_pull, timeout=5) as r_pull:
+                        self.assertEqual(r_pull.status, 200)
+                        pull_doc = json.loads(r_pull.read().decode("utf-8"))
+                    self.assertEqual(pull_doc["pulledImage"], ref)
+                    self.assertEqual(len(pull_doc["images"]), 5)
+                    pulled_ops.append(pull_doc["operationId"])
+
+                # Compose deploy via start_compose_deploy_operation audits YAML exactly once
+                with mock.patch.object(
+                    dockerctl_service,
+                    "audit_and_rewrite_compose_yaml",
+                    wraps=dockerctl_service.audit_and_rewrite_compose_yaml,
+                ) as audit_spy:
+                    req_up = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/compose/up",
+                        data=json.dumps(
+                            {
+                                "stackName": "lite-stack",
+                                "yaml": "name: lite-stack\nservices:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/Apps/lite:/data\n",
+                            }
+                        ).encode("utf-8"),
+                        headers=post_hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_up, timeout=5) as r_up:
+                        self.assertEqual(r_up.status, 200)
+                        up_doc = json.loads(r_up.read().decode("utf-8"))
+                self.assertEqual(audit_spy.call_count, 1)
+                self.assertEqual(up_doc["stackName"], "lite-stack")
+                self.assertEqual([s["name"] for s in up_doc["composeStacks"]], ["lite-stack"])
+                compose_op_id = up_doc["operationId"]
+
+                # GET /api/overview contains exactly ONE top-level images list and lightweight operation summaries
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/overview", headers=get_hdrs),
+                    timeout=5,
+                ) as r_ov:
+                    ov = json.loads(r_ov.read().decode("utf-8"))
+                self.assertEqual(len(ov["images"]), 5)
+                self.assertEqual([s["name"] for s in ov["composeStacks"]], ["lite-stack"])
+                self.assertEqual(len(ov["operations"]), 3)
+                for op_item in ov["operations"]:
+                    self.assertEqual(
+                        set(op_item.keys()),
+                        {"operationId", "kind", "target", "operationStatus", "startedAtMs", "finishedAtMs"},
+                    )
+                    self.assertNotIn("result", op_item)
+                    self.assertNotIn("images", op_item)
+                    self.assertNotIn("composeStacks", op_item)
+
+                # GET /api/operations (list) matches lightweight summaries
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations", headers=get_hdrs),
+                    timeout=5,
+                ) as r_ops:
+                    ops_doc = json.loads(r_ops.read().decode("utf-8"))
+                self.assertEqual(ops_doc["operations"], ov["operations"])
+
+                # Both pull operations and the compose operation remain queryable by ID with compact result
+                for op_id, expected_ref in zip(pulled_ops, ("alpine:3.20", "busybox:1.36"), strict=True):
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations?id={op_id}",
+                            headers=get_hdrs,
+                        ),
+                        timeout=5,
+                    ) as r_one:
+                        one = json.loads(r_one.read().decode("utf-8"))
+                    self.assertEqual(one["operationStatus"], "succeeded")
+                    self.assertEqual(one["result"]["pulledImage"], expected_ref)
+                    self.assertNotIn("images", one["result"])
+                    self.assertNotIn("composeStacks", one["result"])
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations?id={compose_op_id}",
+                        headers=get_hdrs,
+                    ),
+                    timeout=5,
+                ) as r_cmp:
+                    cmp_doc = json.loads(r_cmp.read().decode("utf-8"))
+                self.assertEqual(cmp_doc["operationStatus"], "succeeded")
+                self.assertEqual(cmp_doc["result"]["stackName"], "lite-stack")
+                self.assertNotIn("images", cmp_doc["result"])
+                self.assertNotIn("composeStacks", cmp_doc["result"])
+            finally:
                 srv.shutdown()
                 srv.server_close()
 

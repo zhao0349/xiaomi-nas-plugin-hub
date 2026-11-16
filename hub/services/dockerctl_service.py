@@ -1157,7 +1157,18 @@ class DockerCtlBackend:
                 th.join(timeout=rem)
 
     @staticmethod
-    def _public_operation_view(op: dict[str, Any]) -> dict[str, Any]:
+    def _compact_operation_result(result: dict[str, Any]) -> dict[str, Any]:
+        compact = copy.deepcopy(result)
+        compact.pop("images", None)
+        compact.pop("composeStacks", None)
+        return compact
+
+    @staticmethod
+    def _public_operation_view(
+        op: dict[str, Any],
+        *,
+        include_result: bool = False,
+    ) -> dict[str, Any]:
         view: dict[str, Any] = {
             "operationId": op["operationId"],
             "kind": op["kind"],
@@ -1166,7 +1177,7 @@ class DockerCtlBackend:
             "startedAtMs": op["startedAtMs"],
             "finishedAtMs": op.get("finishedAtMs"),
         }
-        if op["status"] == "succeeded":
+        if op["status"] == "succeeded" and include_result:
             view["result"] = copy.deepcopy(op.get("result"))
         elif op["status"] == "failed":
             view["errorCode"] = op.get("errorCode") or "INTERNAL_ERROR"
@@ -1212,13 +1223,14 @@ class DockerCtlBackend:
 
     def _finish_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
         now_ms = int(self.wall_clock() * 1000)
+        compact_result = self._compact_operation_result(result)
         with self._ops_lock:
             op = self._operations.get(op_id)
             ev = self._op_events.get(op_id)
             if op is not None:
                 op["status"] = "succeeded"
                 op["finishedAtMs"] = now_ms
-                op["result"] = copy.deepcopy(result)
+                op["result"] = compact_result
             if ev is not None:
                 ev.set()
 
@@ -1258,12 +1270,12 @@ class DockerCtlBackend:
                     "未找到对应的后台操作记录或记录已过期",
                     int(HTTPStatus.NOT_FOUND),
                 )
-            return {"ok": True, **self._public_operation_view(op)}
+            return {"ok": True, **self._public_operation_view(op, include_result=True)}
 
     def list_operations(self) -> list[dict[str, Any]]:
         with self._ops_lock:
             return [
-                self._public_operation_view(self._operations[oid])
+                self._public_operation_view(self._operations[oid], include_result=False)
                 for oid in reversed(self._op_order)
                 if oid in self._operations
             ]
@@ -1277,6 +1289,7 @@ class DockerCtlBackend:
         runner_fn: Callable[[str], dict[str, Any]],
     ) -> tuple[int, dict[str, Any]]:
         op_id, done_ev = self._create_operation(kind=kind, target=target)
+        sync_result_box: list[dict[str, Any] | None] = [None]
 
         def _worker() -> None:
             try:
@@ -1284,6 +1297,7 @@ class DockerCtlBackend:
             except Exception as exc:
                 self._finish_operation_error(op_id, exc)
             else:
+                sync_result_box[0] = res
                 self._finish_operation_success(op_id, res)
             finally:
                 with self._ops_lock:
@@ -1305,11 +1319,11 @@ class DockerCtlBackend:
                 op = self._operations[op_id]
                 status = op["status"]
                 exc_obj = op.get("_exception")
-                result_copy = copy.deepcopy(op.get("result"))
             if status == "failed" and isinstance(exc_obj, Exception):
                 raise exc_obj
-            assert isinstance(result_copy, dict)
-            return int(HTTPStatus.OK), result_copy
+            sync_result = sync_result_box[0]
+            assert isinstance(sync_result, dict)
+            return int(HTTPStatus.OK), copy.deepcopy(sync_result)
 
         return int(HTTPStatus.ACCEPTED), {
             "ok": True,
@@ -1953,6 +1967,7 @@ class DockerCtlBackend:
         stack_name: str,
         yaml_text: str,
         _operation_id: str | None = None,
+        _preaudited: tuple[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         cleaned_stack = (stack_name or "").strip().lower()
         if not STACK_NAME_RE.fullmatch(cleaned_stack):
@@ -1961,14 +1976,18 @@ class DockerCtlBackend:
                 "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        pending_host_dirs: list[str] = []
-        safe_yaml = audit_and_rewrite_compose_yaml(
-            yaml_text,
-            self.sandbox,
-            stack_name=cleaned_stack,
-            create_host_dirs=False,
-            out_pending_dirs=pending_host_dirs,
-        )
+        if _preaudited is not None:
+            safe_yaml, raw_pending = _preaudited
+            pending_host_dirs = list(raw_pending)
+        else:
+            pending_host_dirs = []
+            safe_yaml = audit_and_rewrite_compose_yaml(
+                yaml_text,
+                self.sandbox,
+                stack_name=cleaned_stack,
+                create_host_dirs=False,
+                out_pending_dirs=pending_host_dirs,
+            )
         op_id = _operation_id
         owns_op = False
         if op_id is None:
@@ -2116,11 +2135,13 @@ class DockerCtlBackend:
                 "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        audit_and_rewrite_compose_yaml(
+        pending_host_dirs: list[str] = []
+        safe_yaml = audit_and_rewrite_compose_yaml(
             yaml_text,
             self.sandbox,
             stack_name=cleaned_stack,
             create_host_dirs=False,
+            out_pending_dirs=pending_host_dirs,
         )
         return self._run_tracked_operation(
             kind="compose_up",
@@ -2130,6 +2151,7 @@ class DockerCtlBackend:
                 stack_name=cleaned_stack,
                 yaml_text=yaml_text,
                 _operation_id=op_id,
+                _preaudited=(safe_yaml, pending_host_dirs),
             ),
         )
 
