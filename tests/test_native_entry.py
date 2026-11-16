@@ -117,9 +117,10 @@ class NativeEntryTest(unittest.TestCase):
             dev=False,
             trusted_proxy=True,
             proxy_token=None,
+            cgi_proxy_token=None,
             require_account_header=True,
         )
-        # With proxy_token=None, spoofed X-Xiaomi-Authenticated-User MUST fail closed even when require_account_header=True,
+        # With proxy_token=None and cgi_proxy_token=None, spoofed X-Xiaomi-Authenticated-User MUST fail closed even when require_account_header=True,
         # while direct Nginx mTLS MUST still succeed.
         for headers, denied in (
             ({'X-Xiaomi-Authenticated-User': 'u10001'}, True),
@@ -130,22 +131,36 @@ class NativeEntryTest(unittest.TestCase):
             handler.headers = headers
             self.assertEqual(handler._has_conflicting_client_identity(), denied)
 
-        # With proxy_token configured, CGI channel succeeds ONLY with matching X-Xiaomi-Proxy-Token + allowed user,
-        # and direct mTLS channel ALSO coexists cleanly.
-        handler.server.proxy_token = 'gw-shared-proxy-token-2026'
+        # With cgi_proxy_token configured (Unix dual-channel), CGI channel succeeds ONLY with matching X-Xiaomi-Proxy-Token + allowed user,
+        # and direct mTLS channel ALSO coexists cleanly without X-Xiaomi-Proxy-Token.
+        handler.server.cgi_proxy_token = 'gw-shared-proxy-token-2026'
         for headers, denied in (
             ({'X-Xiaomi-Authenticated-User': 'u10001'}, True),
             ({'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': 'wrong-token'}, True),
             ({'X-Xiaomi-Authenticated-User': 'u10002', 'X-Xiaomi-Proxy-Token': 'gw-shared-proxy-token-2026'}, True),
             ({'X-Xiaomi-Proxy-Token': 'gw-shared-proxy-token-2026'}, True),
+            ({'X-Xiaomi-Proxy-Token': 'wrong-token', 'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}, True),
             ({'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': 'gw-shared-proxy-token-2026'}, False),
             ({'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}, False),
         ):
             handler.headers = headers
             self.assertEqual(handler._has_conflicting_client_identity(), denied)
 
+        # With channel proxy_token configured (TCP reverse proxy), omitting X-Xiaomi-Proxy-Token MUST reject even valid mTLS headers.
+        handler.server.cgi_proxy_token = None
+        handler.server.proxy_token = 'tcp-channel-proxy-token-2026'
+        handler.headers = {'X-Xiaomi-Client-DN': 'CN=nas.10001.client', 'X-Xiaomi-Client-Verify': 'SUCCESS'}
+        self.assertTrue(handler._has_conflicting_client_identity())
+        handler.headers = {
+            'X-Xiaomi-Proxy-Token': 'tcp-channel-proxy-token-2026',
+            'X-Xiaomi-Client-DN': 'CN=nas.10001.client',
+            'X-Xiaomi-Client-Verify': 'SUCCESS',
+        }
+        self.assertFalse(handler._has_conflicting_client_identity())
+
         handler.server.require_account_header = False
         handler.server.proxy_token = None
+        handler.server.cgi_proxy_token = None
         handler.headers = {'X-Xiaomi-Authenticated-User': 'u10001'}
         self.assertTrue(handler._has_conflicting_client_identity())
 

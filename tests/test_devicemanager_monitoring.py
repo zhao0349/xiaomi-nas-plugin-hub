@@ -1768,7 +1768,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 srv_no_tok.shutdown()
                 srv_no_tok.server_close()
 
-            # 2. With proxy_token configured & require_account_header=True:
+            # 2. With cgi_proxy_token configured & proxy_token=None (Unix dual-channel semantics):
             #    wrong/missing X-Xiaomi-Proxy-Token -> 403; valid token + account -> 200; direct mTLS -> 200.
             srv_tok = dm.DeviceManagerHTTPServer(
                 ("127.0.0.1", 0),
@@ -1777,7 +1777,8 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 dev=False,
                 user_id="u10001",
                 trusted_proxy=True,
-                proxy_token="dm-gw-secret-token-2026",
+                proxy_token=None,
+                cgi_proxy_token="dm-gw-secret-token-2026",
                 require_account_header=True,
             )
             t2 = threading.Thread(target=srv_tok.serve_forever, daemon=True)
@@ -1853,6 +1854,47 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             finally:
                 srv_tok.shutdown()
                 srv_tok.server_close()
+
+            # 3. With TCP channel proxy_token configured, omitting X-Xiaomi-Proxy-Token MUST reject forged mTLS with 403
+            srv_tcp_tok = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+                proxy_token="dm-tcp-channel-token-2026",
+            )
+            t3 = threading.Thread(target=srv_tcp_tok.serve_forever, daemon=True)
+            t3.start()
+            try:
+                base3 = f"http://127.0.0.1:{srv_tcp_tok.server_address[1]}/plugin/10001/devicemanager"
+                with self.assertRaises(urllib.error.HTTPError) as ctx_omit:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base3}/index.html",
+                            headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_omit.exception.code, 403)
+                ctx_omit.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base3}/index.html",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "dm-tcp-channel-token-2026",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        },
+                    ),
+                    timeout=5,
+                ) as r_tcp_ok:
+                    self.assertEqual(r_tcp_ok.status, 200)
+            finally:
+                srv_tcp_tok.shutdown()
+                srv_tcp_tok.server_close()
 
     def test_devicemanager_non_trailing_slash_redirects_and_static_mime_fallbacks(self) -> None:
         import http.client

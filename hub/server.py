@@ -186,6 +186,7 @@ class HubWebServer(ThreadingHTTPServer):
         admin_users: set[str] | None = None,
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
@@ -205,6 +206,7 @@ class HubWebServer(ThreadingHTTPServer):
         self.health_only = health_only
         self.base_path = base_path
         self.proxy_token = proxy_token
+        self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
         effective_state_dir = state_dir
@@ -304,6 +306,7 @@ class HubUnixWebServer(HubWebServer):
         base_path: str = "/",
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         session_signing_key: bytes | None = None,
@@ -318,6 +321,7 @@ class HubUnixWebServer(HubWebServer):
             admin_users=admin_users,
             trusted_proxy=True,
             proxy_token=proxy_token,
+            cgi_proxy_token=cgi_proxy_token,
             socket_group=socket_group,
             require_account_header=require_account_header,
             session_signing_key=session_signing_key,
@@ -423,10 +427,21 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
         return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
 
+    def _has_valid_cgi_proxy_token(self) -> bool:
+        if not self._is_trusted_proxy():
+            return False
+        expected = getattr(self.hub_server, "cgi_proxy_token", None) or getattr(
+            self.hub_server, "proxy_token", None
+        )
+        if not expected:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(provided, str(expected))
+
     def _is_trusted_proxy(self) -> bool:
         if not getattr(self.hub_server, "trusted_proxy", True):
             return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None:
+        if getattr(self.hub_server, "proxy_token", None):
             return self._has_valid_proxy_token()
         return True
 
@@ -514,7 +529,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
         has_mtls_hdrs = self._has_mtls_attempt_headers()
         if raw_account is not None:
-            if not self._has_valid_proxy_token():
+            if not self._has_valid_cgi_proxy_token():
                 return False
             account = raw_account.strip()
             if not account or account not in self.hub_server.admin_users:
@@ -522,6 +537,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
             return True
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
+            return False
         return self._has_valid_mtls_headers()
 
     def _has_conflicting_client_identity(self) -> bool:
@@ -1191,7 +1208,8 @@ def main(argv: list[str] | None = None) -> int:
             installer=installer,
             admin_secret=secret,
             dev=False,
-            proxy_token=proxy_token,
+            proxy_token=None,
+            cgi_proxy_token=proxy_token,
             socket_group=args.socket_group,
             admin_users=admin_users,
             require_account_header=bool(args.native_access_file),
@@ -1234,7 +1252,9 @@ def main(argv: list[str] | None = None) -> int:
         admin_secret=secret,
         dev=args.dev,
         admin_users=admin_users,
-        proxy_token=None if args.dev else proxy_token,
+        trusted_proxy=bool(args.dev),
+        proxy_token=None,
+        cgi_proxy_token=None,
         session_signing_key=session_signing_key,
     )
     try:

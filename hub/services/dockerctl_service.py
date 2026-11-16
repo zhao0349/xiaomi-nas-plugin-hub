@@ -2169,6 +2169,7 @@ class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
         dev: bool = False,
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
@@ -2189,6 +2190,7 @@ class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
             dev=dev,
             trusted_proxy=trusted_proxy,
             proxy_token=proxy_token,
+            cgi_proxy_token=cgi_proxy_token,
             socket_group=socket_group,
             require_account_header=require_account_header,
             health_only=health_only,
@@ -2409,7 +2411,8 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
                 admin_users=admin_users,
                 dev=False,
                 trusted_proxy=True,
-                proxy_token=proxy_token,
+                proxy_token=None,
+                cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
                 require_account_header=bool(args.native_access_file),
             )
@@ -2447,7 +2450,9 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
             user_id=owner_uid,
             admin_users=admin_users,
             dev=args.dev,
-            proxy_token=None if args.dev else proxy_token,
+            trusted_proxy=bool(args.dev),
+            proxy_token=None,
+            cgi_proxy_token=None,
         )
         try:
             srv.serve_forever()

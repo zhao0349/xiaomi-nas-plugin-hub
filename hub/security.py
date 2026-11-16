@@ -1528,6 +1528,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         dev: bool = False,
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
@@ -1551,6 +1552,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         )
         self.dev = dev
         self.proxy_token = proxy_token
+        self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
         self.require_account_header = require_account_header
         self.health_only = health_only
@@ -1750,10 +1752,19 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
         return bool(provided) and secrets.compare_digest(provided, str(self.zt_server.proxy_token))
 
+    def _has_valid_cgi_proxy_token(self) -> bool:
+        if not self._is_trusted_proxy():
+            return False
+        expected = getattr(self.zt_server, "cgi_proxy_token", None) or self.zt_server.proxy_token
+        if not expected:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(provided, str(expected))
+
     def _is_trusted_proxy(self) -> bool:
         if not self.zt_server.trusted_proxy:
             return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None:
+        if self.zt_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
 
@@ -1783,7 +1794,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
         has_mtls_hdrs = self._has_mtls_attempt_headers()
         if raw_account is not None:
-            if not self._has_valid_proxy_token():
+            if not self._has_valid_cgi_proxy_token():
                 return False
             account = raw_account.strip()
             if not account or account not in self.zt_server.admin_users:
@@ -1791,6 +1802,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
             return True
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
+            return False
         return self._has_valid_mtls_headers()
 
     def _has_conflicting_client_identity(self) -> bool:

@@ -1858,7 +1858,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv_no_tok.shutdown()
                 srv_no_tok.server_close()
 
-            # 3. HubWebServer with proxy_token & require_account_header=True
+            # 3. HubWebServer with cgi_proxy_token (Unix dual-channel semantics) & require_account_header=True
             minas = _create_fake_minas_checkout(root)
             cat_dir = root / "hub-cat-gw"
             build_catalog(
@@ -1884,7 +1884,8 @@ class SecurityBaselineTest(unittest.TestCase):
                 admin_secret="unit-test-secret-token-with-sufficient-length",
                 dev=False,
                 trusted_proxy=True,
-                proxy_token=tok_ok,
+                proxy_token=None,
+                cgi_proxy_token=tok_ok,
                 require_account_header=True,
             )
             t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
@@ -1972,6 +1973,321 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 hub_srv.shutdown()
                 hub_srv.server_close()
+
+            # 4. Channel proxy_token on TCP servers MUST NOT be bypassed by omitting X-Xiaomi-Proxy-Token
+            zt_tcp_tok = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                PingHandler,
+                plugin_id="probe",
+                ui_key="probe",
+                cookie_name="xiaomi_probe_session",
+                session_header_name="X-Probe-Session",
+                state_dir=root / "zt-state-tcptok",
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                proxy_token="zt-tcp-channel-secret-2026",
+            )
+            t_zt_tcp = threading.Thread(target=zt_tcp_tok.serve_forever, daemon=True)
+            t_zt_tcp.start()
+            try:
+                base_zt_tcp = f"http://127.0.0.1:{zt_tcp_tok.server_address[1]}/plugin/10001/probe"
+                with self.assertRaises(urllib.error.HTTPError) as ctx_zt_omit:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base_zt_tcp}/api/ping",
+                            headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_zt_omit.exception.code, 403)
+                ctx_zt_omit.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_zt_tcp}/api/ping",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "zt-tcp-channel-secret-2026",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        },
+                    ),
+                    timeout=5,
+                ) as r_zt_ok:
+                    self.assertEqual(json.loads(r_zt_ok.read().decode("utf-8"))["ok"], True)
+            finally:
+                zt_tcp_tok.shutdown()
+                zt_tcp_tok.server_close()
+
+            hub_tcp_tok = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                proxy_token="hub-tcp-channel-secret-2026",
+            )
+            t_hub_tok = threading.Thread(target=hub_tcp_tok.serve_forever, daemon=True)
+            t_hub_tok.start()
+            try:
+                hbase_tok = f"http://127.0.0.1:{hub_tcp_tok.server_address[1]}/plugin/10001/pluginhub"
+                with self.assertRaises(urllib.error.HTTPError) as ctx_hub_omit:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{hbase_tok}/index.html",
+                            headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_hub_omit.exception.code, 403)
+                ctx_hub_omit.exception.close()
+            finally:
+                hub_tcp_tok.shutdown()
+                hub_tcp_tok.server_close()
+
+    def test_cli_tcp_fallback_stays_untrusted_lan_direct_even_with_gateway_proxy_token_on_disk(self) -> None:
+        import urllib.error
+        import urllib.request
+        from adapters.devicemanager.runtime import server as dm_server
+        from hub import server as hub_server_mod
+        from hub.services import (
+            cloudsync_service,
+            dockerctl_service,
+            download_service,
+            pcbackup_service,
+            webdav_service,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            na_dir = root / "plugin-hub"
+            na_dir.mkdir(parents=True)
+            na_file = na_dir / "native-access.json"
+            na_file.write_text(json.dumps({"user_id": "u10001", "allowed_users": ["u10001"]}), encoding="utf-8")
+            pt_file = na_dir / "gateway-proxy-token"
+            pt_file.write_text("gateway-secret-token-2026-abcdef\n", encoding="utf-8")
+            admin_file = na_dir / "admin-token"
+            admin_file.write_text("lan-admin-secret-token-2026-xyz", encoding="utf-8")
+            (na_dir / "session-signing.key").write_bytes(b"s" * 32)
+
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            pool_dir = root / "pool0"
+            (pool_dir / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+
+            # 1. Hub CLI TCP fallback (`--unix-socket ""`) with native-access + gateway-proxy-token on disk
+            #    MUST start with trusted_proxy=False, block forged headers (403), resist X-Real-IP rotation (429),
+            #    and stamp successful login tokens with channel == "lan_direct".
+            captured_hub: list[hub_server_mod.HubWebServer] = []
+            ready_ev = threading.Event()
+            rc_box: list[int] = []
+            orig_hub_serve = hub_server_mod.HubWebServer.serve_forever
+
+            def hook_hub_serve(srv_self: hub_server_mod.HubWebServer, poll_interval: float = 0.05) -> None:
+                captured_hub.append(srv_self)
+                ready_ev.set()
+                orig_hub_serve(srv_self, poll_interval=poll_interval)
+
+            def run_hub_cli() -> None:
+                rc = hub_server_mod.main(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "0",
+                        "--unix-socket",
+                        "",
+                        "--user-id",
+                        "u10001",
+                        "--catalog-dir",
+                        str(cat_dir),
+                        "--public-key",
+                        str(cat_dir / "repository-public.pem"),
+                        "--root",
+                        str(nas_root),
+                        "--admin-token-file",
+                        str(admin_file),
+                        "--native-access-file",
+                        str(na_file),
+                        "--proxy-token-file",
+                        str(pt_file),
+                    ]
+                )
+                rc_box.append(rc)
+
+            with unittest.mock.patch.object(hub_server_mod.HubWebServer, "serve_forever", hook_hub_serve):
+                t_main = threading.Thread(target=run_hub_cli, daemon=True)
+                t_main.start()
+                self.assertTrue(ready_ev.wait(timeout=5.0))
+                hub_srv = captured_hub[0]
+                try:
+                    self.assertFalse(hub_srv.trusted_proxy)
+                    self.assertIsNone(hub_srv.proxy_token)
+                    self.assertIsNone(hub_srv.cgi_proxy_token)
+                    base = f"http://127.0.0.1:{hub_srv.server_address[1]}"
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_mtls:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"{base}/plugin/10001/pluginhub/index.html",
+                                headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_mtls.exception.code, 403)
+                    ctx_mtls.exception.close()
+
+                    # Valid LAN login emits channel="lan_direct"
+                    login_ok = urllib.request.Request(
+                        f"{base}/api/auth/login",
+                        data=json.dumps({"userId": "u10001", "token": "lan-admin-secret-token-2026-xyz"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Real-IP": "10.0.0.99"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(login_ok, timeout=5) as resp_ok:
+                        login_data = json.loads(resp_ok.read().decode("utf-8"))
+                    self.assertTrue(login_data["ok"])
+                    self.assertEqual(login_data["sessionToken"].split(".")[2], "lan_direct")
+
+                    # Repeated failed logins rotating X-Real-IP MUST still trigger 429 on real peer IP
+                    saw_429 = False
+                    for idx in range(8):
+                        req_fail = urllib.request.Request(
+                            f"{base}/api/auth/login",
+                            data=json.dumps({"userId": "u10001", "token": f"wrong-password-{idx}"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json", "X-Real-IP": f"10.0.0.{10 + idx}"},
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx_fail:
+                            urllib.request.urlopen(req_fail, timeout=5)
+                        if ctx_fail.exception.code == 429:
+                            saw_429 = True
+                            ctx_fail.exception.close()
+                            break
+                        self.assertEqual(ctx_fail.exception.code, 401)
+                        ctx_fail.exception.close()
+                    self.assertTrue(saw_429)
+                finally:
+                    hub_srv.shutdown()
+                    t_main.join(timeout=5.0)
+            self.assertEqual(rc_box, [0])
+
+            # 2. DeviceManager + 5 M5c service CLIs TCP fallback MUST also force trusted_proxy=False and token=None
+            service_checks = [
+                (
+                    dm_server,
+                    "DeviceManagerHTTPServer",
+                    lambda: dm_server.main(
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "st-dm"), "--pool-mount", str(pool_dir),
+                            "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file),
+                        ]
+                    ),
+                ),
+                (
+                    dockerctl_service,
+                    "DockerCtlHTTPServer",
+                    lambda: dockerctl_service.run_dockerctl_cli(
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "st-dk"), "--compose-dir", str(root / "compose-dk"),
+                            "--pool-mount", str(pool_dir),
+                            "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file),
+                        ]
+                    ),
+                ),
+                (
+                    pcbackup_service,
+                    "PcBackupHTTPServer",
+                    lambda: pcbackup_service.run_pcbackup_cli(
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "st-pc"), "--pool-mount", str(pool_dir),
+                            "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file),
+                        ]
+                    ),
+                ),
+                (
+                    webdav_service,
+                    "WebdavHTTPServer",
+                    lambda: webdav_service.run_webdav_cli(
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "st-wd"), "--pool-mount", str(pool_dir),
+                            "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file),
+                        ]
+                    ),
+                ),
+                (
+                    download_service,
+                    "DownloadHTTPServer",
+                    lambda: download_service.run_download_cli(
+                        "qbittorrent",
+                        19305,
+                        "/run/xiaomi-qbittorrent/http.sock",
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "st-qb"), "--pool-mount", str(pool_dir),
+                            "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file),
+                        ],
+                    ),
+                ),
+                (
+                    cloudsync_service,
+                    "CloudSyncHTTPServer",
+                    lambda: cloudsync_service.run_cloudsync_cli(
+                        "115sync",
+                        19306,
+                        "/run/xiaomi-115-sync/http.sock",
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "st-115"), "--pool-mount", str(pool_dir),
+                            "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file),
+                        ],
+                    ),
+                ),
+            ]
+            for mod, cls_name, runner in service_checks:
+                captured = []
+                orig_cls = getattr(mod, cls_name)
+
+                class CapturingSrv(orig_cls):
+                    def serve_forever(self, poll_interval: float = 0.5) -> None:
+                        captured.append(self)
+                        raise KeyboardInterrupt
+
+                with (
+                    unittest.mock.patch.object(mod, cls_name, CapturingSrv),
+                    unittest.mock.patch("os.path.ismount", return_value=True),
+                ):
+                    self.assertEqual(runner(), 0)
+                self.assertEqual(len(captured), 1)
+                srv_obj = captured[0]
+                try:
+                    self.assertFalse(srv_obj.trusted_proxy, msg=f"{cls_name} TCP fallback must disable trusted_proxy")
+                    self.assertIsNone(srv_obj.proxy_token, msg=f"{cls_name} TCP fallback must not bind proxy_token")
+                    self.assertIsNone(srv_obj.cgi_proxy_token, msg=f"{cls_name} TCP fallback must not bind cgi_proxy_token")
+                finally:
+                    srv_obj.server_close()
 
 
 if __name__ == "__main__":

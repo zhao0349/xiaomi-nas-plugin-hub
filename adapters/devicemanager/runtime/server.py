@@ -1446,6 +1446,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         admin_users: set[str] | None = None,
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
@@ -1456,6 +1457,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.require_account_header = require_account_header
         self.health_only = health_only
         self.proxy_token = proxy_token
+        self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
@@ -1552,6 +1554,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         user_id: str | None = None,
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
     ) -> None:
@@ -1564,6 +1567,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
             admin_users=admin_users,
             trusted_proxy=True,
             proxy_token=proxy_token,
+            cgi_proxy_token=cgi_proxy_token,
             socket_group=socket_group,
             require_account_header=require_account_header,
         )
@@ -1666,10 +1670,21 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
         return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
 
+    def _has_valid_cgi_proxy_token(self) -> bool:
+        if not self._is_trusted_proxy():
+            return False
+        expected = getattr(self.dm_server, "cgi_proxy_token", None) or getattr(
+            self.dm_server, "proxy_token", None
+        )
+        if not expected:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(provided, str(expected))
+
     def _is_trusted_proxy(self) -> bool:
         if not getattr(self.dm_server, "trusted_proxy", True):
             return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None:
+        if getattr(self.dm_server, "proxy_token", None):
             return self._has_valid_proxy_token()
         return True
 
@@ -1736,7 +1751,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
         has_mtls_hdrs = self._has_mtls_attempt_headers()
         if raw_account is not None:
-            if not self._has_valid_proxy_token():
+            if not self._has_valid_cgi_proxy_token():
                 return False
             account = raw_account.strip()
             if not account or account not in self.dm_server.admin_users:
@@ -1744,6 +1759,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
             return True
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
+            return False
         return self._has_valid_mtls_headers()
 
     def _has_conflicting_client_identity(self) -> bool:
@@ -2163,7 +2180,8 @@ def main(argv: list[str] | None = None) -> int:
                 ui_dir=args.ui_dir,
                 dev=False,
                 user_id=owner_uid,
-                proxy_token=proxy_token,
+                proxy_token=None,
+                cgi_proxy_token=proxy_token,
                 socket_group=args.socket_group,
                 admin_users=admin_users,
                 require_account_header=bool(args.native_access_file),
@@ -2207,7 +2225,9 @@ def main(argv: list[str] | None = None) -> int:
             dev=args.dev,
             user_id=owner_uid,
             admin_users=admin_users,
-            proxy_token=None if args.dev else proxy_token,
+            trusted_proxy=bool(args.dev),
+            proxy_token=None,
+            cgi_proxy_token=None,
         )
         try:
             server.serve_forever()
