@@ -3734,6 +3734,65 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_webdav_download_create_task_rolls_back_created_nas_dirs_on_persist_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            preexisting = data_root / "ExistingKeep"
+            preexisting.mkdir(parents=True)
+
+            backend = WebdavBackend(
+                state_dir=root / "wd-dl-rollback-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="Vault",
+                    url="https://93.184.216.34/dav",
+                    username="alice",
+                    password="pw",
+                )
+
+                # 1. Persist failure on new nested NAS path removes newly created empty dirs
+                nested_target = data_root / "RollbackNew" / "Nested"
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        backend.create_task(
+                            name="落盘失败下载",
+                            direction="download",
+                            connection_id=conn["id"],
+                            nas_path="/nas/pool0/u10001/data/RollbackNew/Nested",
+                            remote_path="/Remote",
+                            schedule="manual",
+                        )
+                self.assertFalse(nested_target.exists())
+                self.assertFalse((data_root / "RollbackNew").exists())
+                self.assertEqual(backend.get_status()["tasks"], [])
+
+                # 2. Persist failure when target dir already existed preserves existing dir, only removes newly created child
+                child_under_existing = preexisting / "NewChild"
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        backend.create_task(
+                            name="已有目录子级失败",
+                            direction="download",
+                            connection_id=conn["id"],
+                            nas_path="/nas/pool0/u10001/data/ExistingKeep/NewChild",
+                            remote_path="/Remote",
+                            schedule="manual",
+                        )
+                self.assertFalse(child_under_existing.exists())
+                self.assertTrue(preexisting.is_dir())
+                self.assertEqual(backend.get_status()["tasks"], [])
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

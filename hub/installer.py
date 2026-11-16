@@ -909,12 +909,33 @@ class HubInstaller:
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
                 shutil.copytree(web_src, hub_pkg_dst / "web", dirs_exist_ok=True)
+            prev_web_config = current_hub_pkg / "web" / "config"
+            dst_web_config = hub_pkg_dst / "web" / "config"
+            if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():
+                _mkdir_traversable(dst_web_config.parent, 0o755)
+                shutil.copy2(prev_web_config, dst_web_config)
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
             _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
             native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
             if native_adapter.is_dir():
-                shutil.copytree(native_adapter, hub_release / 'adapters/hub-store', dirs_exist_ok=True)
+                native_dst = hub_release / 'adapters' / 'hub-store'
+                shutil.copytree(native_adapter, native_dst, dirs_exist_ok=True)
+                for cgi_name in ('native-api.cgi', 'native-page.cgi'):
+                    cgi_path = native_dst / cgi_name
+                    if cgi_path.is_file() and not cgi_path.is_symlink():
+                        try:
+                            os.chmod(cgi_path, 0o755)
+                        except OSError:
+                            pass
+            for sub_dir in (
+                hub_release,
+                *(p for p in hub_release.rglob("*") if p.is_dir() and not p.is_symlink()),
+            ):
+                try:
+                    os.chmod(sub_dir, 0o755)
+                except OSError:
+                    pass
             created_hub_release = hub_release
             _link_or_copy_dir(hub_release, hub_current)
 
@@ -1142,11 +1163,22 @@ class HubInstaller:
             raise HubError(str(exc)) from exc
 
         op_id = f"{int(time.time() * 1000)}-{os.getpid()}"
-        staging_dir = self.hub_root / "staging" / op_id
-        backup_dir = self.hub_root / "backups" / op_id
-        staging_dir.mkdir(parents=True, exist_ok=False)
-        backup_dir.mkdir(parents=True, exist_ok=False)
+        staging_root = self.hub_root / "staging"
+        backups_root = self.hub_root / "backups"
+        _mkdir_traversable(staging_root, 0o700)
+        _mkdir_traversable(backups_root, 0o700)
+        staging_dir = staging_root / op_id
+        backup_dir = backups_root / op_id
+        staging_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        for priv_dir in (staging_root, backups_root, staging_dir, backup_dir):
+            if not priv_dir.is_symlink():
+                try:
+                    os.chmod(priv_dir, 0o700)
+                except OSError:
+                    pass
 
+        preserve_backup_on_abort = False
         try:
             try:
                 extract_verified_bundle(bundle_path, staging_dir)
@@ -1315,6 +1347,7 @@ class HubInstaller:
                     try:
                         self._stop_and_confirm_service_stopped(manifest["service"])
                     except Exception as stop_exc:
+                        preserve_backup_on_abort = True
                         raise HubError(
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
@@ -1328,6 +1361,7 @@ class HubInstaller:
                     try:
                         self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
                     except Exception as stop_exc:
+                        preserve_backup_on_abort = True
                         raise HubError(
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"container {MOTRIX_CONTAINER_NAME} could not be confirmed stopped ({stop_exc}); "
@@ -1364,6 +1398,8 @@ class HubInstaller:
             }
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+            if not preserve_backup_on_abort:
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
     @staticmethod
     def _read_state_file(state_file: Path) -> dict[str, Any]:
@@ -1428,35 +1464,69 @@ class HubInstaller:
     def restore_managed(self) -> dict[str, Any]:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
         restored: list[str] = []
+        failed: list[dict[str, str]] = []
         for state_file in sorted(self.state_dir.glob("*.json")):
-            state = self._read_state_file(state_file)
-            manifest = validate_manifest(state["manifest"])
-            plugin_id = manifest["id"]
-            ui_key = manifest["paths"]["uiKey"]
-            ui_cache = self.ui_cache_dir / plugin_id
-            ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
-            www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
+            try:
+                state = self._read_state_file(state_file)
+                if state.get("managed") is not True:
+                    raise ValueError("Plugin state is not marked managed=True")
+                raw_uid = str(state.get("userId") or "").strip()
+                norm_uid = (
+                    raw_uid
+                    if raw_uid.startswith("u")
+                    else (f"u{raw_uid}" if raw_uid else "")
+                )
+                if norm_uid != self.user_id:
+                    raise ValueError(
+                        f"Plugin state owner {raw_uid!r} does not match {self.user_id!r}"
+                    )
+                manifest = validate_manifest(state.get("manifest"))
+                plugin_id = manifest["id"]
+                if plugin_id != state_file.stem:
+                    raise ValueError(
+                        f"Plugin state id {plugin_id!r} mismatches file {state_file.name!r}"
+                    )
+                ui_key = manifest["paths"]["uiKey"]
+                ui_cache = self.ui_cache_dir / plugin_id
+                ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
+                www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
 
-            self._disarm_legacy_restore(plugin_id, manifest["service"])
-            if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
-                _replace_tree_or_file(ui_cache, ui_target)
-            if ui_target.is_dir() and not www_link.exists():
-                _link_or_copy_dir(ui_target, www_link)
+                self._disarm_legacy_restore(plugin_id, manifest["service"])
+                if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
+                    _replace_tree_or_file(ui_cache, ui_target)
+                if ui_target.is_dir() and not www_link.exists():
+                    _link_or_copy_dir(ui_target, www_link)
 
-            self._publish_plugin(manifest)
-            if self.execute_system:
-                if plugin_id == "motrix":
+                self._publish_plugin(manifest)
+                if self.execute_system:
+                    if plugin_id == "motrix":
+                        subprocess.run(
+                            ["/data/docker/docker", "start", "motrix-server"],
+                            capture_output=True,
+                            check=False,
+                        )
+                        egress_script = (
+                            self._host(manifest["paths"]["releaseRoot"])
+                            / "current"
+                            / "ensure-egress.sh"
+                        )
+                        if egress_script.is_file():
+                            subprocess.run(
+                                ["/bin/sh", str(egress_script)],
+                                capture_output=True,
+                                check=False,
+                            )
                     subprocess.run(
-                        ["/data/docker/docker", "start", "motrix-server"],
-                        capture_output=True,
+                        ["systemctl", "--no-block", "start", manifest["service"]],
                         check=False,
                     )
-                    egress_script = self._host(manifest["paths"]["releaseRoot"]) / "current" / "ensure-egress.sh"
-                    if egress_script.is_file():
-                        subprocess.run(["/bin/sh", str(egress_script)], capture_output=True, check=False)
-                subprocess.run(["systemctl", "--no-block", "start", manifest["service"]], check=False)
-            restored.append(plugin_id)
-        return {"ok": True, "restored": restored}
+                restored.append(plugin_id)
+            except Exception as exc:
+                failed.append({"stateFile": state_file.name, "error": str(exc)})
+        res: dict[str, Any] = {"ok": not failed, "restored": restored}
+        if failed:
+            res["failed"] = failed
+        return res
 
     def installed(self) -> dict[str, str]:
         out: dict[str, str] = {}

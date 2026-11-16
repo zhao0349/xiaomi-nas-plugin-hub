@@ -190,7 +190,10 @@ export interface DeviceManagerRuntimeController {
   };
 }
 
-export function resolveDeviceManagerBasePath(explicitBase?: string): string {
+export function resolveDeviceManagerBasePath(
+  explicitBase?: string,
+  shadowHost?: ShadowRoot | HTMLElement | null,
+): string {
   const cleanedExplicit = (explicitBase ?? '').trim();
   if (
     cleanedExplicit &&
@@ -199,15 +202,22 @@ export function resolveDeviceManagerBasePath(explicitBase?: string): string {
   ) {
     return cleanedExplicit.replace(/\/+$/, '');
   }
-  if (typeof document !== 'undefined') {
+  const metaRoot: ParentNode | null = shadowHost
+    ? typeof shadowHost.querySelector === 'function'
+      ? shadowHost
+      : null
+    : typeof document !== 'undefined'
+      ? document
+      : null;
+  if (metaRoot) {
     const metaVal =
-      document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ??
+      metaRoot.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ??
       '';
     if (metaVal && metaVal !== '__COMMUNITY_BASE_PATH__' && !metaVal.startsWith('__')) {
       return metaVal.replace(/\/+$/, '');
     }
   }
-  if (typeof window !== 'undefined') {
+  if (!shadowHost && typeof window !== 'undefined') {
     const pathname = (window.location.pathname || '').replace(/^\/[A-Za-z]:(?=\/)/, '');
     const appSubRoute = pathname.match(/^(\/plugin\/[^/]+\/pluginhub\/apps\/[^/]+)/);
     if (appSubRoute) {
@@ -221,7 +231,11 @@ export function resolveDeviceManagerBasePath(explicitBase?: string): string {
   return '';
 }
 
-export function resolveMetaToken(name: string, fallback?: string): string {
+export function resolveMetaToken(
+  name: string,
+  fallback?: string,
+  shadowHost?: ShadowRoot | HTMLElement | null,
+): string {
   const trimmedFallback = (fallback ?? '').trim();
   if (
     trimmedFallback &&
@@ -230,8 +244,15 @@ export function resolveMetaToken(name: string, fallback?: string): string {
   ) {
     return trimmedFallback;
   }
-  if (typeof document !== 'undefined') {
-    const val = document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content?.trim() ?? '';
+  const metaRoot: ParentNode | null = shadowHost
+    ? typeof shadowHost.querySelector === 'function'
+      ? shadowHost
+      : null
+    : typeof document !== 'undefined'
+      ? document
+      : null;
+  if (metaRoot) {
+    const val = metaRoot.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content?.trim() ?? '';
     if (val && val !== '__CSRF_TOKEN__' && val !== '__SESSION_TOKEN__') {
       return val;
     }
@@ -706,16 +727,16 @@ export const DeviceManagerWorkbench: React.FC<{
 }> = ({ context }) => {
   const { resolvedTheme } = useTheme();
   const basePath = useMemo(
-    () => resolveDeviceManagerBasePath(context?.basePath),
-    [context?.basePath],
+    () => resolveDeviceManagerBasePath(context?.basePath, context?.shadowHost),
+    [context?.basePath, context?.shadowHost],
   );
   const sessionToken = useMemo(
-    () => resolveMetaToken('session-token', context?.session),
-    [context?.session],
+    () => resolveMetaToken('session-token', context?.session, context?.shadowHost),
+    [context?.session, context?.shadowHost],
   );
   const csrfToken = useMemo(
-    () => resolveMetaToken('csrf-token', context?.csrf),
-    [context?.csrf],
+    () => resolveMetaToken('csrf-token', context?.csrf, context?.shadowHost),
+    [context?.csrf, context?.shadowHost],
   );
 
   const [live, setLive] = useState<LiveSnapshotPayload | null>(

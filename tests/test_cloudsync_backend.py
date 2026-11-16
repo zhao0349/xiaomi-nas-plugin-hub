@@ -8042,6 +8042,184 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_mutate_task_blocks_cleanup_incomplete_and_level1_fallback_unblocks_relogin(self) -> None:
+        import shutil
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+        from hub.services.cloudsync_service import CloudSyncHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
+
+            gw = StubCloudGateway()
+            blocked_target: set[Path] = set()
+
+            def guarded_remover(path: Path) -> None:
+                if path in blocked_target:
+                    raise OSError("permission denied")
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                elif path.is_dir():
+                    shutil.rmtree(path)
+
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-cleanup-lock-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                artifact_remover=guarded_remover,
+                start_workers=False,
+            )
+            ui_dir = root / "cs-cleanup-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-clean-lock",
+                    "accountName": "清理锁定测试",
+                    "accessToken": "tok-cl-1",
+                    "refreshToken": "ref-cl-1",
+                }
+                backend.poll_qr_session()
+                st0 = backend.get_status()
+                epoch1 = st0["sessionEpoch"]
+                task = backend.create_task(
+                    name="PendingTask",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    cloud_path="/Photos",
+                    schedule="manual",
+                    expected_account_id="acct-clean-lock",
+                    expected_session_epoch=epoch1,
+                )
+                part_file = backend.create_tracked_partial_artifact(
+                    task_id=task["id"],
+                    filename="chunk.bin",
+                    content=b"partial",
+                )
+                blocked_target.add(part_file)
+
+                res_inc = backend.logout_active_account(wipe_local_data=True)
+                self.assertFalse(res_inc["ok"])
+                self.assertEqual(res_inc["logoutFailure"], "cleanup_incomplete")
+                epoch_after_freeze = backend.get_status()["sessionEpoch"]
+                raw_task_before = backend._state["accounts"]["acct-clean-lock"]["tasks"][0]
+                seq_before = raw_task_before["runSeq"]
+                status_before = raw_task_before["status"]
+
+                # All mutate_task actions must reject with 409 CLEANUP_INCOMPLETE_LOCKED without mutating task state
+                for action in ("pause", "resume", "run_now", "delete"):
+                    with self.assertRaises(SecurityBoundaryError, msg=action) as ctx_lock:
+                        backend.mutate_task(
+                            task_id=task["id"],
+                            action=action,
+                            expected_account_id="acct-clean-lock",
+                            expected_session_epoch=epoch_after_freeze,
+                        )
+                    self.assertEqual(ctx_lock.exception.code, "CLEANUP_INCOMPLETE_LOCKED")
+                    self.assertEqual(ctx_lock.exception.status, 409)
+
+                srv = CloudSyncHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    dev=False,
+                    trusted_proxy=True,
+                    proxy_token="cs-cl-proxy",
+                )
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    port = srv.server_address[1]
+                    hdrs = {
+                        "X-Xiaomi-Proxy-Token": "cs-cl-proxy",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                    }
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/115sync/index.html", headers=hdrs),
+                        timeout=5,
+                    ) as r_idx:
+                        csrf_tok, sess_tok = r_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                    req_act = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/tasks/action",
+                        data=json.dumps(
+                            {
+                                "taskId": task["id"],
+                                "action": "run_now",
+                                "expectedAccountId": "acct-clean-lock",
+                                "expectedSessionEpoch": epoch_after_freeze,
+                            }
+                        ).encode("utf-8"),
+                        headers={
+                            **hdrs,
+                            "Content-Type": "application/json",
+                            "X-115Sync-Session": sess_tok,
+                            "X-CSRF-Token": csrf_tok,
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as http_lock:
+                        urllib.request.urlopen(req_act, timeout=5)
+                    try:
+                        self.assertEqual(http_lock.exception.code, 409)
+                        self.assertEqual(
+                            json.loads(http_lock.exception.read().decode("utf-8"))["errorCode"],
+                            "CLEANUP_INCOMPLETE_LOCKED",
+                        )
+                    finally:
+                        http_lock.exception.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                raw_task_after = backend._state["accounts"]["acct-clean-lock"]["tasks"][0]
+                self.assertEqual(raw_task_after["runSeq"], seq_before)
+                self.assertEqual(raw_task_after["status"], status_before)
+                self.assertEqual(backend._job_queue, [])
+
+                # Fallback Level-1 logout persist failure preserves cleanupPendingArtifacts
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_l1_fail:
+                        backend.logout_active_account(wipe_local_data=False)
+                    self.assertEqual(ctx_l1_fail.exception.code, "pause_failed")
+                self.assertTrue(backend.get_status()["cleanupIncomplete"])
+
+                # Successful Level-1 fallback clears cleanupPendingArtifacts so re-login is not wedged
+                blocked_target.clear()
+                res_l1 = backend.logout_active_account(wipe_local_data=False)
+                self.assertIsNone(res_l1["activeAccount"])
+                self.assertFalse(res_l1["cleanupIncomplete"])
+
+                backend.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "acct-clean-lock",
+                    "accountName": "清理锁定测试",
+                    "accessToken": "tok-cl-2",
+                    "refreshToken": "ref-cl-2",
+                }
+                st_relogin = backend.poll_qr_session()
+                self.assertFalse(st_relogin["cleanupIncomplete"])
+                self.assertFalse(backend._state["accounts"]["acct-clean-lock"]["schedulerFrozen"])
+                resumed = backend.mutate_task(
+                    task_id=task["id"],
+                    action="run_now",
+                    expected_account_id="acct-clean-lock",
+                    expected_session_epoch=st_relogin["sessionEpoch"],
+                )
+                self.assertEqual(resumed["task"]["status"], "transferring")
+            finally:
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

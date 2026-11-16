@@ -1764,6 +1764,12 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return False
         return is_authorized_admin_dn(dn_hdr, self.zt_server.user_id, self.zt_server.admin_users)
 
+    def _has_mtls_attempt_headers(self) -> bool:
+        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
+        verify_val = (raw_verify or "").strip().upper()
+        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
+        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
+
     def _is_trusted_client(self) -> bool:
         if not self._is_matching_route_user():
             return False
@@ -1775,10 +1781,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        has_mtls_hdrs = (
-            self.headers.get("X-Xiaomi-Client-Verify") is not None
-            or self.headers.get("X-Xiaomi-Client-DN") is not None
-        )
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
         if raw_account is not None:
             if not self._has_valid_proxy_token():
                 return False
@@ -1797,14 +1800,11 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return False
         has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
         has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        has_mtls_hdrs = (
-            self.headers.get("X-Xiaomi-Client-Verify") is not None
-            or self.headers.get("X-Xiaomi-Client-DN") is not None
-            or self.headers.get("X-Xiaomi-Client-Role") is not None
-        )
+        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
         if not self._is_trusted_proxy():
-            return has_proxy_hdr or has_account_hdr or has_mtls_hdrs
-        if has_proxy_hdr or has_account_hdr or has_mtls_hdrs:
+            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
+        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
             return not self._is_trusted_client()
         return False
 

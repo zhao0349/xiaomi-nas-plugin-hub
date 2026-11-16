@@ -493,7 +493,7 @@
         : latestVal.toFixed(1) + "%";
 
     box.innerHTML =
-      '<div class="dm-row-sub" style="margin-bottom:6px">共 ' +
+      '<div class="dm-row-sub dm-chart-summary">共 ' +
       valid.length +
       " 个采样点 · 最新值 " +
       esc(unitLabel) +

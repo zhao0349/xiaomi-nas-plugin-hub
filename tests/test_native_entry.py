@@ -686,6 +686,181 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(forwarded_hdrs['X-Xiaomi-Authenticated-User'], 'u10001')
             self.assertEqual(forwarded_hdrs['X-Xiaomi-Proxy-Token'], 'gw-token-with-sufficient-entropy-2026')
 
+    def test_deploy_hub_restore_runtime_sets_cgi_exec_bits_dir_modes_and_preserves_web_config(self):
+        import os
+        import stat
+        import hub.installer as installer_mod
+        from hub.installer import HubInstaller
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_repo = root / 'checkout'
+            fake_hub = fake_repo / 'hub'
+            (fake_hub / 'services').mkdir(parents=True)
+            (fake_hub / 'web' / 'assets').mkdir(parents=True)
+            (fake_hub / '__init__.py').write_text('', encoding='utf-8')
+            (fake_hub / 'web' / 'index.html').write_text('<html></html>', encoding='utf-8')
+            (fake_hub / 'web' / 'assets' / 'hub-store.js').write_text('console.log(1);', encoding='utf-8')
+            (fake_repo / 'adapters' / 'hub-restore').mkdir(parents=True)
+            (fake_repo / 'adapters' / 'hub-restore' / 'xiaomi-plugin-hub-restore.service').write_text(
+                '[Service]\nUser=__NAS_USER_ID__\n', encoding='utf-8'
+            )
+            hub_store_src = fake_repo / 'adapters' / 'hub-store'
+            hub_store_src.mkdir(parents=True)
+            for cgi_name in ('native-api.cgi', 'native-page.cgi'):
+                cgi_src = hub_store_src / cgi_name
+                cgi_src.write_text('#!/bin/sh\n', encoding='utf-8')
+                try:
+                    os.chmod(cgi_src, 0o644)
+                except OSError:
+                    pass
+
+            nas_root = root / 'nas'
+            catalog_dir = nas_root / 'data/plugin/plugin-hub/catalog'
+            catalog_dir.mkdir(parents=True)
+            pub_key = catalog_dir / 'pub.pem'
+            pub_key.write_text('stub', encoding='utf-8')
+            prev_current = nas_root / 'data/plugin/plugin-hub/current'
+            (prev_current / 'hub' / 'web').mkdir(parents=True)
+            (prev_current / 'hub' / 'web' / 'config').write_text('{"title":"社区插件市场"}', encoding='utf-8')
+
+            inst = HubInstaller(catalog_dir, pub_key, 'u10001', nas_root, execute_system=False)
+            prev_umask = os.umask(0o077)
+            try:
+                with patch.object(installer_mod, 'HUB_PACKAGE_DIR', fake_hub), patch.object(
+                    installer_mod,
+                    'HUB_RESTORE_TEMPLATE_PATH',
+                    fake_repo / 'adapters' / 'hub-restore' / 'xiaomi-plugin-hub-restore.service',
+                ):
+                    if os.name == 'nt':
+                        chmod_calls: list[tuple[Path, int]] = []
+                        orig_chmod = os.chmod
+
+                        def _spy_chmod(p, mode, *args, **kwargs):
+                            chmod_calls.append((Path(p), int(mode)))
+                            return orig_chmod(p, mode, *args, **kwargs)
+
+                        with patch('hub.installer.os.chmod', side_effect=_spy_chmod):
+                            release_dir = inst._deploy_hub_restore_runtime('testop1')
+                        assert release_dir is not None
+                        for cgi_name in ('native-api.cgi', 'native-page.cgi'):
+                            self.assertIn((release_dir / 'adapters' / 'hub-store' / cgi_name, 0o755), chmod_calls)
+                    else:
+                        release_dir = inst._deploy_hub_restore_runtime('testop1')
+                        assert release_dir is not None
+                        for cgi_name in ('native-api.cgi', 'native-page.cgi'):
+                            mode = stat.S_IMODE((release_dir / 'adapters' / 'hub-store' / cgi_name).stat().st_mode)
+                            self.assertEqual(mode, 0o755)
+                        for sub_dir in (
+                            release_dir,
+                            release_dir / 'hub' / 'web' / 'assets',
+                            release_dir / 'adapters' / 'hub-store',
+                        ):
+                            self.assertEqual(stat.S_IMODE(sub_dir.stat().st_mode), 0o755)
+            finally:
+                os.umask(prev_umask)
+
+            self.assertEqual(
+                json.loads((release_dir / 'hub' / 'web' / 'config').read_text(encoding='utf-8')),
+                {'title': '社区插件市场'},
+            )
+
+    def test_installer_cleans_backups_and_restore_managed_isolates_corrupted_state_files(self):
+        import sys
+        from hub.installer import HubInstaller
+        from hub.registry import atomic_write_json
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / 'catalog'
+            key_file = work / 'keys' / 'signing.pem'
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=['devicemanager'],
+            )
+            nas_root = work / 'nas-root'
+            inst = HubInstaller(
+                catalog_dir=catalog_dir,
+                public_key=catalog_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=False,
+            )
+            res = inst.install('devicemanager')
+            self.assertTrue(res['ok'])
+            self.assertEqual(list((inst.hub_root / 'backups').iterdir()), [])
+
+            # Seed one corrupted JSON state file + one mismatched owner state file alongside healthy devicemanager.json
+            (inst.state_dir / 'aaa-corrupt.json').write_text('{bad-json', encoding='utf-8')
+            wrong_owner_state = json.loads((inst.state_dir / 'devicemanager.json').read_text(encoding='utf-8'))
+            wrong_owner_state['userId'] = 'u10002'
+            atomic_write_json(inst.state_dir / 'zzz-wrong-owner.json', wrong_owner_state, mode=0o600)
+
+            restore_res = inst.restore_managed()
+            self.assertFalse(restore_res['ok'])
+            self.assertEqual(restore_res['restored'], ['devicemanager'])
+            self.assertEqual(
+                [item['stateFile'] for item in restore_res['failed']],
+                ['aaa-corrupt.json', 'zzz-wrong-owner.json'],
+            )
+
+            # CLI returns clean JSON with non-zero exit status rather than crashing with a traceback
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    '-m',
+                    'hub.cli',
+                    '--catalog-dir',
+                    str(catalog_dir),
+                    '--public-key',
+                    str(catalog_dir / 'repository-public.pem'),
+                    '--user-id',
+                    'u10001',
+                    '--root',
+                    str(nas_root),
+                    '--no-system',
+                    'restore',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cli_proc.returncode, 1)
+            cli_doc = json.loads(cli_proc.stdout.strip())
+            self.assertFalse(cli_doc['ok'])
+            self.assertEqual(cli_doc['restored'], ['devicemanager'])
+
+            # Removing bad state files restores clean ok=True and exit 0
+            (inst.state_dir / 'aaa-corrupt.json').unlink()
+            (inst.state_dir / 'zzz-wrong-owner.json').unlink()
+            cli_ok = subprocess.run(
+                [
+                    sys.executable,
+                    '-m',
+                    'hub.cli',
+                    '--catalog-dir',
+                    str(catalog_dir),
+                    '--public-key',
+                    str(catalog_dir / 'repository-public.pem'),
+                    '--user-id',
+                    'u10001',
+                    '--root',
+                    str(nas_root),
+                    '--no-system',
+                    'restore',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(cli_ok.stdout.strip()), {'ok': True, 'restored': ['devicemanager']})
+
 
 if __name__ == '__main__':
     unittest.main()

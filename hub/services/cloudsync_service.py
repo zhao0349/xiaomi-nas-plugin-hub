@@ -4023,6 +4023,7 @@ class CloudSyncBackend:
                     self._state["accounts"][active_id]["accessToken"] = ""
                     self._state["accounts"][active_id]["refreshToken"] = ""
                     self._state["accounts"][active_id]["authorizedAppId"] = old_app_id
+                    self._state["accounts"][active_id]["cleanupPendingArtifacts"] = []
                 else:
                     self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
                 self._state["activeAccountId"] = None
@@ -4225,6 +4226,7 @@ class CloudSyncBackend:
                         old_acct = self._state["accounts"][old_active_id]
                         old_acct["accessToken"] = ""
                         old_acct["refreshToken"] = ""
+                        old_acct["cleanupPendingArtifacts"] = []
                 except Exception as exc:
                     self._state = state_snapshot
                     self._job_queue = prev_queue
@@ -4244,6 +4246,7 @@ class CloudSyncBackend:
                 existing["refreshToken"] = str(poll_res.get("refreshToken") or "")
                 existing["authorizedAppId"] = saved_app_id
                 existing["schedulerFrozen"] = False
+                existing["cleanupPendingArtifacts"] = []
                 existing.pop("tokenPersistPending", None)
                 for t in existing.get("tasks") or []:
                     suspended_sched = bool(t.pop("scheduleSuspendedOnLogout", False))
@@ -5707,6 +5710,12 @@ class CloudSyncBackend:
                 action_hint="操作任务",
             )
             acct = self._state["accounts"][active_id]
+            if acct.get("cleanupPendingArtifacts") or acct.get("schedulerFrozen"):
+                raise SecurityBoundaryError(
+                    "CLEANUP_INCOMPLETE_LOCKED",
+                    "当前账号正在等待继续清理未完成缓存或切换状态，暂不能操作同步任务",
+                    int(HTTPStatus.CONFLICT),
+                )
             tasks: list[dict[str, Any]] = acct.get("tasks", [])
             task = next((t for t in tasks if t["id"] == task_id and t["accountId"] == active_id), None)
             if task is None:
@@ -5904,6 +5913,7 @@ class CloudSyncBackend:
                         raise RuntimeError("account io did not quiesce before logout")
                     acct["accessToken"] = ""
                     acct["refreshToken"] = ""
+                    acct["cleanupPendingArtifacts"] = []
                     self._state["activeAccountId"] = None
                     self._state["pendingQr"] = None
                     self._state["exceptionType"] = None

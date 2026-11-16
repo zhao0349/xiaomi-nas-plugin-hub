@@ -1135,10 +1135,29 @@ class WebdavBackend:
                     "所选远程 WebDAV 连接不存在",
                     int(HTTPStatus.NOT_FOUND),
                 )
+            created_host_dirs: list[Path] = []
             if direction == "upload":
                 norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
             else:
-                norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
+                _, host_target = self.sandbox.normalize_logical_and_host_path(nas_path)
+                rel_segs = host_target.relative_to(self.sandbox.pool_mount).parts
+                probe = self.sandbox.pool_mount
+                missing_segs: list[Path] = []
+                for seg in rel_segs:
+                    probe = probe / seg
+                    if not probe.exists() and not probe.is_symlink():
+                        missing_segs.append(probe)
+                try:
+                    norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
+                except Exception:
+                    for created_dir in reversed(missing_segs):
+                        if created_dir.is_dir() and not created_dir.is_symlink():
+                            try:
+                                created_dir.rmdir()
+                            except OSError:
+                                pass
+                    raise
+                created_host_dirs = [d for d in missing_segs if d.is_dir() and not d.is_symlink()]
             nas_ep = f"NAS ({norm_nas_path})"
             rem_ep = f"{conn['name']} ({norm_remote_path})"
             route_text = f"{nas_ep} → {rem_ep}" if direction == "upload" else f"{rem_ep} → {nas_ep}"
@@ -1165,6 +1184,12 @@ class WebdavBackend:
                 self._persist_locked()
             except Exception:
                 self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                for created_dir in reversed(created_host_dirs):
+                    try:
+                        if created_dir.is_dir() and not created_dir.is_symlink():
+                            created_dir.rmdir()
+                    except OSError:
+                        pass
                 raise
             return self._public_task_view_locked(task)
 

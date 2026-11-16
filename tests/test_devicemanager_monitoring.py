@@ -1814,9 +1814,129 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     timeout=5,
                 ) as r_direct:
                     self.assertEqual(r_direct.status, 200)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_none_unauth:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base2}/index.html",
+                            headers={"X-Xiaomi-Client-Verify": "NONE"},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_none_unauth.exception.code, 401)
+                ctx_none_unauth.exception.close()
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base2}/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "dm-gw-secret-token-2026",
+                            "X-Xiaomi-Client-Verify": "NONE",
+                        },
+                    ),
+                    timeout=5,
+                ) as r_gw_none:
+                    self.assertEqual(r_gw_none.status, 200)
+
+                for bad_none_hdrs in (
+                    {"X-Xiaomi-Client-Verify": "FAILED:expired"},
+                    {"X-Xiaomi-Client-Verify": "NONE", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad_none:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base2}/index.html", headers=bad_none_hdrs),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_bad_none.exception.code, 403)
+                    ctx_bad_none.exception.close()
             finally:
                 srv_tok.shutdown()
                 srv_tok.server_close()
+
+    def test_devicemanager_non_trailing_slash_redirects_and_static_mime_fallbacks(self) -> None:
+        import http.client
+        import threading
+        from urllib.parse import urlparse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            (ui_dir / "assets").mkdir(parents=True)
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            (ui_dir / "assets" / "devicemanager.js").write_text("console.log('ok');", encoding="utf-8")
+            (ui_dir / "assets" / "extra.mjs").write_text("export const ok = true;", encoding="utf-8")
+            (ui_dir / "styles.css").write_text("body { color: #111; }", encoding="utf-8")
+            (ui_dir / "icon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool")
+            srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+                proxy_token="dm-redirect-tok",
+                require_account_header=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                host, port = srv.server_address
+                # 1. Non-trailing-slash entry returns 302 Location preserving query string
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/devicemanager?tab=ups",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "dm-redirect-tok",
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    self.assertEqual(resp.status, 302)
+                    self.assertEqual(resp.getheader("Location"), "/plugin/10001/devicemanager/?tab=ups")
+                    self.assertEqual(body, b"")
+
+                    # Conflicting identity on non-trailing-slash entry fails closed with 403
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/devicemanager",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "dm-redirect-tok",
+                            "X-Xiaomi-Authenticated-User": "u10002",
+                        },
+                    )
+                    resp_forbid = conn.getresponse()
+                    resp_forbid.read()
+                    self.assertEqual(resp_forbid.status, 403)
+                finally:
+                    conn.close()
+
+                # 2. Static .js / .mjs / .css / .svg keep explicit MIME under nosniff even if mimetypes returns None
+                with patch.object(dm.mimetypes, "guess_type", return_value=(None, None)):
+                    conn2 = http.client.HTTPConnection(host, port, timeout=5)
+                    try:
+                        for rel, expected_mime in (
+                            ("/assets/devicemanager.js", "application/javascript; charset=utf-8"),
+                            ("/assets/extra.mjs", "application/javascript; charset=utf-8"),
+                            ("/styles.css", "text/css; charset=utf-8"),
+                            ("/icon.svg", "image/svg+xml"),
+                        ):
+                            conn2.request("GET", f"/plugin/10001/devicemanager{rel}")
+                            r_static = conn2.getresponse()
+                            r_static.read()
+                            self.assertEqual(r_static.status, 200, msg=rel)
+                            self.assertEqual(r_static.getheader("Content-Type"), expected_mime, msg=rel)
+                            self.assertEqual(r_static.getheader("X-Content-Type-Options"), "nosniff", msg=rel)
+                    finally:
+                        conn2.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

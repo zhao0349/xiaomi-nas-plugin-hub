@@ -1919,6 +1919,56 @@ class SecurityBaselineTest(unittest.TestCase):
                 ) as r_hub_mtls:
                     self.assertEqual(r_hub_mtls.status, 200)
                     self.assertIn("Set-Cookie", r_hub_mtls.headers)
+
+                # Nginx LAN HTTPS without client cert sends `X-Xiaomi-Client-Verify: NONE` (no DN/account/token):
+                # Hub MUST render LAN login HTML (200) & reject unauthenticated API with 401 (NOT 403).
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{hbase}/index.html",
+                        headers={"X-Xiaomi-Client-Verify": "NONE"},
+                    ),
+                    timeout=5,
+                ) as r_hub_none:
+                    self.assertEqual(r_hub_none.status, 200)
+                    self.assertIn(b'<meta name="session-token" content=""', r_hub_none.read())
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_hub_api_none:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{hbase}/api/catalog",
+                            headers={"X-Xiaomi-Client-Verify": "NONE"},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_hub_api_none.exception.code, 401)
+                ctx_hub_api_none.exception.close()
+
+                # Valid gateway proxy headers + X-Xiaomi-Client-Verify: NONE succeed 200, while FAILED or NONE+DN fail 403
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{hbase}/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": tok_ok,
+                            "X-Xiaomi-Client-Verify": "NONE",
+                        },
+                    ),
+                    timeout=5,
+                ) as r_hub_gw_none:
+                    self.assertEqual(r_hub_gw_none.status, 200)
+
+                for bad_mtls_hdrs in (
+                    {"X-Xiaomi-Client-Verify": "FAILED:self signed certificate"},
+                    {"X-Xiaomi-Client-Verify": "NONE", "X-Xiaomi-Client-DN": "CN=nas.10001.client"},
+                    {"X-Xiaomi-Client-Verify": "NONE", "X-Xiaomi-Client-Role": "admin"},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad_mtls:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{hbase}/index.html", headers=bad_mtls_hdrs),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_bad_mtls.exception.code, 403)
+                    ctx_bad_mtls.exception.close()
             finally:
                 hub_srv.shutdown()
                 hub_srv.server_close()

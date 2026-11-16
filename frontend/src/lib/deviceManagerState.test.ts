@@ -24,6 +24,8 @@ import {
 import {
   createDeviceManagerRuntimeController,
   DeviceManagerApp,
+  resolveDeviceManagerBasePath,
+  resolveMetaToken,
   type DetailsSnapshotPayload,
   type LiveSnapshotPayload,
 } from '../DeviceManagerApp.tsx';
@@ -1277,5 +1279,62 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.match(html, /52\.0°C/);
     assert.match(html, /47\.0°C/);
     assert.match(html, /1200 RPM/);
+  });
+
+  it('isolates embedded ShadowRoot basePath/meta tokens from outer Hub Store document metas', () => {
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const hostMetas: Record<string, string> = {
+      'plugin-base-path': '/plugin/10001/pluginhub',
+      'session-token': 'hub-host-session',
+      'csrf-token': 'hub-host-csrf',
+    };
+    const shadowMetas: Record<string, string> = {
+      'plugin-base-path': '/plugin/10001/pluginhub/apps/devicemanager',
+      'session-token': 'dm-shadow-session',
+      'csrf-token': 'dm-shadow-csrf',
+    };
+    (globalThis as { document?: unknown }).document = {
+      querySelector(selector: string) {
+        const match = selector.match(/meta\[name="([^"]+)"\]/);
+        const name = match?.[1] ?? '';
+        return name in hostMetas ? { content: hostMetas[name] } : null;
+      },
+    };
+    (globalThis as { window?: unknown }).window = {
+      location: { pathname: '/plugin/10001/pluginhub/index.html' },
+    };
+    try {
+      const emptyShadowHost = {
+        querySelector() {
+          return null;
+        },
+      } as unknown as ShadowRoot;
+      assert.equal(resolveDeviceManagerBasePath('', emptyShadowHost), '');
+      assert.equal(resolveMetaToken('session-token', '', emptyShadowHost), '');
+      assert.equal(resolveMetaToken('csrf-token', '', emptyShadowHost), '');
+
+      const populatedShadowHost = {
+        querySelector(selector: string) {
+          const match = selector.match(/meta\[name="([^"]+)"\]/);
+          const name = match?.[1] ?? '';
+          return name in shadowMetas ? { content: shadowMetas[name] } : null;
+        },
+      } as unknown as ShadowRoot;
+      assert.equal(
+        resolveDeviceManagerBasePath('', populatedShadowHost),
+        '/plugin/10001/pluginhub/apps/devicemanager',
+      );
+      assert.equal(resolveMetaToken('session-token', '', populatedShadowHost), 'dm-shadow-session');
+      assert.equal(resolveMetaToken('csrf-token', '', populatedShadowHost), 'dm-shadow-csrf');
+
+      // Standalone document mode still reads document metas when not embedded in ShadowRoot
+      assert.equal(resolveDeviceManagerBasePath(''), '/plugin/10001/pluginhub');
+      assert.equal(resolveMetaToken('session-token', ''), 'hub-host-session');
+      assert.equal(resolveMetaToken('csrf-token', ''), 'hub-host-csrf');
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
   });
 });

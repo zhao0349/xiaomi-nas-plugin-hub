@@ -716,6 +716,9 @@ async function verifyContainedOpening() {
   assert.equal(shadow.children.length, 0);
   hubContext.XiaomiNasPluginUI = origRegistry;
 
+  const dmAppSource = fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8');
+  assert.equal(/\bstyle\s*=/.test(dmAppSource), false, 'adapters/devicemanager/ui/app.js must not emit inline style= attributes under style-src self CSP');
+
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 

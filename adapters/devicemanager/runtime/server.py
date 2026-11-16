@@ -1717,6 +1717,12 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             "expires": expires,
         }
 
+    def _has_mtls_attempt_headers(self) -> bool:
+        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
+        verify_val = (raw_verify or "").strip().upper()
+        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
+        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
+
     def _is_trusted_client(self) -> bool:
         if not self._is_matching_route_user():
             return False
@@ -1728,10 +1734,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
             return False
         raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        has_mtls_hdrs = (
-            self.headers.get("X-Xiaomi-Client-Verify") is not None
-            or self.headers.get("X-Xiaomi-Client-DN") is not None
-        )
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
         if raw_account is not None:
             if not self._has_valid_proxy_token():
                 return False
@@ -1750,14 +1753,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return False
         has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
         has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        has_mtls_hdrs = (
-            self.headers.get("X-Xiaomi-Client-Verify") is not None
-            or self.headers.get("X-Xiaomi-Client-DN") is not None
-            or self.headers.get("X-Xiaomi-Client-Role") is not None
-        )
+        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
         if not self._is_trusted_proxy():
-            return has_proxy_hdr or has_account_hdr or has_mtls_hdrs
-        if has_proxy_hdr or has_account_hdr or has_mtls_hdrs:
+            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
+        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
             return not self._is_trusted_client()
         return False
 
@@ -1882,7 +1882,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         try:
-            urlparse(self.path)
+            parsed_raw = urlparse(self.path)
         except ValueError:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -1906,6 +1906,21 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
             )
             return
+        if base_prefix and parsed_raw.path == base_prefix:
+            if self._has_conflicting_client_identity():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "当前账号无设备管家管理权限"},
+                )
+                return
+            redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
+            self._send_bytes(
+                HTTPStatus.FOUND,
+                b"",
+                "text/plain; charset=utf-8",
+                {"Location": redirect_target},
+            )
+            return
         if sub_path in ("/", "/index.html"):
             self._serve_index(base_prefix)
             return
@@ -1927,7 +1942,15 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if static_file is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
+        suffix = static_file.suffix.lower()
+        if suffix in (".js", ".mjs"):
+            mime = "application/javascript; charset=utf-8"
+        elif suffix == ".css":
+            mime = "text/css; charset=utf-8"
+        elif suffix == ".svg":
+            mime = "image/svg+xml"
+        else:
+            mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
         self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
 
     def do_POST(self) -> None:
