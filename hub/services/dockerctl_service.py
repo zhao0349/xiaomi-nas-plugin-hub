@@ -1710,6 +1710,7 @@ class DockerCtlBackend:
                     except OSError:
                         pass
 
+            compose_up_succeeded = False
             try:
                 atomic_write_private_bytes(candidate_file, safe_yaml.encode("utf-8"), mode=0o600)
                 rc, _, err = self.cmd_runner(
@@ -1718,20 +1719,29 @@ class DockerCtlBackend:
                 )
                 if rc != 0:
                     raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
-                os.replace(candidate_file, compose_file)
-                if os.name == "nt":
-                    try:
-                        os.chmod(compose_file, 0o600)
-                    except OSError:
-                        pass
-            except Exception:
+                compose_up_succeeded = True
                 try:
-                    _rollback_compose()
-                except (OSError, SecurityBoundaryError):
-                    pass
+                    os.replace(candidate_file, compose_file)
+                    if os.name == "nt":
+                        try:
+                            os.chmod(compose_file, 0o600)
+                        except OSError:
+                            pass
+                    if not uncommitted_marker.is_symlink():
+                        uncommitted_marker.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise SecurityBoundaryError(
+                        "COMPOSE_COMMIT_FAILED",
+                        "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    ) from exc
+            except Exception:
+                if not compose_up_succeeded:
+                    try:
+                        _rollback_compose()
+                    except (OSError, SecurityBoundaryError):
+                        pass
                 raise
-            if not uncommitted_marker.is_symlink():
-                uncommitted_marker.unlink(missing_ok=True)
         return {"ok": True, "stackName": cleaned_stack, "composeStacks": self.list_compose_stacks()}
 
 

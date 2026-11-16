@@ -2635,6 +2635,85 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 inflight_release.set()
                 backend_restarted.close()
 
+    def test_compose_commit_replace_failure_after_up_preserves_candidate_and_unconfirmed_markers(self) -> None:
+        import errno
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            compose_dir = root / "dk-commit-fail-compose"
+
+            def ok_runner(_argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-commit-fail-state",
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=ok_runner,
+            )
+
+            # 1. First-time deploy: `compose up` succeeds (`rc=0`), final `os.replace` fails -> MUST preserve candidate & `.uncommitted` & bind dir!
+            new_yaml = (
+                "name: fresh-commit-fail\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.20\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/FreshAppData:/data:rw\n"
+            )
+            real_os_replace = os.replace
+
+            def fail_compose_commit_replace(src: Any, dst: Any) -> None:
+                if Path(dst).name == "compose.yaml":
+                    raise OSError(errno.ENOSPC, "disk full")
+                real_os_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=fail_compose_commit_replace):
+                with self.assertRaises(SecurityBoundaryError) as ctx_create_fail:
+                    dk.deploy_compose_stack(stack_name="fresh-commit-fail", yaml_text=new_yaml)
+            self.assertEqual(ctx_create_fail.exception.code, "COMPOSE_COMMIT_FAILED")
+            self.assertEqual(ctx_create_fail.exception.status, 500)
+            self.assertEqual(dk.list_compose_stacks(), [])
+            unconfirmed = dk.list_unconfirmed_compose_deployments()
+            self.assertEqual([(u["name"], u["kind"]) for u in unconfirmed], [("fresh-commit-fail", "create")])
+            self.assertTrue((compose_dir / "fresh-commit-fail" / "compose.candidate.yaml").is_file())
+            self.assertTrue((compose_dir / "fresh-commit-fail" / ".uncommitted").is_file())
+            self.assertTrue((pool_mount / "u10001" / "data" / "FreshAppData").is_dir())
+
+            # Retry commit cleanly promotes `fresh-commit-fail`
+            dk.deploy_compose_stack(stack_name="fresh-commit-fail", yaml_text=new_yaml)
+            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["fresh-commit-fail"])
+            self.assertEqual(dk.list_unconfirmed_compose_deployments(), [])
+
+            # 2. Existing stack update: `compose up` succeeds for v2, final `os.replace` fails -> keeps v1 AND keeps v2 candidate + pendingUpdate!
+            yaml_v2 = (
+                "name: fresh-commit-fail\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.21\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/FreshAppData:/data:rw\n"
+            )
+            with mock.patch("os.replace", side_effect=fail_compose_commit_replace):
+                with self.assertRaises(SecurityBoundaryError) as ctx_upd_fail:
+                    dk.deploy_compose_stack(stack_name="fresh-commit-fail", yaml_text=yaml_v2)
+            self.assertEqual(ctx_upd_fail.exception.code, "COMPOSE_COMMIT_FAILED")
+            committed_doc = json.loads((compose_dir / "fresh-commit-fail" / "compose.yaml").read_text(encoding="utf-8"))
+            candidate_doc = json.loads((compose_dir / "fresh-commit-fail" / "compose.candidate.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(committed_doc["services"]["app"]["image"], "alpine:3.20")
+            self.assertEqual(candidate_doc["services"]["app"]["image"], "alpine:3.21")
+            stacks_upd = dk.list_compose_stacks()
+            self.assertEqual(len(stacks_upd), 1)
+            self.assertTrue(stacks_upd[0].get("pendingUpdate"))
+            self.assertEqual(
+                [(u["name"], u["kind"]) for u in dk.list_unconfirmed_compose_deployments()],
+                [("fresh-commit-fail", "update")],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
