@@ -2265,6 +2265,132 @@ class PcBackupBackendTest(unittest.TestCase):
             comp_srv.shutdown()
             comp_srv.server_close()
 
+    def test_round3_dir_delete_journal_recovery_source_spaces_dir_rollback_and_del_ctrl(self) -> None:
+        from unittest import mock
+        from hub.services.pcbackup_service import validate_backup_rel_path
+
+        # 1. DEL (\x7f) rejected in relPath and sourcePath
+        with self.assertRaises(SecurityBoundaryError):
+            validate_backup_rel_path("bad\x7ffile.txt")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            state_dir = root / "pc-r3-state"
+
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            with self.assertRaises(SecurityBoundaryError) as ctx_src_del:
+                b.create_job(
+                    pc_name="WS",
+                    source_path="D:\\Bad\x7fSrc",
+                    nas_target_path="/nas/pool0/u10001/data/PcDel",
+                )
+            self.assertEqual(ctx_src_del.exception.code, "INVALID_SOURCE_PATH")
+
+            # 2. `create_job` preserves boundary spaces on `sourcePath` and rolls back newly created `nasTargetPath` dirs
+            with mock.patch.object(b, "_persist_locked", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    b.create_job(
+                        pc_name="WS",
+                        source_path="D:\\Spaced Src ",
+                        nas_target_path="/nas/pool0/u10001/data/PcRollback/Nested",
+                    )
+            self.assertFalse((data_root / "PcRollback").exists())
+
+            job = b.create_job(
+                pc_name="WS",
+                source_path=" D:\\Spaced Src ",
+                nas_target_path="/nas/pool0/u10001/data/PcDirTransition",
+            )
+            self.assertEqual(job["sourcePath"], " D:\\Spaced Src ")
+
+            # 3. `dirDeletePlan` pre-commit journal recovery after mid-commit crash (`dir -> file` transition)
+            target_root = data_root / "PcDirTransition"
+            old_bytes = b"old"
+            old_sha = hashlib.sha256(old_bytes).hexdigest()
+            init_plan = b.plan_incremental_sync(
+                job_id=job["id"],
+                files=[{"relPath": "docs/old.txt", "size": len(old_bytes), "sha256": old_sha}],
+            )
+            b.upload_chunk(
+                job_id=job["id"],
+                session_id=init_plan["sessionId"],
+                rel_path="docs/old.txt",
+                offset=0,
+                chunk_bytes=old_bytes,
+            )
+            b.commit_incremental_sync(job_id=job["id"], session_id=init_plan["sessionId"])
+
+            new_file_bytes = b"now-docs-is-a-file"
+            new_sha = hashlib.sha256(new_file_bytes).hexdigest()
+            plan = b.plan_incremental_sync(
+                job_id=job["id"],
+                files=[{"relPath": "docs", "size": len(new_file_bytes), "sha256": new_sha}],
+            )
+            sid = plan["sessionId"]
+            b.upload_chunk(
+                job_id=job["id"],
+                session_id=sid,
+                rel_path="docs",
+                offset=0,
+                chunk_bytes=new_file_bytes,
+            )
+
+            # Simulate writing pre-commit journal (`dirDeletePlan`), renaming `docs` -> `docs.dir.del`, then crashing before saving tombstones
+            b._tombstones[job["id"]] = {"files": {"docs/old.txt": {"path": "docs/old.txt.del", "stat": [1, 1, 1]}}, "dirs": {}}
+            b._write_bounded_json(b._tombstones_file(job["id"]), b._tombstones[job["id"]])
+            with b._lock:
+                sess = b._sessions[sid]
+                dplan = b._plan_dir_tombstone(target_root, "docs", 2)
+                assert dplan is not None
+                sess["commitStarted"] = True
+                sess["commitGeneration"] = 2
+                sess["dirDeletePlan"] = {"docs": dplan}
+                b._write_commit_journal_json(b._session_commit_file(sid), b._extract_session_commit_doc(sess))
+                archived = b._tombstone_directory_for_file_transition(
+                    target_root, "docs", 2, preferred_target_rel=dplan["targetRel"]
+                )
+                assert archived is not None
+
+            # Restart backend -> new plan triggers `_reconcile_interrupted_commit_locked`, promoting `docs.dir.del` into dir tombstones and pruning `docs/*`
+            b_restarted = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            b_restarted.plan_incremental_sync(
+                job_id=job["id"],
+                files=[{"relPath": "docs", "size": len(new_file_bytes), "sha256": new_sha}],
+            )
+            tombs = b_restarted._normalize_tombstones_doc(b_restarted._tombstones.get(job["id"]))
+            self.assertIn("docs.dir.del", tombs["dirs"])
+            self.assertNotIn("docs/old.txt", tombs["files"])
+
+            # 4. Companion server preserves boundary spaces on `folder_picker`
+            comp = PcBackupCompanionServer(
+                address=("127.0.0.1", 0),
+                companion_token="comp-tok-spaces-1234",
+                allowed_origins=["https://nas.local:8443"],
+                folder_picker=lambda: " D:\\Picked With Space ",
+            )
+            tc = threading.Thread(target=comp.serve_forever, daemon=True)
+            tc.start()
+            try:
+                cport = comp.server_address[1]
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{cport}/api/select-folder",
+                    data=b"{}",
+                    headers={
+                        "Origin": "https://nas.local:8443",
+                        "X-PcBackup-Companion-Token": "comp-tok-spaces-1234",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["path"], " D:\\Picked With Space ")
+            finally:
+                comp.shutdown()
+                comp.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

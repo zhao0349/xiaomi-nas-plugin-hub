@@ -952,7 +952,7 @@ def _validate_safe_remote_entry_name(raw_name: str) -> str:
         or "\x00" in raw_name
         or "/" in raw_name
         or "\\" in raw_name
-        or any(ord(ch) < 32 for ch in raw_name)
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name)
         or raw_name in (".", "..")
     ):
         raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", f"远端文件或目录名称非法: {raw_name!r}")
@@ -3615,7 +3615,7 @@ def normalize_cloud_remote_path(raw_path: str) -> str:
         or not raw_path.strip()
         or "\x00" in raw_path
         or "\\" in raw_path
-        or any(ord(ch) < 32 for ch in raw_path)
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
         or not raw_path.startswith("/")
     ):
         raise SecurityBoundaryError(
@@ -4488,7 +4488,13 @@ class CloudSyncBackend:
         cloud_path: str,
         schedule: str = "6h",
     ) -> dict[str, Any]:
-        cleaned_name = (name or "").strip()
+        if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise SecurityBoundaryError(
+                "INVALID_TASK_NAME",
+                "同步任务名称长度需在 1 到 120 个字符之间且不得包含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned_name = name.strip()
         if not cleaned_name or len(cleaned_name) > 120:
             raise SecurityBoundaryError(
                 "INVALID_TASK_NAME",
@@ -5665,6 +5671,12 @@ class CloudSyncBackend:
                             pass
                 return {"ok": True, "deletedTaskId": task_id}
             if action == "pause":
+                if task.get("serverConfirmedCompleted"):
+                    raise SecurityBoundaryError(
+                        "TASK_ALREADY_COMPLETED",
+                        "已完成同步校验的任务不可暂停",
+                        int(HTTPStatus.CONFLICT),
+                    )
                 prev_task = copy.deepcopy(task)
                 prev_queue = list(self._job_queue)
                 ckpts = acct.setdefault("checkpoints", {})
@@ -5698,6 +5710,12 @@ class CloudSyncBackend:
                     raise
                 return {"ok": True, "task": self._public_task_view(task)}
             elif action in ("resume", "run_now"):
+                if action == "resume" and task.get("serverConfirmedCompleted"):
+                    raise SecurityBoundaryError(
+                        "TASK_ALREADY_COMPLETED",
+                        "已完成同步校验的任务不可恢复续传，请改用立即运行",
+                        int(HTTPStatus.CONFLICT),
+                    )
                 prev_task = copy.deepcopy(task)
                 ckpts = acct.setdefault("checkpoints", {})
                 had_ckpt = task_id in ckpts

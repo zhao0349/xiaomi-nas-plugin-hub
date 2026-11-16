@@ -7538,6 +7538,73 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_round3_del_control_char_guards_and_completed_pause_resume_rejection(self) -> None:
+        from hub.services.cloudsync_service import _validate_safe_remote_entry_name, normalize_cloud_remote_path
+
+        with self.assertRaises(SecurityBoundaryError):
+            _validate_safe_remote_entry_name("bad\x7fname.txt")
+        with self.assertRaises(SecurityBoundaryError):
+            normalize_cloud_remote_path("/Cloud/bad\x7fdir")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-r3-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-r3-acct",
+                    "accountName": "R3User",
+                    "accessToken": "tok-r3",
+                }
+                backend.poll_qr_session()
+
+                with self.assertRaises(SecurityBoundaryError) as ctx_name:
+                    backend.create_task(
+                        name="bad\x7ftask",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/Photos",
+                        cloud_path="/Photos",
+                    )
+                self.assertEqual(ctx_name.exception.code, "INVALID_TASK_NAME")
+
+                task = backend.create_task(
+                    name="CompletedTask",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    cloud_path="/Photos",
+                )
+                backend.update_worker_progress(
+                    worker_epoch=backend.current_epoch(),
+                    account_id="115-r3-acct",
+                    task_id=task["id"],
+                    percent=100,
+                    offset_bytes=1024,
+                    remote_confirmed=True,
+                )
+
+                for forbidden_act in ("pause", "resume"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_done:
+                        backend.mutate_task(task_id=task["id"], action=forbidden_act)
+                    self.assertEqual(ctx_done.exception.code, "TASK_ALREADY_COMPLETED")
+                    self.assertEqual(ctx_done.exception.status, 409)
+
+                rerun = backend.mutate_task(task_id=task["id"], action="run_now")["task"]
+                self.assertEqual(rerun["status"], "transferring")
+                self.assertFalse(rerun["serverConfirmedCompleted"])
+            finally:
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

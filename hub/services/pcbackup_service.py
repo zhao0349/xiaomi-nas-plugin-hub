@@ -88,7 +88,7 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
         or len(cleaned) > 512
         or len(encoded_full) > 1024
         or "\x00" in cleaned
-        or any(ord(c) < 32 for c in cleaned)
+        or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)
         or cleaned.startswith("/")
         or re.match(r"^[A-Za-z]:", cleaned)
     ):
@@ -127,6 +127,7 @@ class PcBackupBackend:
         "commitStarted",
         "commitGeneration",
         "deletePlan",
+        "dirDeletePlan",
         "archivedDeletes",
         "archivedDirDeletes",
         "publishedFiles",
@@ -207,6 +208,7 @@ class PcBackupBackend:
             "commitStarted": bool(sess.get("commitStarted", False)),
             "commitGeneration": _safe_int(sess.get("commitGeneration"), None),
             "deletePlan": dict(sess.get("deletePlan")) if isinstance(sess.get("deletePlan"), dict) else {},
+            "dirDeletePlan": dict(sess.get("dirDeletePlan")) if isinstance(sess.get("dirDeletePlan"), dict) else {},
             "archivedDeletes": (
                 dict(sess.get("archivedDeletes")) if isinstance(sess.get("archivedDeletes"), dict) else {}
             ),
@@ -502,8 +504,13 @@ class PcBackupBackend:
         schedule: str = "6h",
     ) -> dict[str, Any]:
         cleaned_pc = (pc_name or "PC-Client").strip()[:80] or "PC-Client"
-        cleaned_src = (source_path or "").strip()
-        if not cleaned_src or len(cleaned_src) > 512 or any(ord(c) < 32 for c in cleaned_src):
+        raw_src = source_path if isinstance(source_path, str) else ""
+        if (
+            not raw_src
+            or not raw_src.strip()
+            or len(raw_src) > 512
+            or any(ord(c) < 32 or ord(c) == 127 for c in raw_src)
+        ):
             raise SecurityBoundaryError(
                 "INVALID_SOURCE_PATH",
                 "PC 源目录路径不能为空或包含控制字符",
@@ -520,12 +527,32 @@ class PcBackupBackend:
 
         with self._lock:
             self._ensure_no_target_conflict_locked(norm_nas_target, host_target_root)
-            norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+            rel_target_segs = host_target_root.relative_to(self.sandbox.data_root).parts
+            probe_dir = self.sandbox.data_root
+            created_target_dirs: list[Path] = []
+            for seg in rel_target_segs:
+                probe_dir = probe_dir / seg
+                if not probe_dir.exists() and not probe_dir.is_symlink():
+                    created_target_dirs.append(probe_dir)
+
+            def _rollback_target_dirs() -> None:
+                for created_dir in reversed(created_target_dirs):
+                    try:
+                        if not created_dir.is_symlink():
+                            created_dir.rmdir()
+                    except OSError:
+                        pass
+
+            try:
+                norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+            except Exception:
+                _rollback_target_dirs()
+                raise
             job_id = f"pc-job-{secrets.token_hex(6)}"
             job = {
                 "id": job_id,
                 "pcName": cleaned_pc,
-                "sourcePath": cleaned_src,
+                "sourcePath": raw_src,
                 "nasTargetPath": norm_nas_target,
                 "schedule": schedule,
                 "scheduleLabel": SCHEDULE_LABELS[schedule],
@@ -550,6 +577,7 @@ class PcBackupBackend:
                 self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
                 self._manifests.pop(job_id, None)
                 self._tombstones.pop(job_id, None)
+                _rollback_target_dirs()
                 raise
             return self._public_job_view(job)
 
@@ -841,6 +869,9 @@ class PcBackupBackend:
 
         target_manifest = active_sess.get("targetManifest") or {}
         delete_plan = active_sess.get("deletePlan") if isinstance(active_sess.get("deletePlan"), dict) else {}
+        dir_delete_plan = (
+            active_sess.get("dirDeletePlan") if isinstance(active_sess.get("dirDeletePlan"), dict) else {}
+        )
         archived_deletes = active_sess.setdefault("archivedDeletes", {})
         archived_dir_deletes = active_sess.setdefault("archivedDirDeletes", {})
         published_files = active_sess.setdefault("publishedFiles", {})
@@ -865,6 +896,46 @@ class PcBackupBackend:
                     if dir_tombs.get(d_rel) != norm_dstat:
                         dir_tombs[d_rel] = norm_dstat
                         tombs_dirty = True
+
+        for orig_rel, dplan in dir_delete_plan.items():
+            if not isinstance(orig_rel, str) or not isinstance(dplan, dict):
+                continue
+            target_rel = dplan.get("targetRel")
+            src_stat = dplan.get("sourceStat")
+            if not isinstance(target_rel, str) or not isinstance(src_stat, list) or len(src_stat) != 2:
+                continue
+            try:
+                expected_mtime = int(src_stat[0])
+                expected_ino = int(src_stat[1])
+            except (TypeError, ValueError):
+                continue
+            tomb_dir = self._locate_existing_dir_no_symlink(host_target_root, target_rel)
+            if tomb_dir is None:
+                continue
+            try:
+                tomb_st = os.lstat(tomb_dir)
+            except OSError:
+                continue
+            if stat.S_ISLNK(tomb_st.st_mode) or not stat.S_ISDIR(tomb_st.st_mode):
+                continue
+            tomb_vec = [int(tomb_st.st_mtime_ns), int(tomb_st.st_ino)]
+            if tomb_vec != [expected_mtime, expected_ino] and not (
+                expected_ino > 0 and int(tomb_st.st_ino) == expected_ino
+            ):
+                continue
+            prefix = f"{orig_rel}/"
+            for child_key in [k for k in file_tombs if k.startswith(prefix)]:
+                file_tombs.pop(child_key, None)
+                tombs_dirty = True
+            for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
+                dir_tombs.pop(child_dir_key, None)
+                tombs_dirty = True
+            if dir_tombs.get(target_rel) != tomb_vec:
+                dir_tombs[target_rel] = tomb_vec
+                tombs_dirty = True
+            if archived_dir_deletes.get(target_rel) != tomb_vec:
+                archived_dir_deletes[target_rel] = tomb_vec
+                sess_dirty = True
 
         for del_rel in active_sess.get("deletedPaths") or []:
             if not isinstance(del_rel, str):
@@ -1523,11 +1594,44 @@ class PcBackupBackend:
         return f"{prefix}{tagged_suffix}"
 
     @classmethod
+    def _plan_dir_tombstone(
+        cls,
+        root_dir: Path,
+        rel_posix: str,
+        generation: int,
+    ) -> dict[str, Any] | None:
+        leaf = cls._locate_existing_dir_no_symlink(root_dir, rel_posix)
+        if leaf is None:
+            return None
+        cls._preflight_verify_no_symlinks(root_dir, rel_posix)
+        try:
+            leaf_st = os.lstat(leaf)
+        except OSError:
+            return None
+        if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISDIR(leaf_st.st_mode):
+            return None
+        dir_tombstone = leaf.with_name(cls._bounded_tombstone_name(leaf.name, ".dir.del"))
+        if dir_tombstone.exists() or dir_tombstone.is_symlink():
+            dir_tombstone = leaf.with_name(
+                cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
+            )
+            while dir_tombstone.exists() or dir_tombstone.is_symlink():
+                dir_tombstone = leaf.with_name(
+                    cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
+                )
+        return {
+            "sourceStat": [int(leaf_st.st_mtime_ns), int(leaf_st.st_ino)],
+            "targetRel": dir_tombstone.relative_to(root_dir).as_posix(),
+        }
+
+    @classmethod
     def _tombstone_directory_for_file_transition(
         cls,
         root_dir: Path,
         rel_posix: str,
         generation: int,
+        *,
+        preferred_target_rel: str | None = None,
     ) -> tuple[str, list[int]] | None:
         parts = PurePosixPath(rel_posix).parts
         curr = root_dir
@@ -1551,15 +1655,21 @@ class PcBackupBackend:
         if not stat.S_ISDIR(leaf_st.st_mode):
             return None
         cls._preflight_verify_no_symlinks(root_dir, rel_posix)
-        dir_tombstone = leaf.with_name(cls._bounded_tombstone_name(leaf.name, ".dir.del"))
-        if dir_tombstone.exists() or dir_tombstone.is_symlink():
-            dir_tombstone = leaf.with_name(
-                cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
-            )
-            while dir_tombstone.exists() or dir_tombstone.is_symlink():
+        dir_tombstone: Path | None = None
+        if preferred_target_rel:
+            preferred_cand = cls._verify_safe_subpath(root_dir, preferred_target_rel)
+            if not preferred_cand.exists() and not preferred_cand.is_symlink():
+                dir_tombstone = preferred_cand
+        if dir_tombstone is None:
+            dir_tombstone = leaf.with_name(cls._bounded_tombstone_name(leaf.name, ".dir.del"))
+            if dir_tombstone.exists() or dir_tombstone.is_symlink():
                 dir_tombstone = leaf.with_name(
                     cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
                 )
+                while dir_tombstone.exists() or dir_tombstone.is_symlink():
+                    dir_tombstone = leaf.with_name(
+                        cls._bounded_tombstone_name(leaf.name, f".dir.{generation}.{secrets.token_hex(3)}.del")
+                    )
         os.rename(leaf, dir_tombstone)
         dir_st = os.lstat(dir_tombstone)
         return (
@@ -1825,6 +1935,9 @@ class PcBackupBackend:
             delete_plan: dict[str, dict[str, Any]] = (
                 dict(sess["deletePlan"]) if isinstance(sess.get("deletePlan"), dict) else {}
             )
+            dir_delete_plan: dict[str, dict[str, Any]] = (
+                dict(sess["dirDeletePlan"]) if isinstance(sess.get("dirDeletePlan"), dict) else {}
+            )
             archived_deletes: dict[str, dict[str, Any]] = sess.setdefault("archivedDeletes", {})
             archived_dir_deletes: dict[str, list[int]] = sess.setdefault("archivedDirDeletes", {})
             published_files: dict[str, list[int]] = sess.setdefault("publishedFiles", {})
@@ -1964,10 +2077,17 @@ class PcBackupBackend:
                 staged_plan.append((rel, part_file, expected_size, expected_sha, False))
 
             if not sess.get("commitStarted"):
+                dir_delete_plan = {}
+                for rel, _, _, _, already_published in staged_plan:
+                    if not already_published:
+                        d_plan = self._plan_dir_tombstone(host_target_root, rel, next_gen)
+                        if d_plan is not None:
+                            dir_delete_plan[rel] = d_plan
                 commit_doc = {
                     "commitStarted": True,
                     "commitGeneration": next_gen,
                     "deletePlan": delete_plan,
+                    "dirDeletePlan": dir_delete_plan,
                     "archivedDeletes": archived_deletes,
                     "archivedDirDeletes": archived_dir_deletes,
                     "publishedFiles": published_files,
@@ -1976,6 +2096,7 @@ class PcBackupBackend:
                 sess["commitStarted"] = True
                 sess["commitGeneration"] = next_gen
                 sess["deletePlan"] = delete_plan
+                sess["dirDeletePlan"] = dir_delete_plan
 
             # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
             working_manifest: dict[str, dict[str, Any]] = dict(committed_prev)
@@ -2037,10 +2158,23 @@ class PcBackupBackend:
                 # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
                 for rel, part_file, expected_size, expected_sha, already_published in staged_plan:
                     if not already_published:
-                        archived_dir = self._tombstone_directory_for_file_transition(host_target_root, rel, next_gen)
+                        planned_dir_entry = dir_delete_plan.get(rel)
+                        preferred_dir_tomb = (
+                            str(planned_dir_entry["targetRel"])
+                            if isinstance(planned_dir_entry, dict) and isinstance(planned_dir_entry.get("targetRel"), str)
+                            else None
+                        )
+                        archived_dir = self._tombstone_directory_for_file_transition(
+                            host_target_root,
+                            rel,
+                            next_gen,
+                            preferred_target_rel=preferred_dir_tomb,
+                        )
                         if archived_dir is not None:
                             mutated_on_nas = True
                             dir_tomb_rel, dir_tomb_stat = archived_dir
+                            if isinstance(planned_dir_entry, dict):
+                                planned_dir_entry["targetRel"] = dir_tomb_rel
                             prefix = f"{rel}/"
                             for child_key in [k for k in file_tombs if k.startswith(prefix)]:
                                 file_tombs.pop(child_key, None)

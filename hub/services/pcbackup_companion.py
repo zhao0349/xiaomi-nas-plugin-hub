@@ -73,8 +73,8 @@ def _default_native_folder_picker() -> str | None:
         "        pass\n"
         "    selected = filedialog.askdirectory(mustexist=True, title='选择这台电脑上要备份的源目录')\n"
         "    root.destroy()\n"
-        "    cleaned = (selected or '').strip()\n"
-        "    print(json.dumps({'ok': True, 'path': cleaned or None}))\n"
+        "    cleaned = selected if isinstance(selected, str) and selected.strip() else None\n"
+        "    print(json.dumps({'ok': True, 'path': cleaned}))\n"
         "except Exception as exc:\n"
         "    print(json.dumps({'ok': False, 'error': str(exc)}))\n"
     )
@@ -102,7 +102,7 @@ def _default_native_folder_picker() -> str | None:
     if not isinstance(res, dict) or not res.get("ok"):
         raise FolderPickerUnavailableError(str((res or {}).get("error") or "桌面目录选择器不可用"))
     path_val = res.get("path")
-    return str(path_val).strip() if isinstance(path_val, str) and path_val.strip() else None
+    return path_val if isinstance(path_val, str) and path_val.strip() else None
 
 
 class PcBackupCompanionServer(ThreadingHTTPServer):
@@ -364,7 +364,7 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {
                 "ok": True,
-                "path": selected.strip(),
+                "path": selected,
                 "deviceScope": "local_pc",
             },
             matched_origin=matched_origin,
