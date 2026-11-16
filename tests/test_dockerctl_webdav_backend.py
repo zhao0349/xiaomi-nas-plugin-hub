@@ -4177,6 +4177,239 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 wd.close()
             sandbox_stub.close()
 
+    def test_round2_audit_dockerctl_and_webdav_hardening(self) -> None:
+        import os
+        import subprocess
+        from unittest import mock
+        from hub.security import DataPoolSandbox
+        from hub.services import dockerctl_service as dk_mod
+        from hub.services import webdav_service as wd_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "AppData").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001", require_ready=True)
+
+            # 1. DockerCtl logging driver & options audit
+            safe_logging_yaml = (
+                "services:\n"
+                "  app:\n"
+                "    image: nginx:1.25\n"
+                "    ports:\n"
+                "    - \"8080:80\"\n"
+                "    restart: unless-stopped\n"
+                "    logging:\n"
+                "      driver: json-file\n"
+                "      options:\n"
+                "        max-size: \"10m\"\n"
+                "        max-file: 3\n"
+                "        compress: true\n"
+            )
+            rewritten = json.loads(dk_mod.audit_and_rewrite_compose_yaml(safe_logging_yaml, sandbox))
+            self.assertEqual(rewritten["services"]["app"]["ports"], ["8080:80"])
+            self.assertEqual(rewritten["services"]["app"]["restart"], "unless-stopped")
+            self.assertEqual(rewritten["services"]["app"]["logging"]["driver"], "json-file")
+            self.assertEqual(rewritten["services"]["app"]["logging"]["options"]["max-file"], "3")
+            self.assertEqual(rewritten["services"]["app"]["logging"]["options"]["compress"], "true")
+
+            for bad_log_yaml in (
+                "services:\n  app:\n    image: nginx:1.25\n    logging:\n      driver: syslog\n      options:\n        syslog-address: tcp://127.0.0.1:9302\n",
+                "services:\n  app:\n    image: nginx:1.25\n    logging:\n      driver: json-file\n      options:\n        tag: bad\n",
+                "services:\n  app:\n    image: nginx:1.25\n    logging:\n      driver: none\n      options:\n        max-size: 10m\n",
+            ):
+                with self.assertRaises(SecurityBoundaryError):
+                    dk_mod.audit_and_rewrite_compose_yaml(bad_log_yaml, sandbox)
+
+            # 2. DockerCtl unescaped single quotes in YAML scalar rejected
+            with self.assertRaises(SecurityBoundaryError) as ctx_sq:
+                dk_mod.parse_compose_document("services:\n  app:\n    image: 'a' 'b'\n")
+            self.assertEqual(ctx_sq.exception.code, "UNSUPPORTED_COMPOSE_SYNTAX")
+
+            # 3. DockerCtl list_containers survives PULL_TIMEOUT on stats & inspect; library/ prefix & concurrent pull meta preserved
+            pull_seen = {"flag": False}
+
+            def mock_docker_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+                if cmd[1] == "ps":
+                    return (
+                        0,
+                        json.dumps({"ID": "abc1234567890000", "Names": "web1", "Image": "library/nginx:1.25", "State": "running", "Status": "Up", "Ports": ""})
+                        + "\n",
+                        "",
+                    )
+                if cmd[1] == "stats":
+                    raise SecurityBoundaryError("PULL_TIMEOUT", "stats timed out", 504)
+                if cmd[1] == "inspect":
+                    raise SecurityBoundaryError("PULL_TIMEOUT", "inspect timed out", 504)
+                if cmd[1] == "images":
+                    # Simulate concurrent pull_image finishing while `docker images` was executing
+                    dk._pulled_at_map["redis:7"] = 1_900_000_000_000
+                    pull_seen["flag"] = True
+                    return (
+                        0,
+                        json.dumps({"ID": "sha256:1111222233334444", "Repository": "nginx", "Tag": "1.25", "Size": "180MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"})
+                        + "\n",
+                        "",
+                    )
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-r2-st",
+                compose_dir=root / "dk-r2-cmp",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=mock_docker_runner,
+                require_pool_ready=True,
+            )
+            dk._pulled_at_map["nginx:1.25"] = 1_850_000_000_000
+            dk._pulled_at_map["stale-old:1.0"] = 1_700_000_000_000
+            ctrs = dk.list_containers()
+            self.assertEqual(len(ctrs), 1)
+            self.assertEqual(ctrs[0]["restartPolicy"], "no")
+            imgs = dk.list_images("pulled_desc", containers_snapshot=ctrs, prune_missing_meta=True)
+            self.assertTrue(pull_seen["flag"])
+            self.assertTrue(imgs[0]["inUse"])
+            self.assertEqual(imgs[0]["pulledAtMs"], 1_850_000_000_000)
+            self.assertNotIn("stale-old:1.0", dk._pulled_at_map)
+            self.assertIn("redis:7", dk._pulled_at_map)
+            dk.close()
+
+            # 4. WebDAV _default_rclone_runner strips RCLONE_CONFIG* / RCLONE_WEBDAV_*, passes --config devnull, and catches TimeoutExpired on proc.wait
+            captured_run: dict[str, Any] = {}
+
+            class _DummyProc:
+                stdout = None
+                stderr = None
+                returncode = 124
+
+                def __init__(self, cmd: list[str], **kw: Any) -> None:
+                    captured_run["cmd"] = list(cmd)
+                    captured_run["env"] = dict(kw.get("env") or {})
+                    self._polled = 0
+
+                def poll(self) -> int | None:
+                    return None if self._polled == 0 else 124
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    self._polled = 1
+
+                def wait(self, timeout: float | None = None) -> int:
+                    raise subprocess.TimeoutExpired(cmd="rclone", timeout=timeout or 5.0)
+
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {
+                        "RCLONE_CONFIG": "/etc/secret/rclone.conf",
+                        "RCLONE_CONFIG_REMOTE_PASS": "leaked",
+                        "RCLONE_WEBDAV_USER": "leaked-user",
+                    },
+                    clear=False,
+                ),
+                mock.patch("hub.services.webdav_service.subprocess.Popen", side_effect=lambda cmd, **kw: _DummyProc(cmd, **kw)),
+            ):
+                active_set: set[Any] = set()
+                active_lock = threading.Lock()
+                rc_hang, _, err_hang = wd_mod._default_rclone_runner(
+                    "rclone",
+                    ["copy", "src", "remote:dst"],
+                    dav_url="https://93.184.216.34/dav",
+                    username="",
+                    password="",
+                    timeout_sec=0.05,
+                    active_procs=active_set,
+                    active_procs_lock=active_lock,
+                )
+            self.assertEqual(rc_hang, 124)
+            self.assertIn("stalled without progress", err_hang)
+            self.assertEqual(active_set, set())
+            self.assertEqual(captured_run["cmd"][1:3], ["--config", os.devnull])
+            self.assertEqual(captured_run["env"].get("RCLONE_CONFIG"), os.devnull)
+            self.assertNotIn("RCLONE_CONFIG_REMOTE_PASS", captured_run["env"])
+            self.assertNotIn("RCLONE_WEBDAV_USER", captured_run["env"])
+
+            # 5. WebDAV transient DATA_POOL_NOT_READY on 24h scheduled task uses bounded <=60s retry instead of 86400s
+            mounted_flag = [True]
+            now_t = [1_800_000_000.0]
+            wd2 = WebdavBackend(
+                state_dir=root / "wd-r2-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=lambda *_a, **_kw: (0, "", ""),
+                wall_clock=lambda: now_t[0],
+                require_pool_ready=True,
+                require_pool_mount=True,
+                mount_checker=lambda _p: mounted_flag[0],
+                auto_start_scheduler=False,
+            )
+            try:
+                with mock.patch("hub.services.webdav_service.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                    conn2 = wd2.upsert_connection(name="DAV24", url="https://93.184.216.34/dav", username="u", password="p")
+                    t24 = wd2.create_task(
+                        name="24h池恢复重试",
+                        direction="upload",
+                        connection_id=conn2["id"],
+                        nas_path="/nas/pool0/u10001/data/AppData",
+                        remote_path="/AppData",
+                        schedule="24h",
+                    )
+                    mounted_flag[0] = False
+                    now_t[0] += 86405.0
+                    prep = wd2._prepare_task_run(t24["id"], raise_on_error=False, scheduled=True)
+                    self.assertIsNone(prep)
+                    t24_view = next(t for t in wd2.get_status()["tasks"] if t["id"] == t24["id"])
+                    self.assertEqual(t24_view["status"], "queued")
+                    self.assertEqual(t24_view["nextRunAt"], int(now_t[0]) + 60)
+
+                # _start_task_async calls worker.start() while holding self._lock (closed cleanly via close())
+                mounted_flag[0] = True
+                start_locks: list[bool] = []
+                real_start = threading.Thread.start
+
+                def spy_start(th_self: threading.Thread) -> None:
+                    if th_self.name.startswith("webdav-task-"):
+                        start_locks.append(wd2._lock._is_owned())  # type: ignore[attr-defined]
+                    real_start(th_self)
+
+                with (
+                    mock.patch("hub.services.webdav_service.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+                    mock.patch.object(threading.Thread, "start", spy_start),
+                ):
+                    wd2.run_or_delete_task(task_id=t24["id"], action="run_now")
+                self.assertEqual(start_locks, [True])
+            finally:
+                wd2.close()
+
+            # 6. CLI deferred PLUG_PORT / PORT & whitespace UNIX_SOCKET for dockerctl and webdav
+            ui_dir = root / "r2-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            with (
+                mock.patch.dict("os.environ", {"PORT": "bad", "PLUG_PORT": "bad", "UNIX_SOCKET": "   "}, clear=False),
+                mock.patch("os.path.ismount", return_value=True),
+                mock.patch("socketserver.TCPServer.serve_forever", side_effect=KeyboardInterrupt),
+            ):
+                self.assertEqual(
+                    dk_mod.run_dockerctl_cli([
+                        "--host", "127.0.0.1", "--port", "0", "--user-id", "u10001",
+                        "--state-dir", str(root / "dk-cli-st"), "--compose-dir", str(root / "dk-cli-cmp"),
+                        "--ui-dir", str(ui_dir), "--pool-mount", str(pool_mount),
+                    ]),
+                    0,
+                )
+                self.assertEqual(
+                    wd_mod.run_webdav_cli([
+                        "--host", "127.0.0.1", "--port", "0", "--user-id", "u10001",
+                        "--state-dir", str(root / "wd-cli-st"),
+                        "--ui-dir", str(ui_dir), "--pool-mount", str(pool_mount),
+                    ]),
+                    0,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

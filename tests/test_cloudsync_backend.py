@@ -9092,6 +9092,329 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertFalse(captured_cli[0].require_account_header)
             captured_cli[0].server_close()
 
+    def test_round2_audit_cloudsync_active_job_part_bytes_progress_symlink_and_url_checks(self) -> None:
+        from unittest import mock
+        from hub.services.cloudsync_service import (
+            AliyunDriveOpenTransferAdapter,
+            CloudProviderError,
+            CloudSyncBackend,
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            TransferIoGuard,
+            _validate_provider_transfer_url,
+        )
+
+        class _StubReadSessIoGuard(TransferIoGuard):
+            def __init__(self, sess: dict[str, Any] | None) -> None:
+                super().__init__()
+                self._sess = sess
+                self._store: dict[str, dict[str, Any]] = {}
+
+            def read_upload_state(self, key: str, *, upload_state_factory: Any = None) -> dict[str, Any] | None:
+                if key in self._store:
+                    return self._store[key]
+                return self._sess if ("-up-" in key and "-ledger" not in key) else None
+
+            def save_upload_state(self, key: str, payload: dict[str, Any], *, upload_state_factory: Any = None) -> bool:
+                self._store[key] = dict(payload)
+                return True
+
+            def clear_upload_state(self, key: str, *, upload_state_factory: Any = None) -> None:
+                self._store.pop(key, None)
+
+            def _read_manifest_doc(self, _key: str, *, upload_state_factory: Any = None) -> dict[str, Any] | None:
+                return None
+
+            def _save_manifest_doc(self, _key: str, _payload: dict[str, Any], *, upload_state_factory: Any = None) -> bool:
+                return True
+
+            def _clear_manifest_doc(self, _key: str, *, upload_state_factory: Any = None) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            up_dir = data_root / "UploadSrc"
+            up_dir.mkdir(parents=True)
+            bak_dir = pool_mount / "u10001" / "bak"
+            bak_dir.mkdir(parents=True)
+            secret_bak = bak_dir / "keep-me.part"
+            secret_bak.write_bytes(b"firmware-backup-data")
+
+            # 1. _execute_transfer_job clears self._active_job on early sandbox error so resume works
+            gw = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            b1 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-r2-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                require_pool_ready=True,
+                start_workers=False,
+            )
+            try:
+                with mock.patch.object(
+                    gw,
+                    "verify_and_start_device_auth",
+                    return_value={"qrCodeToken": "qr-r2", "qrUrl": "https://115.example/qr", "expiresInSec": 180},
+                ):
+                    b1.verify_and_save_app_id("115-open-884210")
+                with mock.patch.object(
+                    gw,
+                    "poll_device_auth",
+                    return_value={
+                        "status": "authorized",
+                        "accountId": "acct-r2",
+                        "accountName": "R2",
+                        "accessToken": "tok-r2",
+                    },
+                ):
+                    b1.poll_qr_session()
+
+                t1 = b1.create_task(
+                    name="EarlySandboxFail",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/UploadSrc",
+                    cloud_path="/CloudR2",
+                    schedule="manual",
+                )
+                with b1._lock:
+                    t1_ref = b1._state["accounts"]["acct-r2"]["tasks"][0]
+                    epoch = int(b1._state["sessionEpoch"])
+                    seq = int(t1_ref["runSeq"]) + 1
+                    t1_ref["runSeq"] = seq
+                    t1_ref["status"] = "transferring"
+                with mock.patch.object(
+                    b1.sandbox,
+                    "require_existing_host_dir",
+                    side_effect=SecurityBoundaryError("SOURCE_DIR_MISSING", "missing", 409),
+                ):
+                    b1._execute_transfer_job(epoch, "acct-r2", t1["id"], seq)
+                self.assertIsNone(b1._active_job)
+                # Subsequent resume MUST enqueue cleanly instead of being wedged by stale _active_job
+                resumed = b1.mutate_task(
+                    task_id=t1["id"],
+                    action="resume",
+                    expected_account_id="acct-r2",
+                    expected_session_epoch=epoch,
+                )
+                self.assertEqual(resumed["task"]["status"], "transferring")
+                self.assertEqual(len(b1._job_queue), 1)
+            finally:
+                b1.close()
+
+            # 2. Provider transfer URL validation rejects non-http(s) and empty netloc (including redirects)
+            from hub.services.cloudsync_service import _HttpHttpsOnlyRedirectHandler
+            import urllib.request as _ur
+
+            for bad_url in ("file:///etc/passwd", "ftp://example.com/a", "http:///nohost", "https://example.com/\nbad"):
+                with self.assertRaises(CloudProviderError):
+                    _validate_provider_transfer_url(bad_url, context="test")
+            redir = _HttpHttpsOnlyRedirectHandler()
+            with self.assertRaises(CloudProviderError):
+                redir.redirect_request(
+                    _ur.Request("https://example.com/file"),
+                    None,
+                    302,
+                    "Found",
+                    {},
+                    "ftp://example.com/evil",
+                )
+
+            # 3. 115 & AliyunDrive ignore corrupt partBytes on non-resumed upload AND preserve completed-part bytes in initial progress
+            f_up = up_dir / "big.bin"
+            payload = b"A" * (128 * 1024)
+            f_up.write_bytes(payload)
+
+            # 3a. 115 upload
+            a115 = Open115TransferAdapter(
+                api_base="https://127.0.0.1:9",
+                timeout_sec=5.0,
+                part_bytes=64 * 1024,
+                map_http_error=lambda exc: CloudProviderError("network_error", str(exc)),
+            )
+            stale_115_sess = {
+                "sha1": "OLD-SHA1",
+                "fileSize": len(payload),
+                "targetCid": "10",
+                "uploadId": "up-old",
+                "partBytes": "corrupt-not-int",
+                "parts": {"1": "etag1"},
+            }
+            prog_calls_115: list[tuple[int, int, bool]] = []
+            with (
+                mock.patch.object(a115, "_resolve_folder_cid", return_value="10"),
+                mock.patch.object(a115, "_list_remote_file_index", return_value={"by_name": {}, "by_fid": {}}),
+                mock.patch.object(
+                    a115,
+                    "_request_115",
+                    side_effect=[
+                        (200, {"status": 2, "file_id": "fid-rapid"}),
+                    ],
+                ),
+            ):
+                res_non_resumed_115 = a115.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=up_dir,
+                    cloud_path="/Cloud",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda pct, off, conf: (prog_calls_115.append((pct, off, conf)) or True),
+                    upload_state_factory=None,
+                    io_guard=_StubReadSessIoGuard(stale_115_sess),
+                )
+            self.assertTrue(res_non_resumed_115["completed"])
+
+            valid_115_sess = {
+                "sha1": hashlib.sha1(payload).hexdigest().upper(),
+                "fileSize": len(payload),
+                "targetCid": "10",
+                "pickCode": "pk1",
+                "uploadId": "up-1",
+                "partBytes": 64 * 1024,
+                "parts": {"1": "etag1"},
+            }
+            prog_resume_115: list[tuple[int, int, bool]] = []
+            with (
+                mock.patch.object(a115, "_resolve_folder_cid", return_value="10"),
+                mock.patch.object(a115, "_list_remote_file_index", return_value={"by_name": {}, "by_fid": {}}),
+                mock.patch.object(
+                    a115,
+                    "_request_115",
+                    side_effect=CloudProviderError("network_error", "resume call failed"),
+                ),
+            ):
+                with self.assertRaises(CloudProviderError):
+                    a115.execute_upload(
+                        access_token="tok",
+                        host_nas_dir=up_dir,
+                        cloud_path="/Cloud",
+                        resume_offset_bytes=64 * 1024,
+                        progress_callback=lambda pct, off, conf: (prog_resume_115.append((pct, off, conf)) or True),
+                        upload_state_factory=None,
+                        io_guard=_StubReadSessIoGuard(valid_115_sess),
+                    )
+            self.assertEqual(prog_resume_115[0][1], 64 * 1024)
+
+            # 3b. AliyunDrive upload
+            a_ali = AliyunDriveOpenTransferAdapter(
+                api_base="https://127.0.0.1:9",
+                timeout_sec=5.0,
+                part_bytes=64 * 1024,
+                map_http_error=lambda exc: CloudProviderError("network_error", str(exc)),
+            )
+            stale_ali_sess = {
+                "driveId": "d1",
+                "parentFolderId": "f1",
+                "sha1": "OLD-SHA1",
+                "fileSize": len(payload),
+                "fileId": "fid-old",
+                "uploadId": "up-old",
+                "partBytes": "corrupt-not-int",
+                "completedParts": [1],
+            }
+            with (
+                mock.patch.object(a_ali, "get_default_drive_id", return_value="d1"),
+                mock.patch.object(a_ali, "_resolve_folder_id", return_value="f1"),
+                mock.patch.object(a_ali, "_list_remote_file_index", return_value={"by_name": {}, "by_fid": {}}),
+                mock.patch.object(
+                    a_ali,
+                    "_post_alipan",
+                    return_value={"file_id": "fid-new", "rapid_upload": True, "content_hash_name": "sha1", "content_hash": hashlib.sha1(payload).hexdigest().upper()},
+                ),
+            ):
+                res_non_resumed_ali = a_ali.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=up_dir,
+                    cloud_path="/Cloud",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _pct, _off, _conf: True,
+                    upload_state_factory=None,
+                    io_guard=_StubReadSessIoGuard(stale_ali_sess),
+                )
+            self.assertTrue(res_non_resumed_ali["completed"])
+
+            valid_ali_sess = {
+                "driveId": "d1",
+                "parentFolderId": "f1",
+                "sha1": hashlib.sha1(payload).hexdigest().upper(),
+                "fileSize": len(payload),
+                "fileId": "fid-1",
+                "uploadId": "up-1",
+                "partBytes": 64 * 1024,
+                "completedParts": [1],
+            }
+            prog_resume_ali: list[tuple[int, int, bool]] = []
+            with (
+                mock.patch.object(a_ali, "get_default_drive_id", return_value="d1"),
+                mock.patch.object(a_ali, "_resolve_folder_id", return_value="f1"),
+                mock.patch.object(a_ali, "_list_remote_file_index", return_value={"by_name": {}, "by_fid": {}}),
+                mock.patch.object(a_ali, "_get_part_upload_url", return_value="file:///etc/passwd"),
+            ):
+                with self.assertRaises(CloudProviderError):
+                    a_ali.execute_upload(
+                        access_token="tok",
+                        host_nas_dir=up_dir,
+                        cloud_path="/Cloud",
+                        resume_offset_bytes=64 * 1024,
+                        progress_callback=lambda pct, off, conf: (prog_resume_ali.append((pct, off, conf)) or True),
+                        upload_state_factory=None,
+                        io_guard=_StubReadSessIoGuard(valid_ali_sess),
+                    )
+            self.assertEqual(prog_resume_ali[0][1], 64 * 1024)
+
+            # 4. Pool partial cleanup refuses symlinked parent dirs pointing into bak/
+            sym_parent = data_root / "SymEscape"
+            try:
+                sym_parent.symlink_to(bak_dir, target_is_directory=True)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                b2 = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=root / "cs-r2-sym-st",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    require_pool_ready=True,
+                    start_workers=False,
+                )
+                try:
+                    with mock.patch.object(
+                        gw,
+                        "verify_and_start_device_auth",
+                        return_value={"qrCodeToken": "qr-sym", "qrUrl": "https://115.example/qr", "expiresInSec": 180},
+                    ):
+                        b2.verify_and_save_app_id("115-open-884210")
+                    with mock.patch.object(
+                        gw,
+                        "poll_device_auth",
+                        return_value={"status": "authorized", "accountId": "acct-sym", "accountName": "Sym", "accessToken": "tok-s"},
+                    ):
+                        b2.poll_qr_session()
+                    t_sym = b2.create_task(
+                        name="SymTask",
+                        direction="download",
+                        nas_path="/nas/pool0/u10001/data/UploadSrc",
+                        cloud_path="/Cloud",
+                        schedule="manual",
+                    )
+                    escaped_target = str(sym_parent / "keep-me.part")
+                    with b2._lock:
+                        b2._state["accounts"]["acct-sym"]["tasks"][0]["partialArtifacts"] = [escaped_target]
+                    del_res = b2.mutate_task(
+                        task_id=t_sym["id"],
+                        action="delete",
+                        expected_account_id="acct-sym",
+                        expected_session_epoch=b2.current_epoch(),
+                    )
+                    self.assertTrue(del_res["ok"])
+                    self.assertTrue(secret_bak.exists())
+                    self.assertIn(escaped_target, b2._state["accounts"]["acct-sym"]["deferredPartialCleanup"])
+                finally:
+                    b2.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

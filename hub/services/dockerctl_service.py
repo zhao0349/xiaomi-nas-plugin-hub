@@ -145,6 +145,8 @@ def _strip_docker_io_prefix(repo: str) -> str:
         return repo.removeprefix("docker.io/library/")
     if repo.startswith("docker.io/"):
         return repo.removeprefix("docker.io/")
+    if repo.startswith("library/") and repo.count("/") == 1:
+        return repo.removeprefix("library/")
     return repo
 
 
@@ -397,7 +399,24 @@ def _parse_yaml_scalar(raw_val: str) -> Any:
                 "Compose 单引号标量语法无效",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        return raw_val[1:-1].replace("''", "'")
+        inner = raw_val[1:-1]
+        chars: list[str] = []
+        pos = 0
+        while pos < len(inner):
+            qch = inner[pos]
+            if qch == "'":
+                if pos + 1 >= len(inner) or inner[pos + 1] != "'":
+                    raise SecurityBoundaryError(
+                        "UNSUPPORTED_COMPOSE_SYNTAX",
+                        "Compose 单引号标量引号转义无效",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                chars.append("'")
+                pos += 2
+            else:
+                chars.append(qch)
+                pos += 1
+        return "".join(chars)
 
     if raw_val.startswith(("&", "*", "!", "|", ">")) or any(c in raw_val for c in ("{", "}", "[", "]")):
         raise SecurityBoundaryError(
@@ -421,6 +440,8 @@ def _parse_strict_yaml_tokens(
     tokens: list[tuple[int, int, str]],
     idx: int,
     expected_min_indent: int,
+    *,
+    stop_on_same_indent_mapping: bool = False,
 ) -> tuple[Any, int]:
     if idx >= len(tokens):
         raise SecurityBoundaryError(
@@ -443,7 +464,15 @@ def _parse_strict_yaml_tokens(
             ind, _, txt = tokens[idx]
             if ind < base_indent:
                 break
-            if ind != base_indent or not (txt == "-" or txt.startswith("- ")):
+            if ind == base_indent and not (txt == "-" or txt.startswith("- ")):
+                if stop_on_same_indent_mapping:
+                    break
+                raise SecurityBoundaryError(
+                    "UNSUPPORTED_COMPOSE_SYNTAX",
+                    "Compose 列表缩进或项标记不一致",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if ind != base_indent:
                 raise SecurityBoundaryError(
                     "UNSUPPORTED_COMPOSE_SYNTAX",
                     "Compose 列表缩进或项标记不一致",
@@ -464,10 +493,13 @@ def _parse_strict_yaml_tokens(
                 if v0_raw == "":
                     if idx >= len(tokens) or tokens[idx][0] <= base_indent:
                         v0_parsed = None
-                    elif tokens[idx][0] == k0_col and not (
-                        tokens[idx][2] == "-" or tokens[idx][2].startswith("- ")
-                    ):
-                        v0_parsed = None
+                    elif tokens[idx][0] == k0_col:
+                        if tokens[idx][2] == "-" or tokens[idx][2].startswith("- "):
+                            v0_parsed, idx = _parse_strict_yaml_tokens(
+                                tokens, idx, k0_col, stop_on_same_indent_mapping=True
+                            )
+                        else:
+                            v0_parsed = None
                     else:
                         v0_parsed, idx = _parse_strict_yaml_tokens(tokens, idx, k0_col)
                 else:
@@ -499,7 +531,15 @@ def _parse_strict_yaml_tokens(
                             )
                         idx += 1
                         if sv_raw == "":
-                            if idx >= len(tokens) or tokens[idx][0] <= sibling_indent:
+                            if idx >= len(tokens):
+                                sv_val = None
+                            elif tokens[idx][0] == sibling_indent and (
+                                tokens[idx][2] == "-" or tokens[idx][2].startswith("- ")
+                            ):
+                                sv_val, idx = _parse_strict_yaml_tokens(
+                                    tokens, idx, sibling_indent, stop_on_same_indent_mapping=True
+                                )
+                            elif tokens[idx][0] <= sibling_indent:
                                 sv_val = None
                             else:
                                 sv_val, idx = _parse_strict_yaml_tokens(tokens, idx, sibling_indent + 1)
@@ -544,7 +584,16 @@ def _parse_strict_yaml_tokens(
             )
         idx += 1
         if val_raw == "":
-            if idx >= len(tokens) or tokens[idx][0] <= base_indent:
+            if idx >= len(tokens):
+                mapping[key] = None
+            elif tokens[idx][0] == base_indent and (
+                tokens[idx][2] == "-" or tokens[idx][2].startswith("- ")
+            ):
+                child_val, idx = _parse_strict_yaml_tokens(
+                    tokens, idx, base_indent, stop_on_same_indent_mapping=True
+                )
+                mapping[key] = child_val
+            elif tokens[idx][0] <= base_indent:
                 mapping[key] = None
             else:
                 child_val, idx = _parse_strict_yaml_tokens(tokens, idx, base_indent + 1)
@@ -1252,6 +1301,106 @@ def audit_and_rewrite_compose_yaml(
                     int(HTTPStatus.BAD_REQUEST),
                 )
 
+        if "logging" in clean_svc:
+            raw_log = clean_svc["logging"]
+            if not isinstance(raw_log, dict):
+                raise SecurityBoundaryError(
+                    "INVALID_LOGGING_CONFIG",
+                    f"服务 {svc_name} 的 logging 配置必须为对象映射",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            unknown_log_keys = set(raw_log.keys()) - {"driver", "options"}
+            if unknown_log_keys:
+                raise SecurityBoundaryError(
+                    "INVALID_LOGGING_CONFIG",
+                    f"服务 {svc_name} 的 logging 包含不允许字段: {', '.join(sorted(unknown_log_keys))}",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            raw_driver = raw_log.get("driver", "json-file")
+            if not isinstance(raw_driver, str):
+                raise SecurityBoundaryError(
+                    "INVALID_LOGGING_CONFIG",
+                    f"服务 {svc_name} 的 logging.driver 必须为字符串",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            log_driver = raw_driver.strip()
+            if log_driver not in {"json-file", "local", "none"}:
+                raise SecurityBoundaryError(
+                    "UNSAFE_LOGGING_DRIVER_DENIED",
+                    f"安全基线禁止使用外部或非常规日志驱动 {log_driver!r}（仅允许 json-file / local / none）",
+                )
+            clean_log: dict[str, Any] = {"driver": log_driver}
+            if "options" in raw_log and raw_log["options"] is not None:
+                raw_opts = raw_log["options"]
+                if not isinstance(raw_opts, dict):
+                    raise SecurityBoundaryError(
+                        "INVALID_LOGGING_CONFIG",
+                        f"服务 {svc_name} 的 logging.options 必须为键值映射",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if log_driver == "none" and raw_opts:
+                    raise SecurityBoundaryError(
+                        "INVALID_LOGGING_CONFIG",
+                        f"服务 {svc_name} 的 logging.driver 为 none 时不允许配置 options",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                allowed_log_opts = {"max-size", "max-file", "compress"}
+                bad_log_opts = set(raw_opts.keys()) - allowed_log_opts
+                if bad_log_opts:
+                    raise SecurityBoundaryError(
+                        "UNSAFE_LOGGING_OPTION_DENIED",
+                        f"服务 {svc_name} 的 logging.options 包含不允许选项: {', '.join(sorted(bad_log_opts))}",
+                    )
+                clean_log_opts: dict[str, Any] = {}
+                for opt_k, opt_v in raw_opts.items():
+                    if opt_k == "max-size":
+                        if not isinstance(opt_v, str) or not re.fullmatch(
+                            r"[1-9][0-9]{0,8}(?:[kKmMgG][bB]?)?", opt_v.strip()
+                        ):
+                            raise SecurityBoundaryError(
+                                "INVALID_LOGGING_CONFIG",
+                                f"服务 {svc_name} 的 logging.options.max-size 格式非法",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        clean_log_opts["max-size"] = opt_v.strip()
+                    elif opt_k == "max-file":
+                        if isinstance(opt_v, bool):
+                            raise SecurityBoundaryError(
+                                "INVALID_LOGGING_CONFIG",
+                                f"服务 {svc_name} 的 logging.options.max-file 格式非法",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        if isinstance(opt_v, int):
+                            mf_int = opt_v
+                        elif isinstance(opt_v, str) and re.fullmatch(r"[1-9][0-9]{0,2}", opt_v.strip()):
+                            mf_int = int(opt_v.strip())
+                        else:
+                            raise SecurityBoundaryError(
+                                "INVALID_LOGGING_CONFIG",
+                                f"服务 {svc_name} 的 logging.options.max-file 格式非法",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        if not (1 <= mf_int <= 100):
+                            raise SecurityBoundaryError(
+                                "INVALID_LOGGING_CONFIG",
+                                f"服务 {svc_name} 的 logging.options.max-file 超出允许范围 (1..100)",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        clean_log_opts["max-file"] = str(mf_int)
+                    elif opt_k == "compress":
+                        if isinstance(opt_v, bool):
+                            clean_log_opts["compress"] = "true" if opt_v else "false"
+                        elif isinstance(opt_v, str) and opt_v.strip().lower() in ("true", "false"):
+                            clean_log_opts["compress"] = opt_v.strip().lower()
+                        else:
+                            raise SecurityBoundaryError(
+                                "INVALID_LOGGING_CONFIG",
+                                f"服务 {svc_name} 的 logging.options.compress 必须为布尔值",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                clean_log["options"] = clean_log_opts
+            clean_svc["logging"] = clean_log
+
         if "volumes" in clean_svc and clean_svc["volumes"] is not None:
             raw_vols = clean_svc["volumes"]
             if not isinstance(raw_vols, list):
@@ -1577,10 +1726,15 @@ class DockerCtlBackend:
             raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
 
         stats_by_name: dict[str, tuple[float, str]] = {}
-        rc_st, out_st, _ = self.cmd_runner(
-            [self.docker_bin, "stats", "--no-stream", "--format", "{{json .}}"],
-            10.0,
-        )
+        try:
+            rc_st, out_st, _ = self.cmd_runner(
+                [self.docker_bin, "stats", "--no-stream", "--format", "{{json .}}"],
+                10.0,
+            )
+        except SecurityBoundaryError as exc:
+            if exc.code != "PULL_TIMEOUT":
+                raise
+            rc_st, out_st = 1, ""
         if rc_st == 0:
             for line in out_st.splitlines():
                 if not line.strip():
@@ -1644,10 +1798,15 @@ class DockerCtlBackend:
             )
 
         if ids_to_inspect:
-            rc_ins, out_ins, _ = self.cmd_runner(
-                [self.docker_bin, "inspect", "--format", "{{.Id}}|{{.HostConfig.RestartPolicy.Name}}", *ids_to_inspect],
-                10.0,
-            )
+            try:
+                rc_ins, out_ins, _ = self.cmd_runner(
+                    [self.docker_bin, "inspect", "--format", "{{.Id}}|{{.HostConfig.RestartPolicy.Name}}", *ids_to_inspect],
+                    10.0,
+                )
+            except SecurityBoundaryError as exc:
+                if exc.code != "PULL_TIMEOUT":
+                    raise
+                rc_ins, out_ins = 1, ""
             if rc_ins == 0:
                 policy_by_full_id: dict[str, str] = {}
                 for ln in out_ins.splitlines():
@@ -1698,6 +1857,8 @@ class DockerCtlBackend:
                     if u_short_no_digest:
                         digest_repo_used.add(u_short_no_digest)
 
+        with self._lock:
+            pre_images_meta_keys = set(self._pulled_at_map.keys())
         rc, out, err = self.cmd_runner([self.docker_bin, "images", "--no-trunc", "--format", "{{json .}}"], 15.0)
         if rc != 0:
             raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
@@ -1774,7 +1935,11 @@ class DockerCtlBackend:
                     }
                 )
             if prune_missing_meta:
-                stale_keys = [k for k in self._pulled_at_map if k not in live_meta_keys]
+                stale_keys = [
+                    k
+                    for k in self._pulled_at_map
+                    if k in pre_images_meta_keys and k not in live_meta_keys
+                ]
                 if stale_keys:
                     for k in stale_keys:
                         self._pulled_at_map.pop(k, None)
@@ -2569,8 +2734,8 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
 def run_dockerctl_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party Docker Console")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PLUG_PORT", "").strip() or "9302"))
-    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-dockerctl/http.sock"))
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--unix-socket", default=os.environ.get("UNIX_SOCKET", "/run/xiaomi-dockerctl/http.sock").strip())
     parser.add_argument("--socket-group", default=os.environ.get("SOCKET_GROUP", "").strip() or "www-data")
     parser.add_argument(
         "--state-dir",
@@ -2596,6 +2761,18 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PLUG_PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PLUG_PORT environment value: {raw_port!r}")
+        else:
+            args.port = 9302
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
 
     raw_uid = (args.user_id or "").strip() or "u10001"
