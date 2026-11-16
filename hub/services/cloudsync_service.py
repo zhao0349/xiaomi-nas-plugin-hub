@@ -3805,6 +3805,7 @@ class CloudSyncBackend:
                                     "savedAt": now_ts,
                                 }
                             sanitized_inflight = True
+                    acct_data.pop("tokenPersistPending", None)
                     clean_accounts[acct_id] = acct_data
                 else:
                     quarantined.append({"quarantinedAt": now_ts, "record": acct_data})
@@ -3817,11 +3818,22 @@ class CloudSyncBackend:
         return merged
 
     def _persist_locked(self) -> None:
-        _write_bounded_private_json(
-            self.state_file,
-            self._state,
-            max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
-        )
+        accounts = self._state.get("accounts")
+        cleared_pending: list[dict[str, Any]] = []
+        if isinstance(accounts, dict):
+            for acct in accounts.values():
+                if isinstance(acct, dict) and acct.pop("tokenPersistPending", False):
+                    cleared_pending.append(acct)
+        try:
+            _write_bounded_private_json(
+                self.state_file,
+                self._state,
+                max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+            )
+        except Exception:
+            for acct in cleared_pending:
+                acct["tokenPersistPending"] = True
+            raise
 
     def current_epoch(self) -> int:
         with self._lock:
@@ -3887,11 +3899,13 @@ class CloudSyncBackend:
             active_acct_view: dict[str, Any] | None = None
             active_tasks_view: list[dict[str, Any]] = []
             cleanup_incomplete = False
+            token_persist_pending = False
             if isinstance(active_id, str) and active_id in self._state["accounts"]:
                 acct = self._state["accounts"][active_id]
                 active_acct_view = self._public_account_view(acct)
                 active_tasks_view = [self._public_task_view(t) for t in acct.get("tasks", [])]
                 cleanup_incomplete = bool(acct.get("cleanupPendingArtifacts"))
+                token_persist_pending = bool(acct.get("tokenPersistPending"))
 
             if exc_type:
                 phase = "exception"
@@ -3927,6 +3941,7 @@ class CloudSyncBackend:
                     "confirmed_connected" if active_acct_view is not None else "confirmed_logged_out"
                 ),
                 "cleanupIncomplete": cleanup_incomplete,
+                "tokenPersistPending": token_persist_pending,
             }
 
     def _pause_and_checkpoint_account_locked(self, account_id: str) -> None:
@@ -4226,6 +4241,7 @@ class CloudSyncBackend:
                 existing["refreshToken"] = str(poll_res.get("refreshToken") or "")
                 existing["authorizedAppId"] = saved_app_id
                 existing["schedulerFrozen"] = False
+                existing.pop("tokenPersistPending", None)
                 for t in existing.get("tasks") or []:
                     suspended_sched = bool(t.pop("scheduleSuspendedOnLogout", False))
                     if (
@@ -4311,6 +4327,15 @@ class CloudSyncBackend:
                     return None
                 cur_access = str(acct.get("accessToken") or "").strip()
                 if cur_access and cur_access != failed_access_token:
+                    if acct.get("tokenPersistPending"):
+                        try:
+                            self._persist_locked()
+                        except (OSError, SecurityBoundaryError) as persist_exc:
+                            raise SecurityBoundaryError(
+                                "TOKEN_PERSIST_FAILED",
+                                "云端令牌已刷新，但本地持久化保存失败，请检查存储空间后重试。",
+                                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                            ) from persist_exc
                     return cur_access
                 refresh_tok = str(acct.get("refreshToken") or "").strip()
                 if not refresh_tok:
@@ -4343,21 +4368,32 @@ class CloudSyncBackend:
                 latest_refresh = str(acct.get("refreshToken") or "").strip()
                 if latest_access != cur_access or latest_refresh != refresh_tok:
                     if latest_access and latest_access != failed_access_token:
+                        if acct.get("tokenPersistPending"):
+                            try:
+                                self._persist_locked()
+                            except (OSError, SecurityBoundaryError) as persist_exc:
+                                raise SecurityBoundaryError(
+                                    "TOKEN_PERSIST_FAILED",
+                                    "云端令牌已刷新，但本地持久化保存失败，请检查存储空间后重试。",
+                                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                                ) from persist_exc
                         return latest_access
                     return None
-                prev_acc = acct.get("accessToken")
-                prev_ref = acct.get("refreshToken")
-                prev_exc = self._state.get("exceptionType")
+                # Retain provider-rotated tokens in memory even if disk write fails;
+                # reverting would lose a single-use refresh token already consumed on the cloud.
                 acct["accessToken"] = new_access
                 acct["refreshToken"] = new_refresh
+                acct["tokenPersistPending"] = True
                 self._state["exceptionType"] = None
                 try:
                     self._persist_locked()
-                except Exception:
-                    acct["accessToken"] = prev_acc
-                    acct["refreshToken"] = prev_ref
-                    self._state["exceptionType"] = prev_exc
-                    raise
+                except (OSError, SecurityBoundaryError) as persist_exc:
+                    acct["tokenPersistPending"] = True
+                    raise SecurityBoundaryError(
+                        "TOKEN_PERSIST_FAILED",
+                        "云端令牌已刷新，但本地持久化保存失败，请检查存储空间后重试检查连接以完成落盘。",
+                        int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    ) from persist_exc
                 return new_access
 
     def check_connection_health(self) -> dict[str, Any]:
@@ -4397,8 +4433,15 @@ class CloudSyncBackend:
                     self._state["exceptionType"] = None
                     try:
                         self._persist_locked()
-                    except Exception:
+                    except Exception as persist_exc:
                         self._state["exceptionType"] = prev_exc
+                        cur_acct_health = self._state["accounts"].get(active_id)
+                        if isinstance(cur_acct_health, dict) and cur_acct_health.get("tokenPersistPending"):
+                            raise SecurityBoundaryError(
+                                "TOKEN_PERSIST_FAILED",
+                                "云端令牌已刷新，但本地持久化保存失败，请检查存储空间后重试。",
+                                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                            ) from persist_exc
                         raise
                 return self.get_status()
         except CloudProviderError as exc:
@@ -4665,7 +4708,8 @@ class CloudSyncBackend:
             if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid"):
                 return []
             acct = self._state["accounts"][active_id]
-            if self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready()):
+            dirty_reclaim = self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready())
+            if dirty_reclaim or acct.get("tokenPersistPending"):
                 try:
                     self._persist_locked()
                 except (OSError, SecurityBoundaryError):
@@ -5422,7 +5466,7 @@ class CloudSyncBackend:
                         self._state["exceptionType"] = mapped_exc
                 elif (
                     isinstance(exc, SecurityBoundaryError)
-                    and exc.code == "DATA_POOL_NOT_READY"
+                    and exc.code in ("DATA_POOL_NOT_READY", "TOKEN_PERSIST_FAILED")
                     and str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS
                 ):
                     cur_task["retryOnSchedule"] = True

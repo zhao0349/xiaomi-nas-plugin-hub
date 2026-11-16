@@ -6774,6 +6774,176 @@ class CloudSyncBackendTest(unittest.TestCase):
                 release_io.set()
                 b_live.close()
 
+    def test_rotating_token_refresh_survives_persist_failure_without_reconsuming_old_refresh_token(self) -> None:
+        from unittest import mock
+        import hub.services.cloudsync_service as cloudsync_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            state_dir = root / "cs-token-persist-fail"
+            now_clock = [1_840_000_000.0]
+
+            fail_writes = [False]
+            real_write_bounded = cloudsync_mod._write_bounded_private_json
+
+            def flaky_write_bounded(*args: Any, **kwargs: Any) -> Any:
+                if fail_writes[0]:
+                    raise OSError("disk full")
+                return real_write_bounded(*args, **kwargs)
+
+            # Provider enforces single-use rotating refresh tokens!
+            valid_access = {"acc-1"}
+            valid_refresh = {"ref-1": ("acc-2", "ref-2"), "ref-2": ("acc-3", "ref-3")}
+            consumed_refresh: set[str] = set()
+            probe_calls: list[str] = []
+            refresh_calls: list[str] = []
+            sync_tokens: list[str] = []
+            sync_entered = threading.Event()
+
+            class RotatingTokenGateway(StubCloudGateway):
+                def probe_account_health(self, provider_id: str, app_id: str, access_token: str) -> None:
+                    probe_calls.append(access_token)
+                    if access_token not in valid_access:
+                        raise CloudProviderError("auth_expired", "access token expired")
+
+                def refresh_access_token(
+                    self, provider_id: str, app_id: str, refresh_token: str
+                ) -> dict[str, Any]:
+                    refresh_calls.append(refresh_token)
+                    if refresh_token in consumed_refresh or refresh_token not in valid_refresh:
+                        raise CloudProviderError("auth_expired", "single-use refresh token already consumed")
+                    consumed_refresh.add(refresh_token)
+                    new_acc, new_ref = valid_refresh[refresh_token]
+                    valid_access.discard("acc-1")
+                    valid_access.discard("acc-2")
+                    valid_access.add(new_acc)
+                    return {"accessToken": new_acc, "refreshToken": new_ref, "expiresInSec": 7200}
+
+                def execute_resumable_sync(self, *_args: Any, **kwargs: Any) -> dict[str, Any]:
+                    tok = kwargs["access_token"]
+                    sync_tokens.append(tok)
+                    if tok not in valid_access:
+                        fail_writes[0] = True
+                        sync_entered.set()
+                        raise CloudProviderError("auth_expired", "access token expired")
+                    kwargs["progress_callback"](100, 1024, True)
+                    return {"aborted": False, "completedBytes": 1024, "remoteConfirmed": True}
+
+            gw = RotatingTokenGateway()
+            with mock.patch("hub.services.cloudsync_service._write_bounded_private_json", side_effect=flaky_write_bounded):
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=state_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    wall_clock=lambda: now_clock[0],
+                    start_workers=True,
+                    scheduler_poll_sec=60.0,
+                )
+                try:
+                    backend.verify_and_save_app_id("115-open-884210")
+                    gw.next_poll_result = {
+                        "status": "authorized",
+                        "accountId": "115-rotate-acct",
+                        "accountName": "轮换令牌防丢账号",
+                        "accessToken": "acc-1",
+                        "refreshToken": "ref-1",
+                    }
+                    backend.poll_qr_session()
+
+                    # Expire `acc-1` on provider, then fail local disk write right after rotating `ref-1 -> (acc-2, ref-2)`
+                    valid_access.discard("acc-1")
+                    fail_writes[0] = True
+                    with self.assertRaises(SecurityBoundaryError) as ctx_fail:
+                        backend.check_connection_health()
+                    self.assertEqual(ctx_fail.exception.code, "TOKEN_PERSIST_FAILED")
+                    self.assertEqual(ctx_fail.exception.status, 503)
+
+                    st_pending = backend.get_status()
+                    self.assertTrue(st_pending["tokenPersistPending"])
+                    self.assertEqual(st_pending["phase"], "connected")
+                    self.assertIsNone(st_pending["exceptionType"])
+                    self.assertEqual(refresh_calls, ["ref-1"])
+
+                    # Disk recovers -> re-running health check MUST use `acc-2` (NOT re-consume `ref-1`),
+                    # persist `(acc-2, ref-2)` to disk, and clear `tokenPersistPending`!
+                    fail_writes[0] = False
+                    st_ok = backend.check_connection_health()
+                    self.assertFalse(st_ok["tokenPersistPending"])
+                    self.assertEqual(st_ok["phase"], "connected")
+                    self.assertIsNone(st_ok["exceptionType"])
+                    self.assertEqual(probe_calls[-1], "acc-2")
+                    self.assertEqual(refresh_calls, ["ref-1"])
+
+                    disk_state = json.loads((state_dir / "cloudsync-state.json").read_text(encoding="utf-8"))
+                    disk_acct = disk_state["accounts"]["115-rotate-acct"]
+                    self.assertEqual(disk_acct["accessToken"], "acc-2")
+                    self.assertEqual(disk_acct["refreshToken"], "ref-2")
+                    self.assertNotIn("tokenPersistPending", disk_acct)
+
+                    # Also test periodic transfer job hitting `auth_expired` -> rotating `ref-2 -> (acc-3, ref-3)`
+                    # when disk write fails, then recovering cleanly on next `tick_scheduler()`!
+                    t_sched = backend.create_task(
+                        name="轮换令牌周期任务",
+                        direction="download",
+                        nas_path="/nas/pool0/u10001/data/SyncDocs",
+                        cloud_path="/Docs/Rotate",
+                        schedule="1h",
+                    )
+                    valid_access.discard("acc-2")
+                    backend.mutate_task(task_id=t_sched["id"], action="run_now")
+                    self.assertTrue(sync_entered.wait(timeout=3.0))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        cur_st = backend.get_status()
+                        if cur_st["tasks"][0]["status"] == "paused" and cur_st["tokenPersistPending"]:
+                            break
+                        time.sleep(0.02)
+                    st_mid = backend.get_status()
+                    self.assertTrue(st_mid["tokenPersistPending"])
+                    self.assertIsNone(st_mid["exceptionType"])
+                    self.assertEqual(st_mid["tasks"][0]["status"], "paused")
+                    self.assertEqual(refresh_calls, ["ref-1", "ref-2"])
+
+                    # Disk recovers -> next periodic `tick_scheduler()` flushes `acc-3/ref-3` and completes the task!
+                    fail_writes[0] = False
+                    now_clock[0] += 3605.0
+                    self.assertEqual(backend.tick_scheduler(), [t_sched["id"]])
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        cur_st = backend.get_status()
+                        if cur_st["tasks"][0]["serverConfirmedCompleted"] and not cur_st["tokenPersistPending"]:
+                            break
+                        time.sleep(0.02)
+                    st_done = backend.get_status()
+                    self.assertTrue(st_done["tasks"][0]["serverConfirmedCompleted"])
+                    self.assertFalse(st_done["tokenPersistPending"])
+                    self.assertEqual(sync_tokens[-1], "acc-3")
+                    self.assertEqual(refresh_calls, ["ref-1", "ref-2"])
+                finally:
+                    backend.close()
+
+            # Restart backend from disk and confirm `acc-3`/`ref-3` survived on disk
+            backend2 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                start_workers=False,
+            )
+            try:
+                st_restarted = backend2.check_connection_health()
+                self.assertEqual(st_restarted["phase"], "connected")
+                self.assertFalse(st_restarted["tokenPersistPending"])
+                self.assertEqual(probe_calls[-1], "acc-3")
+            finally:
+                backend2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
