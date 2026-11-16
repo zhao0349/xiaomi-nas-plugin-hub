@@ -125,25 +125,27 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     const raw = state.appIdInput.trim();
     setState((prev) => startVerifyAppId(prev, raw));
 
-    if (!raw || raw.toLowerCase().includes('invalid') || raw.length < 4) {
+    if (!raw) {
       setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'));
       return;
     }
-    if (
-      executionMode === 'live' ||
-      raw.toLowerCase().includes('neterr') ||
-      raw.toLowerCase().includes('timeout')
-    ) {
+    if (executionMode === 'live') {
       setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
-      if (executionMode === 'live') {
-        setNotice(
-          formatWorkbenchMutationFeedback(
-            'live',
-            `${providerMeta.providerName} App ID 服务端预校验`,
-            '',
-          ).message,
-        );
-      }
+      setNotice(
+        formatWorkbenchMutationFeedback(
+          'live',
+          `${providerMeta.providerName} App ID 服务端预校验`,
+          '',
+        ).message,
+      );
+      return;
+    }
+    if (raw.toLowerCase().includes('invalid') || raw.length < 4) {
+      setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'));
+      return;
+    }
+    if (raw.toLowerCase().includes('neterr') || raw.toLowerCase().includes('timeout')) {
+      setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
       return;
     }
 
@@ -172,6 +174,16 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     if (action === 'rescan_qr') {
+      if (executionMode === 'live') {
+        setNotice(
+          formatWorkbenchMutationFeedback(
+            'live',
+            `重新获取${providerMeta.providerName}扫码授权码`,
+            '',
+          ).message,
+        );
+        return;
+      }
       setState((prev) => ({
         ...prev,
         phase: 'qr_connecting',
@@ -511,13 +523,23 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary hg-btn-sm"
-                    onClick={() =>
+                    onClick={() => {
+                      if (executionMode === 'live') {
+                        setNotice(
+                          formatWorkbenchMutationFeedback(
+                            'live',
+                            `刷新${providerMeta.providerName}扫码授权码`,
+                            '',
+                          ).message,
+                        );
+                        return;
+                      }
                       setState((prev) => ({
                         ...prev,
                         qrExpired: false,
                         qrCodeToken: `${providerId}-qr-${Date.now()}`,
-                      }))
-                    }
+                      }));
+                    }}
                     data-testid="cloudsync-qr-refresh-btn"
                   >
                     二维码已过期 · 重新获取

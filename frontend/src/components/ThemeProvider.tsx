@@ -5,6 +5,11 @@ export type ThemeMode = 'auto' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
 
 const THEME_STORAGE_KEY = 'xiaomi_nas_ui_theme';
+const THEME_SYNC_EVENT = 'hg-theme-change';
+
+function isThemeMode(val: unknown): val is ThemeMode {
+  return val === 'auto' || val === 'light' || val === 'dark';
+}
 
 interface ThemeContextValue {
   mode: ThemeMode;
@@ -122,6 +127,29 @@ export const ThemeProvider: React.FC<{
     return undefined;
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const handleThemeSync = (event: Event) => {
+      const detailMode = (event as CustomEvent<{ mode?: unknown }>).detail?.mode;
+      if (isThemeMode(detailMode)) {
+        setModeState(detailMode);
+      }
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY && isThemeMode(event.newValue)) {
+        setModeState(event.newValue);
+      }
+    };
+    window.addEventListener(THEME_SYNC_EVENT, handleThemeSync);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(THEME_SYNC_EVENT, handleThemeSync);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
+
   const setMode = (next: ThemeMode) => {
     setModeState(next);
     try {
@@ -131,6 +159,13 @@ export const ThemeProvider: React.FC<{
     }
     const nextResolved = next === 'auto' ? resolveSystemTheme() : next;
     syncDomTheme(next, nextResolved, themeTarget);
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function' &&
+      typeof CustomEvent === 'function'
+    ) {
+      window.dispatchEvent(new CustomEvent(THEME_SYNC_EVENT, { detail: { mode: next } }));
+    }
   };
 
   return (

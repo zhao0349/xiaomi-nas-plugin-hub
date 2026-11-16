@@ -1337,4 +1337,77 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
       (globalThis as { window?: unknown }).window = prevWindow;
     }
   });
+
+  it('clears reconciling state to idle on newer live snapshot without downgrading to unconfirmed if older reconcile fails', async () => {
+    const liveQueue: Array<{ resolve: (val: Response) => void; reject: (err: unknown) => void }> = [];
+    const transitions: string[] = [];
+    let latestLivePolicy = false;
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-reconcile-race',
+      csrfToken: 'csrf-reconcile-race',
+      policyTimeoutMs: 5000,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/ups/policy') && init?.method === 'POST') {
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ ok: false, error: 'upstream error' }),
+          } as Response;
+        }
+        if (url.endsWith('/api/live')) {
+          return new Promise<Response>((resolve, reject) => {
+            liveQueue.push({ resolve, reject });
+          });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }) as typeof fetch,
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      onLiveUpdate: (u) => {
+        const next = u(null);
+        latestLivePolicy = Boolean(next?.ups?.policyEnabled);
+      },
+      onDetailsUpdate: () => {},
+      onToast: () => {},
+      onPolicySyncStateChange: (s) => transitions.push(s),
+    });
+
+    const togglePromise = ctrl.toggleUpsPolicy(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ctrl.getState().policySyncState, 'reconciling');
+    assert.equal(liveQueue.length, 1);
+
+    // Concurrent manual refresh fires GET #2 while reconcile GET #1 is still pending
+    const manualRefreshPromise = ctrl.fetchLive({ force: true });
+    assert.equal(liveQueue.length, 2);
+
+    // Newer GET #2 succeeds first -> clears 'reconciling' to 'idle'
+    liveQueue[1].resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        ups: {
+          available: true,
+          state: 'ADAPTER',
+          health: 'HEALTH',
+          policyEnabled: true,
+          shutdownAfterSec: 300,
+        },
+      }),
+    } as Response);
+    assert.equal(await manualRefreshPromise, true);
+    assert.equal(ctrl.getState().policySyncState, 'idle');
+    assert.equal(latestLivePolicy, true);
+
+    // Older reconcile GET #1 fails -> MUST NOT revert 'idle' back to 'unconfirmed'
+    liveQueue[0].reject(new Error('older reconcile failed'));
+    await togglePromise;
+    assert.equal(ctrl.getState().policySyncState, 'idle');
+    assert.deepEqual(transitions, ['submitting', 'reconciling', 'idle']);
+    ctrl.stop();
+  });
 });

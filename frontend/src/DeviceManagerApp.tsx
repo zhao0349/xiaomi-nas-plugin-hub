@@ -345,6 +345,9 @@ export function createDeviceManagerRuntimeController(
   let activePolicyControl: InFlightRequestControl | null = null;
 
   const setPolicySync = (next: UpsPolicySyncState) => {
+    if (policySyncState === next) {
+      return;
+    }
     policySyncState = next;
     if (active) {
       env.onPolicySyncStateChange?.(next);
@@ -469,7 +472,10 @@ export function createDeviceManagerRuntimeController(
         return false;
       }
       onSuccess(result.body);
-      if (channel === 'live' && policySyncState === 'unconfirmed') {
+      if (
+        channel === 'live' &&
+        (policySyncState === 'unconfirmed' || policySyncState === 'reconciling')
+      ) {
         setPolicySync('idle');
       }
       return true;
@@ -629,7 +635,7 @@ export function createDeviceManagerRuntimeController(
         env.onToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
         // Keep mutating=true while awaiting reconciliation GET so no conflicting POST can race
         const reconciled = await fetchLive({ force: true });
-        if (active && !policyControl.expectedAbort) {
+        if (active && !policyControl.expectedAbort && policySyncState === 'reconciling') {
           setPolicySync(reconciled ? 'idle' : 'unconfirmed');
         }
       }

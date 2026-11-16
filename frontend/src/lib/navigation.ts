@@ -36,8 +36,47 @@ export function resolveHubBasePrefix(
  * Never allows a Windows drive prefix or parent-directory escape into API/asset URLs.
  */
 export function buildHubResourceUrl(prefix: string, relativePath: string): string {
-  const cleanRel = relativePath.replace(/^\/+/, '');
-  const cleanPrefix = prefix.replace(/\/+$/, '');
+  const cleanPrefix = (prefix ?? '')
+    .trim()
+    .replace(/^\/[A-Za-z]:(?=\/|$)/, '')
+    .replace(/\/+$/, '');
+  if (
+    cleanPrefix &&
+    (cleanPrefix.includes('\\') ||
+      /^\/\//.test(cleanPrefix) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(cleanPrefix) ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(cleanPrefix))
+  ) {
+    throw new Error('Invalid Hub base prefix');
+  }
+
+  const rawRel = (relativePath ?? '').trim();
+  if (rawRel) {
+    if (
+      /^\/\//.test(rawRel) ||
+      /^\/?[A-Za-z]:(?:[\\/]|$)/.test(rawRel) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawRel) ||
+      rawRel.includes('\\')
+    ) {
+      throw new Error('Invalid Hub resource path');
+    }
+    const pathOnly = rawRel.split(/[?#]/)[0];
+    let decodedPath = pathOnly;
+    try {
+      decodedPath = decodeURIComponent(pathOnly);
+    } catch {
+      throw new Error('Invalid Hub resource path');
+    }
+    if (
+      decodedPath.includes('\\') ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+    ) {
+      throw new Error('Invalid Hub resource path');
+    }
+  }
+
+  const cleanRel = rawRel.replace(/^\/+/, '');
   if (!cleanPrefix) {
     return cleanRel ? `./${cleanRel}` : './';
   }

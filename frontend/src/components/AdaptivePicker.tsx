@@ -9,7 +9,11 @@ import {
   updateMobilePickerDraft,
 } from '../lib/m5cWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { useModalKeyboardFocus } from './useModalKeyboardFocus';
+import {
+  isTransientModalLayerTop,
+  registerTransientModalLayer,
+  useModalKeyboardFocus,
+} from './useModalKeyboardFocus';
 
 export interface AdaptivePickerProps<T extends string = string> {
   id?: string;
@@ -101,6 +105,8 @@ export function AdaptivePicker<T extends string = string>({
     if (!desktopOpen || isMobile) {
       return;
     }
+    const popoverLayerId = `picker-popover-${triggerId}`;
+    const unregisterPopoverLayer = registerTransientModalLayer(popoverLayerId);
     const rootNode = (containerRef.current?.getRootNode?.() ??
       (typeof document !== 'undefined' ? document : null)) as Document | ShadowRoot | null;
     const handlePointerDown = (event: Event) => {
@@ -115,7 +121,7 @@ export function AdaptivePicker<T extends string = string>({
       }
     };
     const handleCaptureKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && isTransientModalLayerTop(popoverLayerId)) {
         event.preventDefault();
         event.stopPropagation();
         setDesktopOpen(false);
@@ -127,12 +133,13 @@ export function AdaptivePicker<T extends string = string>({
       window.addEventListener('keydown', handleCaptureKeyDown, true);
     }
     return () => {
+      unregisterPopoverLayer();
       rootNode?.removeEventListener('mousedown', handlePointerDown);
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', handleCaptureKeyDown, true);
       }
     };
-  }, [desktopOpen, isMobile]);
+  }, [desktopOpen, isMobile, triggerId]);
 
   const selectedOption = useMemo(
     () => options.find((item) => item.value === value) ?? options[0],

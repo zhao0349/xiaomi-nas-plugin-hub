@@ -148,7 +148,15 @@ textarea {
 .hg-app-shell {
   min-height: 100vh;
   font-size: 14px;
+  font-family: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(circle at 12% 0%, var(--bg-ambient-1), transparent 42%),
+    radial-gradient(circle at 88% 8%, var(--bg-ambient-2), transparent 38%);
+  background-attachment: fixed;
   color: var(--text-primary);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 
 .hg-topbar {
@@ -2751,6 +2759,15 @@ html {
   display: block;
   width: 100%;
   min-height: 100vh;
+  font-size: 16px;
+  font-family: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-canvas, #F2F5F9);
+  background-image:
+    radial-gradient(circle at 12% 0%, var(--bg-ambient-1, rgba(22, 100, 255, 0.06)), transparent 42%),
+    radial-gradient(circle at 88% 8%, var(--bg-ambient-2, rgba(14, 165, 233, 0.05)), transparent 38%);
+  color: var(--text-primary, #0F172A);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 
 .managed-plugin-host {
@@ -2758,9 +2775,15 @@ html {
   flex-direction: column;
   width: 100%;
   min-height: 100vh;
-  background: var(--bg-canvas, #F2F5F9);
+  font-size: 16px;
+  font-family: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-canvas, #F2F5F9);
+  background-image:
+    radial-gradient(circle at 12% 0%, var(--bg-ambient-1, rgba(22, 100, 255, 0.06)), transparent 42%),
+    radial-gradient(circle at 88% 8%, var(--bg-ambient-2, rgba(14, 165, 233, 0.05)), transparent 38%);
   color: var(--text-primary, #0F172A);
-  font-family: system-ui, -apple-system, sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 
 .managed-plugin-bar {
@@ -2795,7 +2818,7 @@ html {
   width: 100%;
   min-height: calc(100vh - 52px);
   border: 0;
-  background: #FFFFFF;
+  background: var(--bg-canvas, #FFFFFF);
 }
 
 .dm-chart-summary {

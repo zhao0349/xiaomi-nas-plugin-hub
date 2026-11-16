@@ -84,6 +84,10 @@ const HubStoreScreen: React.FC = () => {
   const [sessionToken, setSessionToken] = useState<string>(() =>
     readInitialToken('session-token', 'session', hubPrefix),
   );
+  const sessionTokenRef = useRef<string>(sessionToken);
+  sessionTokenRef.current = sessionToken;
+  const catalogSeqRef = useRef<number>(0);
+  const catalogAbortRef = useRef<AbortController | null>(null);
   const [catalog, setCatalog] = useState<CatalogPayload>({
     categories: [],
     packages: [],
@@ -114,6 +118,19 @@ const HubStoreScreen: React.FC = () => {
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
     [hubPrefix],
+  );
+  const safeHubIconUrl = useCallback(
+    (iconRelPath: string) => {
+      if (!iconRelPath) {
+        return '';
+      }
+      try {
+        return hubUrl(`catalog/${iconRelPath}`);
+      } catch {
+        return '';
+      }
+    },
+    [hubUrl],
   );
 
   const capabilities = useMemo(() => detectRuntimeCapabilities(), []);
@@ -199,6 +216,11 @@ const HubStoreScreen: React.FC = () => {
 
   const fetchCatalog = useCallback(
     async (isBackgroundRefresh = false, overrideSessionToken?: string) => {
+      const reqSeq = ++catalogSeqRef.current;
+      catalogAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      catalogAbortRef.current = controller;
+
       if (isBackgroundRefresh) {
         setRefreshing(true);
       } else {
@@ -209,7 +231,7 @@ const HubStoreScreen: React.FC = () => {
       try {
         const headers: Record<string, string> = {};
         const activeSession =
-          overrideSessionToken !== undefined ? overrideSessionToken : sessionToken;
+          overrideSessionToken !== undefined ? overrideSessionToken : sessionTokenRef.current;
         if (activeSession) {
           headers['X-Hub-Session'] = activeSession;
         }
@@ -218,6 +240,7 @@ const HubStoreScreen: React.FC = () => {
           credentials: 'same-origin',
           cache: 'no-store',
           headers,
+          signal: controller?.signal,
         });
 
         const body = (await resp.json().catch(() => null)) as {
@@ -226,6 +249,10 @@ const HubStoreScreen: React.FC = () => {
           catalog?: CatalogPayload;
           error?: string;
         } | null;
+
+        if (reqSeq !== catalogSeqRef.current) {
+          return;
+        }
 
         if (resp.status === 401) {
           if (typeof document !== 'undefined') {
@@ -240,6 +267,7 @@ const HubStoreScreen: React.FC = () => {
               // Ignore storage errors
             }
           }
+          sessionTokenRef.current = '';
           setSessionToken('');
           setCsrfToken('');
           setRequiresLanLogin(true);
@@ -255,21 +283,34 @@ const HubStoreScreen: React.FC = () => {
         setCatalog(body.catalog);
         setIsPreview(Boolean(body.preview));
       } catch (err) {
+        if (controller?.signal.aborted || reqSeq !== catalogSeqRef.current) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
         setErrorMessage(msg);
         if (isBackgroundRefresh) {
           showToast(msg);
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (catalogAbortRef.current === controller) {
+          catalogAbortRef.current = null;
+        }
+        if (reqSeq === catalogSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [hubPrefix, hubUrl, sessionToken, showToast],
+    [hubPrefix, hubUrl, showToast],
   );
 
   useEffect(() => {
     void fetchCatalog(false);
+    return () => {
+      catalogSeqRef.current += 1;
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
+    };
   }, [fetchCatalog]);
 
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -316,6 +357,7 @@ const HubStoreScreen: React.FC = () => {
       } catch {
         // Ignore storage errors
       }
+      sessionTokenRef.current = body.sessionToken;
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
@@ -661,7 +703,7 @@ const HubStoreScreen: React.FC = () => {
                     <PluginCard
                       key={pkg.id}
                       pkg={pkg}
-                      iconUrl={hubUrl(`catalog/${pkg.icon}`)}
+                      iconUrl={safeHubIconUrl(pkg.icon)}
                       busyAction={busyByPluginId[pkg.id] ?? null}
                       onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
                       onRequestUninstall={handleRequestUninstall}

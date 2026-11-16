@@ -36,6 +36,12 @@ export function ModalStackHost<TPayload = unknown>({
   >(null);
   const topDialogRef = useRef<HTMLDivElement | null>(null);
   const prevStackLengthRef = useRef<number>(stack.length);
+  const busyRef = useRef<boolean>(busy);
+  busyRef.current = busy;
+  const onPopTopRef = useRef(onPopTop);
+  onPopTopRef.current = onPopTop;
+  const topModalId = stack.length > 0 ? stack[stack.length - 1].id : null;
+  const hasOpenModal = stack.length > 0;
 
   // Capture owning Document or ShadowRoot while mounted so focus restoration still finds trigger inside ShadowRoot after stack empties
   useEffect(() => {
@@ -77,31 +83,48 @@ export function ModalStackHost<TPayload = unknown>({
     };
   }, [stack.length]);
 
-  // Focus first focusable element inside the newly opened top modal and trap Escape/Tab
+  // Focus first focusable element inside the newly opened top modal (decoupled from busy toggles)
   useEffect(() => {
-    if (stack.length === 0) {
+    if (!topModalId) {
       return;
     }
     const dialogNode = topDialogRef.current;
-    if (dialogNode) {
-      const focusables = Array.from(
-        dialogNode.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      );
-      if (focusables.length > 0) {
-        // Focus the primary cancel or close button initially for safe keyboard operation
-        const preferred =
-          dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
-          focusables[0];
-        preferred.focus();
-      }
+    if (!dialogNode) {
+      return;
+    }
+    const currentRoot = dialogNode.getRootNode?.() as
+      | (Document | ShadowRoot)
+      | undefined;
+    const activeEl =
+      ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+        (typeof document !== 'undefined' ? document.activeElement : null)) as Node | null;
+    if (activeEl && dialogNode.contains(activeEl)) {
+      return;
+    }
+    const focusables = Array.from(
+      dialogNode.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+    );
+    if (focusables.length > 0) {
+      // Focus the primary cancel or close button initially for safe keyboard operation
+      const preferred =
+        dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
+        focusables[0];
+      preferred.focus();
+    }
+  }, [topModalId]);
+
+  // Trap Escape and Tab while at least one modal is open
+  useEffect(() => {
+    if (!hasOpenModal) {
+      return;
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        if (!busy) {
-          onPopTop();
+        if (!busyRef.current) {
+          onPopTopRef.current();
         }
         return;
       }
@@ -135,7 +158,7 @@ export function ModalStackHost<TPayload = unknown>({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [stack, busy, onPopTop]);
+  }, [hasOpenModal]);
 
   if (stack.length === 0) {
     return null;

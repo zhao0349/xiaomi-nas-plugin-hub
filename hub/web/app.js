@@ -52,12 +52,134 @@ function loadExternalScript(src, isModule, errorLabel) {
   });
 }
 
-function mountStandalonePluginFrame(root, container, market, pkg) {
-  const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location.href;
+function isSafeRelativePluginAsset(rawSrc) {
+  const cleaned = String(rawSrc || '').trim().replace(/^\.\//, '').replace(/^\//, '');
+  if (
+    !cleaned ||
+    /[\x00-\x1f\x7f\\]/.test(cleaned) ||
+    /^\/\//.test(cleaned) ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:/.test(cleaned)
+  ) {
+    return null;
+  }
+  const pathOnly = cleaned.split(/[?#]/)[0];
+  let decodedPath = pathOnly;
+  try {
+    decodedPath = decodeURIComponent(pathOnly);
+  } catch {
+    return null;
+  }
+  if (
+    decodedPath.includes('\\') ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+function resolveSafePluginUrl(rawUrl) {
+  const stripped = String(rawUrl || '')
+    .trim()
+    .replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+  if (!stripped || /[\x00-\x1f\x7f\\]/.test(stripped) || /^\/\//.test(stripped)) {
+    return null;
+  }
+  const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location?.href || '';
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(stripped)) {
+    if (!assetBase || typeof URL !== 'function') {
+      return null;
+    }
+    try {
+      const baseParsed = new URL(assetBase);
+      const targetParsed = new URL(stripped);
+      if (targetParsed.origin !== baseParsed.origin) {
+        return null;
+      }
+      const pathOnly = targetParsed.pathname;
+      const decodedPath = decodeURIComponent(pathOnly);
+      if (
+        !pathOnly.startsWith('/plugin/') ||
+        decodedPath.includes('\\') ||
+        /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
+        /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+      ) {
+        return null;
+      }
+      return `${pathOnly}${targetParsed.search}${targetParsed.hash}`;
+    } catch {
+      return null;
+    }
+  }
+  if (!stripped.startsWith('/plugin/')) {
+    return null;
+  }
+  const pathOnly = stripped.split(/[?#]/)[0];
+  let decodedPath = pathOnly;
+  try {
+    decodedPath = decodeURIComponent(pathOnly);
+  } catch {
+    return null;
+  }
+  if (
+    decodedPath.includes('\\') ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+  ) {
+    return null;
+  }
+  return stripped;
+}
+
+function syncManagedContainerTheme(container) {
+  if (!container || typeof container.setAttribute !== 'function') {
+    return () => {};
+  }
+  const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+  const applyTheme = () => {
+    if (!docEl || typeof docEl.getAttribute !== 'function') {
+      return;
+    }
+    const theme = docEl.getAttribute('data-theme');
+    const mode = docEl.getAttribute('data-theme-mode');
+    if (theme) {
+      container.setAttribute('data-theme', theme);
+    } else if (typeof container.removeAttribute === 'function') {
+      container.removeAttribute('data-theme');
+    }
+    if (mode) {
+      container.setAttribute('data-theme-mode', mode);
+    } else if (typeof container.removeAttribute === 'function') {
+      container.removeAttribute('data-theme-mode');
+    }
+  };
+  applyTheme();
+  let observer = null;
+  if (docEl && typeof MutationObserver === 'function') {
+    observer = new MutationObserver(applyTheme);
+    observer.observe(docEl, { attributes: true, attributeFilter: ['data-theme', 'data-theme-mode'] });
+  }
+  return () => {
+    observer?.disconnect();
+    if (typeof container.removeAttribute === 'function') {
+      container.removeAttribute('data-theme');
+      container.removeAttribute('data-theme-mode');
+    }
+  };
+}
+
+function mountStandalonePluginFrame(root, container, market, pkg, validatedEntryUrl) {
+  const safeEntryUrl = resolveSafePluginUrl(validatedEntryUrl || (pkg && pkg.entryUrl));
+  if (!safeEntryUrl) {
+    throw new Error('插件入口地址不合法');
+  }
+  const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location?.href || '';
   const styles = document.createElement('link');
   styles.rel = 'stylesheet';
   styles.setAttribute('ignore', 'true');
-  styles.href = new URL(hubUrl('/styles.css'), assetBase).href;
+  styles.href =
+    assetBase && typeof URL === 'function' ? new URL(hubUrl('/styles.css'), assetBase).href : hubUrl('/styles.css');
 
   const wrapper = document.createElement('div');
   wrapper.className = 'managed-plugin-host';
@@ -81,17 +203,18 @@ function mountStandalonePluginFrame(root, container, market, pkg) {
   frame.className = 'managed-plugin-frame';
   frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
   frame.setAttribute('title', titleEl.textContent);
-  frame.src = pkg.entryUrl;
+  frame.src = safeEntryUrl;
 
   wrapper.append(bar, frame);
   root.appendChild(styles);
   root.appendChild(wrapper);
+  const cleanupThemeSync = syncManagedContainerTheme(container);
 
   let stopped = false;
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    openPluginSeq++;
+    cleanupThemeSync();
     frame.src = 'about:blank';
     root.replaceChildren();
     container.hidden = true;
@@ -100,6 +223,7 @@ function mountStandalonePluginFrame(root, container, market, pkg) {
   };
   returnBtn.addEventListener('click', event => {
     if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    openPluginSeq++;
     stop();
   });
   return stop;
@@ -107,8 +231,13 @@ function mountStandalonePluginFrame(root, container, market, pkg) {
 
 async function openManagedPlugin(pkg) {
   if (!pkg || !pkg.entryUrl) return;
+  const safeEntryUrl = resolveSafePluginUrl(pkg.entryUrl);
+  if (!safeEntryUrl) {
+    showToast('插件入口地址不合法');
+    return;
+  }
   const seq = ++openPluginSeq;
-  const pluginUrl = pkg.entryUrl.split('#')[0].replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+  const pluginUrl = safeEntryUrl.split('#')[0];
   try {
     const fetchOpts = { credentials: 'same-origin', cache: 'no-store' };
     if (hubPrefix && pluginUrl.startsWith(`${hubPrefix}/`)) {
@@ -121,11 +250,13 @@ async function openManagedPlugin(pkg) {
     if (seq !== openPluginSeq) return;
     if (!response.ok) throw new Error('无法打开插件');
     const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-    const basePathMeta = (page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '').replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+    const rawBasePathMeta = page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '';
+    const safeBasePath = resolveSafePluginUrl(rawBasePathMeta);
+    const basePathMeta = safeBasePath ? safeBasePath.split(/[?#]/)[0].replace(/\/+$/, '') : '';
     const session = page.querySelector('meta[name="session-token"]')?.content || '';
     const csrf = page.querySelector('meta[name="csrf-token"]')?.content || '';
     const shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '';
-    const hasInlineBase = Boolean(basePathMeta && basePathMeta !== '__COMMUNITY_BASE_PATH__' && shellSelector);
+    const hasInlineBase = Boolean(basePathMeta && shellSelector);
     const inlineShell = hasInlineBase ? page.querySelector(shellSelector) : null;
 
     const container = document.getElementById('managedPluginView');
@@ -136,7 +267,7 @@ async function openManagedPlugin(pkg) {
     root.replaceChildren();
 
     if (!inlineShell) {
-      const stopFrame = mountStandalonePluginFrame(root, container, market, pkg);
+      const stopFrame = mountStandalonePluginFrame(root, container, market, pkg, safeEntryUrl);
       market.hidden = true;
       container.hidden = false;
       closeManagedView = stopFrame;
@@ -144,31 +275,48 @@ async function openManagedPlugin(pkg) {
     }
 
     const pluginId = inferPluginId(pkg, basePathMeta, pluginUrl);
-    const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location.href;
+    const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location?.href || '';
     const versionKey = String(pkg.installedVersion || 'latest');
     const assetVersion = encodeURIComponent(versionKey);
     const cacheKey = `${pluginId || basePathMeta}@${versionKey}`;
 
-    if (typeof page.querySelectorAll === 'function' && loadedPluginScriptVersions.get(`mod:${cacheKey}`) !== versionKey) {
-      const moduleScripts = Array.from(page.querySelectorAll('script[type="module"][src]'));
+    const moduleScripts =
+      typeof page.querySelectorAll === 'function'
+        ? Array.from(page.querySelectorAll('script[type="module"][src]'))
+        : [];
+    const hadModuleScripts = moduleScripts.length > 0;
+    if (hadModuleScripts && loadedPluginScriptVersions.get(`mod:${cacheKey}`) !== versionKey) {
       for (const modEl of moduleScripts) {
-        const rawSrc = (modEl.getAttribute('src') || '').replace(/^\.\//, '').replace(/^\//, '');
-        if (rawSrc) {
-          const modUrl = new URL(`${basePathMeta}/${rawSrc}?v=${assetVersion}`, assetBase).href;
+        const safeRelAsset = isSafeRelativePluginAsset(modEl.getAttribute('src') || '');
+        if (safeRelAsset) {
+          const modPath = `${basePathMeta}/${safeRelAsset}?v=${assetVersion}`;
+          const modUrl = assetBase && typeof URL === 'function' ? new URL(modPath, assetBase).href : modPath;
           await loadExternalScript(modUrl, true, '无法加载插件前端模块');
           if (seq !== openPluginSeq) return;
         }
       }
-      loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
     }
 
     let uiAdapter = resolvePluginUiAdapter(pluginId);
-    if (!uiAdapter || loadedPluginScriptVersions.get(cacheKey) !== versionKey) {
-      const scriptUrl = new URL(`${basePathMeta}/app.js?v=${assetVersion}`, assetBase).href;
+    if (hadModuleScripts && uiAdapter) {
+      loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
+    }
+    const hasCachedModuleAdapter =
+      hadModuleScripts &&
+      loadedPluginScriptVersions.get(`mod:${cacheKey}`) === versionKey &&
+      Boolean(uiAdapter);
+    if (!hasCachedModuleAdapter && (!uiAdapter || loadedPluginScriptVersions.get(cacheKey) !== versionKey)) {
+      const scriptPath = `${basePathMeta}/app.js?v=${assetVersion}`;
+      const scriptUrl = assetBase && typeof URL === 'function' ? new URL(scriptPath, assetBase).href : scriptPath;
       await loadExternalScript(scriptUrl, false, '无法加载插件界面');
       if (seq !== openPluginSeq) return;
-      loadedPluginScriptVersions.set(cacheKey, versionKey);
       uiAdapter = resolvePluginUiAdapter(pluginId);
+      if (uiAdapter) {
+        loadedPluginScriptVersions.set(cacheKey, versionKey);
+        if (hadModuleScripts) {
+          loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
+        }
+      }
     }
     if (!uiAdapter) {
       throw new Error('插件界面入口未注册');
@@ -177,7 +325,8 @@ async function openManagedPlugin(pkg) {
     const styles = document.createElement('link');
     styles.rel = 'stylesheet';
     styles.setAttribute('ignore', 'true');
-    styles.href = new URL(`${basePathMeta}/styles.css?v=${assetVersion}`, assetBase).href;
+    const stylesPath = `${basePathMeta}/styles.css?v=${assetVersion}`;
+    styles.href = assetBase && typeof URL === 'function' ? new URL(stylesPath, assetBase).href : stylesPath;
     root.appendChild(styles);
     root.appendChild(document.importNode(inlineShell, true));
     const stop = uiAdapter.mount(root, {
@@ -220,21 +369,25 @@ function showToast(msg) {
       toastBanner.classList.add('visible');
     }
   }
-  if (globalThis.__hgToastTimer !== undefined) {
+  if (globalThis.__hgToastTimer !== undefined && typeof window.clearTimeout === 'function') {
     window.clearTimeout(globalThis.__hgToastTimer);
   }
-  window.clearTimeout(showToast.timer);
-  const timerId = window.setTimeout(() => {
-    if (toastBanner) {
-      if (toastBanner.classList) {
-        toastBanner.classList.remove('visible');
+  if (typeof window.clearTimeout === 'function') {
+    window.clearTimeout(showToast.timer);
+  }
+  if (typeof window.setTimeout === 'function') {
+    const timerId = window.setTimeout(() => {
+      if (toastBanner) {
+        if (toastBanner.classList) {
+          toastBanner.classList.remove('visible');
+        }
+        toastBanner.hidden = true;
       }
-      toastBanner.hidden = true;
-    }
-    globalThis.__hgToastTimer = undefined;
-  }, 10000);
-  showToast.timer = timerId;
-  globalThis.__hgToastTimer = timerId;
+      globalThis.__hgToastTimer = undefined;
+    }, 10000);
+    showToast.timer = timerId;
+    globalThis.__hgToastTimer = timerId;
+  }
 }
 
 function statusBadgeClass(status) {
@@ -297,7 +450,11 @@ function createPluginCard(pkg) {
 
   const icon = document.createElement('img');
   icon.className = 'plugin-icon';
-  icon.src = hubUrl(`catalog/${pkg.icon}`);
+  try {
+    icon.src = pkg.icon ? hubUrl(`catalog/${pkg.icon}`) : '';
+  } catch {
+    icon.src = '';
+  }
   icon.alt = pkg.name;
 
   const meta = document.createElement('div');

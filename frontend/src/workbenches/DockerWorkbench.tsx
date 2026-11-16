@@ -13,6 +13,7 @@ import {
   isProtectedDockerContainer,
   normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
+  resolveDockerctlOverviewRequestTarget,
   sortDockerImages,
   type DockerComposeStackItem,
   type DockerUnconfirmedComposeDeploymentItem,
@@ -232,35 +233,83 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   // Probe live backend /api/overview only in live mode under standalone /dockerctl route
   useEffect(() => {
-    if (
-      executionMode !== 'live' ||
-      typeof window === 'undefined' ||
-      !window.location.pathname.toLowerCase().includes('/dockerctl')
-    ) {
+    if (executionMode !== 'live' || typeof window === 'undefined') {
       return;
     }
+    const metaBasePath =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
+        : null;
+    const metaSessionToken =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="session-token"]')?.content
+        : null;
+    const target = resolveDockerctlOverviewRequestTarget(
+      window.location.pathname,
+      metaBasePath,
+      metaSessionToken,
+    );
+    if (!target) {
+      return;
+    }
+    let cancelled = false;
+    let timedOut = false;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
-    fetch('./api/overview', {
-      headers: { Accept: 'application/json' },
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 3500);
+    fetch(target.url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: target.headers,
       signal: controller.signal,
     })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        const normalized = normalizeDockerOverviewPayload(data);
-        if (normalized) {
-          setLiveSnapshotLoaded(true);
-          setContainers(normalized.containers);
-          setImages(normalized.images);
-          setComposeStacks(normalized.composeStacks);
-          setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
+      .then(async (res) => {
+        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || (data && data.ok === false)) {
+          const errText =
+            data && typeof data.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : `读取 Docker 实时状态失败 (${res.status})`;
+          throw new Error(errText);
         }
+        const normalized = normalizeDockerOverviewPayload(data);
+        if (!normalized) {
+          throw new Error('读取 Docker 实时状态返回格式异常');
+        }
+        return normalized;
       })
-      .catch(() => {
-        // In live mode, keep empty state and never fall back to seed data
+      .then((normalized) => {
+        if (cancelled) {
+          return;
+        }
+        setLiveSnapshotLoaded(true);
+        setContainers(normalized.containers);
+        setImages(normalized.images);
+        setComposeStacks(normalized.composeStacks);
+        setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
+        setStatusNotice(null);
+      })
+      .catch((err) => {
+        if (cancelled) {
+          return;
+        }
+        if (timedOut) {
+          setStatusNotice('读取 Docker 实时状态超时，当前保持空状态等待重试');
+          return;
+        }
+        if (controller.signal.aborted) {
+          return;
+        }
+        setStatusNotice(
+          err instanceof Error ? err.message : '读取 Docker 实时状态失败，当前保持空状态',
+        );
       })
       .finally(() => window.clearTimeout(timer));
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
       controller.abort();
     };

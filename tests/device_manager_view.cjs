@@ -719,11 +719,143 @@ async function verifyContainedOpening() {
   const dmAppSource = fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8');
   assert.equal(/\bstyle\s*=/.test(dmAppSource), false, 'adapters/devicemanager/ui/app.js must not emit inline style= attributes under style-src self CSP');
 
-  // Verify Windows /C: drive prefix stripping in hub/web/navigation.js and fallback adapters/devicemanager/ui/app.js
+  // Verify Windows /C: drive prefix stripping and path traversal rejection in hub/web/navigation.js and fallback adapters/devicemanager/ui/app.js
   const nav = require('../hub/web/navigation.js');
   assert.equal(nav.basePrefix('/C:/plugin/10001/pluginhub/index.html', '/C:/plugin/10001/pluginhub/'), '/plugin/10001/pluginhub');
   assert.equal(nav.basePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
   assert.equal(nav.resourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'), '/plugin/10001/pluginhub/api/catalog');
+  assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', '../secret'), /Invalid Hub resource path/);
+  assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'catalog/%2e%2e/secret'), /Invalid Hub resource path/);
+  assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'https://evil.example/x'), /Invalid Hub resource path/);
+
+  // Verify standalone iframe syncs data-theme on #managedPluginView, blocks unsafe entryUrls, and skips redundant app.js when module adapter registers
+  const themeDocEl = {
+    attrs: { 'data-theme': 'dark', 'data-theme-mode': 'dark' },
+    getAttribute(k) { return this.attrs[k] || null; },
+  };
+  const themedContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    attachShadow() { this.shadowRoot = shadow; return shadow; },
+  };
+  const themedHubCtx = vm.createContext({
+    URL,
+    document: {
+      documentElement: themeDocEl,
+      createElement: element,
+      querySelector(sel) {
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return { content: '/plugin/10001/pluginhub' };
+      },
+      getElementById(id) { return id === 'marketView' ? market : id === 'managedPluginView' ? themedContainer : element('div'); },
+    },
+    window: { location: Object.freeze({ pathname: '/plugin/10001/pluginhub/index.html' }), addEventListener() {} },
+    HubNavigation: nav,
+    DOMParser: class { parseFromString() { return { querySelector() { return null; } }; } },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  });
+  themedHubCtx.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
+  const toastMsgs = [];
+  vm.runInContext(hubAppSource, themedHubCtx);
+  themedHubCtx.showToast = m => toastMsgs.push(m);
+  shadow.children = [];
+  await themedHubCtx.openManagedPlugin({ id: 'bad', name: 'Bad', entryUrl: 'https://evil.example/plugin/10001/bad/' });
+  assert.equal(toastMsgs[0], '插件入口地址不合法');
+  await themedHubCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', entryUrl: '/C:/plugin/10001/pcbackup/index.html#/' });
+  assert.equal(themedContainer.attrs['data-theme'], 'dark');
+  assert.equal(themedContainer.attrs['data-theme-mode'], 'dark');
+  shadow.children[1].children[0].children[0].events.click({ preventDefault() {} });
+  assert.equal(themedContainer.attrs['data-theme'], undefined);
+
+  // Verify module-based inline plugin skips legacy app.js when module registers XiaomiNasPluginUI adapter
+  const loadedScriptUrls = [];
+  const modContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attachShadow() { return shadow; },
+  };
+  const modHubCtx = vm.createContext({
+    URL,
+    document: {
+      createElement: element,
+      importNode: node => node,
+      body: {
+        append(script) {
+          loadedScriptUrls.push(script.src);
+          modHubCtx.XiaomiNasPluginUI = {
+            mockinline: { mount() { return () => {}; } },
+          };
+          queueMicrotask(() => script.onload());
+        },
+      },
+      querySelector(sel) {
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return { content: '/plugin/10001/pluginhub' };
+      },
+      getElementById(id) { return id === 'marketView' ? market : id === 'managedPluginView' ? modContainer : element('div'); },
+    },
+    window: { location: Object.freeze({ pathname: '/plugin/10001/pluginhub/index.html' }), addEventListener() {} },
+    HubNavigation: nav,
+    DOMParser: class {
+      parseFromString(html) {
+        if (html === 'standalone') {
+          return { querySelector() { return null; } };
+        }
+        return {
+          querySelector(sel) {
+            if (sel === '.mock-shell') return element('div');
+            const name = (sel.match(/name="([^"]+)"/) || [])[1];
+            return {
+              content: {
+                'plugin-base-path': '/plugin/10001/pluginhub/apps/mockinline',
+                'plugin-shell-selector': '.mock-shell',
+                'session-token': 's',
+                'csrf-token': 'c',
+              }[name],
+            };
+          },
+          querySelectorAll() {
+            return [{ getAttribute() { return './assets/mockinline.js'; } }];
+          },
+        };
+      }
+    },
+    fetch: async url => ({ ok: true, text: async () => (String(url).includes('/pcbackup/') ? 'standalone' : 'inline') }),
+  });
+  modHubCtx.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
+  vm.runInContext(hubAppSource, modHubCtx);
+  modHubCtx.showToast = m => { throw new Error(m); };
+  shadow.children = [];
+  await modHubCtx.openManagedPlugin({ id: 'mockinline', name: 'Mock', installedVersion: '1.0.0', entryUrl: '/plugin/10001/pluginhub/apps/mockinline/index.html#/' });
+  assert.equal(loadedScriptUrls.length, 1);
+  assert.match(loadedScriptUrls[0], /assets\/mockinline\.js\?v=1\.0\.0$/);
+  // Verify switching directly from a standalone iframe plugin to a module-based inline ShadowRoot plugin does not clobber openPluginSeq
+  shadow.children = [];
+  await modHubCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
+  assert.equal(modContainer.hidden, false);
+  assert.equal(shadow.children[1].children[1].tagName, 'IFRAME');
+  loadedScriptUrls.length = 0;
+  shadow.children = [];
+  await modHubCtx.openManagedPlugin({ id: 'mockinline', name: 'Mock', installedVersion: '2.0.0', entryUrl: '/plugin/10001/pluginhub/apps/mockinline/index.html#/' });
+  assert.equal(loadedScriptUrls.length, 1);
+  assert.match(loadedScriptUrls[0], /assets\/mockinline\.js\?v=2\.0\.0$/);
+  assert.equal(modContainer.hidden, false);
+  assert.equal(market.hidden, true);
+  assert.equal(shadow.children.length, 2);
+  shadow.children = [];
+
+  // Verify standalone adapters/devicemanager/ui/app.js hides #returnToMarket without context.onReturn and filters __...__ meta placeholders
+  const standaloneDmRoot = makeRoot();
+  const stopStandaloneDm = timeoutCtx.DeviceManagerUI.mount(standaloneDmRoot, {
+    basePath: '/plugin/10001/devicemanager',
+    session: '__SESSION_TOKEN__',
+    csrf: '__CSRF_TOKEN__',
+  });
+  assert.equal(standaloneDmRoot.querySelector('#returnToMarket').hidden, true);
+  stopStandaloneDm();
 
   const winPrefixRequests = [];
   const winPrefixCtx = vm.createContext({

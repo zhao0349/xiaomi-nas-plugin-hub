@@ -40,9 +40,24 @@ test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname an
   assert.equal(resolveHubBasePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
 });
 
-test('buildHubResourceUrl resolves relative paths when prefix is empty (direct LAN root)', () => {
+test('buildHubResourceUrl resolves relative paths when prefix is empty (direct LAN root) and blocks drive/traversal escapes', () => {
   assert.equal(buildHubResourceUrl('', 'api/catalog'), './api/catalog');
   assert.equal(buildHubResourceUrl('', '/catalog/icons/devicemanager.png'), './catalog/icons/devicemanager.png');
+  assert.equal(
+    buildHubResourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'),
+    '/plugin/10001/pluginhub/api/catalog',
+  );
+  for (const unsafeRel of [
+    '../etc/passwd',
+    'catalog/%2e%2e/secret',
+    'catalog\\icon.png',
+    '//evil.example/api/catalog',
+    'https://evil.example/api/catalog',
+    '/C:/plugin/10001/pluginhub/api/catalog',
+  ]) {
+    assert.throws(() => buildHubResourceUrl('/plugin/10001/pluginhub', unsafeRel), /Invalid Hub resource path/);
+  }
+  assert.throws(() => buildHubResourceUrl('/plugin/10001/../pluginhub', 'api/catalog'), /Invalid Hub base prefix/);
 });
 
 test('detectRuntimeCapabilities does not disable backdropBlur merely because host is app-embedded', () => {

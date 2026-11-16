@@ -1,10 +1,12 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ThemeProvider } from '../components/ThemeProvider.tsx';
+import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import { M5C_PLUGIN_METADATA, M5cWorkbenchHost } from '../workbenches/M5cWorkbenchHost.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
+import { FolderBrowserModal } from '../components/FolderBrowserModal.tsx';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,6 +44,7 @@ import {
   removeTransientModalLayer,
   isExplicitDemoSearch,
   resolveCreateSubfolderAttempt,
+  resolveDockerctlOverviewRequestTarget,
   resolveInitialWorkbenchExecutionMode,
   resolvePluginOpenRoute,
   buildPcBackupCompanionRequestHeaders,
@@ -1009,6 +1012,7 @@ test('round3: isProtectedDockerContainer matches comma-separated aliases and res
   });
   assert.equal(emptyBaseRes.allowed, false);
   assert.equal(emptyBaseRes.nextPath, null);
+  assert.equal(emptyBaseRes.message, '请先选择父级目录后再新建子目录');
 });
 
 test('PcBackup folder bridge and draft job preserve trailing/leading boundary spaces without trimming', () => {
@@ -1143,5 +1147,86 @@ test('round1 batch4: modal backdrop z-index, ShadowRoot theme/focus isolation, c
     wdSrc.includes('restoreTaskTriggerFocus') && wdSrc.includes('disabled: folderPickerTarget !== null'),
     'WebdavWorkbench must restore trigger focus and gate parent modal while child modal is open',
   );
+});
+
+test('round2 batch3: frontend ShadowRoot canvas/font, Docker overview route/session, CloudSync live guards, empty FolderBrowserModal, and Escape layer isolation', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const indexCss = fs.readFileSync(path.resolve(currentDir, '../index.css'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(currentDir, '../App.tsx'), 'utf8');
+  const modalStackSrc = fs.readFileSync(path.resolve(currentDir, '../components/ModalStack.tsx'), 'utf8');
+  const pickerSrc = fs.readFileSync(path.resolve(currentDir, '../components/AdaptivePicker.tsx'), 'utf8');
+  const csSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/CloudSyncWorkbench.tsx'), 'utf8');
+
+  // CSS canvas + font stack on :host, .hg-app-shell, and .managed-plugin-host, plus ThemeProvider cross-root sync
+  const themeSrc = fs.readFileSync(path.resolve(currentDir, '../components/ThemeProvider.tsx'), 'utf8');
+  assert.ok(themeSrc.includes('hg-theme-change') && themeSrc.includes("window.addEventListener('storage'"));
+  const hostRule = indexCss.match(/:host\s*\{[^}]*\}/);
+  assert.ok(hostRule && hostRule[0].includes('var(--bg-canvas') && hostRule[0].includes('Plus Jakarta Sans'));
+  const appShellRule = indexCss.match(/\.hg-app-shell\s*\{[^}]*\}/);
+  assert.ok(appShellRule && appShellRule[0].includes('var(--bg-canvas)') && appShellRule[0].includes('Plus Jakarta Sans'));
+  const managedHostRule = indexCss.match(/\.managed-plugin-host\s*\{[^}]*\}/);
+  assert.ok(managedHostRule && managedHostRule[0].includes('var(--bg-ambient-1') && managedHostRule[0].includes('Plus Jakarta Sans'));
+
+  // AdaptivePicker registers desktop popover in activeTransientModalStack & ModalStack decouples autofocus from busy
+  assert.ok(pickerSrc.includes('registerTransientModalLayer') && pickerSrc.includes('isTransientModalLayerTop'));
+  assert.ok(modalStackSrc.includes('busyRef') && modalStackSrc.includes('[topModalId]'));
+
+  // App.tsx fetchCatalog uses sequence + AbortController + sessionTokenRef (no sessionToken dependency loop)
+  assert.ok(
+    appSrc.includes('catalogSeqRef') && appSrc.includes('catalogAbortRef') && appSrc.includes('sessionTokenRef'),
+  );
+
+  // Docker overview request resolution handles /dockerctl without trailing slash, Windows drive prefix, Hub proxy & X-Dockerctl-Session
+  assert.deepEqual(
+    resolveDockerctlOverviewRequestTarget('/C:/plugin/10001/dockerctl', '__COMMUNITY_BASE_PATH__', '__SESSION_TOKEN__'),
+    {
+      basePath: '/plugin/10001/dockerctl',
+      url: '/plugin/10001/dockerctl/api/overview',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  assert.deepEqual(
+    resolveDockerctlOverviewRequestTarget(
+      '/index.html',
+      '/C:/plugin/10001/pluginhub/apps/dockerctl/',
+      'dk-sess-123',
+    ),
+    {
+      basePath: '/plugin/10001/pluginhub/apps/dockerctl',
+      url: '/plugin/10001/pluginhub/apps/dockerctl/api/overview',
+      headers: { Accept: 'application/json', 'X-Dockerctl-Session': 'dk-sess-123' },
+    },
+  );
+  assert.equal(resolveDockerctlOverviewRequestTarget('/', '__COMMUNITY_BASE_PATH__', 'dk-sess-123'), null);
+
+  // FolderBrowserModal empty directory list in live mode renders explicit empty placeholder and disables subfolder creation
+  const emptyFolderHtml = renderToStaticMarkup(
+    React.createElement(FolderBrowserModal, {
+      modalId: 'test-empty-folder',
+      title: '选择 NAS 目录',
+      storageLabel: '小米 NAS',
+      directories: [],
+      initialPath: '',
+      executionMode: 'live',
+      onCancel: () => undefined,
+      onConfirm: () => undefined,
+    }),
+  );
+  assert.ok(emptyFolderHtml.includes('未选择目录'));
+  assert.ok(emptyFolderHtml.includes('data-testid="folder-browser-empty-list"'));
+
+  // CloudSyncWorkbench live mode gates rescan_qr and qr_refresh before mutating into demo QR state
+  const liveCloudHtml = renderToStaticMarkup(
+    React.createElement(CloudSyncWorkbench, {
+      providerId: '115sync',
+      executionMode: 'live',
+    }),
+  );
+  assert.ok(liveCloudHtml.includes('data-testid="cloudsync-workbench-115sync"'));
+  assert.ok(
+    csSrc.includes("if (action === 'rescan_qr') {\n      if (executionMode === 'live')") ||
+      csSrc.includes("if (action === 'rescan_qr') {\r\n      if (executionMode === 'live')"),
+  );
+  assert.ok(csSrc.includes('刷新${providerMeta.providerName}扫码授权码'));
 });
 

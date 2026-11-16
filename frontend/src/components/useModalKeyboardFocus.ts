@@ -11,6 +11,17 @@ const FOCUSABLE_SELECTOR =
 
 let activeTransientModalStack: string[] = [];
 
+export function registerTransientModalLayer(layerId: string): () => void {
+  activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
+  return () => {
+    activeTransientModalStack = removeTransientModalLayer(activeTransientModalStack, layerId);
+  };
+}
+
+export function isTransientModalLayerTop(layerId: string): boolean {
+  return isTopTransientModalLayer(activeTransientModalStack, layerId);
+}
+
 export interface UseModalKeyboardFocusOptions {
   layerId: string;
   isOpen: boolean;

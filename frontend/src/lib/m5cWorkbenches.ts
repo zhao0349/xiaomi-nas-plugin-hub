@@ -1647,8 +1647,16 @@ export function resolveCreateSubfolderAttempt(options: {
       message: null,
     };
   }
+  if (!options.currentPath || !options.currentPath.trim()) {
+    return {
+      allowed: false,
+      nextPath: null,
+      nextDirectories: [...options.availableDirs],
+      selectedPath: options.currentPath,
+      message: '请先选择父级目录后再新建子目录',
+    };
+  }
   if (
-    !options.currentPath ||
     rawSubfolder.includes('/') ||
     rawSubfolder.includes('\\') ||
     rawSubfolder === '.' ||
@@ -1689,5 +1697,51 @@ export function resolveCreateSubfolderAttempt(options: {
     nextDirectories,
     selectedPath: nextPath,
     message: feedback.message,
+  };
+}
+
+export interface DockerctlOverviewRequestTarget {
+  basePath: string;
+  url: string;
+  headers: Record<string, string>;
+}
+
+export function resolveDockerctlOverviewRequestTarget(
+  pathname: string,
+  metaBasePath?: string | null,
+  metaSessionToken?: string | null,
+): DockerctlOverviewRequestTarget | null {
+  const cleanMetaBase = (metaBasePath ?? '')
+    .trim()
+    .replace(/^\/[A-Za-z]:(?=\/|$)/, '')
+    .replace(/\/+$/, '');
+  let basePath = '';
+  if (
+    cleanMetaBase &&
+    !/^__[A-Z0-9_]+__$/.test(cleanMetaBase) &&
+    /^\/plugin\/[^/]+(?:\/pluginhub\/apps)?\/dockerctl$/i.test(cleanMetaBase)
+  ) {
+    basePath = cleanMetaBase;
+  } else {
+    const cleanPathname = (pathname ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+    const match = cleanPathname.match(
+      /^(\/plugin\/[^/]+\/pluginhub\/apps\/dockerctl|\/plugin\/[^/]+\/dockerctl|\/dockerctl)(?:\/|$)/i,
+    );
+    if (match) {
+      basePath = match[1];
+    }
+  }
+  if (!basePath) {
+    return null;
+  }
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  const cleanSession = (metaSessionToken ?? '').trim();
+  if (cleanSession && !/^__[A-Z0-9_]+__$/.test(cleanSession)) {
+    headers['X-Dockerctl-Session'] = cleanSession;
+  }
+  return {
+    basePath,
+    url: `${basePath}/api/overview`,
+    headers,
   };
 }

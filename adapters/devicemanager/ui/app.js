@@ -73,12 +73,18 @@
     return root.querySelector('#' + id);
   }
 
+  function sanitizeMetaValue(val) {
+    var trimmed = String(val == null ? "" : val).trim();
+    if (!trimmed || /^__[A-Z0-9_]+__$/.test(trimmed)) return "";
+    return trimmed;
+  }
+
   function metaContent(name) {
-    if (name === 'session-token' && context.session) return context.session;
-    if (name === 'csrf-token' && context.csrf) return context.csrf;
-    if (name === 'plugin-base-path' && context.basePath) return context.basePath;
+    if (name === 'session-token' && context.session) return sanitizeMetaValue(context.session);
+    if (name === 'csrf-token' && context.csrf) return sanitizeMetaValue(context.csrf);
+    if (name === 'plugin-base-path' && context.basePath) return sanitizeMetaValue(context.basePath);
     var el = root.querySelector('meta[name="' + name + '"]');
-    return el ? (el.getAttribute("content") || "") : "";
+    return el ? sanitizeMetaValue(el.getAttribute("content") || "") : "";
   }
 
   function stripWinDrivePrefix(p) {
@@ -96,16 +102,19 @@
     return prefix + "/api/" + subPath.replace(/^\/+/, "");
   }
 
-  var communityPrefix = stripWinDrivePrefix(metaContent('plugin-base-path')).replace(/\/+$/, "");
   var returnLink = $('returnToMarket');
-  if (returnLink && communityPrefix.indexOf('/plugin/') === 0) {
-    var returnUrl = communityPrefix.replace(/\/apps\/devicemanager$/, '') + '/index.html#/';
-    returnLink.hidden = false;
-    returnLink.addEventListener('click', function (event) {
-      event.preventDefault();
-      if (context.onReturn) context.onReturn();
-      else window.location.assign(returnUrl);
-    });
+  var onReturnClick = null;
+  if (returnLink) {
+    if (typeof context.onReturn === 'function') {
+      returnLink.hidden = false;
+      onReturnClick = function (event) {
+        event.preventDefault();
+        context.onReturn();
+      };
+      returnLink.addEventListener('click', onReturnClick);
+    } else {
+      returnLink.hidden = true;
+    }
   }
 
   function authHeaders(withCsrf) {
@@ -940,9 +949,9 @@
           upsMutating = false;
           if (toggle) toggle.disabled = false;
           if (!active || mutationSeq !== upsMutationSeq) return;
-          if (reconciled) {
+          if (reconciled || upsSyncState === "idle") {
             upsSyncState = "idle";
-          } else {
+          } else if (upsSyncState === "reconciling") {
             upsSyncState = "unconfirmed";
             if (toggle) toggle.checked = lastRenderedUpsPolicy;
             if ($("upsPolicyState")) {
@@ -978,9 +987,9 @@
           upsMutating = false;
           if (toggle) toggle.disabled = false;
           if (!active || mutationSeq !== upsMutationSeq) return;
-          if (reconciled) {
+          if (reconciled || upsSyncState === "idle") {
             upsSyncState = "idle";
-          } else {
+          } else if (upsSyncState === "reconciling") {
             upsSyncState = "unconfirmed";
             if (toggle) toggle.checked = lastRenderedUpsPolicy;
             if ($("upsPolicyState")) {
@@ -1033,16 +1042,21 @@
   }
   document.addEventListener("visibilitychange", onVisibilityChange);
 
-  $("refreshBtn").addEventListener("click", function () {
+  var refreshBtnEl = $("refreshBtn");
+  var onRefreshClick = function () {
     fetchLive(true);
     fetchDetails(true);
-  });
+  };
+  refreshBtnEl.addEventListener("click", onRefreshClick);
 
-  $("upsPolicyToggle").addEventListener("change", function (e) {
+  var upsToggleInput = $("upsPolicyToggle");
+  var onUpsToggleChange = function (e) {
     toggleUpsPolicy(e.target.checked);
-  });
+  };
+  upsToggleInput.addEventListener("change", onUpsToggleChange);
 
-  $("historyTabs").addEventListener("click", function (e) {
+  var historyTabsEl = $("historyTabs");
+  var onHistoryTabsClick = function (e) {
     var btn = e.target.closest(".dm-tab");
     if (!btn) return;
     currentHistoryMetric = btn.getAttribute("data-metric") || "cpuPercent";
@@ -1051,7 +1065,8 @@
       tabs[i].classList.toggle("active", tabs[i] === btn);
     }
     renderHistoryChart();
-  });
+  };
+  historyTabsEl.addEventListener("click", onHistoryTabsClick);
 
   startPolling();
   return function () {
@@ -1061,6 +1076,18 @@
     abortDetailsInFlight(true);
     abortUpsPostInFlight(true);
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    if (returnLink && onReturnClick && typeof returnLink.removeEventListener === 'function') {
+      returnLink.removeEventListener('click', onReturnClick);
+    }
+    if (refreshBtnEl && typeof refreshBtnEl.removeEventListener === 'function') {
+      refreshBtnEl.removeEventListener('click', onRefreshClick);
+    }
+    if (upsToggleInput && typeof upsToggleInput.removeEventListener === 'function') {
+      upsToggleInput.removeEventListener('change', onUpsToggleChange);
+    }
+    if (historyTabsEl && typeof historyTabsEl.removeEventListener === 'function') {
+      historyTabsEl.removeEventListener('click', onHistoryTabsClick);
+    }
   };
   }
 

@@ -38,10 +38,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   const [customSubfolder, setCustomSubfolder] = useState<string>('');
   const [availableDirs, setAvailableDirs] = useState<string[]>(() => [...directories]);
   const [subfolderNotice, setSubfolderNotice] = useState<string | null>(null);
+  const [subfolderNoticeIsError, setSubfolderNoticeIsError] = useState<boolean>(false);
 
   useEffect(() => {
     setAvailableDirs([...directories]);
     setSelectedPath(initialPath.trim() ? initialPath : (directories[0] ?? ''));
+    setSubfolderNotice(null);
+    setSubfolderNoticeIsError(false);
   }, [directories, initialPath]);
 
   const { restoreTriggerFocus } = useModalKeyboardFocus({
@@ -74,6 +77,10 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     });
     if (attempt.message) {
       setSubfolderNotice(attempt.message);
+      setSubfolderNoticeIsError(!attempt.allowed);
+    } else {
+      setSubfolderNotice(null);
+      setSubfolderNoticeIsError(false);
     }
     if (!attempt.allowed) {
       return;
@@ -126,38 +133,50 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           <div className="hg-folder-current-bar">
             <span className="hg-folder-current-label">当前选中路径</span>
             <code className="hg-folder-current-code" data-testid="folder-browser-selected-path">
-              {selectedPath}
+              {selectedPath.trim() ? selectedPath : '未选择目录'}
             </code>
           </div>
 
           <div className="hg-folder-tree-list" role="listbox" aria-label={title}>
-            {availableDirs.map((dirPath) => {
-              const isSelected = dirPath === selectedPath;
-              return (
-                <button
-                  key={dirPath}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  className={`hg-folder-tree-item ${isSelected ? 'is-selected' : ''}`}
-                  onClick={() => setSelectedPath(dirPath)}
-                  data-testid={`folder-item-${dirPath}`}
-                >
-                  <span className="hg-folder-tree-main">
-                    <HyperGlassIcon name="folder" size={18} />
-                    <span className="hg-folder-tree-path">{dirPath}</span>
-                  </span>
-                  {isSelected ? (
-                    <span className="hg-folder-tree-badge">当前目录</span>
-                  ) : null}
-                </button>
-              );
-            })}
+            {availableDirs.length === 0 ? (
+              <div className="hg-modal-info-box" data-testid="folder-browser-empty-list">
+                {executionMode === 'live'
+                  ? '尚未从服务端读取可用目录列表（真实设备模式下不展示默认演示路径）。'
+                  : '当前位置暂无可选目录。'}
+              </div>
+            ) : (
+              availableDirs.map((dirPath) => {
+                const isSelected = dirPath === selectedPath;
+                return (
+                  <button
+                    key={dirPath}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`hg-folder-tree-item ${isSelected ? 'is-selected' : ''}`}
+                    onClick={() => setSelectedPath(dirPath)}
+                    data-testid={`folder-item-${dirPath}`}
+                  >
+                    <span className="hg-folder-tree-main">
+                      <HyperGlassIcon name="folder" size={18} />
+                      <span className="hg-folder-tree-path">{dirPath}</span>
+                    </span>
+                    {isSelected ? (
+                      <span className="hg-folder-tree-badge">当前目录</span>
+                    ) : null}
+                  </button>
+                );
+              })
+            )}
           </div>
 
           {subfolderNotice ? (
             <div
-              className={executionMode === 'live' ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+              className={
+                subfolderNoticeIsError || executionMode === 'live'
+                  ? 'hg-modal-danger-box'
+                  : 'hg-modal-info-box'
+              }
               role="status"
               data-testid="folder-browser-subfolder-notice"
             >
@@ -169,7 +188,12 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             <input
               type="text"
               className="hg-input hg-folder-new-input"
-              placeholder="在当前路径下新建子目录名（如 2026_Archive）"
+              disabled={!selectedPath.trim()}
+              placeholder={
+                selectedPath.trim()
+                  ? '在当前路径下新建子目录名（如 2026_Archive）'
+                  : '请先选择父级目录'
+              }
               value={customSubfolder}
               onChange={(e) => setCustomSubfolder(e.target.value)}
               onKeyDown={(e) => {
@@ -183,7 +207,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               type="button"
               className="hg-btn"
               onClick={handleAddSubfolder}
-              disabled={!customSubfolder.trim()}
+              disabled={!selectedPath.trim() || !customSubfolder.trim()}
             >
               <HyperGlassIcon name="folder-plus" size={15} />
               <span>新建子目录</span>
