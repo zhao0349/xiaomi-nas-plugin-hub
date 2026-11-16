@@ -73,13 +73,17 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
   useEffect(() => {
     setState(createInitialCloudSyncState(providerId, executionMode));
+    setGuideExpanded(false);
     setHadPreviousConnection(executionMode === 'demo');
+    setNewTaskName(`${providerMeta.providerName}增量同步`);
+    setNewTaskDirection('upload');
     setNewTaskNasPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
     setNewTaskCloudPath(executionMode === 'demo' ? '/Backup/MiNAS_Photos' : '');
+    setNewTaskSchedule('6h');
     setNewTaskModalOpen(false);
     setFolderPickerTarget(null);
     setNotice(null);
-  }, [providerId, executionMode]);
+  }, [providerId, executionMode, providerMeta.providerName]);
 
   const logoutDialogRef = useRef<HTMLDivElement | null>(null);
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);

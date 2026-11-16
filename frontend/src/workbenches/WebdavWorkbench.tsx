@@ -70,6 +70,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     setSavedTasks(executionMode === 'demo' ? seedTasks : []);
     setHttpsEnabled(executionMode === 'demo');
     setReadOnlyGuest(false);
+    setTaskModalOpen(false);
     setFormState(
       createInitialWebdavTaskForm(executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
     );

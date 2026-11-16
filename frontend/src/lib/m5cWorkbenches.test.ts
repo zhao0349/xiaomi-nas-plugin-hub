@@ -964,3 +964,49 @@ test('normalizeDockerOverviewPayload and DockerWorkbench preserve restarting sta
   assert.ok(pendingHtml.includes('media-stack（更新待确认）'));
 });
 
+test('round3: isProtectedDockerContainer matches comma-separated aliases and resolveCreateSubfolderAttempt preserves boundary spaces while blocking traversal/DEL', () => {
+  assert.equal(isProtectedDockerContainer('/helper,/miot_central'), true);
+  assert.equal(isProtectedDockerContainer('sidecar, MIOT_CENTRAL '), true);
+  assert.equal(isProtectedDockerContainer('helper, jellyfin'), false);
+
+  const dirs = ['/nas/pool0/u10001/data/Photos'];
+  const trailRes = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: '2026 ',
+    availableDirs: dirs,
+  });
+  assert.equal(trailRes.allowed, true);
+  assert.equal(trailRes.nextPath, '/nas/pool0/u10001/data/Photos/2026 ');
+
+  const leadRes = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: ' 2026',
+    availableDirs: dirs,
+  });
+  assert.equal(leadRes.allowed, true);
+  assert.equal(leadRes.nextPath, '/nas/pool0/u10001/data/Photos/ 2026');
+
+  for (const badSub of ['../../etc', 'a/b', 'a\\b', '.', '..', 'bad\x7fname']) {
+    const badRes = resolveCreateSubfolderAttempt({
+      executionMode: 'demo',
+      currentPath: '/nas/pool0/u10001/data/Photos',
+      customSubfolder: badSub,
+      availableDirs: dirs,
+    });
+    assert.equal(badRes.allowed, false);
+    assert.equal(badRes.nextPath, null);
+    assert.deepEqual(badRes.nextDirectories, dirs);
+  }
+
+  const emptyBaseRes = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '',
+    customSubfolder: 'ValidSub',
+    availableDirs: [],
+  });
+  assert.equal(emptyBaseRes.allowed, false);
+  assert.equal(emptyBaseRes.nextPath, null);
+});
+

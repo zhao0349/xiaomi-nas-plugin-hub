@@ -149,7 +149,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   );
 
   useEffect(() => {
+    setFilter('all');
     setTasks(executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : []);
+    setDownloadLimitMib(isQb ? 80 : 120);
+    setUploadLimitMib(isQb ? 20 : 30);
+    setNewTaskModalOpen(false);
+    setFolderModalOpen(false);
+    setMagnetOrUrl(
+      isQb
+        ? 'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Xiaomi-NAS-Linux-Image.iso'
+        : 'https://mirrors.xiaomi.example.com/images/Xiaomi-NAS-SDK-2026.tar.zst',
+    );
     setSavePath(executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '');
     setNotice(null);
   }, [executionMode, isQb]);

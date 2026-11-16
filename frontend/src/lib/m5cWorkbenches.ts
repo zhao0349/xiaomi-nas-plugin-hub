@@ -613,8 +613,9 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
 }
 
 export function isProtectedDockerContainer(containerName: string): boolean {
-  const normalized = containerName.trim().toLowerCase().replace(/^\//, '');
-  return normalized === 'miot_central';
+  return containerName
+    .split(',')
+    .some((part) => part.trim().replace(/^\/+/, '').toLowerCase() === 'miot_central');
 }
 
 export interface DockerContainersEmptyStatePresentation {
@@ -1592,8 +1593,8 @@ export function resolveCreateSubfolderAttempt(options: {
   customSubfolder: string;
   availableDirs: readonly string[];
 }): CreateSubfolderAttemptResult {
-  const cleaned = options.customSubfolder.trim().replace(/^\/+|\/+$/g, '');
-  if (!cleaned) {
+  const rawSubfolder = options.customSubfolder;
+  if (!rawSubfolder || !rawSubfolder.trim()) {
     return {
       allowed: false,
       nextPath: null,
@@ -1602,8 +1603,25 @@ export function resolveCreateSubfolderAttempt(options: {
       message: null,
     };
   }
+  if (
+    !options.currentPath ||
+    rawSubfolder.includes('/') ||
+    rawSubfolder.includes('\\') ||
+    rawSubfolder === '.' ||
+    rawSubfolder === '..' ||
+    rawSubfolder.length > 120 ||
+    /[\x00-\x1f\x7f]/.test(rawSubfolder)
+  ) {
+    return {
+      allowed: false,
+      nextPath: null,
+      nextDirectories: [...options.availableDirs],
+      selectedPath: options.currentPath,
+      message: '子目录名称格式非法（禁止路径分隔符、.. 或控制字符）',
+    };
+  }
   const base = options.currentPath.replace(/\/+$/, '') || '';
-  const nextPath = `${base}/${cleaned}`;
+  const nextPath = `${base}/${rawSubfolder}`;
   const feedback = formatWorkbenchMutationFeedback(
     options.executionMode,
     `新建子目录「${nextPath}」`,

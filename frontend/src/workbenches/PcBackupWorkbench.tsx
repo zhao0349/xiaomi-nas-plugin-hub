@@ -103,6 +103,8 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     setJobs(executionMode === 'demo' ? SEED_PC_JOBS : []);
     setNasTargetPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
     setLocalPcPath('');
+    setSchedule('6h');
+    setFolderModalOpen(false);
     setBridgeError(null);
     setNotice(null);
   }, [executionMode]);
