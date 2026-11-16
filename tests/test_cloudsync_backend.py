@@ -8220,6 +8220,156 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_http_cleanup_incomplete_returns_new_session_epoch_for_immediate_continue_cleanup(self) -> None:
+        from unittest import mock
+        from hub.services.cloudsync_service import CloudSyncHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data" / "Sync").mkdir(parents=True)
+            ui_dir = root / "cs-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+
+            gw = StubCloudGateway()
+            gw.next_poll_result = {
+                "status": "authorized",
+                "accountId": "acct-inc-http",
+                "accountName": "分步清理 HTTP",
+                "accessToken": "tok-inc-1",
+                "refreshToken": "ref-inc-1",
+            }
+            blocked_target: set[Path] = set()
+
+            def guarded_remove(p: Path) -> None:
+                if p in blocked_target:
+                    raise OSError("temporary pool busy")
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p)
+
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-state-inc-http",
+                pool_mount=pool,
+                owner_id="u10001",
+                gateway=gw,
+                require_pool_ready=True,
+                require_pool_mount=False,
+                artifact_remover=guarded_remove,
+                start_workers=False,
+            )
+            srv = CloudSyncHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="cs-inc-proxy",
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                backend.start_qr_session()
+                st0 = backend.poll_qr_session()
+                initial_epoch = st0["sessionEpoch"]
+                task = backend.create_task(
+                    name="测试任务",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/Sync",
+                    cloud_path="/Cloud",
+                    schedule="manual",
+                )
+                part_file = backend.create_tracked_partial_artifact(
+                    task_id=task["id"],
+                    filename="part.tmp",
+                    content=b"bytes",
+                )
+                blocked_target.add(part_file)
+
+                port = srv.server_address[1]
+                hdrs = {
+                    "X-Xiaomi-Proxy-Token": "cs-inc-proxy",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/115sync/index.html", headers=hdrs),
+                    timeout=5,
+                ) as r_idx:
+                    csrf_tok, sess_tok = r_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                def post_logout(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/115sync/api/auth/logout",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={
+                            **hdrs,
+                            "Content-Type": "application/json",
+                            "X-115Sync-Session": sess_tok,
+                            "X-CSRF-Token": csrf_tok,
+                        },
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        try:
+                            return err.code, json.loads(err.read().decode("utf-8"))
+                        finally:
+                            err.close()
+
+                # 1. IO quiescence timeout branch returns updated sessionEpoch & activeAccountId in 409
+                with mock.patch.object(backend, "_wait_for_account_io_quiescence_locked", return_value=False):
+                    status_q, body_q = post_logout(
+                        {
+                            "wipeLocalData": True,
+                            "expectedAccountId": "acct-inc-http",
+                            "expectedSessionEpoch": initial_epoch,
+                        }
+                    )
+                self.assertEqual(status_q, 409)
+                self.assertEqual(body_q["logoutFailure"], "cleanup_incomplete")
+                self.assertEqual(body_q["activeAccountId"], "acct-inc-http")
+                self.assertEqual(body_q["sessionEpoch"], initial_epoch + 1)
+
+                # 2. Immediate continue_cleanup with returned sessionEpoch hits artifact failure -> returns next sessionEpoch
+                status_a, body_a = post_logout(
+                    {
+                        "actionType": "continue_cleanup",
+                        "expectedAccountId": body_q["activeAccountId"],
+                        "expectedSessionEpoch": body_q["sessionEpoch"],
+                    }
+                )
+                self.assertEqual(status_a, 409)
+                self.assertEqual(body_a["logoutFailure"], "cleanup_incomplete")
+                self.assertEqual(body_a["activeAccountId"], "acct-inc-http")
+                self.assertEqual(body_a["sessionEpoch"], initial_epoch + 2)
+
+                # 3. Clear blocker and retry continue_cleanup with returned sessionEpoch -> 200 clean logout
+                blocked_target.clear()
+                status_ok, body_ok = post_logout(
+                    {
+                        "actionType": "continue_cleanup",
+                        "expectedAccountId": body_a["activeAccountId"],
+                        "expectedSessionEpoch": body_a["sessionEpoch"],
+                    }
+                )
+                self.assertEqual(status_ok, 200)
+                self.assertTrue(body_ok["ok"])
+                self.assertIsNone(body_ok["activeAccount"])
+                self.assertFalse(part_file.exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

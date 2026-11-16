@@ -5969,6 +5969,8 @@ class CloudSyncBackend:
                     "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
                     "completedPaths": completed_summary,
                     "remainingArtifactCount": len(acct["cleanupPendingArtifacts"]),
+                    "sessionEpoch": int(self._state["sessionEpoch"]),
+                    "activeAccountId": active_id,
                 }
 
             if self._state.get("activeAccountId") != active_id:
@@ -6024,6 +6026,8 @@ class CloudSyncBackend:
                     "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
                     "completedPaths": completed_summary,
                     "remainingArtifactCount": len(failed_artifacts),
+                    "sessionEpoch": int(self._state["sessionEpoch"]),
+                    "activeAccountId": active_id,
                 }
 
             # All managed partials and caches deleted -> clear account metadata while keeping completedPaths summary & savedAppId
