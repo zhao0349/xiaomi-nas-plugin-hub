@@ -3677,6 +3677,7 @@ class CloudSyncBackend:
         self._artifact_remover = artifact_remover or (lambda p: p.unlink(missing_ok=True))
         self._checkpoint_saver_hook = checkpoint_saver_hook
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
         self._refresh_locks: dict[str, threading.Lock] = {}
         self._job_cond = threading.Condition(self._lock)
         self._active_io_handles: dict[str, int] = {}
@@ -3988,18 +3989,24 @@ class CloudSyncBackend:
             raise SecurityBoundaryError(exc.reason, exc.message, status_code) from exc
 
         # Step 2: Candidate App ID confirmed valid! If replacing an active session, pause & save checkpoints first.
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             old_app_id = str(self._state.get("savedAppId") or "")
             active_id = self._state.get("activeAccountId")
-            snapshot_before = json.loads(json.dumps(self._state, ensure_ascii=False))
+            snapshot_before = copy.deepcopy(self._state)
+            prev_queue = list(self._job_queue)
             try:
                 if isinstance(active_id, str) and active_id in self._state["accounts"]:
                     self._pause_and_checkpoint_account_locked(active_id)
+                    self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+                    self._job_queue = [j for j in self._job_queue if j[1] != active_id]
+                    if not self._wait_for_account_io_quiescence_locked(active_id):
+                        raise RuntimeError("account io did not quiesce before switching App ID")
                     # Invalidate old app tokens — never carry old app user tokens into new App ID
                     self._state["accounts"][active_id]["accessToken"] = ""
                     self._state["accounts"][active_id]["refreshToken"] = ""
                     self._state["accounts"][active_id]["authorizedAppId"] = old_app_id
-                self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+                else:
+                    self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
                 self._state["activeAccountId"] = None
                 self._state["savedAppId"] = trimmed
                 self._state["exceptionType"] = None
@@ -4017,6 +4024,8 @@ class CloudSyncBackend:
                 self._persist_locked()
             except Exception as exc:
                 self._state = snapshot_before
+                self._job_queue = prev_queue
+                self._reconcile_restored_jobs_locked()
                 raise SecurityBoundaryError(
                     "pause_failed",
                     "暂停当前传输任务或保存断点失败，已保留原 App ID 与账号会话",
@@ -4179,10 +4188,35 @@ class CloudSyncBackend:
                 int(HTTPStatus.BAD_GATEWAY),
             )
 
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                 return {**self.get_status(), "pollStatus": "stale"}
             state_snapshot = copy.deepcopy(self._state)
+            prev_queue = list(self._job_queue)
+            old_active_id = self._state.get("activeAccountId")
+            epoch_advanced = False
+            if isinstance(old_active_id, str) and old_active_id in self._state["accounts"]:
+                try:
+                    self._pause_and_checkpoint_account_locked(old_active_id)
+                    self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+                    epoch_advanced = True
+                    self._job_queue = [j for j in self._job_queue if j[1] != old_active_id]
+                    if not self._wait_for_account_io_quiescence_locked(old_active_id):
+                        raise RuntimeError("account io did not quiesce before qr authorization commit")
+                    if old_active_id != acct_id:
+                        old_acct = self._state["accounts"][old_active_id]
+                        old_acct["accessToken"] = ""
+                        old_acct["refreshToken"] = ""
+                except Exception as exc:
+                    self._state = state_snapshot
+                    self._job_queue = prev_queue
+                    self._reconcile_restored_jobs_locked()
+                    raise SecurityBoundaryError(
+                        "pause_failed",
+                        "暂停当前传输任务或保存断点失败，无法完成账号切换或重授权",
+                        int(HTTPStatus.CONFLICT),
+                    ) from exc
+
             existing = self._state["accounts"].get(acct_id)
             if isinstance(existing, dict):
                 existing["accountName"] = str(poll_res.get("accountName") or existing.get("accountName") or acct_id)
@@ -4230,7 +4264,8 @@ class CloudSyncBackend:
                 }
                 self._account_work_dir(acct_id)
 
-            self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
+            if not epoch_advanced:
+                self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
             self._state["activeAccountId"] = acct_id
             self._state["pendingQr"] = None
             self._state["exceptionType"] = None
@@ -4238,6 +4273,8 @@ class CloudSyncBackend:
                 self._persist_locked()
             except Exception:
                 self._state = state_snapshot
+                self._job_queue = prev_queue
+                self._reconcile_restored_jobs_locked()
                 raise
             return {**self.get_status(), "pollStatus": "authorized"}
 
@@ -4739,6 +4776,34 @@ class CloudSyncBackend:
                 return False
             self._job_cond.wait(timeout=min(0.1, rem))
         return True
+
+    def _reconcile_restored_jobs_locked(self) -> None:
+        active_id = self._state.get("activeAccountId")
+        restored_epoch = int(self._state.get("sessionEpoch") or 1)
+        if isinstance(active_id, str) and active_id in self._state.get("accounts", {}):
+            acct = self._state["accounts"][active_id]
+            if (
+                isinstance(acct, dict)
+                and not acct.get("schedulerFrozen")
+                and not acct.get("cleanupPendingArtifacts")
+            ):
+                live_keys = {(int(j[0]), j[1], j[2], int(j[3])) for j in self._job_queue}
+                for task in acct.get("tasks") or []:
+                    if (
+                        isinstance(task, dict)
+                        and task.get("status") in ("transferring", "confirming")
+                        and not task.get("serverConfirmedCompleted")
+                    ):
+                        tid = str(task.get("id") or "")
+                        tseq = int(task.get("runSeq", 0))
+                        if tid and (restored_epoch, active_id, tid, tseq) not in live_keys:
+                            new_seq = tseq + 1
+                            task["runSeq"] = new_seq
+                            job = (restored_epoch, active_id, tid, new_seq)
+                            self._job_queue.append(job)
+                            live_keys.add(job)
+        if self._job_queue:
+            self._wake_event.set()
 
     def _is_pool_path(self, candidate: Path) -> bool:
         raw_cand = Path(os.path.abspath(os.fspath(candidate)))
@@ -5426,7 +5491,7 @@ class CloudSyncBackend:
                 "不支持的任务操作意图",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                 raise SecurityBoundaryError(
@@ -5575,7 +5640,7 @@ class CloudSyncBackend:
                 "wipeLocalData 参数必须为严格的 JSON 布尔值 (true/false)",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                 return {
@@ -5585,7 +5650,8 @@ class CloudSyncBackend:
 
             acct = self._state["accounts"][active_id]
             if not wipe_local_data:
-                snapshot_before = json.loads(json.dumps(self._state, ensure_ascii=False))
+                snapshot_before = copy.deepcopy(self._state)
+                prev_queue = list(self._job_queue)
                 try:
                     self._pause_and_checkpoint_account_locked(active_id)
                     self._state["sessionEpoch"] = int(self._state["sessionEpoch"]) + 1
@@ -5600,6 +5666,8 @@ class CloudSyncBackend:
                     self._persist_locked()
                 except Exception as exc:
                     self._state = snapshot_before
+                    self._job_queue = prev_queue
+                    self._reconcile_restored_jobs_locked()
                     raise SecurityBoundaryError(
                         "pause_failed",
                         "暂停任务或保存断点失败，账号仍保持已连接状态。",
@@ -5639,6 +5707,7 @@ class CloudSyncBackend:
                     acct.update(acct_snapshot)
                     self._state["sessionEpoch"] = prev_epoch
                     self._job_queue = prev_queue
+                    self._reconcile_restored_jobs_locked()
                     raise
                 return {
                     "ok": False,
@@ -5726,6 +5795,7 @@ class CloudSyncBackend:
                 self._state["activeAccountId"] = prev_active
                 self._state["pendingQr"] = prev_qr
                 self._state["exceptionType"] = prev_exc
+                self._reconcile_restored_jobs_locked()
                 raise
             return {
                 **self.get_status(),

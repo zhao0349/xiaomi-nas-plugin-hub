@@ -6494,6 +6494,286 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_same_account_qr_rescan_pauses_queued_and_active_periodic_tasks_for_next_schedule(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncMedia").mkdir(parents=True)
+            now_clock = [1_820_000_000.0]
+            gw = StubCloudGateway()
+
+            in_io_gate = threading.Event()
+            release_io_gate = threading.Event()
+            sync_tokens: list[str] = []
+            mode = ["block_with_io"]  # "block_with_io" | "complete"
+
+            def scripted_sync(**kwargs: Any) -> dict[str, Any]:
+                sync_tokens.append(kwargs["access_token"])
+                if mode[0] == "block_with_io":
+                    part_path = kwargs["partial_file_factory"]("clip.bin")
+                    with kwargs["io_guard"].open_part_writer(
+                        part_path,
+                        kwargs["host_nas_dir"] / "clip.bin",
+                        save_root=kwargs["host_nas_dir"],
+                        rel_posix="clip.bin",
+                    ) as pfh:
+                        self.assertIsNotNone(pfh)
+                        pfh.write(b"chunk-4096")
+                        pfh.flush()
+                        kwargs["progress_callback"](35, 4096, False)
+                        in_io_gate.set()
+                        release_io_gate.wait(timeout=3.0)
+                        while kwargs["io_guard"].is_live():
+                            time.sleep(0.01)
+                    return {"aborted": True, "offsetBytes": 4096}
+                kwargs["progress_callback"](100, 8192, True)
+                return {"aborted": False, "completedBytes": 8192, "remoteConfirmed": True}
+
+            gw.execute_resumable_sync = scripted_sync  # type: ignore[method-assign]
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-qr-rescan-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-rescan-acct",
+                    "accountName": "重扫码测试账号",
+                    "accessToken": "tok-scan-1",
+                }
+                backend.poll_qr_session()
+
+                t_active = backend.create_task(
+                    name="传输中被重扫码",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncMedia",
+                    cloud_path="/Cloud/Active",
+                    schedule="1h",
+                )
+                t_queued = backend.create_task(
+                    name="排队中被重扫码",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncMedia",
+                    cloud_path="/Cloud/Queued",
+                    schedule="1h",
+                )
+                # Start `t_active` and hold it inside active IO, then queue `t_queued` behind it
+                backend.mutate_task(task_id=t_active["id"], action="run_now")
+                self.assertTrue(in_io_gate.wait(timeout=3.0))
+                backend.mutate_task(task_id=t_queued["id"], action="run_now")
+                self.assertEqual(len(backend._job_queue), 1)
+
+                # Same-account QR re-scan succeeds while `t_active` is transferring & `t_queued` is queued
+                backend.start_qr_session()
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-rescan-acct",
+                    "accountName": "重扫码测试账号",
+                    "accessToken": "tok-scan-2",
+                }
+                release_io_gate.set()
+
+                # First test persist failure rollback during QR re-scan preserves queue & state
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        backend.poll_qr_session()
+                st_after_fail = backend.get_status()
+                t_queued_fail = next(t for t in st_after_fail["tasks"] if t["id"] == t_queued["id"])
+                self.assertEqual(t_queued_fail["status"], "transferring")
+                self.assertTrue(
+                    any(j[2] == t_queued["id"] for j in backend._job_queue),
+                    "rollback of poll_qr_session must keep queued job in _job_queue",
+                )
+
+                # Re-run QR re-scan cleanly (wait for `t_active` IO quiescence if a re-enqueued job started)
+                in_io_gate.clear()
+                release_io_gate.set()
+                st_rescan = backend.poll_qr_session()
+                self.assertEqual(st_rescan["pollStatus"], "authorized")
+                self.assertEqual(backend._job_queue, [])
+                for tid in (t_active["id"], t_queued["id"]):
+                    tv = next(t for t in st_rescan["tasks"] if t["id"] == tid)
+                    self.assertEqual(tv["status"], "paused", f"task {tid} must not stay transferring after rescan")
+
+                # Advancing one period must schedule and complete BOTH tasks with the new session token
+                mode[0] = "complete"
+                sync_tokens.clear()
+                now_clock[0] += 3605.0
+                triggered = backend.tick_scheduler()
+                self.assertEqual(set(triggered), {t_active["id"], t_queued["id"]})
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    tasks_now = backend.get_status()["tasks"]
+                    if all(t["serverConfirmedCompleted"] for t in tasks_now):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(all(t["serverConfirmedCompleted"] for t in backend.get_status()["tasks"]))
+                self.assertEqual(sync_tokens, ["tok-scan-2", "tok-scan-2"])
+            finally:
+                release_io_gate.set()
+                backend.close()
+
+    def test_level1_logout_persist_failure_restores_queue_and_reenqueues_aborted_inflight_task(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncDocs").mkdir(parents=True)
+            now_clock = [1_830_000_000.0]
+            gw = StubCloudGateway()
+
+            # Case 1: Job still sitting in `_job_queue` when Level-1 logout fails on `_persist_locked`
+            b_queued = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-logout-q",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                start_workers=False,
+            )
+            try:
+                b_queued.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-q-acct",
+                    "accountName": "队列回滚账号",
+                    "accessToken": "tok-q-1",
+                }
+                b_queued.poll_qr_session()
+                tq = b_queued.create_task(
+                    name="队列退出回滚任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Docs/Q",
+                    schedule="1h",
+                )
+                now_clock[0] += 3605.0
+                self.assertEqual(b_queued.tick_scheduler(), [tq["id"]])
+                self.assertEqual(len(b_queued._job_queue), 1)
+                orig_job = b_queued._job_queue[0]
+
+                with mock.patch.object(b_queued, "_persist_locked", side_effect=OSError("enospc")):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_fail:
+                        b_queued.logout_active_account(wipe_local_data=False)
+                    self.assertEqual(ctx_fail.exception.code, "pause_failed")
+
+                # Executable job MUST be back in `_job_queue` and complete when worker executes it!
+                self.assertEqual(b_queued._job_queue, [orig_job])
+                completed_calls: list[str] = []
+
+                def done_sync(**kwargs: Any) -> dict[str, Any]:
+                    completed_calls.append(kwargs["cloud_path"])
+                    kwargs["progress_callback"](100, 1024, True)
+                    return {"aborted": False, "completedBytes": 1024, "remoteConfirmed": True}
+
+                with mock.patch.object(gw, "execute_resumable_sync", side_effect=done_sync):
+                    b_queued._execute_transfer_job(*b_queued._job_queue.pop(0))
+                self.assertEqual(completed_calls, ["/Docs/Q"])
+                self.assertTrue(b_queued.get_status()["tasks"][0]["serverConfirmedCompleted"])
+                now_clock[0] += 3605.0
+                self.assertEqual(b_queued.tick_scheduler(), [tq["id"]])
+            finally:
+                b_queued.close()
+
+            # Case 2: Job ALREADY popped & running in worker thread, aborted during quiesce wait, then persist fails
+            entered_io = threading.Event()
+            release_io = threading.Event()
+            run_count = [0]
+
+            def inflight_then_complete(**kwargs: Any) -> dict[str, Any]:
+                run_count[0] += 1
+                if run_count[0] == 1:
+                    part_path = kwargs["partial_file_factory"]("doc.bin")
+                    with kwargs["io_guard"].open_part_writer(
+                        part_path,
+                        kwargs["host_nas_dir"] / "doc.bin",
+                        save_root=kwargs["host_nas_dir"],
+                        rel_posix="doc.bin",
+                    ) as pfh:
+                        self.assertIsNotNone(pfh)
+                        pfh.write(b"part1")
+                        pfh.flush()
+                        kwargs["progress_callback"](50, 512, False)
+                        entered_io.set()
+                        release_io.wait(timeout=3.0)
+                        while kwargs["io_guard"].is_live():
+                            time.sleep(0.01)
+                    return {"aborted": True, "offsetBytes": 512}
+                kwargs["progress_callback"](100, 2048, True)
+                return {"aborted": False, "completedBytes": 2048, "remoteConfirmed": True}
+
+            gw2 = StubCloudGateway()
+            gw2.execute_resumable_sync = inflight_then_complete  # type: ignore[method-assign]
+            b_live = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-logout-live",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw2,
+                wall_clock=lambda: now_clock[0],
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                b_live.verify_and_save_app_id("115-open-884210")
+                gw2.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-live-acct",
+                    "accountName": "运行中回滚账号",
+                    "accessToken": "tok-live-1",
+                }
+                b_live.poll_qr_session()
+                t_live = b_live.create_task(
+                    name="运行中退出回滚任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncDocs",
+                    cloud_path="/Docs/Live",
+                    schedule="1h",
+                )
+                now_clock[0] += 3605.0
+                self.assertEqual(b_live.tick_scheduler(), [t_live["id"]])
+                self.assertTrue(entered_io.wait(timeout=3.0))
+                release_io.set()
+
+                with mock.patch.object(b_live, "_persist_locked", side_effect=OSError("enospc")):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_live_fail:
+                        b_live.logout_active_account(wipe_local_data=False)
+                    self.assertEqual(ctx_live_fail.exception.code, "pause_failed")
+
+                # Re-enqueued job MUST run to completion automatically instead of staying stuck in `transferring`
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    cur_t = b_live.get_status()["tasks"][0]
+                    if cur_t["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(b_live.get_status()["tasks"][0]["serverConfirmedCompleted"])
+
+                # Next periodic tick ALSO starts cleanly
+                now_clock[0] += 3605.0
+                self.assertEqual(b_live.tick_scheduler(), [t_live["id"]])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if run_count[0] >= 3 and b_live.get_status()["tasks"][0]["serverConfirmedCompleted"]:
+                        break
+                    time.sleep(0.02)
+                self.assertGreaterEqual(run_count[0], 3)
+            finally:
+                release_io.set()
+                b_live.close()
+
 
 if __name__ == "__main__":
     unittest.main()
