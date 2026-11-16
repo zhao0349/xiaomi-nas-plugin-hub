@@ -3102,6 +3102,135 @@ class DownloadBackendTest(unittest.TestCase):
                 dl_srv.shutdown()
                 dl_srv.server_close()
 
+    def test_round3_ssrf_magnet_case_spaces_dir_rollback_flush_and_pause_completed(self) -> None:
+        import os
+        from unittest import mock
+        from hub.services.download_service import _extract_btih_hex, validate_download_source_uri
+
+        # 1. SSRF: CGNAT (100.64.0.0/10), site-local (fec0::/10), *.localhost, ip6-loopback, 0.0.0.0/8, ::/96, Teredo, DEL
+        for bad_uri in (
+            "https://100.64.0.1/file.iso",
+            "https://[fec0::1]/file.iso",
+            "https://sub.localhost/file.iso",
+            "https://ip6-loopback/file.iso",
+            "https://0.1.2.3/file.iso",
+            "https://[::ffff:100.64.0.1]/file.iso",
+            "https://[::127.0.0.1]/file.iso",
+            "https://[2001:0000:7f00:0001:0000:0000:aabb:ccdd]/file.iso",
+            "https://93.184.216.34/bad\x7f.iso",
+        ):
+            with self.assertRaises(SecurityBoundaryError):
+                validate_download_source_uri(bad_uri)
+
+        # 2. Case-insensitive & numbered magnet keys (`XT.1`, `TR.1`, `X.PE.1`)
+        btih_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        numbered_magnet = f"magnet:?XT.1=urn:btih:{btih_hex}&DN=Numbered"
+        self.assertEqual(validate_download_source_uri(numbered_magnet), numbered_magnet)
+        self.assertEqual(_extract_btih_hex(numbered_magnet), btih_hex)
+        for bad_magnet in (
+            f"magnet:?XT.1=urn:btih:{btih_hex}&TR.1=http://100.64.0.5:8080/announce",
+            f"magnet:?xt=urn:btih:{btih_hex}&X.PE.1=127.0.0.1:6881",
+            f"magnet:?xt=urn:btih:{btih_hex}&WS.1=https://sub.localhost/seed.iso",
+        ):
+            with self.assertRaises(SecurityBoundaryError):
+                validate_download_source_uri(bad_magnet)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+
+            class CorrStubDriver(StubDownloadDriver):
+                supports_correlation_tag = True
+
+                def add_uri(
+                    self, uri: str, host_save_dir: Path, task_name: str, *, correlation_tag: str | None = None
+                ) -> str:
+                    return super().add_uri(uri, host_save_dir, task_name)
+
+            drv = CorrStubDriver()
+            b = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-r3-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+
+            # 3. `create_task` rolls back newly created `save_path` directories on add failure & tracks `_needs_persist_flush`
+            class RejectingErr(SecurityBoundaryError):
+                add_rejected = True
+
+            with mock.patch.object(drv, "add_uri", side_effect=RejectingErr("ENGINE_RPC_ERROR", "bad torrent", 502)):
+                with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                    real_persist = b._persist_locked
+                    persist_calls = [0]
+
+                    def fail_second_persist() -> None:
+                        persist_calls[0] += 1
+                        if persist_calls[0] == 2:
+                            raise OSError("ENOSPC on rollback persist")
+                        real_persist()
+
+                    with mock.patch.object(b, "_persist_locked", side_effect=fail_second_persist):
+                        with self.assertRaises(SecurityBoundaryError):
+                            b.create_task(
+                                source_uri="https://93.184.216.34/fail.torrent",
+                                save_path="/nas/pool0/u10001/data/AutoRollback/Nested",
+                            )
+            self.assertFalse((data_root / "AutoRollback").exists())
+            self.assertTrue(b._needs_persist_flush)
+            # On-disk state still held stale `pendingSubmissions` until `get_status()` flushes it cleanly
+            b.get_status()
+            self.assertFalse(b._needs_persist_flush)
+            disk_state = json.loads(b.state_file.read_text(encoding="utf-8"))
+            self.assertNotIn("pendingSubmissions", disk_state)
+
+            # 4. Duplicate magnet via `XT.1` rejected, and `pause` on `serverConfirmedCompleted` raises 409 TASK_ALREADY_COMPLETED
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                t_mag = b.create_task(source_uri=numbered_magnet, save_path="/nas/pool0/u10001/data/ SpacedSave")
+            with self.assertRaises(SecurityBoundaryError) as ctx_dup:
+                b.create_task(source_uri=f"magnet:?xt=urn:btih:{btih_hex}", save_path="/nas/pool0/u10001/data/ SpacedSave")
+            self.assertEqual(ctx_dup.exception.code, "DUPLICATE_DOWNLOAD_TASK")
+
+            spaced_file = data_root / " SpacedSave" / " movie.mkv"
+            spaced_file.write_bytes(b"movie-bytes")
+            gid_mag = b._state["tasks"][0]["engineGid"]
+            drv.completion_by_gid[gid_mag] = {
+                "engineCompleted": True,
+                "totalBytes": len(b"movie-bytes"),
+                "saveDir": str(data_root / " SpacedSave"),
+                "files": [{"path": str(spaced_file), "size": len(b"movie-bytes")}],
+            }
+            done_view = b.mutate_task(task_id=t_mag["id"], action="verify_complete")["task"]
+            self.assertTrue(done_view["serverConfirmedCompleted"])
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_pause_done:
+                b.mutate_task(task_id=t_mag["id"], action="pause")
+            self.assertEqual(ctx_pause_done.exception.code, "TASK_ALREADY_COMPLETED")
+            self.assertEqual(ctx_pause_done.exception.status, 409)
+
+            if os.name != "nt":
+                with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                    t_trail = b.create_task(
+                        source_uri="https://93.184.216.34/trail.bin",
+                        save_path="/nas/pool0/u10001/data/TrailSave ",
+                    )
+                trail_file = data_root / "TrailSave " / "trail.bin "
+                trail_file.write_bytes(b"trail-bytes")
+                gid_trail = next(t for t in b._state["tasks"] if t["id"] == t_trail["id"])["engineGid"]
+                drv.completion_by_gid[gid_trail] = {
+                    "engineCompleted": True,
+                    "totalBytes": len(b"trail-bytes"),
+                    "saveDir": str(data_root / "TrailSave "),
+                    "files": [{"path": str(trail_file), "size": len(b"trail-bytes")}],
+                }
+                v_trail = b.mutate_task(task_id=t_trail["id"], action="verify_complete")["task"]
+                self.assertTrue(v_trail["serverConfirmedCompleted"])
+                b.mutate_task(task_id=t_trail["id"], action="delete", delete_with_files=True)
+                self.assertFalse(trail_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

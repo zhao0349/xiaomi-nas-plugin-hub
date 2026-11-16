@@ -110,12 +110,22 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
+
+
 def _assert_public_host(
     raw_url: str,
     *,
     resolve_dns: bool = False,
     allowed_schemes: tuple[str, ...] = ("http", "https"),
 ) -> None:
+    if not isinstance(raw_url, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw_url):
+        raise SecurityBoundaryError(
+            "UNSUPPORTED_DOWNLOAD_SCHEME",
+            "下载链接或磁力附属地址包含非法控制字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
     try:
         parsed = urllib.parse.urlparse(raw_url)
         raw_hostname = parsed.hostname
@@ -151,41 +161,51 @@ def _assert_public_host(
             "SSRF_INTERNAL_ADDRESS_DENIED",
             "安全基线禁止使用包含网卡作用域标识或空主机名的下载链接",
         )
-    if host in ("localhost", "localhost.localdomain", "ip6-localhost") or host.endswith(".local") or host.endswith(".lan"):
+    if (
+        host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback")
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".lan")
+    ):
         raise SecurityBoundaryError(
             "SSRF_INTERNAL_HOST_DENIED",
             "安全基线禁止添加指向本机回环或局域网内部管理域名的下载链接",
         )
 
-    def _unwrap_ip(
+    def _unwrap_ips(
         ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    ) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+        out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
         if isinstance(ip_obj, ipaddress.IPv6Address):
             if ip_obj.ipv4_mapped is not None:
-                return ip_obj.ipv4_mapped
+                out.append(ip_obj.ipv4_mapped)
             if ip_obj.sixtofour is not None:
-                return ip_obj.sixtofour
+                out.append(ip_obj.sixtofour)
             if ip_obj.teredo is not None:
-                return ip_obj.teredo[1]
+                out.append(ip_obj.teredo[0])
+                out.append(ip_obj.teredo[1])
             if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000:
-                return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
-        return ip_obj
+                out.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+        return out
 
     def _is_forbidden_dl_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         return bool(
-            ip_obj.is_loopback
+            not ip_obj.is_global
+            or ip_obj.is_loopback
             or ip_obj.is_private
             or ip_obj.is_link_local
             or ip_obj.is_unspecified
             or ip_obj.is_multicast
             or ip_obj.is_reserved
+            or getattr(ip_obj, "is_site_local", False)
+            or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
+            or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _IPV6_COMPAT_NETWORK)
         )
 
     def _check_ip(ip_str: str) -> None:
         clean_ip = ip_str.split("%", 1)[0]
         ip_obj = ipaddress.ip_address(clean_ip)
-        inner_ip = _unwrap_ip(ip_obj)
-        if _is_forbidden_dl_ip(ip_obj) or _is_forbidden_dl_ip(inner_ip):
+        if any(_is_forbidden_dl_ip(candidate) for candidate in _unwrap_ips(ip_obj)):
             raise SecurityBoundaryError(
                 "SSRF_INTERNAL_ADDRESS_DENIED",
                 "安全基线禁止下载引擎访问回环、内网私有网段或云元数据地址",
@@ -225,7 +245,7 @@ def validate_download_source_uri(raw_uri: str, *, resolve_dns: bool = False) -> 
     if not isinstance(raw_uri, str):
         raise SecurityBoundaryError("INVALID_URI", "下载链接必须为字符串", int(HTTPStatus.BAD_REQUEST))
     trimmed = raw_uri.strip()
-    if not trimmed or len(trimmed) > 2048 or any(ord(c) < 32 for c in trimmed):
+    if not trimmed or len(trimmed) > 2048 or any(ord(c) < 32 or ord(c) == 127 for c in trimmed):
         raise SecurityBoundaryError(
             "INVALID_URI",
             "下载链接为空、包含控制字符或超出长度上限",
@@ -234,7 +254,11 @@ def validate_download_source_uri(raw_uri: str, *, resolve_dns: bool = False) -> 
     if trimmed.lower().startswith("magnet:?"):
         query = trimmed[trimmed.index("?") + 1 :]
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
-        xts = params.get("xt") or []
+        xts: list[str] = []
+        for raw_k, vals in params.items():
+            low_k = raw_k.lower()
+            if low_k == "xt" or re.fullmatch(r"xt\.[0-9]+", low_k):
+                xts.extend(vals)
         if not any(BTIH_RE.fullmatch(xt.strip()) for xt in xts):
             raise SecurityBoundaryError(
                 "INVALID_MAGNET_URI",
@@ -242,23 +266,27 @@ def validate_download_source_uri(raw_uri: str, *, resolve_dns: bool = False) -> 
                 int(HTTPStatus.BAD_REQUEST),
             )
         # Inspect supplementary web-seed, tracker (HTTP/HTTPS/UDP/WS/WSS), and BEP-9 peer endpoints for SSRF!
-        for url_param_key in ("xs", "as", "ws"):
-            for sub_url in params.get(url_param_key) or []:
-                sub_clean = sub_url.strip()
-                if sub_clean:
-                    _assert_public_host(sub_clean, resolve_dns=resolve_dns, allowed_schemes=("http", "https"))
-        for tr_url in params.get("tr") or []:
-            tr_clean = tr_url.strip()
-            if tr_clean:
-                _assert_public_host(
-                    tr_clean,
-                    resolve_dns=resolve_dns,
-                    allowed_schemes=("http", "https", "udp", "ws", "wss"),
-                )
-        for pe_addr in params.get("x.pe") or []:
-            pe_clean = pe_addr.strip()
-            if pe_clean:
-                _assert_public_host(f"http://{pe_clean}", resolve_dns=resolve_dns, allowed_schemes=("http",))
+        for raw_k, vals in params.items():
+            low_k = raw_k.lower()
+            if low_k in ("xs", "as", "ws") or re.fullmatch(r"(?:xs|as|ws)\.[0-9]+", low_k):
+                for sub_url in vals:
+                    sub_clean = sub_url.strip()
+                    if sub_clean:
+                        _assert_public_host(sub_clean, resolve_dns=resolve_dns, allowed_schemes=("http", "https"))
+            elif low_k == "tr" or re.fullmatch(r"tr\.[0-9]+", low_k):
+                for tr_url in vals:
+                    tr_clean = tr_url.strip()
+                    if tr_clean:
+                        _assert_public_host(
+                            tr_clean,
+                            resolve_dns=resolve_dns,
+                            allowed_schemes=("http", "https", "udp", "ws", "wss"),
+                        )
+            elif low_k == "x.pe" or re.fullmatch(r"x\.pe\.[0-9]+", low_k):
+                for pe_addr in vals:
+                    pe_clean = pe_addr.strip()
+                    if pe_clean:
+                        _assert_public_host(f"http://{pe_clean}", resolve_dns=resolve_dns, allowed_schemes=("http",))
         return trimmed
 
     _assert_public_host(trimmed, resolve_dns=resolve_dns)
@@ -322,14 +350,18 @@ def _extract_btih_hex(uri: str) -> str | None:
     if not uri.lower().startswith("magnet:?"):
         return None
     params = urllib.parse.parse_qs(uri[uri.index("?") + 1 :])
-    for xt in params.get("xt") or []:
-        cleaned = xt.strip()
-        if cleaned.lower().startswith("urn:btih:"):
-            raw_hash = cleaned[9:]
-            if re.fullmatch(r"[0-9a-fA-F]{40}", raw_hash):
-                return raw_hash.lower()
-            if re.fullmatch(r"[A-Za-z2-7]{32}", raw_hash):
-                return base64.b32decode(raw_hash.upper()).hex().lower()
+    for raw_k, vals in params.items():
+        low_k = raw_k.lower()
+        if low_k != "xt" and not re.fullmatch(r"xt\.[0-9]+", low_k):
+            continue
+        for xt in vals:
+            cleaned = xt.strip()
+            if cleaned.lower().startswith("urn:btih:"):
+                raw_hash = cleaned[9:]
+                if re.fullmatch(r"[0-9a-fA-F]{40}", raw_hash):
+                    return raw_hash.lower()
+                if re.fullmatch(r"[A-Za-z2-7]{32}", raw_hash):
+                    return base64.b32decode(raw_hash.upper()).hex().lower()
     return None
 
 
@@ -533,9 +565,12 @@ class MotrixServerRpcDriver:
         transition_phase = str(detail.get("transitionPhase") or "idle").strip().lower()
         total_bytes = int(detail.get("totalBytes") or 0)
         downloaded_bytes = int(detail.get("downloadedBytes") or 0)
-        save_dir = str(detail.get("saveDir") or "").strip()
-        final_path = str(detail.get("finalPath") or "").strip()
-        final_name = str(detail.get("finalName") or "").strip()
+        raw_save_dir = detail.get("saveDir")
+        save_dir = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
+        raw_final_path = detail.get("finalPath")
+        final_path = raw_final_path if isinstance(raw_final_path, str) and raw_final_path.strip() else ""
+        raw_final_name = detail.get("finalName")
+        final_name = raw_final_name if isinstance(raw_final_name, str) and raw_final_name.strip() else ""
 
         raw_files = self._call_query("query:getTaskFiles", [engine_gid])
         selected_files: list[dict[str, Any]] = []
@@ -545,8 +580,9 @@ class MotrixServerRpcDriver:
                     continue
                 if f_entry.get("selected", True) is False:
                     continue
-                rel_or_abs = str(f_entry.get("path") or "").strip()
-                if not rel_or_abs:
+                raw_rel_or_abs = f_entry.get("path")
+                rel_or_abs = str(raw_rel_or_abs) if raw_rel_or_abs is not None else ""
+                if not rel_or_abs or not rel_or_abs.strip():
                     continue
                 f_path_obj = Path(rel_or_abs)
                 resolved_str = (
@@ -952,7 +988,8 @@ class QbittorrentWebApiDriver:
             except (TypeError, ValueError):
                 amount_left = -1
         total_size = int(t_info.get("size") or t_info.get("total_size") or 0)
-        save_root = str(t_info.get("save_path") or "").strip()
+        raw_save_root = t_info.get("save_path")
+        save_root = raw_save_root if isinstance(raw_save_root, str) and raw_save_root.strip() else ""
 
         _, raw_files = self._request(
             "GET",
@@ -1193,8 +1230,9 @@ def _verify_engine_manifest_on_disk(
                 "下载引擎文件清单项格式非法",
                 int(HTTPStatus.CONFLICT),
             )
-        raw_path_str = str(entry.get("path") or entry.get("relPath") or "").strip()
-        if not raw_path_str or "\x00" in raw_path_str:
+        raw_path_val = entry.get("path") if entry.get("path") is not None else entry.get("relPath")
+        raw_path_str = str(raw_path_val) if raw_path_val is not None else ""
+        if not raw_path_str or not raw_path_str.strip() or "\x00" in raw_path_str:
             raise SecurityBoundaryError(
                 "ENGINE_MANIFEST_INVALID",
                 "下载引擎返回了空文件路径",
@@ -1336,6 +1374,7 @@ class DownloadBackend:
         self._stop_event = threading.Event()
         self._wake_reconciler = threading.Event()
         self._reconcile_poll_sec = max(0.02, float(reconcile_poll_sec))
+        self._needs_persist_flush = False
         self._state = self._load_state()
         dirty_init = bool(self._state.pop("_promotedPendingSubmissions", False))
         if self._state.pop("_migratedLegacyState", False):
@@ -1628,6 +1667,7 @@ class DownloadBackend:
                 int(HTTPStatus.CONFLICT),
             )
         atomic_write_private_bytes(self.state_file, encoded, mode=0o600)
+        self._needs_persist_flush = False
 
     @staticmethod
     def _public_task_view(task: dict[str, Any]) -> dict[str, Any]:
@@ -2051,6 +2091,11 @@ class DownloadBackend:
 
             if dirty:
                 self._persist_locked()
+            elif self._needs_persist_flush:
+                try:
+                    self._persist_locked()
+                except Exception:
+                    pass
         except Exception:
             for tid in newly_verified_ids:
                 self._delete_task_verified_stats_locked(tid)
@@ -2158,7 +2203,7 @@ class DownloadBackend:
         try:
             self._persist_locked()
         except Exception:
-            pass
+            self._needs_persist_flush = True
         else:
             self._purge_task_artifacts_locked(enq_cleanup_ids)
 
@@ -2297,73 +2342,107 @@ class DownloadBackend:
                     int(HTTPStatus.CONFLICT),
                 )
 
-            norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(norm_save_path)
-            task["savePath"] = norm_save_path
-            preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
+            self.sandbox.ensure_pool_ready()
+            _, pre_host_target = self.sandbox.normalize_logical_and_host_path(norm_save_path)
+            rel_save_segs = pre_host_target.relative_to(self.sandbox.data_root).parts
+            probe_dir = self.sandbox.data_root
+            created_save_dirs: list[Path] = []
+            for seg in rel_save_segs:
+                probe_dir = probe_dir / seg
+                if not probe_dir.exists() and not probe_dir.is_symlink():
+                    created_save_dirs.append(probe_dir)
 
-            existing_engine_gids = {
-                str(t.get("engineGid") or "")
-                for t in self._state["tasks"]
-                if str(t.get("engineGid") or "")
-            }
-            supports_corr = bool(getattr(self.driver, "supports_correlation_tag", False))
-            corr_tag = f"xmhub-{secrets.token_hex(8)}" if supports_corr else ""
-            pre_pending_gid = f"{PENDING_TAG_PREFIX}{corr_tag}" if supports_corr else ""
-            if supports_corr:
-                prev_subs = list(self._state.get("pendingSubmissions") or [])
-                self._state["pendingSubmissions"] = [
-                    *prev_subs,
-                    {
-                        "id": task_id,
-                        "pendingGid": pre_pending_gid,
-                        "savePath": norm_save_path,
-                        "cancelledAt": int(self.wall_clock()),
-                    },
-                ]
-                try:
-                    self._persist_locked()
-                except Exception:
-                    if prev_subs:
-                        self._state["pendingSubmissions"] = prev_subs
-                    else:
-                        self._state.pop("pendingSubmissions", None)
-                    raise
+            def _rollback_created_save_dirs() -> None:
+                for created_dir in reversed(created_save_dirs):
+                    try:
+                        if not created_dir.is_symlink():
+                            created_dir.rmdir()
+                    except OSError:
+                        pass
 
             try:
+                norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(norm_save_path)
+                task["savePath"] = norm_save_path
+                preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
+
+                existing_engine_gids = {
+                    str(t.get("engineGid") or "")
+                    for t in self._state["tasks"]
+                    if str(t.get("engineGid") or "")
+                }
+                supports_corr = bool(getattr(self.driver, "supports_correlation_tag", False))
+                corr_tag = f"xmhub-{secrets.token_hex(8)}" if supports_corr else ""
+                pre_pending_gid = f"{PENDING_TAG_PREFIX}{corr_tag}" if supports_corr else ""
                 if supports_corr:
-                    engine_gid = str(
-                        self.driver.add_uri(
-                            valid_uri,
-                            host_save_dir,
-                            inferred_name,
-                            correlation_tag=corr_tag,
-                        )
-                        or ""
-                    )
-                else:
-                    engine_gid = str(self.driver.add_uri(valid_uri, host_save_dir, inferred_name) or "")
-            except SecurityBoundaryError as add_exc:
-                if supports_corr:
-                    rem_subs = [
-                        s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                    prev_subs = list(self._state.get("pendingSubmissions") or [])
+                    self._state["pendingSubmissions"] = [
+                        *prev_subs,
+                        {
+                            "id": task_id,
+                            "pendingGid": pre_pending_gid,
+                            "savePath": norm_save_path,
+                            "cancelledAt": int(self.wall_clock()),
+                        },
                     ]
-                    if rem_subs:
-                        self._state["pendingSubmissions"] = rem_subs
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        if prev_subs:
+                            self._state["pendingSubmissions"] = prev_subs
+                        else:
+                            self._state.pop("pendingSubmissions", None)
+                        raise
+
+                try:
+                    if supports_corr:
+                        engine_gid = str(
+                            self.driver.add_uri(
+                                valid_uri,
+                                host_save_dir,
+                                inferred_name,
+                                correlation_tag=corr_tag,
+                            )
+                            or ""
+                        )
                     else:
-                        self._state.pop("pendingSubmissions", None)
-                    if not getattr(add_exc, "add_rejected", False) and add_exc.code != "ENGINE_UNCONFIGURED":
+                        engine_gid = str(self.driver.add_uri(valid_uri, host_save_dir, inferred_name) or "")
+                except SecurityBoundaryError as add_exc:
+                    if supports_corr:
+                        rem_subs = [
+                            s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                        ]
+                        if rem_subs:
+                            self._state["pendingSubmissions"] = rem_subs
+                        else:
+                            self._state.pop("pendingSubmissions", None)
+                        if not getattr(add_exc, "add_rejected", False) and add_exc.code != "ENGINE_UNCONFIGURED":
+                            self._enqueue_cancelled_pending_locked(
+                                task_id=task_id,
+                                pending_gid=pre_pending_gid,
+                                norm_save_path=norm_save_path,
+                            )
+                        else:
+                            try:
+                                self._persist_locked()
+                            except Exception:
+                                self._needs_persist_flush = True
+                    raise
+                except Exception:
+                    if supports_corr:
+                        rem_subs = [
+                            s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                        ]
+                        if rem_subs:
+                            self._state["pendingSubmissions"] = rem_subs
+                        else:
+                            self._state.pop("pendingSubmissions", None)
                         self._enqueue_cancelled_pending_locked(
                             task_id=task_id,
                             pending_gid=pre_pending_gid,
                             norm_save_path=norm_save_path,
                         )
-                    else:
-                        try:
-                            self._persist_locked()
-                        except Exception:
-                            pass
-                raise
-            except Exception:
+                    raise
+
                 if supports_corr:
                     rem_subs = [
                         s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
@@ -2372,71 +2451,59 @@ class DownloadBackend:
                         self._state["pendingSubmissions"] = rem_subs
                     else:
                         self._state.pop("pendingSubmissions", None)
-                    self._enqueue_cancelled_pending_locked(
-                        task_id=task_id,
-                        pending_gid=pre_pending_gid,
-                        norm_save_path=norm_save_path,
-                    )
-                raise
 
-            if supports_corr:
-                rem_subs = [
-                    s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
-                ]
-                if rem_subs:
-                    self._state["pendingSubmissions"] = rem_subs
-                else:
-                    self._state.pop("pendingSubmissions", None)
-
-            engine_gid = engine_gid.strip()
-            if not engine_gid:
-                if supports_corr:
-                    self._enqueue_cancelled_pending_locked(
-                        task_id=task_id,
-                        pending_gid=pre_pending_gid,
-                        norm_save_path=norm_save_path,
-                    )
-                raise SecurityBoundaryError(
-                    "ENGINE_RPC_ERROR",
-                    "下载引擎未返回有效的任务标识",
-                    int(HTTPStatus.BAD_GATEWAY),
-                )
-
-            if not engine_gid.startswith(PENDING_TAG_PREFIX):
-                if engine_gid in existing_engine_gids:
+                engine_gid = engine_gid.strip()
+                if not engine_gid:
                     if supports_corr:
+                        self._enqueue_cancelled_pending_locked(
+                            task_id=task_id,
+                            pending_gid=pre_pending_gid,
+                            norm_save_path=norm_save_path,
+                        )
+                    raise SecurityBoundaryError(
+                        "ENGINE_RPC_ERROR",
+                        "下载引擎未返回有效的任务标识",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+
+                if not engine_gid.startswith(PENDING_TAG_PREFIX):
+                    if engine_gid in existing_engine_gids:
+                        if supports_corr:
+                            try:
+                                self._persist_locked()
+                            except Exception:
+                                self._needs_persist_flush = True
+                        raise SecurityBoundaryError(
+                            "DUPLICATE_DOWNLOAD_TASK",
+                            "该下载任务已存在于引擎队列中，请勿重复添加",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                task["engineGid"] = engine_gid
+                task["etaText"] = (
+                    "引擎已接单 · 正在拉取远端种子元数据"
+                    if engine_gid.startswith(PENDING_TAG_PREFIX)
+                    else "正在建立连接…"
+                )
+                try:
+                    self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
+                    self._state["tasks"].insert(0, task)
+                    self._persist_locked()
+                except Exception:
+                    self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                    self._delete_task_artifacts_locked(task_id)
+                    deleted_immediately = self._rollback_newly_added_engine_task_locked(
+                        engine_gid, existing_engine_gids, task_id, norm_save_path
+                    )
+                    if supports_corr and deleted_immediately:
                         try:
                             self._persist_locked()
                         except Exception:
-                            pass
-                    raise SecurityBoundaryError(
-                        "DUPLICATE_DOWNLOAD_TASK",
-                        "该下载任务已存在于引擎队列中，请勿重复添加",
-                        int(HTTPStatus.CONFLICT),
-                    )
-            task["engineGid"] = engine_gid
-            task["etaText"] = (
-                "引擎已接单 · 正在拉取远端种子元数据"
-                if engine_gid.startswith(PENDING_TAG_PREFIX)
-                else "正在建立连接…"
-            )
-            try:
-                self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
-                self._state["tasks"].insert(0, task)
-                self._persist_locked()
+                            self._needs_persist_flush = True
+                    raise
+                return self._public_task_view(task)
             except Exception:
-                self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
-                self._delete_task_artifacts_locked(task_id)
-                deleted_immediately = self._rollback_newly_added_engine_task_locked(
-                    engine_gid, existing_engine_gids, task_id, norm_save_path
-                )
-                if supports_corr and deleted_immediately:
-                    try:
-                        self._persist_locked()
-                    except Exception:
-                        pass
+                _rollback_created_save_dirs()
                 raise
-            return self._public_task_view(task)
 
     def report_engine_progress(
         self,
@@ -2549,15 +2616,17 @@ class DownloadBackend:
                             except Exception:
                                 pass
                 else:
-                    other_name = str(other.get("name") or "").strip()
-                    if other_name and "\x00" not in other_name:
+                    raw_other_name = other.get("name")
+                    other_name = str(raw_other_name) if raw_other_name is not None else ""
+                    if other_name and other_name.strip() and "\x00" not in other_name:
                         try:
                             sibling_protected_paths.add(_norm_host_leaf(other_save_root / other_name))
                         except Exception:
                             pass
                 continue
-            other_name = str(other.get("name") or "").strip()
-            if other_name and "\x00" not in other_name and other_name not in (".", ".."):
+            raw_other_name = other.get("name")
+            other_name = str(raw_other_name) if raw_other_name is not None else ""
+            if other_name and other_name.strip() and "\x00" not in other_name and other_name not in (".", ".."):
                 oname_cand = other_save_root / other_name
                 sibling_protected_paths.add(_norm_host_leaf(oname_cand))
                 sibling_protected_paths.add(
@@ -2582,8 +2651,9 @@ class DownloadBackend:
                 if not isinstance(of_entry, dict):
                     continue
                 for key_name in ("path", "relPath"):
-                    oraw = str(of_entry.get(key_name) or "").strip()
-                    if not oraw or "\x00" in oraw:
+                    raw_oval = of_entry.get(key_name)
+                    oraw = str(raw_oval) if raw_oval is not None else ""
+                    if not oraw or not oraw.strip() or "\x00" in oraw:
                         continue
                     op = Path(oraw)
                     ocand = op if op.is_absolute() else (other_save_root / op)
@@ -2614,8 +2684,9 @@ class DownloadBackend:
             for f_entry in manifest_files_raw:
                 if not isinstance(f_entry, dict):
                     continue
-                raw_f = str(f_entry.get("path") or f_entry.get("relPath") or "").strip()
-                if not raw_f or "\x00" in raw_f:
+                raw_f_val = f_entry.get("path") if f_entry.get("path") is not None else f_entry.get("relPath")
+                raw_f = str(raw_f_val) if raw_f_val is not None else ""
+                if not raw_f or not raw_f.strip() or "\x00" in raw_f:
                     continue
                 raw_p = Path(raw_f)
                 cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
@@ -2799,6 +2870,12 @@ class DownloadBackend:
                         gid = resolved_gid
 
             if action == "pause":
+                if task.get("serverConfirmedCompleted"):
+                    raise SecurityBoundaryError(
+                        "TASK_ALREADY_COMPLETED",
+                        "已完成落盘核验的下载任务不可暂停",
+                        int(HTTPStatus.CONFLICT),
+                    )
                 self.driver.apply_action(gid, "pause")
                 prev_state = copy.deepcopy(self._state)
                 try:
