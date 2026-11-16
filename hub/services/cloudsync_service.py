@@ -3212,6 +3212,13 @@ class RealHttpCloudProviderGateway:
         self._qr_115_meta: dict[str, dict[str, str]] = {}
         self._pkce_lock = threading.Lock()
 
+    def evict_qr_session_meta(self, qr_code_token: str) -> None:
+        if not qr_code_token:
+            return
+        with self._pkce_lock:
+            self._pkce_verifiers.pop(qr_code_token, None)
+            self._qr_115_meta.pop(qr_code_token, None)
+
     def seed_qr_session_meta(self, qr_code_token: str, meta: dict[str, Any]) -> None:
         if not qr_code_token or not isinstance(meta, dict):
             return
@@ -4341,7 +4348,12 @@ class CloudSyncBackend:
                     "暂停当前传输任务或保存断点失败，已保留原 App ID 与账号会话",
                     int(HTTPStatus.CONFLICT),
                 ) from exc
-            return self.get_status()
+            old_pending = snapshot_before.get("pendingQr")
+            old_qr_token = str(old_pending.get("qrCodeToken") or "") if isinstance(old_pending, dict) else ""
+            result_status = self.get_status()
+        if old_qr_token and old_qr_token != str(qr_meta["qrCodeToken"]):
+            self._evict_gateway_qr_meta(old_qr_token)
+        return result_status
 
     def start_qr_session(self) -> dict[str, Any]:
         with self._lock:
@@ -4376,33 +4388,62 @@ class CloudSyncBackend:
             )
             raise SecurityBoundaryError(exc.reason, exc.message, status_code) from exc
 
+        stale_new_qr_token = ""
+        old_qr_token = ""
         with self._lifecycle_lock, self._lock:
             if (
                 int(self._state["sessionEpoch"]) != expected_epoch
                 or str(self._state.get("savedAppId") or "").strip() != saved_app_id
             ):
-                return self.get_status()
-            now = int(self.wall_clock())
-            prev_exc = self._state.get("exceptionType")
-            prev_pending = copy.deepcopy(self._state.get("pendingQr"))
-            self._state["exceptionType"] = None
-            self._state["pendingQr"] = {
-                "appId": saved_app_id,
-                "qrCodeToken": str(qr_meta["qrCodeToken"]),
-                "qrUrl": str(qr_meta.get("qrUrl") or ""),
-                "qrTime": str(qr_meta.get("qrTime") or ""),
-                "qrSign": str(qr_meta.get("qrSign") or ""),
-                "codeVerifier": str(qr_meta.get("codeVerifier") or ""),
-                "issuedAt": now,
-                "expiresAt": now + max(30, int(qr_meta.get("expiresInSec") or 300)),
-            }
+                stale_new_qr_token = str(qr_meta.get("qrCodeToken") or "")
+                result_status = self.get_status()
+            else:
+                now = int(self.wall_clock())
+                prev_exc = self._state.get("exceptionType")
+                prev_pending = copy.deepcopy(self._state.get("pendingQr"))
+                self._state["exceptionType"] = None
+                self._state["pendingQr"] = {
+                    "appId": saved_app_id,
+                    "qrCodeToken": str(qr_meta["qrCodeToken"]),
+                    "qrUrl": str(qr_meta.get("qrUrl") or ""),
+                    "qrTime": str(qr_meta.get("qrTime") or ""),
+                    "qrSign": str(qr_meta.get("qrSign") or ""),
+                    "codeVerifier": str(qr_meta.get("codeVerifier") or ""),
+                    "issuedAt": now,
+                    "expiresAt": now + max(30, int(qr_meta.get("expiresInSec") or 300)),
+                }
+                try:
+                    self._persist_locked()
+                except Exception:
+                    self._state["exceptionType"] = prev_exc
+                    self._state["pendingQr"] = prev_pending
+                    raise
+                old_qr_token = str(prev_pending.get("qrCodeToken") or "") if isinstance(prev_pending, dict) else ""
+                result_status = self.get_status()
+        if stale_new_qr_token:
+            self._evict_gateway_qr_meta(stale_new_qr_token)
+        elif old_qr_token and old_qr_token != str(qr_meta["qrCodeToken"]):
+            self._evict_gateway_qr_meta(old_qr_token)
+        return result_status
+
+    def _evict_gateway_qr_meta(self, qr_token: str | None) -> None:
+        if not qr_token:
+            return
+        evict_fn = getattr(self.gateway, "evict_qr_session_meta", None)
+        if callable(evict_fn):
+            evict_fn(qr_token)
+
+    def _sanitize_expired_pending_qr_locked(self, pending: dict[str, Any]) -> None:
+        if pending.get("codeVerifier") or pending.get("qrSign"):
+            prev_verifier = pending.get("codeVerifier")
+            prev_sign = pending.get("qrSign")
+            pending["codeVerifier"] = ""
+            pending["qrSign"] = ""
             try:
                 self._persist_locked()
-            except Exception:
-                self._state["exceptionType"] = prev_exc
-                self._state["pendingQr"] = prev_pending
-                raise
-            return self.get_status()
+            except (OSError, SecurityBoundaryError):
+                pending["codeVerifier"] = prev_verifier
+                pending["qrSign"] = prev_sign
 
     def _is_qr_poll_still_current_locked(
         self,
@@ -4433,6 +4474,7 @@ class CloudSyncBackend:
             return lock
 
     def poll_qr_session(self) -> dict[str, Any]:
+        expired_early: tuple[dict[str, Any], str] | None = None
         with self._lock:
             expected_epoch = int(self._state["sessionEpoch"])
             saved_app_id = str(self._state.get("savedAppId") or "").strip()
@@ -4445,20 +4487,20 @@ class CloudSyncBackend:
                     int(HTTPStatus.BAD_REQUEST),
                 )
             if int(pending.get("expiresAt") or 0) < now:
-                if pending.get("codeVerifier") or pending.get("qrSign"):
-                    prev_verifier = pending.get("codeVerifier")
-                    prev_sign = pending.get("qrSign")
-                    pending["codeVerifier"] = ""
-                    pending["qrSign"] = ""
-                    try:
-                        self._persist_locked()
-                    except (OSError, SecurityBoundaryError):
-                        pending["codeVerifier"] = prev_verifier
-                        pending["qrSign"] = prev_sign
-                return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
-            qr_token = str(pending["qrCodeToken"])
+                self._sanitize_expired_pending_qr_locked(pending)
+                expired_early = (
+                    {**self.get_status(), "pollStatus": "expired", "qrExpired": True},
+                    str(pending.get("qrCodeToken") or ""),
+                )
+            else:
+                qr_token = str(pending["qrCodeToken"])
+        if expired_early is not None:
+            status_payload, expired_qr_token = expired_early
+            self._evict_gateway_qr_meta(expired_qr_token)
+            return status_payload
 
         with self._get_qr_poll_lock(qr_token):
+            expired_in_lock: dict[str, Any] | None = None
             with self._lock:
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
@@ -4466,8 +4508,13 @@ class CloudSyncBackend:
                 assert isinstance(pending_cur, dict)
                 now_cur = int(self.wall_clock())
                 if int(pending_cur.get("expiresAt") or 0) < now_cur:
-                    return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
-                pending_snapshot = dict(pending_cur)
+                    self._sanitize_expired_pending_qr_locked(pending_cur)
+                    expired_in_lock = {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
+                else:
+                    pending_snapshot = dict(pending_cur)
+            if expired_in_lock is not None:
+                self._evict_gateway_qr_meta(qr_token)
+                return expired_in_lock
 
             seed_fn = getattr(self.gateway, "seed_qr_session_meta", None)
             if callable(seed_fn):
@@ -4506,7 +4553,9 @@ class CloudSyncBackend:
                         except Exception:
                             self._state["pendingQr"] = prev_pending
                             raise
-                    return {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
+                    expired_result = {**self.get_status(), "pollStatus": "expired", "qrExpired": True}
+                self._evict_gateway_qr_meta(qr_token)
+                return expired_result
             if status_str != "authorized":
                 with self._lifecycle_lock, self._lock:
                     if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
@@ -4623,7 +4672,9 @@ class CloudSyncBackend:
                         except OSError:
                             pass
                     raise
-                return {**self.get_status(), "pollStatus": "authorized"}
+                auth_result = {**self.get_status(), "pollStatus": "authorized"}
+            self._evict_gateway_qr_meta(qr_token)
+            return auth_result
 
     def _get_refresh_lock(self, account_id: str) -> threading.Lock:
         with self._lock:
@@ -5393,6 +5444,17 @@ class CloudSyncBackend:
             dirs = self.sandbox.list_directories(parent_path)
             return created, dirs
 
+    def _remove_managed_dir(self, dir_path: Path) -> None:
+        if not (dir_path.exists() and not dir_path.is_symlink()):
+            return
+        if self._has_custom_artifact_remover:
+            try:
+                self._artifact_remover(dir_path)
+            except IsADirectoryError:
+                shutil.rmtree(dir_path)
+        else:
+            shutil.rmtree(dir_path)
+
     def _reclaim_deferred_partials_locked(self, acct: dict[str, Any], *, pool_ready: bool) -> bool:
         pending = list(acct.get("deferredPartialCleanup") or [])
         if not pending:
@@ -5425,14 +5487,7 @@ class CloudSyncBackend:
                 remaining.append(str(dir_path))
                 continue
             try:
-                if dir_path.exists() and not dir_path.is_symlink():
-                    if self._has_custom_artifact_remover:
-                        try:
-                            self._artifact_remover(dir_path)
-                        except IsADirectoryError:
-                            shutil.rmtree(dir_path)
-                    else:
-                        shutil.rmtree(dir_path)
+                self._remove_managed_dir(dir_path)
             except OSError:
                 remaining.append(str(dir_path))
         if remaining != pending:
@@ -5742,8 +5797,13 @@ class CloudSyncBackend:
                             return False
                         sess_path = _upload_session_path_unlocked(session_key)
                         ensure_private_dir(sess_path.parent, mode=0o700)
-                        atomic_write_private_bytes(sess_path, encoded, mode=0o600)
                         _record_partial_locked(sess_path)
+                        try:
+                            atomic_write_private_bytes(sess_path, encoded, mode=0o600)
+                        except Exception:
+                            if not sess_path.exists():
+                                _unrecord_partial_locked(sess_path)
+                            raise
                         return True
 
                 def clear_upload_state(
@@ -6200,14 +6260,34 @@ class CloudSyncBackend:
                         self._persist_locked()
                     except (OSError, SecurityBoundaryError):
                         pass
-                manifests_dir = (
-                    self.state_dir / "accounts" / self._account_storage_slug(active_id) / "manifests"
-                )
+                acct_dir = self.state_dir / "accounts" / self._account_storage_slug(active_id)
+                cleanup_failures: list[str] = []
+                partials_dir = acct_dir / "partials"
+                if partials_dir.is_dir() and not partials_dir.is_symlink():
+                    for sp in partials_dir.glob(f"{task_id}-*.upload-session.json"):
+                        try:
+                            self._safe_remove_partial_artifact(sp, check_exists=True)
+                        except OSError:
+                            cleanup_failures.append(str(sp))
+                manifests_dir = acct_dir / "manifests"
                 if manifests_dir.is_dir() and not manifests_dir.is_symlink():
                     for mf in manifests_dir.glob(f"{task_id}-*.manifest.json"):
                         try:
-                            self._artifact_remover(mf)
+                            self._safe_remove_partial_artifact(mf, check_exists=True)
                         except OSError:
+                            cleanup_failures.append(str(mf))
+                if cleanup_failures:
+                    deferred_after = list(acct.get("deferredPartialCleanup") or [])
+                    changed = False
+                    for cf in cleanup_failures:
+                        if cf not in deferred_after:
+                            deferred_after.append(cf)
+                            changed = True
+                    if changed:
+                        acct["deferredPartialCleanup"] = deferred_after
+                        try:
+                            self._persist_locked()
+                        except (OSError, SecurityBoundaryError):
                             pass
                 return {"ok": True, "deletedTaskId": task_id}
             if action == "pause":
@@ -6309,142 +6389,178 @@ class CloudSyncBackend:
             expected_session_epoch,
             require=require_expected_identity,
         )
-        with self._lifecycle_lock, self._lock:
-            active_id = self._state.get("activeAccountId")
-            if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
-                if cleaned_expected_acct is not None or checked_expected_epoch is not None:
-                    raise SecurityBoundaryError(
-                        "ACCOUNT_NOT_CONNECTED",
-                        "当前无已连接账号或账号已退出，请刷新页面核对",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                return {
-                    **self.get_status(),
-                    "alreadyLoggedOut": True,
-                }
-            self._assert_expected_identity_locked(
-                active_id=active_id,
-                expected_account_id=cleaned_expected_acct,
-                expected_session_epoch=checked_expected_epoch,
-                require=require_expected_identity,
-                action_hint="执行退出或清理",
-            )
+        evict_qr_token = ""
+        try:
+            with self._lifecycle_lock, self._lock:
+                active_id = self._state.get("activeAccountId")
+                if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                    if cleaned_expected_acct is not None or checked_expected_epoch is not None:
+                        raise SecurityBoundaryError(
+                            "ACCOUNT_NOT_CONNECTED",
+                            "当前无已连接账号或账号已退出，请刷新页面核对",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    return {
+                        **self.get_status(),
+                        "alreadyLoggedOut": True,
+                    }
+                self._assert_expected_identity_locked(
+                    active_id=active_id,
+                    expected_account_id=cleaned_expected_acct,
+                    expected_session_epoch=checked_expected_epoch,
+                    require=require_expected_identity,
+                    action_hint="执行退出或清理",
+                )
 
-            acct = self._state["accounts"][active_id]
-            if not wipe_local_data:
-                snapshot_before = copy.deepcopy(self._state)
+                acct = self._state["accounts"][active_id]
+                if not wipe_local_data:
+                    snapshot_before = copy.deepcopy(self._state)
+                    prev_queue = list(self._job_queue)
+                    try:
+                        self._fence_and_quiesce_account_locked(active_id)
+                        self._pause_and_checkpoint_account_locked(active_id, bump_run_seq=False)
+                        acct = self._state["accounts"][active_id]
+                        acct["accessToken"] = ""
+                        acct["refreshToken"] = ""
+                        self._transfer_pending_cleanup_to_deferred_locked(active_id, acct)
+                        self._state["activeAccountId"] = None
+                        self._state["pendingQr"] = None
+                        self._state["exceptionType"] = None
+                        self._persist_locked()
+                    except Exception as exc:
+                        self._state = snapshot_before
+                        self._job_queue = prev_queue
+                        self._reconcile_restored_jobs_locked()
+                        raise SecurityBoundaryError(
+                            "pause_failed",
+                            "暂停任务或保存断点失败，账号仍保持已连接状态。",
+                            int(HTTPStatus.CONFLICT),
+                        ) from exc
+                    old_pending = snapshot_before.get("pendingQr")
+                    if isinstance(old_pending, dict):
+                        evict_qr_token = str(old_pending.get("qrCodeToken") or "")
+                    return self.get_status()
+
+                # Level 2: Fence off all queued & in-flight transfer jobs for this account under lock BEFORE deleting artifacts
+                acct_snapshot = copy.deepcopy(acct)
+                prev_epoch = int(self._state["sessionEpoch"])
                 prev_queue = list(self._job_queue)
-                try:
-                    self._fence_and_quiesce_account_locked(active_id)
-                    self._pause_and_checkpoint_account_locked(active_id, bump_run_seq=False)
-                    acct = self._state["accounts"][active_id]
-                    acct["accessToken"] = ""
-                    acct["refreshToken"] = ""
-                    self._transfer_pending_cleanup_to_deferred_locked(active_id, acct)
-                    self._state["activeAccountId"] = None
-                    self._state["pendingQr"] = None
-                    self._state["exceptionType"] = None
-                    self._persist_locked()
-                except Exception as exc:
-                    self._state = snapshot_before
-                    self._job_queue = prev_queue
-                    self._reconcile_restored_jobs_locked()
-                    raise SecurityBoundaryError(
-                        "pause_failed",
-                        "暂停任务或保存断点失败，账号仍保持已连接状态。",
-                        int(HTTPStatus.CONFLICT),
-                    ) from exc
-                return self.get_status()
+                prev_active = self._state.get("activeAccountId")
+                prev_qr = self._state.get("pendingQr")
+                prev_exc = self._state.get("exceptionType")
 
-            # Level 2: Fence off all queued & in-flight transfer jobs for this account under lock BEFORE deleting artifacts
-            acct_snapshot = copy.deepcopy(acct)
-            prev_epoch = int(self._state["sessionEpoch"])
-            prev_queue = list(self._job_queue)
-            prev_active = self._state.get("activeAccountId")
-            prev_qr = self._state.get("pendingQr")
-            prev_exc = self._state.get("exceptionType")
+                acct["schedulerFrozen"] = True
+                self._state["sessionEpoch"] = prev_epoch + 1
+                for task in acct.get("tasks") or []:
+                    task["runSeq"] = int(task.get("runSeq", 0)) + 1
+                    if not task.get("serverConfirmedCompleted"):
+                        task["status"] = "paused"
+                self._job_queue = [j for j in self._job_queue if j[1] != active_id]
 
-            acct["schedulerFrozen"] = True
-            self._state["sessionEpoch"] = prev_epoch + 1
-            for task in acct.get("tasks") or []:
-                task["runSeq"] = int(task.get("runSeq", 0)) + 1
-                if not task.get("serverConfirmedCompleted"):
-                    task["status"] = "paused"
-            self._job_queue = [j for j in self._job_queue if j[1] != active_id]
+                completed_summary = self._collect_completed_paths(acct)
+                acct["completedPaths"] = completed_summary
 
-            completed_summary = self._collect_completed_paths(acct)
-            acct["completedPaths"] = completed_summary
+                if not self._wait_for_account_io_quiescence_locked(active_id):
+                    pool_ready = self.sandbox.is_pool_ready()
+                    pending = self._collect_account_wipe_candidates_locked(active_id, acct, pool_ready=pool_ready)
+                    acct["cleanupPendingArtifacts"] = pending or [
+                        str(self.state_dir / "accounts" / self._account_storage_slug(active_id))
+                    ]
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        acct.clear()
+                        acct.update(acct_snapshot)
+                        self._state["sessionEpoch"] = prev_epoch
+                        self._job_queue = prev_queue
+                        self._reconcile_restored_jobs_locked()
+                        raise
+                    return {
+                        "ok": False,
+                        "logoutFailure": "cleanup_incomplete",
+                        "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
+                        "completedPaths": completed_summary,
+                        "remainingArtifactCount": len(acct["cleanupPendingArtifacts"]),
+                        "sessionEpoch": int(self._state["sessionEpoch"]),
+                        "activeAccountId": active_id,
+                    }
 
-            if not self._wait_for_account_io_quiescence_locked(active_id):
+                if self._state.get("activeAccountId") != active_id:
+                    return {
+                        **self.get_status(),
+                        "alreadyLoggedOut": True,
+                    }
+
                 pool_ready = self.sandbox.is_pool_ready()
-                pending = self._collect_account_wipe_candidates_locked(active_id, acct, pool_ready=pool_ready)
-                acct["cleanupPendingArtifacts"] = pending or [
-                    str(self.state_dir / "accounts" / self._account_storage_slug(active_id))
-                ]
-                try:
-                    self._persist_locked()
-                except Exception:
-                    acct.clear()
-                    acct.update(acct_snapshot)
-                    self._state["sessionEpoch"] = prev_epoch
-                    self._job_queue = prev_queue
-                    self._reconcile_restored_jobs_locked()
-                    raise
-                return {
-                    "ok": False,
-                    "logoutFailure": "cleanup_incomplete",
-                    "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
-                    "completedPaths": completed_summary,
-                    "remainingArtifactCount": len(acct["cleanupPendingArtifacts"]),
-                    "sessionEpoch": int(self._state["sessionEpoch"]),
-                    "activeAccountId": active_id,
-                }
-
-            if self._state.get("activeAccountId") != active_id:
-                return {
-                    **self.get_status(),
-                    "alreadyLoggedOut": True,
-                }
-
-            pool_ready = self.sandbox.is_pool_ready()
-            candidate_artifacts = self._collect_account_wipe_candidates_locked(
-                active_id, acct, pool_ready=pool_ready
-            )
-            dir_candidates: list[Path] = []
-            failed_artifacts: list[str] = []
-            for artifact_str in candidate_artifacts:
-                artifact_path = Path(artifact_str)
-                if self._is_pool_path(artifact_path):
-                    if not pool_ready:
-                        failed_artifacts.append(artifact_str)
+                candidate_artifacts = self._collect_account_wipe_candidates_locked(
+                    active_id, acct, pool_ready=pool_ready
+                )
+                dir_candidates: list[Path] = []
+                failed_artifacts: list[str] = []
+                for artifact_str in candidate_artifacts:
+                    artifact_path = Path(artifact_str)
+                    if self._is_pool_path(artifact_path):
+                        if not pool_ready:
+                            failed_artifacts.append(artifact_str)
+                            continue
+                        try:
+                            if not self._verify_pool_artifact_parent_chain(artifact_path):
+                                continue
+                        except OSError:
+                            failed_artifacts.append(artifact_str)
+                            continue
+                    if artifact_path.is_dir() and not artifact_path.is_symlink():
+                        dir_candidates.append(artifact_path)
                         continue
                     try:
-                        if not self._verify_pool_artifact_parent_chain(artifact_path):
-                            continue
+                        self._safe_remove_partial_artifact(artifact_path, check_exists=True)
                     except OSError:
                         failed_artifacts.append(artifact_str)
+                for dir_path in dir_candidates:
+                    if any(Path(f) == dir_path or dir_path in Path(f).parents for f in failed_artifacts):
+                        failed_artifacts.append(str(dir_path))
                         continue
-                if artifact_path.is_dir() and not artifact_path.is_symlink():
-                    dir_candidates.append(artifact_path)
-                    continue
-                try:
-                    self._safe_remove_partial_artifact(artifact_path, check_exists=True)
-                except OSError:
-                    failed_artifacts.append(artifact_str)
-            for dir_path in dir_candidates:
-                if any(Path(f) == dir_path or dir_path in Path(f).parents for f in failed_artifacts):
-                    failed_artifacts.append(str(dir_path))
-                    continue
-                try:
-                    if dir_path.exists() and not dir_path.is_symlink():
-                        shutil.rmtree(dir_path)
-                except OSError:
-                    failed_artifacts.append(str(dir_path))
+                    try:
+                        self._remove_managed_dir(dir_path)
+                    except OSError:
+                        failed_artifacts.append(str(dir_path))
 
-            if failed_artifacts:
-                # Keep activeAccountId bound so user can click "继续清理" (`continue_cleanup`) for the same account!
-                acct["cleanupPendingArtifacts"] = failed_artifacts
+                if failed_artifacts:
+                    # Keep activeAccountId bound so user can click "继续清理" (`continue_cleanup`) for the same account!
+                    acct["cleanupPendingArtifacts"] = failed_artifacts
+                    acct["deferredPartialCleanup"] = []
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        acct.clear()
+                        acct.update(acct_snapshot)
+                        self._state["sessionEpoch"] = prev_epoch
+                        self._job_queue = prev_queue
+                        self._reconcile_restored_jobs_locked()
+                        raise
+                    return {
+                        "ok": False,
+                        "logoutFailure": "cleanup_incomplete",
+                        "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
+                        "completedPaths": completed_summary,
+                        "remainingArtifactCount": len(failed_artifacts),
+                        "sessionEpoch": int(self._state["sessionEpoch"]),
+                        "activeAccountId": active_id,
+                    }
+
+                # All managed partials and caches deleted -> clear account metadata while keeping completedPaths summary & savedAppId
+                acct["tasks"] = []
+                acct["checkpoints"] = {}
+                acct["directoryCache"] = {}
+                acct["incrementalManifest"] = {}
+                acct["logs"] = []
+                acct["cleanupPendingArtifacts"] = []
                 acct["deferredPartialCleanup"] = []
+                acct["accessToken"] = ""
+                acct["refreshToken"] = ""
+                self._state["activeAccountId"] = None
+                self._state["pendingQr"] = None
+                self._state["exceptionType"] = None
                 try:
                     self._persist_locked()
                 except Exception:
@@ -6452,47 +6568,20 @@ class CloudSyncBackend:
                     acct.update(acct_snapshot)
                     self._state["sessionEpoch"] = prev_epoch
                     self._job_queue = prev_queue
+                    self._state["activeAccountId"] = prev_active
+                    self._state["pendingQr"] = prev_qr
+                    self._state["exceptionType"] = prev_exc
                     self._reconcile_restored_jobs_locked()
                     raise
+                if isinstance(prev_qr, dict):
+                    evict_qr_token = str(prev_qr.get("qrCodeToken") or "")
                 return {
-                    "ok": False,
-                    "logoutFailure": "cleanup_incomplete",
-                    "error": "部分缓存或未完成分片尚未清理完毕，账号暂未退出。",
+                    **self.get_status(),
                     "completedPaths": completed_summary,
-                    "remainingArtifactCount": len(failed_artifacts),
-                    "sessionEpoch": int(self._state["sessionEpoch"]),
-                    "activeAccountId": active_id,
                 }
-
-            # All managed partials and caches deleted -> clear account metadata while keeping completedPaths summary & savedAppId
-            acct["tasks"] = []
-            acct["checkpoints"] = {}
-            acct["directoryCache"] = {}
-            acct["incrementalManifest"] = {}
-            acct["logs"] = []
-            acct["cleanupPendingArtifacts"] = []
-            acct["deferredPartialCleanup"] = []
-            acct["accessToken"] = ""
-            acct["refreshToken"] = ""
-            self._state["activeAccountId"] = None
-            self._state["pendingQr"] = None
-            self._state["exceptionType"] = None
-            try:
-                self._persist_locked()
-            except Exception:
-                acct.clear()
-                acct.update(acct_snapshot)
-                self._state["sessionEpoch"] = prev_epoch
-                self._job_queue = prev_queue
-                self._state["activeAccountId"] = prev_active
-                self._state["pendingQr"] = prev_qr
-                self._state["exceptionType"] = prev_exc
-                self._reconcile_restored_jobs_locked()
-                raise
-            return {
-                **self.get_status(),
-                "completedPaths": completed_summary,
-            }
+        finally:
+            if evict_qr_token:
+                self._evict_gateway_qr_meta(evict_qr_token)
 
 
 class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
@@ -6655,6 +6744,8 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
                 int(HTTPStatus.BAD_REQUEST),
             )
         if content_len > max_bytes:
+            self._drain_small_request_body(max_bytes=65536)
+            self.close_connection = True
             raise SecurityBoundaryError(
                 "PAYLOAD_OUT_OF_BOUNDS",
                 f"请求体大小不得超过 {max_bytes} 字节",

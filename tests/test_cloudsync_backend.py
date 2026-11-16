@@ -9415,6 +9415,239 @@ class CloudSyncBackendTest(unittest.TestCase):
                 finally:
                     b2.close()
 
+    def test_round2_batch4_cloudsync_upload_state_cleanup_and_qr_eviction(self) -> None:
+        import os
+        import shutil
+        from unittest import mock
+        from hub.services.cloudsync_service import CloudSyncBackend, RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "UploadSrc").mkdir(parents=True)
+
+            # 1. save_upload_state pre-record prevents orphan .upload-session.json on persist failure,
+            #    and mutate_task("delete") records failed upload-session/manifest removals into deferredPartialCleanup
+            gw = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            blocked_paths: set[Path] = set()
+            removed_paths: list[Path] = []
+
+            def selective_remover(p: Path) -> None:
+                if p in blocked_paths:
+                    raise OSError("temporary EIO")
+                removed_paths.append(p)
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    raise IsADirectoryError(str(p))
+
+            now_clock = [1_860_000_000.0]
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-b4-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                wall_clock=lambda: now_clock[0],
+                artifact_remover=selective_remover,
+                start_workers=False,
+            )
+            try:
+                with mock.patch.object(
+                    gw,
+                    "verify_and_start_device_auth",
+                    return_value={
+                        "qrCodeToken": "qr-b4-1",
+                        "qrUrl": "https://115.example/qr1",
+                        "qrTime": "100",
+                        "qrSign": "sig-b4-1",
+                        "codeVerifier": "ver-b4-1",
+                        "expiresInSec": 120,
+                    },
+                ):
+                    backend.verify_and_save_app_id("115-open-884210")
+
+                # Seed RealHttpCloudProviderGateway caches for qr-b4-1, then advance clock past expiresAt
+                # inside the second check (after acquiring _get_qr_poll_lock)
+                gw.seed_qr_session_meta("qr-b4-1", {"qrTime": "100", "qrSign": "sig-b4-1", "codeVerifier": "ver-b4-1"})
+                self.assertIn("qr-b4-1", gw._pkce_verifiers)
+                self.assertIn("qr-b4-1", gw._qr_115_meta)
+
+                orig_get_qr_lock = backend._get_qr_poll_lock
+
+                def advance_clock_on_qr_lock(token: str) -> threading.Lock:
+                    now_clock[0] += 300.0
+                    return orig_get_qr_lock(token)
+
+                with mock.patch.object(backend, "_get_qr_poll_lock", side_effect=advance_clock_on_qr_lock):
+                    exp_second = backend.poll_qr_session()
+                self.assertEqual(exp_second["pollStatus"], "expired")
+                self.assertTrue(exp_second["qrExpired"])
+                self.assertEqual(backend._state["pendingQr"]["codeVerifier"], "")
+                self.assertEqual(backend._state["pendingQr"]["qrSign"], "")
+                disk_qr = json.loads(backend.state_file.read_text(encoding="utf-8"))["pendingQr"]
+                self.assertEqual(disk_qr["codeVerifier"], "")
+                self.assertEqual(disk_qr["qrSign"], "")
+                self.assertNotIn("qr-b4-1", gw._pkce_verifiers)
+                self.assertNotIn("qr-b4-1", gw._qr_115_meta)
+
+                # start_qr_session replaces qr-b4-1 -> qr-b4-2, and stale epoch discards new qr-b4-stale
+                gw.seed_qr_session_meta("qr-b4-1", {"qrTime": "100", "qrSign": "sig-old", "codeVerifier": "ver-old"})
+                with mock.patch.object(
+                    gw,
+                    "verify_and_start_device_auth",
+                    return_value={
+                        "qrCodeToken": "qr-b4-2",
+                        "qrUrl": "https://115.example/qr2",
+                        "qrTime": "200",
+                        "qrSign": "sig-b4-2",
+                        "codeVerifier": "ver-b4-2",
+                        "expiresInSec": 180,
+                    },
+                ):
+                    backend.start_qr_session()
+                self.assertNotIn("qr-b4-1", gw._pkce_verifiers)
+                self.assertNotIn("qr-b4-1", gw._qr_115_meta)
+
+                gw.seed_qr_session_meta("qr-b4-stale", {"qrTime": "201", "qrSign": "sig-st", "codeVerifier": "ver-st"})
+
+                def start_auth_and_bump_epoch(_pid: str, _app: str) -> dict[str, Any]:
+                    with backend._lock:
+                        backend._state["sessionEpoch"] = int(backend._state["sessionEpoch"]) + 1
+                    return {
+                        "qrCodeToken": "qr-b4-stale",
+                        "qrUrl": "https://115.example/qr-stale",
+                        "expiresInSec": 180,
+                    }
+
+                with mock.patch.object(gw, "verify_and_start_device_auth", side_effect=start_auth_and_bump_epoch):
+                    backend.start_qr_session()
+                self.assertNotIn("qr-b4-stale", gw._pkce_verifiers)
+                self.assertNotIn("qr-b4-stale", gw._qr_115_meta)
+
+                # Connect account, test save_upload_state pre-record + delete cleanup + Level-2 dir artifact_remover
+                with mock.patch.object(
+                    gw,
+                    "poll_device_auth",
+                    return_value={
+                        "status": "authorized",
+                        "accountId": "acct-b4",
+                        "accountName": "Batch4",
+                        "accessToken": "tok-b4",
+                    },
+                ):
+                    backend.poll_qr_session()
+
+                t_up = backend.create_task(
+                    name="Batch4Task",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/UploadSrc",
+                    cloud_path="/CloudB4",
+                    schedule="manual",
+                )
+                acct_dir = backend._account_work_dir("acct-b4")
+                partials_dir = acct_dir / "partials"
+                manifests_dir = acct_dir / "manifests"
+                partials_dir.mkdir(parents=True, exist_ok=True)
+                manifests_dir.mkdir(parents=True, exist_ok=True)
+
+                captured_guard: list[Any] = []
+
+                def capture_guard_sync(**kwargs: Any) -> dict[str, Any]:
+                    captured_guard.append(kwargs["io_guard"])
+                    return {"aborted": True, "offsetBytes": 0}
+
+                with backend._lock:
+                    t_ref = backend._state["accounts"]["acct-b4"]["tasks"][0]
+                    epoch = int(backend._state["sessionEpoch"])
+                    run_seq = int(t_ref["runSeq"]) + 1
+                    t_ref["runSeq"] = run_seq
+                    t_ref["status"] = "transferring"
+                with mock.patch.object(gw, "execute_resumable_sync", side_effect=capture_guard_sync):
+                    backend._execute_transfer_job(epoch, "acct-b4", t_up["id"], run_seq)
+                guard = captured_guard[0]
+
+                # Re-arm job liveness so guard.save_upload_state runs against BackendJobIoGuard
+                with backend._lock:
+                    t_ref["status"] = "transferring"
+                    t_ref["runSeq"] = run_seq
+                    backend._active_job = (epoch, "acct-b4", t_up["id"], run_seq)
+                try:
+                    with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                        with self.assertRaises(OSError):
+                            guard.save_upload_state("sess-persist-fail", {"k": "v"}, upload_state_factory=None)
+                    self.assertFalse((partials_dir / f"{t_up['id']}-sess-persist-fail.upload-session.json").exists())
+
+                    with mock.patch(
+                        "hub.services.cloudsync_service.atomic_write_private_bytes",
+                        side_effect=OSError("atomic write fail"),
+                    ):
+                        with self.assertRaises(OSError):
+                            guard.save_upload_state("sess-write-fail", {"k": "v"}, upload_state_factory=None)
+                    self.assertNotIn(
+                        str(partials_dir / f"{t_up['id']}-sess-write-fail.upload-session.json"),
+                        t_ref.get("partialArtifacts") or [],
+                    )
+                finally:
+                    with backend._lock:
+                        backend._active_job = None
+
+                # Orphan upload-session + manifest files on delete: blocked manifest goes to deferredPartialCleanup, then reclaimed
+                orphan_sess = partials_dir / f"{t_up['id']}-orphan.upload-session.json"
+                orphan_mf = manifests_dir / f"{t_up['id']}-1.manifest.json"
+                orphan_sess.write_text("{}", encoding="utf-8")
+                orphan_mf.write_text("{}", encoding="utf-8")
+                blocked_paths.add(orphan_mf)
+
+                del_res = backend.mutate_task(
+                    task_id=t_up["id"],
+                    action="delete",
+                    expected_account_id="acct-b4",
+                    expected_session_epoch=epoch,
+                )
+                self.assertTrue(del_res["ok"])
+                self.assertFalse(orphan_sess.exists())
+                self.assertTrue(orphan_mf.exists())
+                self.assertIn(
+                    str(orphan_mf),
+                    backend._state["accounts"]["acct-b4"]["deferredPartialCleanup"],
+                )
+
+                blocked_paths.clear()
+                backend.tick_scheduler()
+                self.assertFalse(orphan_mf.exists())
+                self.assertEqual(backend._state["accounts"]["acct-b4"]["deferredPartialCleanup"], [])
+
+                # Level-2 logout routes directories through _remove_managed_dir -> custom artifact_remover
+                nested_dir = partials_dir / "dir-for-remover"
+                nested_dir.mkdir(parents=True, exist_ok=True)
+                (nested_dir / "nested-part.bin").write_bytes(b"data")
+                blocked_paths.add(nested_dir)
+                inc_res = backend.logout_active_account(wipe_local_data=True)
+                self.assertFalse(inc_res["ok"])
+                self.assertEqual(inc_res["logoutFailure"], "cleanup_incomplete")
+                self.assertTrue(nested_dir.exists())
+
+                blocked_paths.clear()
+                removed_paths.clear()
+                # Also verify logout clears & evicts any remaining pendingQr token from gateway
+                with backend._lock:
+                    backend._state["pendingQr"] = {"appId": "115-open-884210", "qrCodeToken": "qr-b4-logout"}
+                gw.seed_qr_session_meta("qr-b4-logout", {"qrTime": "300", "qrSign": "sig-lo", "codeVerifier": "ver-lo"})
+                ok_res = backend.logout_active_account(wipe_local_data=True)
+                self.assertTrue(ok_res["ok"])
+                self.assertFalse(nested_dir.exists())
+                self.assertIn(nested_dir, removed_paths)
+                self.assertNotIn("qr-b4-logout", gw._pkce_verifiers)
+                self.assertNotIn("qr-b4-logout", gw._qr_115_meta)
+            finally:
+                backend.close()
+                # Ensure TempDir cleanup succeeds even if selective_remover raised IsADirectoryError earlier
+                if (root / "cs-b4-state").exists():
+                    shutil.rmtree(root / "cs-b4-state", ignore_errors=True)
+
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:
