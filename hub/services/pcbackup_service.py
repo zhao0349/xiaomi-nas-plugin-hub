@@ -482,6 +482,7 @@ class PcBackupBackend:
             "serverConfirmedCompleted": bool(job.get("serverConfirmedCompleted", False)),
             "status": job.get("status", "queued"),
             "lastSyncAt": job.get("lastSyncAt", "等待首次增量扫描"),
+            "manifestGeneration": _safe_int(job.get("manifestGeneration", 0), 0) or 0,
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
@@ -563,6 +564,8 @@ class PcBackupBackend:
                 "transferredBytesText": "0 B / 0 B",
                 "percent": 0,
                 "manifestGeneration": 0,
+                "lastCommittedSessionId": None,
+                "lastCommittedGeneration": None,
                 "supersededSessionIds": [],
                 "serverConfirmedCompleted": False,
                 "status": "queued",
@@ -1856,16 +1859,35 @@ class PcBackupBackend:
     def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._find_job_locked(job_id)
-            if job.get("status") == "paused":
-                raise SecurityBoundaryError(
-                    "JOB_PAUSED",
-                    "备份任务已暂停，请先恢复任务后再提交增量同步",
-                    int(HTTPStatus.CONFLICT),
-                )
             if session_id in (job.get("supersededSessionIds") or []):
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
                     "待提交的备份会话已被更新的备份计划取代，拒绝覆盖最新清单",
+                    int(HTTPStatus.CONFLICT),
+                )
+            if (
+                isinstance(session_id, str)
+                and bool(session_id)
+                and job.get("lastCommittedSessionId") == session_id
+                and _safe_int(job.get("lastCommittedGeneration"), -1)
+                == _safe_int(job.get("manifestGeneration"), -2)
+            ):
+                if job.get("activeSessionId"):
+                    raise SecurityBoundaryError(
+                        "STALE_BACKUP_SESSION",
+                        "待提交的备份会话已被更新的备份计划取代，拒绝覆盖最新清单",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                return {
+                    "ok": True,
+                    "idempotentReplay": True,
+                    "manifestGeneration": int(job.get("manifestGeneration", 0)),
+                    "job": self._public_job_view(job),
+                }
+            if job.get("status") == "paused":
+                raise SecurityBoundaryError(
+                    "JOB_PAUSED",
+                    "备份任务已暂停，请先恢复任务后再提交增量同步",
                     int(HTTPStatus.CONFLICT),
                 )
             sess = self._sessions.get(session_id)
@@ -2261,8 +2283,11 @@ class PcBackupBackend:
             self._manifests[job_id] = target_manifest
 
             prev_job = dict(job)
-            job["manifestGeneration"] = int(job.get("manifestGeneration", 0)) + 1
+            new_generation = int(job.get("manifestGeneration", 0)) + 1
+            job["manifestGeneration"] = new_generation
             job["activeSessionId"] = None
+            job["lastCommittedSessionId"] = session_id
+            job["lastCommittedGeneration"] = new_generation
 
             total = int(sess["totalBytes"])
             job["percent"] = 100
@@ -2283,7 +2308,11 @@ class PcBackupBackend:
                     self._persist_locked()
                 except (OSError, SecurityBoundaryError):
                     pass
-            return {"ok": True, "job": self._public_job_view(job)}
+            return {
+                "ok": True,
+                "manifestGeneration": new_generation,
+                "job": self._public_job_view(job),
+            }
 
     def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:
         if action not in ("pause", "resume", "delete"):

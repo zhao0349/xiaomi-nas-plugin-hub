@@ -2391,6 +2391,157 @@ class PcBackupBackendTest(unittest.TestCase):
                 comp.shutdown()
                 comp.server_close()
 
+    def test_commit_incremental_sync_is_idempotent_across_retry_and_restart(self) -> None:
+        from unittest import mock
+        from hub.services.pcbackup_service import PcBackupHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            state_dir = root / "pc-idemp-state"
+
+            b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            job = b1.create_job(
+                pc_name="Laptop",
+                source_path="D:\\IdempSrc",
+                nas_target_path="/nas/pool0/u10001/data/IdempDest",
+            )
+            jid = job["id"]
+            payload1 = b"hello-idempotent-backup"
+            sha1 = hashlib.sha256(payload1).hexdigest()
+            plan1 = b1.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "notes.txt", "size": len(payload1), "sha256": sha1}],
+            )
+            sid1 = plan1["sessionId"]
+            b1.upload_chunk(
+                job_id=jid,
+                session_id=sid1,
+                rel_path="notes.txt",
+                offset=0,
+                chunk_bytes=payload1,
+            )
+
+            publish_count = [0]
+            orig_replace = b1._stream_atomic_replace
+
+            def counting_replace(*args: Any, **kwargs: Any) -> Any:
+                publish_count[0] += 1
+                return orig_replace(*args, **kwargs)
+
+            with mock.patch.object(b1, "_stream_atomic_replace", side_effect=counting_replace):
+                # 1. First commit succeeds (caller drops response)
+                res1 = b1.commit_incremental_sync(job_id=jid, session_id=sid1)
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["manifestGeneration"], 1)
+                self.assertEqual(res1["job"]["manifestGeneration"], 1)
+                self.assertEqual(publish_count[0], 1)
+
+                # 2. Retry in same process returns idempotent receipt without republishing
+                res2 = b1.commit_incremental_sync(job_id=jid, session_id=sid1)
+                self.assertTrue(res2["ok"])
+                self.assertTrue(res2.get("idempotentReplay"))
+                self.assertEqual(res2["manifestGeneration"], 1)
+                self.assertEqual(res2["job"]["manifestGeneration"], 1)
+                self.assertEqual(res2["job"]["status"], "completed")
+                self.assertEqual(publish_count[0], 1)
+
+            # 3. Retry after backend restart returns same generation without republishing
+            b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            with mock.patch.object(b2, "_stream_atomic_replace", side_effect=counting_replace):
+                res3 = b2.commit_incremental_sync(job_id=jid, session_id=sid1)
+                self.assertTrue(res3["ok"])
+                self.assertTrue(res3.get("idempotentReplay"))
+                self.assertEqual(res3["manifestGeneration"], 1)
+                self.assertEqual(res3["job"]["manifestGeneration"], 1)
+                self.assertEqual(publish_count[0], 1)
+
+            self.assertEqual((data_root / "IdempDest" / "notes.txt").read_bytes(), payload1)
+
+            # Unknown session continues to fail with 404 SESSION_NOT_FOUND
+            with self.assertRaises(SecurityBoundaryError) as ctx_unknown:
+                b2.commit_incremental_sync(job_id=jid, session_id="sync-doesnotexist00")
+            self.assertEqual(ctx_unknown.exception.code, "SESSION_NOT_FOUND")
+            self.assertEqual(ctx_unknown.exception.status, 404)
+
+            # Starting a new plan supersedes replay of sid1 (409 STALE_BACKUP_SESSION)
+            payload2 = b"second-generation-content"
+            sha2 = hashlib.sha256(payload2).hexdigest()
+            plan2 = b2.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "notes.txt", "size": len(payload2), "sha256": sha2}],
+            )
+            sid2 = plan2["sessionId"]
+            with self.assertRaises(SecurityBoundaryError) as ctx_superseded:
+                b2.commit_incremental_sync(job_id=jid, session_id=sid1)
+            self.assertEqual(ctx_superseded.exception.code, "STALE_BACKUP_SESSION")
+            self.assertEqual(ctx_superseded.exception.status, 409)
+
+            b2.upload_chunk(
+                job_id=jid,
+                session_id=sid2,
+                rel_path="notes.txt",
+                offset=0,
+                chunk_bytes=payload2,
+            )
+            cm2 = b2.commit_incremental_sync(job_id=jid, session_id=sid2)
+            self.assertEqual(cm2["manifestGeneration"], 2)
+            with self.assertRaises(SecurityBoundaryError) as ctx_old_after_cm2:
+                b2.commit_incremental_sync(job_id=jid, session_id=sid1)
+            self.assertEqual(ctx_old_after_cm2.exception.code, "SESSION_NOT_FOUND")
+
+            # HTTP POST /api/jobs/commit replay check
+            ui_dir = root / "pc-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=b2,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="pc-idemp-proxy",
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                port = srv.server_address[1]
+                mtls_hdrs = {
+                    "X-Xiaomi-Proxy-Token": "pc-idemp-proxy",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/pcbackup/index.html", headers=mtls_hdrs),
+                    timeout=5,
+                ) as resp_idx:
+                    csrf_tok, sess_tok = resp_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                api_hdrs = {
+                    **mtls_hdrs,
+                    "Content-Type": "application/json",
+                    "X-PcBackup-Session": sess_tok,
+                    "X-CSRF-Token": csrf_tok,
+                }
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/plugin/10001/pcbackup/api/jobs/commit",
+                    data=json.dumps({"jobId": jid, "sessionId": sid2}).encode("utf-8"),
+                    headers=api_hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp_replay:
+                    doc = json.loads(resp_replay.read().decode("utf-8"))
+                self.assertTrue(doc["ok"])
+                self.assertTrue(doc["idempotentReplay"])
+                self.assertEqual(doc["manifestGeneration"], 2)
+                self.assertEqual(doc["job"]["manifestGeneration"], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
