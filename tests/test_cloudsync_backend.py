@@ -6266,6 +6266,234 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_cloudsync_download_preserves_entry_spaces_and_rejects_collisions_for_115_and_alipan(self) -> None:
+        import hashlib
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from hub.services.cloudsync_service import (
+            AliyunDriveOpenTransferAdapter,
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            normalize_cloud_remote_path,
+        )
+
+        self.assertEqual(normalize_cloud_remote_path("/Photos "), "/Photos ")
+        self.assertEqual(normalize_cloud_remote_path("/ Photos/Sub "), "/ Photos/Sub ")
+        with self.assertRaises(SecurityBoundaryError) as ctx_ws:
+            normalize_cloud_remote_path("/   ")
+        self.assertEqual(ctx_ws.exception.code, "INVALID_CLOUD_PATH")
+
+        payload_leading = b"LEAD"
+        payload_plain = b"NORM"
+        sha_leading = hashlib.sha1(payload_leading).hexdigest().lower()
+        sha_plain = hashlib.sha1(payload_plain).hexdigest().lower()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mode_115 = ["distinct_spaces"]
+            mode_ali = ["distinct_spaces"]
+            port_box = [0]
+
+            class FakeDualCloudHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def _json(self, payload: dict[str, object]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/open/ufile/files"):
+                        if mode_115[0] == "distinct_spaces":
+                            items = [
+                                {"fn": " report.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": sha_leading},
+                                {"fn": "report.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 4, "sha1": sha_plain},
+                            ]
+                        elif mode_115[0] == "duplicate_file":
+                            items = [
+                                {"fn": "dup.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": sha_leading},
+                                {"fn": "dup.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 4, "sha1": sha_plain},
+                            ]
+                        else:
+                            items = [
+                                {"fn": "docs", "fc": "0", "fid": "d1"},
+                                {"fn": "docs", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": sha_leading},
+                            ]
+                        if "cid=d1" in self.path:
+                            items = []
+                        self._json({"state": True, "code": 0, "count": len(items), "data": items})
+                        return
+                    if self.path.startswith("/dl/lead"):
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(payload_leading)))
+                        self.end_headers()
+                        self.wfile.write(payload_leading)
+                        return
+                    if self.path.startswith("/dl/plain"):
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(payload_plain)))
+                        self.end_headers()
+                        self.wfile.write(payload_plain)
+                        return
+                    self.send_error(404)
+
+                def do_POST(self) -> None:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(clen) if clen else b""
+                    if self.path == "/open/folder/get_info":
+                        self._json({"state": True, "code": 0, "data": {"file_id": "cid-root"}})
+                        return
+                    if self.path == "/open/ufile/downurl":
+                        raw_form = raw_body.decode("utf-8")
+                        if "pick_code=pc1" in raw_form:
+                            self._json({"state": True, "code": 0, "data": {"f1": {"url": f"http://127.0.0.1:{port_box[0]}/dl/lead", "sha1": sha_leading}}})
+                        else:
+                            self._json({"state": True, "code": 0, "data": {"f2": {"url": f"http://127.0.0.1:{port_box[0]}/dl/plain", "sha1": sha_plain}}})
+                        return
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._json({"default_drive_id": "drv-1"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._json({"file_id": "ali-root", "type": "folder"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        if body.get("parent_file_id") == "d-sub":
+                            self._json({"items": []})
+                            return
+                        if mode_ali[0] == "distinct_spaces":
+                            items = [
+                                {
+                                    "name": " report.txt",
+                                    "file_id": "af1",
+                                    "type": "file",
+                                    "size": 4,
+                                    "content_hash_name": "sha1",
+                                    "content_hash": sha_leading,
+                                },
+                                {
+                                    "name": "report.txt",
+                                    "file_id": "af2",
+                                    "type": "file",
+                                    "size": 4,
+                                    "content_hash_name": "sha1",
+                                    "content_hash": sha_plain,
+                                },
+                            ]
+                        else:
+                            items = [
+                                {"name": "dup.txt", "file_id": "af1", "type": "file", "size": 4, "content_hash_name": "sha1", "content_hash": sha_leading},
+                                {"name": "dup.txt", "file_id": "af2", "type": "file", "size": 4, "content_hash_name": "sha1", "content_hash": sha_plain},
+                            ]
+                        self._json({"items": items})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        fid = body.get("file_id")
+                        suffix = "lead" if fid == "af1" else "plain"
+                        self._json({"url": f"http://127.0.0.1:{port_box[0]}/dl/{suffix}"})
+                        return
+                    self.send_error(404)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeDualCloudHandler)
+            port_box[0] = srv.server_address[1]
+            t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                adapter_115 = Open115TransferAdapter(
+                    api_base=f"http://127.0.0.1:{port_box[0]}",
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                adapter_ali = AliyunDriveOpenTransferAdapter(
+                    api_base=f"http://127.0.0.1:{port_box[0]}",
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+
+                dest_115 = root / "nas-115"
+                dest_115.mkdir()
+                part_115 = root / "part-115"
+                part_115.mkdir()
+                res_115 = adapter_115.execute_download(
+                    access_token="tok-115",
+                    host_nas_dir=dest_115,
+                    cloud_path="/Docs",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda rel: part_115 / (hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12] + ".part"),
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: part_115 / f"{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}.json",
+                )
+                self.assertEqual(res_115, {"completed": True, "transferredBytes": 8})
+                self.assertEqual((dest_115 / " report.txt").read_bytes(), payload_leading)
+                self.assertEqual((dest_115 / "report.txt").read_bytes(), payload_plain)
+
+                dest_ali = root / "nas-ali"
+                dest_ali.mkdir()
+                part_ali = root / "part-ali"
+                part_ali.mkdir()
+                res_ali = adapter_ali.execute_download(
+                    access_token="tok-ali",
+                    host_nas_dir=dest_ali,
+                    cloud_path="/Docs",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda rel: part_ali / (hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12] + ".part"),
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=lambda k: part_ali / f"{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}.json",
+                )
+                self.assertEqual(res_ali, {"completed": True, "transferredBytes": 8})
+                self.assertEqual((dest_ali / " report.txt").read_bytes(), payload_leading)
+                self.assertEqual((dest_ali / "report.txt").read_bytes(), payload_plain)
+
+                # Duplicate file name & folder-vs-file collisions must fail upfront with CLOUD_PATH_CONFLICT
+                mode_115[0] = "duplicate_file"
+                with self.assertRaises(SecurityBoundaryError) as ctx_dup_115:
+                    adapter_115.execute_download(
+                        access_token="tok-115",
+                        host_nas_dir=dest_115,
+                        cloud_path="/Docs",
+                        resume_offset_bytes=0,
+                        partial_file_factory=lambda rel: part_115 / (hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12] + ".part"),
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=lambda k: part_115 / f"{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}.json",
+                    )
+                self.assertEqual(ctx_dup_115.exception.code, "CLOUD_PATH_CONFLICT")
+                self.assertFalse((dest_115 / "dup.txt").exists())
+
+                mode_115[0] = "folder_vs_file"
+                with self.assertRaises(SecurityBoundaryError) as ctx_fld_115:
+                    adapter_115.execute_download(
+                        access_token="tok-115",
+                        host_nas_dir=dest_115,
+                        cloud_path="/Docs",
+                        resume_offset_bytes=0,
+                        partial_file_factory=lambda rel: part_115 / (hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12] + ".part"),
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=lambda k: part_115 / f"{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}.json",
+                    )
+                self.assertEqual(ctx_fld_115.exception.code, "CLOUD_PATH_CONFLICT")
+
+                mode_ali[0] = "duplicate_file"
+                with self.assertRaises(SecurityBoundaryError) as ctx_dup_ali:
+                    adapter_ali.execute_download(
+                        access_token="tok-ali",
+                        host_nas_dir=dest_ali,
+                        cloud_path="/Docs",
+                        resume_offset_bytes=0,
+                        partial_file_factory=lambda rel: part_ali / (hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12] + ".part"),
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=lambda k: part_ali / f"{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}.json",
+                    )
+                self.assertEqual(ctx_dup_ali.exception.code, "CLOUD_PATH_CONFLICT")
+                self.assertFalse((dest_ali / "dup.txt").exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

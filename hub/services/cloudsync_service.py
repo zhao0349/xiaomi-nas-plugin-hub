@@ -945,10 +945,18 @@ def _compute_range_sha1_upper(file_path: Path, start_inclusive: int, end_inclusi
 
 
 def _validate_safe_remote_entry_name(raw_name: str) -> str:
-    cleaned = (raw_name or "").strip()
-    if not cleaned or "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
+    if (
+        not isinstance(raw_name, str)
+        or not raw_name
+        or not raw_name.strip()
+        or "\x00" in raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or any(ord(ch) < 32 for ch in raw_name)
+        or raw_name in (".", "..")
+    ):
         raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", f"远端文件或目录名称非法: {raw_name!r}")
-    return cleaned
+    return raw_name
 
 
 def _prepare_safe_dest_path(save_root: Path, rel_posix: str, *, create_dirs: bool = True) -> Path:
@@ -960,8 +968,14 @@ def _prepare_safe_dest_path(save_root: Path, rel_posix: str, *, create_dirs: boo
         walk_dir = walk_dir / seg
         if walk_dir.exists() or walk_dir.is_symlink():
             st_dir = os.lstat(walk_dir)
-            if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+            if stat.S_ISLNK(st_dir.st_mode):
                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标子目录包含非法符号链接")
+            if not stat.S_ISDIR(st_dir.st_mode):
+                raise SecurityBoundaryError(
+                    "CLOUD_PATH_CONFLICT",
+                    f"目标父目录 {seg!r} 与现有本地文件冲突",
+                    int(HTTPStatus.CONFLICT),
+                )
         elif create_dirs:
             walk_dir.mkdir(parents=True, exist_ok=True)
     dest_file = walk_dir / rel_obj.parts[-1]
@@ -969,7 +983,72 @@ def _prepare_safe_dest_path(save_root: Path, rel_posix: str, *, create_dirs: boo
         st_dest = os.lstat(dest_file)
         if stat.S_ISLNK(st_dest.st_mode):
             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件包含非法符号链接")
+        if stat.S_ISDIR(st_dest.st_mode):
+            raise SecurityBoundaryError(
+                "CLOUD_PATH_CONFLICT",
+                f"目标文件 {rel_posix!r} 与现有本地目录冲突",
+                int(HTTPStatus.CONFLICT),
+            )
     return dest_file
+
+
+def _validate_download_manifest_targets(
+    save_root: Path,
+    remote_entries: list[dict[str, Any]],
+    remote_folders: set[str],
+) -> None:
+    seen_files: set[str] = set()
+    seen_dest_keys: dict[str, str] = {}
+    seen_win_keys: dict[str, str] = {}
+    for entry in remote_entries:
+        rel_posix = str(entry["relPosix"])
+        if rel_posix in seen_files:
+            raise SecurityBoundaryError(
+                "CLOUD_PATH_CONFLICT",
+                f"云端目录存在重名文件冲突，无法安全下载到同一本地路径: {rel_posix!r}",
+                int(HTTPStatus.CONFLICT),
+            )
+        if rel_posix in remote_folders:
+            raise SecurityBoundaryError(
+                "CLOUD_PATH_CONFLICT",
+                f"云端文件与同名目录冲突，无法同时落盘: {rel_posix!r}",
+                int(HTTPStatus.CONFLICT),
+            )
+        seen_files.add(rel_posix)
+
+    for rel_path in list(seen_files) + list(remote_folders):
+        parts = rel_path.split("/")
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            if anc in seen_files:
+                raise SecurityBoundaryError(
+                    "CLOUD_PATH_CONFLICT",
+                    f"云端路径 {rel_path!r} 的上级路径与同名文件 {anc!r} 冲突",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+    for entry in remote_entries:
+        rel_posix = str(entry["relPosix"])
+        dest_file = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
+        dest_key = os.path.normcase(os.path.abspath(os.fspath(dest_file)))
+        prev_rel = seen_dest_keys.get(dest_key)
+        if prev_rel is not None:
+            raise SecurityBoundaryError(
+                "CLOUD_PATH_CONFLICT",
+                f"云端条目 {prev_rel!r} 与 {rel_posix!r} 映射到同一本地目标路径，已拒绝覆盖下载",
+                int(HTTPStatus.CONFLICT),
+            )
+        seen_dest_keys[dest_key] = rel_posix
+        if os.name == "nt":
+            win_key = "/".join(seg.rstrip(" .").lower() for seg in Path(rel_posix).parts)
+            prev_win = seen_win_keys.get(win_key)
+            if prev_win is not None:
+                raise SecurityBoundaryError(
+                    "CLOUD_PATH_CONFLICT",
+                    f"云端条目 {prev_win!r} 与 {rel_posix!r} 在当前文件系统映射到同一目标路径，已拒绝覆盖下载",
+                    int(HTTPStatus.CONFLICT),
+                )
+            seen_win_keys[win_key] = rel_posix
 
 
 def _verify_downloaded_local_file(
@@ -1866,6 +1945,8 @@ class Open115TransferAdapter:
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
         remote_entries: list[dict[str, Any]] = []
+        remote_folders: set[str] = set()
+        seen_folder_ids: set[str] = {root_cid}
 
         def _walk_115(cid: str, rel_prefix: str) -> None:
             for item in self._list_children(access_token, cid):
@@ -1876,7 +1957,20 @@ class Open115TransferAdapter:
                 if not fid:
                     raise CloudProviderError("provider_error", f"115 目录项 ({rel_posix}) 缺少 fid")
                 if fc == "0":
-                    _walk_115(fid, rel_posix)
+                    if fid in seen_folder_ids:
+                        raise CloudProviderError("provider_error", f"115 目录树存在循环引用 ({rel_posix})")
+                    if rel_posix in remote_folders:
+                        raise SecurityBoundaryError(
+                            "CLOUD_PATH_CONFLICT",
+                            f"115 云端目录存在重名子目录冲突: {rel_posix!r}",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    remote_folders.add(rel_posix)
+                    seen_folder_ids.add(fid)
+                    try:
+                        _walk_115(fid, rel_posix)
+                    finally:
+                        seen_folder_ids.discard(fid)
                 elif fc == "1":
                     pc = str(item.get("pc") or "").strip()
                     if not pc:
@@ -1894,6 +1988,8 @@ class Open115TransferAdapter:
         _walk_115(root_cid, "")
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        save_root = host_nas_dir.resolve()
+        _validate_download_manifest_targets(save_root, remote_entries, remote_folders)
         remote_entries.sort(key=lambda e: str(e["relPosix"]))
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
@@ -2605,6 +2701,8 @@ class AliyunDriveOpenTransferAdapter:
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
         remote_entries: list[dict[str, Any]] = []
+        remote_folders: set[str] = set()
+        seen_folder_ids: set[str] = {root_folder_id}
 
         def _walk_alipan(folder_id: str, rel_prefix: str) -> None:
             marker: str | None = None
@@ -2635,7 +2733,20 @@ class AliyunDriveOpenTransferAdapter:
                     rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
                     item_type = str(item.get("type") or "").strip()
                     if item_type == "folder":
-                        _walk_alipan(fid, rel_posix)
+                        if fid in seen_folder_ids:
+                            raise CloudProviderError("provider_error", f"阿里云盘目录树存在循环引用 ({rel_posix})")
+                        if rel_posix in remote_folders:
+                            raise SecurityBoundaryError(
+                                "CLOUD_PATH_CONFLICT",
+                                f"阿里云盘目录存在重名子目录冲突: {rel_posix!r}",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        remote_folders.add(rel_posix)
+                        seen_folder_ids.add(fid)
+                        try:
+                            _walk_alipan(fid, rel_posix)
+                        finally:
+                            seen_folder_ids.discard(fid)
                     elif item_type == "file":
                         hash_name = str(item.get("content_hash_name") or "sha1").lower()
                         c_hash = str(item.get("content_hash") or "").strip().lower() if hash_name == "sha1" else ""
@@ -2655,6 +2766,8 @@ class AliyunDriveOpenTransferAdapter:
         _walk_alipan(root_folder_id, "")
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
+        save_root = host_nas_dir.resolve()
+        _validate_download_manifest_targets(save_root, remote_entries, remote_folders)
         remote_entries.sort(key=lambda e: str(e["relPosix"]))
         total_bytes = sum(int(e["size"]) for e in remote_entries)
         if not remote_entries:
@@ -3497,16 +3610,28 @@ class RealHttpCloudProviderGateway:
 def normalize_cloud_remote_path(raw_path: str) -> str:
     if not isinstance(raw_path, str):
         raise SecurityBoundaryError("INVALID_CLOUD_PATH", "云端目录路径必须为字符串", int(HTTPStatus.BAD_REQUEST))
-    trimmed = raw_path.strip()
-    if not trimmed or "\x00" in trimmed or "\\" in trimmed or not trimmed.startswith("/"):
+    if (
+        not raw_path
+        or not raw_path.strip()
+        or "\x00" in raw_path
+        or "\\" in raw_path
+        or any(ord(ch) < 32 for ch in raw_path)
+        or not raw_path.startswith("/")
+    ):
         raise SecurityBoundaryError(
             "INVALID_CLOUD_PATH",
             "云端目录路径必须以 / 开头且不包含非法字符",
             int(HTTPStatus.BAD_REQUEST),
         )
-    parts = [seg for seg in trimmed.split("/") if seg != ""]
+    parts = [seg for seg in raw_path.split("/") if seg != ""]
     if any(seg in (".", "..") for seg in parts):
         raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", "云端路径禁止包含路径穿越段 (..)")
+    if any(not seg.strip() for seg in parts):
+        raise SecurityBoundaryError(
+            "INVALID_CLOUD_PATH",
+            "云端目录段名不能仅为空白字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
     return "/" + "/".join(parts) if parts else "/"
 
 
