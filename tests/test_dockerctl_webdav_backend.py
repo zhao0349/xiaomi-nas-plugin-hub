@@ -3309,6 +3309,265 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 wd.close()
 
+    def test_dockerctl_long_operations_nonblocking_stack_reads_and_operation_id_polling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            compose_gate_entered = threading.Event()
+            compose_gate_release = threading.Event()
+            pull_gate_entered = threading.Event()
+            pull_gate_release = threading.Event()
+            compose_mode = ["ok"]
+            pull_mode = ["ok"]
+
+            def controlled_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if len(argv) >= 5 and argv[1] == "compose" and argv[2] == "-f":
+                    if compose_mode[0] in ("slow_fail", "slow_ok"):
+                        compose_gate_entered.set()
+                        compose_gate_release.wait(timeout=5.0)
+                        if compose_mode[0] == "slow_fail":
+                            return 1, "", "Bind for 0.0.0.0:8080 failed: port is already allocated"
+                    return 0, "", ""
+                if argv[1:3] == ["pull", "alpine:3.20"]:
+                    if pull_mode[0] == "slow_ok":
+                        pull_gate_entered.set()
+                        pull_gate_release.wait(timeout=5.0)
+                    return 0, "", ""
+                if argv[1] == "ps":
+                    return 0, "", ""
+                if argv[1] == "stats":
+                    return 0, "", ""
+                if argv[1] == "images":
+                    if pull_mode[0] == "pulled":
+                        return (
+                            0,
+                            json.dumps(
+                                {
+                                    "ID": "sha256:" + "9" * 64,
+                                    "Repository": "alpine",
+                                    "Tag": "3.20",
+                                    "Size": "7MB",
+                                    "CreatedAt": "2026-11-01 00:00:00 +0000 UTC",
+                                }
+                            )
+                            + "\n",
+                            "",
+                        )
+                    return 0, "", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-op-state",
+                compose_dir=root / "dk-op-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=controlled_runner,
+                http_long_op_wait_sec=0.05,
+            )
+            ui_dir = root / "dk-op-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="dk-op-proxy",
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                port = srv.server_address[1]
+                mtls_hdrs = {
+                    "X-Xiaomi-Proxy-Token": "dk-op-proxy",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/plugin/10001/dockerctl/index.html", headers=mtls_hdrs),
+                    timeout=5,
+                ) as resp_idx:
+                    csrf_tok, sess_tok = resp_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                api_hdrs = {
+                    **mtls_hdrs,
+                    "Content-Type": "application/json",
+                    "X-Dockerctl-Session": sess_tok,
+                    "X-CSRF-Token": csrf_tok,
+                }
+
+                # 1. Slow compose deploy that exceeds HTTP wait window -> 202 running -> poll shows running -> release fail -> poll shows failed
+                compose_mode[0] = "slow_fail"
+                compose_gate_entered.clear()
+                compose_gate_release.clear()
+                req_fail = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/compose/up",
+                    data=json.dumps(
+                        {
+                            "stackName": "slow-fail",
+                            "yaml": "name: slow-fail\nservices:\n  app:\n    image: alpine:3.20\n",
+                        }
+                    ).encode("utf-8"),
+                    headers=api_hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_fail, timeout=5) as r_accept:
+                    self.assertEqual(r_accept.status, 202)
+                    acc_doc = json.loads(r_accept.read().decode("utf-8"))
+                self.assertTrue(acc_doc["ok"])
+                self.assertTrue(acc_doc["accepted"])
+                self.assertEqual(acc_doc["operationStatus"], "running")
+                op_fail_id = acc_doc["operationId"]
+                self.assertTrue(compose_gate_entered.wait(timeout=2.0))
+
+                # Stack list & overview MUST NOT block on slow Docker command while compose_up is in flight
+                t0 = time.monotonic()
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/overview",
+                        headers=mtls_hdrs | {"X-Dockerctl-Session": sess_tok},
+                    ),
+                    timeout=2,
+                ) as r_ov:
+                    ov_mid = json.loads(r_ov.read().decode("utf-8"))
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertEqual(ov_mid["composeStacks"], [])
+                self.assertEqual([u["name"] for u in ov_mid["unconfirmedComposeDeployments"]], ["slow-fail"])
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations?id={op_fail_id}",
+                        headers=mtls_hdrs | {"X-Dockerctl-Session": sess_tok},
+                    ),
+                    timeout=2,
+                ) as r_run:
+                    op_running = json.loads(r_run.read().decode("utf-8"))
+                self.assertEqual(op_running["operationStatus"], "running")
+
+                # Release executor to fail -> owner sees explicit failed status + PORT_CONFLICT
+                compose_gate_release.set()
+                deadline = time.monotonic() + 3.0
+                op_failed: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations?id={op_fail_id}",
+                            headers=mtls_hdrs | {"X-Dockerctl-Session": sess_tok},
+                        ),
+                        timeout=2,
+                    ) as r_poll:
+                        op_failed = json.loads(r_poll.read().decode("utf-8"))
+                    if op_failed["operationStatus"] != "running":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(op_failed["operationStatus"], "failed")
+                self.assertEqual(op_failed["errorCode"], "PORT_CONFLICT")
+                self.assertEqual(op_failed["errorStatus"], 409)
+
+                # 2. Slow compose deploy that succeeds after 202 Accepted -> poll transitions running -> succeeded
+                compose_mode[0] = "slow_ok"
+                compose_gate_entered.clear()
+                compose_gate_release.clear()
+                req_ok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/compose/up",
+                    data=json.dumps(
+                        {
+                            "stackName": "slow-ok",
+                            "yaml": "name: slow-ok\nservices:\n  app:\n    image: alpine:3.20\n",
+                        }
+                    ).encode("utf-8"),
+                    headers=api_hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=5) as r_accept_ok:
+                    self.assertEqual(r_accept_ok.status, 202)
+                    acc_ok_doc = json.loads(r_accept_ok.read().decode("utf-8"))
+                op_ok_id = acc_ok_doc["operationId"]
+                self.assertTrue(compose_gate_entered.wait(timeout=2.0))
+                compose_gate_release.set()
+
+                deadline = time.monotonic() + 3.0
+                op_done: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations?id={op_ok_id}",
+                            headers=mtls_hdrs | {"X-Dockerctl-Session": sess_tok},
+                        ),
+                        timeout=2,
+                    ) as r_poll:
+                        op_done = json.loads(r_poll.read().decode("utf-8"))
+                    if op_done["operationStatus"] != "running":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(op_done["operationStatus"], "succeeded")
+                self.assertEqual(op_done["result"]["stackName"], "slow-ok")
+                self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["slow-ok"])
+
+                # 3. Slow pull_image -> 202 running -> poll shows running -> release -> succeeded
+                pull_mode[0] = "slow_ok"
+                pull_gate_entered.clear()
+                pull_gate_release.clear()
+                req_pull = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/images/pull",
+                    data=json.dumps({"image": "alpine:3.20"}).encode("utf-8"),
+                    headers=api_hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pull, timeout=5) as r_pull_acc:
+                    self.assertEqual(r_pull_acc.status, 202)
+                    pull_acc_doc = json.loads(r_pull_acc.read().decode("utf-8"))
+                op_pull_id = pull_acc_doc["operationId"]
+                self.assertTrue(pull_gate_entered.wait(timeout=2.0))
+                pull_mode[0] = "pulled"
+                pull_gate_release.set()
+
+                deadline = time.monotonic() + 3.0
+                op_pull_done: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/operations?id={op_pull_id}",
+                            headers=mtls_hdrs | {"X-Dockerctl-Session": sess_tok},
+                        ),
+                        timeout=2,
+                    ) as r_poll:
+                        op_pull_done = json.loads(r_poll.read().decode("utf-8"))
+                    if op_pull_done["operationStatus"] != "running":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(op_pull_done["operationStatus"], "succeeded")
+                self.assertEqual(op_pull_done["result"]["pulledImage"], "alpine:3.20")
+
+                # 4. Fast compose deploy completes synchronously within HTTP wait window -> 200 OK
+                compose_mode[0] = "fast"
+                req_fast = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/plugin/10001/dockerctl/api/compose/up",
+                    data=json.dumps(
+                        {
+                            "stackName": "fast-stack",
+                            "yaml": "name: fast-stack\nservices:\n  app:\n    image: alpine:3.20\n",
+                        }
+                    ).encode("utf-8"),
+                    headers=api_hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_fast, timeout=5) as r_fast:
+                    self.assertEqual(r_fast.status, 200)
+                    fast_doc = json.loads(r_fast.read().decode("utf-8"))
+                self.assertTrue(fast_doc["ok"])
+                self.assertEqual(fast_doc["operationStatus"], "succeeded")
+                self.assertEqual(fast_doc["stackName"], "fast-stack")
+            finally:
+                compose_gate_release.set()
+                pull_gate_release.set()
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

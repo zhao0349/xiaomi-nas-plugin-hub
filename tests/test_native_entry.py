@@ -545,6 +545,63 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertIn(b'Status: 503', raw_cgi)
                 self.assertIn(b'Community market unavailable', raw_cgi)
 
+    def test_dockerctl_long_ops_and_operations_polling_timeouts_align_through_native_entry(self):
+        from hub.native_entry import render_nginx
+
+        repo_root = Path(__file__).resolve().parents[1]
+        hub_conf = (repo_root / 'adapters' / 'hub-store' / 'xiaomi-plugin-hub.conf').read_text(encoding='utf-8')
+        self.assertIn('proxy_read_timeout 90s;', hub_conf)
+        nginx_rendered = render_nginx('u10001')
+        self.assertIn('fastcgi_read_timeout 90s;', nginx_rendered)
+
+        access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            (state_dir / 'dockerctl.json').write_text(
+                json.dumps({
+                    'managed': True,
+                    'userId': 'u10001',
+                    'manifest': {'id': 'dockerctl', 'firstPartySocketBridge': True},
+                }),
+                encoding='utf-8',
+            )
+            resp = connection.return_value.getresponse.return_value
+            resp.status = 202
+            resp.getheaders.return_value = [('Content-Type', 'application/json')]
+            resp.read.return_value = b'{"ok":true,"accepted":true,"operationId":"dk-op-123456abcdef","operationStatus":"running"}'
+
+            for long_path, payload in (
+                ('/api/compose/up', b'{"stackName":"s1","yaml":"services: {}"}'),
+                ('/api/images/pull', b'{"image":"alpine:3.20"}'),
+            ):
+                connection.reset_mock()
+                status, _, body = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_URI': f'/plugin/10001/pluginhub/apps/dockerctl{long_path}',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': str(len(payload)),
+                    'CONTENT_TYPE': 'application/json',
+                }, io.BytesIO(payload), access, state_dir=state_dir)
+                self.assertEqual(status, 202)
+                self.assertEqual(connection.call_args.kwargs['timeout'], 75)
+                self.assertEqual(json.loads(body.decode('utf-8'))['operationId'], 'dk-op-123456abcdef')
+
+            connection.reset_mock()
+            resp.status = 200
+            resp.read.return_value = b'{"ok":true,"operationId":"dk-op-123456abcdef","operationStatus":"succeeded"}'
+            status_poll, _, body_poll = page_request({
+                'USER': 'u10001',
+                'REQUEST_URI': '/plugin/10001/pluginhub/apps/dockerctl/api/operations?id=dk-op-123456abcdef',
+                'REQUEST_METHOD': 'GET',
+            }, io.BytesIO(), access, state_dir=state_dir)
+            self.assertEqual(status_poll, 200)
+            self.assertEqual(connection.call_args.kwargs['timeout'], 60)
+            self.assertEqual(
+                connection.return_value.request.call_args.args[1],
+                '/plugin/u10001/dockerctl/api/operations?id=dk-op-123456abcdef',
+            )
+            self.assertEqual(json.loads(body_poll.decode('utf-8'))['operationStatus'], 'succeeded')
+
 
 if __name__ == '__main__':
     unittest.main()

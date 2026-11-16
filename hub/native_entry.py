@@ -218,6 +218,7 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param SCRIPT_FILENAME {runtime}/native-page.cgi;
     fastcgi_param NAS_AUTH_METHOD "3";
     fastcgi_param NAS_SET_USER "0";
+    fastcgi_read_timeout 90s;
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
     return '\n\n'.join(blocks) + '\n'
@@ -338,7 +339,8 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
     forwarded_query = _sanitize_forwarded_query(query)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     req_body: bytes | None = stream.read(length) if method == 'POST' else None
-    connection = UnixConnection('localhost', timeout=60, socket_path=socket_path)
+    upstream_timeout = 75 if (app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up')) else 60
+    connection = UnixConnection('localhost', timeout=upstream_timeout, socket_path=socket_path)
     try:
         connection.request(method, upstream_uri, req_body, headers)
         response = connection.getresponse()
