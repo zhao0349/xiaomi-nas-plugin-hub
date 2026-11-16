@@ -2432,6 +2432,209 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 b_tight_restart.close()
 
+    def test_webdav_connection_target_change_separates_completed_or_inflight_target_from_next_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "hub.services.webdav_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
+            state_dir = root / "wd-target-isolation"
+
+            executed_runs: list[tuple[str, str]] = []
+            inflight_entered = threading.Event()
+            inflight_release = threading.Event()
+            hold_next_run = [False]
+
+            def fake_rclone(
+                _bin: str,
+                args: list[str],
+                *,
+                dav_url: str,
+                username: str,
+                password: str,
+                timeout_sec: float = 60.0,
+            ) -> tuple[int, str, str]:
+                if args[0] == "copy":
+                    executed_runs.append((dav_url, username))
+                    if hold_next_run[0]:
+                        inflight_entered.set()
+                        inflight_release.wait(timeout=3.0)
+                return 0, "", ""
+
+            backend = WebdavBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+                auto_start_scheduler=False,
+            )
+            try:
+                conn = backend.upsert_connection(
+                    name="NodeA",
+                    url="https://node-a.example/dav",
+                    username="alice",
+                    password="pw-a",
+                )
+                task = backend.create_task(
+                    name="相册异地备份",
+                    direction="upload",
+                    connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Photos",
+                    remote_path="/Backup",
+                    schedule="manual",
+                )
+
+                # 1. Run and complete against NodeA
+                res_a = backend._execute_task_sync(task["id"], raise_on_error=True, scheduled=False)
+                assert res_a is not None
+                self.assertEqual(executed_runs, [("https://node-a.example/dav", "alice")])
+                self.assertEqual(res_a["task"]["status"], "completed")
+                self.assertTrue(res_a["task"]["serverConfirmedCompleted"])
+                self.assertEqual(res_a["task"]["lastExecution"]["url"], "https://node-a.example/dav")
+                self.assertEqual(res_a["task"]["lastExecution"]["connectionName"], "NodeA")
+
+                # 2. Pure display-name rename updates routeSummaryText live while keeping completed state
+                backend.upsert_connection(
+                    connection_id=conn["id"],
+                    name="NodeA-Display",
+                    url="https://node-a.example/dav",
+                    username="alice",
+                    password="",
+                )
+                t_renamed = backend.get_status()["tasks"][0]
+                self.assertEqual(t_renamed["status"], "completed")
+                self.assertTrue(t_renamed["serverConfirmedCompleted"])
+                self.assertEqual(
+                    t_renamed["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → NodeA-Display (/Backup)",
+                )
+
+                # 3. Changing endpoint URL/account to NodeB resets next target to queued while attributing A's run to A
+                backend.upsert_connection(
+                    connection_id=conn["id"],
+                    name="NodeB",
+                    url="https://node-b.example/dav",
+                    username="bob",
+                    password="pw-b",
+                )
+                t_after_b = backend.get_status()["tasks"][0]
+                self.assertEqual(t_after_b["status"], "queued")
+                self.assertFalse(t_after_b["serverConfirmedCompleted"])
+                self.assertEqual(
+                    t_after_b["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → NodeB (/Backup)",
+                )
+                self.assertEqual(t_after_b["nextTarget"]["url"], "https://node-b.example/dav")
+                self.assertEqual(t_after_b["nextTarget"]["username"], "bob")
+                self.assertEqual(t_after_b["lastExecution"]["connectionName"], "NodeA-Display")
+                self.assertEqual(t_after_b["lastExecution"]["url"], "https://node-a.example/dav")
+                self.assertEqual(t_after_b["lastExecution"]["status"], "completed")
+                self.assertTrue(t_after_b["lastExecution"]["serverConfirmedCompleted"])
+                self.assertEqual(
+                    t_after_b["lastExecution"]["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → NodeA-Display (/Backup)",
+                )
+                self.assertEqual(len(executed_runs), 1)
+            finally:
+                backend.close()
+
+            # Restart preserves separated queued nextTarget (NodeB) vs completed lastExecution (NodeA-Display)
+            backend_restarted = WebdavBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                rclone_runner=fake_rclone,
+                auto_start_scheduler=False,
+            )
+            try:
+                t_restarted = backend_restarted.get_status()["tasks"][0]
+                self.assertEqual(t_restarted["status"], "queued")
+                self.assertFalse(t_restarted["serverConfirmedCompleted"])
+                self.assertEqual(t_restarted["nextTarget"]["url"], "https://node-b.example/dav")
+                self.assertEqual(t_restarted["lastExecution"]["url"], "https://node-a.example/dav")
+                self.assertTrue(t_restarted["lastExecution"]["serverConfirmedCompleted"])
+
+                # 4. Mid-run connection change: starts on NodeB, edited to NodeC while running
+                hold_next_run[0] = True
+                run_resp = backend_restarted.run_or_delete_task(task_id=t_restarted["id"], action="run_now")
+                self.assertEqual(run_resp["task"]["activeRunTarget"]["url"], "https://node-b.example/dav")
+                self.assertTrue(inflight_entered.wait(timeout=3.0))
+
+                backend_restarted.upsert_connection(
+                    connection_id=conn["id"],
+                    name="NodeC",
+                    url="https://node-c.example/dav",
+                    username="carol",
+                    password="pw-c",
+                )
+                # While still running against NodeB, routeSummaryText & activeRunTarget stay on NodeB while nextTarget is NodeC
+                t_mid = backend_restarted.get_status()["tasks"][0]
+                self.assertEqual(t_mid["status"], "running")
+                self.assertEqual(
+                    t_mid["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → NodeB (/Backup)",
+                )
+                self.assertEqual(t_mid["activeRunTarget"]["url"], "https://node-b.example/dav")
+                self.assertEqual(t_mid["nextTarget"]["url"], "https://node-c.example/dav")
+
+                inflight_release.set()
+                deadline = time.monotonic() + 3.0
+                t_post = t_mid
+                while time.monotonic() < deadline:
+                    t_post = backend_restarted.get_status()["tasks"][0]
+                    if t_post["status"] != "running":
+                        break
+                    time.sleep(0.02)
+
+                # Once NodeB run finishes, NodeC must stay queued/unconfirmed while lastExecution records NodeB completed!
+                self.assertEqual(t_post["status"], "queued")
+                self.assertFalse(t_post["serverConfirmedCompleted"])
+                self.assertIsNone(t_post.get("activeRunTarget"))
+                self.assertEqual(
+                    t_post["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → NodeC (/Backup)",
+                )
+                self.assertEqual(t_post["lastExecution"]["connectionName"], "NodeB")
+                self.assertEqual(t_post["lastExecution"]["url"], "https://node-b.example/dav")
+                self.assertEqual(t_post["lastExecution"]["username"], "bob")
+                self.assertTrue(t_post["lastExecution"]["serverConfirmedCompleted"])
+                self.assertEqual(executed_runs[-1], ("https://node-b.example/dav", "bob"))
+
+                # 5. Subsequent run executes against NodeC and marks NodeC completed (plus mid-run display rename stays live)
+                inflight_entered.clear()
+                inflight_release.clear()
+                backend_restarted.run_or_delete_task(task_id=t_restarted["id"], action="run_now")
+                self.assertTrue(inflight_entered.wait(timeout=3.0))
+                backend_restarted.upsert_connection(
+                    connection_id=conn["id"],
+                    name="NodeC-LiveRename",
+                    url="https://node-c.example/dav",
+                    username="carol",
+                    password="",
+                )
+                self.assertEqual(
+                    backend_restarted.get_status()["tasks"][0]["routeSummaryText"],
+                    "NAS (/nas/pool0/u10001/data/Photos) → NodeC-LiveRename (/Backup)",
+                )
+                inflight_release.set()
+                deadline = time.monotonic() + 3.0
+                t_c = backend_restarted.get_status()["tasks"][0]
+                while time.monotonic() < deadline:
+                    t_c = backend_restarted.get_status()["tasks"][0]
+                    if t_c["status"] == "completed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(t_c["status"], "completed")
+                self.assertTrue(t_c["serverConfirmedCompleted"])
+                self.assertEqual(t_c["lastExecution"]["url"], "https://node-c.example/dav")
+                self.assertEqual(t_c["lastExecution"]["connectionName"], "NodeC-LiveRename")
+                self.assertEqual(executed_runs[-1], ("https://node-c.example/dav", "carol"))
+            finally:
+                inflight_release.set()
+                backend_restarted.close()
+
 
 if __name__ == "__main__":
     unittest.main()

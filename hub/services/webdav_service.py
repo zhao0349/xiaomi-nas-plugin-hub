@@ -481,6 +481,10 @@ class WebdavBackend:
                 t = dict(raw_t)
                 if t.get("status") == "running":
                     t["status"] = "queued"
+                    t["serverConfirmedCompleted"] = False
+                    if not str(t.get("lastRunText") or "").strip() or "正在同步" in str(t.get("lastRunText") or ""):
+                        t["lastRunText"] = "上次运行未完成 · 等待重新执行"
+                t.pop("activeRunTarget", None)
                 sched = str(t.get("schedule") or "manual")
                 interval = SCHEDULE_INTERVAL_SEC.get(sched)
                 if interval and not isinstance(t.get("nextRunAt"), (int, float)):
@@ -638,21 +642,60 @@ class WebdavBackend:
             "hasPassword": bool(self._resolve_connection_secret_locked(conn)),
         }
 
-    def _compute_route_summary_locked(self, task: dict[str, Any]) -> str:
+    @staticmethod
+    def _format_route_summary(
+        *,
+        conn_name: str,
+        nas_path: str,
+        remote_path: str,
+        direction: str,
+    ) -> str:
+        nas_ep = f"NAS ({nas_path})"
+        rem_ep = f"{conn_name} ({remote_path})"
+        if direction == "upload":
+            return f"{nas_ep} → {rem_ep}"
+        return f"{rem_ep} → {nas_ep}"
+
+    def _build_next_target_locked(self, task: dict[str, Any]) -> dict[str, Any]:
         cid = str(task.get("connectionId") or "")
         conn = next((c for c in self._state.get("connections", []) if c.get("id") == cid), None)
         conn_name = str(conn.get("name") or "") if isinstance(conn, dict) else ""
         if not conn_name:
             conn_name = cid or "已移除连接"
-        nas_ep = f"NAS ({str(task.get('nasPath') or '')})"
-        rem_ep = f"{conn_name} ({str(task.get('remotePath') or '')})"
-        if str(task.get("direction") or "") == "upload":
-            return f"{nas_ep} → {rem_ep}"
-        return f"{rem_ep} → {nas_ep}"
+        nas_path = str(task.get("nasPath") or "")
+        remote_path = str(task.get("remotePath") or "")
+        direction = str(task.get("direction") or "")
+        return {
+            "connectionId": cid,
+            "connectionName": conn_name,
+            "url": str(conn.get("url") or "") if isinstance(conn, dict) else "",
+            "username": str(conn.get("username") or "") if isinstance(conn, dict) else "",
+            "nasPath": nas_path,
+            "remotePath": remote_path,
+            "direction": direction,
+            "routeSummaryText": self._format_route_summary(
+                conn_name=conn_name,
+                nas_path=nas_path,
+                remote_path=remote_path,
+                direction=direction,
+            ),
+        }
+
+    def _compute_route_summary_locked(self, task: dict[str, Any]) -> str:
+        return self._build_next_target_locked(task)["routeSummaryText"]
 
     def _public_task_view_locked(self, task: dict[str, Any]) -> dict[str, Any]:
         view = copy.deepcopy(task)
-        view["routeSummaryText"] = self._compute_route_summary_locked(task)
+        next_target = self._build_next_target_locked(task)
+        view["nextTarget"] = next_target
+        active_run = view.get("activeRunTarget")
+        if view.get("status") == "running" and isinstance(active_run, dict):
+            view["routeSummaryText"] = str(active_run.get("routeSummaryText") or next_target["routeSummaryText"])
+        else:
+            view.pop("activeRunTarget", None)
+            view["routeSummaryText"] = next_target["routeSummaryText"]
+        if not isinstance(view.get("lastExecution"), dict):
+            view["lastExecution"] = None
         return view
 
     def get_status(self) -> dict[str, Any]:
@@ -721,8 +764,11 @@ class WebdavBackend:
                         "未找到指定的远程 WebDAV 连接",
                         int(HTTPStatus.NOT_FOUND),
                     )
-                old_origin = _webdav_origin_id(target["url"])
+                old_name = str(target.get("name") or "")
+                old_url = str(target.get("url") or "")
+                old_origin = _webdav_origin_id(old_url)
                 old_user = str(target.get("username") or "")
+                endpoint_changed = (old_url != valid_url) or (old_user != cleaned_user)
                 had_secret = bool(self._resolve_connection_secret_locked(target))
                 if old_origin != new_origin:
                     if (had_secret or cleaned_user) and not password:
@@ -755,21 +801,84 @@ class WebdavBackend:
                     self._secrets[connection_id] = {"origin": new_origin, "password": password}
                 elif connection_id in self._secrets and not target.get("secretRef"):
                     target["secretRef"] = f"sec-{secrets.token_hex(8)}"
-                prev_task_summaries: list[tuple[dict[str, Any], Any]] = []
+                prev_task_snaps: list[tuple[dict[str, Any], dict[str, Any]]] = []
                 for task_item in self._state["tasks"]:
                     if isinstance(task_item, dict) and task_item.get("connectionId") == connection_id:
-                        prev_task_summaries.append((task_item, task_item.get("routeSummaryText")))
-                        task_item["routeSummaryText"] = self._compute_route_summary_locked(task_item)
+                        prev_task_snaps.append((task_item, copy.deepcopy(task_item)))
+                        is_running = (
+                            task_item.get("id") in self._running_task_ids
+                            or task_item.get("status") == "running"
+                        )
+                        if endpoint_changed:
+                            if not is_running and (
+                                task_item.get("status") in ("completed", "failed")
+                                or bool(task_item.get("serverConfirmedCompleted"))
+                            ):
+                                if not isinstance(task_item.get("lastExecution"), dict):
+                                    old_route = self._format_route_summary(
+                                        conn_name=old_name or connection_id,
+                                        nas_path=str(task_item.get("nasPath") or ""),
+                                        remote_path=str(task_item.get("remotePath") or ""),
+                                        direction=str(task_item.get("direction") or ""),
+                                    )
+                                    task_item["lastExecution"] = {
+                                        "connectionId": connection_id,
+                                        "connectionName": old_name or connection_id,
+                                        "url": old_url,
+                                        "username": old_user,
+                                        "nasPath": str(task_item.get("nasPath") or ""),
+                                        "remotePath": str(task_item.get("remotePath") or ""),
+                                        "direction": str(task_item.get("direction") or ""),
+                                        "routeSummaryText": old_route,
+                                        "status": str(task_item.get("status") or "completed"),
+                                        "serverConfirmedCompleted": bool(
+                                            task_item.get("serverConfirmedCompleted")
+                                        ),
+                                        "lastRunAt": task_item.get("lastRunAt"),
+                                        "lastRunText": str(task_item.get("lastRunText") or ""),
+                                    }
+                                task_item["status"] = "queued"
+                                task_item["serverConfirmedCompleted"] = False
+                                task_item["lastRunText"] = f"连接目标已变更为 {cleaned_name} · 等待执行"
+                        else:
+                            # Display-name-only update: keep completion/running state live and update matching summaries
+                            active_run = task_item.get("activeRunTarget")
+                            if is_running and isinstance(active_run, dict):
+                                active_run["connectionName"] = cleaned_name
+                                active_run["routeSummaryText"] = self._format_route_summary(
+                                    conn_name=cleaned_name,
+                                    nas_path=str(active_run.get("nasPath") or ""),
+                                    remote_path=str(active_run.get("remotePath") or ""),
+                                    direction=str(active_run.get("direction") or ""),
+                                )
+                            last_exec = task_item.get("lastExecution")
+                            if (
+                                isinstance(last_exec, dict)
+                                and str(last_exec.get("url") or "") == valid_url
+                                and str(last_exec.get("username") or "") == cleaned_user
+                                and task_item.get("status") in ("completed", "failed")
+                            ):
+                                last_exec["connectionName"] = cleaned_name
+                                last_exec["routeSummaryText"] = self._format_route_summary(
+                                    conn_name=cleaned_name,
+                                    nas_path=str(last_exec.get("nasPath") or ""),
+                                    remote_path=str(last_exec.get("remotePath") or ""),
+                                    direction=str(last_exec.get("direction") or ""),
+                                )
+
+                        active_run_cur = task_item.get("activeRunTarget")
+                        if is_running and isinstance(active_run_cur, dict):
+                            task_item["routeSummaryText"] = str(active_run_cur.get("routeSummaryText") or "")
+                        else:
+                            task_item["routeSummaryText"] = self._compute_route_summary_locked(task_item)
                 try:
                     self._persist_locked()
                 except Exception:
                     target.clear()
                     target.update(prev_target)
-                    for task_item, prev_summary in prev_task_summaries:
-                        if prev_summary is None:
-                            task_item.pop("routeSummaryText", None)
-                        else:
-                            task_item["routeSummaryText"] = prev_summary
+                    for task_item, prev_snap in prev_task_snaps:
+                        task_item.clear()
+                        task_item.update(prev_snap)
                     if had_prev_secret_key:
                         self._secrets[connection_id] = prev_secret_val
                     else:
@@ -1134,9 +1243,26 @@ class WebdavBackend:
                 pw = self._resolve_connection_secret_locked(conn)
                 remote_spec = f"remote:{task['remotePath'].lstrip('/')}"
                 direction = str(task["direction"])
-                prev_task = dict(task)
+                prev_task = copy.deepcopy(task)
+                active_target = {
+                    "connectionId": str(conn["id"]),
+                    "connectionName": str(conn["name"]),
+                    "url": str(conn["url"]),
+                    "username": user,
+                    "nasPath": str(task["nasPath"]),
+                    "remotePath": str(task["remotePath"]),
+                    "direction": direction,
+                    "routeSummaryText": self._format_route_summary(
+                        conn_name=str(conn["name"]),
+                        nas_path=str(task["nasPath"]),
+                        remote_path=str(task["remotePath"]),
+                        direction=direction,
+                    ),
+                }
                 self._running_task_ids.add(task_id)
                 try:
+                    task["activeRunTarget"] = active_target
+                    task["routeSummaryText"] = active_target["routeSummaryText"]
                     task["status"] = "running"
                     task["serverConfirmedCompleted"] = False
                     task["lastRunText"] = "正在同步 · 后台执行 rclone 传输中"
@@ -1172,6 +1298,52 @@ class WebdavBackend:
         scheduled: bool,
     ) -> dict[str, Any] | None:
         src, dst = (str(host_nas_dir), remote_spec) if direction == "upload" else (remote_spec, str(host_nas_dir))
+
+        def _build_exec_record(
+            task_ref: dict[str, Any],
+            *,
+            exec_status: str,
+            confirmed: bool,
+            now_ts: int,
+            exec_text: str,
+        ) -> tuple[dict[str, Any], bool]:
+            active_target = task_ref.get("activeRunTarget")
+            if not isinstance(active_target, dict):
+                active_target = {
+                    "connectionId": str(task_ref.get("connectionId") or ""),
+                    "connectionName": str(task_ref.get("connectionId") or "已移除连接"),
+                    "url": dav_url,
+                    "username": user,
+                    "nasPath": str(task_ref.get("nasPath") or ""),
+                    "remotePath": str(task_ref.get("remotePath") or ""),
+                    "direction": direction,
+                    "routeSummaryText": str(task_ref.get("routeSummaryText") or ""),
+                }
+            cur_conn = next(
+                (c for c in self._state["connections"] if c["id"] == task_ref.get("connectionId")),
+                None,
+            )
+            target_matches = (
+                isinstance(cur_conn, dict)
+                and str(cur_conn.get("url") or "") == str(active_target.get("url") or "")
+                and str(cur_conn.get("username") or "") == str(active_target.get("username") or "")
+            )
+            record = {
+                "connectionId": str(active_target.get("connectionId") or task_ref.get("connectionId") or ""),
+                "connectionName": str(active_target.get("connectionName") or ""),
+                "url": str(active_target.get("url") or dav_url),
+                "username": str(active_target.get("username") or user),
+                "nasPath": str(active_target.get("nasPath") or task_ref.get("nasPath") or ""),
+                "remotePath": str(active_target.get("remotePath") or task_ref.get("remotePath") or ""),
+                "direction": str(active_target.get("direction") or direction),
+                "routeSummaryText": str(active_target.get("routeSummaryText") or ""),
+                "status": exec_status,
+                "serverConfirmedCompleted": confirmed,
+                "lastRunAt": now_ts,
+                "lastRunText": exec_text,
+            }
+            return record, target_matches
+
         try:
             try:
                 rc, _, _ = self.rclone_runner(
@@ -1191,10 +1363,25 @@ class WebdavBackend:
                             interval = SCHEDULE_INTERVAL_SEC.get(str(task_ref.get("schedule") or ""))
                             if interval:
                                 task_ref["nextRunAt"] = now + interval
+                            exec_text = "同步失败 · 请核对远端 WebDAV 连通性或读写权限"
+                            exec_rec, target_matches = _build_exec_record(
+                                task_ref,
+                                exec_status="failed",
+                                confirmed=False,
+                                now_ts=now,
+                                exec_text=exec_text,
+                            )
+                            task_ref["lastExecution"] = exec_rec
+                            task_ref.pop("activeRunTarget", None)
                             task_ref["lastRunAt"] = now
-                            task_ref["status"] = "failed"
                             task_ref["serverConfirmedCompleted"] = False
-                            task_ref["lastRunText"] = "同步失败 · 请核对远端 WebDAV 连通性或读写权限"
+                            if target_matches:
+                                task_ref["status"] = "failed"
+                                task_ref["lastRunText"] = exec_text
+                            else:
+                                task_ref["status"] = "queued"
+                                task_ref["lastRunText"] = "旧目标同步失败 · 新目标等待执行"
+                            task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                             try:
                                 self._persist_locked()
                             except Exception:
@@ -1208,22 +1395,44 @@ class WebdavBackend:
                     if raise_on_error:
                         raise SecurityBoundaryError("TASK_NOT_FOUND", "同步任务不存在", int(HTTPStatus.NOT_FOUND))
                     return None
+                prev_task_snap = copy.deepcopy(task_ref)
                 now = int(self.wall_clock())
                 interval = SCHEDULE_INTERVAL_SEC.get(str(task_ref.get("schedule") or ""))
                 if interval:
                     task_ref["nextRunAt"] = now + interval
                 task_ref["lastRunAt"] = now
                 if rc != 0:
-                    task_ref["status"] = "failed"
-                    task_ref["serverConfirmedCompleted"] = False
-                    task_ref["lastRunText"] = (
+                    exec_text = (
                         "同步中断 · 传输长时间无进展已中止"
                         if rc == 124
                         else "同步失败 · 请核对远端 WebDAV 连通性或读写权限"
                     )
+                    exec_rec, target_matches = _build_exec_record(
+                        task_ref,
+                        exec_status="failed",
+                        confirmed=False,
+                        now_ts=now,
+                        exec_text=exec_text,
+                    )
+                    task_ref["lastExecution"] = exec_rec
+                    task_ref.pop("activeRunTarget", None)
+                    task_ref["serverConfirmedCompleted"] = False
+                    if target_matches:
+                        task_ref["status"] = "failed"
+                        task_ref["lastRunText"] = exec_text
+                    else:
+                        task_ref["status"] = "queued"
+                        task_ref["lastRunText"] = "旧目标同步失败 · 新目标等待执行"
+                    task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                     try:
                         self._persist_locked()
                     except Exception:
+                        task_ref.clear()
+                        task_ref.update(prev_task_snap)
+                        task_ref.pop("activeRunTarget", None)
+                        task_ref["status"] = "failed"
+                        task_ref["serverConfirmedCompleted"] = False
+                        task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                         if raise_on_error:
                             raise
                     if raise_on_error:
@@ -1233,19 +1442,40 @@ class WebdavBackend:
                             int(HTTPStatus.BAD_GATEWAY),
                         )
                     return self._public_task_view_locked(task_ref)
-                task_ref["status"] = "completed"
-                task_ref["serverConfirmedCompleted"] = True
-                task_ref["lastRunText"] = (
+
+                exec_text = (
                     "计划周期完成 · rclone 双向比对校验通过"
                     if scheduled
                     else "刚刚完成 · rclone 双向比对校验通过"
                 )
+                exec_rec, target_matches = _build_exec_record(
+                    task_ref,
+                    exec_status="completed",
+                    confirmed=True,
+                    now_ts=now,
+                    exec_text=exec_text,
+                )
+                task_ref["lastExecution"] = exec_rec
+                task_ref.pop("activeRunTarget", None)
+                if target_matches:
+                    task_ref["status"] = "completed"
+                    task_ref["serverConfirmedCompleted"] = True
+                    task_ref["lastRunText"] = exec_text
+                else:
+                    task_ref["status"] = "queued"
+                    task_ref["serverConfirmedCompleted"] = False
+                    task_ref["lastRunText"] = "旧目标已完成同步 · 新目标等待执行"
+                task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                 try:
                     self._persist_locked()
                 except Exception:
+                    task_ref.clear()
+                    task_ref.update(prev_task_snap)
+                    task_ref.pop("activeRunTarget", None)
                     task_ref["status"] = "failed"
                     task_ref["serverConfirmedCompleted"] = False
                     task_ref["lastRunText"] = "同步结果写入状态失败 · 请检查宿主机存储空间"
+                    task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                     if raise_on_error:
                         raise
                     return self._public_task_view_locked(task_ref)
@@ -1304,9 +1534,11 @@ class WebdavBackend:
                 self._running_task_ids.discard(task_id)
                 task_ref = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
                 if task_ref is not None:
+                    task_ref.pop("activeRunTarget", None)
                     task_ref["status"] = "queued"
                     task_ref["serverConfirmedCompleted"] = False
                     task_ref["lastRunText"] = "服务已停止 · 等待下次执行"
+                    task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                     try:
                         self._persist_locked()
                     except Exception:
@@ -1327,9 +1559,11 @@ class WebdavBackend:
                 self._running_task_ids.discard(task_id)
                 task_ref = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
                 if task_ref is not None:
+                    task_ref.pop("activeRunTarget", None)
                     task_ref["status"] = "failed"
                     task_ref["serverConfirmedCompleted"] = False
                     task_ref["lastRunText"] = "同步启动失败 · 无法启动后台工作线程"
+                    task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                     if scheduled:
                         interval = SCHEDULE_INTERVAL_SEC.get(str(task_ref.get("schedule") or ""))
                         if interval:
