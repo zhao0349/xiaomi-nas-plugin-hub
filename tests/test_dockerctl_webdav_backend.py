@@ -1857,6 +1857,150 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 _webdav_origin_id(bad_url)
             self.assertEqual(ctx_orig.exception.code, "INVALID_WEBDAV_URL")
 
+    def test_compose_update_preserves_committed_yaml_and_tracks_unconfirmed_candidate_across_process_kill(
+        self,
+    ) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "dk-kill-state"
+            compose_dir = root / "dk-kill-compose"
+
+            def ok_runner(_argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                return 0, "", ""
+
+            dk1 = DockerCtlBackend(
+                state_dir=state_dir,
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=ok_runner,
+            )
+            yaml_v1 = "name: media-stack\nservices:\n  app:\n    image: alpine:3.20\n"
+            yaml_v2 = "name: media-stack\nservices:\n  app:\n    image: alpine:3.21\n"
+            dk1.deploy_compose_stack(stack_name="media-stack", yaml_text=yaml_v1)
+            v1_bytes = (compose_dir / "media-stack" / "compose.yaml").read_bytes()
+            self.assertEqual(dk1.list_unconfirmed_compose_deployments(), [])
+
+            # Launch a child Python process that enters `compose up` for v2 and signals ready, then kill it mid-flight
+            ready_flag = root / "up-entered.flag"
+            worker_script = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "from hub.services.dockerctl_service import DockerCtlBackend\n"
+                "ready = Path(sys.argv[1])\n"
+                "def hang_runner(argv, _timeout):\n"
+                "    if len(argv) >= 5 and argv[1] == 'compose' and argv[2] == '-f':\n"
+                "        ready.write_text(argv[3], encoding='utf-8')\n"
+                "        time.sleep(30)\n"
+                "    return 0, '', ''\n"
+                "dk = DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), "
+                "pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang_runner)\n"
+                "dk.deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
+            )
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                    str(ready_flag),
+                    str(state_dir),
+                    str(compose_dir),
+                    str(pool_mount),
+                    "media-stack",
+                    yaml_v2,
+                ],
+                cwd=str(Path(__file__).resolve().parents[1]),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not ready_flag.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready_flag.is_file(), "child process did not enter compose up")
+                invoked_file = Path(ready_flag.read_text(encoding="utf-8"))
+                self.assertEqual(invoked_file.name, "compose.candidate.yaml")
+                proc.kill()
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+            # Committed v1 compose.yaml must be untouched on disk; unconfirmed v2 update must be visible on restart
+            self.assertEqual((compose_dir / "media-stack" / "compose.yaml").read_bytes(), v1_bytes)
+            self.assertTrue((compose_dir / "media-stack" / "compose.candidate.yaml").is_file())
+            dk2 = DockerCtlBackend(
+                state_dir=state_dir,
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=ok_runner,
+            )
+            stacks_after_kill = dk2.list_compose_stacks()
+            self.assertEqual(len(stacks_after_kill), 1)
+            self.assertEqual(stacks_after_kill[0]["name"], "media-stack")
+            self.assertTrue(stacks_after_kill[0].get("pendingUpdate"))
+            unconfirmed = dk2.list_unconfirmed_compose_deployments()
+            self.assertEqual(len(unconfirmed), 1)
+            self.assertEqual(unconfirmed[0]["name"], "media-stack")
+            self.assertEqual(unconfirmed[0]["kind"], "update")
+            ov = dk2.get_overview()
+            self.assertEqual(ov["unconfirmedComposeDeployments"], unconfirmed)
+
+            # Also verify a killed first-time deploy stays excluded from committed stacks and is flagged as kind='create'
+            ready_new_flag = root / "up-new-entered.flag"
+            new_yaml = "name: fresh-stack\nservices:\n  web:\n    image: nginx:1.27\n"
+            proc_new = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                    str(ready_new_flag),
+                    str(state_dir),
+                    str(compose_dir),
+                    str(pool_mount),
+                    "fresh-stack",
+                    new_yaml,
+                ],
+                cwd=str(Path(__file__).resolve().parents[1]),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not ready_new_flag.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready_new_flag.is_file(), "child process did not enter compose up for new stack")
+                proc_new.kill()
+                proc_new.wait(timeout=5.0)
+            finally:
+                if proc_new.poll() is None:
+                    proc_new.kill()
+                    proc_new.wait(timeout=5.0)
+
+            self.assertEqual([s["name"] for s in dk2.list_compose_stacks()], ["media-stack"])
+            unconfirmed2 = dk2.list_unconfirmed_compose_deployments()
+            self.assertEqual(
+                [(u["name"], u["kind"]) for u in unconfirmed2],
+                [("fresh-stack", "create"), ("media-stack", "update")],
+            )
+
+            # Clean retry commits v2 and removes candidate marker
+            dk2.deploy_compose_stack(stack_name="media-stack", yaml_text=yaml_v2)
+            self.assertEqual(
+                json.loads((compose_dir / "media-stack" / "compose.yaml").read_text(encoding="utf-8"))["services"]["app"]["image"],
+                "alpine:3.21",
+            )
+            self.assertFalse((compose_dir / "media-stack" / "compose.candidate.yaml").exists())
+            self.assertEqual([s["name"] for s in dk2.list_compose_stacks()], ["media-stack"])
+            self.assertFalse(dk2.list_compose_stacks()[0].get("pendingUpdate"))
+            self.assertEqual(
+                [(u["name"], u["kind"]) for u in dk2.list_unconfirmed_compose_deployments()],
+                [("fresh-stack", "create")],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

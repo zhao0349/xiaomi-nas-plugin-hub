@@ -1304,6 +1304,7 @@ class DockerCtlBackend:
         for child in sorted(self.compose_dir.iterdir(), key=lambda p: p.name):
             if child.is_dir() and not child.is_symlink():
                 yml = child / "compose.yaml"
+                candidate_yml = child / "compose.candidate.yaml"
                 uncommitted = child / ".uncommitted"
                 if (
                     yml.is_file()
@@ -1311,8 +1312,42 @@ class DockerCtlBackend:
                     and not uncommitted.exists()
                     and not uncommitted.is_symlink()
                 ):
-                    stacks.append({"name": child.name, "updatedAt": int(yml.stat().st_mtime)})
+                    entry: dict[str, Any] = {
+                        "name": child.name,
+                        "updatedAt": int(yml.stat().st_mtime),
+                    }
+                    if candidate_yml.is_file() and not candidate_yml.is_symlink():
+                        entry["pendingUpdate"] = True
+                    stacks.append(entry)
         return stacks
+
+    def list_unconfirmed_compose_deployments(self) -> list[dict[str, Any]]:
+        pending: list[dict[str, Any]] = []
+        if not self.compose_dir.is_dir():
+            return pending
+        for child in sorted(self.compose_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            yml = child / "compose.yaml"
+            candidate_yml = child / "compose.candidate.yaml"
+            uncommitted = child / ".uncommitted"
+            has_candidate = candidate_yml.is_file() and not candidate_yml.is_symlink()
+            has_uncommitted = uncommitted.exists() and not uncommitted.is_symlink()
+            if has_candidate or has_uncommitted:
+                is_update = (
+                    yml.is_file()
+                    and not yml.is_symlink()
+                    and not has_uncommitted
+                )
+                ts_path = candidate_yml if has_candidate else uncommitted
+                pending.append(
+                    {
+                        "name": child.name,
+                        "kind": "update" if is_update else "create",
+                        "updatedAt": int(ts_path.stat().st_mtime),
+                    }
+                )
+        return pending
 
     def list_presets(self) -> list[dict[str, Any]]:
         return list(build_curated_app_presets(self.sandbox.default_logical_root))
@@ -1326,6 +1361,7 @@ class DockerCtlBackend:
             "containers": containers,
             "images": images,
             "composeStacks": stacks,
+            "unconfirmedComposeDeployments": self.list_unconfirmed_compose_deployments(),
             "presets": self.list_presets(),
         }
 
@@ -1647,28 +1683,23 @@ class DockerCtlBackend:
             stack_existed_before = stack_path.exists() or stack_path.is_symlink()
             stack_dir = ensure_private_dir(stack_path, mode=0o700)
             compose_file = stack_dir / "compose.yaml"
+            candidate_file = stack_dir / "compose.candidate.yaml"
             uncommitted_marker = stack_dir / ".uncommitted"
-            if uncommitted_marker.is_symlink():
+            if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-            is_committed_prior = (
-                compose_file.is_file()
-                and not compose_file.is_symlink()
-                and not uncommitted_marker.exists()
-            )
-            prev_compose_bytes: bytes | None = None
-            if is_committed_prior:
-                prev_compose_bytes = read_regular_file_bytes(compose_file, max_bytes=4 * 1024 * 1024)
-            elif not uncommitted_marker.exists():
+            is_committed_prior = compose_file.is_file() and not uncommitted_marker.exists()
+            if not is_committed_prior and not uncommitted_marker.exists():
                 atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
 
             def _rollback_compose() -> None:
-                if prev_compose_bytes is not None:
-                    atomic_write_private_bytes(compose_file, prev_compose_bytes, mode=0o600)
-                else:
-                    compose_file.unlink(missing_ok=True)
+                if not candidate_file.is_symlink():
+                    candidate_file.unlink(missing_ok=True)
+                if not is_committed_prior:
+                    if not compose_file.is_symlink():
+                        compose_file.unlink(missing_ok=True)
                     if not uncommitted_marker.is_symlink():
                         uncommitted_marker.unlink(missing_ok=True)
-                    if not stack_existed_before:
+                    if not stack_existed_before or not any(stack_dir.iterdir()):
                         try:
                             stack_dir.rmdir()
                         except OSError:
@@ -1680,13 +1711,19 @@ class DockerCtlBackend:
                         pass
 
             try:
-                atomic_write_private_bytes(compose_file, safe_yaml.encode("utf-8"), mode=0o600)
+                atomic_write_private_bytes(candidate_file, safe_yaml.encode("utf-8"), mode=0o600)
                 rc, _, err = self.cmd_runner(
-                    [self.docker_bin, "compose", "-f", str(compose_file), "-p", cleaned_stack, "up", "-d"],
+                    [self.docker_bin, "compose", "-f", str(candidate_file), "-p", cleaned_stack, "up", "-d"],
                     180.0,
                 )
                 if rc != 0:
                     raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+                os.replace(candidate_file, compose_file)
+                if os.name == "nt":
+                    try:
+                        os.chmod(compose_file, 0o600)
+                    except OSError:
+                        pass
             except Exception:
                 try:
                     _rollback_compose()
