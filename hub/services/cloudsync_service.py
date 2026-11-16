@@ -4507,11 +4507,9 @@ class CloudSyncBackend:
                 "调度周期不在允许列表中",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        if direction == "upload":
-            norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
-        else:
-            norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
+        self.sandbox.normalize_logical_and_host_path(nas_path)
         norm_cloud_path = normalize_cloud_remote_path(cloud_path)
+        self.sandbox.ensure_pool_ready()
 
         with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
@@ -4528,6 +4526,29 @@ class CloudSyncBackend:
                     "当前账号正在等待继续清理未完成缓存或切换状态，暂不能新增任务",
                     int(HTTPStatus.CONFLICT),
                 )
+            created_host_dirs: list[Path] = []
+            if direction == "upload":
+                norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
+            else:
+                _, host_target = self.sandbox.normalize_logical_and_host_path(nas_path)
+                rel_segs = host_target.relative_to(self.sandbox.pool_mount).parts
+                probe = self.sandbox.pool_mount
+                missing_segs: list[Path] = []
+                for seg in rel_segs:
+                    probe = probe / seg
+                    if not probe.exists() and not probe.is_symlink():
+                        missing_segs.append(probe)
+                try:
+                    norm_nas_path, _ = self.sandbox.ensure_host_dir(nas_path)
+                except Exception:
+                    for created_dir in reversed(missing_segs):
+                        if created_dir.is_dir() and not created_dir.is_symlink():
+                            try:
+                                created_dir.rmdir()
+                            except OSError:
+                                pass
+                    raise
+                created_host_dirs = [d for d in missing_segs if d.is_dir() and not d.is_symlink()]
             task_id = f"{self.provider_id}-task-{secrets.token_hex(6)}"
             now = int(self.wall_clock())
             next_run_at = (
@@ -4558,6 +4579,11 @@ class CloudSyncBackend:
                 self._persist_locked()
             except Exception:
                 acct["tasks"] = [t for t in acct["tasks"] if t.get("id") != task_id]
+                for created_dir in reversed(created_host_dirs):
+                    try:
+                        created_dir.rmdir()
+                    except OSError:
+                        pass
                 raise
             return self._public_task_view(task)
 

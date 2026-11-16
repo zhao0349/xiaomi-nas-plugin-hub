@@ -7313,6 +7313,105 @@ class CloudSyncBackendTest(unittest.TestCase):
                 release_run1.set()
                 b_live.close()
 
+    def test_download_create_task_rejection_never_creates_stray_nas_directories(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-no-stray-dir",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                # 1. Not connected yet -> `ACCOUNT_NOT_CONNECTED`, target dir must NOT be created
+                target_unauth = data_root / "ShouldNotExistUnauth"
+                with self.assertRaises(SecurityBoundaryError) as ctx_unauth:
+                    backend.create_task(
+                        name="未连接下载",
+                        direction="download",
+                        nas_path="/nas/pool0/u10001/data/ShouldNotExistUnauth",
+                        cloud_path="/ValidCloud",
+                        schedule="manual",
+                    )
+                self.assertEqual(ctx_unauth.exception.code, "ACCOUNT_NOT_CONNECTED")
+                self.assertFalse(target_unauth.exists())
+
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-no-stray-acct",
+                    "accountName": "无残留目录账号",
+                    "accessToken": "tok-stray-1",
+                }
+                backend.poll_qr_session()
+
+                # 2. Invalid cloud path -> `INVALID_CLOUD_PATH`, zero tasks and target dir must NOT be created
+                target_bad_cloud = data_root / "ShouldNotExistBadCloud"
+                with self.assertRaises(SecurityBoundaryError) as ctx_bad_cloud:
+                    backend.create_task(
+                        name="非法云端路径下载",
+                        direction="download",
+                        nas_path="/nas/pool0/u10001/data/ShouldNotExistBadCloud",
+                        cloud_path="relative/no-leading-slash",
+                        schedule="manual",
+                    )
+                self.assertEqual(ctx_bad_cloud.exception.code, "INVALID_CLOUD_PATH")
+                self.assertEqual(backend.get_status()["tasks"], [])
+                self.assertFalse(target_bad_cloud.exists())
+
+                # 3. `cleanupPendingArtifacts` lock -> `CLEANUP_INCOMPLETE_LOCKED`, target dir must NOT be created
+                acct = backend._state["accounts"][backend._state["activeAccountId"]]
+                acct["cleanupPendingArtifacts"] = ["pending-wipe-item"]
+                target_cleanup = data_root / "ShouldNotExistCleanup"
+                with self.assertRaises(SecurityBoundaryError) as ctx_cleanup:
+                    backend.create_task(
+                        name="清理锁定期下载",
+                        direction="download",
+                        nas_path="/nas/pool0/u10001/data/ShouldNotExistCleanup",
+                        cloud_path="/ValidCloud",
+                        schedule="manual",
+                    )
+                self.assertEqual(ctx_cleanup.exception.code, "CLEANUP_INCOMPLETE_LOCKED")
+                self.assertFalse(target_cleanup.exists())
+                acct["cleanupPendingArtifacts"] = []
+
+                # 4. State persist failure (`ENOSPC`) -> newly created NAS dirs are rolled back cleanly
+                target_persist_fail = data_root / "ShouldRollbackPersistFail" / "Nested"
+                with mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        backend.create_task(
+                            name="落盘失败下载",
+                            direction="download",
+                            nas_path="/nas/pool0/u10001/data/ShouldRollbackPersistFail/Nested",
+                            cloud_path="/ValidCloud",
+                            schedule="manual",
+                        )
+                self.assertFalse(target_persist_fail.exists())
+                self.assertFalse((data_root / "ShouldRollbackPersistFail").exists())
+                self.assertEqual(backend.get_status()["tasks"], [])
+
+                # 5. Valid download task creates the NAS target directory and persists cleanly
+                created = backend.create_task(
+                    name="正常下载任务",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/CreatedValid",
+                    cloud_path="/ValidCloud",
+                    schedule="manual",
+                )
+                self.assertEqual(created["nasPath"], "/nas/pool0/u10001/data/CreatedValid")
+                self.assertTrue((data_root / "CreatedValid").is_dir())
+            finally:
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:
