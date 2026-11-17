@@ -9863,6 +9863,311 @@ class CloudSyncBackendTest(unittest.TestCase):
             ref_srv.shutdown()
             ref_srv.server_close()
 
+    def test_pr30_review_dns_rebinding_pinning_proxy_and_control_plane_opener(self) -> None:
+        import io
+        import os
+        import socket
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock
+        from hub.services.cloudsync_service import (
+            AliyunDriveOpenTransferAdapter,
+            CloudProviderError,
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            _build_transfer_opener,
+            _stream_download_with_range_and_verify,
+            _urlopen_transfer,
+            _validate_provider_transfer_url,
+        )
+
+        # 1. Validator -> opener DNS rebinding: 1st DNS returns public IP, 2nd returns 127.0.0.1 -> connect blocked
+        connect_attempts: list[Any] = []
+
+        class _NoConnectSocket:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def settimeout(self, _t: Any) -> None:
+                pass
+
+            def setsockopt(self, *_args: Any) -> None:
+                pass
+
+            def bind(self, _addr: Any) -> None:
+                pass
+
+            def connect(self, addr: Any) -> None:
+                connect_attempts.append(addr)
+                raise AssertionError(f"unexpected connect to {addr!r}")
+
+            def close(self) -> None:
+                pass
+
+        dns_seq_rebind = iter([
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+        ])
+        with (
+            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda *_a, **_kw: next(dns_seq_rebind)),
+            mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=_NoConnectSocket),
+        ):
+            validated_url = _validate_provider_transfer_url("http://rebind.example/file", context="rebind")
+            with self.assertRaises(CloudProviderError):
+                _urlopen_transfer(urllib.request.Request(validated_url), timeout=2.0)
+        self.assertEqual(connect_attempts, [])
+
+        # 2. Single-lookup DNS pinning + Host preservation on direct transfer AND 302 redirect (no 2nd DNS lookup)
+        class _FakeHttpSocket:
+            def __init__(self, resp_bytes: bytes, addr_log: list[Any], sent_log: list[bytes]) -> None:
+                self._resp_bytes = resp_bytes
+                self._addr_log = addr_log
+                self._sent_log = sent_log
+
+            def settimeout(self, _t: Any) -> None:
+                pass
+
+            def setsockopt(self, *_args: Any) -> None:
+                pass
+
+            def bind(self, _addr: Any) -> None:
+                pass
+
+            def connect(self, addr: Any) -> None:
+                self._addr_log.append(addr)
+
+            def sendall(self, data: bytes) -> None:
+                self._sent_log.append(bytes(data))
+
+            def makefile(self, mode: str, buffering: Any = None) -> io.BytesIO:
+                return io.BytesIO(self._resp_bytes) if "r" in mode else io.BytesIO()
+
+            def close(self) -> None:
+                pass
+
+        dns_calls_by_host: list[str] = []
+        sock_addrs_direct: list[Any] = []
+        sent_direct: list[bytes] = []
+        payload_dl = b"pinned-ok"
+        resp_direct = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload_dl)}\r\n\r\n".encode("ascii") + payload_dl
+        )
+
+        def _direct_dns(host: str, port: int, *_a: Any, **_kw: Any) -> list[Any]:
+            dns_calls_by_host.append(host)
+            if len(dns_calls_by_host) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=_direct_dns),
+            mock.patch(
+                "hub.services.cloudsync_service.socket.socket",
+                side_effect=lambda *_a, **_kw: _FakeHttpSocket(resp_direct, sock_addrs_direct, sent_direct),
+            ),
+        ):
+            root = Path(tmp)
+            dest = root / "pinned.bin"
+            part = root / "pinned.part"
+            res_dl = _stream_download_with_range_and_verify(
+                dl_url="http://cdn.rebind.example/file.bin",
+                dl_headers={},
+                save_root=root,
+                rel_posix="pinned.bin",
+                dest_file=dest,
+                part_path=part,
+                expected_size=len(payload_dl),
+                expected_sha1_lower=hashlib.sha1(payload_dl).hexdigest(),
+                local_start=0,
+                global_cursor=0,
+                total_bytes=len(payload_dl),
+                timeout_sec=2.0,
+                progress_callback=lambda _p, _o, _c: True,
+                map_http_error=RealHttpCloudProviderGateway._map_http_error,
+            )
+            self.assertIsNone(res_dl)
+            self.assertEqual(dest.read_bytes(), payload_dl)
+        self.assertEqual(dns_calls_by_host, ["cdn.rebind.example"])
+        self.assertEqual(sock_addrs_direct, [("93.184.216.34", 80)])
+        self.assertIn(b"Host: cdn.rebind.example\r\n", b"".join(sent_direct))
+
+        # 302 redirect pins hop2 DNS in redirect_request so opener dials 93.184.216.35 without a 2nd DNS call
+        redir_dns_calls: list[str] = []
+        redir_sock_addrs: list[Any] = []
+        redir_sent: list[bytes] = []
+        sock_queue = iter([
+            b"HTTP/1.1 302 Found\r\nLocation: http://hop2.rebind.example/final\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhop2",
+        ])
+
+        def _redir_dns(host: str, port: int, *_a: Any, **_kw: Any) -> list[Any]:
+            redir_dns_calls.append(host)
+            if host == "hop1.rebind.example" and redir_dns_calls.count(host) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            if host == "hop2.rebind.example" and redir_dns_calls.count(host) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        with (
+            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=_redir_dns),
+            mock.patch(
+                "hub.services.cloudsync_service.socket.socket",
+                side_effect=lambda *_a, **_kw: _FakeHttpSocket(next(sock_queue), redir_sock_addrs, redir_sent),
+            ),
+        ):
+            with _urlopen_transfer(urllib.request.Request("http://hop1.rebind.example/start"), timeout=2.0) as r_hop:
+                self.assertEqual(r_hop.read(), b"hop2")
+        self.assertEqual(redir_dns_calls, ["hop1.rebind.example", "hop2.rebind.example"])
+        self.assertEqual(redir_sock_addrs, [("93.184.216.34", 80), ("93.184.216.35", 80)])
+        self.assertIn(b"Host: hop2.rebind.example\r\n", redir_sent[1])
+
+        # Redirect resolving to private IP fails before any socket connect to that IP
+        hop2_bad_addrs: list[Any] = []
+
+        def _redir_bad_dns(host: str, port: int, *_a: Any, **_kw: Any) -> list[Any]:
+            if host == "hop1.rebind.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.9", port))]
+
+        with (
+            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=_redir_bad_dns),
+            mock.patch(
+                "hub.services.cloudsync_service.socket.socket",
+                side_effect=lambda *_a, **_kw: _FakeHttpSocket(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://hop2.internal.example/secret\r\nContent-Length: 0\r\n\r\n",
+                    hop2_bad_addrs,
+                    [],
+                ),
+            ),
+        ):
+            with self.assertRaises(CloudProviderError):
+                _urlopen_transfer(urllib.request.Request("http://hop1.rebind.example/start"), timeout=2.0)
+        self.assertEqual(hop2_bad_addrs, [("93.184.216.34", 80)])
+
+        # 3. Connect-time DNS OSError fails closed, HTTP_PROXY env bypass is ignored, and non-http(s) fails closed
+        with (
+            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=OSError("dns failed")),
+            mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=_NoConnectSocket),
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                _urlopen_transfer(urllib.request.Request("http://dnsfail.example/x"), timeout=2.0)
+
+        with self.assertRaises(CloudProviderError):
+            _urlopen_transfer(urllib.request.Request("file:///etc/passwd"), timeout=2.0)
+
+        proxy_bypass_addrs: list[Any] = []
+        with (
+            mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "http_proxy": "http://127.0.0.1:8888"}),
+            mock.patch(
+                "hub.services.cloudsync_service.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+            ),
+            mock.patch(
+                "hub.services.cloudsync_service.socket.socket",
+                side_effect=lambda *_a, **_kw: _FakeHttpSocket(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                    proxy_bypass_addrs,
+                    [],
+                ),
+            ),
+        ):
+            with _urlopen_transfer(
+                urllib.request.Request("http://direct.example/ok"),
+                timeout=2.0,
+                opener=_build_transfer_opener(),
+            ) as r_noproxy:
+                self.assertEqual(r_noproxy.read(), b"ok")
+        self.assertEqual(proxy_bypass_addrs, [("93.184.216.34", 80)])
+
+        # 4. Control-plane 9 routes (Open115TransferAdapter, AliyunDriveOpenTransferAdapter, RealHttpCloudProviderGateway)
+        #    enforce _transfer_opener redirect SSRF blocking rather than global urllib.request.urlopen
+        secret_hits: list[str] = []
+
+        class _SecretTarget(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                secret_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                secret_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        secret_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SecretTarget)
+        threading.Thread(target=secret_srv.serve_forever, daemon=True).start()
+
+        class _RedirectCtrl(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _redir(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{secret_srv.server_address[1]}/pwn")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                self._redir()
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or 0)
+                if clen:
+                    self.rfile.read(clen)
+                self._redir()
+
+        ctrl_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectCtrl)
+        threading.Thread(target=ctrl_srv.serve_forever, daemon=True).start()
+        try:
+            ctrl_base = f"http://127.0.0.1:{ctrl_srv.server_address[1]}"
+            a115_ctrl = Open115TransferAdapter(
+                api_base=ctrl_base,
+                timeout_sec=2.0,
+                part_bytes=65536,
+                map_http_error=RealHttpCloudProviderGateway._map_http_error,
+            )
+            with self.assertRaises(CloudProviderError) as ctx_a115:
+                a115_ctrl._request_115("GET", "/open/user/info", "tok")
+            self.assertEqual(ctx_a115.exception.reason, "provider_error")
+
+            ali_ctrl = AliyunDriveOpenTransferAdapter(
+                api_base=ctrl_base,
+                timeout_sec=2.0,
+                part_bytes=65536,
+                map_http_error=RealHttpCloudProviderGateway._map_http_error,
+            )
+            with self.assertRaises(CloudProviderError) as ctx_ali:
+                ali_ctrl._post_alipan("/adrive/v1.0/user/getDriveInfo", "tok", {})
+            self.assertEqual(ctx_ali.exception.reason, "provider_error")
+
+            gw_ctrl = RealHttpCloudProviderGateway(
+                timeout_sec=2.0,
+                api_base_overrides={"115sync": ctrl_base, "115sync_qrcode": ctrl_base, "aliyundrivesync": ctrl_base},
+            )
+            with self.assertRaises(CloudProviderError) as ctx_gw_auth:
+                gw_ctrl.verify_and_start_device_auth("115sync", "app-1")
+            self.assertEqual(ctx_gw_auth.exception.reason, "provider_error")
+
+            gw_ctrl.seed_qr_session_meta("qr-ctrl", {"qrTime": "1", "qrSign": "s", "codeVerifier": "v"})
+            with self.assertRaises(CloudProviderError) as ctx_gw_poll:
+                gw_ctrl.poll_device_auth("115sync", "app-1", "qr-ctrl")
+            self.assertEqual(ctx_gw_poll.exception.reason, "provider_error")
+
+            with self.assertRaises(CloudProviderError) as ctx_gw_ref:
+                gw_ctrl.refresh_access_token("aliyundrivesync", "app-1", "ref-1")
+            self.assertEqual(ctx_gw_ref.exception.reason, "provider_error")
+
+            self.assertEqual(secret_hits, [])
+        finally:
+            ctrl_srv.shutdown()
+            ctrl_srv.server_close()
+            secret_srv.shutdown()
+            secret_srv.server_close()
+
 
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:

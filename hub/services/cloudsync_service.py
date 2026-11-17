@@ -30,6 +30,7 @@ import email.utils
 import errno
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -1289,6 +1290,218 @@ def _validate_provider_transfer_url(
     return cleaned
 
 
+def _resolve_validated_transfer_infos(
+    host: str,
+    port: int,
+    *,
+    scheme: str,
+    context: str,
+    allowed_origins: frozenset[tuple[str, str, int]],
+    fail_on_dns_error: bool,
+) -> list[tuple[Any, ...]]:
+    clean_host = host.strip("[]").lower().rstrip(".")
+    if not clean_host or "%" in host:
+        raise CloudProviderError("provider_error", f"{context} 连接包含非法主机名或作用域标识")
+
+    if allowed_origins and (scheme, clean_host, int(port)) in allowed_origins:
+        if clean_host in ("127.0.0.1", "::1"):
+            af = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
+            sa: tuple[Any, ...] = (clean_host, int(port), 0, 0) if ":" in clean_host else (clean_host, int(port))
+            return [(af, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sa)]
+        infos = socket.getaddrinfo(clean_host, int(port), type=socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f"No address info returned for {clean_host!r}")
+        for info in infos:
+            raw_ip = str(info[4][0])
+            if "%" in raw_ip:
+                raise CloudProviderError("provider_error", f"{context} 测试回环白名单域名解析为带作用域地址，已拒绝")
+            ip_obj = ipaddress.ip_address(raw_ip)
+            if not any(cand.is_loopback for cand in _unwrap_transfer_ips(ip_obj)):
+                raise CloudProviderError("provider_error", f"{context} 测试回环白名单域名解析为非回环地址，已拒绝")
+        return list(infos)
+
+    host_netloc = f"[{clean_host}]" if ":" in clean_host else clean_host
+    _validate_provider_transfer_url(
+        f"{scheme}://{host_netloc}:{int(port)}/",
+        context=context,
+        resolve_dns=False,
+        allowed_origins=allowed_origins,
+    )
+
+    try:
+        ip_literal = ipaddress.ip_address(clean_host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        af = socket.AF_INET6 if ip_literal.version == 6 else socket.AF_INET
+        sa = (str(ip_literal), int(port), 0, 0) if ip_literal.version == 6 else (str(ip_literal), int(port))
+        return [(af, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sa)]
+
+    try:
+        infos = socket.getaddrinfo(clean_host, int(port), type=socket.SOCK_STREAM)
+    except OSError:
+        if fail_on_dns_error:
+            raise
+        return []
+
+    if not infos:
+        if fail_on_dns_error:
+            raise OSError(f"No address info returned for {clean_host!r}")
+        return []
+
+    for info in infos:
+        raw_ip = str(info[4][0])
+        if "%" in raw_ip:
+            raise CloudProviderError("provider_error", f"{context} URL 解析到带作用域标识的地址，已拒绝")
+        resolved_ip = ipaddress.ip_address(raw_ip)
+        if any(_is_forbidden_transfer_ip(cand) for cand in _unwrap_transfer_ips(resolved_ip)):
+            raise CloudProviderError("provider_error", f"{context} URL 指向内网、回环或保留地址，已拒绝")
+    return list(infos)
+
+
+def _connect_pinned_transfer_socket(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+    *,
+    scheme: str,
+    allowed_origins: frozenset[tuple[str, str, int]],
+    pinned_addrs: tuple[tuple[str, str, int], list[tuple[Any, ...]]] | None = None,
+) -> socket.socket:
+    host, port = address
+    clean_host = host.strip("[]").lower().rstrip(".")
+    target_key = (scheme, clean_host, int(port))
+    if pinned_addrs is not None and pinned_addrs[0] == target_key and pinned_addrs[1]:
+        infos = pinned_addrs[1]
+        for info in infos:
+            raw_ip = str(info[4][0])
+            if "%" in raw_ip:
+                raise CloudProviderError("provider_error", f"{scheme} 连接目标包含作用域标识，已拒绝")
+            ip_obj = ipaddress.ip_address(raw_ip)
+            if not (allowed_origins and target_key in allowed_origins and any(c.is_loopback for c in _unwrap_transfer_ips(ip_obj))):
+                if any(_is_forbidden_transfer_ip(cand) for cand in _unwrap_transfer_ips(ip_obj)):
+                    raise CloudProviderError("provider_error", f"{scheme} 连接目标指向内网、回环或保留地址，已拒绝")
+    else:
+        infos = _resolve_validated_transfer_infos(
+            host,
+            int(port),
+            scheme=scheme,
+            context=f"{scheme} connect",
+            allowed_origins=allowed_origins,
+            fail_on_dns_error=True,
+        )
+
+    last_err: OSError | None = None
+    for af, socktype, proto, _canonname, sa in infos:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"No address info returned for {clean_host!r}")
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(
+        self,
+        debuglevel: int = 0,
+        *,
+        allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+    ) -> None:
+        super().__init__(debuglevel=debuglevel)
+        self.allowed_origins = allowed_origins
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        if getattr(req, "_tunnel_host", None) or (req.selector and not str(req.selector).startswith("/")):
+            raise CloudProviderError("provider_error", "禁止通过外部 HTTP 代理转发云盘请求")
+        allowed = self.allowed_origins
+        pinned = getattr(req, "_pinned_transfer_addrs", None)
+
+        class _PinnedHTTPConn(http.client.HTTPConnection):
+            def __init__(self, host: str, port: int | None = None, **kwargs: Any) -> None:
+                super().__init__(host, port, **kwargs)
+                self._create_connection = (
+                    lambda addr, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None: (
+                        _connect_pinned_transfer_socket(
+                            addr,
+                            timeout,
+                            source_address,
+                            scheme="http",
+                            allowed_origins=allowed,
+                            pinned_addrs=pinned,
+                        )
+                    )
+                )
+
+        return self.do_open(_PinnedHTTPConn, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(
+        self,
+        debuglevel: int | None = None,
+        context: Any = None,
+        check_hostname: bool | None = None,
+        *,
+        allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+    ) -> None:
+        super().__init__(debuglevel=debuglevel, context=context, check_hostname=check_hostname)
+        self.allowed_origins = allowed_origins
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        if getattr(req, "_tunnel_host", None) or (req.selector and not str(req.selector).startswith("/")):
+            raise CloudProviderError("provider_error", "禁止通过外部 HTTPS 代理隧道转发云盘请求")
+        allowed = self.allowed_origins
+        pinned = getattr(req, "_pinned_transfer_addrs", None)
+
+        class _PinnedHTTPSConn(http.client.HTTPSConnection):
+            def __init__(self, host: str, port: int | None = None, **kwargs: Any) -> None:
+                super().__init__(host, port, **kwargs)
+                self._create_connection = (
+                    lambda addr, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None: (
+                        _connect_pinned_transfer_socket(
+                            addr,
+                            timeout,
+                            source_address,
+                            scheme="https",
+                            allowed_origins=allowed,
+                            pinned_addrs=pinned,
+                        )
+                    )
+                )
+
+        return self.do_open(_PinnedHTTPSConn, req, context=self._context)
+
+
+class _BlockedNonHttpSchemeHandler(
+    urllib.request.FTPHandler,
+    urllib.request.FileHandler,
+    urllib.request.DataHandler,
+    urllib.request.UnknownHandler,
+):
+    def _reject(self, req: urllib.request.Request) -> Any:
+        raise CloudProviderError("provider_error", f"禁止访问非 http/https 协议目标 ({req.type!r})")
+
+    ftp_open = _reject
+    file_open = _reject
+    data_open = _reject
+    unknown_open = _reject
+
+
 class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, *, allowed_origins: frozenset[tuple[str, str, int]] = frozenset()) -> None:
         self.allowed_origins = allowed_origins
@@ -1303,15 +1516,51 @@ class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        _validate_provider_transfer_url(
-            newurl,
-            context=f"{req.get_method()} redirect",
-            allowed_origins=self.allowed_origins,
-        )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        try:
+            cleaned_url = _validate_provider_transfer_url(
+                newurl,
+                context=f"{req.get_method()} redirect",
+                resolve_dns=False,
+                allowed_origins=self.allowed_origins,
+            )
+            parsed = urllib.parse.urlsplit(cleaned_url)
+            scheme = parsed.scheme.lower()
+            host = (parsed.hostname or "").strip("[]").lower().rstrip(".")
+            port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+            pinned_infos = _resolve_validated_transfer_infos(
+                host,
+                port,
+                scheme=scheme,
+                context=f"{req.get_method()} redirect",
+                allowed_origins=self.allowed_origins,
+                fail_on_dns_error=False,
+            )
+            new_req = super().redirect_request(req, fp, code, msg, headers, cleaned_url)
+            if new_req is not None and pinned_infos:
+                setattr(new_req, "_pinned_transfer_addrs", ((scheme, host, int(port)), pinned_infos))
+            return new_req
+        except Exception as exc:
+            if not isinstance(exc, urllib.error.HTTPError) and fp is not None and hasattr(fp, "close"):
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise
 
 
-_HTTP_ONLY_TRANSFER_OPENER = urllib.request.build_opener(_HttpHttpsOnlyRedirectHandler)
+def _build_transfer_opener(
+    allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPHandler(allowed_origins=allowed_origins),
+        _PinnedHTTPSHandler(allowed_origins=allowed_origins),
+        _HttpHttpsOnlyRedirectHandler(allowed_origins=allowed_origins),
+        _BlockedNonHttpSchemeHandler(),
+    )
+
+
+_HTTP_ONLY_TRANSFER_OPENER = _build_transfer_opener()
 
 
 def _urlopen_transfer(
@@ -1352,15 +1601,17 @@ def _stream_download_with_range_and_verify(
     dl_url = _validate_provider_transfer_url(
         dl_url,
         context="download",
+        resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
         allowed_origins=allowed_origins,
     )
     req_headers = dict(dl_headers)
     if local_start > 0:
         req_headers["Range"] = f"bytes={local_start}-"
     dl_req = urllib.request.Request(dl_url, headers=req_headers, method="GET")
+    effective_opener = transfer_opener or (_build_transfer_opener(allowed_origins) if allowed_origins else None)
 
     try:
-        with _urlopen_transfer(dl_req, timeout=timeout_sec, opener=transfer_opener) as resp:
+        with _urlopen_transfer(dl_req, timeout=timeout_sec, opener=effective_opener) as resp:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor + local_start}
             status_code = int(getattr(resp, "status", 200))
@@ -1564,9 +1815,7 @@ class Open115TransferAdapter:
         self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
         self._map_http_error = map_http_error
         self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
-        self._transfer_opener = urllib.request.build_opener(
-            _HttpHttpsOnlyRedirectHandler(allowed_origins=self._allowed_test_origins)
-        )
+        self._transfer_opener = _build_transfer_opener(self._allowed_test_origins)
 
     def _request_115(
         self,
@@ -1591,7 +1840,7 @@ class Open115TransferAdapter:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _urlopen_transfer(req, timeout=self.timeout_sec, opener=self._transfer_opener) as resp:
                 raw = resp.read(524288)
         except urllib.error.HTTPError as exc:
             http_code = exc.code
@@ -2440,6 +2689,7 @@ class Open115TransferAdapter:
             dl_url = _validate_provider_transfer_url(
                 str(url_holder.get("url") if isinstance(url_holder, dict) else (url_holder or "")),
                 context="115 download",
+                resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
                 allowed_origins=self._allowed_test_origins,
             )
             resolved_sha1 = str(entry_sha1 or str(fid_entry.get("sha1") or "").lower())
@@ -2506,9 +2756,7 @@ class AliyunDriveOpenTransferAdapter:
         self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
         self._map_http_error = map_http_error
         self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
-        self._transfer_opener = urllib.request.build_opener(
-            _HttpHttpsOnlyRedirectHandler(allowed_origins=self._allowed_test_origins)
-        )
+        self._transfer_opener = _build_transfer_opener(self._allowed_test_origins)
 
     def _post_alipan(
         self,
@@ -2530,7 +2778,7 @@ class AliyunDriveOpenTransferAdapter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _urlopen_transfer(req, timeout=self.timeout_sec, opener=self._transfer_opener) as resp:
                 raw = resp.read(524288)
         except urllib.error.HTTPError as exc:
             code = exc.code
@@ -3007,6 +3255,7 @@ class AliyunDriveOpenTransferAdapter:
                         part_urls.get(part_num)
                         or self._get_part_upload_url(access_token, drive_id, file_id, upload_id, part_num),
                         context="aliyundrive upload",
+                        resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
                         allowed_origins=self._allowed_test_origins,
                     )
                     put_headers = {
@@ -3305,6 +3554,7 @@ class AliyunDriveOpenTransferAdapter:
             dl_url = _validate_provider_transfer_url(
                 str(dl_res.get("url") or ""),
                 context="aliyundrive download",
+                resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
                 allowed_origins=self._allowed_test_origins,
             )
 
@@ -3388,6 +3638,11 @@ class RealHttpCloudProviderGateway:
             k: v.rstrip("/") for k, v in (api_base_overrides or {}).items() if v
         }
         self.upload_part_bytes = upload_part_bytes
+        allowed_origins: set[tuple[str, str, int]] = set()
+        for override_base in self.api_base_overrides.values():
+            allowed_origins.update(_extract_loopback_test_origins(override_base))
+        self._allowed_test_origins = frozenset(allowed_origins)
+        self._transfer_opener = _build_transfer_opener(self._allowed_test_origins)
         self._pkce_verifiers: dict[str, str] = {}
         self._qr_115_meta: dict[str, dict[str, str]] = {}
         self._pkce_lock = threading.Lock()
@@ -3498,13 +3753,15 @@ class RealHttpCloudProviderGateway:
 
         req = urllib.request.Request(auth_url, data=payload, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _urlopen_transfer(req, timeout=self.timeout_sec, opener=self._transfer_opener) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = _read_http_error_body_safe(exc, max_bytes=8192).decode("utf-8", errors="ignore").lower()
             if exc.code in (400, 401, 403, 404) or "invalid" in err_body or "client_id" in err_body:
                 raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入") from exc
             raise CloudProviderError("network_error", "暂时无法验证，请重试") from exc
+        except CloudProviderError:
+            raise
         except Exception as exc:
             raise CloudProviderError("network_error", "暂时无法验证，请重试") from exc
 
@@ -3617,7 +3874,7 @@ class RealHttpCloudProviderGateway:
                 method="GET",
             )
             try:
-                with urllib.request.urlopen(st_115_req, timeout=self.timeout_sec) as st_115_resp:
+                with _urlopen_transfer(st_115_req, timeout=self.timeout_sec, opener=self._transfer_opener) as st_115_resp:
                     st_115_raw = st_115_resp.read(32768)
                 st_115_doc = json.loads(st_115_raw.decode("utf-8")) if st_115_raw else None
             except urllib.error.HTTPError as exc:
@@ -3630,6 +3887,8 @@ class RealHttpCloudProviderGateway:
                     "network_error",
                     f"115 扫码状态查询异常 (HTTP {http_code})",
                 ) from exc
+            except CloudProviderError:
+                raise
             except Exception as exc:
                 raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
 
@@ -3672,7 +3931,7 @@ class RealHttpCloudProviderGateway:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                with _urlopen_transfer(req, timeout=self.timeout_sec, opener=self._transfer_opener) as resp:
                     raw_115_tok = resp.read(65536)
                 data = json.loads(raw_115_tok.decode("utf-8")) if raw_115_tok else None
             except urllib.error.HTTPError as exc:
@@ -3689,6 +3948,8 @@ class RealHttpCloudProviderGateway:
                     "network_error",
                     f"115 授权码换取令牌失败 (HTTP {http_code})",
                 ) from exc
+            except CloudProviderError:
+                raise
             except Exception as exc:
                 raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
 
@@ -3712,7 +3973,7 @@ class RealHttpCloudProviderGateway:
                 method="GET",
             )
             try:
-                with urllib.request.urlopen(st_req, timeout=self.timeout_sec) as st_resp:
+                with _urlopen_transfer(st_req, timeout=self.timeout_sec, opener=self._transfer_opener) as st_resp:
                     st_raw = st_resp.read(32768)
                 st_data = json.loads(st_raw.decode("utf-8")) if st_raw else None
             except urllib.error.HTTPError as exc:
@@ -3730,6 +3991,8 @@ class RealHttpCloudProviderGateway:
                     "network_error",
                     f"阿里云盘扫码状态查询异常 (HTTP {http_code})",
                 ) from exc
+            except CloudProviderError:
+                raise
             except Exception as exc:
                 raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
 
@@ -3774,7 +4037,7 @@ class RealHttpCloudProviderGateway:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                with _urlopen_transfer(req, timeout=self.timeout_sec, opener=self._transfer_opener) as resp:
                     raw_tok = resp.read(65536)
                 data = json.loads(raw_tok.decode("utf-8")) if raw_tok else None
             except urllib.error.HTTPError as exc:
@@ -3791,6 +4054,8 @@ class RealHttpCloudProviderGateway:
                     "network_error",
                     f"阿里云盘授权码换取令牌失败 (HTTP {http_code})",
                 ) from exc
+            except CloudProviderError:
+                raise
             except Exception as exc:
                 raise CloudProviderError("network_error", "暂时无法连接远端授权服务") from exc
             validate_alipan_api_payload(data, context="oauth/access_token", required_keys=("access_token",))
@@ -3882,7 +4147,7 @@ class RealHttpCloudProviderGateway:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req_115, timeout=self.timeout_sec) as resp_115:
+                with _urlopen_transfer(req_115, timeout=self.timeout_sec, opener=self._transfer_opener) as resp_115:
                     raw_115 = resp_115.read(65536)
                 doc_115 = json.loads(raw_115.decode("utf-8")) if raw_115 else None
             except urllib.error.HTTPError as exc:
@@ -3926,7 +4191,7 @@ class RealHttpCloudProviderGateway:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req_ali, timeout=self.timeout_sec) as resp_ali:
+                with _urlopen_transfer(req_ali, timeout=self.timeout_sec, opener=self._transfer_opener) as resp_ali:
                     raw_ali = resp_ali.read(65536)
                 doc_ali = json.loads(raw_ali.decode("utf-8")) if raw_ali else None
             except urllib.error.HTTPError as exc:
