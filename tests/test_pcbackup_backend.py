@@ -2888,6 +2888,74 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertFalse(missing_target.exists())
                 self.assertTrue(dangling_manifest.is_symlink())
 
+    def test_round4_audit_pcbackup_companion_framing_and_sigterm(self) -> None:
+        import signal
+        import socket
+        from hub.services import pcbackup_companion as comp_mod
+        from hub.services.pcbackup_companion import PcBackupCompanionRequestHandler
+
+        # 1. Control-char path, duplicate Host/Origin/Token, Transfer-Encoding, end_headers disconnect
+        h_disc = PcBackupCompanionRequestHandler.__new__(PcBackupCompanionRequestHandler)
+        h_disc.headers = {}  # type: ignore[assignment]
+        h_disc.close_connection = False
+        h_disc.send_response = lambda *_a: None  # type: ignore[method-assign]
+        h_disc.send_header = lambda *_a: None  # type: ignore[method-assign]
+        h_disc.end_headers = lambda: (_ for _ in ()).throw(BrokenPipeError("gone"))  # type: ignore[method-assign]
+        h_disc._send_json(200, {"ok": True})
+        self.assertTrue(h_disc.close_connection)
+
+        comp = PcBackupCompanionServer(
+            address=("127.0.0.1", 0),
+            companion_token="comp-tok-r4-secret-123",
+            allowed_origins=["https://nas.local:8443"],
+            folder_picker=lambda: "D:\\BackupR4",
+        )
+        threading.Thread(target=comp.serve_forever, daemon=True).start()
+        try:
+            cport = comp.server_address[1]
+            with socket.create_connection(("127.0.0.1", cport), timeout=5) as s_dup:
+                s_dup.sendall(
+                    (
+                        f"POST /api/select-folder HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{cport}\r\n"
+                        f"Host: 127.0.0.1:{cport}\r\n"
+                        f"Origin: https://nas.local:8443\r\n"
+                        f"Content-Length: 0\r\n\r\n"
+                    ).encode("ascii")
+                )
+                r_dup = http.client.HTTPResponse(s_dup)
+                r_dup.begin()
+                self.assertEqual(r_dup.status, 403)
+                r_dup.read()
+
+            with socket.create_connection(("127.0.0.1", cport), timeout=5) as s_tok:
+                s_tok.sendall(
+                    (
+                        f"POST /api/select-folder HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{cport}\r\n"
+                        f"Origin: https://nas.local:8443\r\n"
+                        f"X-PCBackup-Companion-Token: a\r\n"
+                        f"X-PCBackup-Companion-Token: b\r\n"
+                        f"Content-Length: 0\r\n\r\n"
+                    ).encode("ascii")
+                )
+                r_tok = http.client.HTTPResponse(s_tok)
+                r_tok.begin()
+                self.assertEqual(r_tok.status, 403)
+                self.assertEqual(json.loads(r_tok.read().decode("utf-8"))["errorCode"], "INVALID_COMPANION_TOKEN")
+        finally:
+            comp.shutdown()
+            comp.server_close()
+
+        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            t_sig = threading.Timer(0.15, lambda: signal.raise_signal(signal.SIGTERM))
+            t_sig.start()
+            try:
+                rc = comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local:8443"])
+            finally:
+                t_sig.cancel()
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

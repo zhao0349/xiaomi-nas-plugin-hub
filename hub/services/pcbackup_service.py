@@ -41,6 +41,7 @@ from ..security import (
     load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
+    sigterm_shutdown_context,
 )
 
 
@@ -2719,67 +2720,87 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
         require_pool_mount=not args.dev,
     )
 
-    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv: PcBackupHTTPServer | None = None
-        health_srv: PcBackupHTTPServer | None = None
-        health_started = False
+    with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+        if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+            unix_srv: PcBackupHTTPServer | None = None
+            health_srv: PcBackupHTTPServer | None = None
+            health_thread: threading.Thread | None = None
+            health_started = False
+            try:
+                unix_srv = PcBackupHTTPServer(
+                    args.unix_socket,
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    user_id=owner_uid,
+                    admin_users=admin_users,
+                    dev=False,
+                    trusted_proxy=True,
+                    proxy_token=None,
+                    cgi_proxy_token=proxy_token,
+                    socket_group=args.socket_group,
+                    require_account_header=bool(admin_users is not None),
+                )
+                health_srv = PcBackupHTTPServer(
+                    (args.host, args.port),
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    user_id=owner_uid,
+                    dev=False,
+                    trusted_proxy=False,
+                    health_only=True,
+                )
+                health_thread = threading.Thread(
+                    target=health_srv.serve_forever,
+                    name="pcbackup-health",
+                    daemon=True,
+                )
+                health_thread.start()
+                health_started = True
+                register_active_server(unix_srv)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        unix_srv.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                try:
+                    if unix_srv is not None:
+                        unix_srv.server_close()
+                finally:
+                    try:
+                        if health_started and health_srv is not None:
+                            health_srv.shutdown()
+                    finally:
+                        try:
+                            if health_started and health_thread is not None:
+                                health_thread.join(timeout=2.0)
+                        finally:
+                            if health_srv is not None:
+                                health_srv.server_close()
+            return 0
+
+        srv: PcBackupHTTPServer | None = None
         try:
-            unix_srv = PcBackupHTTPServer(
-                args.unix_socket,
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=False,
-                trusted_proxy=True,
-                proxy_token=None,
-                cgi_proxy_token=proxy_token,
-                socket_group=args.socket_group,
-                require_account_header=bool(admin_users is not None),
-            )
-            health_srv = PcBackupHTTPServer(
+            srv = PcBackupHTTPServer(
                 (args.host, args.port),
                 backend=backend,
                 ui_dir=args.ui_dir,
                 user_id=owner_uid,
-                dev=False,
-                trusted_proxy=False,
-                health_only=True,
+                admin_users=admin_users,
+                dev=args.dev,
+                trusted_proxy=bool(args.dev),
+                proxy_token=None,
+                cgi_proxy_token=None,
             )
-            t = threading.Thread(target=health_srv.serve_forever, name="pcbackup-health", daemon=True)
-            t.start()
-            health_started = True
-            try:
-                unix_srv.serve_forever()
-            except KeyboardInterrupt:
-                pass
+            register_active_server(srv)
+            if not stop_requested.is_set() or dispatched_box[0]:
+                try:
+                    srv.serve_forever()
+                except KeyboardInterrupt:
+                    pass
         finally:
-            if unix_srv is not None:
-                unix_srv.server_close()
-            if health_started and health_srv is not None:
-                health_srv.shutdown()
-            if health_srv is not None:
-                health_srv.server_close()
+            register_active_server(None)
+            if srv is not None:
+                srv.server_close()
         return 0
-
-    srv: PcBackupHTTPServer | None = None
-    try:
-        srv = PcBackupHTTPServer(
-            (args.host, args.port),
-            backend=backend,
-            ui_dir=args.ui_dir,
-            user_id=owner_uid,
-            admin_users=admin_users,
-            dev=args.dev,
-            trusted_proxy=bool(args.dev),
-            proxy_token=None,
-            cgi_proxy_token=None,
-        )
-        try:
-            srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
-    finally:
-        if srv is not None:
-            srv.server_close()
-    return 0

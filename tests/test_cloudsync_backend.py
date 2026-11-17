@@ -5983,7 +5983,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     import http.client
                     conn_raw = http.client.HTTPConnection("127.0.0.1", cs_srv.server_address[1], timeout=5)
                     try:
-                        conn_raw.putrequest("POST", "/plugin/u10001/115sync/api/auth/logout", skip_accept_encoding=True)
+                        conn_raw.putrequest("POST", "/plugin/u10001/115sync/api/auth/logout", skip_host=True, skip_accept_encoding=True)
                         conn_raw.putheader("Host", f"127.0.0.1:{cs_srv.server_address[1]}")
                         conn_raw.putheader("X-115sync-Session", cs_sess)
                         conn_raw.putheader("X-CSRF-Token", cs_csrf)
@@ -10615,6 +10615,97 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertFalse((pool_mount / "u10001" / "data" / "OnlyThisSubdir").exists())
             finally:
                 b.close()
+
+    def test_round4_audit_cloudsync_dangling_symlinks_framing_and_sigterm(self) -> None:
+        import http.client
+        import os
+        import signal
+        import socket
+        import urllib.request
+        from hub.services import cloudsync_service as cs_mod
+        from hub.services.cloudsync_service import CloudSyncBackend, CloudSyncHTTPServer, TransferIoGuard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            # 1. Dangling symlink at upload-session & manifest MUST fail closed rather than returning None
+            partials_dir = root / "partials"
+            manifests_dir = partials_dir / ".committed_manifests"
+            partials_dir.mkdir(parents=True)
+            manifests_dir.mkdir(parents=True)
+            sym_sess = partials_dir / "s1.upload-session.json"
+            sym_mf = manifests_dir / "m1.manifest.json"
+            try:
+                sym_sess.symlink_to(root / "missing-sess.json")
+                sym_mf.symlink_to(root / "missing-mf.json")
+                can_sym = True
+            except OSError:
+                can_sym = False
+            if can_sym:
+                guard = TransferIoGuard()
+                with self.assertRaises(SecurityBoundaryError):
+                    guard.read_upload_state("s1", upload_state_factory=lambda k: partials_dir / f"{k}.upload-session.json")
+                with self.assertRaises(SecurityBoundaryError):
+                    guard._read_manifest_doc("m1", upload_state_factory=lambda _k: partials_dir / "probe.json")
+
+            # 2. TE+CL rejected on _read_optional_empty_json_object & /api/auth/logout
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-r4-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                start_workers=False,
+            )
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            try:
+                srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", dev=True)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    port = srv.server_address[1]
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/plugin/u10001/115sync/index.html", timeout=5) as ri:
+                        csrf, sess = ri.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+                    for path in ("/plugin/u10001/115sync/api/auth/qr/start", "/plugin/u10001/115sync/api/auth/logout"):
+                        with socket.create_connection(("127.0.0.1", port), timeout=5) as s_te:
+                            s_te.sendall(
+                                (
+                                    f"POST {path} HTTP/1.1\r\n"
+                                    f"Host: 127.0.0.1:{port}\r\n"
+                                    f"X-115sync-Session: {sess}\r\n"
+                                    f"X-CSRF-Token: {csrf}\r\n"
+                                    f"Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{{}}"
+                                ).encode("ascii")
+                            )
+                            r_te = http.client.HTTPResponse(s_te)
+                            r_te.begin()
+                            self.assertEqual(r_te.status, 400)
+                            self.assertEqual(json.loads(r_te.read().decode("utf-8"))["errorCode"], "INVALID_CONTENT_LENGTH")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                backend.close()
+
+            if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+                t_sig = threading.Timer(0.2, lambda: signal.raise_signal(signal.SIGTERM))
+                t_sig.start()
+                try:
+                    rc = cs_mod.run_cloudsync_cli(
+                        "115sync",
+                        19306,
+                        "",
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                            "--dev", "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "cs-sig-st"), "--pool-mount", str(pool_mount),
+                        ],
+                    )
+                finally:
+                    t_sig.cancel()
+                self.assertEqual(rc, 0)
 
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:

@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from ..security import LoginRateLimiter
+from ..security import LoginRateLimiter, sigterm_shutdown_context
 
 
 COMPANION_DEFAULT_HOST = "127.0.0.1"
@@ -163,12 +163,31 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format_str: str, *args: Any) -> None:
         return
 
+    def _header_values(self, name: str) -> list[str]:
+        hdrs = self.headers
+        if hasattr(hdrs, "get_all"):
+            return [str(v) for v in (hdrs.get_all(name) or [])]
+        val = hdrs.get(name)
+        if val is None:
+            lower = name.lower()
+            for k, v in hdrs.items():
+                if str(k).lower() == lower:
+                    return [str(v)]
+            return []
+        return [str(val)]
+
     def _is_valid_loopback_host(self) -> bool:
-        host_hdr = self.headers.get("Host", "").strip().lower()
+        host_vals = self._header_values("Host")
+        if len(host_vals) != 1:
+            return False
+        host_hdr = host_vals[0].strip().lower()
         return host_hdr == self.comp_server.expected_host_header
 
     def _match_trusted_origin(self) -> str | None:
-        raw_origin = self.headers.get("Origin", "").strip()
+        origin_vals = self._header_values("Origin")
+        if len(origin_vals) != 1:
+            return None
+        raw_origin = origin_vals[0].strip()
         norm = normalize_origin(raw_origin)
         if norm and norm in self.comp_server.allowed_origins:
             return norm
@@ -176,28 +195,39 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
 
     def _drain_small_body(self, max_bytes: int = 2048) -> None:
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self.close_connection = True
-            return
-        if length <= 0:
-            return
-        if length > max_bytes:
-            self.close_connection = True
-            return
-        try:
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
+                return
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                return
+            if not cl_values:
+                return
+            raw_cl = cl_values[0].strip()
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                return
+            length = int(raw_cl)
+            if length == 0:
+                return
+            if length > max_bytes:
+                self.close_connection = True
+                return
             conn = getattr(self, "connection", None)
             prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
             try:
                 if conn is not None and hasattr(conn, "settimeout"):
                     conn.settimeout(0.5)
-                self.rfile.read(length)
+                drained = self.rfile.read(length)
             finally:
                 if conn is not None and hasattr(conn, "settimeout"):
                     try:
                         conn.settimeout(prev_timeout)
                     except Exception:
                         pass
+            if len(drained) != length:
+                self.close_connection = True
         except Exception:
             self.close_connection = True
 
@@ -219,13 +249,15 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", matched_origin)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _safe_request_path(self) -> str | None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            return None
         try:
             return urlparse(self.path).path
         except ValueError:
@@ -262,7 +294,10 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
-        self.end_headers()
+        try:
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def do_GET(self) -> None:
         req_path = self._safe_request_path()
@@ -321,7 +356,22 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        provided_token = self.headers.get(COMPANION_TOKEN_HEADER, "").strip()
+        tok_vals = self._header_values(COMPANION_TOKEN_HEADER)
+        if len(tok_vals) > 1:
+            self.comp_server.token_limiter.record_failure(matched_origin)
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_COMPANION_TOKEN",
+                    "error": "本机伴侣配对令牌头重复",
+                    "deviceScope": "local_pc",
+                },
+                matched_origin=matched_origin,
+            )
+            return
+
+        provided_token = tok_vals[0].strip() if tok_vals else ""
         if not provided_token:
             self.comp_server.token_limiter.record_failure(matched_origin)
             self._send_json(
@@ -409,22 +459,31 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional explicit pairing token; auto-generated with 192-bit entropy if omitted",
     )
     args = parser.parse_args(argv)
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
 
     token = args.companion_token.strip() or secrets.token_urlsafe(24)
-    srv = PcBackupCompanionServer(
-        (COMPANION_DEFAULT_HOST, args.port),
-        companion_token=token,
-        allowed_origins=set(args.origins),
-    )
-    print(f"PCBackup Companion listening on http://127.0.0.1:{srv.server_address[1]}")
-    print(f"Pairing token ({COMPANION_TOKEN_HEADER}): {token}")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
-    return 0
+    with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+        srv: PcBackupCompanionServer | None = None
+        try:
+            srv = PcBackupCompanionServer(
+                (COMPANION_DEFAULT_HOST, args.port),
+                companion_token=token,
+                allowed_origins=set(args.origins),
+            )
+            print(f"PCBackup Companion listening on http://127.0.0.1:{srv.server_address[1]}")
+            print(f"Pairing token ({COMPANION_TOKEN_HEADER}): {token}")
+            register_active_server(srv)
+            if not stop_requested.is_set() or dispatched_box[0]:
+                try:
+                    srv.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+        finally:
+            register_active_server(None)
+            if srv is not None:
+                srv.server_close()
+        return 0
 
 
 if __name__ == "__main__":

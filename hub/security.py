@@ -14,6 +14,7 @@ Implements the enforceable engineering controls from docs/SECURITY_ARCHITECTURE.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -21,6 +22,7 @@ import mimetypes
 import os
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import stat
@@ -31,7 +33,7 @@ from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlparse
 
 try:
@@ -99,6 +101,11 @@ def ensure_private_dir(dir_path: Path, mode: int = 0o700) -> Path:
                     "安全存储目标不是有效目录",
                 )
             break
+        except NotADirectoryError as exc:
+            raise SecurityBoundaryError(
+                "INVALID_STATE_DIRECTORY",
+                "安全存储上级路径不是有效目录",
+            ) from exc
         except FileNotFoundError:
             missing.append(curr)
             if curr.parent == curr:
@@ -135,7 +142,12 @@ def read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
     if lst.st_size > max_bytes:
         raise SecurityBoundaryError("FILE_TOO_LARGE", "敏感配置文件超出安全读取体积上限")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     if hasattr(os, "O_BINARY"):
         flags |= getattr(os, "O_BINARY")
     fd = os.open(path, flags)
@@ -343,15 +355,29 @@ def load_native_access_and_proxy_token(
     if native_access_file is not None:
         na_path = Path(native_access_file)
         if not (optional_native_access and not na_path.exists() and not na_path.is_symlink()):
-            access = json.loads(
-                read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8")
-            )
-            acc_uid_raw = str(access.get("user_id") or "").strip()
+            try:
+                access = json.loads(
+                    read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8")
+                )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, SecurityBoundaryError) as exc:
+                raise SystemExit(f"Invalid native access configuration {na_path}: {exc}") from exc
+            if not isinstance(access, dict):
+                raise SystemExit("Native access configuration must be a JSON object")
+            raw_acc_uid = access.get("user_id")
+            if not isinstance(raw_acc_uid, str):
+                raise SystemExit("Native access configuration does not match service owner")
+            acc_uid_raw = raw_acc_uid.strip()
             acc_uid = acc_uid_raw if acc_uid_raw.startswith("u") else f"u{acc_uid_raw}"
             allowed = access.get("allowed_users")
-            if not acc_uid_raw or acc_uid != owner_norm or not isinstance(allowed, list) or not allowed:
+            if (
+                not acc_uid_raw
+                or acc_uid != owner_norm
+                or not isinstance(allowed, list)
+                or not allowed
+                or not all(isinstance(u, str) for u in allowed)
+            ):
                 raise SystemExit("Native access configuration does not match service owner")
-            admin_users = {str(u).strip() for u in allowed if str(u).strip()}
+            admin_users = {u.strip() for u in allowed if u.strip()}
             if not admin_users:
                 raise SystemExit("Native access configuration has no valid allowed_users")
             na_loaded = True
@@ -930,9 +956,28 @@ class LoginRateLimiter:
                 cooldown_until = max(cooldown_until, now + self.cooldown_sec)
             self._buckets.pop(key, None)
             self._buckets[key] = (pruned, cooldown_until)
+            if len(self._buckets) > self.max_buckets:
+                expired_keys = [
+                    k
+                    for k, (f_list, cd_until) in self._buckets.items()
+                    if k != key
+                    and cd_until <= now
+                    and not any((now - ts) <= self.window_sec for ts in f_list)
+                ]
+                for ek in expired_keys:
+                    self._buckets.pop(ek, None)
             while len(self._buckets) > self.max_buckets:
-                oldest = next(iter(self._buckets))
-                self._buckets.pop(oldest, None)
+                evict_key = next(
+                    (
+                        k
+                        for k, (_f_list, cd_until) in self._buckets.items()
+                        if k != key and cd_until <= now
+                    ),
+                    None,
+                )
+                if evict_key is None:
+                    evict_key = next((k for k in self._buckets if k != key), next(iter(self._buckets)))
+                self._buckets.pop(evict_key, None)
             return max(0, int(cooldown_until - now + 0.999)) if cooldown_until > now else 0
 
     def record_success(self, bucket_key: str) -> None:
@@ -972,20 +1017,28 @@ class BoundedRevocationStore:
             if not isinstance(raw, dict):
                 raise ValueError("revocations file must be a JSON object")
             now = int(self.wall_clock())
+            loaded_entries: dict[str, int] = {}
             for k, exp in raw.items():
                 if not isinstance(k, str) or type(exp) is not int:
                     raise ValueError("invalid revocation entry")
                 if exp >= now:
-                    self._entries[k] = exp
+                    loaded_entries[k] = exp
+            self._entries = loaded_entries
         except Exception:
+            self._entries.clear()
             self._corrupted = True
 
     def _persist_locked(self) -> None:
+        if self._corrupted:
+            raise SecurityBoundaryError(
+                "REVOCATION_STORE_CORRUPTED",
+                "会话吊销状态文件已损坏，系统已锁定并拒绝静默覆盖，请通过宿主机恢复或清理后重试",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
         if self.backing_file is None:
             return
         try:
             atomic_write_private_json(self.backing_file, self._entries, mode=0o600)
-            self._corrupted = False
         except (OSError, SecurityBoundaryError) as exc:
             raise SecurityBoundaryError(
                 "REVOCATION_PERSIST_FAILED",
@@ -1066,7 +1119,7 @@ class GraduatedRiskController:
         self._anomalies: list[tuple[float, str]] = []
         self._cooldown_until: float = 0.0
 
-    def is_suspended(self) -> bool:
+    def _is_suspended_locked(self) -> bool:
         if self.freeze_file is None:
             return False
         try:
@@ -1078,6 +1131,10 @@ class GraduatedRiskController:
             return data["suspended"] is True
         except Exception:
             return True
+
+    def is_suspended(self) -> bool:
+        with self._lock:
+            return self._is_suspended_locked()
 
     def record_authenticated_anomaly(self, source_fingerprint: str) -> None:
         now = self.clock()
@@ -1098,20 +1155,20 @@ class GraduatedRiskController:
         """Evaluate authenticated owner operation risk; raises SecurityBoundaryError on block."""
         if weight <= 0:
             return
-        if destructive and self.is_suspended():
-            raise SecurityBoundaryError(
-                "RISK_CIRCUIT_BREAKER_SUSPENDED",
-                "检测到极端跨源高频破坏风险，高危变更已熔断保护；只读监控不受影响，机主可通过宿主机 root SSH 将 risk-freeze.json 中 suspended 设为 false 解封",
-                int(HTTPStatus.LOCKED),
-            )
-
         now = self.clock()
         src = (source_fingerprint or "unknown")[:128]
-        trigger_freeze = False
         with self._lock:
+            if destructive and self._is_suspended_locked():
+                raise SecurityBoundaryError(
+                    "RISK_CIRCUIT_BREAKER_SUSPENDED",
+                    "检测到极端跨源高频破坏风险，高危变更已熔断保护；只读监控不受影响，机主可通过宿主机 root SSH 将 risk-freeze.json 中 suspended 设为 false 解封",
+                    int(HTTPStatus.LOCKED),
+                )
+
             self._anomalies = [
                 (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
             ]
+            trigger_freeze = False
             if destructive:
                 self._extreme_events = [
                     (ts, s, w)
@@ -1128,50 +1185,49 @@ class GraduatedRiskController:
                     and len(self._anomalies) >= self.min_auth_anomalies
                 ):
                     trigger_freeze = True
-                    self._events.clear()
-                    self._extreme_events.clear()
-                    self._anomalies.clear()
-                    self._cooldown_until = 0.0
 
-            if not trigger_freeze:
-                if self._cooldown_until > now:
-                    rem = max(1, int(self._cooldown_until - now + 0.999))
-                    raise SecurityBoundaryError(
-                        "RISK_COOLDOWN_ACTIVE",
-                        f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
-                        int(HTTPStatus.TOO_MANY_REQUESTS),
-                    )
+            if trigger_freeze and self.freeze_file is not None:
+                atomic_write_private_json(
+                    self.freeze_file,
+                    {
+                        "suspended": True,
+                        "triggeredAt": int(self.wall_clock()),
+                        "reason": "concurrent_cross_source_destructive_burst_with_anomalies",
+                    },
+                    mode=0o600,
+                )
+                self._events.clear()
+                self._extreme_events.clear()
+                self._anomalies.clear()
+                self._cooldown_until = 0.0
+                raise SecurityBoundaryError(
+                    "RISK_CIRCUIT_BREAKER_SUSPENDED",
+                    "检测到极端跨源高频破坏特征，已落盘安全熔断锁；机主可通过 root SSH 重置 risk-freeze.json 解封",
+                    int(HTTPStatus.LOCKED),
+                )
 
-                self._events = [
-                    (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
-                ]
-                self._events.append((now, src, weight))
-                cooldown_score = sum(w for _, _, w in self._events)
-                if cooldown_score >= self.cooldown_score_threshold:
-                    self._cooldown_until = now + self.cooldown_sec
-                    self._events.clear()
-                    rem = max(1, int(self.cooldown_sec))
-                    raise SecurityBoundaryError(
-                        "RISK_COOLDOWN_ACTIVE",
-                        f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
-                        int(HTTPStatus.TOO_MANY_REQUESTS),
-                    )
+            if self._cooldown_until > now:
+                rem = max(1, int(self._cooldown_until - now + 0.999))
+                raise SecurityBoundaryError(
+                    "RISK_COOLDOWN_ACTIVE",
+                    f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                )
 
-        if trigger_freeze and self.freeze_file is not None:
-            atomic_write_private_json(
-                self.freeze_file,
-                {
-                    "suspended": True,
-                    "triggeredAt": int(self.wall_clock()),
-                    "reason": "concurrent_cross_source_destructive_burst_with_anomalies",
-                },
-                mode=0o600,
-            )
-            raise SecurityBoundaryError(
-                "RISK_CIRCUIT_BREAKER_SUSPENDED",
-                "检测到极端跨源高频破坏特征，已落盘安全熔断锁；机主可通过 root SSH 重置 risk-freeze.json 解封",
-                int(HTTPStatus.LOCKED),
-            )
+            self._events = [
+                (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
+            ]
+            self._events.append((now, src, weight))
+            cooldown_score = sum(w for _, _, w in self._events)
+            if cooldown_score >= self.cooldown_score_threshold:
+                self._cooldown_until = now + self.cooldown_sec
+                self._events.clear()
+                rem = max(1, int(self.cooldown_sec))
+                raise SecurityBoundaryError(
+                    "RISK_COOLDOWN_ACTIVE",
+                    f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                )
 
 
 # ============================================================================
@@ -1603,7 +1659,8 @@ def prepare_unix_socket_path(
     sock_file = Path(socket_path)
     sock_dir = sock_file.parent
     gid = resolve_socket_gid(socket_group)
-    dir_mode = 0o700 if socket_group == "" else 0o750
+    is_private_socket = isinstance(socket_group, str) and not socket_group.strip()
+    dir_mode = 0o700 if is_private_socket else 0o750
 
     try:
         st = os.lstat(sock_file)
@@ -1655,21 +1712,87 @@ def prepare_unix_socket_path(
     return sock_file
 
 
+def _split_dn_tokens(dn: str) -> list[str]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    escaped = False
+    for ch in dn:
+        if escaped:
+            buf.append("\\")
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+            continue
+        if not in_quote and ch in (",", "/", ";", "+"):
+            tok = "".join(buf).strip()
+            if tok:
+                tokens.append(tok)
+            buf.clear()
+            continue
+        buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    tok = "".join(buf).strip()
+    if tok:
+        tokens.append(tok)
+    return tokens
+
+
+def _unescape_dn_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        val = val[1:-1].strip()
+    out: list[str] = []
+    idx = 0
+    n = len(val)
+    while idx < n:
+        ch = val[idx]
+        if ch == "\\" and idx + 1 < n:
+            nxt = val[idx + 1]
+            if idx + 2 < n and nxt in "0123456789abcdefABCDEF" and val[idx + 2] in "0123456789abcdefABCDEF":
+                byte_val = int(val[idx + 1 : idx + 3], 16)
+                if 0x20 <= byte_val < 0x7F:
+                    out.append(chr(byte_val))
+                    idx += 3
+                    continue
+            out.append(nxt)
+            idx += 2
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out).strip()
+
+
 def is_authorized_admin_dn(
     dn: str,
     user_id: str,
     admin_users: set[str] | None = None,
 ) -> bool:
-    uid_num = user_id.lstrip("u")
+    uid_num = user_id[1:] if user_id.startswith("u") else user_id
     if not uid_num:
         return False
     norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
     if admin_users is not None and not account_in_admin_users(norm_user, admin_users):
         return False
-    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
-        if ou.lower() in NON_ADMIN_ROLES:
-            return False
-    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
+    cns: list[str] = []
+    for tok in _split_dn_tokens(dn):
+        if "=" not in tok:
+            continue
+        raw_k, raw_v = tok.split("=", 1)
+        attr = raw_k.strip().upper()
+        val = _unescape_dn_value(raw_v)
+        if attr in ("OU", "ROLE"):
+            if val.lower() in NON_ADMIN_ROLES:
+                return False
+        elif attr == "CN":
+            cns.append(val)
     if not cns:
         return False
     valid_exact = {
@@ -1686,7 +1809,50 @@ def is_authorized_admin_dn(
         f"admin.{uid_num}.",
         f"admin.{norm_user}.",
     )
-    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
+    return all(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
+
+
+@contextlib.contextmanager
+def sigterm_shutdown_context() -> Iterator[tuple[threading.Event, Callable[[Any | None], None], list[bool]]]:
+    """Install a main-thread-only SIGTERM handler that wakes `serve_forever()` cleanly."""
+    stop_requested = threading.Event()
+    active_box: list[Any] = [None]
+    dispatched_box: list[bool] = [False]
+    installed = False
+    prev_handler: Any = None
+
+    def _register(srv: Any | None) -> None:
+        if srv is None:
+            active_box[0] = None
+            return
+        if stop_requested.is_set():
+            return
+        active_box[0] = srv
+        if stop_requested.is_set() and not dispatched_box[0]:
+            active_box[0] = None
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_requested.set()
+            srv_obj = active_box[0]
+            if srv_obj is not None:
+                active_box[0] = None
+                dispatched_box[0] = True
+                threading.Thread(
+                    target=srv_obj.shutdown,
+                    name="sigterm-shutdown",
+                    daemon=True,
+                ).start()
+
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        installed = True
+    try:
+        yield stop_requested, _register, dispatched_box
+    finally:
+        active_box[0] = None
+        if installed:
+            signal.signal(signal.SIGTERM, prev_handler)
 
 
 class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
@@ -1722,11 +1888,11 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.ui_key = ui_key
         self.cookie_name = cookie_name
         self.session_header_name = session_header_name
-        self.state_dir = ensure_private_dir(state_dir, mode=0o700)
+        self.state_dir = Path(state_dir) if health_only else ensure_private_dir(state_dir, mode=0o700)
         self.ui_dir = ui_dir
         raw_uid = (user_id or "u10001").strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-        self.uid_num = self.user_id.lstrip("u")
+        self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
         self.admin_users = normalize_admin_users(admin_users, self.user_id)
         self.dev = dev
         self.proxy_token = proxy_token
@@ -1738,19 +1904,25 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.default_dedicated_socket = default_dedicated_socket
         self.session_ttl_sec = session_ttl_sec
         self._bound_unix_socket = False
+        self._bound_socket_identity: tuple[int, int] | None = None
         self._route_re = re.compile(
             r"^(?P<prefix>/plugin/(?P<user>[^/]+)/" + re.escape(self.ui_key) + r")(?P<subpath>/.*)?$"
         )
 
-        raw_key = load_or_create_plugin_secret(self.state_dir / "session.key")
-        self.secret_key = derive_domain_key(raw_key, f"plugin-session:{self.plugin_id}")
-        self.revocations = BoundedRevocationStore(
-            max_entries=512,
-            backing_file=self.state_dir / "revoked-sessions.json",
-        )
-        self.risk_controller = GraduatedRiskController(
-            freeze_file=self.state_dir / "risk-freeze.json",
-        )
+        if health_only:
+            self.secret_key = b""
+            self.revocations = BoundedRevocationStore(max_entries=0, backing_file=None)
+            self.risk_controller = GraduatedRiskController(freeze_file=None)
+        else:
+            raw_key = load_or_create_plugin_secret(self.state_dir / "session.key")
+            self.secret_key = derive_domain_key(raw_key, f"plugin-session:{self.plugin_id}")
+            self.revocations = BoundedRevocationStore(
+                max_entries=512,
+                backing_file=self.state_dir / "revoked-sessions.json",
+            )
+            self.risk_controller = GraduatedRiskController(
+                freeze_file=self.state_dir / "risk-freeze.json",
+            )
 
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
@@ -1779,11 +1951,17 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
                 socket_group=self.socket_group,
                 default_dedicated_socket=self.default_dedicated_socket,
             )
-            sock_mode = 0o600 if self.socket_group == "" else 0o660
+            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
+            sock_mode = 0o600 if is_private_socket else 0o660
             old_umask = os.umask(0o177)
             try:
                 socketserver.TCPServer.server_bind(self)
                 self._bound_unix_socket = True
+                try:
+                    st_bound = os.lstat(self.socket_path)
+                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
+                except OSError:
+                    self._bound_socket_identity = None
             finally:
                 os.umask(old_umask)
             if gid is not None and hasattr(os, "chown"):
@@ -1808,7 +1986,10 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         if self.socket_path is not None and self._bound_unix_socket:
             try:
                 st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode):
+                if stat.S_ISSOCK(st.st_mode) and (
+                    self._bound_socket_identity is None
+                    or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
+                ):
                     self.socket_path.unlink()
             except OSError:
                 pass
@@ -1860,11 +2041,11 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             if k.lower() == "access-control-allow-origin" and v.strip() == "*":
                 raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")
             self.send_header(k, v)
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _send_json(
         self,
@@ -1875,24 +2056,56 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
 
+    def _header_values(self, name: str) -> list[str]:
+        hdrs = self.headers
+        if hasattr(hdrs, "get_all"):
+            return [str(v) for v in (hdrs.get_all(name) or [])]
+        val = hdrs.get(name)
+        if val is None:
+            lower = name.lower()
+            for k, v in hdrs.items():
+                if str(k).lower() == lower:
+                    return [str(v)]
+            return []
+        return [str(val)]
+
     def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if 0 < length <= max_bytes:
-                conn = getattr(self, "connection", None)
-                prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-                try:
-                    if conn is not None and hasattr(conn, "settimeout"):
-                        conn.settimeout(0.5)
-                    self.rfile.read(length)
-                finally:
-                    if conn is not None and hasattr(conn, "settimeout"):
-                        try:
-                            conn.settimeout(prev_timeout)
-                        except Exception:
-                            pass
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
+                return
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                return
+            if not cl_values:
+                return
+            raw_cl = cl_values[0].strip()
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                return
+            length = int(raw_cl)
+            if length == 0:
+                return
+            if length > max_bytes:
+                self.close_connection = True
+                return
+            conn = getattr(self, "connection", None)
+            prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+            try:
+                if conn is not None and hasattr(conn, "settimeout"):
+                    conn.settimeout(0.5)
+                drained = self.rfile.read(length)
+            finally:
+                if conn is not None and hasattr(conn, "settimeout"):
+                    try:
+                        conn.settimeout(prev_timeout)
+                    except Exception:
+                        pass
+            if len(drained) != length:
+                self.close_connection = True
         except Exception:
-            pass
+            self.close_connection = True
 
     def _sign_text(self, text: str) -> str:
         return hmac.new(self.zt_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
@@ -2040,8 +2253,12 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
         if sec_site and sec_site not in ("same-origin", "none"):
             return False
-        origin = self.headers.get("Origin", "").strip()
-        host = self.headers.get("Host", "").strip()
+        origin_vals = self._header_values("Origin")
+        host_vals = self._header_values("Host")
+        if len(origin_vals) > 1 or len(host_vals) > 1:
+            return False
+        origin = origin_vals[0].strip() if origin_vals else ""
+        host = host_vals[0].strip() if host_vals else ""
         if origin:
             if origin.lower() == "null":
                 return False
@@ -2154,17 +2371,61 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return None
         return sess
 
+    def _read_exact_body(self, length: int, *, timeout_sec: float) -> bytes:
+        conn = getattr(self, "connection", None)
+        prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+        try:
+            if conn is not None and hasattr(conn, "settimeout"):
+                conn.settimeout(timeout_sec)
+            raw = self.rfile.read(length)
+        except (OSError, TimeoutError) as exc:
+            self.close_connection = True
+            raise SecurityBoundaryError(
+                "INCOMPLETE_REQUEST_BODY",
+                "读取请求体超时或连接中断",
+                int(HTTPStatus.BAD_REQUEST),
+            ) from exc
+        finally:
+            if conn is not None and hasattr(conn, "settimeout"):
+                try:
+                    conn.settimeout(prev_timeout)
+                except Exception:
+                    pass
+        if len(raw) != length:
+            self.close_connection = True
+            raise SecurityBoundaryError(
+                "INCOMPLETE_REQUEST_BODY",
+                "请求体内容不完整",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        return raw
+
     def _read_json_object(self, *, max_bytes: int | None = None, allowed_keys: set[str] | None = None) -> dict[str, Any]:
         limit = self.max_json_body_bytes if max_bytes is None else max_bytes
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError as exc:
+        if self._header_values("Transfer-Encoding"):
+            self.close_connection = True
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "不支持分块传输请求体",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cl_values = self._header_values("Content-Length")
+        if len(cl_values) > 1:
+            self.close_connection = True
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "请求长度头重复",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        raw_cl = cl_values[0].strip() if cl_values else "0"
+        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
             self.close_connection = True
             raise SecurityBoundaryError(
                 "INVALID_CONTENT_LENGTH",
                 "请求长度头格式无效",
                 int(HTTPStatus.BAD_REQUEST),
-            ) from exc
+            )
+        length = int(raw_cl)
         if length <= 0 or length > limit:
             if length > 0:
                 self._drain_small_request_body(max_bytes=65536)
@@ -2174,10 +2435,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 f"请求体大小必须介于 1 到 {limit} 字节之间",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        raw = self.rfile.read(length)
+        raw = self._read_exact_body(length, timeout_sec=15.0 if limit > 65536 else 5.0)
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise SecurityBoundaryError(
                 "INVALID_JSON",
                 "请求体不是有效的 UTF-8 JSON",
@@ -2240,9 +2501,13 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         try:
+            ui_root = ui_dir.resolve()
             candidate = (ui_dir / rel_clean).resolve()
-            candidate.relative_to(ui_dir.resolve())
+            candidate.relative_to(ui_root)
         except (ValueError, OSError):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        if os.path.normcase(str(candidate)) == os.path.normcase(str((ui_dir / "index.html").resolve())):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         if not candidate.is_file():

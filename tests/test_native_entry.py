@@ -1052,6 +1052,35 @@ class NativeEntryTest(unittest.TestCase):
                 ):
                     self.assertEqual(stat.S_IMODE(priv_file.stat().st_mode), 0o600)
 
+    def test_round4_audit_native_entry_framing_and_non_dict_access(self):
+        from hub.native_entry import cgi_main
+
+        access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+        # Signed Content-Length, HTTP_TRANSFER_ENCODING, and truncated POST body -> 400
+        for bad_env, body_bytes in (
+            ({'USER': 'u10001', 'REQUEST_METHOD': 'POST', 'CONTENT_LENGTH': '+2', 'REQUEST_URI': '/plugin/10001/pluginhub/api/install'}, b'{}'),
+            ({'USER': 'u10001', 'REQUEST_METHOD': 'POST', 'HTTP_TRANSFER_ENCODING': 'chunked', 'REQUEST_URI': '/plugin/10001/pluginhub/api/install'}, b'0\r\n\r\n'),
+            ({'USER': 'u10001', 'REQUEST_METHOD': 'POST', 'CONTENT_LENGTH': '10', 'REQUEST_URI': '/plugin/10001/pluginhub/api/install'}, b'short'),
+        ):
+            st, _, _ = page_request(bad_env, io.BytesIO(body_bytes), access)
+            self.assertEqual(st, 400)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_file = base / 'native-access.json'
+            tok_file = base / 'gateway-proxy-token'
+            acc_file.write_text('[]', encoding='utf-8')
+            tok_file.write_text('gw-secret-token-value-123456', encoding='utf-8')
+            out_buf = io.BytesIO()
+            fake_stdout = type('FakeStdout', (), {'buffer': out_buf})()
+            with (
+                patch('hub.native_entry.ACCESS_FILE', acc_file),
+                patch('hub.native_entry.PROXY_TOKEN_FILE', tok_file),
+                patch('sys.stdout', fake_stdout),
+            ):
+                cgi_main()
+            self.assertIn(b'Status: 503\r\n', out_buf.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -319,13 +319,27 @@ def page_request(
         if state_file.is_symlink() or not state_file.is_file():
             return 404, [], b'Plugin is not installed'
         try:
-            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            flags = (
+                os.O_RDONLY
+                | getattr(os, 'O_NOFOLLOW', 0)
+                | getattr(os, 'O_CLOEXEC', 0)
+                | getattr(os, 'O_NONBLOCK', 0)
+                | getattr(os, 'O_BINARY', 0)
+            )
             fd = os.open(state_file, flags)
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
                     return 404, [], b'Plugin is not installed'
-                raw_state = os.read(fd, 1024 * 1024 + 1)
+                chunks: list[bytes] = []
+                remaining = 1024 * 1024 + 1
+                while remaining > 0:
+                    buf = os.read(fd, min(65536, remaining))
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    remaining -= len(buf)
+                raw_state = b''.join(chunks)
             finally:
                 os.close(fd)
             if len(raw_state) > 1024 * 1024:
@@ -353,12 +367,13 @@ def page_request(
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
+    if (env.get('HTTP_TRANSFER_ENCODING') or '').strip():
+        return 400, [], b'Transfer-Encoding not supported'
     raw_len = (env.get('CONTENT_LENGTH') or '').strip()
     if raw_len:
-        try:
-            length = int(raw_len)
-        except ValueError:
+        if not raw_len.isascii() or not raw_len.isdigit():
             return 400, [], b'Invalid Content-Length'
+        length = int(raw_len)
     else:
         length = 0
     max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else 0
@@ -396,6 +411,8 @@ def page_request(
     forwarded_query = _sanitize_forwarded_query(query)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     req_body: bytes | None = stream.read(length) if method == 'POST' else None
+    if method == 'POST' and (req_body is None or len(req_body) != length):
+        return 400, [], b'Incomplete request body'
     if app_id is None and subpath in ('/api/install', '/api/uninstall'):
         upstream_timeout = 85
     elif app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up'):
@@ -446,6 +463,8 @@ def page_request(
 def cgi_main() -> None:
     try:
         access = json.loads(read_regular_file_bytes(ACCESS_FILE, max_bytes=65536).decode('utf-8'))
+        if not isinstance(access, dict):
+            raise ValueError('Invalid native access configuration')
         proxy_token = read_regular_file_bytes(PROXY_TOKEN_FILE, max_bytes=4096).decode('utf-8').strip()
         if len(proxy_token) < 20:
             raise ValueError('Invalid gateway proxy token')

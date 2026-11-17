@@ -31,12 +31,14 @@ from .security import (
     account_in_admin_users,
     derive_domain_key,
     extract_cookie_value,
+    is_authorized_admin_dn,
     load_native_access_and_proxy_token,
     load_or_create_plugin_secret,
     normalize_admin_users,
     prepare_unix_socket_path as _prepare_unix_socket_path,
     read_regular_file_bytes,
     resolve_socket_gid,
+    sigterm_shutdown_context,
 )
 
 
@@ -50,7 +52,6 @@ MUTATION_LOCK = threading.Lock()
 HUB_ROUTE_RE = re.compile(
     r"^(?P<prefix>/plugin/(?P<user>[^/]+)/pluginhub)(?P<subpath>/.*)?$"
 )
-NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
 
 
 def prepare_unix_socket_path(
@@ -75,40 +76,6 @@ def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
     prefix = match.group("prefix")
     subpath = match.group("subpath") or "/"
     return prefix, subpath, match.group("user")
-
-
-def is_authorized_admin_dn(
-    dn: str,
-    user_id: str,
-    admin_users: set[str] | None = None,
-) -> bool:
-    uid_num = user_id.lstrip("u")
-    if not uid_num:
-        return False
-    norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
-    if admin_users is not None and not account_in_admin_users(norm_user, admin_users):
-        return False
-    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
-        if ou.lower() in NON_ADMIN_ROLES:
-            return False
-    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
-    if not cns:
-        return False
-    valid_exact = {
-        norm_user,
-        uid_num,
-        f"nas.{uid_num}",
-        f"nas.{norm_user}",
-        f"admin.{uid_num}",
-        f"admin.{norm_user}",
-    }
-    valid_prefixes = (
-        f"nas.{uid_num}.",
-        f"nas.{norm_user}.",
-        f"admin.{uid_num}.",
-        f"admin.{norm_user}.",
-    )
-    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
 
 
 class HubWebServer(ThreadingHTTPServer):
@@ -143,34 +110,41 @@ class HubWebServer(ThreadingHTTPServer):
         self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
+        self._bound_socket_identity: tuple[int, int] | None = None
         effective_state_dir = state_dir
         if effective_state_dir is None:
             effective_state_dir = getattr(installer, "security_state_dir", None) or getattr(
                 installer, "hub_state_root", None
             )
         self.state_dir = effective_state_dir
-        key_material: str | bytes = (
-            session_signing_key if session_signing_key is not None else admin_secret
-        )
-        self.secret_key = derive_domain_key(key_material, "hub-session-hmac")
-        self.lan_auth = LanAuthManager(
-            auth_file=(effective_state_dir / "lan-auth.json") if effective_state_dir else None,
-            bootstrap_secret=admin_secret,
-        )
         self.login_limiter = LoginRateLimiter()
         self.revoked_tokens: set[str] = set()
         self._revoked_tokens_lock = threading.Lock()
-        self.revocation_store = BoundedRevocationStore(
-            max_entries=1024,
-            backing_file=(effective_state_dir / "revoked-sessions.json")
-            if effective_state_dir
-            else None,
-        )
-        self.risk_controller = GraduatedRiskController(
-            freeze_file=(effective_state_dir / "risk-freeze.json")
-            if effective_state_dir
-            else None,
-        )
+        if health_only:
+            self.secret_key = b""
+            self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
+            self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
+            self.risk_controller = GraduatedRiskController(freeze_file=None)
+        else:
+            key_material: str | bytes = (
+                session_signing_key if session_signing_key is not None else admin_secret
+            )
+            self.secret_key = derive_domain_key(key_material, "hub-session-hmac")
+            self.lan_auth = LanAuthManager(
+                auth_file=(effective_state_dir / "lan-auth.json") if effective_state_dir else None,
+                bootstrap_secret=admin_secret,
+            )
+            self.revocation_store = BoundedRevocationStore(
+                max_entries=1024,
+                backing_file=(effective_state_dir / "revoked-sessions.json")
+                if effective_state_dir
+                else None,
+            )
+            self.risk_controller = GraduatedRiskController(
+                freeze_file=(effective_state_dir / "risk-freeze.json")
+                if effective_state_dir
+                else None,
+            )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")
@@ -194,11 +168,17 @@ class HubWebServer(ThreadingHTTPServer):
         if self.is_unix_socket and self.socket_path is not None:
             gid = resolve_socket_gid(self.socket_group)
             prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
-            sock_mode = 0o600 if self.socket_group == "" else 0o660
+            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
+            sock_mode = 0o600 if is_private_socket else 0o660
             old_umask = os.umask(0o177)
             try:
                 socketserver.TCPServer.server_bind(self)
                 self._bound_unix_socket = True
+                try:
+                    st_bound = os.lstat(self.socket_path)
+                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
+                except OSError:
+                    self._bound_socket_identity = None
             finally:
                 os.umask(old_umask)
             if gid is not None and hasattr(os, "chown"):
@@ -223,7 +203,10 @@ class HubWebServer(ThreadingHTTPServer):
         if self.socket_path is not None and self._bound_unix_socket:
             try:
                 st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode):
+                if stat.S_ISSOCK(st.st_mode) and (
+                    self._bound_socket_identity is None
+                    or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
+                ):
                     self.socket_path.unlink()
             except OSError:
                 pass
@@ -299,11 +282,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         )
         for header_name, header_val in (extra_headers or {}).items():
             self.send_header(header_name, header_val)
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _send_json(
         self,
@@ -512,12 +495,29 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return not self._is_trusted_client()
         return False
 
+    def _header_values(self, name: str) -> list[str]:
+        hdrs = self.headers
+        if hasattr(hdrs, "get_all"):
+            return [str(v) for v in (hdrs.get_all(name) or [])]
+        val = hdrs.get(name)
+        if val is None:
+            lower = name.lower()
+            for k, v in hdrs.items():
+                if str(k).lower() == lower:
+                    return [str(v)]
+            return []
+        return [str(val)]
+
     def _check_same_origin_headers(self) -> bool:
         sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
         if sec_site and sec_site not in ("same-origin", "none"):
             return False
-        origin = self.headers.get("Origin", "").strip()
-        host = self.headers.get("Host", "").strip()
+        origin_vals = self._header_values("Origin")
+        host_vals = self._header_values("Host")
+        if len(origin_vals) > 1 or len(host_vals) > 1:
+            return False
+        origin = origin_vals[0].strip() if origin_vals else ""
+        host = host_vals[0].strip() if host_vals else ""
         if origin:
             if origin.lower() == "null":
                 return False
@@ -626,9 +626,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if "\x00" in rel_clean:
             return None
         try:
+            resolved_base = base_dir.resolve()
             candidate = (base_dir / rel_clean).resolve()
-            candidate.relative_to(base_dir.resolve())
+            candidate.relative_to(resolved_base)
         except (ValueError, OSError):
+            return None
+        if base_dir == WEB_DIR and os.path.normcase(str(candidate)) == os.path.normcase(
+            str((WEB_DIR / "index.html").resolve())
+        ):
             return None
         return candidate if candidate.is_file() else None
 
@@ -668,25 +673,54 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
         )
 
+    def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
+        conn = getattr(self, "connection", None)
+        prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+        try:
+            if conn is not None and hasattr(conn, "settimeout"):
+                conn.settimeout(timeout_sec)
+            raw = self.rfile.read(length)
+        except (OSError, TimeoutError) as exc:
+            self.close_connection = True
+            raise HubError("Failed to read complete request body") from exc
+        finally:
+            if conn is not None and hasattr(conn, "settimeout"):
+                try:
+                    conn.settimeout(prev_timeout)
+                except Exception:
+                    pass
+        if len(raw) != length:
+            self.close_connection = True
+            raise HubError("Incomplete request body")
+        return raw
+
     def _read_strict_json_dict(
         self,
         *,
         max_bytes: int = 4096,
         allowed_keys: set[str] | None = None,
     ) -> dict[str, Any]:
-        try:
-            content_len = int(self.headers.get("Content-Length", "0"))
-        except ValueError as exc:
+        if self._header_values("Transfer-Encoding"):
             self.close_connection = True
-            raise HubError("Invalid request body length") from exc
+            raise HubError("Invalid request body length")
+        cl_values = self._header_values("Content-Length")
+        if len(cl_values) > 1:
+            self.close_connection = True
+            raise HubError("Invalid request body length")
+        raw_cl = cl_values[0].strip() if cl_values else "0"
+        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+            self.close_connection = True
+            raise HubError("Invalid request body length")
+        content_len = int(raw_cl)
         if content_len <= 0 or content_len > max_bytes:
             if content_len > 0:
                 self._drain_small_request_body(max_bytes=65536)
             self.close_connection = True
             raise HubError("Invalid request body length")
+        raw = self._read_exact_body(content_len, timeout_sec=5.0)
         try:
-            body = json.loads(self.rfile.read(content_len).decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise HubError("Invalid JSON request body") from exc
         if not isinstance(body, dict):
             raise HubError("Invalid JSON request object")
@@ -829,22 +863,41 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
-            content_len = int(self.headers.get("Content-Length", "0"))
-            if 0 < content_len <= max_bytes:
-                conn = getattr(self, "connection", None)
-                prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-                try:
-                    if conn is not None and hasattr(conn, "settimeout"):
-                        conn.settimeout(0.5)
-                    self.rfile.read(content_len)
-                finally:
-                    if conn is not None and hasattr(conn, "settimeout"):
-                        try:
-                            conn.settimeout(prev_timeout)
-                        except Exception:
-                            pass
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
+                return
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                return
+            if not cl_values:
+                return
+            raw_cl = cl_values[0].strip()
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                return
+            content_len = int(raw_cl)
+            if content_len == 0:
+                return
+            if content_len > max_bytes:
+                self.close_connection = True
+                return
+            conn = getattr(self, "connection", None)
+            prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+            try:
+                if conn is not None and hasattr(conn, "settimeout"):
+                    conn.settimeout(0.5)
+                drained = self.rfile.read(content_len)
+            finally:
+                if conn is not None and hasattr(conn, "settimeout"):
+                    try:
+                        conn.settimeout(prev_timeout)
+                    except Exception:
+                        pass
+            if len(drained) != content_len:
+                self.close_connection = True
         except Exception:
-            pass
+            self.close_connection = True
 
     def do_POST(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
@@ -1273,68 +1326,89 @@ def main(argv: list[str] | None = None) -> int:
             args.admin_token_file.parent / "session-signing.key"
         )
 
-    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv = HubUnixWebServer(
-            args.unix_socket,
-            installer=installer,
-            admin_secret=secret,
-            dev=False,
-            proxy_token=None,
-            cgi_proxy_token=proxy_token,
-            socket_group=args.socket_group,
-            admin_users=admin_users,
-            require_account_header=bool(admin_users is not None),
-            session_signing_key=session_signing_key,
-        )
-        health_srv: HubWebServer | None = None
-        health_started = False
+    with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+        if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+            unix_srv: HubUnixWebServer | None = None
+            health_srv: HubWebServer | None = None
+            health_thread: threading.Thread | None = None
+            health_started = False
+            try:
+                unix_srv = HubUnixWebServer(
+                    args.unix_socket,
+                    installer=installer,
+                    admin_secret=secret,
+                    dev=False,
+                    proxy_token=None,
+                    cgi_proxy_token=proxy_token,
+                    socket_group=args.socket_group,
+                    admin_users=admin_users,
+                    require_account_header=bool(admin_users is not None),
+                    session_signing_key=session_signing_key,
+                )
+                health_srv = HubWebServer(
+                    (args.host, args.port),
+                    installer=installer,
+                    admin_secret=secret,
+                    dev=False,
+                    trusted_proxy=False,
+                    health_only=True,
+                    session_signing_key=session_signing_key,
+                )
+                health_thread = threading.Thread(
+                    target=health_srv.serve_forever,
+                    name="hub-health-tcp",
+                    daemon=True,
+                )
+                health_thread.start()
+                health_started = True
+                register_active_server(unix_srv)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        unix_srv.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                try:
+                    if unix_srv is not None:
+                        unix_srv.server_close()
+                finally:
+                    try:
+                        if health_started and health_srv is not None:
+                            health_srv.shutdown()
+                    finally:
+                        try:
+                            if health_started and health_thread is not None:
+                                health_thread.join(timeout=2.0)
+                        finally:
+                            if health_srv is not None:
+                                health_srv.server_close()
+            return 0
+
+        srv: HubWebServer | None = None
         try:
-            health_srv = HubWebServer(
+            srv = HubWebServer(
                 (args.host, args.port),
                 installer=installer,
                 admin_secret=secret,
-                dev=False,
-                trusted_proxy=False,
-                health_only=True,
+                dev=args.dev,
+                admin_users=admin_users,
+                trusted_proxy=bool(args.dev),
+                proxy_token=None,
+                cgi_proxy_token=None,
                 session_signing_key=session_signing_key,
             )
-            health_thread = threading.Thread(
-                target=health_srv.serve_forever,
-                name="hub-health-tcp",
-                daemon=True,
-            )
-            health_thread.start()
-            health_started = True
-            try:
-                unix_srv.serve_forever()
-            except KeyboardInterrupt:
-                pass
+            register_active_server(srv)
+            if not stop_requested.is_set() or dispatched_box[0]:
+                try:
+                    srv.serve_forever()
+                except KeyboardInterrupt:
+                    pass
         finally:
-            unix_srv.server_close()
-            if health_started and health_srv is not None:
-                health_srv.shutdown()
-            if health_srv is not None:
-                health_srv.server_close()
+            register_active_server(None)
+            if srv is not None:
+                srv.server_close()
         return 0
-
-    srv = HubWebServer(
-        (args.host, args.port),
-        installer=installer,
-        admin_secret=secret,
-        dev=args.dev,
-        admin_users=admin_users,
-        trusted_proxy=bool(args.dev),
-        proxy_token=None,
-        cgi_proxy_token=None,
-        session_signing_key=session_signing_key,
-    )
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
-    return 0
 
 
 if __name__ == "__main__":

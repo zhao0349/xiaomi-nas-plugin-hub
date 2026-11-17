@@ -2200,6 +2200,191 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 if _os.name != "nt":
                     self.assertEqual(_stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
 
+    def test_round4_audit_dm_index_bypass_framing_ups_races_and_telemetry_bounds(self) -> None:
+        import http.client
+        import signal
+        import socket
+        import threading
+
+        # 1. RDN-aware is_authorized_admin_dn & telemetry NaN/Inf/sysfs resilience
+        self.assertTrue(dm.is_authorized_admin_dn("CN=nas.10001.client,OU=owner", "u10001"))
+        self.assertFalse(dm.is_authorized_admin_dn("CN=nas.10001.client,CN=evil", "u10001"))
+        self.assertFalse(dm.is_authorized_admin_dn("CN=nas.10001.client,OU=g\\75est", "u10001"))
+        self.assertEqual(dm.parse_loadavg("NaN 1.0 1.0"), {"load1": None, "load5": None, "load15": None})
+        self.assertEqual(dm.parse_loadavg("inf 1.0 1.0"), {"load1": None, "load5": None, "load15": None})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            proc.mkdir()
+            (proc / "uptime").write_text("inf 0.0\n", encoding="utf-8")
+
+            # 2. UpsMonitor: LRU eviction preserves active client, confirmation recheck prevents premature poweroff
+            clock = FakeClock(boottime=100.0)
+            shutdowns: list[float] = []
+            ups_ref: list[dm.UpsMonitor] = []
+
+            def race_runner(cmd: list[str], _timeout: float = 5.0) -> tuple[int, str, str]:
+                if cmd == ["uci", "-q", "get", "system.ups.state"]:
+                    if len(ups_ref) == 1 and clock.boottime >= 400.0 and ups_ref[0]._started_boottime is not None:
+                        # Simulate user toggling policy False -> True mid-confirmation!
+                        ups_ref[0].set_policy(False)
+                        ups_ref[0].set_policy(True)
+                    return (0, "UPS\n", "")
+                return (0, "GOOD\n", "")
+
+            ups = dm.UpsMonitor(
+                state_dir=root / "ups-r4",
+                cmd_runner=race_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-r4",
+                shutdown_executor=lambda: shutdowns.append(clock.boottime),
+            )
+            ups.set_policy(True)
+            for seq in range(1, 66):
+                ups.set_policy(True, client_id="active-client" if seq == 1 else f"c-{seq}", client_seq=seq)
+            ups.set_policy(True, client_id="active-client", client_seq=2)
+            ups.set_policy(True, client_id="c-66", client_seq=1)
+            self.assertIn("active-client", ups._client_seqs)
+            ups.tick()  # starts timer at t=100
+            clock.advance(300.0)
+            ups_ref.append(ups)
+            ups.tick()
+            self.assertEqual(shutdowns, [])
+
+            # 3. collect_drives handles null/bool/NaN fields & singleflight; collect_docker sanitizes stderr
+            drive_calls = [0]
+            docker_stats_calls = [0]
+
+            def edge_cmd(cmd: list[str], _timeout: float = 5.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    drive_calls[0] += 1
+                    return (
+                        0,
+                        json.dumps({
+                            "blockdevices": [
+                                {"name": "sda", "type": "disk", "size": None, "model": "Test", "serial": "S1"}
+                            ]
+                        }),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    return (
+                        0,
+                        json.dumps({
+                            "user_capacity": None,
+                            "temperature": {"current": True},
+                            "nvme_smart_health_information_log": None,
+                            "smart_status": None,
+                            "power_on_time": None,
+                            "rotation_rate": True,
+                        }),
+                        "",
+                    )
+                if cmd[1:3] == ["ps", "-a"]:
+                    return (1, "", "Cannot connect to /var/run/docker.sock permission denied secret-path")
+                if cmd[1] == "stats":
+                    docker_stats_calls[0] += 1
+                    return (0, "", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "dm-r4-state",
+                proc_root=proc,
+                sys_root=root / "sys",
+                pool_mount=root / "pool0",
+                cmd_runner=edge_cmd,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-r4",
+                max_history_points=0,
+            )
+            self.assertIsNone(backend._read_uptime_sec())
+            self.assertEqual(backend._history, [])
+            backend.record_history_point()
+            self.assertEqual(backend._history, [])
+
+            drives = backend.collect_drives()
+            self.assertTrue(drives["available"])
+            self.assertIsNone(drives["items"][0]["temperatureCelsius"])
+            self.assertIsNone(drives["items"][0]["rotationRate"])
+            self.assertIsNone(drives["items"][0]["capacityBytes"])
+            self.assertEqual(drive_calls[0], 1)
+
+            docker_err = backend.collect_docker()
+            self.assertFalse(docker_err["available"])
+            self.assertEqual(docker_err["error"], "docker unavailable")
+            self.assertNotIn("/var/run/docker.sock", docker_err["error"])
+
+            # 4. index.html bypass + HTTP framing / RecursionError + SIGTERM in dm.main()
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", dev=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                port = srv.server_address[1]
+                for bp in ("/plugin/u10001/devicemanager/%69ndex.html", "/plugin/u10001/devicemanager/./index.html"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", bp)
+                        rb = conn.getresponse()
+                        self.assertEqual(rb.status, 404, msg=bp)
+                        rb.read()
+                    finally:
+                        conn.close()
+
+                import urllib.request
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/plugin/u10001/devicemanager/index.html", timeout=5) as ri:
+                    csrf, sess = ri.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s_dup:
+                    s_dup.sendall(
+                        (
+                            f"POST /plugin/u10001/devicemanager/api/ups/policy HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-DeviceManager-Session: {sess}\r\n"
+                            f"X-CSRF-Token: {csrf}\r\n"
+                            f"Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{{}}"
+                        ).encode("ascii")
+                    )
+                    r_te = http.client.HTTPResponse(s_dup)
+                    r_te.begin()
+                    self.assertEqual(r_te.status, 400)
+                    r_te.read()
+
+                deep_json = ("[" * 1500) + "1" + ("]" * 1500)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        "/plugin/u10001/devicemanager/api/ups/policy",
+                        body=deep_json.encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-DeviceManager-Session": sess, "X-CSRF-Token": csrf},
+                    )
+                    r_rec = conn.getresponse()
+                    self.assertEqual(r_rec.status, 400)
+                    r_rec.read()
+                finally:
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+                t_sig = threading.Timer(0.2, lambda: signal.raise_signal(signal.SIGTERM))
+                t_sig.start()
+                try:
+                    rc_sig = dm.main([
+                        "--host", "127.0.0.1", "--port", "0", "--unix-socket", "",
+                        "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                        "--state-dir", str(root / "dm-sig-state"), "--pool-mount", str(root / "pool0"),
+                    ])
+                finally:
+                    t_sig.cancel()
+                self.assertEqual(rc_sig, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

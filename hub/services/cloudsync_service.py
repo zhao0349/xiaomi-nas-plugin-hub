@@ -60,6 +60,7 @@ from ..security import (
     load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
+    sigterm_shutdown_context,
 )
 
 
@@ -390,11 +391,7 @@ class TransferIoGuard:
         if not self.is_live() or upload_state_factory is None:
             return None
         sess_file = upload_state_factory(session_key)
-        loaded = (
-            _read_bounded_private_json(sess_file, default=None, max_bytes=self.max_state_bytes)
-            if sess_file.is_file()
-            else None
-        )
+        loaded = _read_bounded_private_json(sess_file, default=None, max_bytes=self.max_state_bytes)
         return loaded if isinstance(loaded, dict) else None
 
     def save_upload_state(
@@ -520,11 +517,7 @@ class TransferIoGuard:
             return None
         probe = upload_state_factory("__manifest_probe__")
         m_file = probe.parent / ".committed_manifests" / f"{manifest_key}.manifest.json"
-        loaded = (
-            _read_bounded_private_json(m_file, default=None, max_bytes=self.max_state_bytes)
-            if m_file.is_file()
-            else None
-        )
+        loaded = _read_bounded_private_json(m_file, default=None, max_bytes=self.max_state_bytes)
         return loaded if isinstance(loaded, dict) else None
 
     def _save_manifest_doc(
@@ -6349,10 +6342,8 @@ class CloudSyncBackend:
                         if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                             return None
                         sess_path = _upload_session_path_unlocked(session_key)
-                        loaded = (
-                            _read_bounded_private_json(sess_path, default=None, max_bytes=self.max_state_bytes)
-                            if sess_path.is_file()
-                            else None
+                        loaded = _read_bounded_private_json(
+                            sess_path, default=None, max_bytes=self.max_state_bytes
                         )
                         return loaded if isinstance(loaded, dict) else None
 
@@ -6410,10 +6401,8 @@ class CloudSyncBackend:
                             / "manifests"
                             / f"{task_id}-{manifest_key}.manifest.json"
                         )
-                        loaded = (
-                            _read_bounded_private_json(m_path, default=None, max_bytes=self.max_state_bytes)
-                            if m_path.is_file()
-                            else None
+                        loaded = _read_bounded_private_json(
+                            m_path, default=None, max_bytes=self.max_state_bytes
                         )
                         return loaded if isinstance(loaded, dict) else None
 
@@ -7322,29 +7311,32 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
         super().handle_api_get(base_prefix, sub_path, query)
 
     def _read_optional_empty_json_object(self, *, max_bytes: int = 4096) -> None:
-        if "Transfer-Encoding" in self.headers and "Content-Length" not in self.headers:
+        if self._header_values("Transfer-Encoding"):
+            self.close_connection = True
             raise SecurityBoundaryError(
                 "INVALID_CONTENT_LENGTH",
-                "不支持无 Content-Length 的分块请求体",
+                "不支持分块传输请求体",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        raw_cl = (self.headers.get("Content-Length") or "").strip()
-        if not raw_cl:
+        cl_values = self._header_values("Content-Length")
+        if len(cl_values) > 1:
+            self.close_connection = True
+            raise SecurityBoundaryError(
+                "INVALID_CONTENT_LENGTH",
+                "请求长度头重复",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if not cl_values:
             return
-        try:
-            content_len = int(raw_cl)
-        except ValueError as exc:
+        raw_cl = cl_values[0].strip()
+        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+            self.close_connection = True
             raise SecurityBoundaryError(
                 "INVALID_CONTENT_LENGTH",
                 "请求长度头格式无效",
                 int(HTTPStatus.BAD_REQUEST),
-            ) from exc
-        if content_len < 0:
-            raise SecurityBoundaryError(
-                "INVALID_CONTENT_LENGTH",
-                "请求长度头无效",
-                int(HTTPStatus.BAD_REQUEST),
             )
+        content_len = int(raw_cl)
         if content_len > max_bytes:
             self._drain_small_request_body(max_bytes=65536)
             self.close_connection = True
@@ -7394,21 +7386,30 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             # Authenticate before reading body
             if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
                 return
-            raw_cl = (self.headers.get("Content-Length") or "").strip()
-            try:
-                content_len = int(raw_cl) if raw_cl else 0
-            except ValueError as exc:
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
                 raise SecurityBoundaryError(
                     "INVALID_CONTENT_LENGTH",
-                    "请求长度头无效",
+                    "不支持分块传输请求体",
                     int(HTTPStatus.BAD_REQUEST),
-                ) from exc
-            if content_len < 0:
+                )
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                raise SecurityBoundaryError(
+                    "INVALID_CONTENT_LENGTH",
+                    "请求长度头重复",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            raw_cl = cl_values[0].strip() if cl_values else "0"
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
                 raise SecurityBoundaryError(
                     "INVALID_CONTENT_LENGTH",
                     "请求长度头无效",
                     int(HTTPStatus.BAD_REQUEST),
                 )
+            content_len = int(raw_cl)
             if content_len == 0:
                 raise SecurityBoundaryError(
                     "MISSING_EXPECTED_ACCOUNT",
@@ -7602,76 +7603,91 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         require_pool_mount=not args.dev,
     )
 
-    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv: CloudSyncHTTPServer | None = None
-        health_srv: CloudSyncHTTPServer | None = None
-        health_started = False
-        try:
-            unix_srv = CloudSyncHTTPServer(
-                args.unix_socket,
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                admin_users=admin_users,
-                dev=False,
-                trusted_proxy=True,
-                proxy_token=None,
-                cgi_proxy_token=proxy_token,
-                socket_group=args.socket_group,
-                require_account_header=bool(admin_users is not None),
-                default_dedicated_socket=default_socket,
-            )
-            health_srv = CloudSyncHTTPServer(
-                (args.host, args.port),
-                backend=backend,
-                ui_dir=args.ui_dir,
-                user_id=owner_uid,
-                dev=False,
-                trusted_proxy=False,
-                health_only=True,
-            )
-            t = threading.Thread(target=health_srv.serve_forever, name=f"{provider_id}-health", daemon=True)
-            t.start()
-            health_started = True
-            try:
-                unix_srv.serve_forever()
-            except KeyboardInterrupt:
-                pass
-        finally:
-            try:
-                if unix_srv is not None:
-                    unix_srv.server_close()
-            finally:
-                try:
-                    if health_started and health_srv is not None:
-                        health_srv.shutdown()
-                    if health_srv is not None:
-                        health_srv.server_close()
-                finally:
-                    backend.close()
-        return 0
-
-    srv: CloudSyncHTTPServer | None = None
     try:
-        srv = CloudSyncHTTPServer(
-            (args.host, args.port),
-            backend=backend,
-            ui_dir=args.ui_dir,
-            user_id=owner_uid,
-            admin_users=admin_users,
-            dev=args.dev,
-            trusted_proxy=bool(args.dev),
-            proxy_token=None,
-            cgi_proxy_token=None,
-        )
-        try:
-            srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
+            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+                unix_srv: CloudSyncHTTPServer | None = None
+                health_srv: CloudSyncHTTPServer | None = None
+                health_thread: threading.Thread | None = None
+                health_started = False
+                try:
+                    unix_srv = CloudSyncHTTPServer(
+                        args.unix_socket,
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        admin_users=admin_users,
+                        dev=False,
+                        trusted_proxy=True,
+                        proxy_token=None,
+                        cgi_proxy_token=proxy_token,
+                        socket_group=args.socket_group,
+                        require_account_header=bool(admin_users is not None),
+                        default_dedicated_socket=default_socket,
+                    )
+                    health_srv = CloudSyncHTTPServer(
+                        (args.host, args.port),
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        user_id=owner_uid,
+                        dev=False,
+                        trusted_proxy=False,
+                        health_only=True,
+                    )
+                    health_thread = threading.Thread(
+                        target=health_srv.serve_forever,
+                        name=f"{provider_id}-health",
+                        daemon=True,
+                    )
+                    health_thread.start()
+                    health_started = True
+                    register_active_server(unix_srv)
+                    if not stop_requested.is_set() or dispatched_box[0]:
+                        try:
+                            unix_srv.serve_forever()
+                        except KeyboardInterrupt:
+                            pass
+                finally:
+                    register_active_server(None)
+                    try:
+                        if unix_srv is not None:
+                            unix_srv.server_close()
+                    finally:
+                        try:
+                            if health_started and health_srv is not None:
+                                health_srv.shutdown()
+                        finally:
+                            try:
+                                if health_started and health_thread is not None:
+                                    health_thread.join(timeout=2.0)
+                            finally:
+                                if health_srv is not None:
+                                    health_srv.server_close()
+                return 0
+
+            srv: CloudSyncHTTPServer | None = None
+            try:
+                srv = CloudSyncHTTPServer(
+                    (args.host, args.port),
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    user_id=owner_uid,
+                    admin_users=admin_users,
+                    dev=args.dev,
+                    trusted_proxy=bool(args.dev),
+                    proxy_token=None,
+                    cgi_proxy_token=None,
+                )
+                register_active_server(srv)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        srv.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                if srv is not None:
+                    srv.server_close()
+            return 0
     finally:
-        try:
-            if srv is not None:
-                srv.server_close()
-        finally:
-            backend.close()
-    return 0
+        backend.close()

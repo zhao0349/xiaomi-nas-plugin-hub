@@ -2950,6 +2950,264 @@ class SecurityBaselineTest(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
 
+    def test_round4_audit_http_framing_index_bypass_revocation_dn_and_sigterm(self) -> None:
+        import signal
+        from hub.security import (
+            ensure_private_dir,
+            is_authorized_admin_dn,
+            load_native_access_and_proxy_token,
+            prepare_unix_socket_path,
+            sigterm_shutdown_context,
+        )
+
+        # 1. RDN-aware is_authorized_admin_dn: rejects multi-CN spoofing, hyphen prefix, and escaped non-admin OU
+        self.assertTrue(is_authorized_admin_dn("CN=nas.10001.client,OU=owner", "u10001"))
+        self.assertFalse(is_authorized_admin_dn("CN=nas.10001.client,CN=evil", "u10001"))
+        self.assertFalse(is_authorized_admin_dn("CN=nas.10001-evil", "u10001"))
+        self.assertFalse(is_authorized_admin_dn("CN=nas.10001.client,OU=g\\75est", "u10001"))
+        self.assertFalse(is_authorized_admin_dn('CN=nas.10001.client,ROLE="readonly"', "u10001"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 2. ensure_private_dir raises SecurityBoundaryError on NotADirectoryError; strict native-access schema
+            blocker = root / "not-a-dir"
+            blocker.write_text("file", encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError) as ctx_ndir:
+                ensure_private_dir(blocker / "child")
+            self.assertEqual(ctx_ndir.exception.code, "INVALID_STATE_DIRECTORY")
+
+            bad_na = root / "bad-na.json"
+            bad_na.write_text(json.dumps({"user_id": 10001, "allowed_users": ["u10001"]}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                load_native_access_and_proxy_token(native_access_file=bad_na, proxy_token_file=None, owner_uid="u10001")
+            bad_na.write_text(json.dumps({"user_id": "u10001", "allowed_users": [10001]}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                load_native_access_and_proxy_token(native_access_file=bad_na, proxy_token_file=None, owner_uid="u10001")
+
+            # 3. LoginRateLimiter expired/non-cooldown-first eviction & BoundedRevocationStore corrupt persistence
+            clock = FakeMonotonicClock(1000.0)
+            limiter = LoginRateLimiter(max_failures=2, window_sec=30.0, cooldown_sec=60.0, max_buckets=3, clock=clock)
+            limiter.record_failure("attacker")
+            self.assertGreater(limiter.record_failure("attacker"), 0)
+            clock.advance(40.0)
+            limiter.record_failure("stale-user")
+            clock.advance(40.0)
+            # Only "attacker" is in active cooldown (80s elapsed vs 60s? Wait: cooldown was 1000+60=1060; reset window)
+            limiter2 = LoginRateLimiter(max_failures=2, window_sec=10.0, cooldown_sec=120.0, max_buckets=3, clock=clock)
+            limiter2.record_failure("hot-attacker")
+            limiter2.record_failure("hot-attacker")
+            limiter2.record_failure("expired-1")
+            clock.advance(15.0)  # expired-1 window expired; hot-attacker still has >100s cooldown left
+            limiter2.record_failure("fresh-a")
+            limiter2.record_failure("fresh-b")
+            self.assertFalse(limiter2.check_allowed("hot-attacker")[0])
+
+            corrupt_rev = root / "corrupt-rev.json"
+            corrupt_rev.write_text('{"tok-ok": 9999999999, "bad": "not-int"}', encoding="utf-8")
+            rev_corrupt = BoundedRevocationStore(backing_file=corrupt_rev)
+            self.assertEqual(rev_corrupt._entries, {})
+            self.assertTrue(rev_corrupt.is_revoked("tok-ok"))
+            with self.assertRaises(SecurityBoundaryError) as ctx_rc:
+                rev_corrupt.revoke("tok-new", 9999999999)
+            self.assertEqual(ctx_rc.exception.code, "REVOCATION_STORE_CORRUPTED")
+            self.assertEqual(ctx_rc.exception.status, 503)
+            self.assertIn('"bad": "not-int"', corrupt_rev.read_text(encoding="utf-8"))
+
+            # 4. GraduatedRiskController freeze write failure preserves state without clearing buffers
+            freeze_file = root / "risk-freeze.json"
+            ctrl = GraduatedRiskController(
+                freeze_file=freeze_file,
+                cooldown_score_threshold=100,
+                freeze_score_threshold=20,
+                min_auth_anomalies=2,
+                clock=clock,
+                wall_clock=clock,
+            )
+            ctrl.record_authenticated_anomaly("ip-1|ua")
+            ctrl.record_authenticated_anomaly("ip-2|ua")
+            ctrl.evaluate_and_record(source_fingerprint="ip-1|ua", weight=10, destructive=True)
+            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    ctrl.evaluate_and_record(source_fingerprint="ip-2|ua", weight=12, destructive=True)
+            self.assertTrue(len(ctrl._extreme_events) >= 2)
+            self.assertTrue(len(ctrl._anomalies) >= 2)
+
+            # 5. prepare_unix_socket_path whitespace socket_group -> 0o700; health_only skips disk files
+            ws_sock = root / "ws-priv" / "http.sock"
+            prepare_unix_socket_path(ws_sock, socket_group="   ")
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(ws_sock.parent.stat().st_mode), 0o700)
+
+            health_state = root / "health-only-state"
+            health_state.mkdir()
+            (health_state / "revoked-sessions.json").write_text("{corrupt", encoding="utf-8")
+            (health_state / "risk-freeze.json").write_text("{corrupt", encoding="utf-8")
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            zt_health = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                ZeroTrustPluginRequestHandler,
+                plugin_id="hprobe",
+                ui_key="hprobe",
+                cookie_name="xiaomi_hprobe_session",
+                session_header_name="X-Hprobe-Session",
+                state_dir=health_state,
+                ui_dir=ui_dir,
+                health_only=True,
+            )
+            try:
+                self.assertEqual(zt_health.secret_key, b"")
+                self.assertFalse((health_state / "session.key").exists())
+            finally:
+                zt_health.server_close()
+
+            # 6. index.html static bypass & HTTP framing / RecursionError hardening on ZT and Hub servers
+            class _R4EchoHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+                    if sub_path == "/api/x":
+                        if not self._require_auth(mutate=True):
+                            return
+                        body = self._read_json_object()
+                        self._send_json(200, {"ok": True, "echo": body})
+                        return
+                    super().handle_api_post(base_prefix, sub_path)
+
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                _R4EchoHandler,
+                plugin_id="r4probe",
+                ui_key="r4probe",
+                cookie_name="xiaomi_r4probe_session",
+                session_header_name="X-R4probe-Session",
+                state_dir=root / "zt-r4-state",
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=True,
+            )
+            threading.Thread(target=zt_srv.serve_forever, daemon=True).start()
+            try:
+                zp = zt_srv.server_address[1]
+                for bypass_path in (
+                    "/plugin/u10001/r4probe/%69ndex.html",
+                    "/plugin/u10001/r4probe/./index.html",
+                    "/plugin/u10001/r4probe//index.html",
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", zp, timeout=5)
+                    try:
+                        conn.request("GET", bypass_path)
+                        r_bp = conn.getresponse()
+                        self.assertEqual(r_bp.status, 404, msg=bypass_path)
+                        self.assertNotIn("__SESSION_TOKEN__", r_bp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                # Bootstrap session/csrf from index.html
+                with urllib.request.urlopen(f"http://127.0.0.1:{zp}/plugin/u10001/r4probe/index.html", timeout=5) as r_idx:
+                    zt_csrf, zt_sess = r_idx.read().decode("utf-8").replace("<html>", "").replace("</html>", "").split(" ", 1)
+
+                # TE, dup CL, signed CL, duplicate Host, RecursionError JSON
+                bad_raw_reqs = [
+                    (f"POST /plugin/u10001/r4probe/api/x HTTP/1.1\r\nHost: 127.0.0.1:{zp}\r\nX-R4probe-Session: {zt_sess}\r\nX-CSRF-Token: {zt_csrf}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{{}}", 400),
+                    (f"POST /plugin/u10001/r4probe/api/x HTTP/1.1\r\nHost: 127.0.0.1:{zp}\r\nX-R4probe-Session: {zt_sess}\r\nX-CSRF-Token: {zt_csrf}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}", 400),
+                    (f"POST /plugin/u10001/r4probe/api/x HTTP/1.1\r\nHost: 127.0.0.1:{zp}\r\nX-R4probe-Session: {zt_sess}\r\nX-CSRF-Token: {zt_csrf}\r\nContent-Length: +2\r\n\r\n{{}}", 400),
+                    (f"POST /plugin/u10001/r4probe/api/x HTTP/1.1\r\nHost: 127.0.0.1:{zp}\r\nHost: 127.0.0.1:{zp}\r\nX-R4probe-Session: {zt_sess}\r\nX-CSRF-Token: {zt_csrf}\r\nContent-Length: 2\r\n\r\n{{}}", 403),
+                ]
+                for raw_req, expected_st in bad_raw_reqs:
+                    with socket.create_connection(("127.0.0.1", zp), timeout=5) as s_bad:
+                        s_bad.sendall(raw_req.encode("ascii"))
+                        resp_bad = http.client.HTTPResponse(s_bad)
+                        resp_bad.begin()
+                        self.assertEqual(resp_bad.status, expected_st)
+                        resp_bad.read()
+
+                with unittest.mock.patch("hub.security.json.loads", side_effect=RecursionError("max depth")):
+                    conn = http.client.HTTPConnection("127.0.0.1", zp, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/plugin/u10001/r4probe/api/x",
+                            body=b"{}",
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-R4probe-Session": zt_sess,
+                                "X-CSRF-Token": zt_csrf,
+                            },
+                        )
+                        r_rec = conn.getresponse()
+                        self.assertEqual(r_rec.status, 400)
+                        rec_raw = r_rec.read().decode("utf-8")
+                    finally:
+                        conn.close()
+                self.assertEqual(json.loads(rec_raw)["errorCode"], "INVALID_JSON")
+            finally:
+                zt_srv.shutdown()
+                zt_srv.server_close()
+
+            # 7. HubRequestHandler index.html bypass + HubWebServer health_only + sigterm_shutdown_context live shutdown
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "r4-cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "r4.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "r4-nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_r4 = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            hub_r4 = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst_r4,
+                admin_secret="r4-unit-test-secret-token-long-enough",
+                dev=True,
+            )
+            threading.Thread(target=hub_r4.serve_forever, daemon=True).start()
+            try:
+                hp = hub_r4.server_address[1]
+                for hub_bypass in ("/plugin/u10001/pluginhub/%69ndex.html", "/plugin/u10001/pluginhub/./index.html"):
+                    conn = http.client.HTTPConnection("127.0.0.1", hp, timeout=5)
+                    try:
+                        conn.request("GET", hub_bypass)
+                        r_hb = conn.getresponse()
+                        self.assertEqual(r_hb.status, 404, msg=hub_bypass)
+                        r_hb.read()
+                    finally:
+                        conn.close()
+            finally:
+                hub_r4.shutdown()
+                hub_r4.server_close()
+
+            if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+                srv_sig = HubWebServer(
+                    ("127.0.0.1", 0),
+                    installer=inst_r4,
+                    admin_secret="r4-unit-test-secret-token-long-enough",
+                    dev=False,
+                    health_only=True,
+                )
+                with sigterm_shutdown_context() as (stop_ev, reg_fn, disp_box):
+                    reg_fn(srv_sig)
+                    t_sig = threading.Timer(0.15, lambda: signal.raise_signal(signal.SIGTERM))
+                    t_sig.start()
+                    try:
+                        srv_sig.serve_forever(poll_interval=0.05)
+                    finally:
+                        reg_fn(None)
+                        t_sig.cancel()
+                        srv_sig.server_close()
+                self.assertTrue(stop_ev.is_set())
+                self.assertTrue(disp_box[0])
+
 
 if __name__ == "__main__":
     unittest.main()
