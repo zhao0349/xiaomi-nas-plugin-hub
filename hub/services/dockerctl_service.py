@@ -1732,7 +1732,7 @@ class DockerCtlBackend:
                 10.0,
             )
         except SecurityBoundaryError as exc:
-            if exc.code != "PULL_TIMEOUT":
+            if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
                 raise
             rc_st, out_st = 1, ""
         if rc_st == 0:
@@ -1804,7 +1804,7 @@ class DockerCtlBackend:
                     10.0,
                 )
             except SecurityBoundaryError as exc:
-                if exc.code != "PULL_TIMEOUT":
+                if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
                     raise
                 rc_ins, out_ins = 1, ""
             if rc_ins == 0:

@@ -4410,6 +4410,64 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                     0,
                 )
 
+    def test_dockerctl_survives_command_timeout_and_webdav_rclone_shutdown_lock(self) -> None:
+        from hub.security import SecurityBoundaryError
+        from hub.services import dockerctl_service as dk_mod
+        from hub.services import webdav_service as wd_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            def cmd_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+                if cmd[1] == "ps":
+                    return (
+                        0,
+                        json.dumps({"ID": "abc123456789", "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n",
+                        "",
+                    )
+                if cmd[1] in ("stats", "inspect"):
+                    raise SecurityBoundaryError("COMMAND_TIMEOUT", "command timed out", 504)
+                return 0, "", ""
+
+            dk = dk_mod.DockerCtlBackend(
+                state_dir=root / "dk-cmd-st",
+                compose_dir=root / "dk-cmd-cmp",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=cmd_runner,
+                require_pool_ready=True,
+            )
+            try:
+                ctrs = dk.list_containers()
+                self.assertEqual(len(ctrs), 1)
+                self.assertEqual(ctrs[0]["restartPolicy"], "no")
+            finally:
+                dk.close()
+
+            # WebDAV _default_rclone_runner checks stop_event under active_procs_lock before Popen
+            stop_ev = threading.Event()
+            active_set: set[Any] = set()
+            active_lock = threading.Lock()
+            stop_ev.set()
+            with mock.patch("hub.services.webdav_service.subprocess.Popen") as popen_spy:
+                rc, _, err = wd_mod._default_rclone_runner(
+                    "rclone",
+                    ["copy", "src", "remote:dst"],
+                    dav_url="https://93.184.216.34/dav",
+                    username="",
+                    password="",
+                    timeout_sec=1.0,
+                    stop_event=stop_ev,
+                    active_procs=active_set,
+                    active_procs_lock=active_lock,
+                )
+            self.assertEqual(rc, 130)
+            self.assertIn("aborted", err)
+            popen_spy.assert_not_called()
+            self.assertEqual(active_set, set())
+
 
 if __name__ == "__main__":
     unittest.main()

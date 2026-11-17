@@ -297,106 +297,120 @@ def _default_rclone_runner(
             extra_flags.extend(["--stats-log-level=NOTICE", f"--stats={stats_interval:.2f}s"])
         if extra_flags:
             copy_args = ["copy", *extra_flags, *copy_args[1:]]
-        try:
-            proc = subprocess.Popen(
-                [rclone_bin, "--config", os.devnull, *copy_args],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except (FileNotFoundError, OSError) as exc:
-            return 127, "", str(exc)
-        if active_procs is not None and active_procs_lock is not None:
+        popen_args = [rclone_bin, "--config", os.devnull, *copy_args]
+        popen_kwargs: dict[str, Any] = {
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if active_procs_lock is not None:
             with active_procs_lock:
-                active_procs.add(proc)
-        progress_lock = threading.Lock()
-        last_progress = [time.monotonic()]
-        watermarks = {"bytes": 0, "checks": 0, "transfers": 0, "deletes": 0}
+                if stop_event is not None and stop_event.is_set():
+                    return 130, "", "rclone aborted on service shutdown"
+                try:
+                    proc = subprocess.Popen(popen_args, **popen_kwargs)
+                except (FileNotFoundError, OSError) as exc:
+                    return 127, "", str(exc)
+                if active_procs is not None:
+                    active_procs.add(proc)
+        else:
+            if stop_event is not None and stop_event.is_set():
+                return 130, "", "rclone aborted on service shutdown"
+            try:
+                proc = subprocess.Popen(popen_args, **popen_kwargs)
+            except (FileNotFoundError, OSError) as exc:
+                return 127, "", str(exc)
+
+        out_thread: threading.Thread | None = None
+        err_thread: threading.Thread | None = None
         stdout_tail: collections.deque[str] = collections.deque(maxlen=256)
         stderr_tail: collections.deque[str] = collections.deque(maxlen=256)
-
-        def _inspect_progress(line: str) -> None:
-            stripped = line.strip()
-            if not stripped.startswith("{"):
-                return
-            try:
-                entry = json.loads(stripped)
-            except ValueError:
-                return
-            if not isinstance(entry, dict):
-                return
-            stats = entry.get("stats")
-            if isinstance(stats, dict):
-                try:
-                    b = int(stats.get("bytes") or 0)
-                    transferring = stats.get("transferring")
-                    if isinstance(transferring, list):
-                        in_flight = sum(
-                            int(it.get("bytes") or 0)
-                            for it in transferring
-                            if isinstance(it, dict)
-                        )
-                        b = max(b, in_flight)
-                    c = int(stats.get("checks") or 0)
-                    tr = int(stats.get("transfers") or 0)
-                    dl = int(stats.get("deletes") or 0)
-                except (ValueError, TypeError):
-                    return
-                with progress_lock:
-                    if (
-                        b > watermarks["bytes"]
-                        or c > watermarks["checks"]
-                        or tr > watermarks["transfers"]
-                        or dl > watermarks["deletes"]
-                    ):
-                        watermarks["bytes"] = max(watermarks["bytes"], b)
-                        watermarks["checks"] = max(watermarks["checks"], c)
-                        watermarks["transfers"] = max(watermarks["transfers"], tr)
-                        watermarks["deletes"] = max(watermarks["deletes"], dl)
-                        last_progress[0] = time.monotonic()
-                return
-            if "object" in entry:
-                with progress_lock:
-                    last_progress[0] = time.monotonic()
-
-        def _drain_stream(
-            pipe: Any,
-            sink: collections.deque[str],
-            track_progress: bool,
-        ) -> None:
-            if pipe is None:
-                return
-            try:
-                for ln in pipe:
-                    sink.append(ln)
-                    if track_progress:
-                        _inspect_progress(ln)
-            finally:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-
-        out_thread = threading.Thread(
-            target=_drain_stream,
-            args=(proc.stdout, stdout_tail, False),
-            daemon=True,
-        )
-        err_thread = threading.Thread(
-            target=_drain_stream,
-            args=(proc.stderr, stderr_tail, True),
-            daemon=True,
-        )
-        out_thread.start()
-        err_thread.start()
-        poll_step = min(0.2, max(0.02, stall_sec / 5.0))
         stalled = False
         aborted = False
         try:
+            progress_lock = threading.Lock()
+            last_progress = [time.monotonic()]
+            watermarks = {"bytes": 0, "checks": 0, "transfers": 0, "deletes": 0}
+
+            def _inspect_progress(line: str) -> None:
+                stripped = line.strip()
+                if not stripped.startswith("{"):
+                    return
+                try:
+                    entry = json.loads(stripped)
+                except ValueError:
+                    return
+                if not isinstance(entry, dict):
+                    return
+                stats = entry.get("stats")
+                if isinstance(stats, dict):
+                    try:
+                        b = int(stats.get("bytes") or 0)
+                        transferring = stats.get("transferring")
+                        if isinstance(transferring, list):
+                            in_flight = sum(
+                                int(it.get("bytes") or 0)
+                                for it in transferring
+                                if isinstance(it, dict)
+                            )
+                            b = max(b, in_flight)
+                        c = int(stats.get("checks") or 0)
+                        tr = int(stats.get("transfers") or 0)
+                        dl = int(stats.get("deletes") or 0)
+                    except (ValueError, TypeError):
+                        return
+                    with progress_lock:
+                        if (
+                            b > watermarks["bytes"]
+                            or c > watermarks["checks"]
+                            or tr > watermarks["transfers"]
+                            or dl > watermarks["deletes"]
+                        ):
+                            watermarks["bytes"] = max(watermarks["bytes"], b)
+                            watermarks["checks"] = max(watermarks["checks"], c)
+                            watermarks["transfers"] = max(watermarks["transfers"], tr)
+                            watermarks["deletes"] = max(watermarks["deletes"], dl)
+                            last_progress[0] = time.monotonic()
+                    return
+                if "object" in entry:
+                    with progress_lock:
+                        last_progress[0] = time.monotonic()
+
+            def _drain_stream(
+                pipe: Any,
+                sink: collections.deque[str],
+                track_progress: bool,
+            ) -> None:
+                if pipe is None:
+                    return
+                try:
+                    for ln in pipe:
+                        sink.append(ln)
+                        if track_progress:
+                            _inspect_progress(ln)
+                finally:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+            out_thread = threading.Thread(
+                target=_drain_stream,
+                args=(proc.stdout, stdout_tail, False),
+                daemon=True,
+            )
+            err_thread = threading.Thread(
+                target=_drain_stream,
+                args=(proc.stderr, stderr_tail, True),
+                daemon=True,
+            )
+            out_thread.start()
+            err_thread.start()
+            poll_step = min(0.2, max(0.02, stall_sec / 5.0))
             while proc.poll() is None:
                 if stop_event is not None and stop_event.is_set():
                     aborted = True
@@ -436,8 +450,10 @@ def _default_rclone_runner(
             if active_procs is not None and active_procs_lock is not None:
                 with active_procs_lock:
                     active_procs.discard(proc)
-            out_thread.join(timeout=1.0)
-            err_thread.join(timeout=1.0)
+            if out_thread is not None:
+                out_thread.join(timeout=1.0)
+            if err_thread is not None:
+                err_thread.join(timeout=1.0)
 
         out_str = "".join(stdout_tail)
         err_str = "".join(stderr_tail)
