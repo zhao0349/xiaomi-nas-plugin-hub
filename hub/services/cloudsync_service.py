@@ -1126,6 +1126,24 @@ def _verify_downloaded_local_file(
         os.close(fd)
 
 
+def _read_http_error_body_safe(
+    exc: urllib.error.HTTPError,
+    *,
+    max_bytes: int = 8192,
+) -> bytes:
+    """Safely read an HTTPError body once while always closing the underlying response socket."""
+    try:
+        raw = exc.read(max_bytes)
+        return bytes(raw) if isinstance(raw, (bytes, bytearray)) else b""
+    except (ValueError, OSError, AttributeError):
+        return b""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
 def _map_storage_http_error(
     exc: Exception,
     *,
@@ -1137,10 +1155,7 @@ def _map_storage_http_error(
         return exc
     if isinstance(exc, urllib.error.HTTPError):
         code = exc.code
-        try:
-            err_body = exc.read(8192).decode("utf-8", errors="ignore").lower()
-        finally:
-            exc.close()
+        err_body = _read_http_error_body_safe(exc, max_bytes=8192).decode("utf-8", errors="ignore").lower()
         if allow_not_found and (code == 404 or "nosuchupload" in err_body):
             return CloudProviderError("not_found", f"远端上传会话或文件不存在或已过期 (HTTP {code})")
         return CloudProviderError("network_error", f"云端存储节点响应异常 (HTTP {code})")
@@ -1150,23 +1165,135 @@ def _map_storage_http_error(
 
 
 _ORIG_URLLIB_URLOPEN = urllib.request.urlopen
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 
 
-def _validate_provider_transfer_url(raw_url: str, *, context: str = "transfer") -> str:
+def _origin_key(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _extract_loopback_test_origins(api_base: str) -> frozenset[tuple[str, str, int]]:
+    try:
+        parsed = urllib.parse.urlsplit(str(api_base or "").strip())
+        _ = parsed.port
+    except ValueError:
+        return frozenset()
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        return frozenset()
+    host = parsed.hostname.lower().rstrip(".")
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return frozenset({_origin_key(parsed)})
+    return frozenset()
+
+
+def _unwrap_transfer_ips(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            out.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            out.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            out.append(ip_obj.teredo[0])
+            out.append(ip_obj.teredo[1])
+        if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000:
+            out.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+    return out
+
+
+def _is_forbidden_transfer_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        not ip_obj.is_global
+        or ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or getattr(ip_obj, "is_site_local", False)
+        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
+        or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _IPV6_COMPAT_NETWORK)
+    )
+
+
+def _validate_provider_transfer_url(
+    raw_url: str,
+    *,
+    context: str = "transfer",
+    resolve_dns: bool = True,
+    allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+) -> str:
     cleaned = str(raw_url or "").strip()
     if not cleaned or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
         raise CloudProviderError("provider_error", f"{context} URL 包含非法控制字符或为空")
     try:
         parsed = urllib.parse.urlsplit(cleaned)
-        _ = parsed.port
+        raw_port = parsed.port
     except ValueError as exc:
         raise CloudProviderError("provider_error", f"{context} URL 格式非法") from exc
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise CloudProviderError("provider_error", f"{context} URL 端口超出合法范围")
+    scheme = parsed.scheme.lower()
+    raw_hostname = parsed.hostname
+    if scheme not in ("http", "https") or not parsed.netloc or not raw_hostname:
         raise CloudProviderError("provider_error", f"{context} URL 仅允许 http/https 协议且必须包含主机名")
+    if parsed.username or parsed.password:
+        raise CloudProviderError("provider_error", f"{context} URL 不允许内嵌认证凭据")
+    host = raw_hostname.lower().rstrip(".")
+    if not host or "%" in raw_hostname:
+        raise CloudProviderError("provider_error", f"{context} URL 包含非法主机名或作用域标识")
+    if allowed_origins and _origin_key(parsed) in allowed_origins:
+        return cleaned
+    if (
+        host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback")
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".lan")
+    ):
+        raise CloudProviderError("provider_error", f"{context} URL 指向本地或局域网内部域名，已拒绝")
+
+    def _check_ip(ip_str: str) -> None:
+        clean_ip = ip_str.split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(clean_ip)
+        if any(_is_forbidden_transfer_ip(cand) for cand in _unwrap_transfer_ips(ip_obj)):
+            raise CloudProviderError("provider_error", f"{context} URL 指向内网、回环或保留地址，已拒绝")
+
+    try:
+        _check_ip(host)
+    except ValueError:
+        labels = [lbl for lbl in host.split(".") if lbl]
+        if labels and all(re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", lbl) for lbl in labels):
+            raise CloudProviderError("provider_error", f"{context} URL 使用非规范数字 IPv4 地址，已拒绝")
+        try:
+            packed = socket.inet_aton(host)
+            _check_ip(str(ipaddress.IPv4Address(packed)))
+            raise CloudProviderError("provider_error", f"{context} URL 使用非标准编码 IPv4 地址，已拒绝")
+        except OSError:
+            pass
+        if resolve_dns:
+            eff_port = raw_port or (443 if scheme == "https" else 80)
+            try:
+                infos = socket.getaddrinfo(host, eff_port, type=socket.SOCK_STREAM)
+                for info in infos:
+                    _check_ip(info[4][0])
+            except CloudProviderError:
+                raise
+            except OSError:
+                pass
     return cleaned
 
 
 class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, *, allowed_origins: frozenset[tuple[str, str, int]] = frozenset()) -> None:
+        self.allowed_origins = allowed_origins
+        super().__init__()
+
     def redirect_request(  # type: ignore[override]
         self,
         req: urllib.request.Request,
@@ -1176,17 +1303,26 @@ class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        _validate_provider_transfer_url(newurl, context=f"{req.get_method()} redirect")
+        _validate_provider_transfer_url(
+            newurl,
+            context=f"{req.get_method()} redirect",
+            allowed_origins=self.allowed_origins,
+        )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 _HTTP_ONLY_TRANSFER_OPENER = urllib.request.build_opener(_HttpHttpsOnlyRedirectHandler)
 
 
-def _urlopen_transfer(req: urllib.request.Request, *, timeout: float) -> Any:
+def _urlopen_transfer(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> Any:
     if urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
-    return _HTTP_ONLY_TRANSFER_OPENER.open(req, timeout=timeout)
+    return (opener or _HTTP_ONLY_TRANSFER_OPENER).open(req, timeout=timeout)
 
 
 def _stream_download_with_range_and_verify(
@@ -1206,19 +1342,25 @@ def _stream_download_with_range_and_verify(
     progress_callback: Callable[[int, int, bool], bool],
     map_http_error: Callable[[Exception], CloudProviderError],
     io_guard: TransferIoGuard | None = None,
+    allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+    transfer_opener: urllib.request.OpenerDirector | None = None,
 ) -> dict[str, Any] | None:
     guard = io_guard or TransferIoGuard()
     if not guard.is_live():
         return {"aborted": True, "offsetBytes": global_cursor + local_start}
 
-    dl_url = _validate_provider_transfer_url(dl_url, context="download")
+    dl_url = _validate_provider_transfer_url(
+        dl_url,
+        context="download",
+        allowed_origins=allowed_origins,
+    )
     req_headers = dict(dl_headers)
     if local_start > 0:
         req_headers["Range"] = f"bytes={local_start}-"
     dl_req = urllib.request.Request(dl_url, headers=req_headers, method="GET")
 
     try:
-        with _urlopen_transfer(dl_req, timeout=timeout_sec) as resp:
+        with _urlopen_transfer(dl_req, timeout=timeout_sec, opener=transfer_opener) as resp:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor + local_start}
             status_code = int(getattr(resp, "status", 200))
@@ -1320,6 +1462,7 @@ def _build_oss_v1_url_and_headers(
     security_token: str,
     content_type: str = "",
     extra_oss_headers: dict[str, str] | None = None,
+    allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
 ) -> tuple[str, dict[str, str]]:
     ep_norm = endpoint.strip()
     if "://" not in ep_norm:
@@ -1331,6 +1474,13 @@ def _build_oss_v1_url_and_headers(
         raise CloudProviderError("provider_error", "OSS Endpoint 地址格式非法") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise CloudProviderError("provider_error", "OSS Endpoint 地址协议或主机名无效")
+    _validate_provider_transfer_url(
+        f"{parsed.scheme}://{parsed.netloc}/",
+        context="115 OSS endpoint",
+        allowed_origins=allowed_origins,
+    )
+    if not bucket or any(ch in bucket for ch in "/\\?#@") or any(ord(ch) <= 32 or ord(ch) == 127 for ch in bucket):
+        raise CloudProviderError("provider_error", "OSS Bucket 名称格式非法")
     host_only = (parsed.hostname or "").lower()
     clean_obj = object_key.lstrip("/")
     quoted_obj = urllib.parse.quote(clean_obj, safe="/")
@@ -1348,6 +1498,11 @@ def _build_oss_v1_url_and_headers(
     else:
         base_url = f"{parsed.scheme}://{bucket}.{parsed.netloc}/{quoted_obj}"
     full_url = f"{base_url}?{subresource}" if subresource else base_url
+    _validate_provider_transfer_url(
+        full_url,
+        context="115 OSS upload",
+        allowed_origins=allowed_origins,
+    )
 
     date_gmt = email.utils.formatdate(usegmt=True)
     oss_headers: dict[str, str] = {"x-oss-security-token": security_token}
@@ -1408,6 +1563,10 @@ class Open115TransferAdapter:
         self.timeout_sec = timeout_sec
         self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
         self._map_http_error = map_http_error
+        self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
+        self._transfer_opener = urllib.request.build_opener(
+            _HttpHttpsOnlyRedirectHandler(allowed_origins=self._allowed_test_origins)
+        )
 
     def _request_115(
         self,
@@ -1436,10 +1595,7 @@ class Open115TransferAdapter:
                 raw = resp.read(524288)
         except urllib.error.HTTPError as exc:
             http_code = exc.code
-            try:
-                err_raw = exc.read(16384)
-            finally:
-                exc.close()
+            err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
             if err_raw:
                 try:
                     validate_115_api_envelope(json.loads(err_raw.decode("utf-8")), context=route)
@@ -1882,11 +2038,14 @@ class Open115TransferAdapter:
                     security_token=sts["SecurityToken"],
                     content_type="application/octet-stream",
                     extra_oss_headers={"x-oss-callback": cb_b64, "x-oss-callback-var": cb_var_b64},
+                    allowed_origins=self._allowed_test_origins,
                 )
                 put_headers["Content-Length"] = "0"
                 req_zero = urllib.request.Request(put_url, data=b"", headers=put_headers, method="PUT")
                 try:
-                    with _urlopen_transfer(req_zero, timeout=self.timeout_sec) as resp_zero:
+                    with _urlopen_transfer(
+                        req_zero, timeout=self.timeout_sec, opener=self._transfer_opener
+                    ) as resp_zero:
                         cb_raw = resp_zero.read(65536)
                     cb_parsed = json.loads(cb_raw.decode("utf-8")) if cb_raw else None
                     validate_115_api_envelope(cb_parsed, context="oss/callback")
@@ -1913,11 +2072,14 @@ class Open115TransferAdapter:
                     access_key_id=sts["AccessKeyId"],
                     access_key_secret=sts["AccessKeySecret"],
                     security_token=sts["SecurityToken"],
+                    allowed_origins=self._allowed_test_origins,
                 )
                 init_mp_headers["Content-Length"] = "0"
                 req_mp = urllib.request.Request(init_mp_url, data=b"", headers=init_mp_headers, method="POST")
                 try:
-                    with _urlopen_transfer(req_mp, timeout=self.timeout_sec) as resp_mp:
+                    with _urlopen_transfer(
+                        req_mp, timeout=self.timeout_sec, opener=self._transfer_opener
+                    ) as resp_mp:
                         upload_id = _parse_oss_initiate_upload_id(resp_mp.read(65536))
                 except CloudProviderError:
                     raise
@@ -1968,6 +2130,7 @@ class Open115TransferAdapter:
                     access_key_secret=sts["AccessKeySecret"],
                     security_token=sts["SecurityToken"],
                     content_type="application/octet-stream",
+                    allowed_origins=self._allowed_test_origins,
                 )
                 part_headers["Content-Length"] = str(part_len)
                 try:
@@ -1978,7 +2141,9 @@ class Open115TransferAdapter:
                             headers=part_headers,
                             method="PUT",
                         )
-                        with _urlopen_transfer(part_req, timeout=self.timeout_sec) as resp_part:
+                        with _urlopen_transfer(
+                            part_req, timeout=self.timeout_sec, opener=self._transfer_opener
+                        ) as resp_part:
                             etag = str(resp_part.headers.get("ETag") or "").strip()
                             resp_part.read(4096)
                 except Exception as exc:
@@ -2033,11 +2198,14 @@ class Open115TransferAdapter:
                 security_token=sts["SecurityToken"],
                 content_type="application/xml",
                 extra_oss_headers={"x-oss-callback": cb_b64, "x-oss-callback-var": cb_var_b64},
+                allowed_origins=self._allowed_test_origins,
             )
             comp_headers["Content-Length"] = str(len(complete_xml))
             comp_req = urllib.request.Request(comp_url, data=complete_xml, headers=comp_headers, method="POST")
             try:
-                with _urlopen_transfer(comp_req, timeout=self.timeout_sec) as resp_comp:
+                with _urlopen_transfer(
+                    comp_req, timeout=self.timeout_sec, opener=self._transfer_opener
+                ) as resp_comp:
                     cb_body = resp_comp.read(65536)
                 cb_json = json.loads(cb_body.decode("utf-8")) if cb_body else None
                 cb_data = validate_115_api_envelope(cb_json, context="oss/callback")
@@ -2272,6 +2440,7 @@ class Open115TransferAdapter:
             dl_url = _validate_provider_transfer_url(
                 str(url_holder.get("url") if isinstance(url_holder, dict) else (url_holder or "")),
                 context="115 download",
+                allowed_origins=self._allowed_test_origins,
             )
             resolved_sha1 = str(entry_sha1 or str(fid_entry.get("sha1") or "").lower())
 
@@ -2291,6 +2460,8 @@ class Open115TransferAdapter:
                 progress_callback=progress_callback,
                 map_http_error=self._map_http_error,
                 io_guard=guard,
+                allowed_origins=self._allowed_test_origins,
+                transfer_opener=self._transfer_opener,
             )
             if aborted is not None:
                 return aborted
@@ -2334,6 +2505,10 @@ class AliyunDriveOpenTransferAdapter:
         self.timeout_sec = timeout_sec
         self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
         self._map_http_error = map_http_error
+        self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
+        self._transfer_opener = urllib.request.build_opener(
+            _HttpHttpsOnlyRedirectHandler(allowed_origins=self._allowed_test_origins)
+        )
 
     def _post_alipan(
         self,
@@ -2359,10 +2534,7 @@ class AliyunDriveOpenTransferAdapter:
                 raw = resp.read(524288)
         except urllib.error.HTTPError as exc:
             code = exc.code
-            try:
-                err_raw = exc.read(16384)
-            finally:
-                exc.close()
+            err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
             if err_raw:
                 try:
                     err_json = json.loads(err_raw.decode("utf-8"))
@@ -2473,6 +2645,7 @@ class AliyunDriveOpenTransferAdapter:
         upload_url = _validate_provider_transfer_url(
             str(plist[0].get("upload_url") or ""),
             context="aliyundrive upload",
+            allowed_origins=self._allowed_test_origins,
         )
         return upload_url
 
@@ -2792,6 +2965,7 @@ class AliyunDriveOpenTransferAdapter:
                             _validate_provider_transfer_url(
                                 str(p_item["upload_url"]),
                                 context="aliyundrive upload",
+                                allowed_origins=self._allowed_test_origins,
                             )
                         )
                 completed_parts = set()
@@ -2833,6 +3007,7 @@ class AliyunDriveOpenTransferAdapter:
                         part_urls.get(part_num)
                         or self._get_part_upload_url(access_token, drive_id, file_id, upload_id, part_num),
                         context="aliyundrive upload",
+                        allowed_origins=self._allowed_test_origins,
                     )
                     put_headers = {
                         "Content-Type": "application/octet-stream",
@@ -2847,7 +3022,9 @@ class AliyunDriveOpenTransferAdapter:
                                 headers=put_headers,
                                 method="PUT",
                             )
-                            with _urlopen_transfer(put_req, timeout=self.timeout_sec) as resp_put:
+                            with _urlopen_transfer(
+                                put_req, timeout=self.timeout_sec, opener=self._transfer_opener
+                            ) as resp_put:
                                 resp_put.read(4096)
                     except Exception as exc:
                         raise _map_storage_http_error(
@@ -3128,6 +3305,7 @@ class AliyunDriveOpenTransferAdapter:
             dl_url = _validate_provider_transfer_url(
                 str(dl_res.get("url") or ""),
                 context="aliyundrive download",
+                allowed_origins=self._allowed_test_origins,
             )
 
             aborted = _stream_download_with_range_and_verify(
@@ -3146,6 +3324,8 @@ class AliyunDriveOpenTransferAdapter:
                 progress_callback=progress_callback,
                 map_http_error=self._map_http_error,
                 io_guard=guard,
+                allowed_origins=self._allowed_test_origins,
+                transfer_opener=self._transfer_opener,
             )
             if aborted is not None:
                 return aborted
@@ -3265,14 +3445,16 @@ class RealHttpCloudProviderGateway:
         return self.api_base_overrides.get(provider_id) or self.TRANSFER_BASES[provider_id]
 
     @staticmethod
-    def _map_http_error(exc: Exception) -> CloudProviderError:
+    def _map_http_error(exc: Exception, *, err_body_bytes: bytes | None = None) -> CloudProviderError:
         if isinstance(exc, CloudProviderError):
             return exc
         if isinstance(exc, urllib.error.HTTPError):
-            try:
-                err_body = exc.read(8192).decode("utf-8", errors="ignore").lower()
-            finally:
-                exc.close()
+            raw_bytes = (
+                err_body_bytes
+                if err_body_bytes is not None
+                else _read_http_error_body_safe(exc, max_bytes=8192)
+            )
+            err_body = raw_bytes.decode("utf-8", errors="ignore").lower()
             if "client_id" in err_body or "invalid_app" in err_body or "app_id" in err_body:
                 return CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
             if exc.code in (401, 403):
@@ -3319,10 +3501,7 @@ class RealHttpCloudProviderGateway:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            try:
-                err_body = exc.read(8192).decode("utf-8", errors="ignore").lower()
-            finally:
-                exc.close()
+            err_body = _read_http_error_body_safe(exc, max_bytes=8192).decode("utf-8", errors="ignore").lower()
             if exc.code in (400, 401, 403, 404) or "invalid" in err_body or "client_id" in err_body:
                 raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入") from exc
             raise CloudProviderError("network_error", "暂时无法验证，请重试") from exc
@@ -3443,7 +3622,10 @@ class RealHttpCloudProviderGateway:
                 st_115_doc = json.loads(st_115_raw.decode("utf-8")) if st_115_raw else None
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
-                exc.close()
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 raise CloudProviderError(
                     "network_error",
                     f"115 扫码状态查询异常 (HTTP {http_code})",
@@ -3495,10 +3677,7 @@ class RealHttpCloudProviderGateway:
                 data = json.loads(raw_115_tok.decode("utf-8")) if raw_115_tok else None
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
-                try:
-                    err_raw = exc.read(16384)
-                finally:
-                    exc.close()
+                err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
                 if err_raw:
                     try:
                         validate_115_api_envelope(json.loads(err_raw.decode("utf-8")), context="open/deviceCodeToToken")
@@ -3538,10 +3717,7 @@ class RealHttpCloudProviderGateway:
                 st_data = json.loads(st_raw.decode("utf-8")) if st_raw else None
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
-                try:
-                    err_raw = exc.read(16384)
-                finally:
-                    exc.close()
+                err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
                 err_text = err_raw.decode("utf-8", errors="ignore")
                 err_lower = err_text.lower()
                 if "qrcodeexpired" in err_lower or "invalidresource.qrcode" in err_lower:
@@ -3603,10 +3779,7 @@ class RealHttpCloudProviderGateway:
                 data = json.loads(raw_tok.decode("utf-8")) if raw_tok else None
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
-                try:
-                    err_raw = exc.read(16384)
-                finally:
-                    exc.close()
+                err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
                 if err_raw:
                     try:
                         validate_alipan_api_payload(json.loads(err_raw.decode("utf-8")), context="oauth/access_token")
@@ -3713,10 +3886,7 @@ class RealHttpCloudProviderGateway:
                     raw_115 = resp_115.read(65536)
                 doc_115 = json.loads(raw_115.decode("utf-8")) if raw_115 else None
             except urllib.error.HTTPError as exc:
-                try:
-                    err_raw = exc.read(16384)
-                finally:
-                    exc.close()
+                err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
                 if err_raw:
                     try:
                         validate_115_api_envelope(json.loads(err_raw.decode("utf-8")), context="open/refreshToken")
@@ -3724,7 +3894,7 @@ class RealHttpCloudProviderGateway:
                         raise
                     except Exception:
                         pass
-                raise self._map_http_error(exc) from exc
+                raise self._map_http_error(exc, err_body_bytes=err_raw) from exc
             except Exception as exc:
                 raise self._map_http_error(exc) from exc
 
@@ -3760,10 +3930,7 @@ class RealHttpCloudProviderGateway:
                     raw_ali = resp_ali.read(65536)
                 doc_ali = json.loads(raw_ali.decode("utf-8")) if raw_ali else None
             except urllib.error.HTTPError as exc:
-                try:
-                    err_raw = exc.read(16384)
-                finally:
-                    exc.close()
+                err_raw = _read_http_error_body_safe(exc, max_bytes=16384)
                 if err_raw:
                     try:
                         validate_alipan_api_payload(
@@ -3774,7 +3941,7 @@ class RealHttpCloudProviderGateway:
                         raise
                     except Exception:
                         pass
-                raise self._map_http_error(exc) from exc
+                raise self._map_http_error(exc, err_body_bytes=err_raw) from exc
             except Exception as exc:
                 raise self._map_http_error(exc) from exc
 

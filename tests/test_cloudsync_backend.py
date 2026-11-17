@@ -8813,6 +8813,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(flushed_hdr["partialFiles"], {})
 
                 # CDN 403 maps to network_error (NOT auth_expired) & overrun aborts before exceeding expected_size
+                from hub.services.cloudsync_service import _extract_loopback_test_origins
+
+                srv_allowed = _extract_loopback_test_origins(srv_url)
                 part_over = root / "overrun.part"
                 with self.assertRaises(CloudProviderError) as ctx_403:
                     _stream_download_with_range_and_verify(
@@ -8830,6 +8833,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         timeout_sec=2.0,
                         progress_callback=lambda _p, _o, _c: True,
                         map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                        allowed_origins=srv_allowed,
                     )
                 self.assertEqual(ctx_403.exception.reason, "network_error")
 
@@ -8849,6 +8853,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         timeout_sec=2.0,
                         progress_callback=lambda _p, _o, _c: True,
                         map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                        allowed_origins=srv_allowed,
                     )
                 self.assertEqual(ctx_over.exception.reason, "provider_error")
                 self.assertLessEqual(part_over.stat().st_size, len(dl_expected))
@@ -9646,6 +9651,217 @@ class CloudSyncBackendTest(unittest.TestCase):
                 # Ensure TempDir cleanup succeeds even if selective_remover raised IsADirectoryError earlier
                 if (root / "cs-b4-state").exists():
                     shutil.rmtree(root / "cs-b4-state", ignore_errors=True)
+
+    def test_pr30_review_ssrf_and_http_error_resilience(self) -> None:
+        import io
+        import socket
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock
+        from hub.services.cloudsync_service import (
+            CloudProviderError,
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            _HttpHttpsOnlyRedirectHandler,
+            _build_oss_v1_url_and_headers,
+            _map_storage_http_error,
+            _validate_provider_transfer_url,
+        )
+
+        # 1. _validate_provider_transfer_url & _build_oss_v1_url_and_headers block internal/SSRF URLs & DNS private results
+        for bad_ssrf in (
+            "http://127.0.0.1/secret",
+            "http://127.0.0.1:2375/containers/json",
+            "https://localhost/admin",
+            "http://[::1]/meta",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/api",
+            "http://172.16.0.5/api",
+            "http://[::ffff:127.0.0.1]/api",
+            "http://0177.0.0.1/api",
+            "http://2130706433/api",
+            "https://user:pass@93.184.216.34/file",
+        ):
+            with self.assertRaises(CloudProviderError, msg=bad_ssrf):
+                _validate_provider_transfer_url(bad_ssrf, context="ssrf_check")
+
+        with mock.patch(
+            "hub.services.cloudsync_service.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.10.0.5", 443))],
+        ):
+            with self.assertRaises(CloudProviderError):
+                _validate_provider_transfer_url("https://cdn.example.com/file.bin", context="dns_ssrf")
+
+        with self.assertRaises(CloudProviderError):
+            _build_oss_v1_url_and_headers(
+                endpoint="http://169.254.169.254",
+                bucket="bkt",
+                object_key="obj",
+                subresource="",
+                method="PUT",
+                access_key_id="ak",
+                access_key_secret="sk",
+                security_token="st",
+            )
+        with self.assertRaises(CloudProviderError):
+            _build_oss_v1_url_and_headers(
+                endpoint="https://93.184.216.34",
+                bucket="evil/bucket",
+                object_key="obj",
+                subresource="",
+                method="PUT",
+                access_key_id="ak",
+                access_key_secret="sk",
+                security_token="st",
+            )
+
+        redir = _HttpHttpsOnlyRedirectHandler()
+        with self.assertRaises(CloudProviderError):
+            redir.redirect_request(
+                urllib.request.Request("https://93.184.216.34/dl"),
+                None,
+                302,
+                "Found",
+                {},
+                "http://169.254.169.254/latest/meta-data/",
+            )
+
+        # 2. Adapter using test loopback api_base still blocks redirects to OTHER loopback ports or internal hosts
+        secret_hits: list[str] = []
+
+        class SecretTargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                secret_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        class RedirectingCloudHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/open/ufile/files"):
+                    raw = json.dumps({
+                        "state": True,
+                        "code": 0,
+                        "count": 1,
+                        "data": [{"fid": "f1", "fn": "a.bin", "fc": "1", "fs": 3, "pc": "pc1", "sha1": ""}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/cdn/redir-evil":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{secret_srv.server_address[1]}/internal-secret")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_error(404)
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or 0)
+                if clen:
+                    self.rfile.read(clen)
+                if self.path == "/open/folder/get_info":
+                    raw = json.dumps({"state": True, "code": 0, "data": {"file_id": "cid-1"}}).encode("utf-8")
+                elif self.path == "/open/ufile/downurl":
+                    raw = json.dumps({
+                        "state": True,
+                        "code": 0,
+                        "data": {"f1": {"url": f"http://127.0.0.1:{cloud_srv.server_address[1]}/cdn/redir-evil"}},
+                    }).encode("utf-8")
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        secret_srv = ThreadingHTTPServer(("127.0.0.1", 0), SecretTargetHandler)
+        cloud_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectingCloudHandler)
+        threading.Thread(target=secret_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=cloud_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dl_dir = root / "dl"
+                part_dir = root / "part"
+                dl_dir.mkdir()
+                part_dir.mkdir()
+                adapter = Open115TransferAdapter(
+                    api_base=f"http://127.0.0.1:{cloud_srv.server_address[1]}",
+                    timeout_sec=3.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                with self.assertRaises(CloudProviderError) as ctx_redir:
+                    adapter.execute_download(
+                        access_token="tok",
+                        host_nas_dir=dl_dir,
+                        cloud_path="/Docs",
+                        resume_offset_bytes=0,
+                        partial_file_factory=lambda r: part_dir / f"{r}.part",
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=lambda k: part_dir / f"{k}.json",
+                    )
+                self.assertEqual(ctx_redir.exception.reason, "provider_error")
+                self.assertEqual(secret_hits, [])
+        finally:
+            cloud_srv.shutdown()
+            cloud_srv.server_close()
+            secret_srv.shutdown()
+            secret_srv.server_close()
+
+        # 3. _map_storage_http_error / _map_http_error / refresh_access_token close open HTTPError sockets AND survive closed HTTPError
+        fp_open = io.BytesIO(b"<Error><Code>NoSuchUpload</Code></Error>")
+        err_open = urllib.error.HTTPError("https://93.184.216.34/x", 404, "Not Found", {}, fp_open)
+        mapped_open = _map_storage_http_error(err_open, allow_not_found=True)
+        self.assertEqual(mapped_open.reason, "not_found")
+        self.assertTrue(fp_open.closed)
+
+        # Already-closed HTTPError must NOT raise ValueError
+        mapped_closed = _map_storage_http_error(err_open, allow_not_found=True)
+        self.assertEqual(mapped_closed.reason, "not_found")
+        mapped_gw_closed = RealHttpCloudProviderGateway._map_http_error(err_open)
+        self.assertEqual(mapped_gw_closed.reason, "network_error")
+
+        class Refresh400Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or 0)
+                if clen:
+                    self.rfile.read(clen)
+                raw = b"invalid client_id error body"
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ref_srv = ThreadingHTTPServer(("127.0.0.1", 0), Refresh400Handler)
+        threading.Thread(target=ref_srv.serve_forever, daemon=True).start()
+        try:
+            gw_ref = RealHttpCloudProviderGateway(
+                timeout_sec=3.0,
+                api_base_overrides={"115sync": f"http://127.0.0.1:{ref_srv.server_address[1]}"},
+            )
+            with self.assertRaises(CloudProviderError) as ctx_ref:
+                gw_ref.refresh_access_token("115sync", "app-1", "ref-1")
+            self.assertEqual(ctx_ref.exception.reason, "invalid_app_id")
+        finally:
+            ref_srv.shutdown()
+            ref_srv.server_close()
 
 
 
