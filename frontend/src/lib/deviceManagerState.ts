@@ -1019,8 +1019,14 @@ export function deriveChartGeometry(
     if (hasValidAt) {
       allValidTimestamps.push(atNum);
     }
-    const raw = pt[metricKey];
-    const hasValue = raw !== null && raw !== undefined && !Number.isNaN(Number(raw));
+    const raw: unknown = pt[metricKey];
+    const numVal =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw)
+          : NaN;
+    const hasValue = Number.isFinite(numVal);
     if (!hasValue) {
       if (valid.length > 0) {
         sawMissingSinceLastValid = true;
@@ -1036,7 +1042,7 @@ export function deriveChartGeometry(
       (atNum - prev.at > maxGapMs || atNum < prev.at);
     valid.push({
       at: atNum,
-      value: Number(raw),
+      value: numVal,
       hasGapBefore: prev !== null && (sawMissingSinceLastValid || timeGapExceeded),
     });
     sawMissingSinceLastValid = false;

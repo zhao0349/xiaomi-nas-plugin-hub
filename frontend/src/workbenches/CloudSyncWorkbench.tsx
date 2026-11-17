@@ -15,6 +15,7 @@ import {
   connectCloudSyncAccount,
   createInitialCloudSyncState,
   DEFAULT_NAS_DIRECTORIES,
+  EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   formatWorkbenchMutationFeedback,
@@ -1198,8 +1199,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           }
           directories={
             folderPickerTarget === 'nas'
-              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : [])
-              : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : [])
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
+              : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
           }
           initialPath={folderPickerTarget === 'nas' ? newTaskNasPath : newTaskCloudPath}
           triggerElementId={

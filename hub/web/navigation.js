@@ -34,10 +34,19 @@
   }
   function resourceUrl(prefix, path) {
     const cleanPrefix = stripWinDrivePrefix(String(prefix || '').trim()).replace(/\/+$/, '');
-    if (cleanPrefix && (cleanPrefix.includes('\\') || /^\/\//.test(cleanPrefix) || /(?:^|\/)\.\.(?:\/|$)/.test(cleanPrefix))) {
+    if (
+      cleanPrefix &&
+      (cleanPrefix.includes('\\') ||
+        /^\/\//.test(cleanPrefix) ||
+        /^[A-Za-z][A-Za-z0-9+.-]*:/.test(cleanPrefix) ||
+        /(?:^|\/)\.\.(?:\/|$)/.test(cleanPrefix))
+    ) {
       throw new Error('Invalid Hub base prefix');
     }
     const safeRel = assertSafePathSegment(path).replace(/^\/+/, '');
+    if (!cleanPrefix) {
+      return safeRel ? `./${safeRel}` : './';
+    }
     return `${cleanPrefix}/${safeRel}`;
   }
   const api = { basePrefix, resourceUrl };

@@ -86,6 +86,8 @@ const HubStoreScreen: React.FC = () => {
   );
   const sessionTokenRef = useRef<string>(sessionToken);
   sessionTokenRef.current = sessionToken;
+  const csrfTokenRef = useRef<string>(csrfToken);
+  csrfTokenRef.current = csrfToken;
   const catalogSeqRef = useRef<number>(0);
   const catalogAbortRef = useRef<AbortController | null>(null);
   const [catalog, setCatalog] = useState<CatalogPayload>({
@@ -214,6 +216,33 @@ const HubStoreScreen: React.FC = () => {
     };
   }, [showToast]);
 
+  const clearAuthSession = useCallback(
+    (message?: string) => {
+      if (typeof document !== 'undefined') {
+        document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+        document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+          window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      sessionTokenRef.current = '';
+      csrfTokenRef.current = '';
+      setSessionToken('');
+      setCsrfToken('');
+      setModalState(createModalStackState<UninstallModalPayload>());
+      setRequiresLanLogin(true);
+      if (message !== undefined) {
+        setErrorMessage(message);
+      }
+    },
+    [hubPrefix],
+  );
+
   const fetchCatalog = useCallback(
     async (isBackgroundRefresh = false, overrideSessionToken?: string) => {
       const reqSeq = ++catalogSeqRef.current;
@@ -255,23 +284,7 @@ const HubStoreScreen: React.FC = () => {
         }
 
         if (resp.status === 401) {
-          if (typeof document !== 'undefined') {
-            document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
-            document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
-          }
-          if (typeof window !== 'undefined') {
-            try {
-              window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
-              window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
-            } catch {
-              // Ignore storage errors
-            }
-          }
-          sessionTokenRef.current = '';
-          setSessionToken('');
-          setCsrfToken('');
-          setRequiresLanLogin(true);
-          setErrorMessage(body?.error || '需要验证管理员身份以访问插件中心');
+          clearAuthSession(body?.error || '需要验证管理员身份以访问插件中心');
           return;
         }
 
@@ -301,7 +314,7 @@ const HubStoreScreen: React.FC = () => {
         }
       }
     },
-    [hubPrefix, hubUrl, showToast],
+    [clearAuthSession, hubUrl, showToast],
   );
 
   useEffect(() => {
@@ -358,6 +371,7 @@ const HubStoreScreen: React.FC = () => {
         // Ignore storage errors
       }
       sessionTokenRef.current = body.sessionToken;
+      csrfTokenRef.current = body.csrfToken;
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
@@ -372,6 +386,29 @@ const HubStoreScreen: React.FC = () => {
     }
   };
 
+  const handleLanLogout = useCallback(async () => {
+    const activeSession = sessionTokenRef.current;
+    const activeCsrf = csrfTokenRef.current;
+    try {
+      const headers: Record<string, string> = {};
+      if (activeSession) {
+        headers['X-Hub-Session'] = activeSession;
+      }
+      if (activeCsrf) {
+        headers['X-CSRF-Token'] = activeCsrf;
+      }
+      await fetch(hubUrl('api/auth/logout'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+      });
+    } catch {
+      // Clear local credentials even if network fails
+    }
+    clearAuthSession('已退出局域网管理会话');
+    showToast('已退出局域网管理会话');
+  }, [clearAuthSession, hubUrl, showToast]);
+
   const runPluginMutation = useCallback(
     async (action: 'install' | 'uninstall', pkg: CatalogPackage) => {
       if (isPreview) {
@@ -384,11 +421,13 @@ const HubStoreScreen: React.FC = () => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
         };
-        if (sessionToken) {
-          headers['X-Hub-Session'] = sessionToken;
+        const activeSession = sessionTokenRef.current || sessionToken;
+        const activeCsrf = csrfTokenRef.current || csrfToken;
+        if (activeSession) {
+          headers['X-Hub-Session'] = activeSession;
         }
-        if (csrfToken) {
-          headers['X-CSRF-Token'] = csrfToken;
+        if (activeCsrf) {
+          headers['X-CSRF-Token'] = activeCsrf;
         }
 
         const resp = await fetch(hubUrl(`api/${action}`), {
@@ -402,6 +441,13 @@ const HubStoreScreen: React.FC = () => {
           ok?: boolean;
           error?: string;
         } | null;
+
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return false;
+        }
 
         if (!resp.ok || !body?.ok) {
           throw new Error(body?.error || '操作未完成，请稍后重试');
@@ -425,7 +471,7 @@ const HubStoreScreen: React.FC = () => {
         });
       }
     },
-    [csrfToken, fetchCatalog, hubUrl, isPreview, sessionToken, showToast],
+    [clearAuthSession, csrfToken, fetchCatalog, hubUrl, isPreview, sessionToken, showToast],
   );
 
   const handleOpenPlugin = useCallback(
@@ -517,9 +563,24 @@ const HubStoreScreen: React.FC = () => {
             </span>
           </div>
 
-          {/* Zone 3: Theme Switch + Refresh Action */}
+          {/* Zone 3: Theme Switch + Refresh Action + LAN Logout */}
           <div className="hg-topbar-actions">
             <ThemeSwitch />
+            {capabilities.entryMode === 'lan-direct' &&
+              !requiresLanLogin &&
+              Boolean(sessionToken) &&
+              !isPreview && (
+                <button
+                  id="lanLogoutBtn"
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-refresh"
+                  aria-label="退出登录"
+                  onClick={() => void handleLanLogout()}
+                >
+                  <HyperGlassIcon name="logout" size={15} />
+                  <span className="hg-refresh-text">退出登录</span>
+                </button>
+              )}
             <button
               id="refreshBtn"
               type="button"

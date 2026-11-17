@@ -294,6 +294,8 @@ export const WEBDAV_SCHEDULE_OPTIONS: readonly AdaptivePickerOption<WebdavSchedu
   { value: '24h', label: '每 24 小时' },
 ] as const;
 
+export const EMPTY_NAS_DIRECTORIES: readonly string[] = [] as const;
+
 export const DEFAULT_NAS_DIRECTORIES: readonly string[] = [
   '/nas/pool0/u10001/data',
   '/nas/pool0/u10001/data/Photos',
@@ -553,6 +555,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
       rawPolicy === 'on-failure'
         ? rawPolicy
         : 'no';
+    const rawCpu = Number(raw.cpuPercent ?? raw.cpu_percent ?? 0);
     return {
       id: String(raw.id ?? `c-${idx}`),
       name,
@@ -560,7 +563,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
       state,
       statusText: String(raw.statusText ?? raw.status ?? (state === 'running' ? '运行中' : '已停止')),
       ports: String(raw.ports ?? '-'),
-      cpuPercent: Number(raw.cpuPercent ?? raw.cpu_percent ?? 0),
+      cpuPercent: Number.isFinite(rawCpu) ? rawCpu : 0,
       memoryText: String(raw.memoryText ?? raw.memory ?? '0 B'),
       restartPolicy,
       protectedSystem: Boolean(raw.protectedSystem) || isProtectedDockerContainer(name),
@@ -569,13 +572,15 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
   const images: DockerImageItem[] = Array.isArray(obj.images)
     ? obj.images.map((rawItem, idx) => {
         const raw = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+        const pulledAtMs = Number(raw.pulledAtMs ?? 0);
+        const createdAtMs = Number(raw.createdAtMs ?? 0);
         return {
           id: String(raw.id ?? `img-${idx}`),
           repository: String(raw.repository ?? '<none>'),
           tag: String(raw.tag ?? 'latest'),
           sizeText: String(raw.sizeText ?? '0 B'),
-          pulledAtMs: Number(raw.pulledAtMs ?? 0),
-          createdAtMs: Number(raw.createdAtMs ?? 0),
+          pulledAtMs: Number.isFinite(pulledAtMs) ? pulledAtMs : 0,
+          createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
           pulledAtLabel: String(raw.pulledAtLabel ?? '--'),
           createdAtLabel: String(raw.createdAtLabel ?? '--'),
           inUse: Boolean(raw.inUse),
@@ -586,9 +591,10 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
     ? obj.composeStacks
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
         .map((raw) => {
+          const updatedAt = Number(raw.updatedAt ?? 0);
           const entry: DockerComposeStackItem = {
             name: String(raw.name ?? ''),
-            updatedAt: Number(raw.updatedAt ?? 0),
+            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
           };
           if (raw.pendingUpdate === true) {
             entry.pendingUpdate = true;
@@ -602,11 +608,14 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
   )
     ? obj.unconfirmedComposeDeployments
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((raw) => ({
-          name: String(raw.name ?? ''),
-          kind: raw.kind === 'update' ? ('update' as const) : ('create' as const),
-          updatedAt: Number(raw.updatedAt ?? 0),
-        }))
+        .map((raw) => {
+          const updatedAt = Number(raw.updatedAt ?? 0);
+          return {
+            name: String(raw.name ?? ''),
+            kind: raw.kind === 'update' ? ('update' as const) : ('create' as const),
+            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+          };
+        })
         .filter((u) => Boolean(u.name))
     : [];
   return { containers, images, composeStacks, unconfirmedComposeDeployments };

@@ -6,6 +6,7 @@ import {
   buildPcBackupCompanionRequestHeaders,
   buildPcBackupDraftJob,
   DEFAULT_NAS_DIRECTORIES,
+  EMPTY_NAS_DIRECTORIES,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
@@ -520,7 +521,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           modalId="pcbackup-nas-folder-modal"
           title="选择小米 NAS 备份目标目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : []}
+          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES}
           initialPath={nasTargetPath}
           triggerElementId="pcbackup-choose-nas-btn"
           executionMode={executionMode}

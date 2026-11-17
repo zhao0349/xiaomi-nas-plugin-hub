@@ -5,6 +5,7 @@ import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
+  EMPTY_NAS_DIRECTORIES,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
@@ -659,7 +660,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           modalId="download-save-folder-modal"
           title="选择下载任务保存目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : []}
+          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES}
           initialPath={savePath}
           triggerElementId="download-choose-folder-btn"
           executionMode={executionMode}

@@ -9,6 +9,7 @@ import {
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
   DEFAULT_NAS_DIRECTORIES,
+  EMPTY_NAS_DIRECTORIES,
   formatWorkbenchMutationFeedback,
   SEED_WEBDAV_CONNECTIONS,
   setWebdavConnection,
@@ -591,8 +592,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           }
           directories={
             folderPickerTarget === 'nas'
-              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : [])
-              : (activeConnection?.directories ?? [])
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
+              : (activeConnection?.directories ?? EMPTY_NAS_DIRECTORIES)
           }
           initialPath={
             folderPickerTarget === 'nas'

@@ -1410,4 +1410,104 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.deepEqual(transitions, ['submitting', 'reconciling', 'idle']);
     ctrl.stop();
   });
+
+  it('guards non-finite telemetry/chart values, distinguishes loading from empty drives/docker, and surfaces channel errors', async () => {
+    const geom = deriveChartGeometry(
+      [
+        { at: 1000, cpuPercent: 15 } as unknown as HistoryPoint,
+        { at: 2000, cpuPercent: '' } as unknown as HistoryPoint,
+        { at: 3000, cpuPercent: Number.POSITIVE_INFINITY } as unknown as HistoryPoint,
+        { at: 4000, cpuPercent: Number.NaN } as unknown as HistoryPoint,
+        { at: 5000, cpuPercent: 45 } as unknown as HistoryPoint,
+      ],
+      'cpuPercent',
+      600,
+      180,
+      180000,
+    );
+    assert.equal(geom.plottedPoints.length, 2);
+    assert.ok(geom.plottedPoints.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)));
+    assert.doesNotMatch(geom.linePath, /NaN|Infinity/);
+
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: {
+            ok: true,
+            cpu: { percent: Number.NaN, cores: 4 },
+            memory: { available: true, percent: Number.POSITIVE_INFINITY, usedBytes: 1024, totalBytes: 2048 },
+            storage: { percent: Number.NaN, usedBytes: 1024, freeBytes: 3072, totalBytes: 4096 },
+            sensors: {
+              temperatures: [{ id: 't-nan', label: 'Core 0', celsius: Number.NaN, source: 'hwmon' }],
+              fans: [],
+              summary: { maxCelsius: Number.NaN, avgCelsius: Number.POSITIVE_INFINITY },
+            },
+          },
+          initialDetails: null,
+        },
+      }),
+    );
+    assert.match(loadingHtml, /正在读取物理磁盘 SMART 状态…/);
+    assert.match(loadingHtml, /正在读取 Docker 容器状态…/);
+    assert.doesNotMatch(loadingHtml, /NaN|Infinity/);
+    assert.match(loadingHtml, /不可用/);
+
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: { ok: true },
+          initialDetails: {
+            ok: true,
+            drives: { available: true, cachedAtMs: 1000, ttlSec: 60, items: [] },
+            docker: {
+              available: true,
+              cachedAtMs: 1000,
+              statsTtlSec: 10,
+              serviceActive: true,
+              version: '27.0.0',
+              error: null,
+              containers: [],
+            },
+          },
+        },
+      }),
+    );
+    assert.match(emptyHtml, /暂无匹配的物理磁盘/);
+    assert.match(emptyHtml, /当前没有创建的 Docker 容器/);
+
+    const channelErrors: Array<string | null> = [];
+    let shouldFail = true;
+    const errCtrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-err',
+      csrfToken: 'csrf-err',
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      fetchImpl: (async () => {
+        if (shouldFail) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({ ok: false, error: '后端采样暂不可用' }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true }),
+        } as Response;
+      }) as typeof fetch,
+      onLiveUpdate: () => {},
+      onDetailsUpdate: () => {},
+      onToast: () => {},
+      onChannelError: (msg) => channelErrors.push(msg),
+    });
+
+    assert.equal(await errCtrl.fetchLive({ force: true }), false);
+    assert.equal(channelErrors[channelErrors.length - 1], '后端采样暂不可用');
+    shouldFail = false;
+    assert.equal(await errCtrl.fetchLive({ force: true }), true);
+    assert.equal(channelErrors[channelErrors.length - 1], null);
+    errCtrl.stop();
+  });
 });

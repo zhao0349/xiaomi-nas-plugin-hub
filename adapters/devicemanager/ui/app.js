@@ -95,7 +95,8 @@
     var injected = stripWinDrivePrefix(metaContent('plugin-base-path')).replace(/\/+$/, "");
     if (injected.indexOf('/plugin/') === 0) return injected + '/api/' + subPath.replace(/^\/+/, '');
     var pathname = stripWinDrivePrefix(window.location.pathname || "/");
-    var match = pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
+    var appSubMatch = pathname.match(/^(\/plugin\/[^\/]+\/pluginhub\/apps\/[^\/]+)/);
+    var match = appSubMatch || pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
     var prefix = match
       ? match[1]
       : pathname.replace(/\/index\.html$/, "").replace(/\/$/, "");
@@ -137,13 +138,23 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function finiteNumberOrNull(val) {
+    if (typeof val === "number") return isFinite(val) ? val : null;
+    if (typeof val === "string" && val.trim() !== "") {
+      var parsed = Number(val);
+      return isFinite(parsed) ? parsed : null;
+    }
+    return null;
   }
 
   function fmtBytes(bytes) {
-    if (bytes == null || isNaN(bytes) || bytes < 0) return "未知";
+    var n = finiteNumberOrNull(bytes);
+    if (n == null || n < 0) return "未知";
     var units = ["B", "KB", "MB", "GB", "TB"];
-    var n = Number(bytes);
     var i = 0;
     while (n >= 1024 && i < units.length - 1) {
       n /= 1024;
@@ -153,13 +164,15 @@
   }
 
   function fmtRate(bps) {
-    if (bps == null || isNaN(bps) || bps < 0) return "未知";
-    return fmtBytes(bps) + "/s";
+    var n = finiteNumberOrNull(bps);
+    if (n == null || n < 0) return "未知";
+    return fmtBytes(n) + "/s";
   }
 
   function fmtUptime(sec) {
-    if (sec == null || isNaN(sec) || sec < 0) return "未知";
-    var s = Math.floor(Number(sec));
+    var n = finiteNumberOrNull(sec);
+    if (n == null || n < 0) return "未知";
+    var s = Math.floor(n);
     var d = Math.floor(s / 86400);
     var h = Math.floor((s % 86400) / 3600);
     var m = Math.floor((s % 3600) / 60);
@@ -169,8 +182,9 @@
   }
 
   function fmtDuration(sec) {
-    if (sec == null || isNaN(sec) || sec < 0) return "—";
-    var s = Math.max(0, Math.floor(Number(sec)));
+    var n = finiteNumberOrNull(sec);
+    if (n == null || n < 0) return "—";
+    var s = Math.max(0, Math.floor(n));
     var m = Math.floor(s / 60);
     var rem = s % 60;
     return m + " 分 " + rem + " 秒";
@@ -179,11 +193,12 @@
   function setBar(id, pct) {
     var el = $(id);
     if (!el) return;
-    if (pct == null || isNaN(pct)) {
+    var n = finiteNumberOrNull(pct);
+    if (n == null) {
       el.style.width = "0%";
       return;
     }
-    el.style.width = Math.min(100, Math.max(0, Number(pct))) + "%";
+    el.style.width = Math.min(100, Math.max(0, n)) + "%";
   }
 
   function showError(msg) {
@@ -275,7 +290,8 @@
     } else {
       tempBox.innerHTML = temps
         .map(function (t) {
-          var hot = Number(t.celsius) >= 70;
+          var cNum = finiteNumberOrNull(t.celsius);
+          var hot = cNum != null && cNum >= 70;
           return (
             '<div class="dm-chip' +
             (hot ? " hot" : "") +
@@ -288,7 +304,7 @@
             esc(t.chip) +
             ")</div>" +
             '<div class="dm-chip-val">' +
-            Number(t.celsius).toFixed(1) +
+            (cNum != null ? cNum.toFixed(1) : "—") +
             " °C</div>" +
             "</div>"
           );
@@ -410,7 +426,8 @@
         allTimestamps.push(atNum);
       }
       var rawVal = pt[currentHistoryMetric];
-      var hasValue = rawVal != null && !isNaN(Number(rawVal));
+      var numVal = finiteNumberOrNull(rawVal);
+      var hasValue = numVal != null;
       if (!hasValue) {
         if (valid.length > 0) {
           sawMissingSinceLastValid = true;
@@ -426,7 +443,7 @@
         (atNum - prev.at > HISTORY_MAX_GAP_MS || atNum < prev.at);
       valid.push({
         at: atNum,
-        value: Number(rawVal),
+        value: numVal,
         hasGapBefore: prev !== null && (sawMissingSinceLastValid || timeGapExceeded),
       });
       sawMissingSinceLastValid = false;

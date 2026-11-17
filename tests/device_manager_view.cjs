@@ -724,6 +724,10 @@ async function verifyContainedOpening() {
   assert.equal(nav.basePrefix('/C:/plugin/10001/pluginhub/index.html', '/C:/plugin/10001/pluginhub/'), '/plugin/10001/pluginhub');
   assert.equal(nav.basePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
   assert.equal(nav.resourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'), '/plugin/10001/pluginhub/api/catalog');
+  assert.equal(nav.resourceUrl('', 'api/catalog'), './api/catalog');
+  assert.equal(nav.resourceUrl('', ''), './');
+  assert.throws(() => nav.resourceUrl('javascript:alert(1)', 'api/catalog'), /Invalid Hub base prefix/);
+  assert.throws(() => nav.resourceUrl('https://evil.example/x', 'api/catalog'), /Invalid Hub base prefix/);
   assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', '../secret'), /Invalid Hub resource path/);
   assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'catalog/%2e%2e/secret'), /Invalid Hub resource path/);
   assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'https://evil.example/x'), /Invalid Hub resource path/);
@@ -874,6 +878,28 @@ async function verifyContainedOpening() {
   const stopWin = winPrefixCtx.DeviceManagerUI.mount(winPrefixRoot, {});
   assert.equal(winPrefixRequests[0].url, '/api/live');
   stopWin();
+
+  // Verify sub-app pathname (/plugin/<uid>/pluginhub/apps/devicemanager/index.html) without meta basePath resolves sub-app API,
+  // and fallback adapters/devicemanager/ui/app.js guards non-finite metrics and escapes single quotes.
+  const subAppRequests = [];
+  const subAppCtx = vm.createContext({
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/pluginhub/apps/devicemanager/index.html' }),
+      setInterval() { return ++nextTimer; },
+      clearInterval() {},
+    },
+    fetch(url, options) { subAppRequests.push({ url, options }); return new Promise(() => {}); },
+  });
+  vm.runInContext(dmAppSource, subAppCtx);
+  const subAppRoot = makeRoot();
+  subAppRoot.querySelector = sel =>
+    String(sel).indexOf('meta[') === 0 ? null : makeRoot().querySelector(sel);
+  const stopSubApp = subAppCtx.DeviceManagerUI.mount(subAppRoot, {});
+  assert.equal(subAppRequests[0].url, '/plugin/10001/pluginhub/apps/devicemanager/api/live');
+  assert.ok(dmAppSource.includes("replace(/'/g, \"&#39;\")"));
+  assert.ok(dmAppSource.includes('finiteNumberOrNull'));
+  stopSubApp();
 
   // Verify hub/web/app.js reads updated meta tokens dynamically (not frozen at boot) and isolates Hub token from standalone plugins
   let currentMetaTokens = { 'plugin-base-path': '/plugin/10001/pluginhub', 'session-token': '', 'csrf-token': '' };

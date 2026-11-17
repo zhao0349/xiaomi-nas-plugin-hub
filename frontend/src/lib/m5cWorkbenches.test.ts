@@ -1230,3 +1230,64 @@ test('round2 batch3: frontend ShadowRoot canvas/font, Docker overview route/sess
   assert.ok(csSrc.includes('刷新${providerMeta.providerName}扫码授权码'));
 });
 
+test('round1 self-audit: Docker live compose/logs isolation, non-finite overview clamp, empty NAS dirs, and Hub App 401/logout controls', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const appSrc = fs.readFileSync(path.resolve(currentDir, '../App.tsx'), 'utf8');
+  const dkSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/DockerWorkbench.tsx'), 'utf8');
+  const m5cSrc = fs.readFileSync(path.resolve(currentDir, './m5cWorkbenches.ts'), 'utf8');
+
+  // 1. Live DockerWorkbench starts with empty Compose YAML and disabled deploy button
+  const dkLiveHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: {
+        containers: [],
+        images: [],
+        composeStacks: [],
+        unconfirmedComposeDeployments: [],
+      },
+    }),
+  );
+  assert.ok(!dkLiveHtml.includes('media-stack'));
+  assert.ok(!dkLiveHtml.includes('jellyfin-hw'));
+  assert.ok(dkSrc.includes('/api/containers/logs'));
+  assert.ok(!dkSrc.includes('[2026-11-09 08:15:02]') || dkSrc.includes("executionMode === 'demo'"));
+
+  // 2. normalizeDockerOverviewPayload clamps non-finite numeric fields to 0
+  const clamped = normalizeDockerOverviewPayload({
+    containers: [
+      {
+        id: 'c1',
+        name: 'web1',
+        image: 'nginx:1.25',
+        state: 'running',
+        cpuPercent: Number.NaN,
+      },
+    ],
+    images: [
+      {
+        id: 'sha256:1',
+        repository: 'nginx',
+        tag: '1.25',
+        pulledAtMs: Number.POSITIVE_INFINITY,
+        createdAtMs: Number.NaN,
+      },
+    ],
+    composeStacks: [{ name: 'st1', updatedAt: Number.NaN }],
+    unconfirmedComposeDeployments: [{ name: 'st2', kind: 'create', updatedAt: Number.POSITIVE_INFINITY }],
+  });
+  assert.ok(clamped !== null);
+  assert.equal(clamped.containers[0].cpuPercent, 0);
+  assert.equal(clamped.images[0].pulledAtMs, 0);
+  assert.equal(clamped.images[0].createdAtMs, 0);
+  assert.equal(clamped.composeStacks[0].updatedAt, 0);
+  assert.equal(clamped.unconfirmedComposeDeployments[0].updatedAt, 0);
+
+  // 3. EMPTY_NAS_DIRECTORIES constant & Hub App.tsx 401 session reset + LAN logout button
+  assert.ok(m5cSrc.includes('export const EMPTY_NAS_DIRECTORIES'));
+  assert.ok(appSrc.includes('const clearAuthSession'));
+  assert.ok(appSrc.includes('resp.status === 401'));
+  assert.ok(appSrc.includes('id="lanLogoutBtn"'));
+  assert.ok(appSrc.includes("hubUrl('api/auth/logout')"));
+});
+

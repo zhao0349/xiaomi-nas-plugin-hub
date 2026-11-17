@@ -173,6 +173,7 @@ export interface DeviceManagerRuntimeEnv {
   onPageHiddenChange?: (hidden: boolean) => void;
   onMutatingChange?: (mutating: boolean) => void;
   onPolicySyncStateChange?: (state: UpsPolicySyncState) => void;
+  onChannelError?: (message: string | null) => void;
 }
 
 export interface DeviceManagerRuntimeController {
@@ -472,6 +473,7 @@ export function createDeviceManagerRuntimeController(
         return false;
       }
       onSuccess(result.body);
+      env.onChannelError?.(null);
       if (
         channel === 'live' &&
         (policySyncState === 'unconfirmed' || policySyncState === 'reconciling')
@@ -486,6 +488,7 @@ export function createDeviceManagerRuntimeController(
         shouldReportChannelError(seqTracker, channel, reqSeq)
       ) {
         const msg = err instanceof Error ? err.message : defaultErrorPrefix;
+        env.onChannelError?.(msg);
         env.onToast(msg);
       }
       return false;
@@ -758,6 +761,7 @@ export const DeviceManagerWorkbench: React.FC<{
     () => context?.initialPolicySyncState ?? 'idle',
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [channelError, setChannelError] = useState<string | null>(null);
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
@@ -815,6 +819,7 @@ export const DeviceManagerWorkbench: React.FC<{
       onPageHiddenChange: setPageHidden,
       onMutatingChange: setUpsMutating,
       onPolicySyncStateChange: setUpsPolicySyncState,
+      onChannelError: setChannelError,
     });
     controllerRef.current = ctrl;
     ctrl.start();
@@ -874,9 +879,18 @@ export const DeviceManagerWorkbench: React.FC<{
     [details?.docker?.cachedAtMs, details?.docker?.statsTtlSec],
   );
 
-  const cpuPercent = live?.cpu?.percent ?? null;
-  const memPercent = live?.memory?.percent ?? null;
-  const storagePercent = live?.storage?.percent ?? null;
+  const cpuPercent =
+    typeof live?.cpu?.percent === 'number' && Number.isFinite(live.cpu.percent)
+      ? live.cpu.percent
+      : null;
+  const memPercent =
+    typeof live?.memory?.percent === 'number' && Number.isFinite(live.memory.percent)
+      ? live.memory.percent
+      : null;
+  const storagePercent =
+    typeof live?.storage?.percent === 'number' && Number.isFinite(live.storage.percent)
+      ? live.storage.percent
+      : null;
 
   const cpuSubText = useMemo(() => {
     if (!live?.cpu) {
@@ -938,16 +952,18 @@ export const DeviceManagerWorkbench: React.FC<{
   }, [live?.diskIo?.devices]);
 
   const thermalSummary = live?.sensors?.summary;
-  const tempItems = live?.sensors?.temperatures ?? [];
+  const tempItems = (live?.sensors?.temperatures ?? []).filter(
+    (item) => typeof item.celsius === 'number' && Number.isFinite(item.celsius),
+  );
   const maxTempValue =
-    thermalSummary?.maxCelsius !== null && thermalSummary?.maxCelsius !== undefined
+    typeof thermalSummary?.maxCelsius === 'number' && Number.isFinite(thermalSummary.maxCelsius)
       ? thermalSummary.maxCelsius
       : tempItems.length > 0
         ? Math.max(...tempItems.map((item) => item.celsius))
         : null;
   const maxTempText = maxTempValue !== null ? `${maxTempValue.toFixed(1)}°C` : '--°C';
   const avgTempValue =
-    thermalSummary?.avgCelsius !== null && thermalSummary?.avgCelsius !== undefined
+    typeof thermalSummary?.avgCelsius === 'number' && Number.isFinite(thermalSummary.avgCelsius)
       ? thermalSummary.avgCelsius
       : tempItems.length > 0
         ? tempItems.reduce((sum, item) => sum + item.celsius, 0) / tempItems.length
@@ -1130,6 +1146,11 @@ export const DeviceManagerWorkbench: React.FC<{
       </header>
 
       <main className="hg-main hg-dm-main">
+        {channelError && (
+          <div id="channelErrorBanner" className="hg-modal-danger-box" role="alert">
+            <span>{channelError}</span>
+          </div>
+        )}
         {/* Dynamic Top-Promotion: Render UPS Panel ABOVE overview grid when on battery or UNHEALTH */}
         {upsModel.promotedToTop && renderUpsSection('top-promoted')}
 
@@ -1303,9 +1324,11 @@ export const DeviceManagerWorkbench: React.FC<{
           <div id="drivesList" className="hg-dm-drives-grid">
             {driveModels.length === 0 ? (
               <div className="hg-dm-empty-box">
-                {details?.drives?.available === false
-                  ? '未检测到物理磁盘或当前环境不支持 lsblk / smartctl'
-                  : '正在读取物理磁盘 SMART 状态…'}
+                {details === null || details.drives === undefined
+                  ? '正在读取物理磁盘 SMART 状态…'
+                  : details.drives.available === false
+                    ? '未检测到物理磁盘或当前环境不支持 lsblk / smartctl'
+                    : '暂无匹配的物理磁盘'}
               </div>
             ) : (
               driveModels.map((drv) => (
@@ -1401,8 +1424,10 @@ export const DeviceManagerWorkbench: React.FC<{
                   <div className="hg-dm-empty-box">未检测到温度传感器通道</div>
                 ) : (
                   (live?.sensors?.temperatures ?? []).map((t, idx) => {
-                    const warn = t.celsius >= 70 && t.celsius < 85;
-                    const danger = t.celsius >= 85;
+                    const hasCelsius =
+                      typeof t.celsius === 'number' && Number.isFinite(t.celsius);
+                    const warn = hasCelsius && t.celsius >= 70 && t.celsius < 85;
+                    const danger = hasCelsius && t.celsius >= 85;
                     const toneClass = danger
                       ? 'hg-tone-danger'
                       : warn
@@ -1415,7 +1440,7 @@ export const DeviceManagerWorkbench: React.FC<{
                       >
                         <span className="hg-dm-sensor-label">{t.label || t.id || `温度探头 ${idx + 1}`}</span>
                         <strong className={`hg-dm-sensor-val tabular-nums ${toneClass}`}>
-                          {t.celsius.toFixed(1)}°C
+                          {hasCelsius ? `${t.celsius.toFixed(1)}°C` : '—'}
                         </strong>
                       </div>
                     );
@@ -1490,9 +1515,11 @@ export const DeviceManagerWorkbench: React.FC<{
           <div id="dockerList" className="hg-dm-docker-list">
             {containerModels.length === 0 ? (
               <div className="hg-dm-empty-box">
-                {details?.docker?.available === false
-                  ? '当前未读取到容器列表'
-                  : '当前没有创建的 Docker 容器'}
+                {details === null || details.docker === undefined
+                  ? '正在读取 Docker 容器状态…'
+                  : details.docker.available === false
+                    ? '当前未读取到容器列表'
+                    : '当前没有创建的 Docker 容器'}
               </div>
             ) : (
               containerModels.map((cnt) => (
