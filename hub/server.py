@@ -38,6 +38,7 @@ from .security import (
     prepare_unix_socket_path as _prepare_unix_socket_path,
     read_regular_file_bytes,
     read_stream_with_deadline,
+    reject_overloaded_http_request,
     resolve_socket_gid,
     sigterm_shutdown_context,
 )
@@ -83,6 +84,8 @@ class HubWebServer(ThreadingHTTPServer):
     daemon_threads = True
     # Avoid Linux listen(5) accept-queue overflows under concurrent HTTP/Unix-socket bursts.
     request_queue_size = 64
+    DEFAULT_MAX_CONCURRENT_REQUESTS = 16
+    DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
     def __init__(
         self,
@@ -100,6 +103,9 @@ class HubWebServer(ThreadingHTTPServer):
         health_only: bool = False,
         session_signing_key: bytes | None = None,
         state_dir: Path | None = None,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        slot_acquire_timeout_sec: float = 2.0,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -112,6 +118,10 @@ class HubWebServer(ThreadingHTTPServer):
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
+        self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
+        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         effective_state_dir = state_dir
@@ -218,6 +228,27 @@ class HubWebServer(ThreadingHTTPServer):
         if not isinstance(addr, tuple) or len(addr) < 2:
             addr = ("unix", 0)
         return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
+            reject_overloaded_http_request(self, request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            try:
+                request.settimeout(self.request_timeout_sec)
+            except OSError:
+                pass
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_close(self) -> None:
         super().server_close()

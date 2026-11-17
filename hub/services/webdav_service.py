@@ -259,6 +259,31 @@ def normalize_remote_dav_path(raw_path: str) -> str:
     return "/" + "/".join(parts) if parts else "/"
 
 
+MAX_RCLONE_STDOUT_BYTES = 512 * 1024
+MAX_RCLONE_STDERR_BYTES = 128 * 1024
+
+
+def _read_stream_head_bounded(stream: Any, max_bytes: int) -> bytes:
+    """Read subprocess pipe while keeping at most the first `max_bytes` in RAM and draining excess."""
+    if stream is None:
+        return b""
+    buf = bytearray()
+    try:
+        while True:
+            chunk = stream.read(16384)
+            if not chunk:
+                break
+            rem = max_bytes - len(buf)
+            if rem > 0:
+                buf.extend(chunk[:rem])
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return bytes(buf)
+
+
 def _default_rclone_runner(
     rclone_bin: str,
     args: list[str],
@@ -317,6 +342,12 @@ def _default_rclone_runner(
         extra_flags: list[str] = []
         if "--use-json-log" not in copy_args:
             extra_flags.append("--use-json-log")
+        if not any(a == "--transfers" or a.startswith("--transfers=") for a in copy_args):
+            extra_flags.append("--transfers=2")
+        if not any(a == "--checkers" or a.startswith("--checkers=") for a in copy_args):
+            extra_flags.append("--checkers=4")
+        if not any(a == "--buffer-size" or a.startswith("--buffer-size=") for a in copy_args):
+            extra_flags.append("--buffer-size=4M")
         if not any(a.startswith("--stats=") for a in copy_args):
             stats_interval = min(5.0, max(0.05, stall_sec / 3.0))
             extra_flags.extend(["--stats-log-level=NOTICE", f"--stats={stats_interval:.2f}s"])
@@ -491,24 +522,48 @@ def _default_rclone_runner(
         return int(proc.returncode or 0), out_str, err_str
 
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             [rclone_bin, "--config", os.devnull, *args],
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
     except (FileNotFoundError, OSError) as exc:
         return 127, "", str(exc)
-    except subprocess.TimeoutExpired as exc:
-        out_t = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_t = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+
+    out_holder: list[bytes] = [b""]
+    err_holder: list[bytes] = [b""]
+    t_out = threading.Thread(
+        target=lambda: out_holder.__setitem__(0, _read_stream_head_bounded(proc.stdout, MAX_RCLONE_STDOUT_BYTES)),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=lambda: err_holder.__setitem__(0, _read_stream_head_bounded(proc.stderr, MAX_RCLONE_STDERR_BYTES)),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        out_t = out_holder[0].decode("utf-8", errors="replace")
+        err_t = err_holder[0].decode("utf-8", errors="replace")
         return 124, out_t, (err_t + "\nrclone command timed out").lstrip("\n")
-    return res.returncode, res.stdout, res.stderr
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    return (
+        rc,
+        out_holder[0].decode("utf-8", errors="replace"),
+        err_holder[0].decode("utf-8", errors="replace"),
+    )
 
 
 class WebdavBackend:
@@ -531,6 +586,8 @@ class WebdavBackend:
         mount_checker: Callable[[Path], bool] = os.path.ismount,
         max_state_bytes: int = MAX_WEBDAV_STATE_JSON_BYTES,
         max_secrets_bytes: int = MAX_WEBDAV_SECRETS_JSON_BYTES,
+        free_space_reader: Callable[[Path], tuple[int, int] | None] | None = None,
+        min_free_reserve_bytes: int | None = None,
     ) -> None:
         if max_state_bytes <= 0 or max_secrets_bytes <= 0:
             raise ValueError("max_state_bytes and max_secrets_bytes must be positive integers")
@@ -545,6 +602,8 @@ class WebdavBackend:
             require_ready=require_pool_ready,
             require_mount=require_pool_mount,
             mount_checker=mount_checker,
+            free_space_reader=free_space_reader,
+            min_free_reserve_bytes=min_free_reserve_bytes,
         )
         self.rclone_bin = rclone_bin
         self.rclone_runner = rclone_runner
@@ -1092,8 +1151,15 @@ class WebdavBackend:
                 raise
             return {"ok": True, "deletedConnectionId": connection_id}
 
-    def list_remote_directories(self, *, connection_id: str, parent_path: str = "/") -> list[str]:
+    def list_remote_directories(
+        self,
+        *,
+        connection_id: str,
+        parent_path: str = "/",
+        max_entries: int = 500,
+    ) -> list[str]:
         norm_parent = normalize_remote_dav_path(parent_path)
+        bounded_limit = max(1, min(2000, int(max_entries)))
         with self._lock:
             conn = next((c for c in self._state["connections"] if c["id"] == connection_id), None)
             if conn is None:
@@ -1133,7 +1199,7 @@ class WebdavBackend:
                 "远端 WebDAV 返回的目录数据格式无效",
                 int(HTTPStatus.BAD_GATEWAY),
             )
-        dirs: list[str] = []
+        dirs: set[str] = set()
         base = "" if norm_parent == "/" else norm_parent
         for item in entries:
             if not isinstance(item, dict):
@@ -1154,8 +1220,10 @@ class WebdavBackend:
                 or d_name in (".", "..")
             ):
                 continue
-            dirs.append(f"{base}/{d_name}")
-        return sorted(set(dirs))
+            dirs.add(f"{base}/{d_name}")
+            if len(dirs) >= bounded_limit:
+                break
+        return sorted(dirs)
 
     def create_nas_subdirectory(self, *, parent_path: str, name: str) -> tuple[str, list[str]]:
         with self._lock:
@@ -1418,6 +1486,7 @@ class WebdavBackend:
                         _, host_nas_dir = self.sandbox.require_existing_host_dir(task["nasPath"])
                     else:
                         _, host_nas_dir = self.sandbox.ensure_host_dir(task["nasPath"])
+                        self.sandbox.assert_pool_space_available(0)
                 except SecurityBoundaryError as exc:
                     if scheduled:
                         interval = SCHEDULE_INTERVAL_SEC.get(str(task.get("schedule") or ""))

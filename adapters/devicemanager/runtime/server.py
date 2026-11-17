@@ -1015,9 +1015,12 @@ class DeviceMonitorBackend:
 
         self._docker_lock = threading.Lock()
         self._docker_probe_lock = threading.Lock()
+        self._docker_collect_lock = threading.Lock()
         self._docker_stats_cache: dict[str, dict[str, str]] = {}
         self._docker_stats_clock: float | None = None
         self._docker_stats_wall_ms: int | None = None
+        self._docker_payload_cache: dict[str, Any] | None = None
+        self._docker_payload_clock: float | None = None
 
         self._history_lock = threading.Lock()
         self._history: list[dict[str, Any]] = self._load_history()
@@ -1478,91 +1481,117 @@ class DeviceMonitorBackend:
                 self._docker_stats_wall_ms = wall_ms
             return stats_map, wall_ms
 
-    def collect_docker(self) -> dict[str, Any]:
-        rc, out, _err = self.cmd_runner(
-            [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
-            5.0,
-        )
-        if rc != 0:
-            return {
-                "available": False,
-                "cachedAtMs": None,
-                "statsTtlSec": self.docker_stats_ttl_sec,
-                "serviceActive": False,
-                "version": None,
-                "error": "docker unavailable",
-                "counts": {"total": 0, "running": 0, "exited": 0, "other": 0},
-                "containers": [],
-            }
+    def collect_docker(self, force: bool = False) -> dict[str, Any]:
+        if not force:
+            now_bt = self.clock()
+            with self._docker_lock:
+                if (
+                    self._docker_payload_cache is not None
+                    and self._docker_payload_clock is not None
+                    and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
+                ):
+                    return copy_snapshot(self._docker_payload_cache)
 
-        raw_containers: list[dict[str, Any]] = []
-        container_aliases: list[list[str]] = []
-        counts = {"total": 0, "running": 0, "exited": 0, "other": 0}
-        for line in out.splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            cnames = [
-                part.strip().lstrip("/")
-                for part in str(row.get("Names") or "").split(",")
-                if part.strip().lstrip("/")
-            ]
-            name = cnames[0] if cnames else ""
-            state = str(row.get("State") or "").strip().lower()
-            counts["total"] += 1
-            if state == "running":
-                counts["running"] += 1
-            elif state == "exited":
-                counts["exited"] += 1
-            else:
-                counts["other"] += 1
-            container_aliases.append(cnames)
-            raw_containers.append(
-                {
-                    "id": str(row.get("ID") or ""),
-                    "name": name,
-                    "image": str(row.get("Image") or ""),
-                    "state": state,
-                    "status": str(row.get("Status") or ""),
-                    "ports": str(row.get("Ports") or ""),
-                    "runningFor": str(row.get("RunningFor") or ""),
-                    "system": any(n.lower() == "miot_central" for n in cnames),
-                    "stats": None,
-                }
+        with self._docker_collect_lock:
+            if not force:
+                now_bt = self.clock()
+                with self._docker_lock:
+                    if (
+                        self._docker_payload_cache is not None
+                        and self._docker_payload_clock is not None
+                        and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
+                    ):
+                        return copy_snapshot(self._docker_payload_cache)
+
+            rc, out, _err = self.cmd_runner(
+                [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
+                5.0,
             )
+            if rc != 0:
+                return {
+                    "available": False,
+                    "cachedAtMs": None,
+                    "statsTtlSec": self.docker_stats_ttl_sec,
+                    "serviceActive": False,
+                    "version": None,
+                    "error": "docker unavailable",
+                    "counts": {"total": 0, "running": 0, "exited": 0, "other": 0},
+                    "containers": [],
+                }
 
-        stats_map: dict[str, dict[str, str]] = {}
-        cached_ms: int | None = int(self.wall_clock() * 1000)
-        if counts["running"] > 0:
-            stats_map, cached_ms = self._get_docker_stats()
-            for container, cnames in zip(raw_containers, container_aliases):
-                if container["state"] == "running":
-                    container["stats"] = next(
-                        (stats_map[n] for n in cnames if n in stats_map),
-                        None,
-                    )
+            raw_containers: list[dict[str, Any]] = []
+            container_aliases: list[list[str]] = []
+            counts = {"total": 0, "running": 0, "exited": 0, "other": 0}
+            for line in out.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                cnames = [
+                    part.strip().lstrip("/")
+                    for part in str(row.get("Names") or "").split(",")
+                    if part.strip().lstrip("/")
+                ]
+                name = cnames[0] if cnames else ""
+                state = str(row.get("State") or "").strip().lower()
+                counts["total"] += 1
+                if state == "running":
+                    counts["running"] += 1
+                elif state == "exited":
+                    counts["exited"] += 1
+                else:
+                    counts["other"] += 1
+                container_aliases.append(cnames)
+                raw_containers.append(
+                    {
+                        "id": str(row.get("ID") or ""),
+                        "name": name,
+                        "image": str(row.get("Image") or ""),
+                        "state": state,
+                        "status": str(row.get("Status") or ""),
+                        "ports": str(row.get("Ports") or ""),
+                        "runningFor": str(row.get("RunningFor") or ""),
+                        "system": any(n.lower() == "miot_central" for n in cnames),
+                        "stats": None,
+                    }
+                )
 
-        ver_rc, ver_out, _ = self.cmd_runner(
-            [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
-            3.0,
-        )
-        version = ver_out.strip() if ver_rc == 0 and ver_out.strip() else None
+            stats_map: dict[str, dict[str, str]] = {}
+            cached_ms: int | None = int(self.wall_clock() * 1000)
+            if counts["running"] > 0:
+                stats_map, cached_ms = self._get_docker_stats()
+                for container, cnames in zip(raw_containers, container_aliases):
+                    if container["state"] == "running":
+                        container["stats"] = next(
+                            (stats_map[n] for n in cnames if n in stats_map),
+                            None,
+                        )
 
-        return {
-            "available": True,
-            "cachedAtMs": cached_ms,
-            "statsTtlSec": self.docker_stats_ttl_sec,
-            "serviceActive": True,
-            "version": version,
-            "error": None,
-            "counts": counts,
-            "containers": raw_containers,
-        }
+            ver_rc, ver_out, _ = self.cmd_runner(
+                [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
+                3.0,
+            )
+            version = ver_out.strip() if ver_rc == 0 and ver_out.strip() else None
+
+            payload = {
+                "available": True,
+                "cachedAtMs": cached_ms,
+                "statsTtlSec": self.docker_stats_ttl_sec,
+                "serviceActive": True,
+                "version": version,
+                "error": None,
+                "counts": counts,
+                "containers": raw_containers,
+            }
+            finish_bt = self.clock()
+            with self._docker_lock:
+                self._docker_payload_cache = payload
+                self._docker_payload_clock = finish_bt
+            return copy_snapshot(payload)
 
     def get_details(self) -> dict[str, Any]:
         return {
@@ -1856,8 +1885,34 @@ def _read_stream_with_deadline(
     return b"".join(chunks)
 
 
+def _reject_overloaded_http_request(server: socketserver.BaseServer, request: Any) -> None:
+    """Reject excess concurrent HTTP connections with 503 without spawning a new thread (0-swap RAM guard)."""
+    body = (
+        b'{"ok":false,"errorCode":"SERVER_BUSY",'
+        b'"error":"\xe5\xb9\xb6\xe5\x8f\x91\xe8\xaf\xb7\xe6\xb1\x82\xe6\x95\xb0\xe5\xb7\xb2\xe8\xbe\xbe\xe7\xa1\xac\xe4\xbb\xb6\xe4\xbf\x9d\xe6\x8a\xa4\xe4\xb8\x8a\xe9\x99\x90\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe9\x87\x8d\xe8\xaf\x95"}\n'
+    )
+    resp = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Content-Type: application/json; charset=utf-8\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Cache-Control: no-store\r\n"
+        b"Retry-After: 2\r\n"
+        b"Connection: close\r\n\r\n"
+        + body
+    )
+    try:
+        request.settimeout(2.0)
+        request.sendall(resp)
+    except OSError:
+        pass
+    finally:
+        server.shutdown_request(request)
+
+
 class DeviceManagerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    DEFAULT_MAX_CONCURRENT_REQUESTS = 16
+    DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
     def __init__(
         self,
@@ -1873,6 +1928,9 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         socket_group: str | int | None = None,
         require_account_header: bool = False,
         health_only: bool = False,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        slot_acquire_timeout_sec: float = 2.0,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
@@ -1882,6 +1940,10 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
+        self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
+        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
@@ -1945,6 +2007,27 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         if not isinstance(addr, tuple) or len(addr) < 2:
             addr = ("unix", 0)
         return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
+            _reject_overloaded_http_request(self, request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            try:
+                request.settimeout(self.request_timeout_sec)
+            except OSError:
+                pass
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_close(self) -> None:
         super().server_close()

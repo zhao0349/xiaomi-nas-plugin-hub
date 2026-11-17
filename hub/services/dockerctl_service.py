@@ -152,31 +152,90 @@ def _sanitized_docker_subprocess_env(base_env: Mapping[str, str] | None = None) 
     return sanitized
 
 
-def _default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> tuple[int, str, str]:
+MAX_SUBPROCESS_STDOUT_BYTES = 512 * 1024
+MAX_SUBPROCESS_STDERR_BYTES = 128 * 1024
+
+
+def _read_stream_tail_bounded(stream: Any, max_bytes: int) -> bytes:
+    """Read a subprocess pipe while retaining at most `max_bytes` in RAM (0-swap OOM guard)."""
+    if stream is None:
+        return b""
+    buf = bytearray()
     try:
-        res = subprocess.run(
+        while True:
+            chunk = stream.read(16384)
+            if not chunk:
+                break
+            if len(chunk) >= max_bytes:
+                buf[:] = chunk[-max_bytes:]
+            else:
+                overflow = len(buf) + len(chunk) - max_bytes
+                if overflow > 0:
+                    del buf[:overflow]
+                buf.extend(chunk)
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return bytes(buf)
+
+
+def _default_cmd_runner(
+    argv: list[str],
+    timeout_sec: float = 30.0,
+    *,
+    max_stdout_bytes: int = MAX_SUBPROCESS_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_SUBPROCESS_STDERR_BYTES,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.Popen(
             argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=_sanitized_docker_subprocess_env(),
         )
-        return res.returncode, res.stdout, res.stderr
-    except subprocess.TimeoutExpired as exc:
-        raise SecurityBoundaryError(
-            "PULL_TIMEOUT",
-            "容器引擎或远端镜像仓库响应超时，请检查网络连接后重试",
-            int(HTTPStatus.GATEWAY_TIMEOUT),
-        ) from exc
     except FileNotFoundError as exc:
         raise SecurityBoundaryError(
             "DAEMON_UNAVAILABLE",
             "未找到宿主机 Docker 客户端二进制或守护进程尚未就绪",
             int(HTTPStatus.SERVICE_UNAVAILABLE),
         ) from exc
+
+    out_holder: list[bytes] = [b""]
+    err_holder: list[bytes] = [b""]
+    t_out = threading.Thread(
+        target=lambda: out_holder.__setitem__(0, _read_stream_tail_bounded(proc.stdout, max_stdout_bytes)),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=lambda: err_holder.__setitem__(0, _read_stream_tail_bounded(proc.stderr, max_stderr_bytes)),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        raise SecurityBoundaryError(
+            "PULL_TIMEOUT",
+            "容器引擎或远端镜像仓库响应超时，请检查网络连接后重试",
+            int(HTTPStatus.GATEWAY_TIMEOUT),
+        ) from exc
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    return (
+        rc,
+        out_holder[0].decode("utf-8", errors="replace"),
+        err_holder[0].decode("utf-8", errors="replace"),
+    )
 
 
 def _parse_docker_names(raw_names: Any) -> list[str]:
@@ -1643,6 +1702,7 @@ class DockerCtlBackend:
         self.wall_clock = wall_clock
         self.http_long_op_wait_sec = max(0.0, float(http_long_op_wait_sec))
         self._lock = threading.RLock()
+        self._pull_semaphore = threading.BoundedSemaphore(1)
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
@@ -2309,21 +2369,30 @@ class DockerCtlBackend:
             op_id, _ = self._create_operation(kind="pull_image", target=cleaned_ref)
             owns_op = True
         try:
-            rc, _, err = self.cmd_runner([self.docker_bin, "pull", cleaned_ref], 180.0)
-            if rc != 0:
-                raise classify_docker_cli_error(err, "PULL_FAILED")
-            now_ms = int(self.wall_clock() * 1000)
-            norm_ref = _normalize_image_ref_key(cleaned_ref)
-            with self._lock:
-                self._pulled_at_map[norm_ref] = now_ms
-                self._save_image_meta_locked()
-            res = {
-                "ok": True,
-                "pulledImage": norm_ref,
-                "images": self.list_images("pulled_desc"),
-                "operationId": op_id,
-                "operationStatus": "succeeded",
-            }
+            if not self._pull_semaphore.acquire(timeout=0.2):
+                raise SecurityBoundaryError(
+                    "PULL_IN_PROGRESS",
+                    "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                )
+            try:
+                rc, _, err = self.cmd_runner([self.docker_bin, "pull", cleaned_ref], 180.0)
+                if rc != 0:
+                    raise classify_docker_cli_error(err, "PULL_FAILED")
+                now_ms = int(self.wall_clock() * 1000)
+                norm_ref = _normalize_image_ref_key(cleaned_ref)
+                with self._lock:
+                    self._pulled_at_map[norm_ref] = now_ms
+                    self._save_image_meta_locked()
+                res = {
+                    "ok": True,
+                    "pulledImage": norm_ref,
+                    "images": self.list_images("pulled_desc"),
+                    "operationId": op_id,
+                    "operationStatus": "succeeded",
+                }
+            finally:
+                self._pull_semaphore.release()
             if owns_op:
                 self._finish_operation_success(op_id, res)
             return res
@@ -2536,117 +2605,126 @@ class DockerCtlBackend:
             owns_op = True
         try:
             with self._get_stack_lock(cleaned_stack):
-                self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
-
-                created_bind_dirs: list[Path] = []
-                stack_path = self.compose_dir / cleaned_stack
-                stack_existed_before = stack_path.exists() or stack_path.is_symlink()
-                stack_dir: Path | None = None
-                compose_file = stack_path / "compose.yaml"
-                candidate_file = stack_path / "compose.candidate.yaml"
-                uncommitted_marker = stack_path / ".uncommitted"
-                attempt_file: Path | None = None
-                had_prior_candidate = False
-                had_prior_uncommitted = False
-                is_committed_prior = False
-                compose_up_succeeded = False
-
-                def _rollback_compose() -> None:
-                    if stack_dir is not None:
-                        if attempt_file is not None and not attempt_file.is_symlink():
-                            attempt_file.unlink(missing_ok=True)
-                        if not had_prior_candidate and not candidate_file.is_symlink():
-                            candidate_file.unlink(missing_ok=True)
-                        if not is_committed_prior:
-                            if not compose_file.is_symlink():
-                                compose_file.unlink(missing_ok=True)
-                            if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
-                                uncommitted_marker.unlink(missing_ok=True)
-                            if not stack_existed_before or not any(stack_dir.iterdir()):
-                                try:
-                                    stack_dir.rmdir()
-                                except OSError:
-                                    pass
-                    for created_dir in reversed(created_bind_dirs):
-                        try:
-                            created_dir.rmdir()
-                        except OSError:
-                            pass
-
-                try:
-                    with self._get_stack_meta_lock(cleaned_stack):
-                        for logical_dir in pending_host_dirs:
-                            _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
-                            rel_segs = host_target.relative_to(self.sandbox.data_root).parts
-                            probe = self.sandbox.data_root
-                            for seg in rel_segs:
-                                probe = probe / seg
-                                if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
-                                    created_bind_dirs.append(probe)
-                            self.sandbox.ensure_host_dir(logical_dir)
-
-                        stack_dir = ensure_private_dir(stack_path, mode=0o700)
-                        compose_file = stack_dir / "compose.yaml"
-                        candidate_file = stack_dir / "compose.candidate.yaml"
-                        uncommitted_marker = stack_dir / ".uncommitted"
-                        if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
-                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                        had_prior_candidate = candidate_file.exists()
-                        had_prior_uncommitted = uncommitted_marker.exists()
-                        is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
-                        if not is_committed_prior and not had_prior_uncommitted:
-                            atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
-
-                        if had_prior_candidate:
-                            attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
-                            if attempt_file.is_symlink():
-                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                        else:
-                            attempt_file = candidate_file
-
-                        atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
-
-                    rc, _, err = self.cmd_runner(
-                        [self.docker_bin, "compose", "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
-                        180.0,
+                if not self._pull_semaphore.acquire(timeout=0.2):
+                    raise SecurityBoundaryError(
+                        "PULL_IN_PROGRESS",
+                        "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                        int(HTTPStatus.TOO_MANY_REQUESTS),
                     )
-                    if rc != 0:
-                        raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
-                    with self._get_stack_meta_lock(cleaned_stack):
-                        compose_up_succeeded = True
-                        try:
-                            os.replace(attempt_file, compose_file)
-                            if os.name == "nt":
-                                try:
-                                    os.chmod(compose_file, 0o600)
-                                except OSError:
-                                    pass
-                            if attempt_file != candidate_file and not candidate_file.is_symlink():
+                try:
+                    self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
+
+                    created_bind_dirs: list[Path] = []
+                    stack_path = self.compose_dir / cleaned_stack
+                    stack_existed_before = stack_path.exists() or stack_path.is_symlink()
+                    stack_dir: Path | None = None
+                    compose_file = stack_path / "compose.yaml"
+                    candidate_file = stack_path / "compose.candidate.yaml"
+                    uncommitted_marker = stack_path / ".uncommitted"
+                    attempt_file: Path | None = None
+                    had_prior_candidate = False
+                    had_prior_uncommitted = False
+                    is_committed_prior = False
+                    compose_up_succeeded = False
+
+                    def _rollback_compose() -> None:
+                        if stack_dir is not None:
+                            if attempt_file is not None and not attempt_file.is_symlink():
+                                attempt_file.unlink(missing_ok=True)
+                            if not had_prior_candidate and not candidate_file.is_symlink():
                                 candidate_file.unlink(missing_ok=True)
-                            if not uncommitted_marker.is_symlink():
-                                uncommitted_marker.unlink(missing_ok=True)
-                            for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
-                                if not stale_attempt.is_symlink():
-                                    stale_attempt.unlink(missing_ok=True)
-                        except OSError as exc:
-                            if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
-                                try:
-                                    os.replace(attempt_file, candidate_file)
-                                except OSError:
-                                    pass
-                            raise SecurityBoundaryError(
-                                "COMPOSE_COMMIT_FAILED",
-                                "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
-                                int(HTTPStatus.INTERNAL_SERVER_ERROR),
-                            ) from exc
-                except Exception:
-                    if not compose_up_succeeded:
-                        try:
-                            with self._get_stack_meta_lock(cleaned_stack):
-                                _rollback_compose()
-                        except (OSError, SecurityBoundaryError):
-                            pass
-                    raise
+                            if not is_committed_prior:
+                                if not compose_file.is_symlink():
+                                    compose_file.unlink(missing_ok=True)
+                                if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
+                                    uncommitted_marker.unlink(missing_ok=True)
+                                if not stack_existed_before or not any(stack_dir.iterdir()):
+                                    try:
+                                        stack_dir.rmdir()
+                                    except OSError:
+                                        pass
+                        for created_dir in reversed(created_bind_dirs):
+                            try:
+                                created_dir.rmdir()
+                            except OSError:
+                                pass
+
+                    try:
+                        with self._get_stack_meta_lock(cleaned_stack):
+                            for logical_dir in pending_host_dirs:
+                                _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
+                                rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                                probe = self.sandbox.data_root
+                                for seg in rel_segs:
+                                    probe = probe / seg
+                                    if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
+                                        created_bind_dirs.append(probe)
+                                self.sandbox.ensure_host_dir(logical_dir)
+
+                            stack_dir = ensure_private_dir(stack_path, mode=0o700)
+                            compose_file = stack_dir / "compose.yaml"
+                            candidate_file = stack_dir / "compose.candidate.yaml"
+                            uncommitted_marker = stack_dir / ".uncommitted"
+                            if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
+                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                            had_prior_candidate = candidate_file.exists()
+                            had_prior_uncommitted = uncommitted_marker.exists()
+                            is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
+                            if not is_committed_prior and not had_prior_uncommitted:
+                                atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
+
+                            if had_prior_candidate:
+                                attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
+                                if attempt_file.is_symlink():
+                                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                            else:
+                                attempt_file = candidate_file
+
+                            atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
+
+                        rc, _, err = self.cmd_runner(
+                            [self.docker_bin, "compose", "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
+                            180.0,
+                        )
+                        if rc != 0:
+                            raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+                        with self._get_stack_meta_lock(cleaned_stack):
+                            compose_up_succeeded = True
+                            try:
+                                os.replace(attempt_file, compose_file)
+                                if os.name == "nt":
+                                    try:
+                                        os.chmod(compose_file, 0o600)
+                                    except OSError:
+                                        pass
+                                if attempt_file != candidate_file and not candidate_file.is_symlink():
+                                    candidate_file.unlink(missing_ok=True)
+                                if not uncommitted_marker.is_symlink():
+                                    uncommitted_marker.unlink(missing_ok=True)
+                                for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
+                                    if not stale_attempt.is_symlink():
+                                        stale_attempt.unlink(missing_ok=True)
+                            except OSError as exc:
+                                if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
+                                    try:
+                                        os.replace(attempt_file, candidate_file)
+                                    except OSError:
+                                        pass
+                                raise SecurityBoundaryError(
+                                    "COMPOSE_COMMIT_FAILED",
+                                    "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
+                                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                                ) from exc
+                    except Exception:
+                        if not compose_up_succeeded:
+                            try:
+                                with self._get_stack_meta_lock(cleaned_stack):
+                                    _rollback_compose()
+                            except (OSError, SecurityBoundaryError):
+                                pass
+                        raise
+                finally:
+                    self._pull_semaphore.release()
             res = {
                 "ok": True,
                 "stackName": cleaned_stack,

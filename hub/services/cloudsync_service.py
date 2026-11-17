@@ -4533,6 +4533,9 @@ class _TransferJobAborted(RuntimeError):
 class CloudSyncBackend:
     """Account-isolated, checkpoint-safe cloud sync backend for 115sync or aliyundrivesync."""
 
+    PROGRESS_FLUSH_BYTES = 16 * 1024 * 1024
+    PROGRESS_FLUSH_SEC = 5.0
+
     def __init__(
         self,
         *,
@@ -4550,6 +4553,8 @@ class CloudSyncBackend:
         require_pool_ready: bool = True,
         require_pool_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
+        free_space_reader: Callable[[Path], tuple[int, int] | None] | None = None,
+        min_free_reserve_bytes: int | None = None,
     ) -> None:
         if provider_id not in VALID_PROVIDERS:
             raise ValueError(f"Unsupported cloud sync provider: {provider_id!r}")
@@ -4562,6 +4567,8 @@ class CloudSyncBackend:
             require_ready=require_pool_ready,
             require_mount=require_pool_mount,
             mount_checker=mount_checker,
+            free_space_reader=free_space_reader,
+            min_free_reserve_bytes=min_free_reserve_bytes,
         )
         self.gateway: CloudProviderGateway = gateway or RealHttpCloudProviderGateway()
         self.wall_clock = wall_clock
@@ -4576,6 +4583,7 @@ class CloudSyncBackend:
         self._active_io_handles: dict[str, int] = {}
         self._active_task_io_handles: dict[tuple[str, str], int] = {}
         self._worker_quiesce_timeout_sec = max(0.2, float(worker_quiesce_timeout_sec))
+        self._progress_flush_meta: dict[str, tuple[int, float, int]] = {}
         self._job_queue: list[tuple[int, str, str, int]] = []
         self._active_job: tuple[int, str, str, int] | None = None
         self._stop_event = threading.Event()
@@ -5714,9 +5722,11 @@ class CloudSyncBackend:
                 _, host_nas = self.sandbox.ensure_host_dir(task["nasPath"])
                 part_path = host_nas / f".{self.provider_id}.{acct_slug}.{task_id}.{safe_name}.{name_digest}.part"
             else:
-                partials_dir = ensure_private_dir(self._account_work_dir(active_id) / "partials", mode=0o700)
+                # Stage non-inline partial payloads on external `/nas/pool0` staging, NEVER `/data` eMMC!
+                partials_dir = self.sandbox.ensure_pool_staging_dir(f"{self.provider_id}/{acct_slug}/partials")
                 part_path = partials_dir / f"{task_id}-{safe_name}-{name_digest}.part"
 
+            self.sandbox.assert_pool_space_available(len(content))
             atomic_write_private_bytes(part_path, content, mode=0o600)
             recorded = str(part_path)
             prev_partials = list(task.get("partialArtifacts") or [])
@@ -5758,9 +5768,11 @@ class CloudSyncBackend:
             prev_task = copy.deepcopy(task)
             prev_deferred = list(acct.get("deferredPartialCleanup") or [])
             prev_completed = copy.deepcopy(acct.get("completedPaths") or [])
+            prev_status = str(task.get("status") or "")
             clamped = max(0, min(100, int(percent)))
+            safe_offset = max(0, int(offset_bytes))
             task["percent"] = clamped
-            task["checkpointOffsetBytes"] = max(0, int(offset_bytes))
+            task["checkpointOffsetBytes"] = safe_offset
             if clamped >= 100 and remote_confirmed:
                 task["serverConfirmedCompleted"] = True
                 task["hasCompletedHistory"] = True
@@ -5793,14 +5805,29 @@ class CloudSyncBackend:
                 task["status"] = "transferring"
                 task["lastRunText"] = f"同步传输中 · {clamped}%"
             if persist:
-                try:
-                    self._persist_locked()
-                except Exception:
-                    task.clear()
-                    task.update(prev_task)
-                    acct["deferredPartialCleanup"] = prev_deferred
-                    acct["completedPaths"] = prev_completed
-                    raise
+                now_ts = float(self.wall_clock())
+                run_seq = int(task.get("runSeq", 0))
+                meta_key = f"{account_id}:{task_id}"
+                prev_flush = self._progress_flush_meta.get(meta_key)
+                should_flush = (
+                    prev_flush is None
+                    or prev_flush[2] != run_seq
+                    or prev_status != task["status"]
+                    or clamped >= 100
+                    or remote_confirmed
+                    or abs(safe_offset - prev_flush[0]) >= self.PROGRESS_FLUSH_BYTES
+                    or (now_ts - prev_flush[1]) >= self.PROGRESS_FLUSH_SEC
+                )
+                if should_flush:
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        task.clear()
+                        task.update(prev_task)
+                        acct["deferredPartialCleanup"] = prev_deferred
+                        acct["completedPaths"] = prev_completed
+                        raise
+                    self._progress_flush_meta[meta_key] = (safe_offset, now_ts, run_seq)
             return True
 
     def _prepare_task_enqueue_locked(
@@ -6013,33 +6040,63 @@ class CloudSyncBackend:
         return False
 
     def _verify_pool_artifact_parent_chain(self, candidate: Path) -> bool:
-        """Verify pool artifact sits strictly under `sandbox.data_root` with zero symlinked parents.
+        """Verify pool artifact sits strictly under `sandbox.data_root` or provider pool staging with zero symlinked parents.
 
         Returns False when any parent directory is missing (nothing on disk to unlink);
-        raises OSError(ELOOP/EACCES) if any component is a symlink or escapes `data_root`.
+        raises OSError(ELOOP/EACCES) if any component is a symlink or escapes verified pool roots.
         """
         if not self._is_pool_path(candidate):
             return True
         raw_abs = Path(os.path.abspath(os.fspath(candidate)))
+        staging_root = self.sandbox.pool_staging_dir(self.provider_id)
+        raw_staging_root = (
+            self.sandbox._raw_pool_mount
+            / ".xiaomi-plugin-hub-staging"
+            / self.sandbox.owner_id
+            / self.provider_id
+        )
+        candidate_bases: list[tuple[Path, Path, tuple[Path, ...]]] = [
+            (
+                self.sandbox.data_root,
+                self.sandbox._raw_pool_mount / self.sandbox.owner_id / "data",
+                (
+                    self.sandbox._raw_pool_mount / self.sandbox.owner_id,
+                    self.sandbox._raw_pool_mount / self.sandbox.owner_id / "data",
+                    self.sandbox.pool_mount / self.sandbox.owner_id,
+                    self.sandbox.data_root,
+                ),
+            ),
+            (
+                staging_root,
+                raw_staging_root,
+                (
+                    self.sandbox._raw_pool_mount / ".xiaomi-plugin-hub-staging",
+                    self.sandbox._raw_pool_mount / ".xiaomi-plugin-hub-staging" / self.sandbox.owner_id,
+                    raw_staging_root,
+                    self.sandbox.pool_mount / ".xiaomi-plugin-hub-staging",
+                    self.sandbox.pool_mount / ".xiaomi-plugin-hub-staging" / self.sandbox.owner_id,
+                    staging_root,
+                ),
+            ),
+        ]
+        matched_root: Path | None = None
+        matched_bases: tuple[Path, ...] = ()
         rel: Path | None = None
-        for data_base in (
-            self.sandbox.data_root,
-            self.sandbox._raw_pool_mount / self.sandbox.owner_id / "data",
-        ):
-            try:
-                rel = raw_abs.relative_to(data_base)
+        for canonical_root, raw_root, base_dirs in candidate_bases:
+            for probe_root in (canonical_root, raw_root):
+                try:
+                    rel = raw_abs.relative_to(probe_root)
+                    matched_root = canonical_root
+                    matched_bases = base_dirs
+                    break
+                except ValueError:
+                    continue
+            if rel is not None:
                 break
-            except ValueError:
-                continue
-        if rel is None or not rel.parts:
+        if rel is None or not rel.parts or matched_root is None:
             raise OSError(errno.EACCES, "Refusing pool artifact outside owner data_root", str(candidate))
 
-        for base_dir in (
-            self.sandbox._raw_pool_mount / self.sandbox.owner_id,
-            self.sandbox._raw_pool_mount / self.sandbox.owner_id / "data",
-            self.sandbox.pool_mount / self.sandbox.owner_id,
-            self.sandbox.data_root,
-        ):
+        for base_dir in matched_bases:
             try:
                 st = os.lstat(base_dir)
             except FileNotFoundError:
@@ -6047,7 +6104,7 @@ class CloudSyncBackend:
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 raise OSError(errno.ELOOP, "Refusing symlinked pool root directory", str(candidate))
 
-        curr = self.sandbox.data_root
+        curr = matched_root
         if not curr.exists():
             return False
         for seg in rel.parts[:-1]:
@@ -6060,9 +6117,9 @@ class CloudSyncBackend:
                 raise OSError(errno.ELOOP, "Refusing symlinked parent directory for pool partial cleanup", str(candidate))
 
         try:
-            resolved_data_root = self.sandbox.data_root.resolve(strict=True)
+            resolved_root = matched_root.resolve(strict=True)
             resolved_parent = curr.resolve(strict=True)
-            resolved_parent.relative_to(resolved_data_root)
+            resolved_parent.relative_to(resolved_root)
         except (OSError, ValueError) as exc:
             raise OSError(errno.ELOOP, "Pool partial parent escaped owner data_root", str(candidate)) from exc
         return True
@@ -6184,6 +6241,27 @@ class CloudSyncBackend:
             sub_dir = acct_dir / sub_dir_name
             if sub_dir.is_dir() and not sub_dir.is_symlink():
                 for walk_root, dir_names, file_names in os.walk(sub_dir, followlinks=False):
+                    kept_dirs: list[str] = []
+                    for d_name in dir_names:
+                        d_path = Path(walk_root) / d_name
+                        if str(d_path) not in candidate_artifacts:
+                            candidate_artifacts.append(str(d_path))
+                        if not d_path.is_symlink():
+                            kept_dirs.append(d_name)
+                    dir_names[:] = kept_dirs
+                    for f_name in file_names:
+                        f_path = Path(walk_root) / f_name
+                        if str(f_path) not in candidate_artifacts:
+                            candidate_artifacts.append(str(f_path))
+        if pool_ready:
+            try:
+                pool_partials_dir = self.sandbox.verify_existing_pool_staging_dir(
+                    f"{self.provider_id}/{acct_slug}/partials"
+                )
+            except SecurityBoundaryError:
+                pool_partials_dir = None
+            if pool_partials_dir is not None and pool_partials_dir.is_dir() and not pool_partials_dir.is_symlink():
+                for walk_root, dir_names, file_names in os.walk(pool_partials_dir, followlinks=False):
                     kept_dirs: list[str] = []
                     for d_name in dir_names:
                         d_path = Path(walk_root) / d_name
@@ -6536,6 +6614,7 @@ class CloudSyncBackend:
             job_io_guard = _BackendJobIoGuard()
 
             def _make_partial_file(rel_name: str) -> Path:
+                self.sandbox.assert_pool_space_available(TRANSFER_CHUNK_BYTES)
                 safe_rel = re.sub(r"[^A-Za-z0-9._-]", "_", rel_name)[:56] or "chunk"
                 rel_digest = hashlib.sha1(rel_name.encode("utf-8")).hexdigest()[:16]
                 part_path = (
