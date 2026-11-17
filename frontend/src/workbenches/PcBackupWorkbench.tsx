@@ -417,9 +417,12 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               </div>
 
               <div>
-                <label className="hg-field-label">2 · 选择小米 NAS 目标目录</label>
+                <label className="hg-field-label" htmlFor="pcbackup-nas-target-input">
+                  2 · 选择小米 NAS 目标目录
+                </label>
                 <div className="hg-folder-new-row">
                   <input
+                    id="pcbackup-nas-target-input"
                     type="text"
                     readOnly
                     className="hg-input hg-tabular-nums"

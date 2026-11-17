@@ -578,6 +578,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             className="hg-modal-dialog"
             role="dialog"
             aria-modal={folderModalOpen ? undefined : 'true'}
+            aria-hidden={folderModalOpen ? 'true' : undefined}
             aria-labelledby="download-new-task-modal-title"
             tabIndex={-1}
           >
@@ -612,9 +613,12 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </div>
 
               <div>
-                <label className="hg-field-label">NAS 落盘保存目录</label>
+                <label className="hg-field-label" htmlFor="download-save-path-input">
+                  NAS 落盘保存目录
+                </label>
                 <div className="hg-folder-new-row">
                   <input
+                    id="download-save-path-input"
                     type="text"
                     readOnly
                     className="hg-input hg-tabular-nums"

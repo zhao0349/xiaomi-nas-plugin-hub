@@ -111,15 +111,18 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
       {/* Sticky Topbar matching HyperGlass 3-Zone Contract */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
-          <div className="hg-brand-zone" style={{ gap: 10 }}>
+          <div className="hg-brand-zone">
             <button
               type="button"
-              className="hg-btn hg-btn-glass hg-btn-sm"
+              className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
+              aria-label="返回插件市场"
               onClick={onReturnToMarket}
               data-testid="m5c-return-market-btn"
             >
               <HyperGlassIcon name="arrow-left" size={15} />
-              <span>返回插件市场</span>
+              <span>
+                返回<span className="hg-topbar-btn-label">插件市场</span>
+              </span>
             </button>
             <span className="hg-brand-logo" aria-hidden="true">
               <HyperGlassIcon name={currentMeta.icon} size={18} />

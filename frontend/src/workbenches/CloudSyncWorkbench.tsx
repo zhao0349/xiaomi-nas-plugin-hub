@@ -1052,6 +1052,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             className="hg-modal-dialog"
             role="dialog"
             aria-modal={folderPickerTarget === null ? 'true' : undefined}
+            aria-hidden={folderPickerTarget !== null ? 'true' : undefined}
             aria-labelledby="cloudsync-new-task-modal-title"
           >
             <div className="hg-modal-header">
@@ -1110,9 +1111,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               </div>
 
               <div>
-                <label className="hg-field-label">NAS 目录</label>
+                <label className="hg-field-label" htmlFor="cloudsync-new-task-nas-path">
+                  NAS 目录
+                </label>
                 <div className="hg-folder-new-row">
                   <input
+                    id="cloudsync-new-task-nas-path"
                     type="text"
                     readOnly
                     className="hg-input hg-tabular-nums"
@@ -1131,9 +1135,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               </div>
 
               <div>
-                <label className="hg-field-label">{providerMeta.providerName}目录</label>
+                <label className="hg-field-label" htmlFor="cloudsync-new-task-cloud-path">
+                  {providerMeta.providerName}目录
+                </label>
                 <div className="hg-folder-new-row">
                   <input
+                    id="cloudsync-new-task-cloud-path"
                     type="text"
                     readOnly
                     className="hg-input hg-tabular-nums"

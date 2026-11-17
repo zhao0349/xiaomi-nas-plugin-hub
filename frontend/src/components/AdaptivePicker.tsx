@@ -382,30 +382,35 @@ export function AdaptivePicker<T extends string = string>({
                 data-testid={testId ? `${testId}-wheel` : undefined}
               >
                 <div className="hg-wheel-lens" aria-hidden="true" />
-                {wheelSlots.map((slot) => (
-                  <button
-                    key={`slot-${slot.offset}`}
-                    type="button"
-                    disabled={!slot.option}
-                    className={`hg-wheel-row distance-${slot.distance} ${
-                      slot.offset === 0 ? 'is-center' : ''
-                    }`}
-                    onClick={() => {
-                      if (slot.option) {
+                {wheelSlots.map((slot) =>
+                  slot.option ? (
+                    <button
+                      key={`slot-${slot.offset}`}
+                      type="button"
+                      className={`hg-wheel-row distance-${slot.distance} ${
+                        slot.offset === 0 ? 'is-center' : ''
+                      }`}
+                      onClick={() => {
                         setMobileDraft((prev) =>
                           updateMobilePickerDraft(prev, slot.option!.value),
                         );
+                      }}
+                      data-testid={
+                        testId ? `${testId}-wheel-item-${slot.option.value}` : undefined
                       }
-                    }}
-                    data-testid={
-                      testId && slot.option
-                        ? `${testId}-wheel-item-${slot.option.value}`
-                        : undefined
-                    }
-                  >
-                    {slot.option ? slot.option.label : '\u00A0'}
-                  </button>
-                ))}
+                    >
+                      {slot.option.label}
+                    </button>
+                  ) : (
+                    <div
+                      key={`slot-${slot.offset}`}
+                      className={`hg-wheel-row distance-${slot.distance} is-empty`}
+                      aria-hidden="true"
+                    >
+                      {'\u00A0'}
+                    </div>
+                  ),
+                )}
               </div>
             ) : (
               <div

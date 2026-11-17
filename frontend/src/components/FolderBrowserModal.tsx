@@ -188,6 +188,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             <input
               type="text"
               className="hg-input hg-folder-new-input"
+              aria-label="新建子目录名称"
               disabled={!selectedPath.trim()}
               placeholder={
                 selectedPath.trim()

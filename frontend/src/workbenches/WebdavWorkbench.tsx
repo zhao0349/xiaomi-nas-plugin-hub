@@ -353,6 +353,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
             className="hg-modal-dialog hg-modal-wide"
             role="dialog"
             aria-modal={folderPickerTarget === null ? 'true' : undefined}
+            aria-hidden={folderPickerTarget !== null ? 'true' : undefined}
             aria-labelledby="webdav-task-modal-title"
             tabIndex={-1}
             data-testid="webdav-task-modal"

@@ -150,6 +150,28 @@ export const ThemeProvider: React.FC<{
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      (themeTarget !== undefined && themeTarget !== null) ||
+      typeof document === 'undefined' ||
+      typeof MutationObserver === 'undefined'
+    ) {
+      return undefined;
+    }
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {
+      const attrTheme = root.getAttribute('data-theme');
+      if (
+        (attrTheme === 'light' || attrTheme === 'dark') &&
+        attrTheme !== resolvedTheme
+      ) {
+        setModeState(attrTheme);
+      }
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, [resolvedTheme, themeTarget]);
+
   const setMode = (next: ThemeMode) => {
     setModeState(next);
     try {

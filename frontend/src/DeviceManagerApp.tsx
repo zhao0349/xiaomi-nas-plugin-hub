@@ -769,7 +769,7 @@ export const DeviceManagerWorkbench: React.FC<{
   const controllerRef = useRef<DeviceManagerRuntimeController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  // Sync resolved theme to ShadowRoot host element when embedded in Hub Store
+  // Sync resolved theme to ShadowRoot host element and .dm-shell when embedded in Hub Store
   useEffect(() => {
     const shadowTarget = context?.shadowHost;
     if (!shadowTarget) {
@@ -783,6 +783,12 @@ export const DeviceManagerWorkbench: React.FC<{
           : null;
     if (hostEl) {
       hostEl.setAttribute('data-theme', resolvedTheme);
+    }
+    if ('querySelector' in shadowTarget && typeof shadowTarget.querySelector === 'function') {
+      const innerShell = shadowTarget.querySelector('.dm-shell');
+      if (innerShell instanceof HTMLElement) {
+        innerShell.setAttribute('data-theme', resolvedTheme);
+      }
     }
   }, [context?.shadowHost, resolvedTheme]);
 
@@ -897,9 +903,35 @@ export const DeviceManagerWorkbench: React.FC<{
       return '正在采集核心与负载指标…';
     }
     const parts: string[] = [`${live.cpu.cores ?? '--'} 核心`];
-    if (live.cpu.load) {
+    const rawLoad = live.cpu.load as
+      | { load1?: number | null; load5?: number | null; load15?: number | null }
+      | readonly [number, number, number]
+      | null
+      | undefined;
+    if (Array.isArray(rawLoad) && rawLoad.length >= 3) {
+      const [l1, l5, l15] = rawLoad;
+      if (
+        typeof l1 === 'number' &&
+        Number.isFinite(l1) &&
+        typeof l5 === 'number' &&
+        Number.isFinite(l5) &&
+        typeof l15 === 'number' &&
+        Number.isFinite(l15)
+      ) {
+        parts.push(`平均负载 ${l1.toFixed(2)} / ${l5.toFixed(2)} / ${l15.toFixed(2)}`);
+      }
+    } else if (
+      rawLoad &&
+      'load1' in rawLoad &&
+      typeof rawLoad.load1 === 'number' &&
+      Number.isFinite(rawLoad.load1) &&
+      typeof rawLoad.load5 === 'number' &&
+      Number.isFinite(rawLoad.load5) &&
+      typeof rawLoad.load15 === 'number' &&
+      Number.isFinite(rawLoad.load15)
+    ) {
       parts.push(
-        `平均负载 ${live.cpu.load.load1} / ${live.cpu.load.load5} / ${live.cpu.load.load15}`,
+        `平均负载 ${rawLoad.load1.toFixed(2)} / ${rawLoad.load5.toFixed(2)} / ${rawLoad.load15.toFixed(2)}`,
       );
     }
     return parts.join(' · ');
@@ -1098,10 +1130,13 @@ export const DeviceManagerWorkbench: React.FC<{
                 id="returnToMarket"
                 type="button"
                 className="hg-btn hg-btn-glass hg-btn-return"
+                aria-label="返回插件市场"
                 onClick={() => context.onReturn?.()}
               >
                 <HyperGlassIcon name="arrow-left" size={15} />
-                <span>返回插件市场</span>
+                <span>
+                  返回<span className="hg-topbar-btn-label">插件市场</span>
+                </span>
               </button>
             )}
             <span className="hg-brand-logo" aria-hidden="true">
@@ -1114,12 +1149,14 @@ export const DeviceManagerWorkbench: React.FC<{
 
           <div id="hostMeta" className="hg-topbar-meta tabular-nums" aria-live="polite">
             <span>主机 {live?.hostname || 'Xiaomi-NAS'}</span>
-            <span className="hg-topbar-sep" aria-hidden="true">·</span>
-            <span>内核 {live?.kernel || 'Linux'}</span>
+            <span className="hg-topbar-kernel-detail">
+              <span className="hg-topbar-sep" aria-hidden="true">·</span>
+              <span>内核 {live?.kernel || 'Linux'}</span>
+            </span>
             <span className="hg-topbar-sep" aria-hidden="true">·</span>
             <span>已运行 {formatUptimeZh(live?.uptimeSec)}</span>
             <span className="hg-topbar-sep" aria-hidden="true">·</span>
-            <span id="updatedAtBadge" className="hg-dm-freshness-tag">
+            <span id="updatedAtBadge" className="hg-dm-freshness-tag" style={{ flexShrink: 0 }}>
               {live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
             </span>
           </div>

@@ -813,6 +813,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <input
                 type="text"
                 className="hg-input"
+                aria-label="镜像名称与标签"
                 placeholder="输入镜像名称与标签（如 linuxserver/transmission:latest）"
                 value={pullInput}
                 onChange={(e) => setPullInput(e.target.value)}
