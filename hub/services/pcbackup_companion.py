@@ -177,10 +177,29 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
     def _drain_small_body(self, max_bytes: int = 2048) -> None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if 0 < length <= max_bytes:
+        except ValueError:
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > max_bytes:
+            self.close_connection = True
+            return
+        try:
+            conn = getattr(self, "connection", None)
+            prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+            try:
+                if conn is not None and hasattr(conn, "settimeout"):
+                    conn.settimeout(0.5)
                 self.rfile.read(length)
+            finally:
+                if conn is not None and hasattr(conn, "settimeout"):
+                    try:
+                        conn.settimeout(prev_timeout)
+                    except Exception:
+                        pass
         except Exception:
-            pass
+            self.close_connection = True
 
     def _send_json(
         self,
@@ -260,8 +279,8 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         req_path = self._safe_request_path()
-        self._drain_small_body()
         if not self._is_valid_loopback_host():
+            self.close_connection = True
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "errorCode": "INVALID_HOST_HEADER", "deviceScope": "local_pc"},
@@ -271,11 +290,14 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
         matched_origin = self._match_trusted_origin()
         if not matched_origin:
             # Non-allowlisted Origin: reject directly WITHOUT Access-Control-Allow-Origin!
+            self.close_connection = True
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "errorCode": "ORIGIN_NOT_ALLOWLISTED", "deviceScope": "local_pc"},
             )
             return
+
+        self._drain_small_body()
 
         if req_path != "/api/select-folder":
             self._send_json(

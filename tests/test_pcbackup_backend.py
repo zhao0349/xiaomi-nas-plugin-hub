@@ -2638,6 +2638,88 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertFalse((host_root / fallback_del_rel).exists())
             self.assertEqual((host_root / "a.txt").read_bytes(), raw_a2)
 
+    def test_pcbackup_companion_drain_body_timeout_and_early_host_origin_close(self) -> None:
+        import socket
+        import time
+        from hub.services.pcbackup_companion import PcBackupCompanionRequestHandler
+
+        # 1. Direct _drain_small_body sets 0.5s socket timeout, restores prev_timeout, and closes on oversized/invalid length
+        timeout_calls: list[float | None] = []
+
+        class _FakeConn:
+            def gettimeout(self) -> float:
+                return 15.0
+
+            def settimeout(self, val: float | None) -> None:
+                timeout_calls.append(val)
+
+        class _FakeRfile:
+            def read(self, _n: int) -> bytes:
+                raise TimeoutError("stalled client")
+
+        handler = PcBackupCompanionRequestHandler.__new__(PcBackupCompanionRequestHandler)
+        handler.headers = {"Content-Length": "512"}  # type: ignore[assignment]
+        handler.connection = _FakeConn()  # type: ignore[assignment]
+        handler.rfile = _FakeRfile()  # type: ignore[assignment]
+        handler.close_connection = False
+        handler._drain_small_body()
+        self.assertEqual(timeout_calls, [0.5, 15.0])
+        self.assertTrue(handler.close_connection)
+
+        handler_big = PcBackupCompanionRequestHandler.__new__(PcBackupCompanionRequestHandler)
+        handler_big.headers = {"Content-Length": "8192"}  # type: ignore[assignment]
+        handler_big.close_connection = False
+        handler_big._drain_small_body()
+        self.assertTrue(handler_big.close_connection)
+
+        # 2. Live companion rejects untrusted Origin immediately BEFORE draining body (no 0.5s wait),
+        #    while allowlisted slow client with stalled Content-Length times out cleanly around ~0.5s
+        comp = PcBackupCompanionServer(
+            address=("127.0.0.1", 0),
+            companion_token="comp-tok-drain-1234",
+            allowed_origins=["https://nas.local:8443"],
+            folder_picker=lambda: "D:\\Src",
+        )
+        t_comp = threading.Thread(target=comp.serve_forever, daemon=True)
+        t_comp.start()
+        try:
+            cport = comp.server_address[1]
+            t0 = time.monotonic()
+            with socket.create_connection(("127.0.0.1", cport), timeout=3.0) as s_evil:
+                s_evil.sendall(
+                    (
+                        f"POST /api/select-folder HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{cport}\r\n"
+                        f"Origin: https://evil.example\r\n"
+                        f"Content-Length: 1024\r\n\r\n"
+                    ).encode("ascii")
+                )
+                r_evil = http.client.HTTPResponse(s_evil)
+                r_evil.begin()
+                evil_doc = json.loads(r_evil.read().decode("utf-8"))
+            elapsed_evil = time.monotonic() - t0
+            self.assertEqual(r_evil.status, 403)
+            self.assertEqual(evil_doc["errorCode"], "ORIGIN_NOT_ALLOWLISTED")
+            self.assertLess(elapsed_evil, 0.35)
+
+            with socket.create_connection(("127.0.0.1", cport), timeout=3.0) as s_slow:
+                s_slow.sendall(
+                    (
+                        f"POST /api/select-folder HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{cport}\r\n"
+                        f"Origin: https://nas.local:8443\r\n"
+                        f"Content-Length: 1024\r\n\r\n"
+                    ).encode("ascii")
+                )
+                r_slow = http.client.HTTPResponse(s_slow)
+                r_slow.begin()
+                slow_doc = json.loads(r_slow.read().decode("utf-8"))
+            self.assertEqual(r_slow.status, 401)
+            self.assertEqual(slow_doc["errorCode"], "MISSING_COMPANION_TOKEN")
+        finally:
+            comp.shutdown()
+            comp.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
