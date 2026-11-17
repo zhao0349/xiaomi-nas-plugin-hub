@@ -261,7 +261,7 @@ class PcBackupBackend:
                 jid = str(job_copy["id"])
                 inline_manifest = job_copy.pop("committedManifest", None)
                 m_file = self._manifest_file(jid)
-                if isinstance(inline_manifest, dict) and inline_manifest and not m_file.exists():
+                if isinstance(inline_manifest, dict) and inline_manifest and not m_file.exists() and not m_file.is_symlink():
                     self._write_bounded_json(m_file, inline_manifest)
                     self._manifests[jid] = inline_manifest
                     migrated_legacy = True
@@ -318,7 +318,7 @@ class PcBackupBackend:
                     self._session_offsets_file(sid),
                     self._session_commit_file(sid),
                 ):
-                    if p_clean.exists() and not p_clean.is_symlink():
+                    if p_clean.is_file() and not p_clean.is_symlink():
                         p_clean.unlink(missing_ok=True)
                 continue
             offsets_doc = self._read_bounded_json(self._session_offsets_file(sid), default={})
@@ -339,7 +339,7 @@ class PcBackupBackend:
 
         if isinstance(loaded, dict):
             for m_path in sorted(self.manifests_dir.glob("*.json")):
-                if m_path.is_symlink():
+                if m_path.is_symlink() or not m_path.is_file():
                     continue
                 if m_path.name.endswith("-tombstones.json"):
                     m_jid = m_path.name[: -len("-tombstones.json")]
@@ -350,6 +350,8 @@ class PcBackupBackend:
 
         for suffix in ("-offsets.json", "-commit.json"):
             for stray_path in sorted(self.sessions_dir.glob(f"*{suffix}")):
+                if stray_path.is_symlink() or not stray_path.is_file():
+                    continue
                 sid = stray_path.name[: -len(suffix)]
                 if SAFE_STATE_ID_RE.fullmatch(sid) and sid not in self._sessions:
                     stray_path.unlink(missing_ok=True)

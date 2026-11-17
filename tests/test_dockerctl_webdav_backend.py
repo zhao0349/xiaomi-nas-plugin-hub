@@ -4540,6 +4540,147 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             finally:
                 dk.close()
 
+    def test_round3_webdav_data_root_rollback_and_cli_shutdown_order(self) -> None:
+        import os
+        import socket
+        from hub.services import dockerctl_service as dk_mod
+        from hub.services import webdav_service as wd_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Fresh pool_mount without u10001/data yet: WebDAV download rollback stops at data_root
+            fresh_pool = root / "fresh-pool0"
+            fresh_pool.mkdir()
+            wd = wd_mod.WebdavBackend(
+                state_dir=root / "wd-r3-st",
+                pool_mount=fresh_pool,
+                owner_id="u10001",
+                auto_start_scheduler=False,
+            )
+            try:
+                with mock.patch(
+                    "hub.services.webdav_service.socket.getaddrinfo",
+                    return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+                ):
+                    conn = wd.upsert_connection(
+                        name="Vault",
+                        url="https://93.184.216.34/dav",
+                        username="alice",
+                        password="pw",
+                    )
+                    with mock.patch.object(wd, "_persist_locked", side_effect=OSError("disk full")):
+                        with self.assertRaises(OSError):
+                            wd.create_task(
+                                name="FreshPoolRollback",
+                                direction="download",
+                                connection_id=conn["id"],
+                                nas_path="/nas/pool0/u10001/data/LeafDir/Sub",
+                                remote_path="/Remote",
+                                schedule="manual",
+                            )
+                self.assertTrue((fresh_pool / "u10001" / "data").is_dir())
+                self.assertFalse((fresh_pool / "u10001" / "data" / "LeafDir").exists())
+            finally:
+                wd.close()
+
+            # 2. run_webdav_cli & run_dockerctl_cli close HTTP servers BEFORE backend.close()
+            #    and still call backend.close() when HTTP server construction raises
+            ui_dir = root / "cli-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            pool_ok = root / "cli-pool0"
+            (pool_ok / "u10001" / "data").mkdir(parents=True)
+
+            for mod, srv_attr, cli_runner, extra_args in (
+                (
+                    wd_mod,
+                    "WebdavHTTPServer",
+                    wd_mod.run_webdav_cli,
+                    ["--state-dir", str(root / "wd-cli-r3")],
+                ),
+                (
+                    dk_mod,
+                    "DockerCtlHTTPServer",
+                    dk_mod.run_dockerctl_cli,
+                    ["--state-dir", str(root / "dk-cli-r3"), "--compose-dir", str(root / "dk-cmp-r3")],
+                ),
+            ):
+                events: list[str] = []
+                backend_cls_name = "WebdavBackend" if mod is wd_mod else "DockerCtlBackend"
+                real_backend_cls = getattr(mod, backend_cls_name)
+
+                class _OrderBackend(real_backend_cls):  # type: ignore[valid-type, misc]
+                    def close(self) -> None:
+                        events.append("backend.close")
+                        super().close()
+
+                class _OrderSrv:
+                    def __init__(self, _addr: Any, *, backend: Any, health_only: bool = False, **_kw: Any) -> None:
+                        self.backend = backend
+                        self.health_only = health_only
+                        events.append("health.init" if health_only else "srv.init")
+
+                    def serve_forever(self) -> None:
+                        events.append("health.serve" if self.health_only else "srv.serve")
+
+                    def shutdown(self) -> None:
+                        events.append("health.shutdown" if self.health_only else "srv.shutdown")
+
+                    def server_close(self) -> None:
+                        events.append("health.close" if self.health_only else "srv.close")
+                        if not self.health_only:
+                            self.backend.close()
+
+                # 2a. Dev TCP mode
+                events.clear()
+                with (
+                    mock.patch.object(mod, backend_cls_name, _OrderBackend),
+                    mock.patch.object(mod, srv_attr, _OrderSrv),
+                ):
+                    rc = cli_runner([
+                        "--host", "127.0.0.1", "--port", "0", "--dev", "--user-id", "u10001",
+                        "--ui-dir", str(ui_dir), "--pool-mount", str(pool_ok), *extra_args,
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertLess(events.index("srv.close"), events.index("backend.close"))
+
+                # 2b. Production Unix-socket + health_srv mode (when AF_UNIX is available)
+                if hasattr(socket, "AF_UNIX"):
+                    events.clear()
+                    with (
+                        mock.patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(root / "missing-na.json")}, clear=False),
+                        mock.patch("os.path.ismount", return_value=True),
+                        mock.patch.object(mod, backend_cls_name, _OrderBackend),
+                        mock.patch.object(mod, srv_attr, _OrderSrv),
+                    ):
+                        rc_u = cli_runner([
+                            "--host", "127.0.0.1", "--port", "0",
+                            "--unix-socket", str(root / f"{srv_attr}.sock"),
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir), "--pool-mount", str(pool_ok), *extra_args,
+                        ])
+                    self.assertEqual(rc_u, 0)
+                    self.assertLess(events.index("srv.close"), events.index("health.close"))
+                    self.assertLess(events.index("health.shutdown"), events.index("health.close"))
+                    self.assertLess(events.index("srv.close"), events.index("backend.close"))
+
+                # 2c. Server bind failure still closes backend cleanly
+                events.clear()
+
+                class _FailSrv:
+                    def __init__(self, *_a: Any, **_kw: Any) -> None:
+                        raise OSError("bind failed")
+
+                with (
+                    mock.patch.object(mod, backend_cls_name, _OrderBackend),
+                    mock.patch.object(mod, srv_attr, _FailSrv),
+                ):
+                    with self.assertRaises(OSError):
+                        cli_runner([
+                            "--host", "127.0.0.1", "--port", "0", "--dev", "--user-id", "u10001",
+                            "--ui-dir", str(ui_dir), "--pool-mount", str(pool_ok), *extra_args,
+                        ])
+                self.assertEqual(events, ["backend.close"])
+
 
 if __name__ == "__main__":
     unittest.main()

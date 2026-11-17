@@ -1245,8 +1245,8 @@ class WebdavBackend:
                 norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
             else:
                 _, host_target = self.sandbox.normalize_logical_and_host_path(nas_path)
-                rel_segs = host_target.relative_to(self.sandbox.pool_mount).parts
-                probe = self.sandbox.pool_mount
+                rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                probe = self.sandbox.data_root
                 missing_segs: list[Path] = []
                 for seg in rel_segs:
                     probe = probe / seg
@@ -1898,9 +1898,11 @@ class WebdavHTTPServer(ZeroTrustPluginHTTPServer):
         )
 
     def server_close(self) -> None:
-        if not self.health_only:
-            self.backend.close()
-        super().server_close()
+        try:
+            super().server_close()
+        finally:
+            if not self.health_only:
+                self.backend.close()
 
 
 class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
@@ -2173,13 +2175,17 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 pass
         finally:
-            backend.close()
-            if unix_srv is not None:
-                unix_srv.server_close()
-            if health_started and health_srv is not None:
-                health_srv.shutdown()
-            if health_srv is not None:
-                health_srv.server_close()
+            try:
+                if unix_srv is not None:
+                    unix_srv.server_close()
+            finally:
+                try:
+                    if health_started and health_srv is not None:
+                        health_srv.shutdown()
+                    if health_srv is not None:
+                        health_srv.server_close()
+                finally:
+                    backend.close()
         return 0
 
     srv: WebdavHTTPServer | None = None
@@ -2200,7 +2206,9 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             pass
     finally:
-        backend.close()
-        if srv is not None:
-            srv.server_close()
+        try:
+            if srv is not None:
+                srv.server_close()
+        finally:
+            backend.close()
     return 0

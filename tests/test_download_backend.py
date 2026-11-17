@@ -3490,6 +3490,101 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(qb._authenticated)
             self.assertEqual(qb._login_gen, 1)
 
+    def test_round3_download_cli_shutdown_order(self) -> None:
+        import socket
+        from unittest import mock
+        from hub.services import download_service as dl_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "dl-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            pool_dir = root / "dl-pool0"
+            (pool_dir / "u10001" / "data").mkdir(parents=True)
+            events: list[str] = []
+
+            class _OrderDownloadBackend(dl_mod.DownloadBackend):
+                def close(self) -> None:
+                    events.append("backend.close")
+                    super().close()
+
+            class _OrderDownloadSrv:
+                def __init__(self, _addr: Any, *, health_only: bool = False, **_kw: Any) -> None:
+                    self.health_only = health_only
+                    events.append("health.init" if health_only else "srv.init")
+
+                def serve_forever(self) -> None:
+                    events.append("health.serve" if self.health_only else "srv.serve")
+
+                def shutdown(self) -> None:
+                    events.append("health.shutdown" if self.health_only else "srv.shutdown")
+
+                def server_close(self) -> None:
+                    events.append("health.close" if self.health_only else "srv.close")
+
+            with (
+                mock.patch.object(dl_mod, "DownloadBackend", _OrderDownloadBackend),
+                mock.patch.object(dl_mod, "DownloadHTTPServer", _OrderDownloadSrv),
+            ):
+                rc = dl_mod.run_download_cli(
+                    "qbittorrent",
+                    19305,
+                    str(root / "qb.sock"),
+                    [
+                        "--host", "127.0.0.1", "--port", "0", "--dev", "--user-id", "u10001",
+                        "--ui-dir", str(ui_dir), "--state-dir", str(root / "dl-st"), "--pool-mount", str(pool_dir),
+                    ],
+                )
+            self.assertEqual(rc, 0)
+            self.assertLess(events.index("srv.close"), events.index("backend.close"))
+
+            if hasattr(socket, "AF_UNIX"):
+                events.clear()
+                with (
+                    mock.patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(root / "missing-na.json")}, clear=False),
+                    mock.patch("os.path.ismount", return_value=True),
+                    mock.patch.object(dl_mod, "DownloadBackend", _OrderDownloadBackend),
+                    mock.patch.object(dl_mod, "DownloadHTTPServer", _OrderDownloadSrv),
+                ):
+                    rc_u = dl_mod.run_download_cli(
+                        "qbittorrent",
+                        19305,
+                        str(root / "qb.sock"),
+                        [
+                            "--host", "127.0.0.1", "--port", "0",
+                            "--unix-socket", str(root / "qb.sock"),
+                            "--user-id", "u10001", "--ui-dir", str(ui_dir),
+                            "--state-dir", str(root / "dl-st-u"), "--pool-mount", str(pool_dir),
+                        ],
+                    )
+                self.assertEqual(rc_u, 0)
+                self.assertLess(events.index("srv.close"), events.index("health.close"))
+                self.assertLess(events.index("health.shutdown"), events.index("health.close"))
+                self.assertLess(events.index("health.close"), events.index("backend.close"))
+
+            events.clear()
+
+            class _FailDownloadSrv:
+                def __init__(self, *_a: Any, **_kw: Any) -> None:
+                    raise OSError("bind failed")
+
+            with (
+                mock.patch.object(dl_mod, "DownloadBackend", _OrderDownloadBackend),
+                mock.patch.object(dl_mod, "DownloadHTTPServer", _FailDownloadSrv),
+            ):
+                with self.assertRaises(OSError):
+                    dl_mod.run_download_cli(
+                        "qbittorrent",
+                        19305,
+                        str(root / "qb.sock"),
+                        [
+                            "--host", "127.0.0.1", "--port", "0", "--dev", "--user-id", "u10001",
+                            "--ui-dir", str(ui_dir), "--state-dir", str(root / "dl-st-fail"), "--pool-mount", str(pool_dir),
+                        ],
+                    )
+            self.assertEqual(events, ["backend.close"])
+
 
 if __name__ == "__main__":
     unittest.main()

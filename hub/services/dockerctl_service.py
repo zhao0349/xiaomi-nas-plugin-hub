@@ -2588,10 +2588,10 @@ class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
 
     def server_close(self) -> None:
         try:
+            super().server_close()
+        finally:
             if not self.health_only:
                 self.backend.close()
-        finally:
-            super().server_close()
 
 
 class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
@@ -2840,12 +2840,17 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 pass
         finally:
-            if unix_srv is not None:
-                unix_srv.server_close()
-            if health_started and health_srv is not None:
-                health_srv.shutdown()
-            if health_srv is not None:
-                health_srv.server_close()
+            try:
+                if unix_srv is not None:
+                    unix_srv.server_close()
+            finally:
+                try:
+                    if health_started and health_srv is not None:
+                        health_srv.shutdown()
+                    if health_srv is not None:
+                        health_srv.server_close()
+                finally:
+                    backend.close()
         return 0
 
     srv: DockerCtlHTTPServer | None = None
@@ -2866,6 +2871,9 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             pass
     finally:
-        if srv is not None:
-            srv.server_close()
+        try:
+            if srv is not None:
+                srv.server_close()
+        finally:
+            backend.close()
     return 0

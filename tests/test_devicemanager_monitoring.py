@@ -2175,6 +2175,31 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+            # 5. dm.prepare_unix_socket_path rejects symlinked sock_dir (even in RUNTIME_DIRECTORY) before chmod/chown
+            import os as _os
+            import stat as _stat
+
+            victim_dir = root / "dm-sock-target"
+            victim_dir.mkdir()
+            if _os.name != "nt":
+                _os.chmod(victim_dir, 0o755)
+            sym_sock_dir = root / "dm-sock-symlink"
+            try:
+                sym_sock_dir.symlink_to(victim_dir, target_is_directory=True)
+                can_sym_sock = True
+            except OSError:
+                can_sym_sock = False
+            if can_sym_sock:
+                with (
+                    patch.dict("os.environ", {"RUNTIME_DIRECTORY": str(sym_sock_dir)}, clear=False),
+                    patch.object(dm.os, "chmod") as dm_chmod_spy,
+                ):
+                    with self.assertRaises(NotADirectoryError):
+                        dm.prepare_unix_socket_path(sym_sock_dir / "http.sock")
+                dm_chmod_spy.assert_not_called()
+                if _os.name != "nt":
+                    self.assertEqual(_stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

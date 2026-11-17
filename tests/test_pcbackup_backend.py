@@ -2832,6 +2832,62 @@ class PcBackupBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_round3_pcbackup_load_state_dangling_manifest_and_stray_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            # 1. Stray symlink / directory in sessions/ is never unlinked during _load_state
+            st_stray = root / "pb-stray-state"
+            (st_stray / "sessions").mkdir(parents=True)
+            stray_target = root / "stray-keep.json"
+            stray_target.write_text('{"keep":true}', encoding="utf-8")
+            stray_dir = st_stray / "sessions" / "sessdir01-commit.json"
+            stray_dir.mkdir()
+            stray_sym = st_stray / "sessions" / "sesssym01-offsets.json"
+            stray_dangling = st_stray / "sessions" / "sessdangling-commit.json"
+            try:
+                stray_sym.symlink_to(stray_target)
+                stray_dangling.symlink_to(root / "missing-stray-target.json")
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+
+            PcBackupBackend(state_dir=st_stray, pool_mount=pool_mount, owner_id="u10001")
+            self.assertTrue(stray_dir.is_dir())
+            if can_symlink:
+                self.assertTrue(stray_sym.is_symlink())
+                self.assertTrue(stray_dangling.is_symlink())
+                self.assertEqual(stray_target.read_text(encoding="utf-8"), '{"keep":true}')
+
+            # 2. Dangling symlink at manifests/<jid>.json with legacy committedManifest fails closed with NON_REGULAR_FILE
+            if can_symlink:
+                st_dang = root / "pb-dangling-manifest"
+                (st_dang / "manifests").mkdir(parents=True)
+                missing_target = root / "should-never-be-created.json"
+                dangling_manifest = st_dang / "manifests" / "pc-job-123456.json"
+                dangling_manifest.symlink_to(missing_target)
+                atomic_write_private_json(
+                    st_dang / "pcbackup-jobs.json",
+                    {
+                        "jobs": [
+                            {
+                                "id": "pc-job-123456",
+                                "pcName": "PC",
+                                "sourcePath": "C:/Backup",
+                                "nasTargetPath": "/nas/pool0/u10001/data/Backup",
+                                "committedManifest": {"a.txt": {"size": 1, "sha256": "0" * 64}},
+                            }
+                        ]
+                    },
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_man:
+                    PcBackupBackend(state_dir=st_dang, pool_mount=pool_mount, owner_id="u10001")
+                self.assertEqual(ctx_man.exception.code, "NON_REGULAR_FILE")
+                self.assertFalse(missing_target.exists())
+                self.assertTrue(dangling_manifest.is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

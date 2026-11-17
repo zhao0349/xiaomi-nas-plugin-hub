@@ -110,9 +110,13 @@ def prepare_unix_socket_path(
                 os.chmod(new_dir, dir_mode)
             except OSError:
                 pass
-    elif not sock_dir.is_dir():
-        raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
     else:
+        try:
+            dir_st = os.lstat(sock_dir)
+        except OSError as exc:
+            raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}") from exc
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
         runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
         dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
         if runtime_dir_env:

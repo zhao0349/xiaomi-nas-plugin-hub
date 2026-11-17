@@ -3440,13 +3440,17 @@ def run_download_cli(
             except KeyboardInterrupt:
                 pass
         finally:
-            backend.close()
-            if unix_srv is not None:
-                unix_srv.server_close()
-            if health_started and health_srv is not None:
-                health_srv.shutdown()
-            if health_srv is not None:
-                health_srv.server_close()
+            try:
+                if unix_srv is not None:
+                    unix_srv.server_close()
+            finally:
+                try:
+                    if health_started and health_srv is not None:
+                        health_srv.shutdown()
+                    if health_srv is not None:
+                        health_srv.server_close()
+                finally:
+                    backend.close()
         return 0
 
     srv: DownloadHTTPServer | None = None
@@ -3467,7 +3471,9 @@ def run_download_cli(
         except KeyboardInterrupt:
             pass
     finally:
-        backend.close()
-        if srv is not None:
-            srv.server_close()
+        try:
+            if srv is not None:
+                srv.server_close()
+        finally:
+            backend.close()
     return 0

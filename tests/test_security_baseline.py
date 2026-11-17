@@ -2926,6 +2926,30 @@ class SecurityBaselineTest(unittest.TestCase):
                     sbx_bad.create_subdirectory("/nas/pool0/u10001/data", "Sub")
                 self.assertEqual(ctx_sym_anc.exception.code, "SYMLINK_ESCAPE_DENIED")
 
+            # 4. prepare_unix_socket_path rejects symlinked sock_dir even inside RUNTIME_DIRECTORY before chmod/chown
+            from hub.security import prepare_unix_socket_path
+
+            victim_dir = root / "sock-target"
+            victim_dir.mkdir()
+            if os.name != "nt":
+                os.chmod(victim_dir, 0o755)
+            sym_sock_dir = root / "sock-symlink"
+            try:
+                sym_sock_dir.symlink_to(victim_dir, target_is_directory=True)
+                can_sym_sock = True
+            except OSError:
+                can_sym_sock = False
+            if can_sym_sock:
+                with (
+                    unittest.mock.patch.dict("os.environ", {"RUNTIME_DIRECTORY": str(sym_sock_dir)}, clear=False),
+                    unittest.mock.patch("hub.security.os.chmod") as chmod_spy,
+                ):
+                    with self.assertRaises(NotADirectoryError):
+                        prepare_unix_socket_path(sym_sock_dir / "http.sock")
+                chmod_spy.assert_not_called()
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()
