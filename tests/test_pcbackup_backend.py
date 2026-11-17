@@ -2764,7 +2764,7 @@ class PcBackupBackendTest(unittest.TestCase):
                         offset=0,
                         chunk_bytes=payload,
                     )
-                    backend.commit_session(job_id=job_pause["id"], session_id=plan["sessionId"])
+                    backend.commit_incremental_sync(job_id=job_pause["id"], session_id=plan["sessionId"])
                 finally:
                     os.umask(prev_umask)
                 target_file = data_root / "BackupTarget2" / "sub" / "nested" / "doc.txt"

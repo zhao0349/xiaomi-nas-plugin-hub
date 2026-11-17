@@ -2909,7 +2909,8 @@ class SecurityBaselineTest(unittest.TestCase):
                     sub = sbx.create_subdirectory("/nas/pool0/u10001/data", "FreshDir")
                 finally:
                     os.umask(prev_umask)
-                self.assertEqual(sub.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(sub, "/nas/pool0/u10001/data/FreshDir")
+                self.assertEqual((pool_mount / "u10001" / "data" / "FreshDir").stat().st_mode & 0o777, 0o755)
 
             real_parent = root / "real-parent"
             real_parent.mkdir()

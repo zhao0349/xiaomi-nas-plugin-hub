@@ -462,23 +462,71 @@ def cgi_main() -> None:
     sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
 
 
+def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
+    missing: list[Path] = []
+    curr = dir_path
+    while not curr.exists() and not curr.is_symlink():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=mode, exist_ok=True)
+        try:
+            os.chmod(new_dir, mode)
+        except OSError:
+            pass
+
+
+def _chmod_public_tree(tree_root: Path) -> None:
+    for item in (tree_root, *(p for p in tree_root.rglob('*'))):
+        if item.is_symlink():
+            continue
+        try:
+            if item.is_dir():
+                os.chmod(item, 0o755)
+            elif item.is_file():
+                cur_mode = stat.S_IMODE(item.stat().st_mode)
+                is_exec = item.suffix in ('.cgi', '.sh') or bool(cur_mode & 0o111)
+                os.chmod(item, 0o755 if is_exec else 0o644)
+        except OSError:
+            pass
+
+
 def install(user_id: str, root: Path, catalog: Path) -> None:
     nginx = render_nginx(user_id)
     def target(path: str | Path) -> Path:
         return root / Path(path).as_posix().lstrip('/')
     base = target(BASE)
     runtime = base / 'current'
-    runtime.mkdir(parents=True, exist_ok=True)
+    _mkdir_traversable(runtime, 0o755)
+    for d in (base, runtime):
+        if d.is_dir() and not d.is_symlink():
+            try:
+                os.chmod(d, 0o755)
+            except OSError:
+                pass
     # The payload contains only project sources and the already verified public catalog.
     for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
         source = SOURCE / directory
-        if source.resolve() != (runtime / directory).resolve():
-            shutil.copytree(source, runtime / directory, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
-    if catalog.resolve() != (base / 'catalog').resolve():
-        shutil.copytree(catalog, base / 'catalog', dirs_exist_ok=True)
+        dst_dir = runtime / directory
+        _mkdir_traversable(dst_dir.parent, 0o755)
+        if source.resolve() != dst_dir.resolve():
+            shutil.copytree(source, dst_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
+        _chmod_public_tree(dst_dir)
+    if (runtime / 'adapters').is_dir() and not (runtime / 'adapters').is_symlink():
+        try:
+            os.chmod(runtime / 'adapters', 0o755)
+        except OSError:
+            pass
+    catalog_dst = base / 'catalog'
+    if catalog.resolve() != catalog_dst.resolve():
+        _mkdir_traversable(catalog_dst, 0o755)
+        shutil.copytree(catalog, catalog_dst, dirs_exist_ok=True)
+    _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
     atomic_write_json(base / 'native-entry.json', entry_descriptor(), mode=0o644)
-    atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'])
+    atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'], mode=0o644)
     for name in ('native-api.cgi', 'native-page.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
     for name, generator in (
@@ -514,10 +562,20 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service),
         ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx),
     ):
-        p = target(path); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding='utf-8', newline='\n')
+        p = target(path)
+        _mkdir_traversable(p.parent, 0o755)
+        p.write_text(text, encoding='utf-8', newline='\n')
+        try:
+            os.chmod(p, 0o644)
+        except OSError:
+            pass
     icon = target('/data/plugin/www/icon/pluginhub.icon')
-    icon.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_traversable(icon.parent, 0o755)
     shutil.copyfile(SOURCE / 'hub/web/icon.png', icon)
+    try:
+        os.chmod(icon, 0o644)
+    except OSError:
+        pass
 
 
 def main() -> None:

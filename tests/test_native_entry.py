@@ -991,6 +991,67 @@ class NativeEntryTest(unittest.TestCase):
             self.assertIn('Content-Type: application/json\r\n', raw_cgi)
             self.assertNotIn('X-Bad', raw_cgi)
 
+    def test_native_entry_install_preserves_traversable_and_secret_modes_under_restrictive_umask(self):
+        import os
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / 'src-catalog'
+            catalog.mkdir()
+            (catalog / 'catalog.json').write_text('{}', encoding='utf-8')
+            (catalog / 'repository-public.pem').write_text('PUB', encoding='utf-8')
+
+            prev_umask = os.umask(0o077)
+            try:
+                install('u10001', root, catalog)
+            finally:
+                os.umask(prev_umask)
+
+            base = root / 'data/plugin/plugin-hub'
+            runtime = base / 'current'
+            icon = root / 'data/plugin/www/icon/pluginhub.icon'
+            nginx_conf = root / 'etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf'
+            svc_unit = root / 'etc/systemd/system/xiaomi-plugin-hub.service'
+
+            self.assertTrue(icon.is_file())
+            self.assertTrue(nginx_conf.is_file())
+            self.assertTrue(svc_unit.is_file())
+            self.assertTrue((base / 'catalog/catalog.json').is_file())
+
+            if os.name != 'nt':
+                for pub_dir in (
+                    base,
+                    runtime,
+                    base / 'catalog',
+                    runtime / 'hub' / 'web',
+                    runtime / 'adapters' / 'hub-store',
+                    icon.parent,
+                ):
+                    self.assertEqual(stat.S_IMODE(pub_dir.stat().st_mode), 0o755)
+                for pub_file in (
+                    icon,
+                    nginx_conf,
+                    svc_unit,
+                    base / 'native-entry.json',
+                    base / 'catalog' / 'catalog.json',
+                    runtime / 'hub' / 'web' / 'config',
+                    runtime / 'hub' / 'web' / 'index.html',
+                ):
+                    self.assertEqual(stat.S_IMODE(pub_file.stat().st_mode), 0o644)
+                for cgi_file in (
+                    runtime / 'adapters' / 'hub-store' / 'native-api.cgi',
+                    runtime / 'adapters' / 'hub-store' / 'native-page.cgi',
+                ):
+                    self.assertEqual(stat.S_IMODE(cgi_file.stat().st_mode), 0o755)
+                for priv_file in (
+                    base / 'native-access.json',
+                    base / 'admin-token',
+                    base / 'session-signing.key',
+                    base / 'gateway-proxy-token',
+                ):
+                    self.assertEqual(stat.S_IMODE(priv_file.stat().st_mode), 0o600)
+
 
 if __name__ == '__main__':
     unittest.main()

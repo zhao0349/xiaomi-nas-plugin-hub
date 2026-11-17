@@ -246,6 +246,17 @@ def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
             link_path,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
+        for item in (link_path, *(p for p in link_path.rglob("*"))):
+            if item.is_symlink():
+                continue
+            try:
+                if item.is_dir():
+                    os.chmod(item, 0o755)
+                elif item.is_file():
+                    cur_mode = stat.S_IMODE(item.stat().st_mode)
+                    os.chmod(item, 0o755 if (cur_mode & 0o111) else 0o644)
+            except OSError:
+                pass
         return
     try:
         os.replace(tmp_link, link_path)
@@ -598,11 +609,37 @@ class HubInstaller:
             if not create:
                 return motrix_dir, service_uid, service_gid, None
             _mkdir_traversable(motrix_dir.parent, 0o755)
+            for shared_ancestor in (self._host("/data/backup"), self._host("/data/backup/plugins")):
+                try:
+                    anc_lst = os.lstat(shared_ancestor)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
+                    raise HubError(f"Refusing non-directory shared backup ancestor: {shared_ancestor}")
+                if (stat.S_IMODE(anc_lst.st_mode) & 0o755) != 0o755:
+                    try:
+                        os.chmod(shared_ancestor, 0o755)
+                    except OSError:
+                        pass
             motrix_dir.mkdir(mode=dir_mode, exist_ok=True)
             lst = os.lstat(motrix_dir)
 
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
             raise HubError(f"Refusing non-directory Motrix credential directory: {motrix_dir}")
+
+        if create:
+            for shared_ancestor in (self._host("/data/backup"), self._host("/data/backup/plugins")):
+                try:
+                    anc_lst = os.lstat(shared_ancestor)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
+                    raise HubError(f"Refusing non-directory shared backup ancestor: {shared_ancestor}")
+                if (stat.S_IMODE(anc_lst.st_mode) & 0o755) != 0o755:
+                    try:
+                        os.chmod(shared_ancestor, 0o755)
+                    except OSError:
+                        pass
 
         if os.name != "nt":
             dir_flags = (
@@ -1053,7 +1090,8 @@ class HubInstaller:
                 and not legacy_compose.is_symlink()
                 and legacy_compose.is_dir()
             ):
-                persistent_compose.mkdir(parents=True, exist_ok=True)
+                _mkdir_traversable(self._host("/data/backup/plugins"), 0o755)
+                _mkdir_traversable(persistent_compose, 0o700)
                 for old_proj in sorted(legacy_compose.iterdir()):
                     if old_proj.is_symlink() or not old_proj.is_dir() or old_proj.name in (".", ".."):
                         continue
@@ -1077,7 +1115,8 @@ class HubInstaller:
                     )
                 )
                 parent_dir = target_state.parent
-                parent_dir.mkdir(parents=True, exist_ok=True)
+                _mkdir_traversable(self._host("/data/backup/plugins"), 0o755)
+                _mkdir_traversable(parent_dir, 0o700)
                 temp_dir = Path(tempfile.mkdtemp(prefix=".state-migrate-", dir=str(parent_dir)))
                 try:
                     if source_etc is not None:
@@ -1384,6 +1423,11 @@ class HubInstaller:
                 _replace_tree_or_file(staging_dir / "ui", ui_target)
                 _link_or_copy_dir(ui_target, www_link)
                 _replace_tree_or_file(staging_dir / "icon", icon_target)
+                if icon_target.is_file() and not icon_target.is_symlink():
+                    try:
+                        os.chmod(icon_target, 0o644)
+                    except OSError:
+                        pass
 
                 svc_extra = (
                     {"__NAS_IP__": extra_vars["__NAS_IP__"]}

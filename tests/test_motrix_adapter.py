@@ -561,6 +561,58 @@ class MotrixAdapterTest(unittest.TestCase):
                         self.assertNotEqual(svc_tamper.returncode, 0)
                         self.assertIn("PermissionError", svc_tamper.stderr)
 
+    def test_prior_plugin_migration_under_umask_077_keeps_shared_backup_ancestors_traversable_for_motrix(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            catalog_dir = work / "catalog"
+            key_file = work / "keys" / "signing.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=catalog_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["dockerctl", "pcbackup", "motrix"],
+            )
+
+            nas_root = work / "nas-root"
+            legacy_compose = nas_root / "tmp/dockerctl/compose/media"
+            legacy_compose.mkdir(parents=True, exist_ok=True)
+            (legacy_compose / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            legacy_pcbackup = nas_root / "home/u10001/plugin/pcbackup/etc"
+            legacy_pcbackup.mkdir(parents=True, exist_ok=True)
+            (legacy_pcbackup / "jobs.json").write_text("[]\n", encoding="utf-8")
+            op_token = nas_root / "data/motrix-server/data/operator-token"
+            op_token.parent.mkdir(parents=True, exist_ok=True)
+            op_token.write_text("motrix_secret_operator_token_123\n", encoding="utf-8")
+
+            prev_umask = os.umask(0o077)
+            try:
+                installer = HubInstaller(
+                    catalog_dir=catalog_dir,
+                    public_key=catalog_dir / "repository-public.pem",
+                    user_id="u10001",
+                    root=nas_root,
+                    execute_system=False,
+                )
+                self.assertTrue(installer.install("dockerctl")["ok"])
+                self.assertTrue(installer.install("pcbackup")["ok"])
+                self.assertTrue(installer.install("motrix")["ok"])
+            finally:
+                os.umask(prev_umask)
+
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((nas_root / "data/backup").stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((nas_root / "data/backup/plugins").stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((nas_root / "data/backup/plugins/dockerctl").stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((nas_root / "data/backup/plugins/pcbackup").stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((nas_root / "data/backup/plugins/motrix").stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE((nas_root / "data/backup/plugins/motrix/ws-ticket").stat().st_mode), 0o640)
+                self.assertEqual(stat.S_IMODE((nas_root / "data/plugin/www/icon/motrix.icon").stat().st_mode), 0o644)
+
 
 if __name__ == "__main__":
     unittest.main()
