@@ -10524,6 +10524,98 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 b_ex.close()
 
+    def test_round2_audit_idn_pinning_cleanup_health_115_folder_and_data_root_rollback(self) -> None:
+        import socket
+        from unittest import mock
+        from hub.services.cloudsync_service import (
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            _connect_pinned_transfer_socket,
+        )
+
+        # 1. Unicode IDN connect matches Punycode-normalized pinned_addrs without re-querying DNS
+        fake_sock = mock.MagicMock()
+        with (
+            mock.patch("socket.getaddrinfo", side_effect=AssertionError("must not re-query DNS for pinned IDN")),
+            mock.patch("socket.socket", return_value=fake_sock),
+        ):
+            res_sock = _connect_pinned_transfer_socket(
+                ("bücher.example", 443),
+                2.0,
+                scheme="https",
+                allowed_origins=frozenset(),
+                pinned_addrs=(("https", "xn--bcher-kva.example", 443), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]),
+            )
+            self.assertIs(res_sock, fake_sock)
+            fake_sock.connect.assert_called_once_with(("93.184.216.34", 443))
+
+        # 2. Open115TransferAdapter._resolve_folder_cid rejects regular-file category ("1")
+        adapter_115 = Open115TransferAdapter(
+            api_base="https://proapi.115.com",
+            timeout_sec=2.0,
+            part_bytes=65536,
+            map_http_error=RealHttpCloudProviderGateway._map_http_error,
+        )
+        with mock.patch.object(
+            adapter_115,
+            "_request_115",
+            return_value=(200, {"file_id": "fid-file-1", "file_category": "1"}),
+        ):
+            for ensure_flag in (False, True):
+                with self.assertRaises(CloudProviderError) as ctx_not_dir:
+                    adapter_115._resolve_folder_cid("tok", "/NotAFolder", ensure_create=ensure_flag)
+                self.assertEqual(ctx_not_dir.exception.reason, "provider_error")
+
+        # 3. check_connection_health skips probe & preserves state during cleanupIncomplete freeze
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            pool_mount.mkdir()
+            gw = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            b = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-r2-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+            )
+            try:
+                b._state["savedAppId"] = "115-open-884210"
+                b._state["activeAccountId"] = "acct-r2"
+                b._state["accounts"]["acct-r2"] = {
+                    "accountId": "acct-r2",
+                    "accountName": "CleanupAcct",
+                    "accessToken": "tok-r2",
+                    "refreshToken": "ref-r2",
+                    "schedulerFrozen": True,
+                    "cleanupPendingArtifacts": ["/tmp/pending.part"],
+                    "tasks": [],
+                    "checkpoints": {},
+                    "deferredPartialCleanup": [],
+                }
+                with mock.patch.object(gw, "probe_account_health", side_effect=AssertionError("must not probe frozen cleanup")):
+                    st_health = b.check_connection_health()
+                self.assertIsNone(st_health["exceptionType"])
+                self.assertTrue(st_health["cleanupIncomplete"])
+
+                # 4. Download create_task rollback stops at data_root, never removing <owner>/data or <owner>
+                b._state["accounts"]["acct-r2"]["schedulerFrozen"] = False
+                b._state["accounts"]["acct-r2"]["cleanupPendingArtifacts"] = []
+                with mock.patch.object(b, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        b.create_task(
+                            name="RollbackLeafOnly",
+                            direction="download",
+                            nas_path="/nas/pool0/u10001/data/OnlyThisSubdir",
+                            cloud_path="/CloudLeaf",
+                            schedule="manual",
+                        )
+                self.assertTrue((pool_mount / "u10001" / "data").is_dir())
+                self.assertFalse((pool_mount / "u10001" / "data" / "OnlyThisSubdir").exists())
+            finally:
+                b.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

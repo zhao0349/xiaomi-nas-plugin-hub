@@ -406,6 +406,18 @@ def _extract_btih_hex(uri: str) -> str | None:
     return None
 
 
+def _path_present(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 class MotrixServerRpcDriver:
     """Loopback driver for `motrix-server:2.0.0-beta.40` operator HTTP RPC (`/rpc/command/:channel`, `/rpc/query/:channel`).
 
@@ -426,8 +438,9 @@ class MotrixServerRpcDriver:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _read_operator_token(self) -> str | None:
-        if self.operator_token_file is None or not self.operator_token_file.exists():
+        if not _path_present(self.operator_token_file):
             return None
+        assert self.operator_token_file is not None
         tok = read_regular_file_bytes(self.operator_token_file, max_bytes=4096).decode("utf-8").strip()
         return tok or None
 
@@ -725,8 +738,9 @@ class QbittorrentWebApiDriver:
         self._login_gen = 0
 
     def _login_if_configured(self) -> None:
-        if self.credentials_file is None or not self.credentials_file.exists():
+        if not _path_present(self.credentials_file):
             return
+        assert self.credentials_file is not None
         with self._auth_lock:
             try:
                 creds = json.loads(read_regular_file_bytes(self.credentials_file, max_bytes=8192).decode("utf-8"))
@@ -767,8 +781,8 @@ class QbittorrentWebApiDriver:
                     "本机 qBittorrent Web API 凭据校验未通过",
                     int(HTTPStatus.BAD_GATEWAY),
                 )
-            self._authenticated = True
             self._login_gen += 1
+            self._authenticated = True
 
     def _request(
         self,
@@ -788,17 +802,16 @@ class QbittorrentWebApiDriver:
             if mark_add_rejected:
                 setattr(err, "add_rejected", True)
             raise err
-        if not self._authenticated and self.credentials_file is not None and self.credentials_file.exists():
-            try:
-                with self._auth_lock:
-                    if not self._authenticated:
-                        self._login_if_configured()
-            except Exception as exc:
-                if mark_add_rejected:
-                    setattr(exc, "add_rejected", True)
-                raise
+        with self._auth_lock:
+            if not self._authenticated and _path_present(self.credentials_file):
+                try:
+                    self._login_if_configured()
+                except Exception as exc:
+                    if mark_add_rejected:
+                        setattr(exc, "add_rejected", True)
+                    raise
+            auth_gen = self._login_gen
 
-        auth_gen = self._login_gen
         data = urllib.parse.urlencode(form_fields).encode("utf-8") if form_fields is not None else (b"" if method == "POST" else None)
         headers = {"Referer": self.api_url}
         if form_fields is not None or method == "POST":
@@ -819,7 +832,7 @@ class QbittorrentWebApiDriver:
             exc.close()
             if code == 404 and allow_404_fallback:
                 return 404, b""
-            if code == 403 and self.credentials_file is not None and self.credentials_file.exists():
+            if code == 403 and _path_present(self.credentials_file):
                 try:
                     with self._auth_lock:
                         if self._login_gen == auth_gen:
@@ -1489,7 +1502,7 @@ class DownloadBackend:
         task_id = str(task.get("id") or "")
         if SAFE_TASK_ID_RE.fullmatch(task_id):
             snap_path = self._task_snapshot_file(task_id)
-            if snap_path.is_file():
+            if _path_present(snap_path):
                 try:
                     loaded = read_private_json(snap_path, default=None, max_bytes=MAX_TASK_SNAPSHOT_BYTES)
                     if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
@@ -1535,7 +1548,7 @@ class DownloadBackend:
         task_id = str(task.get("id") or "")
         if SAFE_TASK_ID_RE.fullmatch(task_id):
             v_path = self._task_verified_file(task_id)
-            if v_path.is_file():
+            if _path_present(v_path):
                 try:
                     loaded = read_private_json(v_path, default=None, max_bytes=MAX_VERIFIED_MANIFEST_BYTES)
                     if isinstance(loaded, dict) and isinstance(loaded.get("stats"), dict):
@@ -1589,13 +1602,14 @@ class DownloadBackend:
         task_id = str(entry.get("id") or "")
         if SAFE_TASK_ID_RE.fullmatch(task_id):
             cm_path = self._task_cleanup_manifest_file(task_id)
-            if cm_path.is_file():
+            if _path_present(cm_path):
                 try:
                     loaded = read_private_json(cm_path, default=None, max_bytes=MAX_CLEANUP_MANIFEST_BYTES)
                     if isinstance(loaded, dict):
                         return loaded
                 except SecurityBoundaryError:
-                    return {}
+                    inline_manifest = entry.get("preDeleteManifest")
+                    return dict(inline_manifest) if isinstance(inline_manifest, dict) else {}
         inline_manifest = entry.get("preDeleteManifest")
         return dict(inline_manifest) if isinstance(inline_manifest, dict) else {}
 
@@ -1652,23 +1666,36 @@ class DownloadBackend:
                         isinstance(inline_manifest, dict)
                         and inline_manifest
                         and SAFE_TASK_ID_RE.fullmatch(eid)
-                        and not self._task_cleanup_manifest_file(eid).is_file()
                     ):
-                        self._save_task_cleanup_manifest_locked(eid, inline_manifest)
-                    migrated_legacy = True
+                        cm_path = self._task_cleanup_manifest_file(eid)
+                        if not _path_present(cm_path):
+                            self._save_task_cleanup_manifest_locked(eid, inline_manifest)
+                            migrated_legacy = True
+                        elif cm_path.is_symlink():
+                            entry["preDeleteManifest"] = inline_manifest
+                        else:
+                            migrated_legacy = True
+                    else:
+                        migrated_legacy = True
             retained_cleanup_ids = (
                 {str(c.get("id") or "") for c in cancelled_pending if c.get("deleteWithFiles")}
                 | {str(f.get("id") or "") for f in pending_file_cleanup}
             )
             retained_snap_ids = {str(t.get("id") or "") for t in tasks} | retained_cleanup_ids
             for snap_file in self.snapshots_dir.glob("*.json"):
-                if snap_file.stem not in retained_snap_ids and not snap_file.is_symlink():
+                if snap_file.stem not in retained_snap_ids and (
+                    snap_file.is_symlink() or snap_file.is_file()
+                ):
                     snap_file.unlink(missing_ok=True)
             for ver_file in self.verified_dir.glob("*.json"):
-                if ver_file.stem not in retained_snap_ids and not ver_file.is_symlink():
+                if ver_file.stem not in retained_snap_ids and (
+                    ver_file.is_symlink() or ver_file.is_file()
+                ):
                     ver_file.unlink(missing_ok=True)
             for cm_file in self.cleanup_manifests_dir.glob("*.json"):
-                if cm_file.stem not in retained_cleanup_ids and not cm_file.is_symlink():
+                if cm_file.stem not in retained_cleanup_ids and (
+                    cm_file.is_symlink() or cm_file.is_file()
+                ):
                     cm_file.unlink(missing_ok=True)
             return {
                 "downloadLimitMib": max(5, min(500, _safe_int(loaded.get("downloadLimitMib"), default_dl))),
@@ -3098,7 +3125,7 @@ class DownloadBackend:
             self.driver.apply_action(gid, "delete")
             del_prev = copy.deepcopy(self._state)
             del_cleanup_ids: set[str] = set()
-            had_cm_before = self._task_cleanup_manifest_file(task_id).is_file()
+            had_cm_before = _path_present(self._task_cleanup_manifest_file(task_id))
             try:
                 if delete_with_files:
                     self._enqueue_pending_file_cleanup_locked(task, pre_delete_manifest)

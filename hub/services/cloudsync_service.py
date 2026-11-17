@@ -1411,7 +1411,11 @@ def _connect_pinned_transfer_socket(
     pinned_addrs: tuple[tuple[str, str, int], list[tuple[Any, ...]]] | None = None,
 ) -> socket.socket:
     host, port = address
-    clean_host = host.strip("[]").lower().rstrip(".")
+    raw_clean_host = host.strip("[]").lower().rstrip(".")
+    try:
+        clean_host = raw_clean_host.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        clean_host = raw_clean_host
     target_key = (scheme, clean_host, int(port))
     if pinned_addrs is not None and pinned_addrs[0] == target_key and pinned_addrs[1]:
         infos = pinned_addrs[1]
@@ -2045,6 +2049,9 @@ class Open115TransferAdapter:
                 info = info[0] if info else {}
             if not isinstance(info, dict):
                 raise CloudProviderError("provider_error", "115 目录详情格式非法")
+            raw_cat = info.get("file_category") if info.get("file_category") is not None else info.get("fc")
+            if raw_cat is not None and str(raw_cat).strip() != "0":
+                raise CloudProviderError("provider_error", f"115 云端路径不是目录: {norm}")
             cid = str(info.get("file_id") or "").strip()
             if not cid:
                 raise CloudProviderError("provider_error", f"115 云端目录不存在: {norm}")
@@ -2066,18 +2073,24 @@ class Open115TransferAdapter:
                 if isinstance(info, list) and info:
                     info = info[0]
                 if isinstance(info, dict):
+                    raw_cat = info.get("file_category") if info.get("file_category") is not None else info.get("fc")
+                    if raw_cat is not None and str(raw_cat).strip() != "0":
+                        raise CloudProviderError("provider_error", f"115 云端路径存在同名非目录文件: {cur_path}")
                     found_cid = str(info.get("file_id") or "").strip()
             except CloudProviderError as exc:
-                if exc.reason in ("auth_expired", "invalid_app_id"):
+                if exc.reason in ("auth_expired", "invalid_app_id") or "同名非目录文件" in exc.message:
                     raise
             if not found_cid:
                 children = self._list_children(access_token, cur_cid)
                 for child in children:
                     raw_fc = child.get("fc")
                     fc_str = str(raw_fc).strip() if raw_fc is not None else ""
-                    if fc_str == "0" and str(child.get("fn") or "") == seg:
-                        found_cid = str(child.get("fid") or "").strip()
-                        break
+                    if str(child.get("fn") or "") == seg:
+                        if fc_str == "0":
+                            found_cid = str(child.get("fid") or "").strip()
+                            break
+                        if fc_str:
+                            raise CloudProviderError("provider_error", f"115 云端路径存在同名非目录文件: {cur_path}")
             if not found_cid:
                 _, mk_data = self._request_115(
                     "POST",
@@ -5330,7 +5343,10 @@ class CloudSyncBackend:
             active_id = self._state.get("activeAccountId")
             if not active_id or active_id not in self._state["accounts"]:
                 return self.get_status()
-            access_tok = str(self._state["accounts"][active_id].get("accessToken") or "")
+            acct = self._state["accounts"][active_id]
+            if not isinstance(acct, dict) or acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
+                return self.get_status()
+            access_tok = str(acct.get("accessToken") or "")
 
         used_access_tok = access_tok
         try:
@@ -5351,10 +5367,14 @@ class CloudSyncBackend:
                 self.gateway.probe_account_health(self.provider_id, saved_app_id, renewed_tok)
 
             with self._lifecycle_lock, self._lock:
+                cur_acct = self._state["accounts"].get(active_id)
                 if (
                     int(self._state["sessionEpoch"]) == expected_epoch
                     and self._state.get("activeAccountId") == active_id
                     and str(self._state.get("savedAppId") or "") == saved_app_id
+                    and isinstance(cur_acct, dict)
+                    and not cur_acct.get("schedulerFrozen")
+                    and not cur_acct.get("cleanupPendingArtifacts")
                 ):
                     prev_exc = self._state.get("exceptionType")
                     self._state["exceptionType"] = None
@@ -5377,13 +5397,16 @@ class CloudSyncBackend:
                 "auth_expired": "auth_expired",
             }.get(exc.reason, "network_unreachable")
             with self._lifecycle_lock, self._lock:
+                cur_acct = self._state["accounts"].get(active_id)
                 if (
                     int(self._state["sessionEpoch"]) == expected_epoch
                     and self._state.get("activeAccountId") == active_id
                     and str(self._state.get("savedAppId") or "") == saved_app_id
+                    and isinstance(cur_acct, dict)
+                    and not cur_acct.get("schedulerFrozen")
+                    and not cur_acct.get("cleanupPendingArtifacts")
                 ):
-                    cur_acct = self._state["accounts"].get(active_id)
-                    cur_live_tok = str(cur_acct.get("accessToken") or "").strip() if isinstance(cur_acct, dict) else ""
+                    cur_live_tok = str(cur_acct.get("accessToken") or "").strip()
                     if mapped != "auth_expired" or not cur_live_tok or cur_live_tok == used_access_tok:
                         prev_exc = self._state.get("exceptionType")
                         self._state["exceptionType"] = mapped
@@ -5539,8 +5562,8 @@ class CloudSyncBackend:
                 norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
             else:
                 _, host_target = self.sandbox.normalize_logical_and_host_path(nas_path)
-                rel_segs = host_target.relative_to(self.sandbox.pool_mount).parts
-                probe = self.sandbox.pool_mount
+                rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                probe = self.sandbox.data_root
                 missing_segs: list[Path] = []
                 for seg in rel_segs:
                     probe = probe / seg

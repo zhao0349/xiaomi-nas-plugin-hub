@@ -3392,6 +3392,104 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(b._state["cancelledPending"], [])
             self.assertFalse(partial_file.exists())
 
+    def test_round2_audit_dangling_symlinks_and_qb_concurrent_login_gen(self) -> None:
+        from unittest import mock
+        from hub.services.download_service import MotrixServerRpcDriver, QbittorrentWebApiDriver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+
+            # 1. Dangling symlinks on operator_token_file / credentials_file fail closed instead of skipping auth
+            dangling_tok = root / "dangling-token"
+            dangling_cred = root / "dangling-creds.json"
+            try:
+                dangling_tok.symlink_to(root / "missing-token-target")
+                dangling_cred.symlink_to(root / "missing-cred-target")
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+
+            if can_symlink:
+                mot_sym = MotrixServerRpcDriver(api_url="http://127.0.0.1:8080", operator_token_file=dangling_tok)
+                with self.assertRaises(SecurityBoundaryError):
+                    mot_sym._read_operator_token()
+
+                qb_sym = QbittorrentWebApiDriver(api_url="http://127.0.0.1:18088", credentials_file=dangling_cred)
+                with self.assertRaises(SecurityBoundaryError):
+                    qb_sym._request("GET", "/api/v2/torrents/info")
+
+                # 2. DownloadBackend._load_state survives dangling symlink at cleanup_manifests/<id>.json
+                #    and purges orphaned symlinks in snapshots/verified/cleanup_manifests
+                st_dir = root / "dl-sym-state"
+                (st_dir / "snapshots").mkdir(parents=True)
+                (st_dir / "verified").mkdir(parents=True)
+                (st_dir / "cleanup_manifests").mkdir(parents=True)
+                orphan_snap = st_dir / "snapshots" / "orphan.json"
+                orphan_snap.symlink_to(root / "never-touched-target")
+                retained_cm = st_dir / "cleanup_manifests" / "qb-task-ret01.json"
+                retained_cm.symlink_to(root / "never-touched-cm-target")
+                state_payload = {
+                    "downloadLimitMib": 80,
+                    "uploadLimitMib": 20,
+                    "tasks": [],
+                    "cancelledPending": [],
+                    "pendingFileCleanup": [
+                        {
+                            "id": "qb-task-ret01",
+                            "savePath": "/nas/pool0/u10001/data/Ret",
+                            "preDeleteManifest": {"files": [{"path": "x.bin", "size": 1}]},
+                        }
+                    ],
+                }
+                (st_dir / "qbittorrent-state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+                drv = StubDownloadDriver()
+                b_sym = DownloadBackend(
+                    provider_id="qbittorrent",
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=drv,
+                    require_pool_mount=True,
+                    mount_checker=lambda _p: False,
+                )
+                self.assertFalse(orphan_snap.is_symlink())
+                self.assertTrue(retained_cm.is_symlink())
+                loaded_cm = b_sym._load_task_cleanup_manifest_locked(b_sym._state["pendingFileCleanup"][0])
+                self.assertEqual(loaded_cm, {"files": [{"path": "x.bin", "size": 1}]})
+
+            # 3. QbittorrentWebApiDriver concurrent initial login increments _login_gen before _authenticated=True
+            cred_ok = root / "qb-creds.json"
+            cred_ok.write_text(json.dumps({"username": "admin", "password": "pw"}), encoding="utf-8")
+            qb = QbittorrentWebApiDriver(api_url="http://127.0.0.1:18088", credentials_file=cred_ok)
+
+            class _FakeResp:
+                def __init__(self, status: int, body: bytes) -> None:
+                    self.status = status
+                    self._body = body
+
+                def read(self, _n: int = -1) -> bytes:
+                    return self._body
+
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *_args: Any) -> None:
+                    return None
+
+            def fake_open(req: Any, timeout: float = 8.0) -> _FakeResp:
+                if req.full_url.endswith("/api/v2/auth/login"):
+                    return _FakeResp(200, b"Ok.")
+                return _FakeResp(200, b"[]")
+
+            with mock.patch.object(qb._opener, "open", side_effect=fake_open):
+                status, body = qb._request("GET", "/api/v2/torrents/info")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b"[]")
+            self.assertTrue(qb._authenticated)
+            self.assertEqual(qb._login_gen, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
