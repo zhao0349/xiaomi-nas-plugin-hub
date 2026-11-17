@@ -457,6 +457,8 @@ def _default_rclone_runner(
 
         out_str = "".join(stdout_tail)
         err_str = "".join(stderr_tail)
+        if not stalled and stop_event is not None and stop_event.is_set() and proc.poll() != 0:
+            aborted = True
         if aborted:
             return 130, out_str, (err_str + "\nrclone copy aborted on service shutdown").lstrip("\n")
         if stalled:

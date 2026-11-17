@@ -4468,6 +4468,35 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             popen_spy.assert_not_called()
             self.assertEqual(active_set, set())
 
+            # When stop_event triggers process termination before poll loop enters, rc still normalizes to 130
+            stop_ev2 = threading.Event()
+            active_set2: set[Any] = set()
+
+            class _KilledBeforePollProc:
+                stdout = None
+                stderr = None
+                returncode = -15
+
+                def poll(self) -> int:
+                    stop_ev2.set()
+                    return self.returncode
+
+            with mock.patch("hub.services.webdav_service.subprocess.Popen", return_value=_KilledBeforePollProc()):
+                rc2, _, err2 = wd_mod._default_rclone_runner(
+                    "rclone",
+                    ["copy", "src", "remote:dst"],
+                    dav_url="https://93.184.216.34/dav",
+                    username="",
+                    password="",
+                    timeout_sec=1.0,
+                    stop_event=stop_ev2,
+                    active_procs=active_set2,
+                    active_procs_lock=active_lock,
+                )
+            self.assertEqual(rc2, 130)
+            self.assertIn("aborted", err2)
+            self.assertEqual(active_set2, set())
+
 
 if __name__ == "__main__":
     unittest.main()
