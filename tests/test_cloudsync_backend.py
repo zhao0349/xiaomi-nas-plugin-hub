@@ -10168,6 +10168,361 @@ class CloudSyncBackendTest(unittest.TestCase):
             secret_srv.shutdown()
             secret_srv.server_close()
 
+    def test_round1_audit_cloudsync_redirects_range_chunked_idna_zero_cb_and_umask(self) -> None:
+        import hashlib
+        import io
+        import os
+        import socket
+        import tempfile
+        import threading
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock
+        from hub.services.cloudsync_service import (
+            CloudProviderError,
+            CloudSyncBackend,
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            TransferIoGuard,
+            _HttpHttpsOnlyRedirectHandler,
+            _stream_download_with_range_and_verify,
+            _validate_provider_transfer_url,
+        )
+
+        # 1. URL validator rejects backslashes & malformed IDNA, normalizes Unicode IDN host
+        with self.assertRaises(CloudProviderError):
+            _validate_provider_transfer_url("https://93.184.216.34\\@127.0.0.1/file", context="backslash")
+        with mock.patch(
+            "hub.services.cloudsync_service.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            self.assertEqual(
+                _validate_provider_transfer_url("https://xn--bcher-kva.example/f", context="idn"),
+                "https://xn--bcher-kva.example/f",
+            )
+
+        # 2. _HttpHttpsOnlyRedirectHandler blocks https->http downgrade & strips sensitive headers cross-origin
+        redir = _HttpHttpsOnlyRedirectHandler()
+        with mock.patch(
+            "hub.services.cloudsync_service.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            with self.assertRaises(CloudProviderError) as ctx_down:
+                redir.redirect_request(
+                    urllib.request.Request("https://cdn1.example/a"),
+                    None,
+                    302,
+                    "Found",
+                    {},
+                    "http://cdn1.example/b",
+                )
+            self.assertEqual(ctx_down.exception.reason, "network_error")
+
+            cross_req = urllib.request.Request(
+                "https://cdn1.example/a",
+                headers={
+                    "Authorization": "Bearer sec",
+                    "Cookie": "sid=1",
+                    "x-oss-security-token": "sts",
+                    "x-oss-callback": "cb",
+                    "x-oss-callback-var": "cbv",
+                    "X-Safe-Keep": "ok",
+                },
+            )
+            cross_out = redir.redirect_request(cross_req, None, 302, "Found", {}, "https://cdn2.example/b")
+            assert cross_out is not None
+            for sensitive_hdr in ("Authorization", "Cookie", "x-oss-security-token", "x-oss-callback", "x-oss-callback-var"):
+                self.assertFalse(cross_out.has_header(sensitive_hdr))
+            self.assertEqual(cross_out.get_header("X-safe-keep"), "ok")
+
+            same_req = urllib.request.Request("https://cdn1.example/a", headers={"Authorization": "Bearer sec"})
+            same_out = redir.redirect_request(same_req, None, 302, "Found", {}, "https://cdn1.example/c")
+            assert same_out is not None
+            self.assertEqual(same_out.get_header("Authorization"), "Bearer sec")
+
+        # 3. _stream_download_with_range_and_verify: 206 validation, chunked timeout preservation, & 0755/0644 under umask 0077
+        class _Chunked200AndBad206Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/bad-206-unsolicited":
+                    self.send_response(206)
+                    self.send_header("Content-Length", "3")
+                    self.end_headers()
+                    self.wfile.write(b"abc")
+                    return
+                if self.path == "/bad-206-range":
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes 0-2/5")
+                    self.send_header("Content-Length", "3")
+                    self.end_headers()
+                    self.wfile.write(b"abc")
+                    return
+                if self.path == "/chunked-ok":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"3\r\nabc\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.15)
+                    self.wfile.write(b"3\r\ndef\r\n0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                self.send_error(404)
+
+        srv_dl = ThreadingHTTPServer(("127.0.0.1", 0), _Chunked200AndBad206Handler)
+        threading.Thread(target=srv_dl.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dl = f"http://127.0.0.1:{srv_dl.server_address[1]}"
+                allowed_dl = frozenset({("http", "127.0.0.1", int(srv_dl.server_address[1]))})
+                for url_sub, lstart, exp_sz in (
+                    ("/bad-206-unsolicited", 0, 3),
+                    ("/bad-206-range", 2, 5),
+                ):
+                    with self.assertRaises(CloudProviderError) as ctx_206:
+                        _stream_download_with_range_and_verify(
+                            dl_url=f"{base_dl}{url_sub}",
+                            dl_headers={},
+                            save_root=root / "dl",
+                            rel_posix="sub/f.bin",
+                            dest_file=root / "dl" / "sub" / "f.bin",
+                            part_path=root / "part.bin",
+                            expected_size=exp_sz,
+                            expected_sha1_lower="",
+                            local_start=lstart,
+                            global_cursor=0,
+                            total_bytes=exp_sz,
+                            timeout_sec=2.0,
+                            progress_callback=lambda _p, _o, _c: True,
+                            map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                            allowed_origins=allowed_dl,
+                        )
+                    self.assertEqual(ctx_206.exception.reason, "provider_error")
+
+                # Chunked slow stream (>100ms pause between chunks) succeeds & creates 0755 dir / 0644 file under umask 0077
+                prev_umask = os.umask(0o077) if os.name != "nt" else None
+                try:
+                    chunk_dest = root / "dl_chunk" / "nested" / "chunk.bin"
+                    res_chunk = _stream_download_with_range_and_verify(
+                        dl_url=f"{base_dl}/chunked-ok",
+                        dl_headers={},
+                        save_root=root / "dl_chunk",
+                        rel_posix="nested/chunk.bin",
+                        dest_file=chunk_dest,
+                        part_path=root / "chunk.part",
+                        expected_size=6,
+                        expected_sha1_lower=hashlib.sha1(b"abcdef").hexdigest(),
+                        local_start=0,
+                        global_cursor=0,
+                        total_bytes=6,
+                        timeout_sec=2.0,
+                        progress_callback=lambda _p, _o, _c: True,
+                        map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                        allowed_origins=allowed_dl,
+                    )
+                finally:
+                    if prev_umask is not None:
+                        os.umask(prev_umask)
+                self.assertIsNone(res_chunk)
+                self.assertEqual(chunk_dest.read_bytes(), b"abcdef")
+                if os.name != "nt":
+                    self.assertEqual(chunk_dest.stat().st_mode & 0o777, 0o644)
+                    self.assertEqual((root / "dl_chunk" / "nested").stat().st_mode & 0o777, 0o755)
+        finally:
+            srv_dl.shutdown()
+            srv_dl.server_close()
+
+        # 4. 0-byte 115 upload validates dict callback payload & records remoteFileId + committed_prev flush + _execute_transfer_job exception safety
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            up_src = root / "up_zero"
+            up_src.mkdir()
+            (up_src / "empty.txt").write_bytes(b"")
+            (up_src / "prev.txt").write_bytes(b"abc")
+            state_dir = root / "up_state"
+            state_dir.mkdir()
+
+            def state_factory(k: str) -> Path:
+                return state_dir / f"{k}.json"
+
+            # Pre-seed committed manifest for prev.txt without ledger completedFiles entry
+            guard_seed = TransferIoGuard()
+            guard_seed.save_committed_upload_manifest(
+                {"prev.txt": {"size": 3, "sha1": hashlib.sha1(b"abc").hexdigest(), "parentDirId": "cid-root"}},
+                cloud_path="/CloudZero",
+                target_root_id="115:cid-root",
+                upload_state_factory=state_factory,
+            )
+
+            class _ZeroCbHandler(BaseHTTPRequestHandler):
+                cb_payload: dict[str, Any] = {"state": True, "code": 0, "data": "not-a-dict"}
+
+                def log_message(self, *_args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/open/ufile/files"):
+                        raw = json.dumps({
+                            "state": True,
+                            "code": 0,
+                            "count": 1,
+                            "data": [{
+                                "fid": "fid-prev",
+                                "fn": "prev.txt",
+                                "fc": "1",
+                                "fs": 3,
+                                "pc": "pc-prev",
+                                "sha1": hashlib.sha1(b"abc").hexdigest().upper(),
+                            }],
+                        }).encode("utf-8")
+                    elif self.path.startswith("/open/upload/get_token"):
+                        raw = json.dumps({
+                            "state": True,
+                            "code": 0,
+                            "data": {
+                                "endpoint": f"http://127.0.0.1:{srv_115.server_address[1]}",
+                                "AccessKeyId": "ak",
+                                "AccessKeySecret": "sk",
+                                "SecurityToken": "st",
+                            },
+                        }).encode("utf-8")
+                    else:
+                        self.send_error(404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self) -> None:
+                    clen = int(self.headers.get("Content-Length") or 0)
+                    if clen:
+                        self.rfile.read(clen)
+                    if self.path == "/open/folder/get_info":
+                        raw = json.dumps({"state": True, "code": 0, "data": {"file_id": "cid-root"}}).encode("utf-8")
+                    elif self.path == "/open/upload/init":
+                        raw = json.dumps({
+                            "state": True,
+                            "code": 0,
+                            "data": {
+                                "status": 1,
+                                "pick_code": "pk0",
+                                "bucket": "bkt",
+                                "object": "obj0",
+                                "callback": {"callback": "{}", "callback_var": "{}"},
+                            },
+                        }).encode("utf-8")
+                    else:
+                        self.send_error(404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_PUT(self) -> None:
+                    clen = int(self.headers.get("Content-Length") or 0)
+                    if clen:
+                        self.rfile.read(clen)
+                    raw = json.dumps(self.cb_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            srv_115 = ThreadingHTTPServer(("127.0.0.1", 0), _ZeroCbHandler)
+            threading.Thread(target=srv_115.serve_forever, daemon=True).start()
+            try:
+                adapter_115 = Open115TransferAdapter(
+                    api_base=f"http://127.0.0.1:{srv_115.server_address[1]}",
+                    timeout_sec=2.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                with self.assertRaises(CloudProviderError) as ctx_bad_cb:
+                    adapter_115.execute_upload(
+                        access_token="tok",
+                        host_nas_dir=up_src,
+                        cloud_path="/CloudZero",
+                        resume_offset_bytes=0,
+                        progress_callback=lambda _p, _o, _c: True,
+                        upload_state_factory=state_factory,
+                    )
+                self.assertEqual(ctx_bad_cb.exception.reason, "provider_error")
+                # Even though 0-byte upload failed, committed_prev was flushed to transfer ledger
+                flushed_ledger = TransferIoGuard().read_transfer_ledger(upload_state_factory=state_factory)
+                self.assertIn("prev.txt", flushed_ledger["completedFiles"])
+
+                _ZeroCbHandler.cb_payload = {"state": True, "code": 0, "data": {"file_id": "fid-zero-99"}}
+                res_zero = adapter_115.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=up_src,
+                    cloud_path="/CloudZero",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda _p, _o, _c: True,
+                    upload_state_factory=state_factory,
+                )
+                self.assertTrue(res_zero.get("completed"))
+                committed_after = guard_seed.read_committed_upload_manifest(
+                    cloud_path="/CloudZero",
+                    target_root_id="115:cid-root",
+                    upload_state_factory=state_factory,
+                )
+                self.assertEqual(committed_after["empty.txt"]["remoteFileId"], "fid-zero-99")
+            finally:
+                srv_115.shutdown()
+                srv_115.server_close()
+
+            # _execute_transfer_job catches unexpected RuntimeError -> pauses task & clears _active_job
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "Src").mkdir(parents=True)
+            gw_ex = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            b_ex = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "cs-ex-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw_ex,
+                start_workers=False,
+            )
+            try:
+                b_ex._state["appId"] = "115-open-884210"
+                b_ex._state["accounts"]["acct-ex"] = {
+                    "accountId": "acct-ex",
+                    "accountName": "ExAcct",
+                    "accessToken": "tok-ex",
+                    "tasks": [],
+                    "checkpoints": {},
+                    "deferredPartialCleanup": [],
+                }
+                b_ex._state["activeAccountId"] = "acct-ex"
+                b_ex._state["phase"] = "connected"
+                t_ex = b_ex.create_task(
+                    name="ErrSafe",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/Src",
+                    cloud_path="/ErrSafe",
+                    schedule="manual",
+                )
+                with b_ex._lock:
+                    t_obj = b_ex._state["accounts"]["acct-ex"]["tasks"][0]
+                    t_obj["status"] = "transferring"
+                    t_obj["runSeq"] = 1
+                    epoch_ex = int(b_ex._state["sessionEpoch"])
+                    b_ex._active_job = (epoch_ex, "acct-ex", t_ex["id"], 1)
+                with mock.patch.object(gw_ex, "execute_resumable_sync", side_effect=RuntimeError("unexpected crash")):
+                    b_ex._execute_transfer_job(epoch_ex, "acct-ex", t_ex["id"], 1)
+                self.assertIsNone(b_ex._active_job)
+                self.assertEqual(t_obj["status"], "paused")
+                self.assertIn("RuntimeError", t_obj["lastRunText"])
+            finally:
+                b_ex.close()
 
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:

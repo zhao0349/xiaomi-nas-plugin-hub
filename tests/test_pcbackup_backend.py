@@ -2720,6 +2720,118 @@ class PcBackupBackendTest(unittest.TestCase):
             comp.shutdown()
             comp.server_close()
 
+    def test_round1_audit_pcbackup_delete_risk_and_umask_permissions(self) -> None:
+        import os
+        import urllib.request
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+
+            backend = PcBackupBackend(
+                state_dir=root / "pb-r1-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+            )
+            job_del = backend.create_job(
+                pc_name="DeleteRisk",
+                source_path=r"D:\Src",
+                nas_target_path="/nas/pool0/u10001/data/BackupTarget",
+            )
+            job_pause = backend.create_job(
+                pc_name="PauseRisk",
+                source_path=r"D:\Src2",
+                nas_target_path="/nas/pool0/u10001/data/BackupTarget2",
+            )
+
+            # 1. Under umask 0077, committed backup files are 0644 and nested directories are 0755 on POSIX
+            if os.name != "nt":
+                payload = b"hello-backup"
+                sha = hashlib.sha256(payload).hexdigest()
+                prev_umask = os.umask(0o077)
+                try:
+                    plan = backend.plan_incremental_sync(
+                        job_id=job_pause["id"],
+                        files=[{"relPath": "sub/nested/doc.txt", "size": len(payload), "sha256": sha}],
+                    )
+                    backend.upload_chunk(
+                        job_id=job_pause["id"],
+                        session_id=plan["sessionId"],
+                        rel_path="sub/nested/doc.txt",
+                        offset=0,
+                        chunk_bytes=payload,
+                    )
+                    backend.commit_session(job_id=job_pause["id"], session_id=plan["sessionId"])
+                finally:
+                    os.umask(prev_umask)
+                target_file = data_root / "BackupTarget2" / "sub" / "nested" / "doc.txt"
+                self.assertEqual(target_file.read_bytes(), payload)
+                self.assertEqual(target_file.stat().st_mode & 0o777, 0o644)
+                self.assertEqual((data_root / "BackupTarget2" / "sub").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((data_root / "BackupTarget2" / "sub" / "nested").stat().st_mode & 0o777, 0o755)
+
+            # 2. HTTP POST /api/jobs/action marks delete as destructive=True, weight=5 and pause as destructive=False, weight=3
+            import re
+
+            ui_dir = root / "pb-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=True,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/10001/pcbackup"
+                with urllib.request.urlopen(f"{base}/index.html", timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf_tok, sess_tok = re.search(r"<html>([^ ]+) ([^<]+)</html>", html).groups()  # type: ignore[union-attr]
+                hdr_post = {
+                    "Content-Type": "application/json",
+                    "X-Pcbackup-Session": sess_tok,
+                    "X-CSRF-Token": csrf_tok,
+                }
+                with mock.patch.object(
+                    srv.risk_controller,
+                    "evaluate_and_record",
+                    wraps=srv.risk_controller.evaluate_and_record,
+                ) as risk_spy:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/jobs/action",
+                            data=json.dumps({"jobId": job_pause["id"], "action": "pause"}).encode("utf-8"),
+                            headers=hdr_post,
+                            method="POST",
+                        ),
+                        timeout=5,
+                    ) as r_pause:
+                        self.assertTrue(json.loads(r_pause.read().decode("utf-8"))["ok"])
+                    self.assertFalse(risk_spy.call_args.kwargs["destructive"])
+                    self.assertEqual(risk_spy.call_args.kwargs["weight"], 3)
+
+                    risk_spy.reset_mock()
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/jobs/action",
+                            data=json.dumps({"jobId": job_del["id"], "action": "delete"}).encode("utf-8"),
+                            headers=hdr_post,
+                            method="POST",
+                        ),
+                        timeout=5,
+                    ) as r_del:
+                        self.assertTrue(json.loads(r_del.read().decode("utf-8"))["ok"])
+                    self.assertTrue(risk_spy.call_args.kwargs["destructive"])
+                    self.assertEqual(risk_spy.call_args.kwargs["weight"], 5)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

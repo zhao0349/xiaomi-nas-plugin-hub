@@ -1676,7 +1676,13 @@ class DockerCtlBackend:
         th = threading.Thread(target=_worker, name=f"dockerctl-op-{op_id}", daemon=True)
         with self._ops_lock:
             self._op_threads.add(th)
-        th.start()
+        try:
+            th.start()
+        except Exception as exc:
+            with self._ops_lock:
+                self._op_threads.discard(th)
+            self._finish_operation_error(op_id, exc)
+            raise
 
         wait_sec = (
             self.http_long_op_wait_sec

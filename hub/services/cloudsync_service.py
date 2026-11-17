@@ -307,7 +307,19 @@ class TransferIoGuard:
         if not self.is_live():
             yield None
             return
-        save_root.mkdir(parents=True, exist_ok=True)
+        missing_root: list[Path] = []
+        curr_root = save_root
+        while not curr_root.exists() and not curr_root.is_symlink():
+            missing_root.append(curr_root)
+            if curr_root.parent == curr_root:
+                break
+            curr_root = curr_root.parent
+        for new_dir in reversed(missing_root):
+            new_dir.mkdir(mode=0o755, exist_ok=True)
+            try:
+                os.chmod(new_dir, 0o755)
+            except OSError:
+                pass
         _prepare_safe_dest_path(save_root, rel_posix, create_dirs=True)
         if part_path.is_symlink():
             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
@@ -362,6 +374,10 @@ class TransferIoGuard:
             return False
         if dest_file.is_symlink() or part_path.is_symlink():
             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+        try:
+            os.chmod(part_path, 0o644)
+        except OSError:
+            pass
         os.replace(part_path, dest_file)
         return True
 
@@ -988,7 +1004,20 @@ def _prepare_safe_dest_path(save_root: Path, rel_posix: str, *, create_dirs: boo
                     int(HTTPStatus.CONFLICT),
                 )
         elif create_dirs:
-            walk_dir.mkdir(parents=True, exist_ok=True)
+            created_here = False
+            try:
+                walk_dir.mkdir(mode=0o755)
+                created_here = True
+            except FileExistsError:
+                pass
+            st_created = os.lstat(walk_dir)
+            if stat.S_ISLNK(st_created.st_mode) or not stat.S_ISDIR(st_created.st_mode):
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标子目录包含非法符号链接")
+            if created_here:
+                try:
+                    os.chmod(walk_dir, 0o755)
+                except OSError:
+                    pass
     dest_file = walk_dir / rel_obj.parts[-1]
     if dest_file.exists() or dest_file.is_symlink():
         st_dest = os.lstat(dest_file)
@@ -1172,7 +1201,11 @@ _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 
 def _origin_key(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower().rstrip(".")
+    raw_host = (parsed.hostname or "").strip("[]")
+    try:
+        host = raw_host.encode("idna").decode("ascii").lower().rstrip(".") if raw_host else ""
+    except UnicodeError:
+        host = raw_host.lower().rstrip(".")
     port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
     return (scheme, host, port)
 
@@ -1244,10 +1277,15 @@ def _validate_provider_transfer_url(
     raw_hostname = parsed.hostname
     if scheme not in ("http", "https") or not parsed.netloc or not raw_hostname:
         raise CloudProviderError("provider_error", f"{context} URL 仅允许 http/https 协议且必须包含主机名")
+    if "\\" in parsed.netloc or "\\" in raw_hostname:
+        raise CloudProviderError("provider_error", f"{context} URL 主机名包含非法反斜杠字符")
     if parsed.username or parsed.password:
         raise CloudProviderError("provider_error", f"{context} URL 不允许内嵌认证凭据")
-    host = raw_hostname.lower().rstrip(".")
-    if not host or "%" in raw_hostname:
+    try:
+        host = raw_hostname.strip("[]").encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise CloudProviderError("provider_error", f"{context} URL 主机名编码无效") from exc
+    if not host or "%" in raw_hostname or "%" in host:
         raise CloudProviderError("provider_error", f"{context} URL 包含非法主机名或作用域标识")
     if allowed_origins and _origin_key(parsed) in allowed_origins:
         return cleaned
@@ -1299,8 +1337,11 @@ def _resolve_validated_transfer_infos(
     allowed_origins: frozenset[tuple[str, str, int]],
     fail_on_dns_error: bool,
 ) -> list[tuple[Any, ...]]:
-    clean_host = host.strip("[]").lower().rstrip(".")
-    if not clean_host or "%" in host:
+    try:
+        clean_host = host.strip("[]").encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise CloudProviderError("provider_error", f"{context} 连接主机名编码无效") from exc
+    if not clean_host or "%" in host or "%" in clean_host or "\\" in host:
         raise CloudProviderError("provider_error", f"{context} 连接包含非法主机名或作用域标识")
 
     if allowed_origins and (scheme, clean_host, int(port)) in allowed_origins:
@@ -1517,6 +1558,9 @@ class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         try:
+            orig_parsed = urllib.parse.urlsplit(req.full_url)
+            orig_scheme = orig_parsed.scheme.lower()
+            orig_origin = _origin_key(orig_parsed)
             cleaned_url = _validate_provider_transfer_url(
                 newurl,
                 context=f"{req.get_method()} redirect",
@@ -1525,7 +1569,9 @@ class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             )
             parsed = urllib.parse.urlsplit(cleaned_url)
             scheme = parsed.scheme.lower()
-            host = (parsed.hostname or "").strip("[]").lower().rstrip(".")
+            if orig_scheme == "https" and scheme != "https":
+                raise CloudProviderError("network_error", "拒绝从 HTTPS 降级重定向到明文 HTTP")
+            host = (parsed.hostname or "").strip("[]").encode("idna").decode("ascii").lower().rstrip(".")
             port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
             pinned_infos = _resolve_validated_transfer_infos(
                 host,
@@ -1536,8 +1582,23 @@ class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
                 fail_on_dns_error=False,
             )
             new_req = super().redirect_request(req, fp, code, msg, headers, cleaned_url)
-            if new_req is not None and pinned_infos:
-                setattr(new_req, "_pinned_transfer_addrs", ((scheme, host, int(port)), pinned_infos))
+            if new_req is not None:
+                if _origin_key(parsed) != orig_origin:
+                    sensitive = frozenset(
+                        {
+                            "authorization",
+                            "proxy-authorization",
+                            "cookie",
+                            "x-oss-security-token",
+                            "x-oss-callback",
+                            "x-oss-callback-var",
+                        }
+                    )
+                    for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                        for hk in [k for k in hdr_map if k.lower() in sensitive]:
+                            hdr_map.pop(hk, None)
+                if pinned_infos:
+                    setattr(new_req, "_pinned_transfer_addrs", ((scheme, host, int(port)), pinned_infos))
             return new_req
         except Exception as exc:
             if not isinstance(exc, urllib.error.HTTPError) and fp is not None and hasattr(fp, "close"):
@@ -1620,6 +1681,7 @@ def _stream_download_with_range_and_verify(
 
             write_offset = local_start if status_code == 206 else 0
             raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+            declared_len = -1
             if raw_cl is not None:
                 try:
                     declared_len = int(str(raw_cl).strip())
@@ -1630,6 +1692,44 @@ def _stream_download_with_range_and_verify(
                         "provider_error",
                         f"远端下载响应头 Content-Length 超出声明大小 ({write_offset + declared_len}/{expected_size} B)",
                     )
+            if status_code == 206:
+                if local_start <= 0:
+                    raise CloudProviderError(
+                        "provider_error",
+                        "未请求断点续传但存储节点返回 206 Partial Content",
+                    )
+                raw_cr = resp.headers.get("Content-Range") if getattr(resp, "headers", None) is not None else None
+                if raw_cr is not None:
+                    m_cr = re.fullmatch(
+                        r"bytes\s+([0-9]+)-([0-9]+)/([0-9]+|\*)",
+                        str(raw_cr).strip(),
+                        re.IGNORECASE,
+                    )
+                    if not m_cr:
+                        raise CloudProviderError("provider_error", "远端下载响应头 Content-Range 格式非法")
+                    cr_start = int(m_cr.group(1))
+                    cr_end = int(m_cr.group(2))
+                    cr_total_raw = m_cr.group(3)
+                    if cr_start != local_start or cr_end < cr_start:
+                        raise CloudProviderError(
+                            "provider_error",
+                            f"远端下载断点范围与请求偏移不一致 ({cr_start}-{cr_end} != {local_start})",
+                        )
+                    if cr_total_raw != "*" and int(cr_total_raw) != expected_size:
+                        raise CloudProviderError(
+                            "provider_error",
+                            f"远端下载声明总长度与文件元信息不一致 ({cr_total_raw}/{expected_size} B)",
+                        )
+                    if cr_end >= expected_size:
+                        raise CloudProviderError(
+                            "provider_error",
+                            f"远端下载 Content-Range 结束偏移超出文件大小 ({cr_end}/{expected_size} B)",
+                        )
+                    if raw_cl is not None and declared_len >= 0 and declared_len != (cr_end - cr_start + 1):
+                        raise CloudProviderError(
+                            "provider_error",
+                            "远端下载 Content-Length 与 Content-Range 区间长度不一致",
+                        )
             with guard.open_part_writer(
                 part_path,
                 dest_file,
@@ -1642,9 +1742,10 @@ def _stream_download_with_range_and_verify(
                 pfh.truncate(write_offset)
                 cur_pos = write_offset
 
+                is_chunked = bool(getattr(resp, "chunked", False))
                 sock_io = getattr(getattr(resp, "fp", None), "raw", None)
                 raw_sock = getattr(sock_io, "_sock", None)
-                if raw_sock is not None:
+                if raw_sock is not None and not is_chunked:
                     try:
                         raw_sock.settimeout(min(0.1, max(0.02, timeout_sec)))
                     except OSError:
@@ -2068,6 +2169,7 @@ class Open115TransferAdapter:
             any(k not in current_paths for k in raw_completed)
             or len(active_partials) != len(raw_partials)
             or (ledger.get("version") == 1 and raw_completed)
+            or any(k in current_paths and k not in raw_completed for k in committed_prev)
         ):
             if not ledger_state.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
@@ -2297,16 +2399,26 @@ class Open115TransferAdapter:
                     ) as resp_zero:
                         cb_raw = resp_zero.read(65536)
                     cb_parsed = json.loads(cb_raw.decode("utf-8")) if cb_raw else None
-                    validate_115_api_envelope(cb_parsed, context="oss/callback")
+                    cb_data = validate_115_api_envelope(cb_parsed, context="oss/callback")
+                    if not isinstance(cb_data, dict):
+                        raise CloudProviderError("provider_error", "115 OSS 回调未返回文件元数据对象")
                 except CloudProviderError:
                     raise
                 except Exception as exc:
                     raise _map_storage_http_error(exc, fallback_mapper=self._map_http_error) from exc
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
+                done_zero_meta: dict[str, Any] = {
+                    "size": 0,
+                    "sha1": file_sha1,
+                    "parentDirId": target_cid,
+                }
+                zero_fid = str(cb_data.get("file_id") or cb_data.get("fid") or "").strip()
+                if zero_fid:
+                    done_zero_meta["remoteFileId"] = zero_fid
                 if not ledger_state.record_completed(
                     rel_posix,
-                    {"size": 0, "sha1": file_sha1, "parentDirId": target_cid},
+                    done_zero_meta,
                 ):
                     return {"aborted": True, "offsetBytes": global_cursor}
                 continue
@@ -3004,6 +3116,7 @@ class AliyunDriveOpenTransferAdapter:
             any(k not in current_paths for k in raw_completed)
             or len(active_partials) != len(raw_partials)
             or (ledger.get("version") == 1 and raw_completed)
+            or any(k in current_paths and k not in raw_completed for k in committed_prev)
         ):
             if not ali_up_ledger.flush_all():
                 return {"aborted": True, "offsetBytes": 0}
@@ -6193,6 +6306,10 @@ class CloudSyncBackend:
                                 return False
                             if dest_file.is_symlink() or part_path.is_symlink():
                                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                            try:
+                                os.chmod(part_path, 0o644)
+                            except OSError:
+                                pass
                             os.replace(part_path, dest_file)
                             _unrecord_partial_locked(part_path)
                             return True
@@ -6521,6 +6638,36 @@ class CloudSyncBackend:
                     elif isinstance(exc, OSError) and not isinstance(exc, SecurityBoundaryError):
                         if str(cur_task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
                             cur_task["retryOnSchedule"] = True
+                    try:
+                        ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
+                        _write_bounded_private_json(
+                            ckpt_file,
+                            cur_acct["checkpoints"],
+                            max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+                        )
+                    except (OSError, SecurityBoundaryError):
+                        pass
+                    try:
+                        self._persist_locked()
+                        dirty_progress = False
+                    except (OSError, SecurityBoundaryError):
+                        cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
+            except Exception as exc:
+                with self._lock:
+                    if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return
+                    cur_acct = self._state["accounts"][account_id]
+                    cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
+                    cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
+                    cur_pct = int(cur_task.get("percent", 0))
+                    cur_task["status"] = "paused"
+                    cur_task["serverConfirmedCompleted"] = False
+                    cur_task["lastRunText"] = f"同步中断已保存断点：后台传输出现未预期异常 ({type(exc).__name__})"
+                    cur_acct.setdefault("checkpoints", {})[task_id] = {
+                        "offsetBytes": cur_offset,
+                        "percent": cur_pct,
+                        "savedAt": int(self.wall_clock()),
+                    }
                     try:
                         ckpt_file = self._account_work_dir(account_id) / "checkpoints.json"
                         _write_bounded_private_json(

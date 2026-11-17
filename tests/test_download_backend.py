@@ -3312,6 +3312,86 @@ class DownloadBackendTest(unittest.TestCase):
             good_view = next(t for t in st["tasks"] if t["id"] == t_good["id"])
             self.assertEqual(good_view["percent"], 50)
 
+    def test_round1_audit_download_idna_proxy_bypass_and_deferred_delete_merge(self) -> None:
+        import socket
+        import urllib.request
+        from unittest import mock
+        from hub.services.download_service import (
+            MotrixServerRpcDriver,
+            PENDING_TAG_PREFIX,
+            QbittorrentWebApiDriver,
+            _assert_public_host,
+        )
+
+        # 1. _assert_public_host rejects backslashes & malformed IDN labels, normalizes valid IDN
+        with self.assertRaises(SecurityBoundaryError):
+            _assert_public_host("https://93.184.216.34\\@127.0.0.1/file.bin")
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+            _assert_public_host("https://xn--bcher-kva.example/file.bin")
+
+        # 2. MotrixServerRpcDriver and QbittorrentWebApiDriver openers disable env proxies (no ProxyHandler installed)
+        mot = MotrixServerRpcDriver(api_url="http://127.0.0.1:8080")
+        qb = QbittorrentWebApiDriver(api_url="http://127.0.0.1:18088")
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in mot._opener.handlers))
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in qb._opener.handlers))
+
+        # 3. Deferred deleteWithFiles=True pauses running task and merges fresh query_task_completion progress
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            save_dir = pool_mount / "u10001" / "data" / "MergedDel"
+            save_dir.mkdir(parents=True)
+
+            drv = StubDownloadDriver()
+            b = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-merge-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=drv,
+            )
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                t_del = b.create_task(source_uri="https://93.184.216.34/movie.mkv", save_path="/nas/pool0/u10001/data/MergedDel")
+            partial_file = save_dir / "movie.mkv"
+            partial_file.write_bytes(b"0123456789")
+            gid = b._state["tasks"][0]["engineGid"]
+            # Add a second unresolved pending task so deleting t_del enters cancelledPending (deferred engine cleanup)
+            b._state["tasks"].append({
+                "id": "pending-blocker",
+                "engineGid": f"{PENDING_TAG_PREFIX}blocker",
+                "sourceUri": "magnet:?xt=urn:btih:" + "b" * 40,
+                "savePath": "/nas/pool0/u10001/data/MergedDel",
+                "name": "Blocker",
+                "createdAtNs": 2,
+                "percent": 0,
+                "status": "downloading",
+                "serverConfirmedCompleted": False,
+            })
+            b._persist_locked()
+            drv.completion_by_gid[gid] = {"engineCompleted": False, "files": [{"path": str(partial_file), "size": 10, "completedBytes": 2, "progress": 0.2}]}
+            actions_seen: list[tuple[str, str]] = []
+            orig_apply = drv.apply_action
+
+            def _apply_spy(tgid: str, act: str) -> None:
+                actions_seen.append((tgid, act))
+                orig_apply(tgid, act)
+
+            with mock.patch.object(drv, "apply_action", side_effect=_apply_spy):
+                res_del = b.mutate_task(task_id=t_del["id"], action="delete", delete_with_files=True)
+            self.assertTrue(res_del["ok"])
+            self.assertIn((gid, "pause"), actions_seen)
+            self.assertEqual(len(b._state["cancelledPending"]), 1)
+            # Clear blocker pending task and reconcile once engine returns higher progress -> merges pre-delete manifest & deletes partial file
+            b._state["tasks"] = [t for t in b._state["tasks"] if t["id"] != "pending-blocker"]
+            drv.completion_by_gid[gid] = {
+                "engineCompleted": True,
+                "saveDir": str(save_dir),
+                "files": [{"path": str(partial_file), "size": 10, "completedBytes": 10, "progress": 1.0}],
+            }
+            b._reconcile_cancelled_pending_locked()
+            self.assertEqual(b._state["cancelledPending"], [])
+            self.assertFalse(partial_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

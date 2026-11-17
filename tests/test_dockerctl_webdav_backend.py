@@ -4497,6 +4497,49 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             self.assertIn("aborted", err2)
             self.assertEqual(active_set2, set())
 
+    def test_round1_audit_webdav_idna_backslash_and_dockerctl_thread_start_cleanup(self) -> None:
+        from unittest import mock
+        from hub.security import SecurityBoundaryError
+        from hub.services import dockerctl_service as dk_mod
+        from hub.services import webdav_service as wd_mod
+
+        # 1. WebDAV rejects backslashes & malformed IDN labels, normalizes IDNA origin
+        with self.assertRaises(SecurityBoundaryError):
+            wd_mod.validate_remote_webdav_url("https://93.184.216.34\\@127.0.0.1/dav")
+        self.assertEqual(
+            wd_mod._webdav_origin_id("https://xn--bcher-kva.example/dav"),
+            "https://xn--bcher-kva.example:443",
+        )
+
+        # 2. DockerCtl _run_tracked_operation discards thread from _op_threads if th.start() raises
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            dk = dk_mod.DockerCtlBackend(
+                state_dir=root / "dk-start-st",
+                compose_dir=root / "dk-start-cmp",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=lambda _c, _t: (0, "", ""),
+                require_pool_ready=True,
+            )
+            try:
+                with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread cap reached")):
+                    with self.assertRaises(RuntimeError):
+                        dk._run_tracked_operation(
+                            kind="pull",
+                            target="nginx:1.25",
+                            wait_timeout_sec=1.0,
+                            runner_fn=lambda _op: {"ok": True},
+                        )
+                self.assertEqual(dk._op_threads, set())
+                ops = dk.list_operations()
+                self.assertEqual(len(ops), 1)
+                self.assertEqual(ops[0]["operationStatus"], "failed")
+            finally:
+                dk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

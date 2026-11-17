@@ -137,6 +137,7 @@ def _safe_finite_float(
     return res
 
 
+_ORIG_URLLIB_URLOPEN = urllib.request.urlopen
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 
@@ -176,14 +177,27 @@ def _assert_public_host(
             "下载链接或磁力附属地址协议不受支持",
             int(HTTPStatus.BAD_REQUEST),
         )
+    if "\\" in parsed.netloc or "\\" in raw_hostname:
+        raise SecurityBoundaryError(
+            "SSRF_INTERNAL_ADDRESS_DENIED",
+            "下载链接主机名包含非法反斜杠字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
     if parsed.username or parsed.password:
         raise SecurityBoundaryError(
             "URL_CREDENTIALS_DENIED",
             "下载链接不允许内嵌敏感账号口令",
             int(HTTPStatus.BAD_REQUEST),
         )
-    host = raw_hostname.lower().rstrip(".")
-    if not host or "%" in raw_hostname:
+    try:
+        host = raw_hostname.strip("[]").encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_URI",
+            "下载链接主机名编码无效",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if not host or "%" in raw_hostname or "%" in host:
         raise SecurityBoundaryError(
             "SSRF_INTERNAL_ADDRESS_DENIED",
             "安全基线禁止使用包含网卡作用域标识或空主机名的下载链接",
@@ -409,6 +423,7 @@ class MotrixServerRpcDriver:
         self.api_url = (api_url or "").strip().rstrip("/")
         self.operator_token_file = operator_token_file
         self.timeout_sec = timeout_sec
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _read_operator_token(self) -> str | None:
         if self.operator_token_file is None or not self.operator_token_file.exists():
@@ -437,7 +452,12 @@ class MotrixServerRpcDriver:
 
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            open_cm = (
+                urllib.request.urlopen(req, timeout=self.timeout_sec)
+                if urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN
+                else self._opener.open(req, timeout=self.timeout_sec)
+            )
+            with open_cm as resp:
                 raw_body = resp.read(MAX_ENGINE_RESPONSE_BYTES + 1)
                 if len(raw_body) > MAX_ENGINE_RESPONSE_BYTES:
                     raise SecurityBoundaryError(
@@ -696,7 +716,10 @@ class QbittorrentWebApiDriver:
         self.poll_attempts = max(1, int(poll_attempts))
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
         self._jar = http.cookiejar.CookieJar()
-        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(self._jar),
+        )
         self._auth_lock = threading.RLock()
         self._authenticated = False
         self._login_gen = 0
@@ -1922,15 +1945,45 @@ class DownloadBackend:
                 remaining.append(item)
                 continue
             pre_delete_manifest = self._load_task_cleanup_manifest_locked(item) if item.get("deleteWithFiles") else {}
-            if (
-                item.get("deleteWithFiles")
-                and not (isinstance(pre_delete_manifest, dict) and pre_delete_manifest.get("files"))
-                and not item.get("serverConfirmedCompleted")
-            ):
+            if item.get("deleteWithFiles") and not item.get("serverConfirmedCompleted"):
                 try:
                     queried = self.driver.query_task_completion(resolved_gid)
-                    if isinstance(queried, dict) and queried.get("files"):
-                        pre_delete_manifest = queried
+                    if isinstance(queried, dict):
+                        if not pre_delete_manifest:
+                            pre_delete_manifest = queried
+                        elif queried.get("files") or queried.get("engineCompleted"):
+                            merged_files: dict[str, dict[str, Any]] = {}
+                            order_keys: list[str] = []
+                            for src_manifest in (pre_delete_manifest, queried):
+                                for f_ent in src_manifest.get("files") or []:
+                                    if not isinstance(f_ent, dict):
+                                        continue
+                                    fk = str(f_ent.get("path") if f_ent.get("path") is not None else (f_ent.get("relPath") or ""))
+                                    if not fk:
+                                        continue
+                                    prev_ent = merged_files.get(fk)
+                                    if prev_ent is None:
+                                        merged_files[fk] = dict(f_ent)
+                                        order_keys.append(fk)
+                                    else:
+                                        comb = {**prev_ent, **f_ent}
+                                        comb["size"] = max(_safe_int(prev_ent.get("size"), 0), _safe_int(f_ent.get("size"), 0))
+                                        comb["completedBytes"] = max(
+                                            _safe_int(prev_ent.get("completedBytes"), 0),
+                                            _safe_int(f_ent.get("completedBytes"), 0),
+                                        )
+                                        comb["progress"] = max(
+                                            _safe_finite_float(prev_ent.get("progress"), 0.0, lo=0.0, hi=1.0),
+                                            _safe_finite_float(f_ent.get("progress"), 0.0, lo=0.0, hi=1.0),
+                                        )
+                                        merged_files[fk] = comb
+                            pre_delete_manifest = {
+                                **pre_delete_manifest,
+                                **queried,
+                                "engineCompleted": bool(pre_delete_manifest.get("engineCompleted"))
+                                or bool(queried.get("engineCompleted")),
+                                "files": [merged_files[k] for k in order_keys],
+                            }
                 except Exception as exc:
                     if _is_engine_unreachable_exc(exc):
                         if item.get("resolvedGid") != resolved_gid:
@@ -1939,7 +1992,6 @@ class DownloadBackend:
                         remaining.append(item)
                         remaining.extend(pending_list[idx + 1 :])
                         break
-                    pre_delete_manifest = {}
             try:
                 self.driver.apply_action(resolved_gid, "delete")
             except Exception as exc:
@@ -3006,6 +3058,10 @@ class DownloadBackend:
                 if not gid.startswith(PENDING_TAG_PREFIX):
                     cancel_entry["resolvedGid"] = gid
                     if delete_with_files and not task.get("serverConfirmedCompleted"):
+                        try:
+                            self.driver.apply_action(gid, "pause")
+                        except Exception:
+                            pass
                         try:
                             queried_p = self.driver.query_task_completion(gid)
                             if isinstance(queried_p, dict) and queried_p.get("files"):

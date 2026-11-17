@@ -1708,7 +1708,20 @@ class PcBackupBackend:
                         int(HTTPStatus.CONFLICT),
                     )
             else:
-                curr.mkdir(exist_ok=True)
+                created_here = False
+                try:
+                    curr.mkdir(mode=0o755)
+                    created_here = True
+                except FileExistsError:
+                    pass
+                lst_created = os.lstat(curr)
+                if stat.S_ISLNK(lst_created.st_mode) or not stat.S_ISDIR(lst_created.st_mode):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
+                if created_here:
+                    try:
+                        os.chmod(curr, 0o755)
+                    except OSError:
+                        pass
         leaf = curr / parts[-1]
         if leaf.exists() or leaf.is_symlink():
             lst_leaf = os.lstat(leaf)
@@ -1846,6 +1859,8 @@ class PcBackupBackend:
                     int(HTTPStatus.BAD_REQUEST),
                 )
             os.fsync(wfd)
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(wfd, 0o644)
         except Exception:
             try:
                 os.close(wfd)
@@ -1855,6 +1870,11 @@ class PcBackupBackend:
             raise
         os.close(wfd)
         try:
+            if os.name == "nt":
+                try:
+                    os.chmod(tmp_dest, 0o644)
+                except OSError:
+                    pass
             if dest_file.is_symlink():
                 raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
             os.replace(tmp_dest, dest_file)
@@ -2612,12 +2632,26 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/action":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True, risk_weight=0):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "action"})
+            job_id_val = self._opt_str(body, "jobId")
+            action_val = self._opt_str(body, "action")
+            if action_val == "delete":
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=5,
+                    destructive=True,
+                )
+            else:
+                self.zt_server.risk_controller.evaluate_and_record(
+                    source_fingerprint=self._source_fingerprint(),
+                    weight=3,
+                    destructive=False,
+                )
             res = self.pb_server.backend.mutate_job(
-                job_id=self._opt_str(body, "jobId"),
-                action=self._opt_str(body, "action"),
+                job_id=job_id_val,
+                action=action_val,
             )
             self._send_json(HTTPStatus.OK, res)
             return

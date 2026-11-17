@@ -115,14 +115,27 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             "远程 WebDAV 连接仅允许 http:// 或 https:// 协议",
             int(HTTPStatus.BAD_REQUEST),
         )
+    if "\\" in parsed.netloc or "\\" in parsed.hostname:
+        raise SecurityBoundaryError(
+            "INVALID_WEBDAV_URL",
+            "远程 WebDAV 主机名包含非法反斜杠字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
     if parsed.username or parsed.password:
         raise SecurityBoundaryError(
             "URL_EMBEDDED_CREDENTIALS_DENIED",
             "禁止在 URL 中内嵌账号密码，请使用独立凭据字段提交",
             int(HTTPStatus.BAD_REQUEST),
         )
-    host = parsed.hostname.lower().rstrip(".")
-    if not host or "%" in parsed.hostname:
+    try:
+        host = parsed.hostname.strip("[]").encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_WEBDAV_URL",
+            "远程 WebDAV 主机名编码无效",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if not host or "%" in parsed.hostname or "%" in host:
         raise SecurityBoundaryError(
             "SSRF_ADDRESS_DENIED",
             "禁止使用包含网卡作用域标识或空主机名的远端地址",
@@ -209,7 +222,11 @@ def _webdav_origin_id(raw_url: str) -> str:
             int(HTTPStatus.BAD_REQUEST),
         ) from exc
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
+    raw_host = (parsed.hostname or "").strip("[]")
+    try:
+        host = raw_host.encode("idna").decode("ascii").lower().rstrip(".") if raw_host else ""
+    except UnicodeError:
+        host = raw_host.lower().rstrip(".")
     port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
     return f"{scheme}://{host}:{port}"
 
