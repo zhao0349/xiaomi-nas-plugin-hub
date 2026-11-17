@@ -1063,6 +1063,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
+                disabled={executionMode === 'live' && !composeYaml.trim()}
                 onClick={() => handleDeployCompose(true)}
               >
                 验证并部署

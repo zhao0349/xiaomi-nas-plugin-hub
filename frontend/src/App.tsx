@@ -148,6 +148,13 @@ const HubStoreScreen: React.FC = () => {
       } catch {
         // Ignore storage quota / privacy mode errors
       }
+    } else {
+      document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+      try {
+        window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+      } catch {
+        // Ignore storage errors
+      }
     }
     if (csrfToken) {
       document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', csrfToken);
@@ -155,6 +162,13 @@ const HubStoreScreen: React.FC = () => {
         window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), csrfToken);
       } catch {
         // Ignore storage quota / privacy mode errors
+      }
+    } else {
+      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+      try {
+        window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+      } catch {
+        // Ignore storage errors
       }
     }
   }, [csrfToken, hubPrefix, sessionToken]);
