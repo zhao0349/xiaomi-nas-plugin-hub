@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-20（分支 `feat/m5-backend-closure-and-security` / PR #30 合并前收口基线 `9ac9c98`）
+**更新日期**：2026-11-21（分支 `feat/m5d-visual-a11y-perf` / PR #31 已变基至 `main` `cce0ae9`）
 
 ---
 
@@ -35,6 +35,9 @@
   - 交付 [`hub/security.py`](../hub/security.py) 及 7 款第一方后端服务（`115sync`、`aliyundrivesync`、`pcbackup` 与零依赖单文件 PC 伴侣、`dockerctl`、`webdav`、`qbittorrent`、`motrix`），全链路补齐 SSRF/DNS Pinning、Compose 严格 AST 校验、数据池沙箱、分片增量账本、崩溃自愈与多轮独立复审加固。
   - `devicemanager` 升级至 `1.0.0-hub.5`，默认启用 `firstPartySocketBridge: true` 与每插件独立网关令牌，并兼容 PR #30 前存量状态与历史桥接单元的平滑无损迁移。
   - 目录构建器（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）与发布校验器（[`scripts/verify_release.py`](../scripts/verify_release.py)）共用只读完整性校验 `verify_catalog_integrity()`，禁止构建空插件列表，崩溃恢复在所有预检前运行且绝不误删可发布备份。
+- **PR #31 · M5d 全端视觉走查、基础无障碍审计与 RP05 极端场景硬件资源开销加固（基线已合流至 `main` `cce0ae9`）**：
+  - 交付零第三方依赖的四端 Chromium CDP 走查与基础无障碍门禁 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py)（`--strict` 接入 CI 并归档 22 幅证据截图）、全端视觉/无障碍修复及 [M5d 审计报告](M5D_AUDIT_REPORT.md)。
+  - 完成 RP05（4 核 A55 / `3.73 GiB` 零 Swap / `/data` eMMC / `/nas/pool0`）五维硬件资源上限加固与自动化回归测试 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py)，在保留 PR #30 全部零信任安全校验的基础上消除 `/data` 负载暂存、抑制 95%+ 分片 JSON 写放大并锁定有界并发/缓冲上限。
 
 ### 2. 分期打包状态与 M5 云盘账号隔离契约
 
@@ -55,7 +58,7 @@
 1. **M5c 前后端联调与独立打包切换**：
    - 将 M5c 前端工作台 `live` 模式请求与 7 款第一方后端接口联调合流，参照 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 明确直连入口协议/登录/资源基址。
    - 切换 7 款插件的 `vite.config.mts` 与 `adapters/<id>/spec.json`（引入 `vendorModules` 独立静态/运行时闭包并启用 `firstPartySocketBridge: true` 与第一方 systemd 单元），同步更新发布校验与离线 E2E 门禁。
-2. **推进 M5d 质量收口**：开展全端（桌面/移动/小米 App 宿主）视觉走查、无障碍审计与性能压测；不要重开旧前端闪烁修复或继续部署旧补丁。
+2. **推进 M5d 质量复验**：随着后续工作台独立入口接线调整，持续运行 `scripts/m5d_visual_walkthrough.py --strict` 与 `tests/test_m5d_a11y_and_resource_bounds.py` 复核全端视觉、无障碍与资源上限；不要重开旧前端闪烁修复或继续部署旧补丁。
 3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量测试。
 
 ### 2. 关键文档与代码入口
@@ -65,7 +68,7 @@
 | 架构与路线 | [架构与决策](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [上游记录](UPSTREAMS.md) | 目录结构、注册表锁、重启恢复与上游许可审计 |
 | 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略与 RP05 宿主机限制 |
 | 前端与设计 | [UI/UX 设计规范](UI_UX_DESIGN.md) · [前端技术栈约定](FRONTEND_STACK.md) · [`frontend/`](../frontend/) | HyperGlass 规范、React/Vite 工程与构建门禁 |
-| 验收与部署 | [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) | 发布校验、升级回退、监控采样与 UPS 策略 |
+| 验收与部署 | [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 发布校验、升级回退、监控采样、UPS 策略与 M5d 四端视觉/无障碍/资源审计 |
 | 历史实机记录 | [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) · [单入口验收](NATIVE_ENTRY.md) · [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md) | RP05 实机联调与旧客户端兼容验收档案 |
 | 核心后端代码 | [`hub/`](../hub/) · [`hub/services/`](../hub/services/) · [`adapters/`](../adapters/) | 安装器、网关、安全原语、7 款业务服务与插件模板 |
 | 构建与测试 | [`scripts/build_catalog.py`](../scripts/build_catalog.py) · [`scripts/verify_release.py`](../scripts/verify_release.py) · [`tests/`](../tests/) | 离线目录构建、发布完整性校验与全量回归测试 |
@@ -73,6 +76,11 @@
 ---
 
 ## 四、更新日志
+
+### M5d 全端视觉走查、基础无障碍审计与极端场景硬件资源加固（PR #31，2026-11-17 — 2026-11-21）
+
+- 2026-11-21 01:33:18 提交b217a14 ：修复 四类客户端视觉及基础无障碍缺陷，去除搜索框双清除按钮、修复 ShadowRoot `.dm-shell` 深浅色切换与窄屏溢出、补齐 `aria-label`/`htmlFor`/`aria-hidden` 双层弹窗隔离及 `--status-system-text` 对比度并重编静态产物
+- 2026-11-21 01:32:24 提交7efab97 ：优化 面向 RP05 硬件约束的后端资源上限，将云盘/PC 备份暂存全量迁至 `/nas/pool0`、合并分片刷盘并保留“先 `fsync` 分片后落盘断点”及 O(1) 同文件系统晋升，新增 HTTP 有界并发槽、有界子进程管道流、`PBKDF2`/镜像拉取并发限流与数据池剩余空间保护
 
 ### M5c 第一方后端闭环与全仓零信任安全加固（PR #30，2026-11-13 — 2026-11-20）
 

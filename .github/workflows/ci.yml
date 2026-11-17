@@ -55,6 +55,27 @@ jobs:
       - name: Run unit tests
         run: python3 -X utf8 -m unittest discover -s tests -v
 
+      - name: Run M5d 4-environment visual walkthrough & basic accessibility gate
+        run: |
+          if ! fc-list :lang=zh | grep -q .; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+          fi
+          if [ ! -d node_modules ]; then
+            npm ci --no-audit --no-fund
+          fi
+          python3 -X utf8 scripts/m5d_visual_walkthrough.py \
+            --output-dir "${RUNNER_TEMP}/m5d-visual-evidence" \
+            --strict
+
+      - name: Upload M5d visual walkthrough & accessibility evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m5d-visual-walkthrough-evidence
+          path: ${{ runner.temp }}/m5d-visual-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Verify root-to-www-data Unix socket proxy group isolation
         run: sudo "$(which python3)" -X utf8 -m unittest discover -s tests -k unix_socket -v
 
