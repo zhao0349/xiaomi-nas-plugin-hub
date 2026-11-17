@@ -2613,6 +2613,93 @@ class SecurityBaselineTest(unittest.TestCase):
                         with unittest.mock.patch("socketserver.TCPServer.serve_forever", side_effect=KeyboardInterrupt):
                             self.assertEqual(cli_fn(extra_args), 0)
 
+    def test_hub_and_devicemanager_drain_small_body_sets_timeout_and_closes_oversized(self) -> None:
+        import http.client
+        import socket
+        import threading
+        from adapters.devicemanager.runtime import server as dm_server
+        from hub import server as hub_server_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "r.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret="drain-test-secret-token-2026",
+                dev=False,
+                trusted_proxy=False,
+            )
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                port = hub_srv.server_address[1]
+                # 1. Slow client declaring Content-Length: 4096 without sending body must time out in ~0.5s rather than blocking worker forever
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+                    sock.sendall(
+                        f"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nContent-Length: 4096\r\n\r\n".encode("ascii")
+                    )
+                    resp_bytes = sock.recv(4096)
+                self.assertIn(b"403", resp_bytes)
+
+                # 2. Oversized login body (e.g., 5000 B > 4096 B) is drained up to 65536 B and returns 400 cleanly
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                try:
+                    conn.request(
+                        "POST",
+                        "/api/auth/login",
+                        body=b"x" * 5000,
+                        headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                    )
+                    r_big = conn.getresponse()
+                    self.assertEqual(r_big.status, 400)
+                finally:
+                    conn.close()
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+            # 3. Direct _drain_small_request_body socket timeout restoration on both HubRequestHandler & DeviceManagerRequestHandler
+            timeout_calls: list[float | None] = []
+
+            class _FakeConn:
+                def gettimeout(self) -> float:
+                    return 30.0
+
+                def settimeout(self, val: float | None) -> None:
+                    timeout_calls.append(val)
+
+            class _FakeRfile:
+                def read(self, _n: int) -> bytes:
+                    raise TimeoutError("simulated stall")
+
+            for handler_cls in (hub_server_mod.HubRequestHandler, dm_server.DeviceManagerRequestHandler):
+                timeout_calls.clear()
+                fake_handler = handler_cls.__new__(handler_cls)
+                fake_handler.headers = {"Content-Length": "1024"}  # type: ignore[assignment]
+                fake_handler.connection = _FakeConn()  # type: ignore[assignment]
+                fake_handler.rfile = _FakeRfile()  # type: ignore[assignment]
+                fake_handler._drain_small_request_body()
+                self.assertEqual(timeout_calls, [0.5, 30.0])
+
 
 if __name__ == "__main__":
     unittest.main()

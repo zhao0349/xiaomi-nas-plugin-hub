@@ -1861,11 +1861,22 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return not self._is_trusted_client()
         return False
 
-    def _drain_small_request_body(self, max_bytes: int = 2048) -> None:
+    def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if 0 < length <= max_bytes:
-                self.rfile.read(length)
+                conn = getattr(self, "connection", None)
+                prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+                try:
+                    if conn is not None and hasattr(conn, "settimeout"):
+                        conn.settimeout(0.5)
+                    self.rfile.read(length)
+                finally:
+                    if conn is not None and hasattr(conn, "settimeout"):
+                        try:
+                            conn.settimeout(prev_timeout)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -2080,6 +2091,9 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > 2048:
+                if length > 0:
+                    self._drain_small_request_body(max_bytes=65536)
+                self.close_connection = True
                 raise ValueError("Invalid request body length")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):

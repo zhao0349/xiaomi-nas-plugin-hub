@@ -1848,6 +1848,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
         expires = int(time.time()) + self.zt_server.session_ttl_sec
         channel = self._current_entrypoint_channel()
+        # Plugin tokens use 5 payload parts (+1 signature); HubRequestHandler adds a 6th session_epoch part for LAN auth rotation.
         body = f"{expires}.{self.zt_server.user_id}.{channel}.{aal}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")

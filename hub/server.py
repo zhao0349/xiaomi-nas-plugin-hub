@@ -21,11 +21,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-try:
-    import grp
-except ImportError:  # pragma: no cover - Windows
-    grp = None  # type: ignore[assignment]
-
 from .installer import HubError, HubInstaller
 from .security import (
     BoundedRevocationStore,
@@ -39,7 +34,9 @@ from .security import (
     load_native_access_and_proxy_token,
     load_or_create_plugin_secret,
     normalize_admin_users,
+    prepare_unix_socket_path as _prepare_unix_socket_path,
     read_regular_file_bytes,
+    resolve_socket_gid,
 )
 
 
@@ -56,77 +53,15 @@ HUB_ROUTE_RE = re.compile(
 NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
 
 
-def resolve_socket_gid(socket_group: str | int | None) -> int | None:
-    if socket_group is None:
-        return None
-    if isinstance(socket_group, int):
-        return socket_group
-    group_str = str(socket_group).strip()
-    if not group_str:
-        return None
-    if group_str.isdigit():
-        return int(group_str)
-    if grp is None:
-        raise RuntimeError(f"POSIX group resolution is unavailable for {group_str!r}")
-    try:
-        return grp.getgrnam(group_str).gr_gid
-    except KeyError as exc:
-        raise KeyError(f"Unknown socket group: {group_str!r}") from exc
-
-
 def prepare_unix_socket_path(
     socket_path: str | Path,
     socket_group: str | int | None = None,
 ) -> Path:
-    sock_file = Path(socket_path)
-    sock_dir = sock_file.parent
-    gid = resolve_socket_gid(socket_group)
-    dir_mode = 0o700 if socket_group == "" else 0o750
-
-    try:
-        st = os.lstat(sock_file)
-    except FileNotFoundError:
-        st = None
-    if st is not None and not stat.S_ISSOCK(st.st_mode):
-        raise FileExistsError(
-            f"Refusing to remove existing non-socket path: {sock_file}"
-        )
-
-    missing_dirs: list[Path] = []
-    curr = sock_dir
-    while not curr.exists() and not curr.is_symlink():
-        missing_dirs.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-
-    if missing_dirs:
-        for new_dir in reversed(missing_dirs):
-            new_dir.mkdir(mode=dir_mode, exist_ok=False)
-            if gid is not None and hasattr(os, "chown"):
-                os.chown(new_dir, -1, gid)
-            try:
-                os.chmod(new_dir, dir_mode)
-            except OSError:
-                pass
-    elif not sock_dir.is_dir():
-        raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
-    else:
-        runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
-        dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
-        if runtime_dir_env:
-            dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
-        if sock_dir in dedicated_dirs:
-            if gid is not None and hasattr(os, "chown"):
-                os.chown(sock_dir, -1, gid)
-            try:
-                os.chmod(sock_dir, dir_mode)
-            except OSError:
-                pass
-
-    if st is not None:
-        sock_file.unlink()
-    return sock_file
+    return _prepare_unix_socket_path(
+        socket_path,
+        socket_group=socket_group,
+        default_dedicated_socket=DEFAULT_UNIX_SOCKET,
+    )
 
 
 def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
@@ -390,6 +325,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
         channel = self._current_entrypoint_channel()
+        # Hub tokens include a 6th session_epoch payload part (unlike 5-part plugin tokens) so password/TOTP rotation invalidates prior LAN sessions.
         session_epoch = self.hub_server.lan_auth.session_epoch
         body = (
             f"{expires}.{self.hub_server.user_id}.{channel}.{aal}.{session_epoch}.{secrets.token_urlsafe(24)}"
@@ -727,8 +663,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         try:
             content_len = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
+            self.close_connection = True
             raise HubError("Invalid request body length") from exc
         if content_len <= 0 or content_len > max_bytes:
+            if content_len > 0:
+                self._drain_small_request_body(max_bytes=65536)
+            self.close_connection = True
             raise HubError("Invalid request body length")
         try:
             body = json.loads(self.rfile.read(content_len).decode("utf-8"))
@@ -860,11 +800,22 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
 
-    def _drain_small_request_body(self, max_bytes: int = 4096) -> None:
+    def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
             content_len = int(self.headers.get("Content-Length", "0"))
             if 0 < content_len <= max_bytes:
-                self.rfile.read(content_len)
+                conn = getattr(self, "connection", None)
+                prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+                try:
+                    if conn is not None and hasattr(conn, "settimeout"):
+                        conn.settimeout(0.5)
+                    self.rfile.read(content_len)
+                finally:
+                    if conn is not None and hasattr(conn, "settimeout"):
+                        try:
+                            conn.settimeout(prev_timeout)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
