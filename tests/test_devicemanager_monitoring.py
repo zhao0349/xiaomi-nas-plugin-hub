@@ -2082,6 +2082,99 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 self.assertFalse(b_sym.ups._policy_enabled)
                 self.assertEqual(b_sym._history, [])
 
+    def test_round1_audit_dm_long_atomic_write_ups_clientid_and_http_guards(self) -> None:
+        import http.client
+        import re
+        import socket
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. _atomic_write_bytes bounds temporary filename <= 255 bytes
+            long_target = root / ("x" * 245 + ".json")
+            dm._atomic_write_bytes(long_target, b'{"ok":true}\n', mode=0o600)
+            self.assertEqual(long_target.read_bytes(), b'{"ok":true}\n')
+
+            # 2. _extract_cookie_value rejects semicolons and control characters
+            self.assertIsNone(dm._extract_cookie_value("xiaomi_devicemanager_session=abc\x00def", "xiaomi_devicemanager_session"))
+            self.assertIsNone(dm._extract_cookie_value('xiaomi_devicemanager_session="abc;evil"', "xiaomi_devicemanager_session"))
+
+            # 3. sample_live_snapshot acquires _snapshot_lock before calling clock()
+            lock_during_clock: list[bool] = []
+            state_dir = root / "dm-lock-state"
+            state_dir.mkdir()
+            b_lock = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                pool_mount=root / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+                clock=lambda: (lock_during_clock.append(b_lock._snapshot_lock.locked()) or 100.0),
+                boot_id_reader=lambda: "boot-r1",
+            )
+            lock_during_clock.clear()
+            b_lock.sample_live_snapshot()
+            self.assertTrue(lock_during_clock and all(lock_during_clock))
+
+            # 4. DeviceManagerRequestHandler: whitespace clientId falls back to session token,
+            #    control-char path returns 400 INVALID_URL, and unexpected RuntimeError returns JSON 500.
+            ui_dir = root / "dm-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+            srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=b_lock,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=True,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                port = srv.server_address[1]
+                base = f"http://127.0.0.1:{port}/plugin/10001/devicemanager"
+                with urllib.request.urlopen(f"{base}/index.html", timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = re.search(r"<html>([^ ]+) ([^<]+)</html>", html).group(1)  # type: ignore[union-attr]
+                sess = re.search(r"<html>([^ ]+) ([^<]+)</html>", html).group(2)  # type: ignore[union-attr]
+
+                with patch.object(b_lock.ups, "set_policy", return_value={"applied": True, "policyEnabled": True}) as ups_spy:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/ups/policy",
+                            data=json.dumps({"enabled": True, "clientId": "   ", "clientSeq": 1}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-DeviceManager-Session": sess,
+                                "X-CSRF-Token": csrf,
+                            },
+                            method="POST",
+                        ),
+                        timeout=5,
+                    ) as r_pol:
+                        self.assertTrue(json.loads(r_pol.read().decode("utf-8"))["ok"])
+                    self.assertEqual(ups_spy.call_args.kwargs["client_id"], sess)
+
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s_bad:
+                    s_bad.sendall(f"GET /plugin/10001/devicemanager\x7f HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("latin-1"))
+                    r_bad = http.client.HTTPResponse(s_bad)
+                    r_bad.begin()
+                    self.assertEqual(r_bad.status, 400)
+                    self.assertEqual(json.loads(r_bad.read().decode("utf-8"))["errorCode"], "INVALID_URL")
+
+                with patch.object(b_lock, "get_live_snapshot", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_500:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}/api/live", headers={"X-DeviceManager-Session": sess}),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_500.exception.code, 500)
+                    self.assertEqual(json.loads(ctx_500.exception.read().decode("utf-8"))["errorCode"], "INTERNAL_ERROR")
+                    ctx_500.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,7 +161,12 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
         except OSError:
             pass
     if src.is_dir():
-        shutil.copytree(src, dst, symlinks=True)
+        shutil.copytree(
+            src,
+            dst,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir() and not p.is_symlink())):
             try:
                 os.chmod(sub_dir, 0o755)
@@ -231,11 +236,26 @@ def _remove_path(target: Path) -> None:
 
 def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
     _mkdir_traversable(link_path.parent, 0o755)
-    _remove_path(link_path)
+    tmp_link = link_path.parent / f".{link_path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
     try:
-        link_path.symlink_to(target_dir, target_is_directory=True)
+        tmp_link.symlink_to(target_dir, target_is_directory=True)
     except OSError:
-        shutil.copytree(target_dir, link_path)
+        _remove_path(link_path)
+        shutil.copytree(
+            target_dir,
+            link_path,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        return
+    try:
+        os.replace(tmp_link, link_path)
+    except OSError:
+        try:
+            _remove_path(link_path)
+            os.replace(tmp_link, link_path)
+        except Exception:
+            tmp_link.unlink(missing_ok=True)
+            raise
 
 
 def _is_same_dir(path_a: Path, path_b: Path) -> bool:
@@ -929,11 +949,16 @@ class HubInstaller:
                     services_src,
                     hub_pkg_dst / "services",
                     dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__"),
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
                 )
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
-                shutil.copytree(web_src, hub_pkg_dst / "web", dirs_exist_ok=True)
+                shutil.copytree(
+                    web_src,
+                    hub_pkg_dst / "web",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             prev_web_config = current_hub_pkg / "web" / "config"
             dst_web_config = hub_pkg_dst / "web" / "config"
             if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():
@@ -945,7 +970,12 @@ class HubInstaller:
             native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
             if native_adapter.is_dir():
                 native_dst = hub_release / 'adapters' / 'hub-store'
-                shutil.copytree(native_adapter, native_dst, dirs_exist_ok=True)
+                shutil.copytree(
+                    native_adapter,
+                    native_dst,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
                 for cgi_name in ('native-api.cgi', 'native-page.cgi'):
                     cgi_path = native_dst / cgi_name
                     if cgi_path.is_file() and not cgi_path.is_symlink():
@@ -972,6 +1002,43 @@ class HubInstaller:
             os.chmod(restore_unit_target, 0o644)
         except OSError:
             pass
+        native_access_path = self.hub_root / "native-access.json"
+        proxy_token_path = self.hub_root / "gateway-proxy-token"
+        if not native_access_path.is_symlink() and native_access_path.is_file():
+            if proxy_token_path.is_symlink():
+                raise HubError(f"Refusing symlink gateway proxy token path: {proxy_token_path}")
+            if not proxy_token_path.exists():
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                if hasattr(os, "O_BINARY"):
+                    flags |= getattr(os, "O_BINARY")
+                try:
+                    fd = os.open(proxy_token_path, flags, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        tok_bytes = secrets.token_urlsafe(48).encode("ascii")
+                        written = 0
+                        while written < len(tok_bytes):
+                            n = os.write(fd, tok_bytes[written:])
+                            if n <= 0:
+                                raise OSError("short write")
+                            written += n
+                        os.fsync(fd)
+                        if os.name != "nt" and hasattr(os, "fchmod"):
+                            os.fchmod(fd, 0o600)
+                    finally:
+                        os.close(fd)
+                try:
+                    os.chmod(proxy_token_path, 0o600)
+                except OSError:
+                    pass
         return created_hub_release
 
     def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:

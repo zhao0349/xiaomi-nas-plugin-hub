@@ -271,11 +271,16 @@ def derive_domain_key(master_material: str | bytes, domain: str) -> bytes:
 def extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
     if not raw_cookie or not cookie_name:
         return None
+    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in raw_cookie):
+        return None
     try:
         parsed = SimpleCookie(raw_cookie)
         morsel = parsed.get(cookie_name)
         if morsel is not None:
-            return morsel.value
+            val = morsel.value
+            if any(ord(c) < 32 or ord(c) == 127 for c in val) or ";" in val:
+                return None
+            return val
     except CookieError:
         pass
     for segment in raw_cookie.split(";"):
@@ -287,6 +292,8 @@ def extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None
         cleaned = v.strip()
         if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
             cleaned = cleaned[1:-1]
+        if any(ord(c) < 32 or ord(c) == 127 for c in cleaned) or ";" in cleaned:
+            return None
         return cleaned
     return None
 
@@ -478,8 +485,10 @@ class DataPoolSandbox:
             try:
                 lst = os.lstat(curr)
             except FileNotFoundError:
+                created_here = False
                 try:
-                    curr.mkdir()
+                    curr.mkdir(mode=0o755)
+                    created_here = True
                 except FileExistsError:
                     pass
                 except OSError as exc:
@@ -496,6 +505,16 @@ class DataPoolSandbox:
                         "创建后无法安全校验数据池子目录状态",
                         int(HTTPStatus.SERVICE_UNAVAILABLE),
                     ) from exc
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                    raise SecurityBoundaryError(
+                        "SYMLINK_ESCAPE_DENIED",
+                        "数据池子目录包含符号链接或非常规目录节点",
+                    )
+                if created_here:
+                    try:
+                        os.chmod(curr, 0o755)
+                    except OSError:
+                        pass
             except OSError as exc:
                 raise SecurityBoundaryError(
                     "DATA_POOL_WRITE_FAILED",
@@ -808,7 +827,41 @@ class DataPoolSandbox:
         try:
             raw_lst = os.lstat(self._raw_pool_mount)
         except FileNotFoundError:
-            self._raw_pool_mount.mkdir(parents=True, exist_ok=True)
+            missing_parents: list[Path] = []
+            anc = self._raw_pool_mount
+            while True:
+                try:
+                    anc_lst = os.lstat(anc)
+                except FileNotFoundError:
+                    missing_parents.append(anc)
+                    if anc.parent == anc:
+                        break
+                    anc = anc.parent
+                    continue
+                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
+                    raise SecurityBoundaryError(
+                        "SYMLINK_ESCAPE_DENIED",
+                        "数据池挂载点上级路径不允许为符号链接或非常规目录",
+                    )
+                break
+            for new_dir in reversed(missing_parents):
+                created_here = False
+                try:
+                    new_dir.mkdir(mode=0o755)
+                    created_here = True
+                except FileExistsError:
+                    pass
+                created_lst = os.lstat(new_dir)
+                if stat.S_ISLNK(created_lst.st_mode) or not stat.S_ISDIR(created_lst.st_mode):
+                    raise SecurityBoundaryError(
+                        "SYMLINK_ESCAPE_DENIED",
+                        "数据池挂载点路径不允许为符号链接或非常规目录",
+                    )
+                if created_here:
+                    try:
+                        os.chmod(new_dir, 0o755)
+                    except OSError:
+                        pass
             self.pool_mount = self._raw_pool_mount.resolve()
             self.owner_root = self.pool_mount / self.owner_id
             self.data_root = self.owner_root / "data"
@@ -2000,7 +2053,12 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
 
     def _effective_client_ip(self) -> str:
         srv = getattr(self, "server", None)
-        if srv is not None and not getattr(srv, "dev", False) and self._is_trusted_proxy():
+        if (
+            srv is not None
+            and not getattr(srv, "dev", False)
+            and self._is_trusted_proxy()
+            and not self._has_conflicting_client_identity()
+        ):
             forwarded = self.headers.get("X-Real-IP", "").strip()
             if forwarded:
                 return forwarded
@@ -2198,6 +2256,12 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), mime)
 
     def do_GET(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         try:
             parsed_raw = urlparse(self.path)
         except ValueError:
@@ -2206,34 +2270,35 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
             return
-        base_prefix, sub_path, _ = self.parse_route()
-        if sub_path == "/healthz" or (
-            self.zt_server.health_only and sub_path in self.zt_server.health_paths
-        ):
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "service": f"xiaomi-{self.zt_server.plugin_id}"},
-            )
-            return
-        if self.zt_server.health_only:
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放健康检查路径"},
-            )
-            return
-        if base_prefix and parsed_raw.path == base_prefix:
-            if self._has_conflicting_client_identity():
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前账号无此插件管理权限"})
-                return
-            redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
-            self._send_bytes(
-                HTTPStatus.FOUND,
-                b"",
-                "text/plain; charset=utf-8",
-                {"Location": redirect_target},
-            )
-            return
         try:
+            base_prefix, sub_path, _ = self.parse_route()
+            if sub_path == "/healthz" or (
+                self.zt_server.health_only and sub_path in self.zt_server.health_paths
+            ):
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "service": f"xiaomi-{self.zt_server.plugin_id}"},
+                )
+                return
+            if self.zt_server.health_only:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放健康检查路径"},
+                )
+                return
+            if base_prefix and parsed_raw.path == base_prefix:
+                if self._has_conflicting_client_identity():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前账号无此插件管理权限"})
+                    return
+                safe_query = "".join(c for c in parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
+                redirect_target = f"{base_prefix}/" + (f"?{safe_query}" if safe_query else "")
+                self._send_bytes(
+                    HTTPStatus.FOUND,
+                    b"",
+                    "text/plain; charset=utf-8",
+                    {"Location": redirect_target},
+                )
+                return
             if sub_path.startswith("/api/"):
                 self.handle_api_get(base_prefix, sub_path, parsed_raw.query)
                 return
@@ -2247,6 +2312,13 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         try:
             urlparse(self.path)
         except ValueError:
@@ -2256,15 +2328,15 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
             return
-        base_prefix, sub_path, _ = self.parse_route()
-        if self.zt_server.health_only:
-            self._drain_small_request_body()
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
-            )
-            return
         try:
+            base_prefix, sub_path, _ = self.parse_route()
+            if self.zt_server.health_only:
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
+                )
+                return
             self.handle_api_post(base_prefix, sub_path)
         except SecurityBoundaryError as exc:
             self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})

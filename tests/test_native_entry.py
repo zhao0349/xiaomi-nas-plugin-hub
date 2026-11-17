@@ -932,6 +932,65 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(st_inst, 200)
             self.assertEqual(connection.call_args.kwargs['timeout'], 85)
 
+    def test_native_entry_control_char_and_cookie_sanitization(self):
+        from hub.native_entry import _extract_cookie_value, _sanitize_forwarded_query, cgi_main
+
+        self.assertEqual(_sanitize_forwarded_query('tab=1&x=\x1b[31m&mode=live'), 'tab=1&mode=live')
+        self.assertEqual(_sanitize_forwarded_query('tab=good&x=a\x7fb'), 'tab=good')
+        self.assertIsNone(_extract_cookie_value('xiaomi_hub_session="abc;evil"', 'xiaomi_hub_session'))
+        self.assertIsNone(_extract_cookie_value('xiaomi_hub_session=abc\x07def', 'xiaomi_hub_session'))
+        self.assertEqual(_extract_cookie_value('xiaomi_hub_session="clean-tok"', 'xiaomi_hub_session'), 'clean-tok')
+
+        access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+        st_bad, _, body_bad = page_request(
+            {
+                'USER': 'u10001',
+                'REQUEST_METHOD': 'GET',
+                'REQUEST_URI': '/plugin/10001/pluginhub\r\nInjected: 1',
+            },
+            io.BytesIO(),
+            access,
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(body_bad, b'Invalid request URI')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            st_redir, hdrs_redir, _ = page_request(
+                {
+                    'USER': 'u10001',
+                    'REQUEST_METHOD': 'GET',
+                    'REQUEST_URI': '/plugin/10001/pluginhub',
+                    'QUERY_STRING': 'tab=1&x=\x1b[31m&extra=drop',
+                },
+                io.BytesIO(),
+                access,
+                state_dir=state_dir,
+            )
+            self.assertEqual(st_redir, 302)
+            self.assertEqual(dict(hdrs_redir)['Location'], '/plugin/10001/pluginhub/?tab=1')
+
+            acc_file = state_dir / 'native-access.json'
+            tok_file = state_dir / 'gateway-proxy-token'
+            acc_file.write_text(json.dumps(access), encoding='utf-8')
+            tok_file.write_text('gw-secret-token-value-123456', encoding='utf-8')
+
+            out_buf = io.BytesIO()
+            fake_stdout = type('FakeStdout', (), {'buffer': out_buf})()
+            with (
+                patch('hub.native_entry.ACCESS_FILE', acc_file),
+                patch('hub.native_entry.PROXY_TOKEN_FILE', tok_file),
+                patch(
+                    'hub.native_entry.page_request',
+                    return_value=(200, [('Content-Type', 'application/json'), ('X-Bad', 'a\r\nb')], b'{}'),
+                ),
+                patch('sys.stdout', fake_stdout),
+            ):
+                cgi_main()
+            raw_cgi = out_buf.getvalue().decode('utf-8')
+            self.assertIn('Content-Type: application/json\r\n', raw_cgi)
+            self.assertNotIn('X-Bad', raw_cgi)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -59,7 +59,7 @@ def _sanitize_forwarded_query(raw_query: str) -> str:
     safe_pairs = [
         (k, v)
         for k, v in parse_qsl(raw_query, keep_blank_values=True)
-        if k in ALLOWED_BRIDGE_QUERY_KEYS and '\r' not in v and '\n' not in v and '\x00' not in v
+        if k in ALLOWED_BRIDGE_QUERY_KEYS and not _has_control_chars(v)
     ]
     return urlencode(safe_pairs)
 
@@ -246,11 +246,16 @@ def _norm_uid(value: str | None) -> str:
 def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
     if not raw_cookie or not cookie_name:
         return None
+    if any((ord(c) < 32 and c != '\t') or ord(c) == 127 for c in raw_cookie):
+        return None
     try:
         parsed = SimpleCookie(raw_cookie)
         morsel = parsed.get(cookie_name)
         if morsel is not None:
-            return morsel.coded_value
+            val = morsel.value
+            if _has_control_chars(val) or ';' in val:
+                return None
+            return val
     except CookieError:
         pass
     for segment in raw_cookie.split(';'):
@@ -260,6 +265,8 @@ def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | Non
         if k.strip() != cookie_name:
             continue
         cleaned = v.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
         if _has_control_chars(cleaned) or ';' in cleaned:
             return None
         return cleaned
@@ -278,11 +285,16 @@ def page_request(
     allowed_set = {_norm_uid(str(u)) for u in (access.get('allowed_users') or []) if str(u).strip()}
     if not account or _norm_uid(account) not in allowed_set:
         return 403, [('Content-Type', 'text/plain; charset=utf-8')], '此账号不在社区市场白名单中'.encode()
+    raw_req_uri = env.get('REQUEST_URI', '/')
+    if _has_control_chars(raw_req_uri):
+        return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     try:
-        parsed_uri = urlsplit(env.get('REQUEST_URI', '/'))
+        parsed_uri = urlsplit(raw_req_uri)
     except ValueError:
         return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     path = parsed_uri.path
+    if _has_control_chars(path):
+        return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     query = parsed_uri.query or env.get('QUERY_STRING', '')
     owner = str(access['user_id'])
     owner_u = _norm_uid(owner)
@@ -335,7 +347,8 @@ def page_request(
         session_header = app_hdr
         cookie_name = app_cookie
     if subpath == '/' and not path.endswith('/'):
-        loc = path + '/' + (f'?{query}' if query else '')
+        safe_query = _sanitize_forwarded_query(query)
+        loc = path + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
@@ -407,6 +420,8 @@ def page_request(
             kl = k.lower()
             if kl not in allowed:
                 continue
+            if _has_control_chars(k) or _has_control_chars(v):
+                continue
             if kl == 'set-cookie':
                 v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
             elif kl == 'location' and (
@@ -438,7 +453,12 @@ def cgi_main() -> None:
     except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
     output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()
-    output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in headers)
+    safe_headers = [
+        (name, value)
+        for name, value in headers
+        if not _has_control_chars(str(name)) and not _has_control_chars(str(value))
+    ]
+    output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in safe_headers)
     sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
 
 
@@ -453,7 +473,7 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
         source = SOURCE / directory
         if source.resolve() != (runtime / directory).resolve():
-            shutil.copytree(source, runtime / directory, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
+            shutil.copytree(source, runtime / directory, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
     if catalog.resolve() != (base / 'catalog').resolve():
         shutil.copytree(catalog, base / 'catalog', dirs_exist_ok=True)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)

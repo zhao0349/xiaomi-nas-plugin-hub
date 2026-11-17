@@ -234,7 +234,10 @@ def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
             raise OSError(f"Refusing to overwrite non-regular target: {path}")
     except FileNotFoundError:
         pass
-    tmp_path = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    if len(tmp_name.encode("utf-8")) > 255:
+        tmp_name = f".dm-{os.getpid()}-{secrets.token_hex(10)}.tmp"
+    tmp_path = path.parent / tmp_name
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -981,21 +984,21 @@ class DeviceMonitorBackend:
 
     def sample_live_snapshot(self) -> dict[str, Any]:
         """Collect one counter reading, update deltas and the shared live snapshot."""
-        now_bt = self.clock()
-        now_wall = self.wall_clock()
-        now_ms = int(now_wall * 1000)
-
-        load = parse_loadavg(_read_text(self.proc_root / "loadavg"))
-        cores = os.cpu_count() or 1
-        cur_cpu = parse_cpu_jiffies(_read_text(self.proc_root / "stat"))
-
-        interfaces = list_active_physical_interfaces(self.sys_root)
-        cur_net = parse_net_dev_counters(_read_text(self.proc_root / "net" / "dev"), interfaces)
-
-        disks = list_physical_disks(self.sys_root)
-        cur_disk = parse_diskstats_counters(_read_text(self.proc_root / "diskstats"), disks)
-
         with self._snapshot_lock:
+            now_bt = self.clock()
+            now_wall = self.wall_clock()
+            now_ms = int(now_wall * 1000)
+
+            load = parse_loadavg(_read_text(self.proc_root / "loadavg"))
+            cores = os.cpu_count() or 1
+            cur_cpu = parse_cpu_jiffies(_read_text(self.proc_root / "stat"))
+
+            interfaces = list_active_physical_interfaces(self.sys_root)
+            cur_net = parse_net_dev_counters(_read_text(self.proc_root / "net" / "dev"), interfaces)
+
+            disks = list_physical_disks(self.sys_root)
+            cur_disk = parse_diskstats_counters(_read_text(self.proc_root / "diskstats"), disks)
+
             dt = (now_bt - self._prev_clock) if self._prev_clock is not None else 0.0
             cpu_pct = compute_cpu_percent(self._prev_cpu, cur_cpu) if dt > 0 else None
             cpu_source = "proc_stat"
@@ -1443,11 +1446,16 @@ def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
 def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
     if not raw_cookie or not cookie_name:
         return None
+    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in raw_cookie):
+        return None
     try:
         parsed = SimpleCookie(raw_cookie)
         morsel = parsed.get(cookie_name)
         if morsel is not None:
-            return morsel.value
+            val = morsel.value
+            if any(ord(c) < 32 or ord(c) == 127 for c in val) or ";" in val:
+                return None
+            return val
     except CookieError:
         pass
     for segment in raw_cookie.split(";"):
@@ -1459,6 +1467,8 @@ def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | Non
         cleaned = v.strip()
         if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
             cleaned = cleaned[1:-1]
+        if any(ord(c) < 32 or ord(c) == 127 for c in cleaned) or ";" in cleaned:
+            return None
         return cleaned
     return None
 
@@ -1992,6 +2002,12 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         try:
             parsed_raw = urlparse(self.path)
         except ValueError:
@@ -2000,71 +2016,85 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
             return
-        base_prefix, sub_path = normalize_plugin_route(self.path)
-        if sub_path == "/healthz":
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "service": "xiaomi-device-manager",
-                    "version": PLUGIN_VERSION,
-                },
-            )
-            return
-        if getattr(getattr(self, "server", None), "health_only", False):
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
-            )
-            return
-        if base_prefix and parsed_raw.path == base_prefix:
-            if self._has_conflicting_client_identity():
+        try:
+            base_prefix, sub_path = normalize_plugin_route(self.path)
+            if sub_path == "/healthz":
                 self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": "当前账号无设备管家管理权限"},
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "service": "xiaomi-device-manager",
+                        "version": PLUGIN_VERSION,
+                    },
                 )
                 return
-            redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
-            self._send_bytes(
-                HTTPStatus.FOUND,
-                b"",
-                "text/plain; charset=utf-8",
-                {"Location": redirect_target},
-            )
-            return
-        if sub_path in ("/", "/index.html"):
-            self._serve_index(base_prefix)
-            return
-        if sub_path == "/api/live":
-            if not self._require_auth(mutate=False):
+            if getattr(getattr(self, "server", None), "health_only", False):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+                )
                 return
-            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
-            return
-        if sub_path == "/api/details":
-            if not self._require_auth(mutate=False):
+            if base_prefix and parsed_raw.path == base_prefix:
+                if self._has_conflicting_client_identity():
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "当前账号无设备管家管理权限"},
+                    )
+                    return
+                safe_query = "".join(c for c in parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
+                redirect_target = f"{base_prefix}/" + (f"?{safe_query}" if safe_query else "")
+                self._send_bytes(
+                    HTTPStatus.FOUND,
+                    b"",
+                    "text/plain; charset=utf-8",
+                    {"Location": redirect_target},
+                )
                 return
-            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
-            return
-        if sub_path.startswith("/api/"):
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
+            if sub_path in ("/", "/index.html"):
+                self._serve_index(base_prefix)
+                return
+            if sub_path == "/api/live":
+                if not self._require_auth(mutate=False):
+                    return
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
+                return
+            if sub_path == "/api/details":
+                if not self._require_auth(mutate=False):
+                    return
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
+                return
+            if sub_path.startswith("/api/"):
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
 
-        static_file = self._resolve_static(sub_path)
-        if static_file is None:
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        suffix = static_file.suffix.lower()
-        if suffix in (".js", ".mjs"):
-            mime = "application/javascript; charset=utf-8"
-        elif suffix == ".css":
-            mime = "text/css; charset=utf-8"
-        elif suffix == ".svg":
-            mime = "image/svg+xml"
-        else:
-            mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
-        self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
+            static_file = self._resolve_static(sub_path)
+            if static_file is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            suffix = static_file.suffix.lower()
+            if suffix in (".js", ".mjs"):
+                mime = "application/javascript; charset=utf-8"
+            elif suffix == ".css":
+                mime = "text/css; charset=utf-8"
+            elif suffix == ".svg":
+                mime = "image/svg+xml"
+            else:
+                mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
+            self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+            )
 
     def do_POST(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         try:
             urlparse(self.path)
         except ValueError:
@@ -2074,74 +2104,81 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
             return
-        if getattr(getattr(self, "server", None), "health_only", False):
-            self._drain_small_request_body()
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
-            )
-            return
-        _base_prefix, sub_path = normalize_plugin_route(self.path)
-        if sub_path != "/api/ups/policy":
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        if not self._require_auth(mutate=True):
-            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 2048:
-                if length > 0:
-                    self._drain_small_request_body(max_bytes=65536)
-                self.close_connection = True
-                raise ValueError("Invalid request body length")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
-                raise ValueError("Field 'enabled' must be a boolean")
-            unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}
-            if unexpected_fields:
-                raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
-            raw_seq = body.get("clientSeq")
-            if raw_seq is not None and (
-                not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
-            ):
-                raise ValueError("Field 'clientSeq' must be a positive integer")
-            raw_client_id = body.get("clientId")
-            if raw_client_id is not None and (
-                not isinstance(raw_client_id, str) or len(raw_client_id) > 128
-            ):
-                raise ValueError("Field 'clientId' must be a string up to 128 chars")
-            effective_client_id = (
-                raw_client_id
-                or self.headers.get("X-DeviceManager-Session", "")
-                or "default"
-            )
-            ups_state = self.dm_server.backend.ups.set_policy(
-                body["enabled"],
-                client_id=effective_client_id,
-                client_seq=raw_seq,
-            )
-            if ups_state.get("applied") is False:
+            if getattr(getattr(self, "server", None), "health_only", False):
+                self._drain_small_request_body()
                 self._send_json(
-                    HTTPStatus.CONFLICT,
-                    {
-                        "ok": False,
-                        "applied": False,
-                        "error": "忽略过期的乱序 UPS 策略请求",
-                        "ups": ups_state,
-                    },
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
                 )
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "applied": True, "ups": ups_state},
-            )
-        except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-        except OSError:
+            _base_prefix, sub_path = normalize_plugin_route(self.path)
+            if sub_path != "/api/ups/policy":
+                self._drain_small_request_body()
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            sess = self._require_auth(mutate=True)
+            if not sess:
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 2048:
+                    if length > 0:
+                        self._drain_small_request_body(max_bytes=65536)
+                    self.close_connection = True
+                    raise ValueError("Invalid request body length")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+                    raise ValueError("Field 'enabled' must be a boolean")
+                unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}
+                if unexpected_fields:
+                    raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
+                raw_seq = body.get("clientSeq")
+                if raw_seq is not None and (
+                    not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
+                ):
+                    raise ValueError("Field 'clientSeq' must be a positive integer")
+                raw_client_id = body.get("clientId")
+                if raw_client_id is not None and (
+                    not isinstance(raw_client_id, str) or len(raw_client_id) > 128
+                ):
+                    raise ValueError("Field 'clientId' must be a string up to 128 chars")
+                effective_client_id = (
+                    (raw_client_id.strip() if isinstance(raw_client_id, str) else "")
+                    or self.headers.get("X-DeviceManager-Session", "").strip()
+                    or str(sess["token"])
+                )
+                ups_state = self.dm_server.backend.ups.set_policy(
+                    body["enabled"],
+                    client_id=effective_client_id,
+                    client_seq=raw_seq,
+                )
+                if ups_state.get("applied") is False:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "applied": False,
+                            "error": "忽略过期的乱序 UPS 策略请求",
+                            "ups": ups_state,
+                        },
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "applied": True, "ups": ups_state},
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except OSError:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
+                )
+        except Exception:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
             )
 
 

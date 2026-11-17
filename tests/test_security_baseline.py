@@ -2700,6 +2700,231 @@ class SecurityBaselineTest(unittest.TestCase):
                 fake_handler._drain_small_request_body()
                 self.assertEqual(timeout_calls, [0.5, 30.0])
 
+    def test_round1_audit_hub_channel_auth_risk_and_control_char_hardening(self) -> None:
+        import os
+        import re
+        import socket
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+        from hub import server as hub_server_mod
+        from hub.installer import HubInstaller
+        from hub.security import DataPoolSandbox, ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler, extract_cookie_value
+        from scripts.build_catalog import build_catalog
+
+        # 1. extract_cookie_value rejects control characters and semicolons
+        self.assertIsNone(extract_cookie_value("sess=abc\r\nSet-Cookie:x=1", "sess"))
+        self.assertIsNone(extract_cookie_value('sess="abc;evil"', "sess"))
+        self.assertEqual(extract_cookie_value('sess="good-tok-123"', "sess"), "good-tok-123")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            admin_secret = "unit-test-admin-secret-token-2026"
+            hub_srv = hub_server_mod.HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=admin_secret,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="gw-shared-proxy-tok",
+            )
+            t_hub = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+            t_hub.start()
+            try:
+                port = hub_srv.server_address[1]
+                base = f"http://127.0.0.1:{port}/plugin/10001/pluginhub"
+
+                # Proxy-issued session (channel=app_proxy) MUST NOT work without valid X-Xiaomi-Proxy-Token
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/index.html",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "gw-shared-proxy-tok",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                        },
+                    ),
+                    timeout=5,
+                ) as r_proxy_idx:
+                    html_proxy = r_proxy_idx.read().decode("utf-8")
+                proxy_sess = re.search(r'<meta name="session-token" content="([^"]+)"', html_proxy).group(1)  # type: ignore[union-attr]
+                with self.assertRaises(urllib.error.HTTPError) as ctx_proxy_reuse:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/catalog", headers={"X-Hub-Session": proxy_sess}),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_proxy_reuse.exception.code, 401)
+                ctx_proxy_reuse.exception.close()
+
+                # LAN login issues channel=lan_direct even when server has proxy_token configured,
+                # works without X-Xiaomi-Proxy-Token, fails on conflicting proxy headers, and password/TOTP use destructive risk gating.
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/auth/login",
+                        data=json.dumps({"userId": "u10001", "token": admin_secret}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_login:
+                    login_doc = json.loads(r_login.read().decode("utf-8"))
+                lan_sess = login_doc["sessionToken"]
+                lan_csrf = login_doc["csrfToken"]
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/catalog", headers={"X-Hub-Session": lan_sess}),
+                    timeout=5,
+                ) as r_cat:
+                    self.assertTrue(json.loads(r_cat.read().decode("utf-8"))["ok"])
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_conflict:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/catalog",
+                            headers={"X-Hub-Session": lan_sess, "X-Xiaomi-Authenticated-User": "u10001"},
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_conflict.exception.code, 403)
+                ctx_conflict.exception.close()
+
+                with mock.patch.object(hub_srv.risk_controller, "evaluate_and_record", wraps=hub_srv.risk_controller.evaluate_and_record) as risk_spy:
+                    new_secret = "rotated-admin-secret-token-2026"
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/auth/password",
+                            data=json.dumps({"currentToken": admin_secret, "newPassword": new_secret}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Hub-Session": lan_sess,
+                                "X-CSRF-Token": lan_csrf,
+                            },
+                            method="POST",
+                        ),
+                        timeout=5,
+                    ) as r_pw:
+                        pw_doc = json.loads(r_pw.read().decode("utf-8"))
+                    self.assertTrue(pw_doc["ok"])
+                    risk_spy.assert_called_once()
+                    self.assertTrue(risk_spy.call_args.kwargs["destructive"])
+                    self.assertEqual(risk_spy.call_args.kwargs["weight"], 3)
+
+                rotated_sess = pw_doc["sessionToken"]
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/catalog", headers={"X-Hub-Session": rotated_sess}),
+                    timeout=5,
+                ) as r_cat2:
+                    self.assertTrue(json.loads(r_cat2.read().decode("utf-8"))["ok"])
+
+                # Control character in HTTP request target returns 400 INVALID_URL
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s_ctrl:
+                    s_ctrl.sendall(f"GET /plugin/10001/pluginhub\x7f?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("latin-1"))
+                    resp_ctrl = http.client.HTTPResponse(s_ctrl)
+                    resp_ctrl.begin()
+                    self.assertEqual(resp_ctrl.status, 400)
+                    self.assertEqual(json.loads(resp_ctrl.read().decode("utf-8"))["errorCode"], "INVALID_URL")
+
+                # Unhandled exception inside do_GET returns JSON 500 INTERNAL_ERROR
+                with mock.patch.object(inst, "catalog_status", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_500:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}/api/catalog", headers={"X-Hub-Session": rotated_sess}),
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx_500.exception.code, 500)
+                    self.assertEqual(json.loads(ctx_500.exception.read().decode("utf-8"))["errorCode"], "INTERNAL_ERROR")
+                    ctx_500.exception.close()
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+            # 2. ZeroTrustPluginRequestHandler also returns 400 on control-char URL and 500 JSON on unhandled error
+            ui_dir = root / "zt-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+            class BoomHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    raise RuntimeError("unexpected zt failure")
+
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                BoomHandler,
+                plugin_id="boom",
+                ui_key="boom",
+                cookie_name="xiaomi_boom_session",
+                session_header_name="X-Boom-Session",
+                state_dir=root / "zt-state",
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=True,
+            )
+            threading.Thread(target=zt_srv.serve_forever, daemon=True).start()
+            try:
+                zt_port = zt_srv.server_address[1]
+                with socket.create_connection(("127.0.0.1", zt_port), timeout=3.0) as s_zt_ctrl:
+                    s_zt_ctrl.sendall(f"GET /plugin/10001/boom\x7f HTTP/1.1\r\nHost: 127.0.0.1:{zt_port}\r\n\r\n".encode("latin-1"))
+                    r_zt_ctrl = http.client.HTTPResponse(s_zt_ctrl)
+                    r_zt_ctrl.begin()
+                    self.assertEqual(r_zt_ctrl.status, 400)
+                    self.assertEqual(json.loads(r_zt_ctrl.read().decode("utf-8"))["errorCode"], "INVALID_URL")
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_zt_500:
+                    urllib.request.urlopen(f"http://127.0.0.1:{zt_port}/plugin/10001/boom/api/ping", timeout=5)
+                self.assertEqual(ctx_zt_500.exception.code, 500)
+                self.assertEqual(json.loads(ctx_zt_500.exception.read().decode("utf-8"))["errorCode"], "INTERNAL_ERROR")
+                ctx_zt_500.exception.close()
+            finally:
+                zt_srv.shutdown()
+                zt_srv.server_close()
+
+            # 3. DataPoolSandbox creates user subdirectories as 0755 under umask 0077 and rejects symlinked pool_mount parent
+            if os.name != "nt":
+                pool_mount = root / "pool-umask"
+                (pool_mount / "u10001" / "data").mkdir(parents=True)
+                sbx = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001", require_ready=True)
+                prev_umask = os.umask(0o077)
+                try:
+                    sub = sbx.create_subdirectory("/nas/pool0/u10001/data", "FreshDir")
+                finally:
+                    os.umask(prev_umask)
+                self.assertEqual(sub.stat().st_mode & 0o777, 0o755)
+
+            real_parent = root / "real-parent"
+            real_parent.mkdir()
+            sym_parent = root / "sym-parent"
+            try:
+                sym_parent.symlink_to(real_parent, target_is_directory=True)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                sbx_bad = DataPoolSandbox(pool_mount=sym_parent / "pool0", owner_id="u10001", require_ready=False)
+                with self.assertRaises(SecurityBoundaryError) as ctx_sym_anc:
+                    sbx_bad.create_subdirectory("/nas/pool0/u10001/data", "Sub")
+                self.assertEqual(ctx_sym_anc.exception.code, "SYMLINK_ESCAPE_DENIED")
+
 
 if __name__ == "__main__":
     unittest.main()

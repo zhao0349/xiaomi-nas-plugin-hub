@@ -322,13 +322,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return "dev"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
-    def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
+    def _issue_session(self, aal: str = "aal1", channel: str | None = None) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
-        channel = self._current_entrypoint_channel()
+        effective_channel = self._current_entrypoint_channel() if channel is None else channel
         # Hub tokens include a 6th session_epoch payload part (unlike 5-part plugin tokens) so password/TOTP rotation invalidates prior LAN sessions.
         session_epoch = self.hub_server.lan_auth.session_epoch
         body = (
-            f"{expires}.{self.hub_server.user_id}.{channel}.{aal}.{session_epoch}.{secrets.token_urlsafe(24)}"
+            f"{expires}.{self.hub_server.user_id}.{effective_channel}.{aal}.{session_epoch}.{secrets.token_urlsafe(24)}"
         )
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")
@@ -439,7 +439,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         if not secrets.compare_digest(self._sign_text(body), sig):
             return None
-        if channel != self._current_entrypoint_channel():
+        if self.hub_server.dev:
+            if channel not in ("dev", "lan_direct"):
+                return None
+        elif channel == "app_proxy":
+            if not (self._is_trusted_proxy() and not self._has_conflicting_client_identity()):
+                return None
+        elif channel == "lan_direct":
+            if self._has_conflicting_client_identity():
+                return None
+        else:
             return None
         if channel == "lan_direct":
             corrupted, totp_enabled, current_epoch = self.hub_server.lan_auth.session_guard_snapshot()
@@ -524,7 +533,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _effective_client_ip(self) -> str:
         srv = getattr(self, "server", None)
-        if srv is not None and not getattr(srv, "dev", False) and self._is_trusted_proxy():
+        if (
+            srv is not None
+            and not getattr(srv, "dev", False)
+            and self._is_trusted_proxy()
+            and not self._has_conflicting_client_identity()
+        ):
             forwarded = self.headers.get("X-Real-IP", "").strip()
             if forwarded:
                 return forwarded
@@ -694,6 +708,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return val
 
     def do_GET(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         try:
             parsed_raw = urlparse(self.path)
         except ValueError:
@@ -702,103 +722,110 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
             return
-        base_prefix, req_path, _ = normalize_hub_route(self.path)
-        if req_path == "/healthz":
-            self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
-            return
-        if getattr(getattr(self, "server", None), "health_only", False):
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
-            )
-            return
-        if base_prefix and parsed_raw.path == base_prefix:
-            if self._has_conflicting_client_identity():
+        try:
+            base_prefix, req_path, _ = normalize_hub_route(self.path)
+            if req_path == "/healthz":
+                self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-nas-plugin-hub"})
+                return
+            if getattr(getattr(self, "server", None), "health_only", False):
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": "当前账号无插件中心管理权限"},
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
                 )
                 return
-            redirect_target = f"{base_prefix}/" + (f"?{parsed_raw.query}" if parsed_raw.query else "")
-            self._send_bytes(
-                HTTPStatus.FOUND,
-                b"",
-                "text/plain; charset=utf-8",
-                {"Location": redirect_target},
-            )
-            return
-        if req_path in ("/", "/index.html"):
-            self._serve_index_html(base_prefix)
-            return
-        if req_path == "/api/status":
-            if not self._require_auth(mutate=False):
+            if base_prefix and parsed_raw.path == base_prefix:
+                if self._has_conflicting_client_identity():
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "当前账号无插件中心管理权限"},
+                    )
+                    return
+                safe_query = "".join(c for c in parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
+                redirect_target = f"{base_prefix}/" + (f"?{safe_query}" if safe_query else "")
+                self._send_bytes(
+                    HTTPStatus.FOUND,
+                    b"",
+                    "text/plain; charset=utf-8",
+                    {"Location": redirect_target},
+                )
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "service": "xiaomi-nas-plugin-hub",
-                    "mode": "preview" if self.hub_server.dev else "active",
-                },
-            )
-            return
-        if req_path == "/api/auth/security":
-            if not self._require_auth(mutate=False):
+            if req_path in ("/", "/index.html"):
+                self._serve_index_html(base_prefix)
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    **self.hub_server.lan_auth.public_status(),
-                    "suspended": self.hub_server.risk_controller.is_suspended(),
-                },
-            )
-            return
-        if req_path == "/api/catalog":
-            if not self._require_auth(mutate=False):
-                return
-            try:
-                status_data = self.hub_server.installer.catalog_status()
+            if req_path == "/api/status":
+                if not self._require_auth(mutate=False):
+                    return
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
-                        "preview": self.hub_server.dev,
-                        "catalog": status_data,
+                        "service": "xiaomi-nas-plugin-hub",
+                        "mode": "preview" if self.hub_server.dev else "active",
                     },
                 )
-            except HubError:
+                return
+            if req_path == "/api/auth/security":
+                if not self._require_auth(mutate=False):
+                    return
                 self._send_json(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    HTTPStatus.OK,
                     {
-                        "ok": False,
-                        "errorCode": "CATALOG_LOAD_FAILED",
-                        "error": "插件目录校验或加载失败，请检查宿主机插件仓库签名与配置",
+                        "ok": True,
+                        **self.hub_server.lan_auth.public_status(),
+                        "suspended": self.hub_server.risk_controller.is_suspended(),
                     },
                 )
-            return
+                return
+            if req_path == "/api/catalog":
+                if not self._require_auth(mutate=False):
+                    return
+                try:
+                    status_data = self.hub_server.installer.catalog_status()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "preview": self.hub_server.dev,
+                            "catalog": status_data,
+                        },
+                    )
+                except HubError:
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {
+                            "ok": False,
+                            "errorCode": "CATALOG_LOAD_FAILED",
+                            "error": "插件目录校验或加载失败，请检查宿主机插件仓库签名与配置",
+                        },
+                    )
+                return
 
-        if req_path.startswith("/catalog/icons/"):
-            target = self._resolve_static(
-                self.hub_server.installer.catalog_dir,
-                req_path.removeprefix("/catalog/"),
+            if req_path.startswith("/catalog/icons/"):
+                target = self._resolve_static(
+                    self.hub_server.installer.catalog_dir,
+                    req_path.removeprefix("/catalog/"),
+                )
+            else:
+                target = self._resolve_static(WEB_DIR, req_path)
+
+            if target is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            suffix = target.suffix.lower()
+            if suffix in (".js", ".mjs"):
+                mime = "application/javascript; charset=utf-8"
+            elif suffix == ".css":
+                mime = "text/css; charset=utf-8"
+            elif suffix == ".svg":
+                mime = "image/svg+xml"
+            else:
+                mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
             )
-        else:
-            target = self._resolve_static(WEB_DIR, req_path)
-
-        if target is None:
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        suffix = target.suffix.lower()
-        if suffix in (".js", ".mjs"):
-            mime = "application/javascript; charset=utf-8"
-        elif suffix == ".css":
-            mime = "text/css; charset=utf-8"
-        elif suffix == ".svg":
-            mime = "image/svg+xml"
-        else:
-            mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
 
     def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
@@ -820,6 +847,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         try:
             urlparse(self.path)
         except ValueError:
@@ -829,6 +863,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
             return
+        try:
+            self._dispatch_post()
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+            )
+
+    def _dispatch_post(self) -> None:
         if getattr(getattr(self, "server", None), "health_only", False):
             self._drain_small_request_body()
             self._send_json(
@@ -917,7 +960,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self.hub_server.login_limiter.record_success(client_bucket)
-            new_token, csrf = self._issue_session(aal=aal)
+            new_token, csrf = self._issue_session(
+                aal=aal,
+                channel="dev" if self.hub_server.dev else "lan_direct",
+            )
             secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
@@ -976,7 +1022,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "/api/auth/totp/disable",
             "/api/auth/password",
         ):
-            sess = self._require_auth(mutate=True, risk_weight=3)
+            sess = self._require_auth(mutate=True, risk_weight=3, destructive=True)
             if not sess:
                 return
             client_bucket = self._effective_client_ip()
@@ -997,7 +1043,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             def _send_lan_rotated_response(payload: dict[str, Any], next_aal: str) -> None:
                 extra_headers: dict[str, str] | None = None
                 if sess.get("channel") == "lan_direct":
-                    new_token, new_csrf = self._issue_session(aal=next_aal)
+                    new_token, new_csrf = self._issue_session(aal=next_aal, channel="lan_direct")
                     secure_flag = "" if self.hub_server.dev else "; Secure"
                     cookie_path = self._cookie_path_for(base_prefix)
                     extra_headers = {

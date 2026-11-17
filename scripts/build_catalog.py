@@ -36,7 +36,13 @@ def _copy_entry(src: Path, dst: Path) -> None:
         for entry in src.rglob("*"):
             if entry.is_symlink():
                 raise RuntimeError(f"Refusing symlink inside upstream source directory: {entry}")
-        shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
+        shutil.copytree(
+            src,
+            dst,
+            dirs_exist_ok=True,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
 

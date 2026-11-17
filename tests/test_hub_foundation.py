@@ -574,6 +574,58 @@ class HubFoundationTest(unittest.TestCase):
             self.assertIn(["systemctl", "disable", "xiaomi-device-manager.service"], cmds)
             self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
 
+    def test_installer_provisions_gateway_proxy_token_and_atomic_symlink(self) -> None:
+        import os
+        from hub.installer import _link_or_copy_dir
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            hub_rt_root = work / "rt-nas-root"
+            hub_base = hub_rt_root / "data" / "plugin" / "plugin-hub"
+            hub_base.mkdir(parents=True)
+            (hub_base / "native-access.json").write_text('{"user_id":"u10001","allowed_users":["u10001"]}', encoding="utf-8")
+            inst_rt = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=hub_rt_root, execute_system=False)
+            rel_created = inst_rt._deploy_hub_restore_runtime("op-test-1")
+            tok_path = hub_base / "gateway-proxy-token"
+            self.assertTrue(tok_path.is_file())
+            self.assertGreaterEqual(len(tok_path.read_text(encoding="utf-8").strip()), 32)
+            if os.name != "nt":
+                self.assertEqual(tok_path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(any(rel_created.rglob("__pycache__")))
+
+            # Atomic _link_or_copy_dir leaves no temp symlink files behind
+            target_a = work / "link-target-a"
+            target_b = work / "link-target-b"
+            target_a.mkdir()
+            target_b.mkdir()
+            link_slot = work / "slot" / "current"
+            _link_or_copy_dir(target_a, link_slot)
+            _link_or_copy_dir(target_b, link_slot)
+            self.assertEqual([p.name for p in link_slot.parent.iterdir()], ["current"])
+
+            # Symlinked gateway-proxy-token must fail closed
+            tok_path.unlink()
+            try:
+                tok_path.symlink_to(work / "outside-secret")
+                can_sym_tok = True
+            except OSError:
+                can_sym_tok = False
+            if can_sym_tok:
+                with self.assertRaisesRegex(HubError, "Refusing symlink gateway proxy token path"):
+                    inst_rt._deploy_hub_restore_runtime("op-test-2")
+
 
 if __name__ == "__main__":
     unittest.main()

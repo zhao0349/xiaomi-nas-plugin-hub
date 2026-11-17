@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from .installer import HubError, HubInstaller
@@ -13,6 +14,7 @@ from .signing import SignatureError
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Xiaomi NAS Plugin Hub lifecycle manager")
     parser.add_argument("--catalog-dir", type=Path, default=Path("/data/plugin/plugin-hub/catalog"))
     parser.add_argument(
