@@ -56,6 +56,23 @@ OPERATION_ID_RE = re.compile(r"^dk-op-[0-9a-f]{12}$")
 MAX_RETAINED_OPERATIONS = 64
 NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 CAP_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+ALLOWED_CAPS = frozenset(
+    {
+        "CHOWN",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "SETGID",
+        "SETUID",
+        "SETPCAP",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SYS_CHROOT",
+        "MKNOD",
+        "AUDIT_WRITE",
+        "SETFCAP",
+    }
+)
 DANGEROUS_CAPS = {
     "ALL",
     "SYS_ADMIN",
@@ -1196,10 +1213,14 @@ def audit_and_rewrite_compose_yaml(
                 if not isinstance(cap, str):
                     raise SecurityBoundaryError("DANGEROUS_CAPABILITY_DENIED", "cap_add 条目必须为字面量能力名称")
                 norm_cap = cap.strip().upper().removeprefix("CAP_")
-                if not CAP_IDENTIFIER_RE.fullmatch(norm_cap) or norm_cap in DANGEROUS_CAPS:
+                if (
+                    not CAP_IDENTIFIER_RE.fullmatch(norm_cap)
+                    or norm_cap in DANGEROUS_CAPS
+                    or norm_cap not in ALLOWED_CAPS
+                ):
                     raise SecurityBoundaryError(
                         "DANGEROUS_CAPABILITY_DENIED",
-                        f"安全基线禁止授予高危或非法内核能力 {norm_cap or cap!r}",
+                        f"安全基线禁止授予高危、特权或非白名单内核能力 {norm_cap or cap!r}",
                     )
                 clean_caps.append(norm_cap)
 

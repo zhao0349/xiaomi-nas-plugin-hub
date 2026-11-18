@@ -171,6 +171,9 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 ),
                 ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
                 ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
+                ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_TIME\n"),
+                ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - sys_nice\n"),
+                ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - CAP_NET_ADMIN\n"),
                 (
                     "COMPOSE_INTERPOLATION_DENIED",
                     '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}',
@@ -210,6 +213,20 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError) as ctx_yml:
                     backend.deploy_compose_stack(stack_name="bad-stack", yaml_text=bad_yaml)
                 self.assertEqual(ctx_yml.exception.code, expected_code)
+
+            # Allowlisted minimal capabilities (e.g. NET_BIND_SERVICE, CHOWN) succeed
+            ok_cap_res = backend.deploy_compose_stack(
+                stack_name="safe-cap-stack",
+                yaml_text=(
+                    "services:\n"
+                    "  app:\n"
+                    "    image: alpine:3.20\n"
+                    "    cap_add:\n"
+                    "      - NET_BIND_SERVICE\n"
+                    "      - CAP_CHOWN\n"
+                ),
+            )
+            self.assertTrue(ok_cap_res["ok"])
 
             # Pre-existing unowned Docker volume with matching name MUST be rejected
             named_vol_yaml = (
