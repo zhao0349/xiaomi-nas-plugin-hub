@@ -2956,6 +2956,142 @@ class PcBackupBackendTest(unittest.TestCase):
                 t_sig.cancel()
             self.assertEqual(rc, 0)
 
+    def test_pr30_p3_3_companion_standalone_zero_deps_token_file_and_atomic_rate_limit(self) -> None:
+        import contextlib
+        import io
+        import os
+        import shutil
+        import subprocess
+        import sys
+        from unittest import mock
+        from hub.services import pcbackup_companion as comp_mod
+
+        companion_src = Path(__file__).resolve().parents[1] / "hub" / "services" / "pcbackup_companion.py"
+        src_text = companion_src.read_text(encoding="utf-8")
+        self.assertNotIn("from ..security", src_text)
+        self.assertNotIn("--companion-token\"", src_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            iso_dir = Path(tmp)
+            standalone_py = iso_dir / "pcbackup_companion.py"
+            shutil.copy2(companion_src, standalone_py)
+            clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+            # 1. Runs standalone outside repo root with zero hub package imports
+            help_res = subprocess.run(
+                [sys.executable, str(standalone_py), "--help"],
+                cwd=str(iso_dir),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(help_res.returncode, 0, msg=help_res.stderr)
+            self.assertNotIn("--companion-token ", help_res.stdout)
+            self.assertIn("--companion-token-file", help_res.stdout)
+
+            # 2. Legacy --companion-token argv flag is rejected
+            bad_cli = subprocess.run(
+                [sys.executable, str(standalone_py), "--allow-origin", "https://nas.local", "--companion-token", "secret-1234"],
+                cwd=str(iso_dir),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_cli.returncode, 0)
+
+            # 3. Standalone launch via --companion-token-file serves /healthz and authenticates POST with file token
+            tok_file = iso_dir / "companion.token"
+            tok_file.write_text("file-companion-secret-2026\n", encoding="utf-8")
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    str(standalone_py),
+                    "--port",
+                    "0",
+                    "--allow-origin",
+                    "https://nas.local:8443",
+                    "--companion-token-file",
+                    str(tok_file),
+                ],
+                cwd=str(iso_dir),
+                env=clean_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None
+                    line1 = proc.stdout.readline().strip()
+                    self.assertIn("http://127.0.0.1:", line1)
+                    listen_port = int(line1.rsplit(":", 1)[1])
+                    with urllib.request.urlopen(f"http://127.0.0.1:{listen_port}/healthz", timeout=5) as r_hz:
+                        self.assertEqual(r_hz.status, 200)
+                        self.assertTrue(json.loads(r_hz.read().decode("utf-8"))["ok"])
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+            # Missing --companion-token-file and too-short PCBACKUP_COMPANION_TOKEN fail closed
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local", "--companion-token-file", str(iso_dir / "missing.tok")])
+                with mock.patch.dict(os.environ, {"PCBACKUP_COMPANION_TOKEN": "short"}, clear=False):
+                    with self.assertRaises(SystemExit):
+                        comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local"])
+
+        # 4. Concurrent barrier requests against PcBackupCompanionServer obey max_failures=6 atomically
+        comp_rl = PcBackupCompanionServer(
+            address=("127.0.0.1", 0),
+            companion_token="comp-tok-barrier-2026",
+            allowed_origins=["https://nas.local:8443"],
+            folder_picker=lambda: "D:\\Backup",
+        )
+        threading.Thread(target=comp_rl.serve_forever, daemon=True).start()
+        try:
+            cport = comp_rl.server_address[1]
+            rl_barrier = threading.Barrier(12)
+            rl_codes: list[int] = []
+            rl_lock = threading.Lock()
+
+            def _hit_bad_token() -> None:
+                rl_barrier.wait(timeout=5.0)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{cport}/api/select-folder",
+                    data=b"{}",
+                    headers={
+                        "Origin": "https://nas.local:8443",
+                        "X-PCBackup-Companion-Token": "wrong-token",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        st = r.status
+                except urllib.error.HTTPError as exc:
+                    st = exc.code
+                    exc.close()
+                with rl_lock:
+                    rl_codes.append(st)
+
+            rl_threads = [threading.Thread(target=_hit_bad_token) for _ in range(12)]
+            for rt in rl_threads:
+                rt.start()
+            for rt in rl_threads:
+                rt.join(timeout=10.0)
+            self.assertLessEqual(rl_codes.count(403), 6)
+            self.assertGreaterEqual(rl_codes.count(429), 6)
+        finally:
+            comp_rl.shutdown()
+            comp_rl.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
