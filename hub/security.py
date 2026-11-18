@@ -2616,9 +2616,9 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _is_trusted_proxy(self) -> bool:
         if not self.zt_server.trusted_proxy:
             return False
+        if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
+            return self._has_valid_cgi_proxy_token()
         if self.zt_server.proxy_token:
-            if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
-                return self._has_valid_cgi_proxy_token()
             return self._has_valid_proxy_token()
         return True
 

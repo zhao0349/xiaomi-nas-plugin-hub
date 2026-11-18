@@ -2111,9 +2111,9 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _is_trusted_proxy(self) -> bool:
         if not getattr(self.dm_server, "trusted_proxy", True):
             return False
+        if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
+            return self._has_valid_cgi_proxy_token()
         if getattr(self.dm_server, "proxy_token", None):
-            if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
-                return self._has_valid_cgi_proxy_token()
             return self._has_valid_proxy_token()
         return True
 

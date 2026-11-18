@@ -2486,6 +2486,70 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_is_trusted_proxy_and_verify_session_enforce_cgi_token_when_proxy_token_none(self) -> None:
+        from email.message import Message
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "dm-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "dm-state",
+                pool_mount=root / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+            srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                admin_users={"u10001"},
+                trusted_proxy=True,
+                proxy_token=None,
+                cgi_proxy_token="dm-unix-cgi-token-2026",
+            )
+            try:
+                base_handler = dm.DeviceManagerRequestHandler.__new__(dm.DeviceManagerRequestHandler)
+                base_handler.server = srv
+                base_handler.path = "/plugin/10001/devicemanager/api/live"
+                base_handler.headers = Message()
+                app_tok, _csrf = base_handler._issue_session()
+
+                for hdrs, expected_proxy, expected_sess in (
+                    ({"X-Xiaomi-Authenticated-User": "u10001", "X-DeviceManager-Session": app_tok}, False, False),
+                    (
+                        {
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "wrong",
+                            "X-DeviceManager-Session": app_tok,
+                        },
+                        False,
+                        False,
+                    ),
+                    (
+                        {
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "dm-unix-cgi-token-2026",
+                            "X-DeviceManager-Session": app_tok,
+                        },
+                        True,
+                        True,
+                    ),
+                ):
+                    h = dm.DeviceManagerRequestHandler.__new__(dm.DeviceManagerRequestHandler)
+                    h.server = srv
+                    h.path = "/plugin/10001/devicemanager/api/live"
+                    msg = Message()
+                    for k, v in hdrs.items():
+                        msg[k] = v
+                    h.headers = msg
+                    self.assertEqual(h._is_trusted_proxy(), expected_proxy, msg=hdrs)
+                    self.assertEqual(h._verify_session() is not None, expected_sess, msg=hdrs)
+            finally:
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

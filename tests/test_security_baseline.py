@@ -4300,6 +4300,76 @@ class SecurityBaselineTest(unittest.TestCase):
                 comp_srv.shutdown()
                 comp_srv.server_close()
 
+    def test_is_trusted_proxy_enforces_cgi_proxy_token_when_proxy_token_is_none(self) -> None:
+        from email.message import Message
+        from hub.signing import ensure_signing_key, sign_detached
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat_dir = root / "catalog"
+            cat_dir.mkdir(parents=True)
+            key_path = root / "signing.pem"
+            pub_key = cat_dir / "repository-public.pem"
+            ensure_signing_key(key_path, pub_key, create=True)
+            cat_doc = {"schemaVersion": 1, "name": "test", "generatedAt": 1762420000, "packages": []}
+            (cat_dir / "catalog.json").write_text(json.dumps(cat_doc), encoding="utf-8")
+            sign_detached(cat_dir / "catalog.json", key_path, cat_dir / "catalog.json.sig")
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=root / "nas",
+                execute_system=False,
+            )
+            hub_srv = hub_server_mod.HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret="unit-test-secret-token-long-2026",
+                dev=False,
+                trusted_proxy=True,
+                proxy_token=None,
+                cgi_proxy_token="unix-cgi-secret-token-2026",
+            )
+            zt_ui = root / "zt-ui"
+            zt_ui.mkdir()
+            (zt_ui / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                ZeroTrustPluginRequestHandler,
+                plugin_id="ztprobe",
+                ui_key="ztprobe",
+                cookie_name="ztprobe_session",
+                session_header_name="X-Ztprobe-Session",
+                user_id="u10001",
+                state_dir=root / "zt-state",
+                ui_dir=zt_ui,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token=None,
+                cgi_proxy_token="zt-unix-cgi-secret-token-2026",
+            )
+            try:
+                for cls, srv_obj, valid_cgi in (
+                    (hub_server_mod.HubRequestHandler, hub_srv, "unix-cgi-secret-token-2026"),
+                    (ZeroTrustPluginRequestHandler, zt_srv, "zt-unix-cgi-secret-token-2026"),
+                ):
+                    for hdrs, expected_ok in (
+                        ({"X-Xiaomi-Authenticated-User": "u10001"}, False),
+                        ({"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "wrong"}, False),
+                        ({"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": valid_cgi}, True),
+                        ({}, True),
+                    ):
+                        h = cls.__new__(cls)
+                        h.server = srv_obj
+                        msg = Message()
+                        for k, v in hdrs.items():
+                            msg[k] = v
+                        h.headers = msg
+                        self.assertEqual(h._is_trusted_proxy(), expected_ok, msg=(cls.__name__, hdrs))
+            finally:
+                hub_srv.server_close()
+                zt_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -382,9 +382,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _is_trusted_proxy(self) -> bool:
         if not getattr(self.hub_server, "trusted_proxy", True):
             return False
+        if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
+            return self._has_valid_cgi_proxy_token()
         if getattr(self.hub_server, "proxy_token", None):
-            if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
-                return self._has_valid_cgi_proxy_token()
             return self._has_valid_proxy_token()
         return True
 
