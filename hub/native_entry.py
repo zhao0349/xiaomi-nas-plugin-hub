@@ -384,7 +384,10 @@ def page_request(
         manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
         if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
-        if manifest.get('firstPartySocketBridge') is not True:
+        bridge_active = manifest.get('firstPartySocketBridge') is True or (
+            app_id == 'devicemanager' and manifest.get('firstPartySocketBridge') is not False
+        )
+        if not bridge_active:
             return 404, [], b'Plugin native socket bridge is not active'
         paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
         raw_rel_root = paths_obj.get('releaseRoot')

@@ -278,6 +278,16 @@ def _is_same_dir(path_a: Path, path_b: Path) -> bool:
         return path_a.resolve() == path_b.resolve()
 
 
+def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
+    """Return True when an installed manifest uses first-party per-plugin socket isolation."""
+    if manifest.get("firstPartySocketBridge") is True:
+        return True
+    return (
+        manifest.get("id") == "devicemanager"
+        and manifest.get("firstPartySocketBridge") is not False
+    )
+
+
 class HubInstaller:
     """Manages bundle-v1 installation, legacy restore handover, and boot recovery."""
 
@@ -1181,7 +1191,7 @@ class HubInstaller:
 
     def _migrate_legacy_bridge_unit(self, manifest: dict[str, Any]) -> bool:
         """Rewrite legacy plugin-hub NATIVE_ACCESS_FILE paths in installed first-party bridge units."""
-        if manifest.get("firstPartySocketBridge") is not True:
+        if not _is_first_party_socket_bridge(manifest):
             return False
         legacy_access = "/data/plugin/plugin-hub/native-access.json"
         rel_root = str(manifest["paths"]["releaseRoot"]).rstrip("/")
@@ -1228,13 +1238,22 @@ class HubInstaller:
                 if norm_uid != self.user_id:
                     continue
                 manifest = validate_manifest(state.get("manifest"))
-                if manifest.get("firstPartySocketBridge") is not True:
+                if not _is_first_party_socket_bridge(manifest):
                     continue
+                state_updated = False
+                if (
+                    isinstance(state.get("manifest"), dict)
+                    and "firstPartySocketBridge" not in state["manifest"]
+                ):
+                    state["manifest"]["firstPartySocketBridge"] = True
+                    manifest = validate_manifest(state["manifest"])
+                    atomic_write_json(state_file, state, mode=0o600)
+                    state_updated = True
                 tok_changed = self._ensure_plugin_gateway_credentials(
                     self._host(manifest["paths"]["releaseRoot"])
                 )
                 unit_migrated = self._migrate_legacy_bridge_unit(manifest)
-                if tok_changed or unit_migrated:
+                if state_updated or tok_changed or unit_migrated:
                     migrated.append(manifest["id"])
             except Exception:
                 continue
@@ -1873,6 +1892,14 @@ class HubInstaller:
                     _link_or_copy_dir(ui_target, www_link)
 
                 self._publish_plugin(manifest)
+                if (
+                    _is_first_party_socket_bridge(manifest)
+                    and isinstance(state.get("manifest"), dict)
+                    and "firstPartySocketBridge" not in state["manifest"]
+                ):
+                    state["manifest"]["firstPartySocketBridge"] = True
+                    manifest = validate_manifest(state["manifest"])
+                    atomic_write_json(state_file, state, mode=0o600)
                 tok_changed = self._ensure_plugin_gateway_credentials(
                     self._host(manifest["paths"]["releaseRoot"])
                 )
@@ -1897,7 +1924,7 @@ class HubInstaller:
                             )
                     if unit_migrated:
                         subprocess.run(["systemctl", "daemon-reload"], check=False)
-                    if unit_migrated or (tok_changed and manifest.get("firstPartySocketBridge") is True):
+                    if unit_migrated or (tok_changed and _is_first_party_socket_bridge(manifest)):
                         subprocess.run(["systemctl", "restart", manifest["service"]], check=False)
                     else:
                         subprocess.run(
@@ -1962,13 +1989,13 @@ class HubInstaller:
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
             if self.community_only:
-                bridge_active = raw_pkg.get("firstPartySocketBridge") is True
+                bridge_active = _is_first_party_socket_bridge(raw_pkg)
                 st_file = self.state_dir / f"{pkg_id}.json"
                 if st_file.is_file() and not st_file.is_symlink():
                     try:
                         st_doc = self._read_state_file(st_file)
                         if isinstance(st_doc.get("manifest"), dict):
-                            bridge_active = st_doc["manifest"].get("firstPartySocketBridge") is True
+                            bridge_active = _is_first_party_socket_bridge(st_doc["manifest"])
                     except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
                         bridge_active = False
                 if bridge_active:

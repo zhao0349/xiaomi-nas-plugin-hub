@@ -1525,6 +1525,103 @@ class NativeEntryTest(unittest.TestCase):
             install('u10001', nas_root, cat_dir)
             self.assertTrue(_is_valid_gateway_token(hub_tok_file.read_text(encoding='utf-8').strip()))
 
+    def test_pre_pr30_devicemanager_state_migrates_seamlessly(self) -> None:
+        from hub.installer import HubInstaller
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work / 'minas')
+            cat_dir = work / 'catalog'
+            signing_key = work / 'keys' / 'repo.pem'
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=signing_key,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=['devicemanager'],
+            )
+            nas_root = work / 'nas-root'
+            (nas_root / 'data' / 'plugin').mkdir(parents=True)
+            install('u10001', nas_root, cat_dir)
+            hub_base = nas_root / 'data' / 'plugin' / 'plugin-hub'
+            hub_token = (hub_base / 'gateway-proxy-token').read_text(encoding='utf-8').strip()
+
+            inst_prep = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=False,
+            )
+            inst_prep.install('devicemanager')
+
+            # Simulate pre-PR#30 state/devicemanager.json lacking explicit firstPartySocketBridge key
+            state_file = hub_base / 'state' / 'devicemanager.json'
+            state_doc = json.loads(state_file.read_text(encoding='utf-8'))
+            state_doc['manifest'].pop('firstPartySocketBridge', None)
+            state_file.write_text(json.dumps(state_doc, indent=2), encoding='utf-8')
+            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
+            unit_path = nas_root / 'etc' / 'systemd' / 'system' / 'xiaomi-device-manager.service'
+            unit_path.write_text(
+                unit_path.read_text(encoding='utf-8').replace(
+                    '/data/plugin/xiaomi-device-manager/native-access.json',
+                    '/data/plugin/plugin-hub/native-access.json',
+                ),
+                encoding='utf-8',
+            )
+            (dm_base / 'gateway-proxy-token').unlink()
+            (dm_base / 'native-access.json').unlink()
+
+            # 1. catalog_status() keeps devicemanager bridged entryUrl even with pre-PR#30 state
+            cat_stat = inst_prep.catalog_status()
+            dm_pkg = [p for p in cat_stat['packages'] if p['id'] == 'devicemanager'][0]
+            self.assertEqual(dm_pkg['entryUrl'], '/plugin/10001/pluginhub/apps/devicemanager/index.html#/')
+
+            # 2. restore_managed() backfills firstPartySocketBridge, migrates unit & token, and restarts service
+            inst_exec = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=True,
+            )
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst_exec.restore_managed()
+            self.assertEqual(res, {'ok': True, 'restored': ['devicemanager']})
+            reloaded = json.loads(state_file.read_text(encoding='utf-8'))
+            self.assertIs(reloaded['manifest'].get('firstPartySocketBridge'), True)
+            self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertIn(['systemctl', 'restart', 'xiaomi-device-manager.service'], cmds)
+
+            # 3. page_request routes to devicemanager even before state backfill
+            state_doc2 = json.loads(state_file.read_text(encoding='utf-8'))
+            state_doc2['manifest'].pop('firstPartySocketBridge', None)
+            state_file.write_text(json.dumps(state_doc2, indent=2), encoding='utf-8')
+            access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+            with patch('hub.native_entry.UnixConnection') as mock_conn:
+                r = mock_conn.return_value.getresponse.return_value
+                r.status = 200
+                r.getheaders.return_value = [('Content-Type', 'application/json')]
+                r.read.return_value = b'{"ok":true}'
+                st, _, body = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                        'REQUEST_METHOD': 'GET',
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir=hub_base / 'state',
+                    proxy_token=hub_token,
+                )
+            self.assertEqual(st, 200)
+            self.assertEqual(body, b'{"ok":true}')
+
 
 if __name__ == '__main__':
     unittest.main()
