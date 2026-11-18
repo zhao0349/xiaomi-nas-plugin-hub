@@ -293,22 +293,42 @@ def _read_stream_with_deadline(
     return b"".join(chunks)
 
 
+def _validate_companion_token(token: str, *, label: str = "companion token") -> str:
+    cleaned = (token or "").strip()
+    if len(cleaned) < 8:
+        raise ValueError(f"{label} must be at least 8 characters")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"{label} must not contain control characters")
+    return cleaned
+
+
 def _read_companion_token_file(token_file: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    lst = os.lstat(token_file)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise ValueError("invalid companion token file")
+    if os.name != "nt" and lst.st_nlink != 1:
+        raise ValueError("invalid companion token file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = os.open(token_file, flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+            raise ValueError("invalid companion token file")
+        if os.name != "nt" and (
+            st.st_ino != lst.st_ino or st.st_dev != lst.st_dev or st.st_nlink != 1
+        ):
             raise ValueError("invalid companion token file")
         raw = os.read(fd, 4097)
     finally:
         os.close(fd)
     if len(raw) > 4096:
         raise ValueError("companion token file too large")
-    token = raw.decode("utf-8").strip()
-    if len(token) < 8:
-        raise ValueError("companion token must be at least 8 characters")
-    return token
+    return _validate_companion_token(raw.decode("utf-8"), label="companion token")
 
 
 COMPANION_DEFAULT_HOST = "127.0.0.1"
@@ -771,11 +791,15 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             parser.error(f"Invalid --companion-token-file: {exc}")
     else:
-        env_token = os.environ.get("PCBACKUP_COMPANION_TOKEN", "").strip()
-        if env_token:
-            if len(env_token) < 8:
-                parser.error("PCBACKUP_COMPANION_TOKEN must be at least 8 characters long")
-            token = env_token
+        raw_env_token = os.environ.get("PCBACKUP_COMPANION_TOKEN", "")
+        if raw_env_token.strip():
+            try:
+                token = _validate_companion_token(
+                    raw_env_token,
+                    label="PCBACKUP_COMPANION_TOKEN",
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
         else:
             token = secrets.token_urlsafe(24)
             token_auto_generated = True

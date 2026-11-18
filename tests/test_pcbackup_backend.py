@@ -3095,6 +3095,54 @@ class PcBackupBackendTest(unittest.TestCase):
             comp_rl.shutdown()
             comp_rl.server_close()
 
+    def test_companion_token_file_symlink_hardlink_and_control_char_rejection(self) -> None:
+        import contextlib
+        import io
+        import os
+        import stat
+        from unittest import mock
+        from hub.services import pcbackup_companion as comp_mod
+
+        self.assertEqual(
+            comp_mod._validate_companion_token("  valid-token-1234  "),
+            "valid-token-1234",
+        )
+        for bad_tok in ("short", "abc\ndef-123456", "abc\rdef-123456", "abc\x00def-123456", "abc\x7fdef-123456"):
+            with self.assertRaises(ValueError):
+                comp_mod._validate_companion_token(bad_tok)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real.token"
+            target.write_text("companion-real-secret-2026\n", encoding="utf-8")
+            self.assertEqual(comp_mod._read_companion_token_file(target), "companion-real-secret-2026")
+
+            ctrl_file = root / "ctrl.token"
+            ctrl_file.write_text("companion\nembedded-newline-secret", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                comp_mod._read_companion_token_file(ctrl_file)
+
+            link_file = root / "link.token"
+            symlink_created = False
+            try:
+                link_file.symlink_to(target)
+                symlink_created = True
+            except OSError:
+                symlink_created = False
+            if symlink_created:
+                with self.assertRaises(ValueError):
+                    comp_mod._read_companion_token_file(link_file)
+
+            fake_sym_stat = os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 0, 0, 10, 0, 0, 0))
+            with mock.patch("hub.services.pcbackup_companion.os.lstat", return_value=fake_sym_stat):
+                with self.assertRaises(ValueError):
+                    comp_mod._read_companion_token_file(target)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                with mock.patch.dict(os.environ, {"PCBACKUP_COMPANION_TOKEN": "token-with\nnewline"}, clear=False):
+                    with self.assertRaises(SystemExit):
+                        comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local"])
+
 
 if __name__ == "__main__":
     unittest.main()
