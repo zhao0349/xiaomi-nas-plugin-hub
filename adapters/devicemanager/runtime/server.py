@@ -1888,7 +1888,6 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
         self.admin_users = _normalize_admin_users(admin_users, self.user_id)
-        self.session_epoch = 0
         self.secret_key = (
             b""
             if health_only
@@ -2063,8 +2062,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
         channel = self._current_channel()
-        epoch = getattr(self.dm_server, "session_epoch", 0)
-        body = f"{expires}.{self.dm_server.user_id}.{channel}.{epoch}.{secrets.token_urlsafe(24)}"
+        body = f"{expires}.{self.dm_server.user_id}.{channel}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign(body)}"
         csrf = self._sign(f"csrf:{token}")
         return token, csrf
@@ -2135,11 +2133,10 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         try:
             body, sig = token.rsplit(".", 1)
             parts = body.split(".")
-            if len(parts) != 5:
+            if len(parts) != 4:
                 return None
-            expires_str, token_user, channel, epoch_str, _nonce = parts
+            expires_str, token_user, channel, _nonce = parts
             expires = int(expires_str)
-            token_epoch = int(epoch_str)
         except (ValueError, TypeError):
             return None
         if token_user != self.dm_server.user_id:
@@ -2149,8 +2146,6 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if not secrets.compare_digest(self._sign(body), sig):
             return None
         if channel != self._current_channel():
-            return None
-        if token_epoch != getattr(self.dm_server, "session_epoch", 0):
             return None
         return {
             "token": token,

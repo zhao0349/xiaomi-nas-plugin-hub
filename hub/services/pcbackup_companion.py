@@ -761,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (0 <= int(args.port) <= 65535):
         parser.error(f"Port out of range (0..65535): {args.port}")
 
+    token_auto_generated = False
     if args.companion_token_file is not None:
         try:
             token = _read_companion_token_file(args.companion_token_file)
@@ -774,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
             token = env_token
         else:
             token = secrets.token_urlsafe(24)
+            token_auto_generated = True
 
     with _sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
         srv: PcBackupCompanionServer | None = None
@@ -784,7 +786,8 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_origins=set(args.origins),
             )
             print(f"PCBackup Companion listening on http://127.0.0.1:{srv.server_address[1]}")
-            print(f"Pairing token ({COMPANION_TOKEN_HEADER}): {token}")
+            token_display = token if token_auto_generated else f"****{token[-4:]}"
+            print(f"Pairing token ({COMPANION_TOKEN_HEADER}): {token_display}")
             register_active_server(srv)
             if not stop_requested.is_set() or dispatched_box[0]:
                 try:

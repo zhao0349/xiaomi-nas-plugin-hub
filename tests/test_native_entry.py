@@ -1213,26 +1213,32 @@ class NativeEntryTest(unittest.TestCase):
             shutil.copytree(REPO_ROOT / 'adapters' / 'dockerctl', adapter_copy)
             spec = json.loads((adapter_copy / 'spec.json').read_text(encoding='utf-8'))
             spec['upstreamSource'] = 'local'
-            spec['upstreamSubdir'] = 'dockerctl-vendored'
+            spec['upstreamSubdir'] = 'dockerctl'
             spec['runtime'] = {'runtime/server.py': 'server.py'}
             spec['ui'] = 'runtime'
             spec['iconSource'] = 'xiaomi-dockerctl.conf'
             spec['vendorModules'] = ['hub/security.py', 'hub/services/dockerctl_service.py']
             (adapter_copy / 'spec.json').write_text(json.dumps(spec), encoding='utf-8')
+            adapters_v = work / 'adapters_v'
+            adapters_v.mkdir()
+            shutil.copytree(adapter_copy, adapters_v / 'dockerctl')
             v_cat = work / 'vcat'
-            v_cat.mkdir()
-            pkg_meta = build_plugin_bundle(
-                adapter_dir=adapter_copy,
-                upstream_root=work,
-                catalog_dir=v_cat,
+            v_info = build_catalog(
+                minas_dir=work,
+                output_dir=v_cat,
                 signing_key=signing_key,
                 allow_unverified_source=True,
+                adapters_root=adapters_v,
+                plugin_ids=['dockerctl'],
             )
+            pkg_meta = v_info['catalog']['packages'][0]
             extract_v = work / 'extracted-v'
             with zipfile.ZipFile(v_cat / pkg_meta['bundle']) as zf:
                 zf.extractall(extract_v)
             self.assertTrue((extract_v / 'runtime' / '_vendor' / 'hub' / 'services' / 'dockerctl_service.py').is_file())
             self.assertTrue((extract_v / 'runtime' / '_vendor' / 'hub' / 'security.py').is_file())
+            v_smoke_rep = verify_release_catalog(v_cat, repo_root=None)
+            self.assertTrue(v_smoke_rep['ok'])
             # Execute vendored server.py --help outside repo root without PYTHONPATH
             help_proc = subprocess.run(
                 [sys.executable, str(extract_v / 'runtime' / 'server.py'), '--help'],
@@ -1242,6 +1248,99 @@ class NativeEntryTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+
+            # verify_release smoke test blocks incomplete vendorModules (missing security module in _vendor)
+            adapter_incomplete = work / 'dockerctl-incomplete'
+            shutil.copytree(adapter_copy, adapter_incomplete)
+            spec_inc = json.loads((adapter_incomplete / 'spec.json').read_text(encoding='utf-8'))
+            spec_inc['upstreamSubdir'] = 'dockerctl'
+            spec_inc['vendorModules'] = ['hub/services/dockerctl_service.py']
+            (adapter_incomplete / 'spec.json').write_text(json.dumps(spec_inc), encoding='utf-8')
+            adapters_inc = work / 'adapters_inc'
+            adapters_inc.mkdir()
+            shutil.copytree(adapter_incomplete, adapters_inc / 'dockerctl')
+            inc_cat = work / 'inc_cat'
+            build_catalog(
+                minas_dir=work,
+                output_dir=inc_cat,
+                signing_key=signing_key,
+                allow_unverified_source=True,
+                adapters_root=adapters_inc,
+                plugin_ids=['dockerctl'],
+            )
+            with self.assertRaisesRegex(VerificationError, 'Vendored runtime smoke import failed'):
+                verify_release_catalog(inc_cat, repo_root=None)
+
+            # verify_release smoke test blocks concatenated Path('/data/plugin') / 'plugin-hub' bypassing raw literal scan
+            adapter_concat = work / 'dockerctl-concat'
+            shutil.copytree(adapter_copy, adapter_concat)
+            spec_cat = json.loads((adapter_concat / 'spec.json').read_text(encoding='utf-8'))
+            spec_cat['upstreamSubdir'] = 'dockerctl'
+            (adapter_concat / 'spec.json').write_text(json.dumps(spec_cat), encoding='utf-8')
+            concat_srv = adapter_concat / 'runtime' / 'server.py'
+            concat_srv.write_text(
+                concat_srv.read_text(encoding='utf-8')
+                + '\nfrom pathlib import Path as _P\nimport sys as _s\n_s.path.append(str(_P("/data/plugin") / "plugin-hub" / "current"))\n',
+                encoding='utf-8',
+            )
+            adapters_concat = work / 'adapters_concat'
+            adapters_concat.mkdir()
+            shutil.copytree(adapter_concat, adapters_concat / 'dockerctl')
+            concat_cat = work / 'concat_cat'
+            build_catalog(
+                minas_dir=work,
+                output_dir=concat_cat,
+                signing_key=signing_key,
+                allow_unverified_source=True,
+                adapters_root=adapters_concat,
+                plugin_ids=['dockerctl'],
+            )
+            with self.assertRaisesRegex(VerificationError, 'Vendored runtime smoke import failed'):
+                verify_release_catalog(concat_cat, repo_root=None)
+
+            # Explicit nas_root allows custom state_dir, while non-standard state_dir without nas_root fails closed (no sibling guessing)
+            alt_state = work / 'custom_state'
+            alt_state.mkdir()
+            shutil.copy2(hub_base / 'state' / 'devicemanager.json', alt_state / 'devicemanager.json')
+            with patch('hub.native_entry.UnixConnection') as conn_no_root:
+                st_no_root, _, _ = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                        'REQUEST_METHOD': 'GET',
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir=alt_state,
+                    proxy_token=hub_token,
+                )
+            self.assertEqual(st_no_root, 503)
+            conn_no_root.assert_not_called()
+
+            # Ensure child token exists again, then verify explicit nas_root=nas_root resolves it cleanly
+            inst.restore_managed()
+            with patch('hub.native_entry.UnixConnection') as conn_with_root:
+                r_wr = conn_with_root.return_value.getresponse.return_value
+                r_wr.status = 200
+                r_wr.getheaders.return_value = [('Content-Type', 'application/json')]
+                r_wr.read.return_value = b'{"ok":true}'
+                st_with_root, _, _ = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                        'REQUEST_METHOD': 'GET',
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir=alt_state,
+                    proxy_token=hub_token,
+                    nas_root=nas_root,
+                )
+            self.assertEqual(st_with_root, 200)
+            self.assertEqual(
+                conn_with_root.return_value.request.call_args.args[3]['X-Xiaomi-Proxy-Token'],
+                (dm_base / 'gateway-proxy-token').read_text(encoding='utf-8').strip(),
+            )
 
             # verify_release rejects bundles referencing plugin-hub/
             bad_cat = work / 'badcat'

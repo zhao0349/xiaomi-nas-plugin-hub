@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,6 +51,7 @@ FORBIDDEN_NAMES = {
     "lan-auth.json",
     "revoked-sessions.json",
     "risk-freeze.json",
+    "trusted-login-sources.json",
     "webdav-secrets.json",
     "cloudsync-state.json",
 }
@@ -70,6 +72,56 @@ UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_bro
 
 class VerificationError(RuntimeError):
     """Raised when release verification detects a checksum, signature, or privacy violation."""
+
+
+def _smoke_verify_vendored_runtime(
+    stage: Path,
+    bundle_name: str,
+    repo_root: Path | None,
+) -> None:
+    runtime_dir = stage / "runtime"
+    vendor_dir = runtime_dir / "_vendor"
+    server_py = runtime_dir / "server.py"
+    if not (vendor_dir.is_dir() and server_py.is_file()):
+        return
+    repo_norm = str(repo_root.resolve()) if repo_root is not None else ""
+    smoke_script = (
+        "import importlib.util, os, sys; "
+        "rt = os.path.realpath(sys.argv[1]); "
+        "vd = os.path.realpath(os.path.join(rt, '_vendor')); "
+        "rr = os.path.realpath(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else ''; "
+        "cwd = os.path.realpath(os.getcwd()); "
+        "sys.path[:] = [rt, vd] + ["
+        "p for p in sys.path "
+        "if p and os.path.realpath(p) != cwd and (not rr or not os.path.realpath(p).startswith(rr))"
+        "]; "
+        "spec = importlib.util.spec_from_file_location('vendored_server_smoke', os.path.join(rt, 'server.py')); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "assert spec and spec.loader; "
+        "spec.loader.exec_module(mod); "
+        "bad_path = [p for p in sys.path if 'plugin-hub' in str(p).replace('\\\\', '/')]; "
+        "assert not bad_path, f'plugin-hub leaked into sys.path: {bad_path}'; "
+        "bad_mod = ["
+        "name for name, m in sys.modules.items() "
+        "if rr and getattr(m, '__file__', None) and os.path.realpath(str(m.__file__)).startswith(rr)"
+        "]; "
+        "assert not bad_mod, f'modules imported from repo instead of _vendor: {bad_mod}'"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["PYTHONNOUSERSITE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", smoke_script, str(runtime_dir), repo_norm],
+        cwd=str(stage),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        raise VerificationError(f"Vendored runtime smoke import failed in {bundle_name}: {detail}")
 
 
 def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[tuple[str, str]]:
@@ -235,6 +287,7 @@ def verify_release_catalog(
             )
             if (manifest["id"], manifest["version"]) != (pkg["id"], pkg["version"]):
                 raise VerificationError(f"Manifest identity mismatch in {pkg['bundle']}")
+            _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)
 
     if issues:
         formatted = ", ".join(f"{name} ({kind})" for name, kind in issues[:10])

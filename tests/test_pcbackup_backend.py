@@ -3025,7 +3025,10 @@ class PcBackupBackendTest(unittest.TestCase):
                 try:
                     assert proc.stdout is not None
                     line1 = proc.stdout.readline().strip()
+                    line2 = proc.stdout.readline().strip()
                     self.assertIn("http://127.0.0.1:", line1)
+                    self.assertIn("****2026", line2)
+                    self.assertNotIn("file-companion-secret-2026", line2)
                     listen_port = int(line1.rsplit(":", 1)[1])
                     with urllib.request.urlopen(f"http://127.0.0.1:{listen_port}/healthz", timeout=5) as r_hz:
                         self.assertEqual(r_hz.status, 200)

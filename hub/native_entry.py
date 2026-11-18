@@ -128,18 +128,17 @@ MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
 }
 
 
-def _resolve_plugin_proxy_token_file(state_dir: Path, app_id: str, release_root_posix: str) -> Path | None:
+def _resolve_plugin_proxy_token_file(
+    state_dir: Path,
+    release_root_posix: str,
+    nas_root: Path | None = None,
+) -> Path | None:
+    rel_posix = release_root_posix.lstrip('/')
+    if nas_root is not None:
+        return nas_root / rel_posix / 'gateway-proxy-token'
     norm_tail = tuple(p.lower() for p in state_dir.parts[-4:])
     if len(state_dir.parts) >= 4 and norm_tail == ('data', 'plugin', 'plugin-hub', 'state'):
-        nas_root = state_dir.parents[3]
-        return nas_root / release_root_posix.lstrip('/') / 'gateway-proxy-token'
-    flat_candidate = state_dir / f'{app_id}.gateway-proxy-token'
-    if flat_candidate.exists() or flat_candidate.is_symlink():
-        return flat_candidate
-    rel_name = PurePosixPath(release_root_posix).name
-    sibling_candidate = state_dir.parent / rel_name / 'gateway-proxy-token'
-    if sibling_candidate.exists() or sibling_candidate.is_symlink():
-        return sibling_candidate
+        return state_dir.parents[3] / rel_posix / 'gateway-proxy-token'
     return None
 
 
@@ -305,6 +304,7 @@ def page_request(
     access: dict,
     state_dir: Path = Path(BASE / 'state'),
     proxy_token: str | None = None,
+    nas_root: Path | None = None,
 ) -> tuple[int, list, bytes]:
     # USER is set by fcgi-cgi after NAS_AUTH_METHOD=3, never from an HTTP header.
     account = (env.get('USER') or '').strip()
@@ -388,7 +388,11 @@ def page_request(
             if isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root)
             else MANAGED_APP_RELEASE_ROOTS.get(app_id, f'/data/plugin/{app_id}')
         )
-        plugin_tok_file = _resolve_plugin_proxy_token_file(state_dir, app_id, effective_release_root)
+        plugin_tok_file = _resolve_plugin_proxy_token_file(
+            state_dir,
+            effective_release_root,
+            nas_root=nas_root,
+        )
         hub_proxy_tok = (
             proxy_token if proxy_token is not None else str(access.get('proxy_token') or '')
         ).strip()
