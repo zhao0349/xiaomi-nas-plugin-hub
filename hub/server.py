@@ -140,8 +140,21 @@ class HubWebServer(ThreadingHTTPServer):
                 backing_file=(effective_state_dir / "revoked-sessions.json")
                 if effective_state_dir
                 else None,
-                on_overflow=self.lan_auth.bump_session_epoch,
+                on_overflow=lambda: self.lan_auth.bump_session_epoch(),
+                epoch_provider=lambda: self.lan_auth.session_epoch,
             )
+            if self.revocation_store.legacy_loaded_epoch > 0:
+                try:
+                    self.lan_auth.ensure_min_session_epoch(
+                        self.revocation_store.legacy_loaded_epoch
+                    )
+                    self.revocation_store.clear_legacy_file_epoch()
+                except SecurityBoundaryError:
+                    if not (
+                        self.lan_auth.session_guard_snapshot()[0]
+                        or getattr(self.revocation_store, "_corrupted", False)
+                    ):
+                        raise
             self.risk_controller = GraduatedRiskController(
                 freeze_file=(effective_state_dir / "risk-freeze.json")
                 if effective_state_dir
@@ -311,9 +324,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         expires = int(time.time()) + SESSION_TTL_SECONDS
         effective_channel = self._current_entrypoint_channel() if channel is None else channel
         # Hub tokens include a 6th session_epoch payload part so password/TOTP/revocation rotation invalidates prior sessions across all channels.
-        rev_store = getattr(self.hub_server, "revocation_store", None)
-        rev_epoch = rev_store.epoch if rev_store is not None else 0
-        session_epoch = max(self.hub_server.lan_auth.session_epoch, rev_epoch)
+        session_epoch = self.hub_server.lan_auth.session_epoch
         body = (
             f"{expires}.{self.hub_server.user_id}.{effective_channel}.{aal}.{session_epoch}.{secrets.token_urlsafe(24)}"
         )

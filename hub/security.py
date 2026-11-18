@@ -1167,21 +1167,40 @@ class BoundedRevocationStore:
         backing_file: Path | None = None,
         wall_clock: Callable[[], float] = time.time,
         on_overflow: Callable[[], int | None] | None = None,
+        epoch_provider: Callable[[], int] | None = None,
     ) -> None:
         self.max_entries = max_entries
         self.backing_file = backing_file
         self.wall_clock = wall_clock
         self._on_overflow = on_overflow
+        self._epoch_provider = epoch_provider
         self._lock = threading.Lock()
         self._entries: dict[str, int] = {}
         self._epoch: int = 0
+        self._loaded_file_epoch: int = 0
         self._corrupted = False
         self._load()
 
     @property
     def epoch(self) -> int:
+        if self._epoch_provider is not None:
+            return int(self._epoch_provider())
         with self._lock:
             return self._epoch
+
+    @property
+    def legacy_loaded_epoch(self) -> int:
+        with self._lock:
+            return self._loaded_file_epoch
+
+    def clear_legacy_file_epoch(self) -> None:
+        with self._lock:
+            if self._loaded_file_epoch <= 0 or self._corrupted:
+                return
+            self._loaded_file_epoch = 0
+            if self._epoch_provider is not None:
+                self._epoch = 0
+            self._persist_locked()
 
     @staticmethod
     def _digest(token: str) -> str:
@@ -1210,10 +1229,12 @@ class BoundedRevocationStore:
                 if exp >= now:
                     loaded_entries[k] = exp
             self._entries = loaded_entries
-            self._epoch = loaded_epoch
+            self._loaded_file_epoch = loaded_epoch
+            self._epoch = 0 if self._epoch_provider is not None else loaded_epoch
         except Exception:
             self._entries.clear()
             self._epoch = 0
+            self._loaded_file_epoch = 0
             self._corrupted = True
 
     def _persist_locked(self) -> None:
@@ -1226,7 +1247,7 @@ class BoundedRevocationStore:
         if self.backing_file is None:
             return
         payload = dict(self._entries)
-        if self._epoch > 0:
+        if self._epoch_provider is None and self._epoch > 0:
             payload["__epoch__"] = self._epoch
         try:
             atomic_write_private_json(self.backing_file, payload, mode=0o600)
@@ -1248,17 +1269,41 @@ class BoundedRevocationStore:
         tok_epoch = _extract_token_epoch(token)
         with self._lock:
             self._prune_expired_locked(now)
+            prev_entries = dict(self._entries)
+            prev_epoch = self._epoch
+            cur_epoch = (
+                int(self._epoch_provider()) if self._epoch_provider is not None else self._epoch
+            )
             if self.max_entries > 0:
                 if digest not in self._entries and len(self._entries) >= self.max_entries:
-                    self._epoch += 1
-                    self._entries.clear()
+                    bumped: int | None = None
                     if self._on_overflow is not None:
-                        bumped = self._on_overflow()
-                        if isinstance(bumped, int) and bumped > self._epoch:
-                            self._epoch = bumped
-                if tok_epoch >= self._epoch:
+                        try:
+                            bumped = self._on_overflow()
+                        except (OSError, SecurityBoundaryError) as exc:
+                            raise SecurityBoundaryError(
+                                "REVOCATION_PERSIST_FAILED",
+                                "会话吊销状态写入安全存储失败，请检查存储状态后重试退出",
+                                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                            ) from exc
+                    if self._epoch_provider is not None:
+                        next_epoch = int(self._epoch_provider())
+                    else:
+                        next_epoch = max(
+                            self._epoch + 1,
+                            bumped if isinstance(bumped, int) else 0,
+                        )
+                    self._epoch = next_epoch
+                    cur_epoch = next_epoch
+                    self._entries.clear()
+                if tok_epoch >= cur_epoch:
                     self._entries[digest] = int(expires)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._entries = prev_entries
+                self._epoch = prev_epoch
+                raise
 
     def is_revoked(self, token: str) -> bool:
         now = int(self.wall_clock())
@@ -1268,7 +1313,10 @@ class BoundedRevocationStore:
             if self._corrupted:
                 return True
             self._prune_expired_locked(now)
-            if self._epoch > 0 and tok_epoch < self._epoch:
+            cur_epoch = (
+                int(self._epoch_provider()) if self._epoch_provider is not None else self._epoch
+            )
+            if cur_epoch > 0 and tok_epoch < cur_epoch:
                 return True
             return digest in self._entries
 
@@ -1662,6 +1710,20 @@ class LanAuthManager:
             self._state["sessionEpoch"] = next_epoch
             self._persist_locked(prev_state)
             return next_epoch
+
+    def ensure_min_session_epoch(self, min_epoch: int) -> int:
+        """Raise sessionEpoch at least to `min_epoch` (used to reconcile legacy revocation __epoch__)."""
+        with self._lock:
+            if self._corrupted_reason is not None:
+                return int(self._state.get("sessionEpoch", 0))
+            cur_epoch = int(self._state.get("sessionEpoch", 0))
+            target_epoch = int(min_epoch)
+            if target_epoch > cur_epoch:
+                prev_state = dict(self._state)
+                self._state["sessionEpoch"] = target_epoch
+                self._persist_locked(prev_state)
+                return target_epoch
+            return cur_epoch
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:

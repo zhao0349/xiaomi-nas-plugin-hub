@@ -3498,6 +3498,181 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 srv2.server_close()
 
+    def test_pr30_r2_n1_single_epoch_source_reset_recovery_and_overflow_rollback(self) -> None:
+        import http.client
+        import json
+        import tempfile
+        import threading
+        import unittest.mock
+        import urllib.request
+        from hub.installer import HubInstaller
+        from hub.security import SecurityBoundaryError, atomic_write_private_json
+        from hub.server import HubWebServer
+        from scripts.build_catalog import build_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root / "minas")
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "repo.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "init-boot-secret-2026-long"
+            signing_mat = b"fixed-signing-key-for-n1-test!!"
+
+            # 1. Legacy revoked-sessions.json carrying __epoch__=3 while lan-auth.json is freshly reset (0):
+            #    HubWebServer reconciles lan_auth epoch to 3, strips __epoch__, and both LAN & app_proxy pass /api/status.
+            rev_file = inst.security_state_dir / "revoked-sessions.json"
+            inst.security_state_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_private_json(rev_file, {"__epoch__": 3}, mode=0o600)
+
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="gw-n1-token-2026-long",
+                session_signing_key=signing_mat,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                self.assertEqual(srv.lan_auth.session_epoch, 3)
+                self.assertEqual(srv.revocation_store.epoch, 3)
+                rev_disk = json.loads(rev_file.read_text(encoding="utf-8"))
+                self.assertNotIn("__epoch__", rev_disk)
+
+                port = srv.server_address[1]
+                # Issue app_proxy token and verify /api/status -> 200
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/plugin/u10001/pluginhub/index.html",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "gw-n1-token-2026-long",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                        },
+                    )
+                    html = conn.getresponse().read().decode("utf-8")
+                finally:
+                    conn.close()
+                app_tok = html.split('name="session-token" content="')[1].split('"')[0]
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/status",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "gw-n1-token-2026-long",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                            "X-Hub-Session": app_tok,
+                        },
+                    ),
+                    timeout=5,
+                ) as r_app_st:
+                    self.assertEqual(r_app_st.status, 200)
+
+                # Login via LAN and verify /api/status -> 200
+                req_login = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_login, timeout=5) as r_lan:
+                    lan_tok = json.loads(r_lan.read().decode("utf-8"))["sessionToken"]
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/status",
+                        headers={"X-Hub-Session": lan_tok},
+                    ),
+                    timeout=5,
+                ) as r_lan_st:
+                    self.assertEqual(r_lan_st.status, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Deleting lan-auth.json now resets sessionEpoch cleanly to 0 with no competing __epoch__
+            (inst.security_state_dir / "lan-auth.json").unlink()
+            srv_reset = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="gw-n1-token-2026-long",
+                session_signing_key=signing_mat,
+            )
+            threading.Thread(target=srv_reset.serve_forever, daemon=True).start()
+            try:
+                self.assertEqual(srv_reset.lan_auth.session_epoch, 0)
+                self.assertEqual(srv_reset.revocation_store.epoch, 0)
+                rport = srv_reset.server_address[1]
+
+                # 2. Seed 1,023 entries, revoke the 1,024th via API, then simulate bump_session_epoch failing on 1,025th
+                future_exp = int(srv_reset.revocation_store.wall_clock()) + 86400
+                first_tok = f"{future_exp}.u10001.app_proxy.aal1.0.nonce0.sig"
+                with srv_reset.revocation_store._lock:
+                    for idx in range(1, 1024):
+                        srv_reset.revocation_store._entries[
+                            srv_reset.revocation_store._digest(
+                                f"{future_exp}.u10001.app_proxy.aal1.0.nonce{idx}.sig"
+                            )
+                        ] = future_exp
+                    srv_reset.revocation_store._persist_locked()
+                srv_reset.revocation_store.revoke(first_tok, future_exp)
+                with unittest.mock.patch.object(
+                    srv_reset.lan_auth,
+                    "bump_session_epoch",
+                    side_effect=SecurityBoundaryError("AUTH_PERSIST_FAILED", "disk full", 503),
+                ):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_err:
+                        srv_reset.revocation_store.revoke(
+                            f"{future_exp}.u10001.app_proxy.aal1.0.nonce1024.sig",
+                            future_exp,
+                        )
+                    self.assertEqual(ctx_err.exception.code, "REVOCATION_PERSIST_FAILED")
+
+                # Existing 1,024 revoked tokens stay revoked & epoch stays 0; new sessions remain valid
+                self.assertTrue(srv_reset.revocation_store.is_revoked(first_tok))
+                self.assertEqual(srv_reset.lan_auth.session_epoch, 0)
+                self.assertEqual(srv_reset.revocation_store.epoch, 0)
+                req_ok = urllib.request.Request(
+                    f"http://127.0.0.1:{rport}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=5) as r_ok:
+                    fresh_tok = json.loads(r_ok.read().decode("utf-8"))["sessionToken"]
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{rport}/api/status",
+                        headers={"X-Hub-Session": fresh_tok},
+                    ),
+                    timeout=5,
+                ) as r_ok_st:
+                    self.assertEqual(r_ok_st.status, 200)
+            finally:
+                srv_reset.shutdown()
+                srv_reset.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
