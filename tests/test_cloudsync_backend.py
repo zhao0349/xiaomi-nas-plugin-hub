@@ -9679,6 +9679,8 @@ class CloudSyncBackendTest(unittest.TestCase):
             "http://192.168.1.1/api",
             "http://172.16.0.5/api",
             "http://[::ffff:127.0.0.1]/api",
+            "http://[64:ff9b:1::7f00:1]/api",
+            "http://[64:ff9b:1::a9fe:a9fe]/api",
             "http://0177.0.0.1/api",
             "http://2130706433/api",
             "https://user:pass@93.184.216.34/file",

@@ -3116,6 +3116,8 @@ class DownloadBackendTest(unittest.TestCase):
             "https://0.1.2.3/file.iso",
             "https://[::ffff:100.64.0.1]/file.iso",
             "https://[::127.0.0.1]/file.iso",
+            "https://[64:ff9b:1::7f00:1]/file.iso",
+            "https://[64:ff9b:1::a9fe:a9fe]/file.iso",
             "https://[2001:0000:7f00:0001:0000:0000:aabb:ccdd]/file.iso",
             "https://93.184.216.34/bad\x7f.iso",
         ):

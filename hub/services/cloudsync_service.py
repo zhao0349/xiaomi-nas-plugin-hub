@@ -1228,7 +1228,9 @@ def _unwrap_transfer_ips(
         if ip_obj.teredo is not None:
             out.append(ip_obj.teredo[0])
             out.append(ip_obj.teredo[1])
-        if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000:
+        if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000 or (
+            int(ip_obj) >> 80
+        ) == 0x0064FF9B_0001:
             out.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
     return out
 

@@ -2997,6 +2997,8 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 "http://0.1.2.3/dav",
                 "http://[::ffff:0.1.2.3]/dav",
                 "http://[::127.0.0.1]/dav",
+                "http://[64:ff9b:1::7f00:1]/dav",
+                "http://[64:ff9b:1::a9fe:a9fe]/dav",
                 "http://[2001:0000:7f00:0001:0000:0000:aabb:ccdd]/dav",
                 "https://93.184.216.34/dav\x7fbad",
             ):
