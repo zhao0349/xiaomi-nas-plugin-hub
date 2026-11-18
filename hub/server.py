@@ -37,6 +37,7 @@ from .security import (
     normalize_admin_users,
     prepare_unix_socket_path as _prepare_unix_socket_path,
     read_regular_file_bytes,
+    read_stream_with_deadline,
     resolve_socket_gid,
     sigterm_shutdown_context,
 )
@@ -663,21 +664,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
-        conn = getattr(self, "connection", None)
-        prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
         try:
-            if conn is not None and hasattr(conn, "settimeout"):
-                conn.settimeout(timeout_sec)
-            raw = self.rfile.read(length)
+            raw = read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=timeout_sec,
+            )
         except (OSError, TimeoutError) as exc:
             self.close_connection = True
             raise HubError("Failed to read complete request body") from exc
-        finally:
-            if conn is not None and hasattr(conn, "settimeout"):
-                try:
-                    conn.settimeout(prev_timeout)
-                except Exception:
-                    pass
         if len(raw) != length:
             self.close_connection = True
             raise HubError("Incomplete request body")
@@ -871,18 +867,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if content_len > max_bytes:
                 self.close_connection = True
                 return
-            conn = getattr(self, "connection", None)
-            prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-            try:
-                if conn is not None and hasattr(conn, "settimeout"):
-                    conn.settimeout(0.5)
-                drained = self.rfile.read(content_len)
-            finally:
-                if conn is not None and hasattr(conn, "settimeout"):
-                    try:
-                        conn.settimeout(prev_timeout)
-                    except Exception:
-                        pass
+            drained = read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                content_len,
+                timeout_sec=0.5,
+            )
             if len(drained) != content_len:
                 self.close_connection = True
         except Exception:
@@ -937,9 +927,22 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "当前账号无插件中心管理权限"},
                 )
                 return
+            try:
+                body = self._read_strict_json_dict(
+                    max_bytes=4096,
+                    allowed_keys={"userId", "token", "totpCode"},
+                )
+                user_id_raw = self._require_str_field(body, "userId")
+                token_raw = self._require_str_field(body, "token")
+                totp_raw = self._require_str_field(body, "totpCode", required=False)
+                user_id = (user_id_raw or "").strip()
+                provided_token = token_raw or ""
+                totp_code = totp_raw.strip() if totp_raw is not None else None
+            except Exception:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
+                return
             client_bucket = self._effective_client_ip()
             if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
-                self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
@@ -956,7 +959,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 allowed, retry_after, res_id = self.hub_server.login_limiter.try_acquire(client_bucket)
                 if not allowed:
                     settled = True
-                    self._drain_small_request_body()
                     self._send_json(
                         HTTPStatus.TOO_MANY_REQUESTS,
                         {
@@ -966,22 +968,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             "error": f"登录尝试过于频繁，请等待 {retry_after} 秒后重试",
                         },
                     )
-                    return
-                try:
-                    body = self._read_strict_json_dict(
-                        max_bytes=4096,
-                        allowed_keys={"userId", "token", "totpCode"},
-                    )
-                    user_id_raw = self._require_str_field(body, "userId")
-                    token_raw = self._require_str_field(body, "token")
-                    totp_raw = self._require_str_field(body, "totpCode", required=False)
-                    user_id = (user_id_raw or "").strip()
-                    provided_token = token_raw or ""
-                    totp_code = totp_raw.strip() if totp_raw is not None else None
-                except Exception:
-                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
-                    settled = True
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
                     return
                 if (
                     not user_id
@@ -1084,9 +1070,30 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             sess = self._require_auth(mutate=True, risk_weight=3, destructive=True)
             if not sess:
                 return
+            try:
+                if req_path == "/api/auth/totp/setup":
+                    body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                    cur_tok = self._require_str_field(body, "currentToken") or ""
+                    totp_raw = self._require_str_field(body, "totpCode", required=False)
+                elif req_path == "/api/auth/totp/confirm":
+                    body = self._read_strict_json_dict(allowed_keys={"totpCode"})
+                    totp_confirm_code = self._require_str_field(body, "totpCode") or ""
+                elif req_path == "/api/auth/totp/disable":
+                    body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                    cur_tok = self._require_str_field(body, "currentToken") or ""
+                    totp_disable_code = self._require_str_field(body, "totpCode") or ""
+                else:
+                    body = self._read_strict_json_dict(
+                        allowed_keys={"currentToken", "newPassword", "totpCode"}
+                    )
+                    cur_tok = self._require_str_field(body, "currentToken") or ""
+                    new_pw = self._require_str_field(body, "newPassword") or ""
+                    totp_raw = self._require_str_field(body, "totpCode", required=False)
+            except HubError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
             client_bucket = self._effective_client_ip()
             if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
-                self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
@@ -1103,7 +1110,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 allowed, retry_after, res_id = self.hub_server.login_limiter.try_acquire(client_bucket)
                 if not allowed:
                     settled = True
-                    self._drain_small_request_body()
                     self._send_json(
                         HTTPStatus.TOO_MANY_REQUESTS,
                         {
@@ -1131,9 +1137,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
                 try:
                     if req_path == "/api/auth/totp/setup":
-                        body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
-                        cur_tok = self._require_str_field(body, "currentToken") or ""
-                        totp_raw = self._require_str_field(body, "totpCode", required=False)
                         candidate_b32 = self.hub_server.lan_auth.begin_totp_enrollment(
                             current_secret=cur_tok,
                             totp_code=totp_raw if totp_raw else None,
@@ -1145,9 +1148,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             {"ok": True, "totpSecretB32": candidate_b32},
                         )
                     elif req_path == "/api/auth/totp/confirm":
-                        body = self._read_strict_json_dict(allowed_keys={"totpCode"})
                         self.hub_server.lan_auth.confirm_totp_enrollment(
-                            code=self._require_str_field(body, "totpCode") or "",
+                            code=totp_confirm_code,
                         )
                         self.hub_server.login_limiter.record_success(client_bucket, res_id)
                         settled = True
@@ -1156,10 +1158,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             "aal2",
                         )
                     elif req_path == "/api/auth/totp/disable":
-                        body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
                         self.hub_server.lan_auth.disable_totp(
-                            current_secret=self._require_str_field(body, "currentToken") or "",
-                            totp_code=self._require_str_field(body, "totpCode") or "",
+                            current_secret=cur_tok,
+                            totp_code=totp_disable_code,
                         )
                         self.hub_server.login_limiter.record_success(client_bucket, res_id)
                         settled = True
@@ -1168,12 +1169,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             "aal1",
                         )
                     else:
-                        body = self._read_strict_json_dict(
-                            allowed_keys={"currentToken", "newPassword", "totpCode"}
-                        )
-                        cur_tok = self._require_str_field(body, "currentToken") or ""
-                        new_pw = self._require_str_field(body, "newPassword") or ""
-                        totp_raw = self._require_str_field(body, "totpCode", required=False)
                         self.hub_server.lan_auth.set_custom_password(
                             current_secret=cur_tok,
                             new_password=new_pw,
@@ -1197,10 +1192,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         exc.status,
                         {"ok": False, "errorCode": exc.code, "error": exc.message},
                     )
-                except HubError as exc:
-                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
-                    settled = True
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             finally:
                 if not settled and res_id:
                     self.hub_server.login_limiter.release_reservation(client_bucket, res_id)

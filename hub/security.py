@@ -177,6 +177,57 @@ def read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
         os.close(fd)
 
 
+def read_stream_with_deadline(
+    rfile: Any,
+    conn: Any,
+    length: int,
+    *,
+    timeout_sec: float,
+) -> bytes:
+    """Read up to `length` bytes from `rfile` bounded by a total monotonic deadline."""
+    if length <= 0:
+        return b""
+    has_timeout_api = conn is not None and hasattr(conn, "settimeout")
+    prev_timeout = (
+        conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    chunks: list[bytes] = []
+    remaining = length
+    first_iter = True
+    try:
+        read1 = getattr(rfile, "read1", None)
+        read_fn = read1 if callable(read1) else rfile.read
+        while remaining > 0:
+            if has_timeout_api:
+                if first_iter:
+                    conn.settimeout(float(timeout_sec))
+                    first_iter = False
+                else:
+                    rem_sec = deadline - time.monotonic()
+                    if rem_sec <= 0.0:
+                        raise TimeoutError("Request body read deadline exceeded")
+                    conn.settimeout(max(0.05, rem_sec))
+            elif not first_iter and time.monotonic() >= deadline:
+                raise TimeoutError("Request body read deadline exceeded")
+            else:
+                first_iter = False
+            chunk = read_fn(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if remaining > 0 and time.monotonic() >= deadline:
+                raise TimeoutError("Request body read deadline exceeded")
+    finally:
+        if has_timeout_api:
+            try:
+                conn.settimeout(prev_timeout)
+            except Exception:
+                pass
+    return b"".join(chunks)
+
+
 def read_private_json(path: Path, default: Any = None, max_bytes: int = 1024 * 1024) -> Any:
     if not path.exists() and not path.is_symlink():
         return default
@@ -2393,18 +2444,12 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             if length > max_bytes:
                 self.close_connection = True
                 return
-            conn = getattr(self, "connection", None)
-            prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-            try:
-                if conn is not None and hasattr(conn, "settimeout"):
-                    conn.settimeout(0.5)
-                drained = self.rfile.read(length)
-            finally:
-                if conn is not None and hasattr(conn, "settimeout"):
-                    try:
-                        conn.settimeout(prev_timeout)
-                    except Exception:
-                        pass
+            drained = read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=0.5,
+            )
             if len(drained) != length:
                 self.close_connection = True
         except Exception:
@@ -2677,13 +2722,14 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return None
         return sess
 
-    def _read_exact_body(self, length: int, *, timeout_sec: float) -> bytes:
-        conn = getattr(self, "connection", None)
-        prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+    def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
         try:
-            if conn is not None and hasattr(conn, "settimeout"):
-                conn.settimeout(timeout_sec)
-            raw = self.rfile.read(length)
+            raw = read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=timeout_sec,
+            )
         except (OSError, TimeoutError) as exc:
             self.close_connection = True
             raise SecurityBoundaryError(
@@ -2691,12 +2737,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 "读取请求体超时或连接中断",
                 int(HTTPStatus.BAD_REQUEST),
             ) from exc
-        finally:
-            if conn is not None and hasattr(conn, "settimeout"):
-                try:
-                    conn.settimeout(prev_timeout)
-                except Exception:
-                    pass
         if len(raw) != length:
             self.close_connection = True
             raise SecurityBoundaryError(

@@ -3673,6 +3673,121 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv_reset.shutdown()
                 srv_reset.server_close()
 
+    def test_pr30_r2_n2_total_body_deadline_and_slow_body_does_not_starve_login_semaphore(self) -> None:
+        import json
+        import socket
+        import tempfile
+        import threading
+        import time
+        import urllib.request
+        from adapters.devicemanager.runtime import server as dm_server
+        from hub.installer import HubError, HubInstaller
+        from hub.security import SecurityBoundaryError, ZeroTrustPluginRequestHandler
+        from hub.server import HubRequestHandler, HubWebServer
+        from hub.services.pcbackup_companion import PcBackupCompanionRequestHandler
+        from scripts.build_catalog import build_catalog
+
+        class _TrickleConn:
+            def gettimeout(self) -> float | None:
+                return 30.0
+
+            def settimeout(self, _val: float | None) -> None:
+                return
+
+        class _TrickleRfile:
+            def read1(self, _n: int) -> bytes:
+                time.sleep(0.5)
+                return b"x"
+
+            def read(self, _n: int) -> bytes:
+                time.sleep(0.5)
+                return b"x"
+
+        # 1. All 4 handlers enforce total monotonic deadline across trickle 1-byte reads (~1.2s -> <= 2.5s)
+        for handler_cls, exc_cls in (
+            (HubRequestHandler, HubError),
+            (ZeroTrustPluginRequestHandler, SecurityBoundaryError),
+            (dm_server.DeviceManagerRequestHandler, ValueError),
+            (PcBackupCompanionRequestHandler, ValueError),
+        ):
+            h = handler_cls.__new__(handler_cls)
+            h.connection = _TrickleConn()  # type: ignore[assignment]
+            h.rfile = _TrickleRfile()  # type: ignore[assignment]
+            h.close_connection = False
+            t0 = time.monotonic()
+            with self.assertRaises(exc_cls):
+                h._read_exact_body(10, timeout_sec=1.2)
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 1.0)
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(h.close_connection)
+
+        # 2. Two slowloris connections stalling in _read_exact_body MUST NOT consume login_concurrency_guard (2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root / "minas")
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "repo.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "init-boot-secret-2026-long"
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=False,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            slow_sockets: list[socket.socket] = []
+            try:
+                port = srv.server_address[1]
+                for _ in range(2):
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                    slow_sockets.append(s)
+                    s.sendall(
+                        (
+                            f"POST /api/auth/login HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: 512\r\n\r\n"
+                            '{"'
+                        ).encode("ascii")
+                    )
+                time.sleep(0.15)
+                # While both slow sockets remain connected & stalled mid-body, a 3rd valid login succeeds (200, NOT 429)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+            finally:
+                for s in slow_sockets:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

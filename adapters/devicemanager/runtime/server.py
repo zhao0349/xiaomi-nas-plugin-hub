@@ -1806,6 +1806,57 @@ def _sigterm_shutdown_context() -> Iterator[tuple[threading.Event, Callable[[Any
             signal.signal(signal.SIGTERM, prev_handler)
 
 
+def _read_stream_with_deadline(
+    rfile: Any,
+    conn: Any,
+    length: int,
+    *,
+    timeout_sec: float,
+) -> bytes:
+    """Read up to `length` bytes from `rfile` bounded by a total monotonic deadline."""
+    if length <= 0:
+        return b""
+    has_timeout_api = conn is not None and hasattr(conn, "settimeout")
+    prev_timeout = (
+        conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    chunks: list[bytes] = []
+    remaining = length
+    first_iter = True
+    try:
+        read1 = getattr(rfile, "read1", None)
+        read_fn = read1 if callable(read1) else rfile.read
+        while remaining > 0:
+            if has_timeout_api:
+                if first_iter:
+                    conn.settimeout(float(timeout_sec))
+                    first_iter = False
+                else:
+                    rem_sec = deadline - time.monotonic()
+                    if rem_sec <= 0.0:
+                        raise TimeoutError("Request body read deadline exceeded")
+                    conn.settimeout(max(0.05, rem_sec))
+            elif not first_iter and time.monotonic() >= deadline:
+                raise TimeoutError("Request body read deadline exceeded")
+            else:
+                first_iter = False
+            chunk = read_fn(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if remaining > 0 and time.monotonic() >= deadline:
+                raise TimeoutError("Request body read deadline exceeded")
+    finally:
+        if has_timeout_api:
+            try:
+                conn.settimeout(prev_timeout)
+            except Exception:
+                pass
+    return b"".join(chunks)
+
+
 class DeviceManagerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -2188,22 +2239,32 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if length > max_bytes:
                 self.close_connection = True
                 return
-            conn = getattr(self, "connection", None)
-            prev_timeout = conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-            try:
-                if conn is not None and hasattr(conn, "settimeout"):
-                    conn.settimeout(0.5)
-                drained = self.rfile.read(length)
-            finally:
-                if conn is not None and hasattr(conn, "settimeout"):
-                    try:
-                        conn.settimeout(prev_timeout)
-                    except Exception:
-                        pass
+            drained = _read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=0.5,
+            )
             if len(drained) != length:
                 self.close_connection = True
         except Exception:
             self.close_connection = True
+
+    def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
+        try:
+            raw = _read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=timeout_sec,
+            )
+        except (OSError, TimeoutError) as exc:
+            self.close_connection = True
+            raise ValueError("Failed to read complete request body") from exc
+        if len(raw) != length:
+            self.close_connection = True
+            raise ValueError("Incomplete request body")
+        return raw
 
     def _check_same_origin_headers(self) -> bool:
         sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
@@ -2462,26 +2523,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                         self._drain_small_request_body(max_bytes=65536)
                     self.close_connection = True
                     raise ValueError("Invalid request body length")
-                conn = getattr(self, "connection", None)
-                prev_timeout = (
-                    conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-                )
-                try:
-                    if conn is not None and hasattr(conn, "settimeout"):
-                        conn.settimeout(5.0)
-                    raw_body = self.rfile.read(length)
-                except (OSError, TimeoutError) as exc:
-                    self.close_connection = True
-                    raise ValueError("Failed to read complete request body") from exc
-                finally:
-                    if conn is not None and hasattr(conn, "settimeout"):
-                        try:
-                            conn.settimeout(prev_timeout)
-                        except Exception:
-                            pass
-                if len(raw_body) != length:
-                    self.close_connection = True
-                    raise ValueError("Incomplete request body")
+                raw_body = self._read_exact_body(length, timeout_sec=5.0)
                 try:
                     body = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, RecursionError) as exc:
