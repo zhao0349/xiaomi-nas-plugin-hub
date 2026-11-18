@@ -584,8 +584,11 @@ class SecurityBaselineTest(unittest.TestCase):
             store = BoundedRevocationStore(max_entries=3, backing_file=state_dir / "rev.json")
             for idx in range(5):
                 store.revoke(f"tok-{idx}", 2_000_000_000 + idx)
-            self.assertFalse(store.is_revoked("tok-0"))
+            # Overflow bumps epoch rather than resurrecting earlier unexpired revoked tokens
+            self.assertEqual(store.epoch, 1)
+            self.assertTrue(store.is_revoked("tok-0"))
             self.assertTrue(store.is_revoked("tok-4"))
+            self.assertFalse(store.is_revoked("2000000005.u10001.app_proxy.aal1.1.fresh.sig"))
 
             class DemoHandler(ZeroTrustPluginRequestHandler):
                 def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
@@ -3375,6 +3378,125 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_pr30_p3_1_revocation_overflow_bumps_epoch_across_all_channels_never_resurrects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root / "minas")
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "repo.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "init-boot-secret-2026-long"
+            signing_mat = b"fixed-signing-key-for-p3-1-test!"
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="gw-p3-1-token-2026-long",
+                session_signing_key=signing_mat,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                port = srv.server_address[1]
+                # Issue an app_proxy token (epoch 0) and a lan_direct token (epoch 0)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/plugin/u10001/pluginhub/index.html",
+                        headers={
+                            "X-Xiaomi-Proxy-Token": "gw-p3-1-token-2026-long",
+                            "X-Xiaomi-Client-Verify": "SUCCESS",
+                            "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                        },
+                    )
+                    r_idx = conn.getresponse()
+                    self.assertEqual(r_idx.status, 200)
+                    html = r_idx.read().decode("utf-8")
+                finally:
+                    conn.close()
+                app_tok_0 = html.split('name="session-token" content="')[1].split('"')[0]
+
+                req_login = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_login, timeout=5) as r_lan:
+                    lan_tok_0 = json.loads(r_lan.read().decode("utf-8"))["sessionToken"]
+
+                # Revoke 1,025 distinct unexpired tokens (starting with app_tok_0)
+                future_exp = int(srv.revocation_store.wall_clock()) + 86400
+                srv.revocation_store.revoke(app_tok_0, future_exp)
+                for idx in range(1, 1025):
+                    srv.revocation_store.revoke(
+                        f"{future_exp}.u10001.app_proxy.aal1.0.nonce{idx}.sig",
+                        future_exp,
+                    )
+
+                # Epoch bumped to 1 on both revocation_store and lan_auth; earliest revoked token stays rejected
+                self.assertEqual(srv.revocation_store.epoch, 1)
+                self.assertEqual(srv.lan_auth.session_epoch, 1)
+                self.assertTrue(srv.revocation_store.is_revoked(app_tok_0))
+                self.assertTrue(srv.revocation_store.is_revoked(lan_tok_0))
+
+                # Both app_tok_0 and lan_tok_0 are rejected with 401 on HTTP requests (even with valid proxy/mTLS headers)
+                for hdrs in (
+                    {
+                        "X-Xiaomi-Proxy-Token": "gw-p3-1-token-2026-long",
+                        "X-Xiaomi-Client-Verify": "SUCCESS",
+                        "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
+                        "X-Hub-Session": app_tok_0,
+                    },
+                    {"X-Hub-Session": lan_tok_0},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_401:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"http://127.0.0.1:{port}/api/catalog", headers=hdrs),
+                            timeout=5,
+                        )
+                    code = ctx_401.exception.code
+                    ctx_401.exception.close()
+                    self.assertEqual(code, 401)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Restarting HubWebServer preserves the bumped revocation epoch across restarts
+            srv2 = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="gw-p3-1-token-2026-long",
+                session_signing_key=signing_mat,
+            )
+            try:
+                self.assertEqual(srv2.revocation_store.epoch, 1)
+                self.assertEqual(srv2.lan_auth.session_epoch, 1)
+                self.assertTrue(srv2.revocation_store.is_revoked(app_tok_0))
+                self.assertTrue(srv2.revocation_store.is_revoked(lan_tok_0))
+            finally:
+                srv2.server_close()
 
 
 if __name__ == "__main__":

@@ -1143,6 +1143,21 @@ class LoginRateLimiter:
                 ]
 
 
+def _extract_token_epoch(token: str) -> int:
+    if "." not in token:
+        return 0
+    body = token.rsplit(".", 1)[0]
+    parts = body.split(".")
+    if len(parts) == 6:
+        try:
+            return int(parts[4])
+        except ValueError:
+            return 0
+    if len(parts) == 5 and parts[3].isdigit():
+        return int(parts[3])
+    return 0
+
+
 class BoundedRevocationStore:
     """Bounded, optionally 0600-persisted session token revocation store."""
 
@@ -1151,14 +1166,22 @@ class BoundedRevocationStore:
         max_entries: int = 1024,
         backing_file: Path | None = None,
         wall_clock: Callable[[], float] = time.time,
+        on_overflow: Callable[[], int | None] | None = None,
     ) -> None:
         self.max_entries = max_entries
         self.backing_file = backing_file
         self.wall_clock = wall_clock
+        self._on_overflow = on_overflow
         self._lock = threading.Lock()
         self._entries: dict[str, int] = {}
+        self._epoch: int = 0
         self._corrupted = False
         self._load()
+
+    @property
+    def epoch(self) -> int:
+        with self._lock:
+            return self._epoch
 
     @staticmethod
     def _digest(token: str) -> str:
@@ -1175,14 +1198,22 @@ class BoundedRevocationStore:
                 raise ValueError("revocations file must be a JSON object")
             now = int(self.wall_clock())
             loaded_entries: dict[str, int] = {}
+            loaded_epoch = 0
             for k, exp in raw.items():
                 if not isinstance(k, str) or type(exp) is not int:
                     raise ValueError("invalid revocation entry")
+                if k == "__epoch__":
+                    if exp < 0:
+                        raise ValueError("invalid revocation epoch")
+                    loaded_epoch = exp
+                    continue
                 if exp >= now:
                     loaded_entries[k] = exp
             self._entries = loaded_entries
+            self._epoch = loaded_epoch
         except Exception:
             self._entries.clear()
+            self._epoch = 0
             self._corrupted = True
 
     def _persist_locked(self) -> None:
@@ -1194,8 +1225,11 @@ class BoundedRevocationStore:
             )
         if self.backing_file is None:
             return
+        payload = dict(self._entries)
+        if self._epoch > 0:
+            payload["__epoch__"] = self._epoch
         try:
-            atomic_write_private_json(self.backing_file, self._entries, mode=0o600)
+            atomic_write_private_json(self.backing_file, payload, mode=0o600)
         except (OSError, SecurityBoundaryError) as exc:
             raise SecurityBoundaryError(
                 "REVOCATION_PERSIST_FAILED",
@@ -1203,31 +1237,39 @@ class BoundedRevocationStore:
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             ) from exc
 
-    def _prune_locked(self, now: int) -> None:
+    def _prune_expired_locked(self, now: int) -> None:
         expired = [k for k, exp in self._entries.items() if exp < now]
         for k in expired:
             self._entries.pop(k, None)
-        if len(self._entries) > self.max_entries:
-            ordered = sorted(self._entries.items(), key=lambda item: item[1])
-            for k, _ in ordered[: len(self._entries) - self.max_entries]:
-                self._entries.pop(k, None)
 
     def revoke(self, token: str, expires: int) -> None:
         now = int(self.wall_clock())
         digest = self._digest(token)
+        tok_epoch = _extract_token_epoch(token)
         with self._lock:
-            self._prune_locked(now)
-            self._entries[digest] = int(expires)
-            self._prune_locked(now)
+            self._prune_expired_locked(now)
+            if self.max_entries > 0:
+                if digest not in self._entries and len(self._entries) >= self.max_entries:
+                    self._epoch += 1
+                    self._entries.clear()
+                    if self._on_overflow is not None:
+                        bumped = self._on_overflow()
+                        if isinstance(bumped, int) and bumped > self._epoch:
+                            self._epoch = bumped
+                if tok_epoch >= self._epoch:
+                    self._entries[digest] = int(expires)
             self._persist_locked()
 
     def is_revoked(self, token: str) -> bool:
         now = int(self.wall_clock())
         digest = self._digest(token)
+        tok_epoch = _extract_token_epoch(token)
         with self._lock:
             if self._corrupted:
                 return True
-            self._prune_locked(now)
+            self._prune_expired_locked(now)
+            if self._epoch > 0 and tok_epoch < self._epoch:
+                return True
             return digest in self._entries
 
 
@@ -1610,6 +1652,16 @@ class LanAuthManager:
     def session_epoch(self) -> int:
         with self._lock:
             return int(self._state.get("sessionEpoch", 0))
+
+    def bump_session_epoch(self) -> int:
+        """Increment global sessionEpoch and persist to invalidate prior tokens across all channels."""
+        with self._lock:
+            self._ensure_healthy_locked()
+            prev_state = dict(self._state)
+            next_epoch = int(self._state.get("sessionEpoch", 0)) + 1
+            self._state["sessionEpoch"] = next_epoch
+            self._persist_locked(prev_state)
+            return next_epoch
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
@@ -2305,8 +2357,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
         expires = int(time.time()) + self.zt_server.session_ttl_sec
         channel = self._current_entrypoint_channel()
-        # Plugin tokens use 5 payload parts (+1 signature); HubRequestHandler adds a 6th session_epoch part for LAN auth rotation.
-        body = f"{expires}.{self.zt_server.user_id}.{channel}.{aal}.{secrets.token_urlsafe(24)}"
+        rev_epoch = self.zt_server.revocations.epoch
+        body = f"{expires}.{self.zt_server.user_id}.{channel}.{aal}.{rev_epoch}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")
         return token, csrf
@@ -2414,10 +2466,11 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         try:
             body, sig = token.rsplit(".", 1)
             parts = body.split(".")
-            if len(parts) != 5:
+            if len(parts) != 6:
                 return None
-            expires_str, token_user, channel, aal, _nonce = parts
+            expires_str, token_user, channel, aal, epoch_str, _nonce = parts
             expires = int(expires_str)
+            token_epoch = int(epoch_str)
         except (ValueError, TypeError):
             return None
         if token_user != self.zt_server.user_id:
@@ -2427,6 +2480,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if not secrets.compare_digest(self._sign_text(body), sig):
             return None
         if channel != self._current_entrypoint_channel():
+            return None
+        if token_epoch != self.zt_server.revocations.epoch:
             return None
         return {
             "token": token,

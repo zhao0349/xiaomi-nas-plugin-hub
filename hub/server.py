@@ -119,8 +119,6 @@ class HubWebServer(ThreadingHTTPServer):
         self.state_dir = effective_state_dir
         self.login_limiter = LoginRateLimiter()
         self.login_concurrency_guard = threading.BoundedSemaphore(2)
-        self.revoked_tokens: set[str] = set()
-        self._revoked_tokens_lock = threading.Lock()
         if health_only:
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
@@ -140,6 +138,7 @@ class HubWebServer(ThreadingHTTPServer):
                 backing_file=(effective_state_dir / "revoked-sessions.json")
                 if effective_state_dir
                 else None,
+                on_overflow=self.lan_auth.bump_session_epoch,
             )
             self.risk_controller = GraduatedRiskController(
                 freeze_file=(effective_state_dir / "risk-freeze.json")
@@ -309,8 +308,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _issue_session(self, aal: str = "aal1", channel: str | None = None) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
         effective_channel = self._current_entrypoint_channel() if channel is None else channel
-        # Hub tokens include a 6th session_epoch payload part (unlike 5-part plugin tokens) so password/TOTP rotation invalidates prior LAN sessions.
-        session_epoch = self.hub_server.lan_auth.session_epoch
+        # Hub tokens include a 6th session_epoch payload part so password/TOTP/revocation rotation invalidates prior sessions across all channels.
+        rev_store = getattr(self.hub_server, "revocation_store", None)
+        rev_epoch = rev_store.epoch if rev_store is not None else 0
+        session_epoch = max(self.hub_server.lan_auth.session_epoch, rev_epoch)
         body = (
             f"{expires}.{self.hub_server.user_id}.{effective_channel}.{aal}.{session_epoch}.{secrets.token_urlsafe(24)}"
         )
@@ -371,20 +372,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.hub_server.admin_users,
         )
 
-    def _prune_revoked_tokens_locked(self, now: int) -> None:
-        revoked = getattr(self.hub_server, "revoked_tokens", None)
-        if not revoked:
-            return
-        for tok in list(revoked):
-            try:
-                exp = int(tok.split(".", 1)[0])
-                if exp < now:
-                    revoked.discard(tok)
-            except (ValueError, TypeError):
-                revoked.discard(tok)
-        while len(revoked) > 1024:
-            revoked.pop()
-
     def _verify_session(self) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):
             return None
@@ -393,17 +380,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         token = self._extract_session_token()
         if not token or len(token) > 320:
             return None
-        now = int(time.time())
-        rev_lock = getattr(self.hub_server, "_revoked_tokens_lock", None)
-        if rev_lock is not None:
-            with rev_lock:
-                self._prune_revoked_tokens_locked(now)
-                if token in getattr(self.hub_server, "revoked_tokens", set()):
-                    return None
-        else:
-            self._prune_revoked_tokens_locked(now)
-            if token in getattr(self.hub_server, "revoked_tokens", set()):
-                return None
         rev_store = getattr(self.hub_server, "revocation_store", None)
         if rev_store is not None and rev_store.is_revoked(token):
             return None
@@ -434,14 +410,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return None
         else:
             return None
-        if channel == "lan_direct":
-            corrupted, totp_enabled, current_epoch = self.hub_server.lan_auth.session_guard_snapshot()
-            if corrupted:
-                return None
-            if totp_enabled and aal != "aal2":
-                return None
-            if token_epoch != current_epoch:
-                return None
+        corrupted, totp_enabled, current_epoch = self.hub_server.lan_auth.session_guard_snapshot()
+        if corrupted:
+            return None
+        if token_epoch != current_epoch:
+            return None
+        if channel == "lan_direct" and totp_enabled and aal != "aal2":
+            return None
         return {
             "token": token,
             "csrf": self._sign_text(f"csrf:{token}"),
@@ -1068,16 +1043,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             self._drain_small_request_body()
             now = int(time.time())
-            rev_lock = getattr(self.hub_server, "_revoked_tokens_lock", None)
-            if rev_lock is not None:
-                with rev_lock:
-                    self._prune_revoked_tokens_locked(now)
-                    self.hub_server.revoked_tokens.add(str(sess["token"]))
-                    self._prune_revoked_tokens_locked(now)
-            else:
-                self._prune_revoked_tokens_locked(now)
-                self.hub_server.revoked_tokens.add(str(sess["token"]))
-                self._prune_revoked_tokens_locked(now)
             secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
