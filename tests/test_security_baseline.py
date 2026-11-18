@@ -3208,6 +3208,174 @@ class SecurityBaselineTest(unittest.TestCase):
                 self.assertTrue(stop_ev.is_set())
                 self.assertTrue(disp_box[0])
 
+    def test_pr30_p2_1_atomic_login_limiter_lockfree_pbkdf2_and_totp_clock_rollback(self) -> None:
+        import hashlib
+        import time
+
+        # 1. Atomic LoginRateLimiter prevents parallel barrier bypass & enforces global failure budget
+        limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, cooldown_sec=30.0, global_max_failures=20)
+        barrier = threading.Barrier(20)
+        admitted: list[int] = []
+        admitted_lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait(timeout=5.0)
+            ok, _retry, rid = limiter.try_acquire("192.168.1.50")
+            if ok:
+                with admitted_lock:
+                    admitted.append(rid)
+                time.sleep(0.02)
+                limiter.commit_failure("192.168.1.50", rid)
+
+        threads = [threading.Thread(target=_worker) for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertLessEqual(len(admitted), 5)
+        self.assertEqual(len(admitted), 5)
+        self.assertFalse(limiter.try_acquire("192.168.1.50")[0])
+
+        # Global failure budget across 20 distinct SLAAC IPv6 addresses blocks the 21st new IP
+        g_limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, cooldown_sec=30.0, global_max_failures=20)
+        for idx in range(20):
+            ok_g, _, rid_g = g_limiter.try_acquire(f"2001:db8::{idx:x}")
+            self.assertTrue(ok_g)
+            g_limiter.commit_failure(f"2001:db8::{idx:x}", rid_g)
+        ok_21, retry_21, _ = g_limiter.try_acquire("2001:db8::ff")
+        self.assertFalse(ok_21)
+        self.assertGreater(retry_21, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            minas = _create_fake_minas_checkout(root / "minas")
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "repo.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret="init-boot-secret-2026-long",
+                dev=False,
+                trusted_proxy=False,
+            )
+            try:
+                # 2. Slow PBKDF2 login MUST NOT block `session_guard_snapshot()`
+                srv.lan_auth.set_custom_password(
+                    current_secret="init-boot-secret-2026-long",
+                    new_password="OwnerCustomPass#2026!",
+                )
+                pbkdf2_entered = threading.Event()
+                pbkdf2_release = threading.Event()
+                orig_pbkdf2 = hashlib.pbkdf2_hmac
+
+                def _slow_pbkdf2(hash_name: str, password: bytes, salt: bytes, iterations: int) -> bytes:
+                    pbkdf2_entered.set()
+                    pbkdf2_release.wait(timeout=5.0)
+                    return orig_pbkdf2(hash_name, password, salt, iterations)
+
+                with unittest.mock.patch("hub.security.hashlib.pbkdf2_hmac", side_effect=_slow_pbkdf2):
+                    login_res: list[tuple[bool, str, str]] = []
+                    t_login = threading.Thread(
+                        target=lambda: login_res.append(srv.lan_auth.authenticate_login("OwnerCustomPass#2026!"))
+                    )
+                    t_login.start()
+                    self.assertTrue(pbkdf2_entered.wait(timeout=3.0))
+                    t0 = time.monotonic()
+                    snap = srv.lan_auth.session_guard_snapshot()
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(snap[0], False)
+                    self.assertLess(elapsed, 0.05)
+                    pbkdf2_release.set()
+                    t_login.join(timeout=5.0)
+                    self.assertEqual(login_res[0], (True, "aal1", ""))
+
+                # 3. HTTP `/api/auth/login` barrier concurrency with 20 threads: at most max_failures reach authenticate_login
+                srv.login_concurrency_guard = threading.BoundedSemaphore(20)
+                auth_calls = [0]
+                auth_lock = threading.Lock()
+                orig_auth_login = srv.lan_auth.authenticate_login
+
+                def _counting_auth(secret: str, totp: str | None = None) -> tuple[bool, str, str]:
+                    with auth_lock:
+                        auth_calls[0] += 1
+                    time.sleep(0.03)
+                    return orig_auth_login(secret, totp)
+
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                port = srv.server_address[1]
+                http_barrier = threading.Barrier(20)
+                statuses: list[int] = []
+                st_lock = threading.Lock()
+
+                def _post_wrong() -> None:
+                    http_barrier.wait(timeout=5.0)
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/auth/login",
+                        data=json.dumps({"userId": "u10001", "token": "wrong-pass-attempt"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            code = r.status
+                    except urllib.error.HTTPError as exc:
+                        code = exc.code
+                        exc.close()
+                    with st_lock:
+                        statuses.append(code)
+
+                with unittest.mock.patch.object(srv.lan_auth, "authenticate_login", side_effect=_counting_auth):
+                    http_threads = [threading.Thread(target=_post_wrong) for _ in range(20)]
+                    for ht in http_threads:
+                        ht.start()
+                    for ht in http_threads:
+                        ht.join(timeout=10.0)
+                self.assertLessEqual(auth_calls[0], 5)
+                self.assertEqual(statuses.count(429), 15)
+                self.assertEqual(statuses.count(401), 5)
+
+                # 4. TOTP clock-rollback guard: future `lastUsedTotpStep` does not permanently lock out TOTP
+                totp_b32 = srv.lan_auth.begin_totp_enrollment(current_secret="OwnerCustomPass#2026!")
+                base_step = 60_000_000
+                with unittest.mock.patch.object(srv.lan_auth, "wall_clock", return_value=float(base_step * 30 + 5)):
+                    srv.lan_auth.confirm_totp_enrollment(
+                        code=compute_totp_code(totp_b32, for_time=base_step * 30)
+                    )
+                # Poison lastUsedTotpStep far in the future (simulating SYS_TIME jump + subsequent rollback)
+                with srv.lan_auth._lock:
+                    prev_st = dict(srv.lan_auth._state)
+                    srv.lan_auth._state["lastUsedTotpStep"] = base_step + 10_000
+                    srv.lan_auth._persist_locked(prev_st)
+
+                next_step = base_step + 2
+                with unittest.mock.patch.object(srv.lan_auth, "wall_clock", return_value=float(next_step * 30 + 5)):
+                    ok_rb, aal_rb, err_rb = srv.lan_auth.authenticate_login(
+                        "OwnerCustomPass#2026!",
+                        compute_totp_code(totp_b32, for_time=next_step * 30),
+                    )
+                    self.assertTrue(ok_rb, msg=err_rb)
+                    self.assertEqual(aal_rb, "aal2")
+                    self.assertEqual(srv.lan_auth._state["lastUsedTotpStep"], next_step)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

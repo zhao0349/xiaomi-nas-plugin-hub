@@ -118,6 +118,7 @@ class HubWebServer(ThreadingHTTPServer):
             )
         self.state_dir = effective_state_dir
         self.login_limiter = LoginRateLimiter()
+        self.login_concurrency_guard = threading.BoundedSemaphore(2)
         self.revoked_tokens: set[str] = set()
         self._revoked_tokens_lock = threading.Lock()
         if health_only:
@@ -949,70 +950,97 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             client_bucket = self._effective_client_ip()
-            allowed, retry_after = self.hub_server.login_limiter.check_allowed(client_bucket)
-            if not allowed:
+            if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
                         "ok": False,
                         "errorCode": "LOGIN_RATE_LIMITED",
-                        "retryAfterSec": retry_after,
-                        "error": f"登录尝试过于频繁，请等待 {retry_after} 秒后重试",
+                        "retryAfterSec": 1,
+                        "error": "登录并发验证请求过多，请稍后重试",
                     },
                 )
                 return
+            res_id = 0
+            settled = False
             try:
-                body = self._read_strict_json_dict(
-                    max_bytes=4096,
-                    allowed_keys={"userId", "token", "totpCode"},
-                )
-                user_id_raw = self._require_str_field(body, "userId")
-                token_raw = self._require_str_field(body, "token")
-                totp_raw = self._require_str_field(body, "totpCode", required=False)
-                user_id = (user_id_raw or "").strip()
-                provided_token = token_raw or ""
-                totp_code = totp_raw.strip() if totp_raw is not None else None
-            except Exception:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
-                return
-            if (
-                not user_id
-                or not account_in_admin_users(user_id, self.hub_server.admin_users)
-                or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
-            ):
-                self.hub_server.login_limiter.record_failure(client_bucket)
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
-                return
-            auth_ok, aal, err_code = self.hub_server.lan_auth.authenticate_login(provided_token, totp_code)
-            if not auth_ok:
-                if err_code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE"):
-                    self.hub_server.login_limiter.record_failure(client_bucket)
-                if err_code in ("AUTH_CONFIG_CORRUPTED", "AUTH_PERSIST_FAILED"):
+                allowed, retry_after, res_id = self.hub_server.login_limiter.try_acquire(client_bucket)
+                if not allowed:
+                    settled = True
+                    self._drain_small_request_body()
                     self._send_json(
-                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        HTTPStatus.TOO_MANY_REQUESTS,
                         {
                             "ok": False,
-                            "errorCode": err_code,
-                            "error": (
-                                "认证安全配置文件已损坏，系统已拒绝降级登录；请通过宿主机恢复或重置 lan-auth.json"
-                                if err_code == "AUTH_CONFIG_CORRUPTED"
-                                else "认证安全状态持久化失败，请检查宿主机存储空间后重试"
-                            ),
+                            "errorCode": "LOGIN_RATE_LIMITED",
+                            "retryAfterSec": retry_after,
+                            "error": f"登录尝试过于频繁，请等待 {retry_after} 秒后重试",
                         },
                     )
                     return
-                err_msg = (
-                    "已启用 TOTP 双因素保护，请输入 6 位动态验证码"
-                    if err_code in ("MFA_TOTP_REQUIRED", "INVALID_TOTP_CODE")
-                    else "管理令牌校验未通过"
-                )
-                self._send_json(
-                    HTTPStatus.UNAUTHORIZED,
-                    {"ok": False, "errorCode": err_code, "error": err_msg},
-                )
-                return
-            self.hub_server.login_limiter.record_success(client_bucket)
+                try:
+                    body = self._read_strict_json_dict(
+                        max_bytes=4096,
+                        allowed_keys={"userId", "token", "totpCode"},
+                    )
+                    user_id_raw = self._require_str_field(body, "userId")
+                    token_raw = self._require_str_field(body, "token")
+                    totp_raw = self._require_str_field(body, "totpCode", required=False)
+                    user_id = (user_id_raw or "").strip()
+                    provided_token = token_raw or ""
+                    totp_code = totp_raw.strip() if totp_raw is not None else None
+                except Exception:
+                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                    settled = True
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
+                    return
+                if (
+                    not user_id
+                    or not account_in_admin_users(user_id, self.hub_server.admin_users)
+                    or user_id not in {self.hub_server.user_id, self.hub_server.uid_num}
+                ):
+                    self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
+                    settled = True
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
+                    return
+                auth_ok, aal, err_code = self.hub_server.lan_auth.authenticate_login(provided_token, totp_code)
+                if not auth_ok:
+                    if err_code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE"):
+                        self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
+                    else:
+                        self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                    settled = True
+                    if err_code in ("AUTH_CONFIG_CORRUPTED", "AUTH_PERSIST_FAILED"):
+                        self._send_json(
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                            {
+                                "ok": False,
+                                "errorCode": err_code,
+                                "error": (
+                                    "认证安全配置文件已损坏，系统已拒绝降级登录；请通过宿主机恢复或重置 lan-auth.json"
+                                    if err_code == "AUTH_CONFIG_CORRUPTED"
+                                    else "认证安全状态持久化失败，请检查宿主机存储空间后重试"
+                                ),
+                            },
+                        )
+                        return
+                    err_msg = (
+                        "已启用 TOTP 双因素保护，请输入 6 位动态验证码"
+                        if err_code in ("MFA_TOTP_REQUIRED", "INVALID_TOTP_CODE")
+                        else "管理令牌校验未通过"
+                    )
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "errorCode": err_code, "error": err_msg},
+                    )
+                    return
+                self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                settled = True
+            finally:
+                if not settled and res_id:
+                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                self.hub_server.login_concurrency_guard.release()
             new_token, csrf = self._issue_session(
                 aal=aal,
                 channel="dev" if self.hub_server.dev else "lan_direct",
@@ -1079,97 +1107,126 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if not sess:
                 return
             client_bucket = self._effective_client_ip()
-            allowed, retry_after = self.hub_server.login_limiter.check_allowed(client_bucket)
-            if not allowed:
+            if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
                         "ok": False,
                         "errorCode": "LOGIN_RATE_LIMITED",
-                        "retryAfterSec": retry_after,
-                        "error": f"安全验证尝试过于频繁，请等待 {retry_after} 秒后重试",
+                        "retryAfterSec": 1,
+                        "error": "安全验证并发请求过多，请稍后重试",
                     },
                 )
                 return
-
-            def _send_lan_rotated_response(payload: dict[str, Any], next_aal: str) -> None:
-                extra_headers: dict[str, str] | None = None
-                if sess.get("channel") == "lan_direct":
-                    new_token, new_csrf = self._issue_session(aal=next_aal, channel="lan_direct")
-                    secure_flag = "" if self.hub_server.dev else "; Secure"
-                    cookie_path = self._cookie_path_for(base_prefix)
-                    extra_headers = {
-                        "Set-Cookie": (
-                            f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
-                        )
-                    }
-                    payload = {**payload, "sessionToken": new_token, "csrfToken": new_csrf}
-                self._send_json(HTTPStatus.OK, payload, extra_headers)
-
+            res_id = 0
+            settled = False
             try:
-                if req_path == "/api/auth/totp/setup":
-                    body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
-                    cur_tok = self._require_str_field(body, "currentToken") or ""
-                    totp_raw = self._require_str_field(body, "totpCode", required=False)
-                    candidate_b32 = self.hub_server.lan_auth.begin_totp_enrollment(
-                        current_secret=cur_tok,
-                        totp_code=totp_raw if totp_raw else None,
-                    )
-                    self.hub_server.login_limiter.record_success(client_bucket)
+                allowed, retry_after, res_id = self.hub_server.login_limiter.try_acquire(client_bucket)
+                if not allowed:
+                    settled = True
+                    self._drain_small_request_body()
                     self._send_json(
-                        HTTPStatus.OK,
-                        {"ok": True, "totpSecretB32": candidate_b32},
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        {
+                            "ok": False,
+                            "errorCode": "LOGIN_RATE_LIMITED",
+                            "retryAfterSec": retry_after,
+                            "error": f"安全验证尝试过于频繁，请等待 {retry_after} 秒后重试",
+                        },
                     )
-                elif req_path == "/api/auth/totp/confirm":
-                    body = self._read_strict_json_dict(allowed_keys={"totpCode"})
-                    self.hub_server.lan_auth.confirm_totp_enrollment(
-                        code=self._require_str_field(body, "totpCode") or "",
+                    return
+
+                def _send_lan_rotated_response(payload: dict[str, Any], next_aal: str) -> None:
+                    extra_headers: dict[str, str] | None = None
+                    if sess.get("channel") == "lan_direct":
+                        new_token, new_csrf = self._issue_session(aal=next_aal, channel="lan_direct")
+                        secure_flag = "" if self.hub_server.dev else "; Secure"
+                        cookie_path = self._cookie_path_for(base_prefix)
+                        extra_headers = {
+                            "Set-Cookie": (
+                                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
+                            )
+                        }
+                        payload = {**payload, "sessionToken": new_token, "csrfToken": new_csrf}
+                    self._send_json(HTTPStatus.OK, payload, extra_headers)
+
+                try:
+                    if req_path == "/api/auth/totp/setup":
+                        body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                        cur_tok = self._require_str_field(body, "currentToken") or ""
+                        totp_raw = self._require_str_field(body, "totpCode", required=False)
+                        candidate_b32 = self.hub_server.lan_auth.begin_totp_enrollment(
+                            current_secret=cur_tok,
+                            totp_code=totp_raw if totp_raw else None,
+                        )
+                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        settled = True
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "totpSecretB32": candidate_b32},
+                        )
+                    elif req_path == "/api/auth/totp/confirm":
+                        body = self._read_strict_json_dict(allowed_keys={"totpCode"})
+                        self.hub_server.lan_auth.confirm_totp_enrollment(
+                            code=self._require_str_field(body, "totpCode") or "",
+                        )
+                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        settled = True
+                        _send_lan_rotated_response(
+                            {"ok": True, **self.hub_server.lan_auth.public_status()},
+                            "aal2",
+                        )
+                    elif req_path == "/api/auth/totp/disable":
+                        body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
+                        self.hub_server.lan_auth.disable_totp(
+                            current_secret=self._require_str_field(body, "currentToken") or "",
+                            totp_code=self._require_str_field(body, "totpCode") or "",
+                        )
+                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        settled = True
+                        _send_lan_rotated_response(
+                            {"ok": True, **self.hub_server.lan_auth.public_status()},
+                            "aal1",
+                        )
+                    else:
+                        body = self._read_strict_json_dict(
+                            allowed_keys={"currentToken", "newPassword", "totpCode"}
+                        )
+                        cur_tok = self._require_str_field(body, "currentToken") or ""
+                        new_pw = self._require_str_field(body, "newPassword") or ""
+                        totp_raw = self._require_str_field(body, "totpCode", required=False)
+                        self.hub_server.lan_auth.set_custom_password(
+                            current_secret=cur_tok,
+                            new_password=new_pw,
+                            totp_code=totp_raw if totp_raw else None,
+                        )
+                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        settled = True
+                        _, totp_on, _ = self.hub_server.lan_auth.session_guard_snapshot()
+                        _send_lan_rotated_response(
+                            {"ok": True, **self.hub_server.lan_auth.public_status()},
+                            "aal2" if totp_on else "aal1",
+                        )
+                except SecurityBoundaryError as exc:
+                    if exc.code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE", "MFA_STEP_UP_REQUIRED"):
+                        self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
+                        self.hub_server.risk_controller.record_authenticated_anomaly(self._source_fingerprint())
+                    else:
+                        self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                    settled = True
+                    self._send_json(
+                        exc.status,
+                        {"ok": False, "errorCode": exc.code, "error": exc.message},
                     )
-                    self.hub_server.login_limiter.record_success(client_bucket)
-                    _send_lan_rotated_response(
-                        {"ok": True, **self.hub_server.lan_auth.public_status()},
-                        "aal2",
-                    )
-                elif req_path == "/api/auth/totp/disable":
-                    body = self._read_strict_json_dict(allowed_keys={"currentToken", "totpCode"})
-                    self.hub_server.lan_auth.disable_totp(
-                        current_secret=self._require_str_field(body, "currentToken") or "",
-                        totp_code=self._require_str_field(body, "totpCode") or "",
-                    )
-                    self.hub_server.login_limiter.record_success(client_bucket)
-                    _send_lan_rotated_response(
-                        {"ok": True, **self.hub_server.lan_auth.public_status()},
-                        "aal1",
-                    )
-                else:
-                    body = self._read_strict_json_dict(
-                        allowed_keys={"currentToken", "newPassword", "totpCode"}
-                    )
-                    cur_tok = self._require_str_field(body, "currentToken") or ""
-                    new_pw = self._require_str_field(body, "newPassword") or ""
-                    totp_raw = self._require_str_field(body, "totpCode", required=False)
-                    self.hub_server.lan_auth.set_custom_password(
-                        current_secret=cur_tok,
-                        new_password=new_pw,
-                        totp_code=totp_raw if totp_raw else None,
-                    )
-                    self.hub_server.login_limiter.record_success(client_bucket)
-                    _, totp_on, _ = self.hub_server.lan_auth.session_guard_snapshot()
-                    _send_lan_rotated_response(
-                        {"ok": True, **self.hub_server.lan_auth.public_status()},
-                        "aal2" if totp_on else "aal1",
-                    )
-            except SecurityBoundaryError as exc:
-                if exc.code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE", "MFA_STEP_UP_REQUIRED"):
-                    self.hub_server.login_limiter.record_failure(client_bucket)
-                    self.hub_server.risk_controller.record_authenticated_anomaly(self._source_fingerprint())
-                self._send_json(
-                    exc.status,
-                    {"ok": False, "errorCode": exc.code, "error": exc.message},
-                )
-            except HubError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except HubError as exc:
+                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                    settled = True
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            finally:
+                if not settled and res_id:
+                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
+                self.hub_server.login_concurrency_guard.release()
             return
         if req_path not in ("/api/install", "/api/uninstall"):
             self._drain_small_request_body()

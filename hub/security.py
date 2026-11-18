@@ -910,7 +910,7 @@ class DataPoolSandbox:
 
 
 class LoginRateLimiter:
-    """Monotonic-clock sliding-window login attempt rate limiter with bounded buckets."""
+    """Monotonic-clock sliding-window login attempt rate limiter with atomic reservation & global budget."""
 
     def __init__(
         self,
@@ -919,26 +919,209 @@ class LoginRateLimiter:
         cooldown_sec: float = 30.0,
         max_buckets: int = 256,
         clock: Callable[[], float] = time.monotonic,
+        global_max_failures: int = 20,
     ) -> None:
         self.max_failures = max_failures
         self.window_sec = window_sec
         self.cooldown_sec = cooldown_sec
         self.max_buckets = max_buckets
         self.clock = clock
+        self.global_max_failures = (
+            max(int(global_max_failures), int(max_failures))
+            if int(global_max_failures) > 0
+            else 0
+        )
         self._lock = threading.Lock()
-        self._buckets: dict[str, tuple[list[float], float]] = {}
+        self._buckets: dict[str, tuple[list[tuple[float, int | None]], float]] = {}
+        self._global_failures: list[tuple[float, int | None]] = []
+        self._global_cooldown_until: float = 0.0
+        self._next_reservation_id: int = 1
+
+    def _prune_window_locked(
+        self,
+        entries: list[tuple[float, int | None]],
+        now: float,
+    ) -> list[tuple[float, int | None]]:
+        return [(ts, rid) for ts, rid in entries if (now - ts) <= self.window_sec]
+
+    def _trim_after_cooldown_locked(
+        self,
+        entries: list[tuple[float, int | None]],
+        limit: int,
+    ) -> list[tuple[float, int | None]]:
+        committed = [(ts, rid) for ts, rid in entries if rid is None]
+        inflight = [(ts, rid) for ts, rid in entries if rid is not None]
+        keep_committed = committed[-(limit - 1) :] if limit > 1 else []
+        return keep_committed + inflight
+
+    def _evict_buckets_locked(self, protect_key: str, now: float) -> None:
+        if len(self._buckets) <= self.max_buckets:
+            return
+        expired_keys = [
+            k
+            for k, (f_list, cd_until) in self._buckets.items()
+            if k != protect_key
+            and cd_until <= now
+            and not any((now - ts) <= self.window_sec for ts, _ in f_list)
+        ]
+        for ek in expired_keys:
+            self._buckets.pop(ek, None)
+        while len(self._buckets) > self.max_buckets:
+            evict_key = next(
+                (
+                    k
+                    for k, (_f_list, cd_until) in self._buckets.items()
+                    if k != protect_key and cd_until <= now
+                ),
+                None,
+            )
+            if evict_key is None:
+                evict_key = next(
+                    (k for k in self._buckets if k != protect_key),
+                    next(iter(self._buckets)),
+                )
+            self._buckets.pop(evict_key, None)
+
+    def try_acquire(self, bucket_key: str) -> tuple[bool, int, int]:
+        """Atomically reserve an attempt slot before slow password hashing (prevents parallel bypass)."""
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            self._global_failures = self._prune_window_locked(self._global_failures, now)
+            if self._global_cooldown_until > now:
+                return False, max(1, int(self._global_cooldown_until - now + 0.999)), 0
+            if self._global_cooldown_until > 0.0:
+                self._global_cooldown_until = 0.0
+                if self.global_max_failures > 0:
+                    self._global_failures = self._trim_after_cooldown_locked(
+                        self._global_failures,
+                        self.global_max_failures,
+                    )
+
+            entry = self._buckets.get(key)
+            failures: list[tuple[float, int | None]] = []
+            cooldown_until = 0.0
+            if entry is not None:
+                failures, cooldown_until = entry
+                if cooldown_until > now:
+                    return False, max(1, int(cooldown_until - now + 0.999)), 0
+                failures = self._prune_window_locked(failures, now)
+                if cooldown_until > 0.0:
+                    cooldown_until = 0.0
+                    failures = self._trim_after_cooldown_locked(failures, self.max_failures)
+
+            if len(failures) >= self.max_failures:
+                cooldown_until = max(cooldown_until, now + self.cooldown_sec)
+                self._buckets[key] = (failures, cooldown_until)
+                return False, max(1, int(cooldown_until - now + 0.999)), 0
+
+            if self.global_max_failures > 0 and len(self._global_failures) >= self.global_max_failures:
+                self._global_cooldown_until = max(
+                    self._global_cooldown_until,
+                    now + self.cooldown_sec,
+                )
+                return False, max(1, int(self._global_cooldown_until - now + 0.999)), 0
+
+            res_id = self._next_reservation_id
+            self._next_reservation_id += 1
+            failures.append((now, res_id))
+            self._global_failures.append((now, res_id))
+            self._buckets.pop(key, None)
+            self._buckets[key] = (failures, cooldown_until)
+            self._evict_buckets_locked(key, now)
+            return True, 0, res_id
+
+    def commit_failure(self, bucket_key: str, reservation_id: int | None = None) -> int:
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            self._global_failures = self._prune_window_locked(self._global_failures, now)
+            if reservation_id is not None and reservation_id > 0:
+                matched_global = False
+                new_global: list[tuple[float, int | None]] = []
+                for ts, rid in self._global_failures:
+                    if rid == reservation_id:
+                        new_global.append((ts, None))
+                        matched_global = True
+                    else:
+                        new_global.append((ts, rid))
+                if not matched_global:
+                    new_global.append((now, None))
+                self._global_failures = new_global
+            else:
+                self._global_failures.append((now, None))
+
+            if (
+                self.global_max_failures > 0
+                and len(self._global_failures) >= self.global_max_failures
+            ):
+                self._global_cooldown_until = max(
+                    self._global_cooldown_until,
+                    now + self.cooldown_sec,
+                )
+
+            failures, cooldown_until = self._buckets.get(key, ([], 0.0))
+            pruned = self._prune_window_locked(failures, now)
+            if reservation_id is not None and reservation_id > 0:
+                matched_bucket = False
+                new_bucket: list[tuple[float, int | None]] = []
+                for ts, rid in pruned:
+                    if rid == reservation_id:
+                        new_bucket.append((ts, None))
+                        matched_bucket = True
+                    else:
+                        new_bucket.append((ts, rid))
+                if not matched_bucket:
+                    new_bucket.append((now, None))
+                pruned = new_bucket
+            else:
+                pruned.append((now, None))
+            if len(pruned) >= self.max_failures:
+                cooldown_until = max(cooldown_until, now + self.cooldown_sec)
+            self._buckets.pop(key, None)
+            self._buckets[key] = (pruned, cooldown_until)
+            self._evict_buckets_locked(key, now)
+            effective_cd = max(cooldown_until, self._global_cooldown_until)
+            return max(0, int(effective_cd - now + 0.999)) if effective_cd > now else 0
+
+    def release_reservation(self, bucket_key: str, reservation_id: int) -> None:
+        if reservation_id <= 0:
+            return
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            self._global_failures = [
+                (ts, rid)
+                for ts, rid in self._prune_window_locked(self._global_failures, now)
+                if rid != reservation_id
+            ]
+            entry = self._buckets.get(key)
+            if entry is not None:
+                failures, cooldown_until = entry
+                cleaned = [
+                    (ts, rid)
+                    for ts, rid in self._prune_window_locked(failures, now)
+                    if rid != reservation_id
+                ]
+                if cleaned or cooldown_until > now:
+                    self._buckets[key] = (cleaned, cooldown_until)
+                else:
+                    self._buckets.pop(key, None)
 
     def check_allowed(self, bucket_key: str) -> tuple[bool, int]:
         now = self.clock()
         key = (bucket_key or "default")[:128]
         with self._lock:
+            self._global_failures = self._prune_window_locked(self._global_failures, now)
+            if self._global_cooldown_until > now:
+                return False, max(1, int(self._global_cooldown_until - now + 0.999))
             entry = self._buckets.get(key)
             if entry is None:
                 return True, 0
             failures, cooldown_until = entry
             if cooldown_until > now:
                 return False, max(1, int(cooldown_until - now + 0.999))
-            pruned = [ts for ts in failures if (now - ts) <= self.window_sec]
+            pruned = self._prune_window_locked(failures, now)
             if pruned:
                 self._buckets[key] = (pruned, 0.0)
             else:
@@ -946,44 +1129,18 @@ class LoginRateLimiter:
             return True, 0
 
     def record_failure(self, bucket_key: str) -> int:
-        now = self.clock()
-        key = (bucket_key or "default")[:128]
-        with self._lock:
-            failures, cooldown_until = self._buckets.get(key, ([], 0.0))
-            pruned = [ts for ts in failures if (now - ts) <= self.window_sec]
-            pruned.append(now)
-            if len(pruned) >= self.max_failures:
-                cooldown_until = max(cooldown_until, now + self.cooldown_sec)
-            self._buckets.pop(key, None)
-            self._buckets[key] = (pruned, cooldown_until)
-            if len(self._buckets) > self.max_buckets:
-                expired_keys = [
-                    k
-                    for k, (f_list, cd_until) in self._buckets.items()
-                    if k != key
-                    and cd_until <= now
-                    and not any((now - ts) <= self.window_sec for ts in f_list)
-                ]
-                for ek in expired_keys:
-                    self._buckets.pop(ek, None)
-            while len(self._buckets) > self.max_buckets:
-                evict_key = next(
-                    (
-                        k
-                        for k, (_f_list, cd_until) in self._buckets.items()
-                        if k != key and cd_until <= now
-                    ),
-                    None,
-                )
-                if evict_key is None:
-                    evict_key = next((k for k in self._buckets if k != key), next(iter(self._buckets)))
-                self._buckets.pop(evict_key, None)
-            return max(0, int(cooldown_until - now + 0.999)) if cooldown_until > now else 0
+        return self.commit_failure(bucket_key, None)
 
-    def record_success(self, bucket_key: str) -> None:
+    def record_success(self, bucket_key: str, reservation_id: int | None = None) -> None:
         key = (bucket_key or "default")[:128]
         with self._lock:
             self._buckets.pop(key, None)
+            if reservation_id is not None and reservation_id > 0:
+                self._global_failures = [
+                    (ts, rid)
+                    for ts, rid in self._global_failures
+                    if rid != reservation_id
+                ]
 
 
 class BoundedRevocationStore:
@@ -1379,11 +1536,14 @@ class LanAuthManager:
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             ) from exc
 
-    def _verify_password_locked(self, candidate: str) -> bool:
+    def _verify_password_material(
+        self,
+        candidate: str,
+        pw_hash: str | None,
+        pw_salt: str | None,
+    ) -> bool:
         if not candidate:
             return False
-        pw_hash = self._state.get("passwordHashHex")
-        pw_salt = self._state.get("passwordSaltHex")
         if isinstance(pw_hash, str) and isinstance(pw_salt, str) and pw_hash and pw_salt:
             salt_bytes = bytes.fromhex(pw_salt)
             derived = hashlib.pbkdf2_hmac(
@@ -1395,6 +1555,13 @@ class LanAuthManager:
             return secrets.compare_digest(derived, pw_hash)
         cand_verifier = derive_domain_key(candidate, "lan-bootstrap-login")
         return secrets.compare_digest(cand_verifier, self._bootstrap_verifier)
+
+    def _verify_password_locked(self, candidate: str) -> bool:
+        return self._verify_password_material(
+            candidate,
+            self._state.get("passwordHashHex"),
+            self._state.get("passwordSaltHex"),
+        )
 
     def _match_totp_step_locked(
         self,
@@ -1409,9 +1576,14 @@ class LanAuthManager:
         now = int(self.wall_clock())
         current_step = now // 30
         last_step = self._state.get("lastUsedTotpStep")
+        effective_last_step = last_step
+        if enforce_last_step and isinstance(last_step, int) and last_step > current_step + 1:
+            # Wall clock jumped forward during a prior login and was later corrected;
+            # ignore the future watermark here so _verify_totp_locked heals it to matched_step.
+            effective_last_step = None
         for delta in (0, -1, 1):
             step = current_step + delta
-            if enforce_last_step and isinstance(last_step, int) and step <= last_step:
+            if enforce_last_step and isinstance(effective_last_step, int) and step <= effective_last_step:
                 continue
             expected = compute_totp_code(secret_b32, for_time=step * 30)
             if secrets.compare_digest(expected, cleaned):
@@ -1462,7 +1634,19 @@ class LanAuthManager:
         with self._lock:
             if self._corrupted_reason:
                 return False, "none", "AUTH_CONFIG_CORRUPTED"
-            if not self._verify_password_locked(candidate_secret):
+            pw_hash = self._state.get("passwordHashHex")
+            pw_salt = self._state.get("passwordSaltHex")
+            snap_epoch = int(self._state.get("sessionEpoch", 0))
+        if not self._verify_password_material(candidate_secret, pw_hash, pw_salt):
+            return False, "none", "INVALID_CREDENTIALS"
+        with self._lock:
+            if self._corrupted_reason:
+                return False, "none", "AUTH_CONFIG_CORRUPTED"
+            if (
+                self._state.get("passwordHashHex") != pw_hash
+                or self._state.get("passwordSaltHex") != pw_salt
+                or int(self._state.get("sessionEpoch", 0)) != snap_epoch
+            ):
                 return False, "none", "INVALID_CREDENTIALS"
             if self._state.get("totpEnabled"):
                 secret_b32 = self._state.get("totpSecretB32")
@@ -1592,11 +1776,14 @@ class LanAuthManager:
                 )
             prev_state = dict(self._state)
             prev_last = prev_state.get("lastUsedTotpStep")
+            current_step = int(self.wall_clock()) // 30
             self._state["totpSecretB32"] = pending
             self._state["pendingTotpSecretB32"] = None
             self._state["totpEnabled"] = True
             self._state["lastUsedTotpStep"] = (
-                max(prev_last, matched_step) if isinstance(prev_last, int) else matched_step
+                max(prev_last, matched_step)
+                if isinstance(prev_last, int) and prev_last <= current_step + 1
+                else matched_step
             )
             self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
             self._persist_locked(prev_state)
