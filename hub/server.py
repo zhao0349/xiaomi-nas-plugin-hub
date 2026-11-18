@@ -80,6 +80,8 @@ def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
 
 class HubWebServer(ThreadingHTTPServer):
     daemon_threads = True
+    # Avoid Linux listen(5) accept-queue overflows under concurrent HTTP/Unix-socket bursts.
+    request_queue_size = 64
 
     def __init__(
         self,

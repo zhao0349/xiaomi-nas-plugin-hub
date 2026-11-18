@@ -2098,6 +2098,8 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
     """Reusable HTTP/Unix-socket server with per-plugin isolated sessions, CSRF, and health_only gate."""
 
     daemon_threads = True
+    # Avoid Linux listen(5) accept-queue overflows under concurrent HTTP/Unix-socket bursts.
+    request_queue_size = 64
 
     def __init__(
         self,

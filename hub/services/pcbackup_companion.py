@@ -336,6 +336,8 @@ class PcBackupCompanionServer(ThreadingHTTPServer):
     """Loopback-only HTTP bridge running on the user's PC (`127.0.0.1:19303`)."""
 
     daemon_threads = True
+    # Avoid Linux listen(5) accept-queue overflows under concurrent loopback browser preflights/requests.
+    request_queue_size = 64
 
     def __init__(
         self,
