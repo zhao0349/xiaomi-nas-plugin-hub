@@ -1473,6 +1473,58 @@ class NativeEntryTest(unittest.TestCase):
                 unit_path.read_text(encoding='utf-8'),
             )
 
+    def test_bridge_preserves_asset_cache_buster_and_rejects_control_char_tokens(self) -> None:
+        from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main
+        from hub.security import load_native_access_and_proxy_token
+
+        self.assertEqual(
+            _sanitize_forwarded_query('v=20261118&tab=overview&evil=a\nb&ignored=1'),
+            'v=20261118&tab=overview',
+        )
+        self.assertTrue(_is_valid_gateway_token('gateway-secret-token-2026-ok'))
+        for bad_tok in (
+            'too-short',
+            'gateway-token-with\nnewline-2026',
+            'gateway-token-with space-2026',
+            'gateway-token-nonascii-caf\xe9-2026',
+        ):
+            self.assertFalse(_is_valid_gateway_token(bad_tok), msg=bad_tok)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir = work / 'catalog'
+            cat_dir.mkdir()
+            (cat_dir / 'catalog.json').write_text(
+                json.dumps({'schemaVersion': 1, 'name': 'test', 'generatedAt': 1762420000, 'packages': []}),
+                encoding='utf-8',
+            )
+            nas_root = work / 'nas-root'
+            (nas_root / 'data' / 'plugin').mkdir(parents=True)
+            install('u10001', nas_root, cat_dir)
+            hub_base = nas_root / 'data' / 'plugin' / 'plugin-hub'
+            hub_tok_file = hub_base / 'gateway-proxy-token'
+            # Corrupted token file with embedded newline must be rejected by load_native_access_and_proxy_token and cgi_main
+            hub_tok_file.write_text('corrupted-token\nwith-newline-2026', encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                load_native_access_and_proxy_token(
+                    native_access_file=hub_base / 'native-access.json',
+                    proxy_token_file=hub_tok_file,
+                    owner_uid='u10001',
+                )
+            with (
+                patch('hub.native_entry.ACCESS_FILE', hub_base / 'native-access.json'),
+                patch('hub.native_entry.PROXY_TOKEN_FILE', hub_tok_file),
+                patch('hub.native_entry.os.environ', {'USER': 'u10001', 'REQUEST_URI': '/plugin/10001/pluginhub/', 'REQUEST_METHOD': 'GET'}),
+                patch('hub.native_entry.sys.stdin', SimpleNamespace(buffer=io.BytesIO())),
+                patch('hub.native_entry.sys.stdout', SimpleNamespace(buffer=io.BytesIO())) as mock_out,
+            ):
+                cgi_main()
+                raw_out = mock_out.buffer.getvalue()
+                self.assertIn(b'Status: 503\r\n', raw_out)
+            # Re-running install() regenerates the corrupted gateway-proxy-token file
+            install('u10001', nas_root, cat_dir)
+            self.assertTrue(_is_valid_gateway_token(hub_tok_file.read_text(encoding='utf-8').strip()))
+
 
 if __name__ == '__main__':
     unittest.main()

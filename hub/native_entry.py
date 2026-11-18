@@ -50,7 +50,12 @@ ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'tab',
     'seq',
     'clientId',
+    'v',
 })
+
+
+def _is_valid_gateway_token(token: str) -> bool:
+    return len(token) >= 20 and all(0x20 < ord(ch) < 0x7F for ch in token)
 
 
 def _sanitize_forwarded_query(raw_query: str) -> str:
@@ -412,7 +417,7 @@ def page_request(
                         ensure_ascii=False,
                     ).encode('utf-8'),
                 )
-            if len(plugin_tok) < 20 or (
+            if not _is_valid_gateway_token(plugin_tok) or (
                 hub_proxy_tok
                 and secrets.compare_digest(plugin_tok.encode("utf-8"), hub_proxy_tok.encode("utf-8"))
             ):
@@ -488,6 +493,8 @@ def page_request(
             else str(access.get('proxy_token') or '')
         ).strip()
     if effective_proxy_token:
+        if not _is_valid_gateway_token(effective_proxy_token):
+            return 503, [], b'Community market unavailable'
         headers['X-Xiaomi-Proxy-Token'] = effective_proxy_token
     cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
     if cookie_val is not None:
@@ -557,7 +564,7 @@ def cgi_main() -> None:
         if not isinstance(access, dict):
             raise ValueError('Invalid native access configuration')
         proxy_token = read_regular_file_bytes(PROXY_TOKEN_FILE, max_bytes=4096).decode('utf-8').strip()
-        if len(proxy_token) < 20:
+        if not _is_valid_gateway_token(proxy_token):
             raise ValueError('Invalid gateway proxy token')
         status, headers, body = page_request(os.environ, sys.stdin.buffer, access, proxy_token=proxy_token)
     except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
@@ -647,6 +654,13 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         secret_path = base / name
         if secret_path.is_symlink():
             raise RuntimeError(f'Refusing symlink secret path: {secret_path}')
+        if name == 'gateway-proxy-token' and secret_path.exists():
+            try:
+                cur_tok = read_regular_file_bytes(secret_path, max_bytes=4096).decode('utf-8').strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                cur_tok = ''
+            if not _is_valid_gateway_token(cur_tok):
+                secret_path.unlink()
         if not secret_path.exists():
             flags = (
                 os.O_WRONLY

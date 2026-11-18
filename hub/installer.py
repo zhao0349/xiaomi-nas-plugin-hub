@@ -1131,7 +1131,10 @@ class HubInstaller:
                 existing_tok = read_regular_file_bytes(plugin_tok_path, max_bytes=4096).decode("utf-8").strip()
             except (OSError, UnicodeDecodeError, SecurityBoundaryError):
                 existing_tok = ""
-            if len(existing_tok) >= 20 and (not hub_tok or existing_tok != hub_tok):
+            existing_valid = len(existing_tok) >= 20 and all(
+                0x20 < ord(ch) < 0x7F for ch in existing_tok
+            )
+            if existing_valid and (not hub_tok or not secrets.compare_digest(existing_tok, hub_tok)):
                 try:
                     os.chmod(plugin_tok_path, 0o600)
                 except OSError:

@@ -444,8 +444,8 @@ def load_native_access_and_proxy_token(
                 tok = read_regular_file_bytes(candidate_token_path, max_bytes=4096).decode("utf-8").strip()
             except (OSError, UnicodeDecodeError, SecurityBoundaryError) as exc:
                 raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}") from exc
-            if len(tok) < 20:
-                raise SystemExit(f"Gateway proxy token file is too short: {candidate_token_path}")
+            if len(tok) < 20 or not all(0x20 < ord(ch) < 0x7F for ch in tok):
+                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}")
             proxy_token = tok
 
     return admin_users, proxy_token
