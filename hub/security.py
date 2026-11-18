@@ -1429,8 +1429,6 @@ class BoundedRevocationStore:
         tok_epoch = _extract_token_epoch(token)
         with self._lock:
             self._prune_expired_locked(now)
-            prev_entries = dict(self._entries)
-            prev_epoch = self._epoch
             cur_epoch = (
                 int(self._epoch_provider()) if self._epoch_provider is not None else self._epoch
             )
@@ -1458,12 +1456,7 @@ class BoundedRevocationStore:
                     self._entries.clear()
                 if tok_epoch >= cur_epoch:
                     self._entries[digest] = int(expires)
-            try:
-                self._persist_locked()
-            except Exception:
-                self._entries = prev_entries
-                self._epoch = prev_epoch
-                raise
+            self._persist_locked()
 
     def is_revoked(self, token: str) -> bool:
         now = int(self.wall_clock())
