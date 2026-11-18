@@ -116,6 +116,32 @@ MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
     ),
 }
 
+MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
+    'devicemanager': '/data/plugin/xiaomi-device-manager',
+    'dockerctl': '/data/plugin/dockerctl',
+    'pcbackup': '/data/plugin/pcbackup',
+    'motrix': '/data/plugin/motrix',
+    'webdav': '/data/plugin/webdav',
+    'qbittorrent': '/data/plugin/qbittorrent',
+    '115sync': '/data/plugin/115-sync',
+    'aliyundrivesync': '/data/plugin/aliyundrive-sync',
+}
+
+
+def _resolve_plugin_proxy_token_file(state_dir: Path, app_id: str, release_root_posix: str) -> Path | None:
+    norm_tail = tuple(p.lower() for p in state_dir.parts[-4:])
+    if len(state_dir.parts) >= 4 and norm_tail == ('data', 'plugin', 'plugin-hub', 'state'):
+        nas_root = state_dir.parents[3]
+        return nas_root / release_root_posix.lstrip('/') / 'gateway-proxy-token'
+    flat_candidate = state_dir / f'{app_id}.gateway-proxy-token'
+    if flat_candidate.exists() or flat_candidate.is_symlink():
+        return flat_candidate
+    rel_name = PurePosixPath(release_root_posix).name
+    sibling_candidate = state_dir.parent / rel_name / 'gateway-proxy-token'
+    if sibling_candidate.exists() or sibling_candidate.is_symlink():
+        return sibling_candidate
+    return None
+
 
 def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
@@ -309,6 +335,7 @@ def page_request(
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
     cookie_name = 'xiaomi_plugin_hub_session'
     app_id: str | None = None
+    app_proxy_token: str | None = None
     if subpath.startswith('/apps/'):
         child = re.fullmatch(r'/apps/([a-z0-9-]+)(/.*)?', subpath)
         if not child or child[1] not in MANAGED_APP_BRIDGES:
@@ -354,6 +381,27 @@ def page_request(
             return 404, [], b'Plugin is not installed'
         if manifest.get('firstPartySocketBridge') is not True:
             return 404, [], b'Plugin native socket bridge is not active'
+        paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
+        raw_rel_root = paths_obj.get('releaseRoot')
+        effective_release_root = (
+            str(raw_rel_root)
+            if isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root)
+            else MANAGED_APP_RELEASE_ROOTS.get(app_id, f'/data/plugin/{app_id}')
+        )
+        plugin_tok_file = _resolve_plugin_proxy_token_file(state_dir, app_id, effective_release_root)
+        hub_proxy_tok = (
+            proxy_token if proxy_token is not None else str(access.get('proxy_token') or '')
+        ).strip()
+        if plugin_tok_file is not None and (plugin_tok_file.exists() or plugin_tok_file.is_symlink()):
+            try:
+                plugin_tok = read_regular_file_bytes(plugin_tok_file, max_bytes=4096).decode('utf-8').strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                return 503, [('Content-Type', 'text/plain; charset=utf-8')], b'Plugin gateway token unavailable'
+            if len(plugin_tok) < 20 or (hub_proxy_tok and secrets.compare_digest(plugin_tok, hub_proxy_tok)):
+                return 503, [('Content-Type', 'text/plain; charset=utf-8')], b'Plugin gateway token unavailable'
+            app_proxy_token = plugin_tok
+        elif hub_proxy_tok:
+            return 503, [('Content-Type', 'text/plain; charset=utf-8')], b'Plugin gateway token unavailable'
         public_prefix += f'/apps/{app_id}'
         backend_prefix = f'/plugin/{owner_u}/{ui_key}'
         subpath = child[2] or '/'
@@ -391,11 +439,14 @@ def page_request(
             b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
         )
     headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
-    effective_proxy_token = (
-        proxy_token
-        if proxy_token is not None
-        else str(access.get('proxy_token') or '')
-    ).strip()
+    if app_id is not None:
+        effective_proxy_token = app_proxy_token or ''
+    else:
+        effective_proxy_token = (
+            proxy_token
+            if proxy_token is not None
+            else str(access.get('proxy_token') or '')
+        ).strip()
     if effective_proxy_token:
         headers['X-Xiaomi-Proxy-Token'] = effective_proxy_token
     cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)

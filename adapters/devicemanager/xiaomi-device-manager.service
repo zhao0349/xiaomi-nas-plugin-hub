@@ -14,7 +14,7 @@ Environment=PORT=18080
 Environment=UNIX_SOCKET=/run/xiaomi-device-manager/http.sock
 Environment=SOCKET_GROUP=www-data
 Environment=NAS_USER_ID=__NAS_USER_ID__
-Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json
+Environment=NATIVE_ACCESS_FILE=/data/plugin/xiaomi-device-manager/native-access.json
 Environment=STATIC_DIR=/data/plugin/xiaomi-device-manager/current/ui
 Environment=STATE_DIR=/data/plugin/xiaomi-device-manager/state
 Environment=POOL_MOUNT=/nas/pool0

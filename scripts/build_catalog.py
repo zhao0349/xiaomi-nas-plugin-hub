@@ -23,6 +23,7 @@ from hub.signing import (
     pack_deterministic_zip,
     sha256_digest,
     sign_detached,
+    validate_rel_posix_path,
 )
 
 
@@ -107,6 +108,30 @@ def build_plugin_bundle(
             if src_rel in skip_runtime_keys and not (plugin_src / src_rel).exists():
                 continue
             _copy_entry(plugin_src / src_rel, stage / "runtime" / dst_rel)
+        vendor_modules = spec.get("vendorModules")
+        if vendor_modules is not None:
+            if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
+                raise RuntimeError(f"spec.json vendorModules for {spec['id']!r} must be a list of relative POSIX paths")
+            hub_pkg_root = (REPO_ROOT / "hub").resolve()
+            vendor_root = stage / "runtime" / "_vendor"
+            for mod_rel in vendor_modules:
+                rel_p = validate_rel_posix_path(mod_rel)
+                if rel_p.parts[0] != "hub" or not mod_rel.endswith(".py"):
+                    raise RuntimeError(f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/")
+                raw_mod = REPO_ROOT / rel_p
+                if raw_mod.is_symlink() or not raw_mod.is_file():
+                    raise RuntimeError(f"Missing or symlink vendor module {mod_rel!r}")
+                if not raw_mod.resolve().is_relative_to(hub_pkg_root):
+                    raise RuntimeError(f"Vendor module {mod_rel!r} escapes hub/ directory")
+                dst_mod = vendor_root / rel_p
+                _copy_entry(raw_mod, dst_mod)
+                cur_pkg = vendor_root / "hub"
+                for seg in ("", *rel_p.parts[1:-1]):
+                    if seg:
+                        cur_pkg = cur_pkg / seg
+                    init_py = cur_pkg / "__init__.py"
+                    if not init_py.exists():
+                        init_py.write_text("", encoding="utf-8")
         _copy_entry(plugin_src / spec["ui"], stage / "ui")
         _copy_entry(plugin_src / spec["iconSource"], stage / "icon")
         service_src = (

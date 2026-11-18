@@ -1081,6 +1081,191 @@ class NativeEntryTest(unittest.TestCase):
                 cgi_main()
             self.assertIn(b'Status: 503\r\n', out_buf.getvalue())
 
+    def test_pr30_p2_2_per_plugin_gateway_token_isolation_and_vendor_packaging(self):
+        import os
+        import shutil
+        import stat
+        import sys
+        import zipfile
+        from adapters.devicemanager.runtime.server import DeviceManagerRequestHandler
+        from hub.installer import HubInstaller
+        from scripts.build_catalog import build_catalog, build_plugin_bundle
+        from scripts.verify_release import VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        REPO_ROOT = Path(__file__).resolve().parents[1]
+
+        # 1. None of the 7 first-party runtime entrypoints depend on /data/plugin/plugin-hub/current
+        for pid in ('115sync', 'aliyundrivesync', 'dockerctl', 'motrix', 'pcbackup', 'qbittorrent', 'webdav'):
+            srv_src = (REPO_ROOT / 'adapters' / pid / 'runtime' / 'server.py').read_text(encoding='utf-8')
+            self.assertNotIn('plugin-hub/', srv_src, msg=pid)
+            self.assertIn('_vendor', srv_src, msg=pid)
+
+        dm_unit = (REPO_ROOT / 'adapters' / 'devicemanager' / 'xiaomi-device-manager.service').read_text(encoding='utf-8')
+        self.assertIn('Environment=NATIVE_ACCESS_FILE=/data/plugin/xiaomi-device-manager/native-access.json', dm_unit)
+        self.assertNotIn('plugin-hub/', dm_unit)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work / 'minas')
+            cat_dir = work / 'catalog'
+            signing_key = work / 'keys' / 'repo.pem'
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=signing_key,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=['devicemanager'],
+            )
+            verify_report = verify_release_catalog(cat_dir, repo_root=None)
+            self.assertTrue(verify_report['ok'])
+
+            nas_root = work / 'nas-root'
+            (nas_root / 'data' / 'plugin').mkdir(parents=True)
+            install('u10001', nas_root, cat_dir)
+            hub_base = nas_root / 'data' / 'plugin' / 'plugin-hub'
+            hub_token = (hub_base / 'gateway-proxy-token').read_text(encoding='utf-8').strip()
+
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=False,
+            )
+            inst.install('devicemanager')
+            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
+            dm_na = json.loads((dm_base / 'native-access.json').read_text(encoding='utf-8'))
+            self.assertEqual(dm_na, {'user_id': 'u10001', 'allowed_users': ['u10001']})
+            dm_token = (dm_base / 'gateway-proxy-token').read_text(encoding='utf-8').strip()
+            self.assertGreaterEqual(len(dm_token), 32)
+            self.assertNotEqual(dm_token, hub_token)
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE((dm_base / 'native-access.json').stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((dm_base / 'gateway-proxy-token').stat().st_mode), 0o600)
+
+            # 2. /apps/devicemanager/ forwards devicemanager's own token (NEVER Hub's token)
+            access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+            with patch('hub.native_entry.UnixConnection') as connection:
+                resp = connection.return_value.getresponse.return_value
+                resp.status = 200
+                resp.getheaders.return_value = [('Content-Type', 'application/json')]
+                resp.read.return_value = b'{"ok":true}'
+                st_child, _, _ = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                        'REQUEST_METHOD': 'GET',
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir=hub_base / 'state',
+                    proxy_token=hub_token,
+                )
+            self.assertEqual(st_child, 200)
+            child_hdrs = connection.return_value.request.call_args.args[3]
+            self.assertEqual(child_hdrs['X-Xiaomi-Proxy-Token'], dm_token)
+            self.assertNotEqual(child_hdrs['X-Xiaomi-Proxy-Token'], hub_token)
+
+            # Missing child plugin token fails closed (503) instead of falling back to Hub token
+            (dm_base / 'gateway-proxy-token').unlink()
+            with patch('hub.native_entry.UnixConnection') as conn_miss:
+                st_miss, _, _ = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                        'REQUEST_METHOD': 'GET',
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir=hub_base / 'state',
+                    proxy_token=hub_token,
+                )
+            self.assertEqual(st_miss, 503)
+            conn_miss.assert_not_called()
+
+            # Cross-token rejection between Hub and DeviceManager handlers
+            hub_h = object.__new__(HubRequestHandler)
+            hub_h.path = '/plugin/u10001/pluginhub/api/status'
+            hub_h.server = SimpleNamespace(
+                user_id='u10001', uid_num='10001', admin_users={'u10001'},
+                dev=False, trusted_proxy=True, proxy_token=None, cgi_proxy_token=hub_token,
+            )
+            hub_h.headers = {'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': dm_token}
+            self.assertTrue(hub_h._has_conflicting_client_identity())
+            hub_h.headers = {'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': hub_token}
+            self.assertFalse(hub_h._has_conflicting_client_identity())
+
+            dm_h = object.__new__(DeviceManagerRequestHandler)
+            dm_h.path = '/plugin/u10001/devicemanager/api/live'
+            dm_h.server = SimpleNamespace(
+                user_id='u10001', uid_num='10001', admin_users={'u10001'},
+                dev=False, trusted_proxy=True, proxy_token=None, cgi_proxy_token=dm_token,
+            )
+            dm_h.headers = {'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': hub_token}
+            self.assertTrue(dm_h._has_conflicting_client_identity())
+            dm_h.headers = {'X-Xiaomi-Authenticated-User': 'u10001', 'X-Xiaomi-Proxy-Token': dm_token}
+            self.assertFalse(dm_h._has_conflicting_client_identity())
+
+            # 3. vendorModules packages self-contained _vendor/hub/... and verify_release blocks plugin-hub/
+            adapter_copy = work / 'dockerctl-vendored'
+            shutil.copytree(REPO_ROOT / 'adapters' / 'dockerctl', adapter_copy)
+            spec = json.loads((adapter_copy / 'spec.json').read_text(encoding='utf-8'))
+            spec['upstreamSource'] = 'local'
+            spec['upstreamSubdir'] = 'dockerctl-vendored'
+            spec['runtime'] = {'runtime/server.py': 'server.py'}
+            spec['ui'] = 'runtime'
+            spec['iconSource'] = 'xiaomi-dockerctl.conf'
+            spec['vendorModules'] = ['hub/security.py', 'hub/services/dockerctl_service.py']
+            (adapter_copy / 'spec.json').write_text(json.dumps(spec), encoding='utf-8')
+            v_cat = work / 'vcat'
+            v_cat.mkdir()
+            pkg_meta = build_plugin_bundle(
+                adapter_dir=adapter_copy,
+                upstream_root=work,
+                catalog_dir=v_cat,
+                signing_key=signing_key,
+                allow_unverified_source=True,
+            )
+            extract_v = work / 'extracted-v'
+            with zipfile.ZipFile(v_cat / pkg_meta['bundle']) as zf:
+                zf.extractall(extract_v)
+            self.assertTrue((extract_v / 'runtime' / '_vendor' / 'hub' / 'services' / 'dockerctl_service.py').is_file())
+            self.assertTrue((extract_v / 'runtime' / '_vendor' / 'hub' / 'security.py').is_file())
+            # Execute vendored server.py --help outside repo root without PYTHONPATH
+            help_proc = subprocess.run(
+                [sys.executable, str(extract_v / 'runtime' / 'server.py'), '--help'],
+                cwd=str(work),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+
+            # verify_release rejects bundles referencing plugin-hub/
+            bad_cat = work / 'badcat'
+            (work / 'adapters_bad').mkdir()
+            shutil.copytree(REPO_ROOT / 'adapters' / 'devicemanager', work / 'adapters_bad' / 'devicemanager')
+            bad_unit = work / 'adapters_bad' / 'devicemanager' / 'xiaomi-device-manager.service'
+            bad_unit.write_text(
+                bad_unit.read_text(encoding='utf-8').replace(
+                    '/data/plugin/xiaomi-device-manager/native-access.json',
+                    '/data/plugin/plugin-hub/native-access.json',
+                ),
+                encoding='utf-8',
+            )
+            build_catalog(
+                minas_dir=minas,
+                output_dir=bad_cat,
+                signing_key=signing_key,
+                allow_unverified_source=True,
+                adapters_root=work / 'adapters_bad',
+                plugin_ids=['devicemanager'],
+            )
+            with self.assertRaisesRegex(VerificationError, 'forbidden hub coupling path'):
+                verify_release_catalog(bad_cat, repo_root=None)
+
 
 if __name__ == '__main__':
     unittest.main()

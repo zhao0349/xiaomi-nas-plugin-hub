@@ -209,10 +209,20 @@ def verify_release_catalog(
                 if set(rel_p.parts) & FORBIDDEN_NAMES:
                     issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
                 is_rclone = entry.filename.endswith("/bin/rclone")
+                entry_bytes = zf.read(entry)
+                if not is_rclone and (
+                    b"plugin-hub/" in entry_bytes or b"/data/plugin/plugin-hub" in entry_bytes
+                ):
+                    issues.append(
+                        (
+                            f"{pkg['bundle']}!{entry.filename}",
+                            "forbidden hub coupling path (plugin-hub/)",
+                        )
+                    )
                 issues.extend(
                     _scan_bytes(
                         f"{pkg['bundle']}!{entry.filename}",
-                        zf.read(entry),
+                        entry_bytes,
                         is_rclone_binary=is_rclone,
                     )
                 )

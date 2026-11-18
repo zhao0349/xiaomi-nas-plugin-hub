@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 _resolved = Path(__file__).resolve()
-_candidates = [Path("/data/plugin/plugin-hub/current")]
+_candidates = [_resolved.parent / "_vendor"]
 if len(_resolved.parents) > 3:
     _candidates.append(_resolved.parents[3])
 for candidate in _candidates:

@@ -1078,6 +1078,100 @@ class HubInstaller:
                     pass
         return created_hub_release
 
+    def _ensure_plugin_gateway_credentials(
+        self,
+        release_root: Path,
+        created_paths: list[Path] | None = None,
+    ) -> None:
+        """Provision per-plugin 0600 native-access.json and gateway-proxy-token distinct from Hub's."""
+        if release_root.is_symlink():
+            raise HubError(f"Refusing symlink plugin release root: {release_root}")
+        _mkdir_traversable(release_root, 0o755)
+
+        allowed_users: list[str] = [self.user_id]
+        hub_na = self.hub_root / "native-access.json"
+        if not hub_na.is_symlink() and hub_na.is_file():
+            try:
+                na_doc = json.loads(read_regular_file_bytes(hub_na, max_bytes=65536).decode("utf-8"))
+                if isinstance(na_doc, dict) and isinstance(na_doc.get("allowed_users"), list):
+                    parsed_allowed = [str(u).strip() for u in na_doc["allowed_users"] if str(u).strip()]
+                    if parsed_allowed:
+                        allowed_users = parsed_allowed
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, SecurityBoundaryError):
+                pass
+
+        plugin_na = release_root / "native-access.json"
+        if plugin_na.is_symlink():
+            raise HubError(f"Refusing symlink plugin native access path: {plugin_na}")
+        na_existed = plugin_na.exists()
+        atomic_write_json(
+            plugin_na,
+            {"user_id": self.user_id, "allowed_users": allowed_users},
+            mode=0o600,
+        )
+        if not na_existed and created_paths is not None:
+            created_paths.append(plugin_na)
+
+        hub_tok = ""
+        hub_tok_path = self.hub_root / "gateway-proxy-token"
+        if not hub_tok_path.is_symlink() and hub_tok_path.is_file():
+            try:
+                hub_tok = read_regular_file_bytes(hub_tok_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                hub_tok = ""
+
+        plugin_tok_path = release_root / "gateway-proxy-token"
+        if plugin_tok_path.is_symlink():
+            raise HubError(f"Refusing symlink gateway proxy token path: {plugin_tok_path}")
+        if plugin_tok_path.exists():
+            try:
+                existing_tok = read_regular_file_bytes(plugin_tok_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                existing_tok = ""
+            if len(existing_tok) >= 20 and (not hub_tok or existing_tok != hub_tok):
+                try:
+                    os.chmod(plugin_tok_path, 0o600)
+                except OSError:
+                    pass
+                return
+            plugin_tok_path.unlink()
+
+        tok = secrets.token_urlsafe(48)
+        while hub_tok and tok == hub_tok:
+            tok = secrets.token_urlsafe(48)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_BINARY"):
+            flags |= getattr(os, "O_BINARY")
+        try:
+            fd = os.open(plugin_tok_path, flags, 0o600)
+        except FileExistsError:
+            return
+        try:
+            tok_bytes = tok.encode("ascii")
+            written = 0
+            while written < len(tok_bytes):
+                n = os.write(fd, tok_bytes[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            os.fsync(fd)
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(plugin_tok_path, 0o600)
+        except OSError:
+            pass
+        if created_paths is not None:
+            created_paths.append(plugin_tok_path)
+
     def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:
         """Migrate plugin-specific legacy runtime data into persistent storage before starting service."""
         migrated: list[str] = []
@@ -1382,6 +1476,7 @@ class HubInstaller:
 
             legacy_rollback_journal: list[dict[str, Any]] = []
             migrated_data_paths: list[Path] = []
+            created_gateway_paths: list[Path] = []
             created_hub_release: Path | None = None
             motrix_container_was_running = False
             motrix_container_started = False
@@ -1453,6 +1548,7 @@ class HubInstaller:
                     pass
 
                 _link_or_copy_dir(release_dir, current_link)
+                self._ensure_plugin_gateway_credentials(release_root, created_gateway_paths)
 
                 self._run_cmd(["nginx", "-t"])
                 self._run_cmd(["systemctl", "daemon-reload"])
@@ -1581,6 +1677,8 @@ class HubInstaller:
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
+                for gw_path in reversed(created_gateway_paths):
+                    _remove_path(gw_path)
                 if not new_service_started:
                     for migrated_path in reversed(migrated_data_paths):
                         _remove_path(migrated_path)
@@ -1651,6 +1749,8 @@ class HubInstaller:
             self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}"),
             self.ui_cache_dir / manifest["id"],
             release_root / "current",
+            release_root / "native-access.json",
+            release_root / "gateway-proxy-token",
         ]
         for path in cleanup_paths:
             _remove_path(path)
@@ -1705,6 +1805,7 @@ class HubInstaller:
                     _link_or_copy_dir(ui_target, www_link)
 
                 self._publish_plugin(manifest)
+                self._ensure_plugin_gateway_credentials(self._host(manifest["paths"]["releaseRoot"]))
                 if self.execute_system:
                     if plugin_id == "motrix":
                         subprocess.run(
