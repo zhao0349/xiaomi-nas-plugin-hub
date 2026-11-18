@@ -3788,6 +3788,179 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_pr30_r2_n4_trusted_login_source_survives_global_cooldown_and_reports_scope(self) -> None:
+        import json
+        import os
+        import stat
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from hub.installer import HubInstaller
+        from hub.security import LoginRateLimiter
+        from hub.server import HubWebServer
+        from scripts.build_catalog import build_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trust_file = root / "trusted-login-sources.json"
+            wall = [1_700_000_000.0]
+            mono = [100.0]
+            limiter = LoginRateLimiter(
+                max_failures=5,
+                window_sec=60.0,
+                cooldown_sec=30.0,
+                global_max_failures=20,
+                trusted_sources_file=trust_file,
+                trusted_source_ttl_sec=3600.0,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            ok_own, _, rid_own = limiter.try_acquire("192.168.1.10", source_fingerprint="192.168.1.10|OwnerUA")
+            self.assertTrue(ok_own)
+            limiter.record_success("192.168.1.10", rid_own, source_fingerprint="192.168.1.10|OwnerUA")
+            self.assertTrue(trust_file.is_file())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(trust_file.stat().st_mode), 0o600)
+            self.assertNotIn("OwnerUA", trust_file.read_text(encoding="utf-8"))
+
+            # Saturate global failure budget from 20 SLAAC IPv6 attackers
+            for idx in range(20):
+                ok_a, _, rid_a, sc_a = limiter.try_acquire_scoped(
+                    f"2001:db8::{idx:x}",
+                    source_fingerprint=f"2001:db8::{idx:x}|EvilUA",
+                )
+                self.assertTrue(ok_a)
+                self.assertEqual(sc_a, "")
+                limiter.commit_failure(f"2001:db8::{idx:x}", rid_a)
+
+            # Untrusted new source is blocked with scope='global'
+            ok_u, retry_u, _, sc_u = limiter.try_acquire_scoped(
+                "2001:db8::ff",
+                source_fingerprint="2001:db8::ff|EvilUA",
+            )
+            self.assertFalse(ok_u)
+            self.assertGreater(retry_u, 0)
+            self.assertEqual(sc_u, "global")
+
+            # Same IP with DIFFERENT User-Agent is NOT trusted -> blocked with scope='global'
+            ok_diff_ua, _, _, sc_diff_ua = limiter.try_acquire_scoped(
+                "192.168.1.10",
+                source_fingerprint="192.168.1.10|EvilUA",
+            )
+            self.assertFalse(ok_diff_ua)
+            self.assertEqual(sc_diff_ua, "global")
+
+            # Previously successful OwnerUA survives global cooldown, yet remains bounded by max_failures=5 (scope='source')
+            for _ in range(5):
+                ok_t, _, rid_t, _ = limiter.try_acquire_scoped(
+                    "192.168.1.10",
+                    source_fingerprint="192.168.1.10|OwnerUA",
+                )
+                self.assertTrue(ok_t)
+                limiter.commit_failure("192.168.1.10", rid_t)
+            ok_t6, _, _, sc_t6 = limiter.try_acquire_scoped(
+                "192.168.1.10",
+                source_fingerprint="192.168.1.10|OwnerUA",
+            )
+            self.assertFalse(ok_t6)
+            self.assertEqual(sc_t6, "source")
+
+            # Restart preserves trusted source before TTL expiry; expires cleanly after TTL
+            limiter2 = LoginRateLimiter(
+                max_failures=5,
+                window_sec=60.0,
+                cooldown_sec=30.0,
+                global_max_failures=20,
+                trusted_sources_file=trust_file,
+                trusted_source_ttl_sec=3600.0,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            for idx in range(20):
+                _, _, rid_b = limiter2.try_acquire(f"2001:db9::{idx:x}", source_fingerprint=f"2001:db9::{idx:x}|EvilUA")
+                limiter2.commit_failure(f"2001:db9::{idx:x}", rid_b)
+            self.assertTrue(
+                limiter2.try_acquire_scoped("192.168.1.10", source_fingerprint="192.168.1.10|OwnerUA")[0]
+            )
+            wall[0] += 4000.0
+            ok_exp, _, _, sc_exp = limiter2.try_acquire_scoped(
+                "192.168.1.10",
+                source_fingerprint="192.168.1.10|OwnerUA",
+            )
+            self.assertFalse(ok_exp)
+            self.assertEqual(sc_exp, "global")
+
+            # HTTP HubWebServer E2E: untrusted UA receives rateLimitScope='global' + App hint while OwnerUA succeeds
+            minas = _create_fake_minas_checkout(root / "minas")
+            cat_dir = root / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "repo.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "nas"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            boot_secret = "init-boot-secret-2026-long"
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=False,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                port = srv.server_address[1]
+                req_owner = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "OwnerUA/1.0"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_owner, timeout=5) as r_own:
+                    self.assertEqual(r_own.status, 200)
+                self.assertTrue((inst.security_state_dir / "trusted-login-sources.json").is_file())
+
+                for idx in range(20):
+                    _, _, rid_g = srv.login_limiter.try_acquire(
+                        f"2001:db8:2::{idx:x}",
+                        source_fingerprint=f"2001:db8:2::{idx:x}|AttackerUA/1.0",
+                    )
+                    srv.login_limiter.commit_failure(f"2001:db8:2::{idx:x}", rid_g)
+
+                req_att = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "AttackerUA/1.0"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_att:
+                    urllib.request.urlopen(req_att, timeout=5)
+                self.assertEqual(ctx_att.exception.code, 429)
+                att_body = json.loads(ctx_att.exception.read().decode("utf-8"))
+                ctx_att.exception.close()
+                self.assertEqual(att_body["errorCode"], "LOGIN_RATE_LIMITED")
+                self.assertEqual(att_body["rateLimitScope"], "global")
+                self.assertIn("小米", att_body["error"])
+
+                # OwnerUA/1.0 STILL succeeds via HTTP despite active global cooldown
+                with urllib.request.urlopen(req_owner, timeout=5) as r_own2:
+                    self.assertEqual(r_own2.status, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

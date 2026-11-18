@@ -362,6 +362,7 @@ const HubStoreScreen: React.FC = () => {
         sessionToken?: string;
         csrfToken?: string;
         errorCode?: string;
+        rateLimitScope?: string;
         error?: string;
       } | null;
 
@@ -369,7 +370,15 @@ const HubStoreScreen: React.FC = () => {
         if (body?.errorCode === 'MFA_TOTP_REQUIRED' || body?.errorCode === 'INVALID_TOTP_CODE') {
           totpInputRef.current?.focus();
         }
-        throw new Error(body?.error || '登录验证失败，请核对账号白名单与管理令牌');
+        let errMsg = body?.error || '登录验证失败，请核对账号白名单与管理令牌';
+        if (
+          body?.errorCode === 'LOGIN_RATE_LIMITED' &&
+          body?.rateLimitScope === 'global' &&
+          !errMsg.includes('小米')
+        ) {
+          errMsg += '（也可直接从小米智能存储 App 进入插件中心）';
+        }
+        throw new Error(errMsg);
       }
 
       document

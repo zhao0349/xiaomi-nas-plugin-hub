@@ -120,14 +120,19 @@ class HubWebServer(ThreadingHTTPServer):
                 installer, "hub_state_root", None
             )
         self.state_dir = effective_state_dir
-        self.login_limiter = LoginRateLimiter()
         self.login_concurrency_guard = threading.BoundedSemaphore(2)
         if health_only:
+            self.login_limiter = LoginRateLimiter(trusted_sources_file=None)
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
             self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
             self.risk_controller = GraduatedRiskController(freeze_file=None)
         else:
+            self.login_limiter = LoginRateLimiter(
+                trusted_sources_file=(effective_state_dir / "trusted-login-sources.json")
+                if effective_state_dir
+                else None,
+            )
             key_material: str | bytes = (
                 session_signing_key if session_signing_key is not None else admin_secret
             )
@@ -942,12 +947,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
                 return
             client_bucket = self._effective_client_ip()
+            src_fp = self._source_fingerprint()
             if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
                         "ok": False,
                         "errorCode": "LOGIN_RATE_LIMITED",
+                        "rateLimitScope": "concurrency",
                         "retryAfterSec": 1,
                         "error": "登录并发验证请求过多，请稍后重试",
                     },
@@ -956,16 +963,25 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             res_id = 0
             settled = False
             try:
-                allowed, retry_after, res_id = self.hub_server.login_limiter.try_acquire(client_bucket)
+                allowed, retry_after, res_id, limit_scope = self.hub_server.login_limiter.try_acquire_scoped(
+                    client_bucket,
+                    source_fingerprint=src_fp,
+                )
                 if not allowed:
                     settled = True
+                    err_msg = (
+                        f"全局登录防爆破保护冷却中，请等待 {retry_after} 秒后重试，或直接从小米智能存储 App 进入插件中心"
+                        if limit_scope == "global"
+                        else f"登录尝试过于频繁，请等待 {retry_after} 秒后重试"
+                    )
                     self._send_json(
                         HTTPStatus.TOO_MANY_REQUESTS,
                         {
                             "ok": False,
                             "errorCode": "LOGIN_RATE_LIMITED",
+                            "rateLimitScope": limit_scope,
                             "retryAfterSec": retry_after,
-                            "error": f"登录尝试过于频繁，请等待 {retry_after} 秒后重试",
+                            "error": err_msg,
                         },
                     )
                     return
@@ -1009,7 +1025,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         {"ok": False, "errorCode": err_code, "error": err_msg},
                     )
                     return
-                self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                self.hub_server.login_limiter.record_success(
+                    client_bucket,
+                    res_id,
+                    source_fingerprint=src_fp,
+                )
                 settled = True
             finally:
                 if not settled and res_id:
@@ -1093,12 +1113,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
             client_bucket = self._effective_client_ip()
+            src_fp = self._source_fingerprint()
             if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
                         "ok": False,
                         "errorCode": "LOGIN_RATE_LIMITED",
+                        "rateLimitScope": "concurrency",
                         "retryAfterSec": 1,
                         "error": "安全验证并发请求过多，请稍后重试",
                     },
@@ -1107,16 +1129,25 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             res_id = 0
             settled = False
             try:
-                allowed, retry_after, res_id = self.hub_server.login_limiter.try_acquire(client_bucket)
+                allowed, retry_after, res_id, limit_scope = self.hub_server.login_limiter.try_acquire_scoped(
+                    client_bucket,
+                    source_fingerprint=src_fp,
+                )
                 if not allowed:
                     settled = True
+                    err_msg = (
+                        f"全局登录防爆破保护冷却中，请等待 {retry_after} 秒后重试，或直接从小米智能存储 App 进入插件中心"
+                        if limit_scope == "global"
+                        else f"安全验证尝试过于频繁，请等待 {retry_after} 秒后重试"
+                    )
                     self._send_json(
                         HTTPStatus.TOO_MANY_REQUESTS,
                         {
                             "ok": False,
                             "errorCode": "LOGIN_RATE_LIMITED",
+                            "rateLimitScope": limit_scope,
                             "retryAfterSec": retry_after,
-                            "error": f"安全验证尝试过于频繁，请等待 {retry_after} 秒后重试",
+                            "error": err_msg,
                         },
                     )
                     return
@@ -1141,7 +1172,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             current_secret=cur_tok,
                             totp_code=totp_raw if totp_raw else None,
                         )
-                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        self.hub_server.login_limiter.record_success(
+                            client_bucket,
+                            res_id,
+                            source_fingerprint=src_fp,
+                        )
                         settled = True
                         self._send_json(
                             HTTPStatus.OK,
@@ -1151,7 +1186,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         self.hub_server.lan_auth.confirm_totp_enrollment(
                             code=totp_confirm_code,
                         )
-                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        self.hub_server.login_limiter.record_success(
+                            client_bucket,
+                            res_id,
+                            source_fingerprint=src_fp,
+                        )
                         settled = True
                         _send_lan_rotated_response(
                             {"ok": True, **self.hub_server.lan_auth.public_status()},
@@ -1162,7 +1201,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             current_secret=cur_tok,
                             totp_code=totp_disable_code,
                         )
-                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        self.hub_server.login_limiter.record_success(
+                            client_bucket,
+                            res_id,
+                            source_fingerprint=src_fp,
+                        )
                         settled = True
                         _send_lan_rotated_response(
                             {"ok": True, **self.hub_server.lan_auth.public_status()},
@@ -1174,7 +1217,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             new_password=new_pw,
                             totp_code=totp_raw if totp_raw else None,
                         )
-                        self.hub_server.login_limiter.record_success(client_bucket, res_id)
+                        self.hub_server.login_limiter.record_success(
+                            client_bucket,
+                            res_id,
+                            source_fingerprint=src_fp,
+                        )
                         settled = True
                         _, totp_on, _ = self.hub_server.lan_auth.session_guard_snapshot()
                         _send_lan_rotated_response(

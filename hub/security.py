@@ -970,6 +970,10 @@ class LoginRateLimiter:
         max_buckets: int = 256,
         clock: Callable[[], float] = time.monotonic,
         global_max_failures: int = 20,
+        trusted_sources_file: Path | None = None,
+        trusted_source_ttl_sec: float = 7 * 24 * 3600.0,
+        max_trusted_sources: int = 32,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.max_failures = max_failures
         self.window_sec = window_sec
@@ -981,11 +985,60 @@ class LoginRateLimiter:
             if int(global_max_failures) > 0
             else 0
         )
+        self.trusted_sources_file = trusted_sources_file
+        self.trusted_source_ttl_sec = max(60.0, float(trusted_source_ttl_sec))
+        self.max_trusted_sources = max(1, int(max_trusted_sources))
+        self.wall_clock = wall_clock
         self._lock = threading.Lock()
         self._buckets: dict[str, tuple[list[tuple[float, int | None]], float]] = {}
         self._global_failures: list[tuple[float, int | None]] = []
         self._global_cooldown_until: float = 0.0
         self._next_reservation_id: int = 1
+        self._trusted_bypass_rids: set[int] = set()
+        self._trusted_sources: dict[str, int] = {}
+        self._load_trusted_sources()
+
+    @staticmethod
+    def _trusted_digest(source_id: str) -> str:
+        return hashlib.sha256(source_id.encode("utf-8", errors="replace")).hexdigest()
+
+    def _load_trusted_sources(self) -> None:
+        if self.trusted_sources_file is None:
+            return
+        if not self.trusted_sources_file.exists() and not self.trusted_sources_file.is_symlink():
+            return
+        try:
+            raw = read_private_json(self.trusted_sources_file, default=None, max_bytes=65536)
+            if not isinstance(raw, dict):
+                return
+            now_wall = int(self.wall_clock())
+            loaded: dict[str, int] = {}
+            for k, exp in raw.items():
+                if isinstance(k, str) and type(exp) is int and exp >= now_wall:
+                    loaded[k] = exp
+            self._trusted_sources = loaded
+        except Exception:
+            self._trusted_sources = {}
+
+    def _prune_trusted_locked(self, now_wall: int) -> None:
+        expired = [k for k, exp in self._trusted_sources.items() if exp < now_wall]
+        for k in expired:
+            self._trusted_sources.pop(k, None)
+        while len(self._trusted_sources) > self.max_trusted_sources:
+            oldest_key = min(self._trusted_sources, key=lambda k: self._trusted_sources[k])
+            self._trusted_sources.pop(oldest_key, None)
+
+    def _persist_trusted_locked(self) -> None:
+        if self.trusted_sources_file is None:
+            return
+        try:
+            atomic_write_private_json(
+                self.trusted_sources_file,
+                dict(self._trusted_sources),
+                mode=0o600,
+            )
+        except Exception:
+            pass
 
     def _prune_window_locked(
         self,
@@ -1032,15 +1085,24 @@ class LoginRateLimiter:
                 )
             self._buckets.pop(evict_key, None)
 
-    def try_acquire(self, bucket_key: str) -> tuple[bool, int, int]:
-        """Atomically reserve an attempt slot before slow password hashing (prevents parallel bypass)."""
+    def try_acquire_scoped(
+        self,
+        bucket_key: str,
+        *,
+        source_fingerprint: str | None = None,
+    ) -> tuple[bool, int, int, str]:
+        """Atomically reserve an attempt slot before slow password hashing, returning rate-limit scope."""
         now = self.clock()
+        wall_now = int(self.wall_clock())
         key = (bucket_key or "default")[:128]
+        trusted_raw = source_fingerprint if source_fingerprint is not None else key
+        trusted_id = self._trusted_digest(trusted_raw)
         with self._lock:
+            self._prune_trusted_locked(wall_now)
+            is_trusted = self._trusted_sources.get(trusted_id, 0) >= wall_now
+
             self._global_failures = self._prune_window_locked(self._global_failures, now)
-            if self._global_cooldown_until > now:
-                return False, max(1, int(self._global_cooldown_until - now + 0.999)), 0
-            if self._global_cooldown_until > 0.0:
+            if self._global_cooldown_until > 0.0 and self._global_cooldown_until <= now:
                 self._global_cooldown_until = 0.0
                 if self.global_max_failures > 0:
                     self._global_failures = self._trim_after_cooldown_locked(
@@ -1054,7 +1116,7 @@ class LoginRateLimiter:
             if entry is not None:
                 failures, cooldown_until = entry
                 if cooldown_until > now:
-                    return False, max(1, int(cooldown_until - now + 0.999)), 0
+                    return False, max(1, int(cooldown_until - now + 0.999)), 0, "source"
                 failures = self._prune_window_locked(failures, now)
                 if cooldown_until > 0.0:
                     cooldown_until = 0.0
@@ -1063,52 +1125,86 @@ class LoginRateLimiter:
             if len(failures) >= self.max_failures:
                 cooldown_until = max(cooldown_until, now + self.cooldown_sec)
                 self._buckets[key] = (failures, cooldown_until)
-                return False, max(1, int(cooldown_until - now + 0.999)), 0
+                return False, max(1, int(cooldown_until - now + 0.999)), 0, "source"
 
-            if self.global_max_failures > 0 and len(self._global_failures) >= self.global_max_failures:
-                self._global_cooldown_until = max(
-                    self._global_cooldown_until,
-                    now + self.cooldown_sec,
-                )
-                return False, max(1, int(self._global_cooldown_until - now + 0.999)), 0
+            global_cooldown_active = self._global_cooldown_until > now
+            global_budget_full = (
+                self.global_max_failures > 0
+                and len(self._global_failures) >= self.global_max_failures
+            )
+            if global_cooldown_active or global_budget_full:
+                if not is_trusted:
+                    if not global_cooldown_active and global_budget_full:
+                        self._global_cooldown_until = max(
+                            self._global_cooldown_until,
+                            now + self.cooldown_sec,
+                        )
+                    return (
+                        False,
+                        max(1, int(self._global_cooldown_until - now + 0.999)),
+                        0,
+                        "global",
+                    )
 
             res_id = self._next_reservation_id
             self._next_reservation_id += 1
             failures.append((now, res_id))
-            self._global_failures.append((now, res_id))
+            if global_cooldown_active or global_budget_full:
+                self._trusted_bypass_rids.add(res_id)
+            else:
+                self._global_failures.append((now, res_id))
             self._buckets.pop(key, None)
             self._buckets[key] = (failures, cooldown_until)
             self._evict_buckets_locked(key, now)
-            return True, 0, res_id
+            return True, 0, res_id, ""
+
+    def try_acquire(
+        self,
+        bucket_key: str,
+        *,
+        source_fingerprint: str | None = None,
+    ) -> tuple[bool, int, int]:
+        """Atomically reserve an attempt slot before slow password hashing (prevents parallel bypass)."""
+        allowed, retry_after, res_id, _scope = self.try_acquire_scoped(
+            bucket_key,
+            source_fingerprint=source_fingerprint,
+        )
+        return allowed, retry_after, res_id
 
     def commit_failure(self, bucket_key: str, reservation_id: int | None = None) -> int:
         now = self.clock()
         key = (bucket_key or "default")[:128]
         with self._lock:
             self._global_failures = self._prune_window_locked(self._global_failures, now)
-            if reservation_id is not None and reservation_id > 0:
-                matched_global = False
-                new_global: list[tuple[float, int | None]] = []
-                for ts, rid in self._global_failures:
-                    if rid == reservation_id:
-                        new_global.append((ts, None))
-                        matched_global = True
-                    else:
-                        new_global.append((ts, rid))
-                if not matched_global:
-                    new_global.append((now, None))
-                self._global_failures = new_global
-            else:
-                self._global_failures.append((now, None))
+            bypassed_global = (
+                reservation_id is not None and reservation_id in self._trusted_bypass_rids
+            )
+            if reservation_id is not None:
+                self._trusted_bypass_rids.discard(reservation_id)
+            if not bypassed_global:
+                if reservation_id is not None and reservation_id > 0:
+                    matched_global = False
+                    new_global: list[tuple[float, int | None]] = []
+                    for ts, rid in self._global_failures:
+                        if rid == reservation_id:
+                            new_global.append((ts, None))
+                            matched_global = True
+                        else:
+                            new_global.append((ts, rid))
+                    if not matched_global:
+                        new_global.append((now, None))
+                    self._global_failures = new_global
+                else:
+                    self._global_failures.append((now, None))
 
-            if (
-                self.global_max_failures > 0
-                and len(self._global_failures) >= self.global_max_failures
-            ):
-                self._global_cooldown_until = max(
-                    self._global_cooldown_until,
-                    now + self.cooldown_sec,
-                )
+                if (
+                    self.global_max_failures > 0
+                    and len(self._global_failures) >= self.global_max_failures
+                ):
+                    self._global_cooldown_until = max(
+                        self._global_cooldown_until,
+                        now + self.cooldown_sec,
+                    )
 
             failures, cooldown_until = self._buckets.get(key, ([], 0.0))
             pruned = self._prune_window_locked(failures, now)
@@ -1181,16 +1277,30 @@ class LoginRateLimiter:
     def record_failure(self, bucket_key: str) -> int:
         return self.commit_failure(bucket_key, None)
 
-    def record_success(self, bucket_key: str, reservation_id: int | None = None) -> None:
+    def record_success(
+        self,
+        bucket_key: str,
+        reservation_id: int | None = None,
+        *,
+        source_fingerprint: str | None = None,
+    ) -> None:
         key = (bucket_key or "default")[:128]
+        wall_now = int(self.wall_clock())
+        trusted_raw = source_fingerprint if source_fingerprint is not None else key
+        trusted_id = self._trusted_digest(trusted_raw)
         with self._lock:
             self._buckets.pop(key, None)
             if reservation_id is not None and reservation_id > 0:
+                self._trusted_bypass_rids.discard(reservation_id)
                 self._global_failures = [
                     (ts, rid)
                     for ts, rid in self._global_failures
                     if rid != reservation_id
                 ]
+            self._trusted_sources.pop(trusted_id, None)
+            self._trusted_sources[trusted_id] = wall_now + int(self.trusted_source_ttl_sec)
+            self._prune_trusted_locked(wall_now)
+            self._persist_trusted_locked()
 
 
 def _extract_token_epoch(token: str) -> int:
