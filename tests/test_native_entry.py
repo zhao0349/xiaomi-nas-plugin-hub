@@ -1266,6 +1266,114 @@ class NativeEntryTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, 'forbidden hub coupling path'):
                 verify_release_catalog(bad_cat, repo_root=None)
 
+    def test_pr30_r2_n3_legacy_unit_and_token_migration_on_restore_and_structured_503(self):
+        from hub.installer import HubInstaller
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        REPO_ROOT = Path(__file__).resolve().parents[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work / 'minas')
+            cat_dir = work / 'catalog'
+            signing_key = work / 'keys' / 'repo.pem'
+            build_info = build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=signing_key,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=['devicemanager'],
+            )
+            self.assertEqual(build_info['catalog']['packages'][0]['version'], '1.0.0-hub.5')
+
+            nas_root = work / 'nas-root'
+            (nas_root / 'data' / 'plugin').mkdir(parents=True)
+            install('u10001', nas_root, cat_dir)
+            hub_base = nas_root / 'data' / 'plugin' / 'plugin-hub'
+            hub_token = (hub_base / 'gateway-proxy-token').read_text(encoding='utf-8').strip()
+
+            inst_prep = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=False,
+            )
+            inst_prep.install('devicemanager')
+
+            # Simulate legacy upgrade state: systemd unit still references plugin-hub/native-access.json and plugin token is absent
+            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
+            unit_path = nas_root / 'etc' / 'systemd' / 'system' / 'xiaomi-device-manager.service'
+            unit_path.write_text(
+                unit_path.read_text(encoding='utf-8').replace(
+                    '/data/plugin/xiaomi-device-manager/native-access.json',
+                    '/data/plugin/plugin-hub/native-access.json',
+                ),
+                encoding='utf-8',
+            )
+            (dm_base / 'gateway-proxy-token').unlink()
+            (dm_base / 'native-access.json').unlink()
+
+            # 1. Missing plugin token fails closed with structured JSON 503 PLUGIN_GATEWAY_TOKEN_MISSING
+            access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
+            st_miss, hdrs_miss, body_miss = page_request(
+                {
+                    'USER': 'u10001',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
+                    'REQUEST_METHOD': 'GET',
+                },
+                io.BytesIO(),
+                access,
+                state_dir=hub_base / 'state',
+                proxy_token=hub_token,
+            )
+            self.assertEqual(st_miss, 503)
+            self.assertIn('application/json', dict(hdrs_miss).get('Content-Type', ''))
+            payload_miss = json.loads(body_miss.decode('utf-8'))
+            self.assertEqual(payload_miss['errorCode'], 'PLUGIN_GATEWAY_TOKEN_MISSING')
+            self.assertIn('PLUGIN_GATEWAY_TOKEN_MISSING', (REPO_ROOT / 'hub' / 'web' / 'app.js').read_text(encoding='utf-8'))
+
+            # 2. restore_managed(execute_system=True) rewrites legacy unit, provisions plugin token, reloads daemon, and restarts service
+            inst_exec = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=True,
+            )
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst_exec.restore_managed()
+            self.assertEqual(res, {'ok': True, 'restored': ['devicemanager']})
+            self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
+            self.assertTrue((dm_base / 'native-access.json').is_file())
+            self.assertIn(
+                'Environment=NATIVE_ACCESS_FILE=/data/plugin/xiaomi-device-manager/native-access.json',
+                unit_path.read_text(encoding='utf-8'),
+            )
+            self.assertNotIn('/data/plugin/plugin-hub/native-access.json', unit_path.read_text(encoding='utf-8'))
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertIn(['systemctl', 'daemon-reload'], cmds)
+            self.assertIn(['systemctl', 'restart', 'xiaomi-device-manager.service'], cmds)
+
+            # 3. Hub upgrade (native_entry.install) also migrates installed plugin unit & missing token cleanly
+            unit_path.write_text(
+                unit_path.read_text(encoding='utf-8').replace(
+                    '/data/plugin/xiaomi-device-manager/native-access.json',
+                    '/data/plugin/plugin-hub/native-access.json',
+                ),
+                encoding='utf-8',
+            )
+            (dm_base / 'gateway-proxy-token').unlink()
+            install('u10001', nas_root, cat_dir)
+            self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
+            self.assertIn(
+                'Environment=NATIVE_ACCESS_FILE=/data/plugin/xiaomi-device-manager/native-access.json',
+                unit_path.read_text(encoding='utf-8'),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

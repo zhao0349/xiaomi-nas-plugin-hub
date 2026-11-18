@@ -248,7 +248,22 @@ async function openManagedPlugin(pkg) {
     }
     const response = await fetch(pluginUrl, fetchOpts);
     if (seq !== openPluginSeq) return;
-    if (!response.ok) throw new Error('无法打开插件');
+    if (!response.ok) {
+      let errMsg = '无法打开插件';
+      if (typeof response.text === 'function') {
+        try {
+          const errData = JSON.parse(await response.text());
+          if (errData && typeof errData.error === 'string' && errData.error) {
+            errMsg = errData.error;
+          } else if (errData && errData.errorCode === 'PLUGIN_GATEWAY_TOKEN_MISSING') {
+            errMsg = '插件网关凭证未就绪，请更新或重装该插件';
+          }
+        } catch (_e) {
+          // Non-JSON gateway/backend error body
+        }
+      }
+      throw new Error(errMsg);
+    }
     const page = new DOMParser().parseFromString(await response.text(), 'text/html');
     const rawBasePathMeta = page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '';
     const safeBasePath = resolveSafePluginUrl(rawBasePathMeta);

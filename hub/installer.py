@@ -1082,8 +1082,11 @@ class HubInstaller:
         self,
         release_root: Path,
         created_paths: list[Path] | None = None,
-    ) -> None:
-        """Provision per-plugin 0600 native-access.json and gateway-proxy-token distinct from Hub's."""
+    ) -> bool:
+        """Provision per-plugin 0600 native-access.json and gateway-proxy-token distinct from Hub's.
+
+        Returns True when gateway-proxy-token was newly created or rotated.
+        """
         if release_root.is_symlink():
             raise HubError(f"Refusing symlink plugin release root: {release_root}")
         _mkdir_traversable(release_root, 0o755)
@@ -1133,7 +1136,7 @@ class HubInstaller:
                     os.chmod(plugin_tok_path, 0o600)
                 except OSError:
                     pass
-                return
+                return False
             plugin_tok_path.unlink()
 
         tok = secrets.token_urlsafe(48)
@@ -1151,7 +1154,7 @@ class HubInstaller:
         try:
             fd = os.open(plugin_tok_path, flags, 0o600)
         except FileExistsError:
-            return
+            return False
         try:
             tok_bytes = tok.encode("ascii")
             written = 0
@@ -1171,6 +1174,68 @@ class HubInstaller:
             pass
         if created_paths is not None:
             created_paths.append(plugin_tok_path)
+        return True
+
+    def _migrate_legacy_bridge_unit(self, manifest: dict[str, Any]) -> bool:
+        """Rewrite legacy plugin-hub NATIVE_ACCESS_FILE paths in installed first-party bridge units."""
+        if manifest.get("firstPartySocketBridge") is not True:
+            return False
+        legacy_access = "/data/plugin/plugin-hub/native-access.json"
+        rel_root = str(manifest["paths"]["releaseRoot"]).rstrip("/")
+        new_access = f"{rel_root}/native-access.json"
+        cached_unit = self._host(rel_root) / "current" / "config" / manifest["service"]
+        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
+        service_modified = False
+        for unit_path in (cached_unit, service_target):
+            if unit_path.is_symlink() or not unit_path.is_file():
+                continue
+            try:
+                raw_text = unit_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if legacy_access not in raw_text:
+                continue
+            updated = raw_text.replace(legacy_access, new_access).replace("\r\n", "\n")
+            _mkdir_traversable(unit_path.parent, 0o755)
+            unit_path.write_bytes(updated.encode("utf-8"))
+            try:
+                os.chmod(unit_path, 0o644)
+            except OSError:
+                pass
+            if unit_path == service_target:
+                service_modified = True
+        return service_modified
+
+    def migrate_installed_gateway_bridges(self) -> list[str]:
+        """Provision missing plugin gateway tokens and rewrite legacy units for installed bridges."""
+        migrated: list[str] = []
+        if not self.state_dir.is_dir():
+            return migrated
+        for state_file in sorted(self.state_dir.glob("*.json")):
+            try:
+                state = self._read_state_file(state_file)
+                if state.get("managed") is not True:
+                    continue
+                raw_uid = str(state.get("userId") or "").strip()
+                norm_uid = (
+                    raw_uid
+                    if raw_uid.startswith("u")
+                    else (f"u{raw_uid}" if raw_uid else "")
+                )
+                if norm_uid != self.user_id:
+                    continue
+                manifest = validate_manifest(state.get("manifest"))
+                if manifest.get("firstPartySocketBridge") is not True:
+                    continue
+                tok_changed = self._ensure_plugin_gateway_credentials(
+                    self._host(manifest["paths"]["releaseRoot"])
+                )
+                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                if tok_changed or unit_migrated:
+                    migrated.append(manifest["id"])
+            except Exception:
+                continue
+        return migrated
 
     def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:
         """Migrate plugin-specific legacy runtime data into persistent storage before starting service."""
@@ -1805,7 +1870,10 @@ class HubInstaller:
                     _link_or_copy_dir(ui_target, www_link)
 
                 self._publish_plugin(manifest)
-                self._ensure_plugin_gateway_credentials(self._host(manifest["paths"]["releaseRoot"]))
+                tok_changed = self._ensure_plugin_gateway_credentials(
+                    self._host(manifest["paths"]["releaseRoot"])
+                )
+                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
                 if self.execute_system:
                     if plugin_id == "motrix":
                         subprocess.run(
@@ -1824,10 +1892,15 @@ class HubInstaller:
                                 capture_output=True,
                                 check=False,
                             )
-                    subprocess.run(
-                        ["systemctl", "--no-block", "start", manifest["service"]],
-                        check=False,
-                    )
+                    if unit_migrated:
+                        subprocess.run(["systemctl", "daemon-reload"], check=False)
+                    if unit_migrated or (tok_changed and manifest.get("firstPartySocketBridge") is True):
+                        subprocess.run(["systemctl", "restart", manifest["service"]], check=False)
+                    else:
+                        subprocess.run(
+                            ["systemctl", "--no-block", "start", manifest["service"]],
+                            check=False,
+                        )
                 restored.append(plugin_id)
             except Exception as exc:
                 failed.append({"stateFile": state_file.name, "error": str(exc)})

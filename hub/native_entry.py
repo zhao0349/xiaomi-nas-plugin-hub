@@ -396,12 +396,45 @@ def page_request(
             try:
                 plugin_tok = read_regular_file_bytes(plugin_tok_file, max_bytes=4096).decode('utf-8').strip()
             except (OSError, UnicodeDecodeError, SecurityBoundaryError):
-                return 503, [('Content-Type', 'text/plain; charset=utf-8')], b'Plugin gateway token unavailable'
+                return (
+                    503,
+                    [('Content-Type', 'application/json; charset=utf-8')],
+                    json.dumps(
+                        {
+                            'ok': False,
+                            'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                            'error': '插件网关凭证未就绪，请更新或重装该插件',
+                        },
+                        ensure_ascii=False,
+                    ).encode('utf-8'),
+                )
             if len(plugin_tok) < 20 or (hub_proxy_tok and secrets.compare_digest(plugin_tok, hub_proxy_tok)):
-                return 503, [('Content-Type', 'text/plain; charset=utf-8')], b'Plugin gateway token unavailable'
+                return (
+                    503,
+                    [('Content-Type', 'application/json; charset=utf-8')],
+                    json.dumps(
+                        {
+                            'ok': False,
+                            'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                            'error': '插件网关凭证未就绪，请更新或重装该插件',
+                        },
+                        ensure_ascii=False,
+                    ).encode('utf-8'),
+                )
             app_proxy_token = plugin_tok
         elif hub_proxy_tok:
-            return 503, [('Content-Type', 'text/plain; charset=utf-8')], b'Plugin gateway token unavailable'
+            return (
+                503,
+                [('Content-Type', 'application/json; charset=utf-8')],
+                json.dumps(
+                    {
+                        'ok': False,
+                        'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                        'error': '插件网关凭证未就绪，请更新或重装该插件',
+                    },
+                    ensure_ascii=False,
+                ).encode('utf-8'),
+            )
         public_prefix += f'/apps/{app_id}'
         backend_prefix = f'/plugin/{owner_u}/{ui_key}'
         subpath = child[2] or '/'
@@ -646,6 +679,16 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         os.chmod(icon, 0o644)
     except OSError:
         pass
+    if (base / 'state').is_dir():
+        from .installer import HubInstaller
+
+        HubInstaller(
+            catalog_dir=catalog_dst,
+            public_key=catalog_dst / 'repository-public.pem',
+            user_id=user_id,
+            root=root,
+            execute_system=False,
+        ).migrate_installed_gateway_bridges()
 
 
 def main() -> None:
