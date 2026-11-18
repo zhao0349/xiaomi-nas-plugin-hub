@@ -1187,7 +1187,6 @@ def _map_storage_http_error(
     return CloudProviderError("network_error", "暂时无法连接云端存储传输节点")
 
 
-_ORIG_URLLIB_URLOPEN = urllib.request.urlopen
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 
@@ -1627,8 +1626,6 @@ def _urlopen_transfer(
     timeout: float,
     opener: urllib.request.OpenerDirector | None = None,
 ) -> Any:
-    if urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN:
-        return urllib.request.urlopen(req, timeout=timeout)
     return (opener or _HTTP_ONLY_TRANSFER_OPENER).open(req, timeout=timeout)
 
 
@@ -1659,7 +1656,7 @@ def _stream_download_with_range_and_verify(
     dl_url = _validate_provider_transfer_url(
         dl_url,
         context="download",
-        resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
+        resolve_dns=False,
         allowed_origins=allowed_origins,
     )
     req_headers = dict(dl_headers)
@@ -1907,13 +1904,15 @@ class Open115TransferAdapter:
         timeout_sec: float,
         part_bytes: int,
         map_http_error: Callable[[Exception], CloudProviderError],
+        opener_factory: Callable[[frozenset[tuple[str, str, int]]], urllib.request.OpenerDirector] = _build_transfer_opener,
     ) -> None:
         self.api_base = api_base.rstrip("/")
         self.timeout_sec = timeout_sec
         self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
         self._map_http_error = map_http_error
         self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
-        self._transfer_opener = _build_transfer_opener(self._allowed_test_origins)
+        self._opener_factory = opener_factory
+        self._transfer_opener = opener_factory(self._allowed_test_origins)
 
     def _request_115(
         self,
@@ -2807,7 +2806,7 @@ class Open115TransferAdapter:
             dl_url = _validate_provider_transfer_url(
                 str(url_holder.get("url") if isinstance(url_holder, dict) else (url_holder or "")),
                 context="115 download",
-                resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
+                resolve_dns=False,
                 allowed_origins=self._allowed_test_origins,
             )
             resolved_sha1 = str(entry_sha1 or str(fid_entry.get("sha1") or "").lower())
@@ -2868,13 +2867,15 @@ class AliyunDriveOpenTransferAdapter:
         timeout_sec: float,
         part_bytes: int,
         map_http_error: Callable[[Exception], CloudProviderError],
+        opener_factory: Callable[[frozenset[tuple[str, str, int]]], urllib.request.OpenerDirector] = _build_transfer_opener,
     ) -> None:
         self.api_base = api_base.rstrip("/")
         self.timeout_sec = timeout_sec
         self.part_bytes = max(TRANSFER_CHUNK_BYTES, int(part_bytes))
         self._map_http_error = map_http_error
         self._allowed_test_origins = _extract_loopback_test_origins(self.api_base)
-        self._transfer_opener = _build_transfer_opener(self._allowed_test_origins)
+        self._opener_factory = opener_factory
+        self._transfer_opener = opener_factory(self._allowed_test_origins)
 
     def _post_alipan(
         self,
@@ -3374,7 +3375,7 @@ class AliyunDriveOpenTransferAdapter:
                         part_urls.get(part_num)
                         or self._get_part_upload_url(access_token, drive_id, file_id, upload_id, part_num),
                         context="aliyundrive upload",
-                        resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
+                        resolve_dns=False,
                         allowed_origins=self._allowed_test_origins,
                     )
                     put_headers = {
@@ -3673,7 +3674,7 @@ class AliyunDriveOpenTransferAdapter:
             dl_url = _validate_provider_transfer_url(
                 str(dl_res.get("url") or ""),
                 context="aliyundrive download",
-                resolve_dns=(urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN),
+                resolve_dns=False,
                 allowed_origins=self._allowed_test_origins,
             )
 
@@ -3751,6 +3752,7 @@ class RealHttpCloudProviderGateway:
         timeout_sec: float = 8.0,
         api_base_overrides: dict[str, str] | None = None,
         upload_part_bytes: int | None = None,
+        opener_factory: Callable[[frozenset[tuple[str, str, int]]], urllib.request.OpenerDirector] = _build_transfer_opener,
     ) -> None:
         self.timeout_sec = timeout_sec
         self.api_base_overrides = {
@@ -3761,7 +3763,8 @@ class RealHttpCloudProviderGateway:
         for override_base in self.api_base_overrides.values():
             allowed_origins.update(_extract_loopback_test_origins(override_base))
         self._allowed_test_origins = frozenset(allowed_origins)
-        self._transfer_opener = _build_transfer_opener(self._allowed_test_origins)
+        self._opener_factory = opener_factory
+        self._transfer_opener = opener_factory(self._allowed_test_origins)
         self._pkce_verifiers: dict[str, str] = {}
         self._qr_115_meta: dict[str, dict[str, str]] = {}
         self._pkce_lock = threading.Lock()
@@ -3932,6 +3935,7 @@ class RealHttpCloudProviderGateway:
                 timeout_sec=self.timeout_sec,
                 part_bytes=self.upload_part_bytes or DEFAULT_115_PART_BYTES,
                 map_http_error=self._map_http_error,
+                opener_factory=self._opener_factory,
             )
             _, info = adapter._request_115("GET", "/open/user/info", access_token)
             if not isinstance(info, dict):
@@ -3950,6 +3954,7 @@ class RealHttpCloudProviderGateway:
             timeout_sec=self.timeout_sec,
             part_bytes=self.upload_part_bytes or DEFAULT_ALIPAN_PART_BYTES,
             map_http_error=self._map_http_error,
+            opener_factory=self._opener_factory,
         )
         info = ali_adapter._post_alipan(
             "/adrive/v1.0/user/getDriveInfo",
@@ -4227,6 +4232,7 @@ class RealHttpCloudProviderGateway:
                 timeout_sec=self.timeout_sec,
                 part_bytes=self.upload_part_bytes or DEFAULT_115_PART_BYTES,
                 map_http_error=self._map_http_error,
+                opener_factory=self._opener_factory,
             )
             _, info = adapter_115._request_115("GET", "/open/user/info", access_token)
             if not isinstance(info, dict):
@@ -4238,6 +4244,7 @@ class RealHttpCloudProviderGateway:
                 timeout_sec=self.timeout_sec,
                 part_bytes=self.upload_part_bytes or DEFAULT_ALIPAN_PART_BYTES,
                 map_http_error=self._map_http_error,
+                opener_factory=self._opener_factory,
             )
             adapter_ali.get_default_drive_id(access_token)
             return {"ok": True}
@@ -4369,6 +4376,7 @@ class RealHttpCloudProviderGateway:
                 timeout_sec=self.timeout_sec,
                 part_bytes=self.upload_part_bytes or DEFAULT_115_PART_BYTES,
                 map_http_error=self._map_http_error,
+                opener_factory=self._opener_factory,
             )
             if direction == "upload":
                 return adapter_115.execute_upload(
@@ -4397,6 +4405,7 @@ class RealHttpCloudProviderGateway:
                 timeout_sec=self.timeout_sec,
                 part_bytes=self.upload_part_bytes or DEFAULT_ALIPAN_PART_BYTES,
                 map_http_error=self._map_http_error,
+                opener_factory=self._opener_factory,
             )
             if direction == "upload":
                 return adapter_ali.execute_upload(

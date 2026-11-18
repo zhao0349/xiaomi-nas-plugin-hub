@@ -8529,22 +8529,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                 b_clean.close()
 
             # 4. Concurrent poll_qr_session serialization prevents PKCE .pop() race + expired pop cleanup
-            gw_race = RealHttpCloudProviderGateway(timeout_sec=2.0)
+            stub_opener = mock.MagicMock()
+            stub_opener.open.return_value = mock.MagicMock(
+                __enter__=lambda s: s,
+                __exit__=lambda s, *a: None,
+                read=lambda _n=-1: b'{"status":"QRCodeExpired"}',
+            )
+            gw_race = RealHttpCloudProviderGateway(
+                timeout_sec=2.0,
+                opener_factory=lambda _origins: stub_opener,
+            )
             gw_race.seed_qr_session_meta("qr-exp-b3", {"codeVerifier": "v-exp", "qrTime": "1", "qrSign": "s"})
-            with (
-                mock.patch.object(
-                    gw_race,
-                    "_oauth_urls",
-                    return_value=("http://127.0.0.1:9/auth", "http://127.0.0.1:9/tok"),
-                ),
-                mock.patch(
-                    "hub.services.cloudsync_service.urllib.request.urlopen",
-                    return_value=mock.MagicMock(
-                        __enter__=lambda s: s,
-                        __exit__=lambda s, *a: None,
-                        read=lambda _n=-1: b'{"status":"QRCodeExpired"}',
-                    ),
-                ),
+            with mock.patch.object(
+                gw_race,
+                "_oauth_urls",
+                return_value=("http://127.0.0.1:9/auth", "http://127.0.0.1:9/tok"),
             ):
                 exp_res = gw_race.poll_device_auth("aliyundrivesync", "app-ali", "qr-exp-b3")
             self.assertEqual(exp_res["status"], "expired")
@@ -10055,6 +10054,18 @@ class CloudSyncBackendTest(unittest.TestCase):
 
         with self.assertRaises(CloudProviderError):
             _urlopen_transfer(urllib.request.Request("file:///etc/passwd"), timeout=2.0)
+
+        # Monkeypatching global urllib.request.urlopen MUST NOT bypass _urlopen_transfer SSRF/scheme/pinning checks
+        global_urlopen_calls: list[str] = []
+        with mock.patch(
+            "hub.services.cloudsync_service.urllib.request.urlopen",
+            side_effect=lambda req, **_kw: global_urlopen_calls.append(req.full_url),
+        ):
+            with self.assertRaises(CloudProviderError):
+                _urlopen_transfer(urllib.request.Request("file:///etc/passwd"), timeout=2.0)
+            with self.assertRaises(CloudProviderError):
+                _urlopen_transfer(urllib.request.Request("http://127.0.0.1:9/secret"), timeout=2.0)
+        self.assertEqual(global_urlopen_calls, [])
 
         proxy_bypass_addrs: list[Any] = []
         with (
