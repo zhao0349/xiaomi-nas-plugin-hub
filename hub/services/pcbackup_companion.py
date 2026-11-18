@@ -262,8 +262,7 @@ def _read_stream_with_deadline(
     remaining = length
     first_iter = True
     try:
-        read1 = getattr(rfile, "read1", None)
-        read_fn = read1 if callable(read1) else rfile.read
+        read_fn = rfile.read1 if callable(getattr(type(rfile), "read1", None)) else rfile.read
         while remaining > 0:
             if has_timeout_api:
                 if first_iter:
