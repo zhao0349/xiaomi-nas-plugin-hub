@@ -2386,5 +2386,106 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                 self.assertEqual(rc_sig, 0)
 
 
+
+    def test_pr30_audit_dm_version_non_ascii_tokens_and_dual_proxy_tokens(self) -> None:
+        import http.client
+        import socket
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "dm-ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "dm-state",
+                pool_mount=root / "pool0",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", ""),
+            )
+            srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                admin_users={"u10001"},
+                trusted_proxy=True,
+                proxy_token="dm-tcp-proxy-token-2026",
+                cgi_proxy_token="dm-cgi-proxy-token-2026",
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                port = srv.server_address[1]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/plugin/10001/devicemanager/healthz")
+                    rh = conn.getresponse()
+                    hdoc = json.loads(rh.read().decode("utf-8"))
+                    self.assertEqual(rh.status, 200)
+                    self.assertEqual(hdoc["version"], "1.0.0-hub.5")
+
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/devicemanager/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "dm-cgi-proxy-token-2026",
+                        },
+                    )
+                    ri = conn.getresponse()
+                    dm_csrf, dm_sess = ri.read().decode("utf-8").split(" ", 1)
+                    self.assertEqual(ri.status, 200)
+
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/devicemanager/api/live",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "dm-cgi-proxy-token-2026",
+                            "X-DeviceManager-Session": dm_sess,
+                        },
+                    )
+                    rl = conn.getresponse()
+                    rl.read()
+                    self.assertEqual(rl.status, 200)
+                finally:
+                    conn.close()
+
+                bad_dm_tok = f"{int(time.time()) + 3600}.u10001.app_proxy.caf\xe9.deadbeef"
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sd:
+                    sd.sendall(
+                        (
+                            f"GET /plugin/10001/devicemanager/index.html HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-DeviceManager-Session: {bad_dm_tok}\r\n\r\n"
+                        ).encode("latin-1")
+                    )
+                    rd = http.client.HTTPResponse(sd)
+                    rd.begin()
+                    rd.read()
+                    self.assertEqual(rd.status, 401)
+
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sc:
+                    sc.sendall(
+                        (
+                            f"POST /plugin/10001/devicemanager/api/ups/policy HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-Xiaomi-Authenticated-User: u10001\r\n"
+                            f"X-Xiaomi-Proxy-Token: dm-cgi-proxy-token-2026\r\n"
+                            f"X-DeviceManager-Session: {dm_sess}\r\n"
+                            f"X-CSRF-Token: caf\xe9\r\n"
+                            "Content-Length: 16\r\n\r\n{\"enabled\":true}"
+                        ).encode("latin-1")
+                    )
+                    rc = http.client.HTTPResponse(sc)
+                    rc.begin()
+                    rc.read()
+                    self.assertEqual(rc.status, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

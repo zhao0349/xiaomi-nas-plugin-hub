@@ -679,7 +679,10 @@ class PcBackupCompanionRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if not secrets.compare_digest(provided_token, self.comp_server.companion_token):
+            if not secrets.compare_digest(
+                provided_token.encode("utf-8"),
+                self.comp_server.companion_token.encode("utf-8"),
+            ):
                 self.comp_server.token_limiter.commit_failure(matched_origin, res_id)
                 settled = True
                 self._send_json(

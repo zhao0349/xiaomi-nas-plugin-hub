@@ -360,10 +360,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if not proxy_token:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
-        return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(proxy_token).encode("utf-8"),
+        )
 
     def _has_valid_cgi_proxy_token(self) -> bool:
-        if not self._is_trusted_proxy():
+        if not getattr(self.hub_server, "trusted_proxy", True):
             return False
         expected = getattr(self.hub_server, "cgi_proxy_token", None) or getattr(
             self.hub_server, "proxy_token", None
@@ -371,12 +374,17 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if not expected:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
-        return bool(provided) and secrets.compare_digest(provided, str(expected))
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(expected).encode("utf-8"),
+        )
 
     def _is_trusted_proxy(self) -> bool:
         if not getattr(self.hub_server, "trusted_proxy", True):
             return False
         if getattr(self.hub_server, "proxy_token", None):
+            if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
+                return self._has_valid_cgi_proxy_token()
             return self._has_valid_proxy_token()
         return True
 
@@ -397,7 +405,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if not self._is_matching_route_user():
             return None
         token = self._extract_session_token()
-        if not token or len(token) > 320:
+        if not token or len(token) > 320 or not token.isascii():
             return None
         rev_store = getattr(self.hub_server, "revocation_store", None)
         if rev_store is not None and rev_store.is_revoked(token):
@@ -416,7 +424,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         if expires < int(time.time()):
             return None
-        if not secrets.compare_digest(self._sign_text(body), sig):
+        if not secrets.compare_digest(self._sign_text(body).encode("utf-8"), sig.encode("utf-8")):
             return None
         if self.hub_server.dev:
             if channel not in ("dev", "lan_direct"):
@@ -455,7 +463,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.hub_server.dev:
             return True
-        if not self._is_trusted_proxy():
+        if not getattr(self.hub_server, "trusted_proxy", True):
             return False
         role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
@@ -471,6 +479,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
             return True
+        if not self._is_trusted_proxy():
+            return False
         if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
             return False
         return self._has_valid_mtls_headers()
@@ -590,7 +600,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
             provided_csrf = self.headers.get("X-CSRF-Token", "").strip()
-            if not provided_csrf or not secrets.compare_digest(str(sess["csrf"]), provided_csrf):
+            if not provided_csrf or not secrets.compare_digest(
+                str(sess["csrf"]).encode("utf-8"),
+                provided_csrf.encode("utf-8"),
+            ):
                 if risk_ctrl is not None:
                     risk_ctrl.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
@@ -1154,8 +1167,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
                 def _send_lan_rotated_response(payload: dict[str, Any], next_aal: str) -> None:
                     extra_headers: dict[str, str] | None = None
-                    if sess.get("channel") == "lan_direct":
-                        new_token, new_csrf = self._issue_session(aal=next_aal, channel="lan_direct")
+                    active_channel = sess.get("channel")
+                    if active_channel in ("lan_direct", "dev", "app_proxy"):
+                        new_token, new_csrf = self._issue_session(aal=next_aal, channel=str(active_channel))
                         secure_flag = "" if self.hub_server.dev else "; Secure"
                         cookie_path = self._cookie_path_for(base_prefix)
                         extra_headers = {

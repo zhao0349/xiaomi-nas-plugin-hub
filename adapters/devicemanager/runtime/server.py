@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.1"
+PLUGIN_VERSION = "1.0.0-hub.5"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -2089,10 +2089,13 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if not proxy_token:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
-        return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(proxy_token).encode("utf-8"),
+        )
 
     def _has_valid_cgi_proxy_token(self) -> bool:
-        if not self._is_trusted_proxy():
+        if not getattr(self.dm_server, "trusted_proxy", True):
             return False
         expected = getattr(self.dm_server, "cgi_proxy_token", None) or getattr(
             self.dm_server, "proxy_token", None
@@ -2100,12 +2103,17 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if not expected:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
-        return bool(provided) and secrets.compare_digest(provided, str(expected))
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(expected).encode("utf-8"),
+        )
 
     def _is_trusted_proxy(self) -> bool:
         if not getattr(self.dm_server, "trusted_proxy", True):
             return False
         if getattr(self.dm_server, "proxy_token", None):
+            if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
+                return self._has_valid_cgi_proxy_token()
             return self._has_valid_proxy_token()
         return True
 
@@ -2128,7 +2136,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         if not self.dm_server.dev and not self._is_trusted_proxy():
             return None
         token = self._extract_token()
-        if not token or len(token) > 320:
+        if not token or len(token) > 320 or not token.isascii():
             return None
         try:
             body, sig = token.rsplit(".", 1)
@@ -2143,7 +2151,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return None
         if expires < int(time.time()):
             return None
-        if not secrets.compare_digest(self._sign(body), sig):
+        if not secrets.compare_digest(self._sign(body).encode("utf-8"), sig.encode("utf-8")):
             return None
         if channel != self._current_channel():
             return None
@@ -2164,7 +2172,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.dm_server.dev:
             return True
-        if not self._is_trusted_proxy():
+        if not getattr(self.dm_server, "trusted_proxy", True):
             return False
         role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:
@@ -2180,6 +2188,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if has_mtls_hdrs:
                 return self._has_valid_mtls_headers()
             return True
+        if not self._is_trusted_proxy():
+            return False
         if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
             return False
         return self._has_valid_mtls_headers()
@@ -2318,7 +2328,10 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
             csrf_hdr = self.headers.get("X-CSRF-Token", "").strip()
-            if not csrf_hdr or not secrets.compare_digest(str(sess["csrf"]), csrf_hdr):
+            if not csrf_hdr or not secrets.compare_digest(
+                str(sess["csrf"]).encode("utf-8"),
+                csrf_hdr.encode("utf-8"),
+            ):
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,

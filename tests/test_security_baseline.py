@@ -3962,5 +3962,344 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv.server_close()
 
 
+
+    def test_pr30_audit_non_ascii_tokens_dual_proxy_tokens_release_bypass_and_channel_rotation(
+        self,
+    ) -> None:
+        import re
+        import time
+        from http import HTTPStatus
+        from hub.services.pcbackup_companion import PcBackupCompanionServer
+        from hub.signing import ensure_signing_key, sign_detached
+
+        # 1. LoginRateLimiter.release_reservation must discard _trusted_bypass_rids
+        fake_now = [1000.0]
+        limiter = LoginRateLimiter(
+            max_failures=2,
+            window_sec=60,
+            cooldown_sec=30,
+            global_max_failures=2,
+            clock=lambda: fake_now[0],
+            wall_clock=lambda: fake_now[0],
+        )
+        limiter.record_success("10.0.0.1", source_fingerprint="10.0.0.1|OwnerUA")
+        for idx in range(limiter.global_max_failures):
+            _, _, r_bad = limiter.try_acquire(f"10.0.0.{idx + 10}", source_fingerprint=f"10.0.0.{idx + 10}|BadUA")
+            limiter.commit_failure(f"10.0.0.{idx + 10}", r_bad)
+        allowed, _, res_bypass, _ = limiter.try_acquire_scoped(
+            "10.0.0.1",
+            source_fingerprint="10.0.0.1|OwnerUA",
+        )
+        self.assertTrue(allowed)
+        self.assertIn(res_bypass, limiter._trusted_bypass_rids)
+        limiter.release_reservation("10.0.0.1", res_bypass)
+        self.assertNotIn(res_bypass, limiter._trusted_bypass_rids)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat_dir = root / "catalog"
+            cat_dir.mkdir(parents=True)
+            key_path = root / "signing.pem"
+            pub_key = cat_dir / "repository-public.pem"
+            ensure_signing_key(key_path, pub_key, create=True)
+            cat_doc = {"schemaVersion": 1, "name": "test", "generatedAt": 1762420000, "packages": []}
+            (cat_dir / "catalog.json").write_text(json.dumps(cat_doc), encoding="utf-8")
+            sign_detached(cat_dir / "catalog.json", key_path, cat_dir / "catalog.json.sig")
+            nas_root = root / "nas-root"
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            # 2. HubWebServer: distinct proxy_token & cgi_proxy_token + non-ASCII headers return 401/403 (never 500)
+            boot_secret = "init-boot-secret-2026-long"
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret=boot_secret,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="tcp-proxy-token-long-2026",
+                cgi_proxy_token="cgi-proxy-token-long-2026",
+                admin_users={"u10001"},
+            )
+            threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+            try:
+                port = hub_srv.server_address[1]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/pluginhub/api/catalog",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "cgi-proxy-token-long-2026",
+                        },
+                    )
+                    r_cgi = conn.getresponse()
+                    r_cgi.read()
+                    self.assertEqual(r_cgi.status, 401)
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/pluginhub/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "cgi-proxy-token-long-2026",
+                        },
+                    )
+                    r_idx = conn.getresponse()
+                    idx_html = r_idx.read().decode("utf-8")
+                    self.assertEqual(r_idx.status, 200)
+                    # Cross-channel token confusion rejected
+                    conn.request(
+                        "GET",
+                        "/plugin/10001/pluginhub/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "tcp-proxy-token-long-2026",
+                        },
+                    )
+                    r_cross = conn.getresponse()
+                    r_cross.read()
+                    self.assertEqual(r_cross.status, 403)
+                finally:
+                    conn.close()
+
+                m_sess = re.search(r'name="session-token" content="([^"]+)"', idx_html)
+                m_csrf = re.search(r'name="csrf-token" content="([^"]+)"', idx_html)
+                self.assertIsNotNone(m_sess)
+                self.assertIsNotNone(m_csrf)
+                assert m_sess and m_csrf
+                app_sess = m_sess.group(1)
+                app_csrf = m_csrf.group(1)
+
+                bad_non_ascii_tok = (
+                    f"{int(time.time()) + 3600}.u10001.lan_direct.aal1."
+                    f"{hub_srv.lan_auth.session_epoch}.caf\xe9.deadbeef"
+                )
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s_bad:
+                    s_bad.sendall(
+                        (
+                            f"GET /plugin/10001/pluginhub/api/catalog HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-Hub-Session: {bad_non_ascii_tok}\r\n\r\n"
+                        ).encode("latin-1")
+                    )
+                    resp_bad = http.client.HTTPResponse(s_bad)
+                    resp_bad.begin()
+                    resp_bad.read()
+                    self.assertEqual(resp_bad.status, 401)
+
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s_csrf:
+                    s_csrf.sendall(
+                        (
+                            f"POST /plugin/10001/pluginhub/api/install HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-Xiaomi-Authenticated-User: u10001\r\n"
+                            f"X-Xiaomi-Proxy-Token: cgi-proxy-token-long-2026\r\n"
+                            f"X-Hub-Session: {app_sess}\r\n"
+                            f"X-CSRF-Token: caf\xe9\r\n"
+                            f"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                        ).encode("latin-1")
+                    )
+                    resp_csrf = http.client.HTTPResponse(s_csrf)
+                    resp_csrf.begin()
+                    resp_csrf.read()
+                    self.assertEqual(resp_csrf.status, 403)
+
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s_px:
+                    s_px.sendall(
+                        (
+                            f"GET /plugin/10001/pluginhub/index.html HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-Xiaomi-Proxy-Token: caf\xe9\r\n\r\n"
+                        ).encode("latin-1")
+                    )
+                    resp_px = http.client.HTTPResponse(s_px)
+                    resp_px.begin()
+                    resp_px.read()
+                    self.assertEqual(resp_px.status, 403)
+
+                # App proxy session rotation on /api/auth/password returns a valid rotated app_proxy session
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn2.request(
+                        "POST",
+                        "/plugin/10001/pluginhub/api/auth/password",
+                        body=json.dumps(
+                            {"currentToken": boot_secret, "newPassword": "AppRotatedPass#2026"}
+                        ).encode("utf-8"),
+                        headers={
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "Content-Type": "application/json",
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "cgi-proxy-token-long-2026",
+                            "X-Hub-Session": app_sess,
+                            "X-CSRF-Token": app_csrf,
+                        },
+                    )
+                    r_pw = conn2.getresponse()
+                    pw_body = json.loads(r_pw.read().decode("utf-8"))
+                    self.assertEqual(r_pw.status, 200)
+                    self.assertIn("sessionToken", pw_body)
+                    self.assertEqual(pw_body["sessionToken"].split(".")[2], "app_proxy")
+                    conn2.request(
+                        "GET",
+                        "/plugin/10001/pluginhub/api/catalog",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "cgi-proxy-token-long-2026",
+                            "X-Hub-Session": pw_body["sessionToken"],
+                        },
+                    )
+                    r_cat = conn2.getresponse()
+                    r_cat.read()
+                    self.assertEqual(r_cat.status, 200)
+                finally:
+                    conn2.close()
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+            # 3. ZeroTrustPluginHTTPServer: distinct proxy_token & cgi_proxy_token + non-ASCII headers
+            zt_ui = root / "zt-ui"
+            zt_ui.mkdir()
+            (zt_ui / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+
+            class _ZtHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=False):
+                            return
+                        self._send_json(HTTPStatus.OK, {"ok": True})
+                        return
+                    super().handle_api_get(base_prefix, sub_path, query)
+
+                def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+                    if sub_path == "/api/ping":
+                        if not self._require_auth(mutate=True):
+                            return
+                        self._drain_small_request_body()
+                        self._send_json(HTTPStatus.OK, {"ok": True})
+                        return
+                    super().handle_api_post(base_prefix, sub_path)
+
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                _ZtHandler,
+                plugin_id="ztprobe",
+                ui_key="ztprobe",
+                cookie_name="ztprobe_session",
+                session_header_name="X-Ztprobe-Session",
+                user_id="u10001",
+                state_dir=root / "zt-state",
+                ui_dir=zt_ui,
+                dev=False,
+                trusted_proxy=True,
+                proxy_token="zt-tcp-proxy-token-2026",
+                cgi_proxy_token="zt-cgi-proxy-token-2026",
+                admin_users={"u10001"},
+            )
+            threading.Thread(target=zt_srv.serve_forever, daemon=True).start()
+            try:
+                zport = zt_srv.server_address[1]
+                conn_z = http.client.HTTPConnection("127.0.0.1", zport, timeout=5)
+                try:
+                    conn_z.request(
+                        "GET",
+                        "/plugin/10001/ztprobe/index.html",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "zt-cgi-proxy-token-2026",
+                        },
+                    )
+                    rz = conn_z.getresponse()
+                    zt_csrf, zt_sess = rz.read().decode("utf-8").split(" ", 1)
+                    self.assertEqual(rz.status, 200)
+                    conn_z.request(
+                        "GET",
+                        "/plugin/10001/ztprobe/api/ping",
+                        headers={
+                            "X-Xiaomi-Authenticated-User": "u10001",
+                            "X-Xiaomi-Proxy-Token": "zt-cgi-proxy-token-2026",
+                            "X-Ztprobe-Session": zt_sess,
+                        },
+                    )
+                    rz_api = conn_z.getresponse()
+                    rz_api.read()
+                    self.assertEqual(rz_api.status, 200)
+                finally:
+                    conn_z.close()
+
+                bad_zt_tok = (
+                    f"{int(time.time()) + 3600}.u10001.app_proxy.aal1."
+                    f"{zt_srv.revocations.epoch}.caf\xe9.deadbeef"
+                )
+                with socket.create_connection(("127.0.0.1", zport), timeout=5) as sz_tok:
+                    sz_tok.sendall(
+                        (
+                            f"GET /plugin/10001/ztprobe/index.html HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{zport}\r\n"
+                            f"X-Ztprobe-Session: {bad_zt_tok}\r\n\r\n"
+                        ).encode("latin-1")
+                    )
+                    rz_tok = http.client.HTTPResponse(sz_tok)
+                    rz_tok.begin()
+                    rz_tok.read()
+                    self.assertEqual(rz_tok.status, 401)
+
+                with socket.create_connection(("127.0.0.1", zport), timeout=5) as sz_csrf:
+                    sz_csrf.sendall(
+                        (
+                            f"POST /plugin/10001/ztprobe/api/ping HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{zport}\r\n"
+                            f"X-Xiaomi-Authenticated-User: u10001\r\n"
+                            f"X-Xiaomi-Proxy-Token: zt-cgi-proxy-token-2026\r\n"
+                            f"X-Ztprobe-Session: {zt_sess}\r\n"
+                            f"X-CSRF-Token: caf\xe9\r\n"
+                            f"Content-Length: 2\r\n\r\n{{}}"
+                        ).encode("latin-1")
+                    )
+                    rz_csrf = http.client.HTTPResponse(sz_csrf)
+                    rz_csrf.begin()
+                    rz_csrf.read()
+                    self.assertEqual(rz_csrf.status, 403)
+            finally:
+                zt_srv.shutdown()
+                zt_srv.server_close()
+
+            # 4. PcBackupCompanionServer: non-ASCII companion token returns 403 cleanly
+            comp_srv = PcBackupCompanionServer(
+                ("127.0.0.1", 0),
+                companion_token="companion-secret-token-2026",
+                allowed_origins={"http://127.0.0.1:18119"},
+            )
+            threading.Thread(target=comp_srv.serve_forever, daemon=True).start()
+            try:
+                cport = comp_srv.server_address[1]
+                with socket.create_connection(("127.0.0.1", cport), timeout=5) as sc:
+                    sc.sendall(
+                        (
+                            f"POST /api/select-folder HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{cport}\r\n"
+                            f"Origin: http://127.0.0.1:18119\r\n"
+                            f"X-PCBackup-Companion-Token: caf\xe9\r\n"
+                            f"Content-Length: 2\r\n\r\n{{}}"
+                        ).encode("latin-1")
+                    )
+                    rc = http.client.HTTPResponse(sc)
+                    rc.begin()
+                    comp_err = json.loads(rc.read().decode("utf-8"))
+                    self.assertEqual(rc.status, 403)
+                    self.assertEqual(comp_err["errorCode"], "INVALID_COMPANION_TOKEN")
+            finally:
+                comp_srv.shutdown()
+                comp_srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -412,7 +412,10 @@ def page_request(
                         ensure_ascii=False,
                     ).encode('utf-8'),
                 )
-            if len(plugin_tok) < 20 or (hub_proxy_tok and secrets.compare_digest(plugin_tok, hub_proxy_tok)):
+            if len(plugin_tok) < 20 or (
+                hub_proxy_tok
+                and secrets.compare_digest(plugin_tok.encode("utf-8"), hub_proxy_tok.encode("utf-8"))
+            ):
                 return (
                     503,
                     [('Content-Type', 'application/json; charset=utf-8')],
