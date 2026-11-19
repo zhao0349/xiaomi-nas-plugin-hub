@@ -3138,6 +3138,13 @@ class PcBackupBackendTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     comp_mod._read_companion_token_file(target)
 
+            with self.assertRaises(ValueError):
+                comp_mod.PcBackupCompanionServer(
+                    ("127.0.0.1", 0),
+                    companion_token="token-with\r\ncrlf",
+                    allowed_origins={"https://nas.local"},
+                )
+
             with contextlib.redirect_stderr(io.StringIO()):
                 with mock.patch.dict(os.environ, {"PCBACKUP_COMPANION_TOKEN": "token-with\nnewline"}, clear=False):
                     with self.assertRaises(SystemExit):

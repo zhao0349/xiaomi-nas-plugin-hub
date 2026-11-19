@@ -945,6 +945,108 @@ async function verifyContainedOpening() {
   const hubChildFetch = hubCalls[hubCalls.length - 1];
   assert.equal(hubChildFetch.options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
 
+
+  // Verify inline ShadowRoot plugin mount syncs data-theme / data-theme-mode onto container and cleans up on return & unmount
+  const inlineThemeDocEl = {
+    attrs: { 'data-theme': 'dark', 'data-theme-mode': 'dark' },
+    getAttribute(k) { return this.attrs[k] || null; },
+  };
+  const inlineThemeContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+    attachShadow() { this.shadowRoot = shadow; return shadow; },
+  };
+  let inlineUnmountCount = 0;
+  let capturedReturn = null;
+  let capturedWindowUnmount = null;
+  const inlineThemeHubCtx = vm.createContext({
+    URL,
+    document: {
+      documentElement: inlineThemeDocEl,
+      createElement: element,
+      importNode: node => node,
+      body: {
+        append(script) {
+          inlineThemeHubCtx.XiaomiNasPluginUI = {
+            themedinline: {
+              mount(_root, ctx) {
+                capturedReturn = ctx.onReturn;
+                return () => { inlineUnmountCount += 1; };
+              },
+            },
+          };
+          queueMicrotask(() => script.onload());
+        },
+      },
+      querySelector(sel) {
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return { content: '/plugin/10001/pluginhub' };
+      },
+      getElementById(id) {
+        return id === 'marketView' ? market : id === 'managedPluginView' ? inlineThemeContainer : element('div');
+      },
+    },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/pluginhub/index.html' }),
+      addEventListener(ev, fn) { if (ev === 'unmount') capturedWindowUnmount = fn; },
+    },
+    HubNavigation: nav,
+    DOMParser: class {
+      parseFromString() {
+        return {
+          querySelector(sel) {
+            if (sel === '.themed-shell') return element('div');
+            const name = (sel.match(/name="([^"]+)"/) || [])[1];
+            return {
+              content: {
+                'plugin-base-path': '/plugin/10001/pluginhub/apps/themedinline',
+                'plugin-shell-selector': '.themed-shell',
+                'session-token': 's',
+                'csrf-token': 'c',
+              }[name],
+            };
+          },
+          querySelectorAll() {
+            return [{ getAttribute() { return './assets/themedinline.js'; } }];
+          },
+        };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  });
+  inlineThemeHubCtx.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
+  vm.runInContext(hubAppSource, inlineThemeHubCtx);
+  inlineThemeHubCtx.showToast = m => { throw new Error(m); };
+  shadow.children = [];
+  await inlineThemeHubCtx.openManagedPlugin({
+    id: 'themedinline',
+    name: 'ThemedInline',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/themedinline/index.html#/',
+  });
+  assert.equal(inlineThemeContainer.attrs['data-theme'], 'dark');
+  assert.equal(inlineThemeContainer.attrs['data-theme-mode'], 'dark');
+  assert.equal(inlineThemeContainer.hidden, false);
+  capturedReturn();
+  assert.equal(inlineUnmountCount, 1);
+  assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+  assert.equal(inlineThemeContainer.hidden, true);
+  // External unmount also cleans up theme & adapter idempotently
+  await inlineThemeHubCtx.openManagedPlugin({
+    id: 'themedinline',
+    name: 'ThemedInline',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/themedinline/index.html#/',
+  });
+  assert.equal(inlineThemeContainer.attrs['data-theme'], 'dark');
+  capturedWindowUnmount();
+  assert.equal(inlineUnmountCount, 2);
+  assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+  assert.equal(inlineThemeContainer.hidden, true);
+
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 

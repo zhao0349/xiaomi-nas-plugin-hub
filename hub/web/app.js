@@ -344,22 +344,41 @@ async function openManagedPlugin(pkg) {
     styles.href = assetBase && typeof URL === 'function' ? new URL(stylesPath, assetBase).href : stylesPath;
     root.appendChild(styles);
     root.appendChild(document.importNode(inlineShell, true));
-    const stop = uiAdapter.mount(root, {
-      basePath: basePathMeta,
-      session,
-      csrf,
-      onReturn: () => {
-        openPluginSeq++;
-        stop();
+    const cleanupThemeSync = syncManagedContainerTheme(container);
+    let stopped = false;
+    let unmountAdapter = null;
+    const teardown = () => {
+      if (stopped) return;
+      stopped = true;
+      cleanupThemeSync();
+      try {
+        unmountAdapter?.();
+      } finally {
         root.replaceChildren();
         container.hidden = true;
         market.hidden = false;
-        closeManagedView = null;
-      },
-    });
+        if (closeManagedView === teardown) {
+          closeManagedView = null;
+        }
+      }
+    };
+    try {
+      unmountAdapter = uiAdapter.mount(root, {
+        basePath: basePathMeta,
+        session,
+        csrf,
+        onReturn: () => {
+          openPluginSeq++;
+          teardown();
+        },
+      });
+    } catch (mountErr) {
+      teardown();
+      throw mountErr;
+    }
     market.hidden = true;
     container.hidden = false;
-    closeManagedView = stop;
+    closeManagedView = teardown;
   } catch (err) {
     if (seq !== openPluginSeq) return;
     showToast((err && err.message) || '无法打开插件');

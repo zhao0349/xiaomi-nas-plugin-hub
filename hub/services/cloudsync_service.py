@@ -2137,6 +2137,8 @@ class Open115TransferAdapter:
         io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         local_entries = _collect_local_regular_files(host_nas_dir)
         total_bytes = sum(sz for _, _, sz in local_entries)
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=True)
@@ -2633,6 +2635,8 @@ class Open115TransferAdapter:
         io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=False)
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
@@ -2641,7 +2645,11 @@ class Open115TransferAdapter:
         seen_folder_ids: set[str] = {root_cid}
 
         def _walk_115(cid: str, rel_prefix: str) -> None:
+            if not guard.is_live():
+                return
             for item in self._list_children(access_token, cid):
+                if not guard.is_live():
+                    return
                 name = _validate_safe_remote_entry_name(str(item.get("fn") or ""))
                 rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
                 raw_fc = item.get("fc")
@@ -3085,6 +3093,8 @@ class AliyunDriveOpenTransferAdapter:
         io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         local_entries = _collect_local_regular_files(host_nas_dir)
         total_bytes = sum(sz for _, _, sz in local_entries)
         drive_id = self.get_default_drive_id(access_token)
@@ -3481,7 +3491,11 @@ class AliyunDriveOpenTransferAdapter:
         io_guard: TransferIoGuard | None = None,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         drive_id = self.get_default_drive_id(access_token)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": resume_offset_bytes}
         root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=False)
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
@@ -3493,6 +3507,8 @@ class AliyunDriveOpenTransferAdapter:
             marker: str | None = None
             seen_markers: set[str] = set()
             while True:
+                if not guard.is_live():
+                    return
                 req_body: dict[str, Any] = {
                     "drive_id": drive_id,
                     "parent_file_id": folder_id,
@@ -5902,7 +5918,7 @@ class CloudSyncBackend:
             self._job_cond.wait(timeout=min(0.1, rem))
         return True
 
-    def _reconcile_restored_jobs_locked(self) -> None:
+    def _reconcile_restored_jobs_locked(self, *, only_task_id: str | None = None) -> None:
         active_id = self._state.get("activeAccountId")
         restored_epoch = int(self._state.get("sessionEpoch") or 1)
         if isinstance(active_id, str) and active_id in self._state.get("accounts", {}):
@@ -5920,6 +5936,8 @@ class CloudSyncBackend:
                         and not task.get("serverConfirmedCompleted")
                     ):
                         tid = str(task.get("id") or "")
+                        if only_task_id is not None and tid != only_task_id:
+                            continue
                         tseq = int(task.get("runSeq", 0))
                         if tid and (restored_epoch, active_id, tid, tseq) not in live_keys:
                             new_seq = tseq + 1
@@ -6153,14 +6171,20 @@ class CloudSyncBackend:
             nas_path = str(task["nasPath"])
             cloud_path = str(task["cloudPath"])
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
+            self._acquire_io_handle_locked(account_id, task_id)
 
         dirty_progress = False
+        dir_io_held = True
         try:
             try:
-                if direction == "upload":
-                    _, host_nas_dir = self.sandbox.require_existing_host_dir(nas_path)
-                else:
-                    _, host_nas_dir = self.sandbox.ensure_host_dir(nas_path)
+                try:
+                    if direction == "upload":
+                        _, host_nas_dir = self.sandbox.require_existing_host_dir(nas_path)
+                    else:
+                        _, host_nas_dir = self.sandbox.ensure_host_dir(nas_path)
+                finally:
+                    dir_io_held = False
+                    self._release_io_handle(account_id, task_id)
             except SecurityBoundaryError as exc:
                 with self._lock:
                     if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
@@ -6573,6 +6597,9 @@ class CloudSyncBackend:
                     _record_partial_locked(sess_path)
                     return sess_path
 
+            with self._lock:
+                if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                    return
             used_access_token = access_token
             try:
                 try:
@@ -6706,9 +6733,12 @@ class CloudSyncBackend:
                     except (OSError, SecurityBoundaryError):
                         cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
         finally:
+            if dir_io_held:
+                self._release_io_handle(account_id, task_id)
             with self._lock:
                 if self._active_job == job_key:
                     self._active_job = None
+                    self._job_cond.notify_all()
                 if dirty_progress and self._stop_event.is_set():
                     cur_acct = self._state["accounts"].get(account_id)
                     if (
@@ -6732,9 +6762,13 @@ class CloudSyncBackend:
         while not self._stop_event.is_set():
             job: tuple[int, str, str, int] | None = None
             with self._lock:
-                if self._job_queue:
-                    job = self._job_queue.pop(0)
-                else:
+                while self._job_queue:
+                    cand = self._job_queue.pop(0)
+                    if self._is_job_live_locked(*cand):
+                        job = cand
+                        self._active_job = cand
+                        break
+                if job is None:
                     self._wake_event.clear()
             if job is None:
                 self._wake_event.wait(timeout=0.5)
@@ -6743,6 +6777,11 @@ class CloudSyncBackend:
                 self._execute_transfer_job(*job)
             except Exception:
                 pass
+            finally:
+                with self._lock:
+                    if self._active_job == job:
+                        self._active_job = None
+                        self._job_cond.notify_all()
 
     def _scheduler_loop(self) -> None:
         while not self._stop_event.wait(timeout=self._scheduler_poll_sec):
@@ -6813,7 +6852,7 @@ class CloudSyncBackend:
                     task.clear()
                     task.update(prev_task)
                     self._job_queue = prev_queue
-                    self._reconcile_restored_jobs_locked()
+                    self._reconcile_restored_jobs_locked(only_task_id=task_id)
                     raise SecurityBoundaryError(
                         "TASK_IO_BUSY",
                         "该任务当前仍有正在写入磁盘的传输句柄未能停止，请稍后重试删除",
@@ -6844,9 +6883,13 @@ class CloudSyncBackend:
                 try:
                     self._persist_locked()
                 except Exception:
+                    cur_task.clear()
+                    cur_task.update(prev_task)
                     acct["tasks"] = prev_tasks
                     acct["checkpoints"] = prev_ckpts
                     acct["deferredPartialCleanup"] = prev_deferred
+                    self._job_queue = prev_queue
+                    self._reconcile_restored_jobs_locked(only_task_id=task_id)
                     raise
                 post_deferred = list(acct.get("deferredPartialCleanup") or [])
                 for p_obj in online_removals:

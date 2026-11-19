@@ -6513,6 +6513,8 @@ class CloudSyncBackendTest(unittest.TestCase):
             mode = ["block_with_io"]  # "block_with_io" | "complete"
 
             def scripted_sync(**kwargs: Any) -> dict[str, Any]:
+                if not kwargs["io_guard"].is_live():
+                    return {"aborted": True, "offsetBytes": 0}
                 sync_tokens.append(kwargs["access_token"])
                 if mode[0] == "block_with_io":
                     part_path = kwargs["partial_file_factory"]("clip.bin")
@@ -10719,6 +10721,230 @@ class CloudSyncBackendTest(unittest.TestCase):
                 finally:
                     t_sig.cancel()
                 self.assertEqual(rc, 0)
+
+
+    def test_gemini_r1_dir_io_fencing_pre_gateway_abort_and_delete_persist_rollback(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncA").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "SyncB").mkdir(parents=True)
+
+            # 1) Fencing while worker is inside sandbox.ensure_host_dir blocks quiescence & skips gateway call
+            gw1 = StubCloudGateway()
+            gateway_calls: list[str] = []
+
+            def record_sync(**kwargs: Any) -> dict[str, Any]:
+                gateway_calls.append(str(kwargs["access_token"]))
+                return {"aborted": False, "completedBytes": 0, "remoteConfirmed": True}
+
+            gw1.execute_resumable_sync = record_sync  # type: ignore[method-assign]
+            b1 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "st1",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw1,
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            entered_dir = threading.Event()
+            release_dir = threading.Event()
+            orig_ensure = b1.sandbox.ensure_host_dir
+
+            def gated_ensure(nas_path: str) -> tuple[str, Path]:
+                entered_dir.set()
+                release_dir.wait(timeout=3.0)
+                return orig_ensure(nas_path)
+
+            try:
+                b1.verify_and_save_app_id("115-open-884210")
+                gw1.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-dir-fence",
+                    "accountName": "目录围栏账号",
+                    "accessToken": "tok-old-1",
+                }
+                b1.poll_qr_session()
+                task1 = b1.create_task(
+                    name="目录准备围栏测试",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncA",
+                    cloud_path="/Cloud/A",
+                    schedule="manual",
+                )
+                b1.sandbox.ensure_host_dir = gated_ensure  # type: ignore[method-assign]
+                b1.mutate_task(task_id=task1["id"], action="run_now")
+                self.assertTrue(entered_dir.wait(timeout=3.0))
+
+                logout_done = threading.Event()
+                logout_res: list[dict[str, Any]] = []
+
+                def do_logout() -> None:
+                    logout_res.append(b1.logout_active_account(wipe_local_data=False))
+                    logout_done.set()
+
+                t_lo = threading.Thread(target=do_logout)
+                t_lo.start()
+                # Logout must wait for ensure_host_dir IO handle to release
+                self.assertFalse(logout_done.wait(timeout=0.12))
+                release_dir.set()
+                t_lo.join(timeout=3.0)
+                self.assertTrue(logout_done.is_set())
+                self.assertIsNone(logout_res[0]["activeAccount"])
+                time.sleep(0.05)
+                # Stale worker MUST abort before invoking gateway.execute_resumable_sync
+                self.assertEqual(gateway_calls, [])
+            finally:
+                release_dir.set()
+                b1.close()
+
+            # 2) Adapters abort immediately before making any HTTP call when guard.is_live() is False
+            from hub.services.cloudsync_service import (
+                AliyunDriveOpenTransferAdapter,
+                Open115TransferAdapter,
+                TransferIoGuard,
+            )
+
+            class DeadGuard(TransferIoGuard):
+                def is_live(self) -> bool:
+                    return False
+
+            def forbid_http(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("HTTP must not be called when io_guard.is_live() is False")
+
+            a115 = Open115TransferAdapter(
+                api_base="http://127.0.0.1:1",
+                timeout_sec=1.0,
+                part_bytes=65536,
+                map_http_error=RealHttpCloudProviderGateway._map_http_error,
+            )
+            aali = AliyunDriveOpenTransferAdapter(
+                api_base="http://127.0.0.1:1",
+                timeout_sec=1.0,
+                part_bytes=65536,
+                map_http_error=RealHttpCloudProviderGateway._map_http_error,
+            )
+            with mock.patch("hub.services.cloudsync_service._urlopen_transfer", side_effect=forbid_http):
+                r1 = a115.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=pool_mount / "u10001" / "data" / "SyncA",
+                    cloud_path="/Cloud/A",
+                    resume_offset_bytes=123,
+                    progress_callback=lambda *_: True,
+                    upload_state_factory=None,
+                    io_guard=DeadGuard(),
+                )
+                r2 = a115.execute_download(
+                    access_token="tok",
+                    host_nas_dir=pool_mount / "u10001" / "data" / "SyncA",
+                    cloud_path="/Cloud/A",
+                    resume_offset_bytes=123,
+                    partial_file_factory=lambda rel: root / rel,
+                    progress_callback=lambda *_: True,
+                    upload_state_factory=None,
+                    io_guard=DeadGuard(),
+                )
+                r3 = aali.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=pool_mount / "u10001" / "data" / "SyncA",
+                    cloud_path="/Cloud/A",
+                    resume_offset_bytes=456,
+                    progress_callback=lambda *_: True,
+                    upload_state_factory=None,
+                    io_guard=DeadGuard(),
+                )
+                r4 = aali.execute_download(
+                    access_token="tok",
+                    host_nas_dir=pool_mount / "u10001" / "data" / "SyncA",
+                    cloud_path="/Cloud/A",
+                    resume_offset_bytes=456,
+                    partial_file_factory=lambda rel: root / rel,
+                    progress_callback=lambda *_: True,
+                    upload_state_factory=None,
+                    io_guard=DeadGuard(),
+                )
+                self.assertTrue(all(r.get("aborted") is True for r in (r1, r2, r3, r4)))
+
+            # 3) mutate_task(delete) persist failure restores task status/runSeq/queue without disturbing unrelated active task
+            gw2 = StubCloudGateway()
+            task_a_live = threading.Event()
+            release_a = threading.Event()
+            task_a_stayed_live = [False]
+
+            def sync_hold_a(**kwargs: Any) -> dict[str, Any]:
+                if kwargs["cloud_path"] == "/Cloud/A":
+                    task_a_live.set()
+                    release_a.wait(timeout=3.0)
+                    task_a_stayed_live[0] = kwargs["io_guard"].is_live()
+                return {"aborted": False, "completedBytes": 0, "remoteConfirmed": True}
+
+            gw2.execute_resumable_sync = sync_hold_a  # type: ignore[method-assign]
+            b2 = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "st2",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw2,
+                start_workers=True,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                b2.verify_and_save_app_id("115-open-884210")
+                gw2.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-del-rb",
+                    "accountName": "删除回滚账号",
+                    "accessToken": "tok-del-1",
+                }
+                b2.poll_qr_session()
+                ta = b2.create_task(
+                    name="在途任务A",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncA",
+                    cloud_path="/Cloud/A",
+                    schedule="manual",
+                )
+                tb = b2.create_task(
+                    name="排队任务B",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncB",
+                    cloud_path="/Cloud/B",
+                    schedule="manual",
+                )
+                b2.mutate_task(task_id=ta["id"], action="run_now")
+                self.assertTrue(task_a_live.wait(timeout=3.0))
+                b2.mutate_task(task_id=tb["id"], action="run_now")
+                with b2._lock:
+                    ta_seq_before = next(
+                        int(t["runSeq"]) for t in b2._state["accounts"]["115-del-rb"]["tasks"] if t["id"] == ta["id"]
+                    )
+                    tb_seq_before = next(
+                        int(t["runSeq"]) for t in b2._state["accounts"]["115-del-rb"]["tasks"] if t["id"] == tb["id"]
+                    )
+                with mock.patch.object(b2, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        b2.mutate_task(task_id=tb["id"], action="delete")
+
+                # Task B must be restored to transferring + original runSeq + present in _job_queue; Task A untouched!
+                with b2._lock:
+                    ta_after = next(t for t in b2._state["accounts"]["115-del-rb"]["tasks"] if t["id"] == ta["id"])
+                    tb_after = next(t for t in b2._state["accounts"]["115-del-rb"]["tasks"] if t["id"] == tb["id"])
+                    self.assertEqual(int(ta_after["runSeq"]), ta_seq_before)
+                    self.assertEqual(tb_after["status"], "transferring")
+                    self.assertEqual(int(tb_after["runSeq"]), tb_seq_before)
+                    self.assertTrue(any(j[2] == tb["id"] for j in b2._job_queue))
+                    self.assertFalse(any(j[2] == ta["id"] for j in b2._job_queue))
+                release_a.set()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not task_a_stayed_live[0]:
+                    time.sleep(0.02)
+                self.assertTrue(task_a_stayed_live[0], "unrelated active task A must stay live after task B delete rollback")
+            finally:
+                release_a.set()
+                b2.close()
 
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:

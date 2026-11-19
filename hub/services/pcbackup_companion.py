@@ -425,9 +425,7 @@ class PcBackupCompanionServer(ThreadingHTTPServer):
         if not isinstance(ip_obj, ipaddress.IPv4Address) or str(ip_obj) != "127.0.0.1":
             raise ValueError(f"Companion server strictly requires 127.0.0.1 loopback bind, got {host!r}")
 
-        cleaned_token = (companion_token or "").strip()
-        if len(cleaned_token) < 8:
-            raise ValueError("companion_token must be at least 8 characters long")
+        cleaned_token = _validate_companion_token(companion_token, label="companion_token")
 
         norm_origins: set[str] = set()
         for raw_origin in allowed_origins:
