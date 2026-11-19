@@ -354,23 +354,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return account_in_admin_users(self.hub_server.user_id, self.hub_server.admin_users)
 
     def _has_valid_proxy_token(self) -> bool:
-        if not getattr(self.hub_server, "trusted_proxy", True):
+        if not self.hub_server.trusted_proxy:
             return False
-        proxy_token = getattr(self.hub_server, "proxy_token", None)
-        if not proxy_token:
+        if not self.hub_server.proxy_token:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
-            str(proxy_token).encode("utf-8"),
+            str(self.hub_server.proxy_token).encode("utf-8"),
         )
 
     def _has_valid_cgi_proxy_token(self) -> bool:
-        if not getattr(self.hub_server, "trusted_proxy", True):
+        if not self.hub_server.trusted_proxy:
             return False
-        expected = getattr(self.hub_server, "cgi_proxy_token", None) or getattr(
-            self.hub_server, "proxy_token", None
-        )
+        expected = self.hub_server.cgi_proxy_token or self.hub_server.proxy_token
         if not expected:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
@@ -380,11 +377,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _is_trusted_proxy(self) -> bool:
-        if not getattr(self.hub_server, "trusted_proxy", True):
+        if not self.hub_server.trusted_proxy:
             return False
         if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
             return self._has_valid_cgi_proxy_token()
-        if getattr(self.hub_server, "proxy_token", None):
+        if self.hub_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
 
@@ -463,7 +460,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.hub_server.dev:
             return True
-        if not getattr(self.hub_server, "trusted_proxy", True):
+        if not self.hub_server.trusted_proxy:
             return False
         role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:

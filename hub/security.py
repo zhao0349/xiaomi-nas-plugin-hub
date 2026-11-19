@@ -2604,7 +2604,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _has_valid_cgi_proxy_token(self) -> bool:
         if not self.zt_server.trusted_proxy:
             return False
-        expected = getattr(self.zt_server, "cgi_proxy_token", None) or self.zt_server.proxy_token
+        expected = self.zt_server.cgi_proxy_token or self.zt_server.proxy_token
         if not expected:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()

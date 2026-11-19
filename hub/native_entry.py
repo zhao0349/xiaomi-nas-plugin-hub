@@ -384,6 +384,7 @@ def page_request(
         manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
         if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
+        # Transitional compatibility for pre-PR#30 devicemanager state files; removable in 1.0.0-hub.6+.
         bridge_active = manifest.get('firstPartySocketBridge') is True or (
             app_id == 'devicemanager' and manifest.get('firstPartySocketBridge') is not False
         )

@@ -2083,23 +2083,20 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return _account_in_admin_users(self.dm_server.user_id, self.dm_server.admin_users)
 
     def _has_valid_proxy_token(self) -> bool:
-        if not getattr(self.dm_server, "trusted_proxy", True):
+        if not self.dm_server.trusted_proxy:
             return False
-        proxy_token = getattr(self.dm_server, "proxy_token", None)
-        if not proxy_token:
+        if not self.dm_server.proxy_token:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
-            str(proxy_token).encode("utf-8"),
+            str(self.dm_server.proxy_token).encode("utf-8"),
         )
 
     def _has_valid_cgi_proxy_token(self) -> bool:
-        if not getattr(self.dm_server, "trusted_proxy", True):
+        if not self.dm_server.trusted_proxy:
             return False
-        expected = getattr(self.dm_server, "cgi_proxy_token", None) or getattr(
-            self.dm_server, "proxy_token", None
-        )
+        expected = self.dm_server.cgi_proxy_token or self.dm_server.proxy_token
         if not expected:
             return False
         provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
@@ -2109,11 +2106,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _is_trusted_proxy(self) -> bool:
-        if not getattr(self.dm_server, "trusted_proxy", True):
+        if not self.dm_server.trusted_proxy:
             return False
         if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
             return self._has_valid_cgi_proxy_token()
-        if getattr(self.dm_server, "proxy_token", None):
+        if self.dm_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
 
@@ -2172,7 +2169,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.dm_server.dev:
             return True
-        if not getattr(self.dm_server, "trusted_proxy", True):
+        if not self.dm_server.trusted_proxy:
             return False
         role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
         if role_hdr and role_hdr not in {"admin", "owner", "root"}:

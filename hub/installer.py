@@ -282,6 +282,8 @@ def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
     """Return True when an installed manifest uses first-party per-plugin socket isolation."""
     if manifest.get("firstPartySocketBridge") is True:
         return True
+    # Transitional compatibility for pre-PR#30 devicemanager state files lacking the explicit flag;
+    # removable in 1.0.0-hub.6+ once all active installations have upgraded through 1.0.0-hub.5.
     return (
         manifest.get("id") == "devicemanager"
         and manifest.get("firstPartySocketBridge") is not False
