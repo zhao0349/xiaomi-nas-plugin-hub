@@ -839,8 +839,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
             if req_path.startswith("/catalog/icons/"):
                 target = self._resolve_static(
-                    self.hub_server.installer.catalog_dir,
-                    req_path.removeprefix("/catalog/"),
+                    self.hub_server.installer.catalog_dir / "icons",
+                    req_path.removeprefix("/catalog/icons/"),
                 )
             else:
                 target = self._resolve_static(WEB_DIR, req_path)

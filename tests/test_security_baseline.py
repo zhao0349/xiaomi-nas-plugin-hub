@@ -4371,5 +4371,59 @@ class SecurityBaselineTest(unittest.TestCase):
                 zt_srv.server_close()
 
 
+    def test_gemini_r2_catalog_icons_traversal_blocked(self) -> None:
+        import urllib.error
+        import urllib.request
+        from hub import server as hub_server_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cat_dir = root / "catalog"
+            icons_dir = cat_dir / "icons"
+            icons_dir.mkdir(parents=True)
+            (cat_dir / "catalog.json").write_text('{"secret":"catalog"}\n', encoding="utf-8")
+            (cat_dir / "repository-public.pem").write_text("PUBLIC-KEY\n", encoding="utf-8")
+            (icons_dir / "demo.svg").write_text("<svg/>", encoding="utf-8")
+            pub_key = cat_dir / "repository-public.pem"
+
+            installer = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=root / "nas-root",
+                execute_system=False,
+            )
+            srv = hub_server_mod.HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer,
+                admin_secret="test-secret-0123456789",
+                dev=False,
+                trusted_proxy=False,
+                state_dir=root / "hub-state",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Valid icon under /catalog/icons/ succeeds
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/catalog/icons/demo.svg", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), b"<svg/>")
+
+                # Encoded path traversal escaping catalog/icons/ into catalog_dir MUST return 404
+                for bad_path in (
+                    "/catalog/icons/..%2Fcatalog.json",
+                    "/catalog/icons/..%2Frepository-public.pem",
+                    "/catalog/icons/%2e%2e%2fcatalog.json",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}{bad_path}", timeout=5)
+                    self.assertEqual(ctx.exception.code, 404, msg=bad_path)
+                    ctx.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 if __name__ == "__main__":
     unittest.main()

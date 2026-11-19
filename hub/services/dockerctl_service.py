@@ -705,6 +705,16 @@ def _parse_strict_yaml_bool(val: Any, *, field_name: str) -> bool:
     )
 
 
+def _unescape_compose_dollars(value: str) -> str:
+    """Unescape Docker Compose literal `$$` sequences to match runtime Compose resolution."""
+    return value.replace("$$", "$")
+
+
+def _escape_compose_dollars(value: str) -> str:
+    """Escape literal `$` as `$$` when emitting host paths into Docker Compose YAML/JSON."""
+    return value.replace("$", "$$")
+
+
 def _audit_service_tmpfs_entry(raw_entry: Any, *, svc_name: str) -> str:
     if not isinstance(raw_entry, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw_entry):
         raise SecurityBoundaryError(
@@ -752,7 +762,8 @@ def _audit_service_tmpfs_entry(raw_entry: Any, *, svc_name: str) -> str:
                 )
     else:
         target_part = trimmed
-    if not target_part.startswith("/") or "/../" in f"{target_part}/" or target_part.endswith("/.."):
+    unescaped_target = _unescape_compose_dollars(target_part)
+    if not unescaped_target.startswith("/") or "/../" in f"{unescaped_target}/" or unescaped_target.endswith("/.."):
         raise SecurityBoundaryError(
             "INVALID_VOLUME_SPEC",
             f"服务 {svc_name} 的 tmpfs 容器目标路径必须为绝对路径",
@@ -808,14 +819,18 @@ def _audit_and_rewrite_service_volume(
             return f"{src_spec}:{dst_spec}" + (f":{mode_spec}" if mode_spec else "")
 
         try:
-            norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(src_spec)
+            norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(
+                _unescape_compose_dollars(src_spec)
+            )
         except SecurityBoundaryError as exc:
             raise SecurityBoundaryError(
                 "SYSTEM_MOUNT_DENIED",
                 f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
             ) from exc
         pending_host_dirs.append(norm_logical)
-        return f"{host_resolved.as_posix()}:{dst_spec}" + (f":{mode_spec}" if mode_spec else "")
+        return f"{_escape_compose_dollars(host_resolved.as_posix())}:{dst_spec}" + (
+            f":{mode_spec}" if mode_spec else ""
+        )
 
     if isinstance(vol_entry, dict):
         allowed_vol_keys = {"type", "source", "target", "read_only"}
@@ -874,7 +889,9 @@ def _audit_and_rewrite_service_volume(
         if v_type not in ("bind", "volume"):
             raise SecurityBoundaryError("SYSTEM_MOUNT_DENIED", f"禁止使用挂载类型 {v_type}")
         try:
-            norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(src_raw)
+            norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(
+                _unescape_compose_dollars(src_raw)
+            )
         except SecurityBoundaryError as exc:
             raise SecurityBoundaryError(
                 "SYSTEM_MOUNT_DENIED",
@@ -883,7 +900,7 @@ def _audit_and_rewrite_service_volume(
         pending_host_dirs.append(norm_logical)
         out_bind: dict[str, Any] = {
             "type": "bind",
-            "source": host_resolved.as_posix(),
+            "source": _escape_compose_dollars(host_resolved.as_posix()),
             "target": target,
         }
         if "read_only" in vol_entry:
@@ -1043,14 +1060,16 @@ def audit_and_rewrite_compose_yaml(
                                 "禁止声明未限定合法数据池 device 路径的 driver_opts",
                             )
                         try:
-                            norm_dev, host_dev = sandbox.normalize_logical_and_host_path(raw_dev)
+                            norm_dev, host_dev = sandbox.normalize_logical_and_host_path(
+                                _unescape_compose_dollars(raw_dev)
+                            )
                         except SecurityBoundaryError as exc:
                             raise SecurityBoundaryError(
                                 "SYSTEM_MOUNT_DENIED",
                                 "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
                             ) from exc
                         pending_host_dirs.append(norm_dev)
-                        clean_drv_opts: dict[str, str] = {"device": host_dev.as_posix()}
+                        clean_drv_opts: dict[str, str] = {"device": _escape_compose_dollars(host_dev.as_posix())}
                         if opt_type is not None:
                             clean_drv_opts["type"] = "none"
                         if norm_o_tokens is not None:

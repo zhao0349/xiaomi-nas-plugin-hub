@@ -159,10 +159,21 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             if ip_obj.teredo is not None:
                 out.append(ip_obj.teredo[0])
                 out.append(ip_obj.teredo[1])
-            if (int(ip_obj) >> 32) == 0x0064FF9B_00000000_00000000 or (
-                int(ip_obj) >> 80
-            ) == 0x0064FF9B_0001:
-                out.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+            ip_int = int(ip_obj)
+            if (ip_int >> 32) == 0xFFFF_0000:
+                out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+            if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
+                out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+            elif (ip_int >> 80) == 0x0064FF9B_0001:
+                out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+                packed = ip_obj.packed
+                if packed[6:12] != b"\x00" * 6 and packed[8] == 0:
+                    if packed[9:11] != b"\x00\x00" or packed[11:16] == b"\x00" * 5:
+                        out.append(ipaddress.IPv4Address(packed[6:8] + packed[9:11]))
+                    if packed[9:12] != b"\x00\x00\x00" or packed[12:16] == b"\x00" * 4:
+                        out.append(ipaddress.IPv4Address(packed[7:8] + packed[9:12]))
+                    if packed[9:12] != b"\x00\x00\x00" or packed[13:16] == b"\x00" * 3:
+                        out.append(ipaddress.IPv4Address(packed[9:13]))
         return out
 
     def _is_forbidden_dav_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

@@ -4701,5 +4701,106 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                 self.assertEqual(events, ["backend.close"])
 
 
+    def test_gemini_r2_ssrf_ipv4_translated_nat64_and_compose_dollar_escape(self) -> None:
+        from hub.security import DataPoolSandbox
+        from hub.services.cloudsync_service import _validate_provider_transfer_url, CloudProviderError
+        from hub.services.dockerctl_service import audit_and_rewrite_compose_yaml
+        from hub.services.download_service import validate_download_source_uri
+        from hub.services.webdav_service import validate_remote_webdav_url
+
+        # 1. WebDAV SSRF: block RFC 2765 IPv4-translated (::ffff:0:0:0/96) and RFC 6052/8215 NAT64 /48,/56,/64
+        for bad_url in (
+            "https://[::ffff:0:127.0.0.1]/dav",
+            "https://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:0.1.2.3]/dav",
+            "https://[64:ff9b:1:7f00:0:100:808:808]/dav",
+            "https://[64:ff9b:1:a9fe:a9:fe00:808:808]/dav",
+            "https://[64:ff9b:1:7f00:0::]/dav",
+            "https://[64:ff9b:1:7f:0:1:808:808]/dav",
+            "https://[64:ff9b:1:a9:fe:a9fe:808:808]/dav",
+            "https://[64:ff9b:1:0:7f:0:108:808]/dav",
+            "https://[64:ff9b:1:0:a9:fea9:fe08:808]/dav",
+            "https://[64:ff9b:1::102:300:0]/dav",
+        ):
+            with self.assertRaises(SecurityBoundaryError, msg=bad_url):
+                validate_remote_webdav_url(bad_url, resolve_dns=False)
+            with self.assertRaises(SecurityBoundaryError, msg=f"dl:{bad_url}"):
+                validate_download_source_uri(bad_url, resolve_dns=False)
+            with self.assertRaises(CloudProviderError, msg=f"cs:{bad_url}"):
+                _validate_provider_transfer_url(bad_url, resolve_dns=False)
+
+        # Legitimate LAN /96 NAT64 addresses remain permitted for WebDAV
+        for ok_url in (
+            "http://[64:ff9b:1::192.168.1.50]/dav",
+            "http://[64:ff9b:1:cafe::192.168.1.50]/dav",
+        ):
+            self.assertEqual(validate_remote_webdav_url(ok_url, resolve_dns=False), ok_url)
+
+        # 2. Docker Compose $$ differential-parsing bypass on bind mounts & volume driver_opts.device
+        with tempfile.TemporaryDirectory() as td:
+            pool = Path(td) / "pool0"
+            data_root = pool / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            (data_root / "escape$link").symlink_to("/etc")
+            sb = DataPoolSandbox(pool_mount=pool, owner_id="u10001", require_ready=True)
+
+            short_escape = """
+services:
+  app:
+    image: nginx:alpine
+    volumes:
+      - "/nas/pool0/u10001/data/escape$$link:/host_etc:rw"
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx1:
+                audit_and_rewrite_compose_yaml(short_escape, sb, stack_name="s1", create_host_dirs=True)
+            self.assertEqual(ctx1.exception.code, "SYSTEM_MOUNT_DENIED")
+            self.assertFalse((data_root / "escape$$link").exists())
+
+            long_escape = """
+services:
+  app:
+    image: nginx:alpine
+    volumes:
+      - type: bind
+        source: "/nas/pool0/u10001/data/escape$$link"
+        target: /host_etc
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx2:
+                audit_and_rewrite_compose_yaml(long_escape, sb, stack_name="s2", create_host_dirs=True)
+            self.assertEqual(ctx2.exception.code, "SYSTEM_MOUNT_DENIED")
+
+            drv_escape = """
+services:
+  app:
+    image: nginx:alpine
+    volumes:
+      - myvol:/host_etc
+volumes:
+  myvol:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "/nas/pool0/u10001/data/escape$$link"
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx3:
+                audit_and_rewrite_compose_yaml(drv_escape, sb, stack_name="s3", create_host_dirs=True)
+            self.assertEqual(ctx3.exception.code, "SYSTEM_MOUNT_DENIED")
+
+            # Legitimate literal-$ directory is validated/created as single-$ and emitted as $$ for Compose
+            legit_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    volumes:
+      - "/nas/pool0/u10001/data/budget$$2026:/data:ro"
+"""
+            out_json = json.loads(
+                audit_and_rewrite_compose_yaml(legit_yaml, sb, stack_name="s4", create_host_dirs=True)
+            )
+            self.assertTrue((data_root / "budget$2026").is_dir())
+            self.assertFalse((data_root / "budget$$2026").exists())
+            self.assertTrue(out_json["services"]["app"]["volumes"][0].endswith("/budget$$2026:/data:ro"))
+
 if __name__ == "__main__":
     unittest.main()
