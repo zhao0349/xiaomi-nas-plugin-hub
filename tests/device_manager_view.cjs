@@ -1047,6 +1047,25 @@ async function verifyContainedOpening() {
   assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
   assert.equal(inlineThemeContainer.hidden, true);
 
+  // Synchronous onReturn() during uiAdapter.mount() must leave market visible, container hidden, and invoke returned cleanup
+  let syncReturnUnmountCount = 0;
+  inlineThemeHubCtx.XiaomiNasPluginUI.themedinline = {
+    mount(_root, ctx) {
+      ctx.onReturn();
+      return () => { syncReturnUnmountCount += 1; };
+    },
+  };
+  await inlineThemeHubCtx.openManagedPlugin({
+    id: 'themedinline',
+    name: 'ThemedInline',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/themedinline/index.html#/',
+  });
+  assert.equal(syncReturnUnmountCount, 1);
+  assert.equal(market.hidden, false);
+  assert.equal(inlineThemeContainer.hidden, true);
+  assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 

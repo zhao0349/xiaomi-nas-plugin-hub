@@ -376,6 +376,14 @@ async function openManagedPlugin(pkg) {
       teardown();
       throw mountErr;
     }
+    if (stopped) {
+      try {
+        unmountAdapter?.();
+      } finally {
+        unmountAdapter = null;
+      }
+      return;
+    }
     market.hidden = true;
     container.hidden = false;
     closeManagedView = teardown;
