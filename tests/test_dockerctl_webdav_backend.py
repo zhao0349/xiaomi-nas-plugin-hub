@@ -4708,7 +4708,7 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
         from hub.services.download_service import validate_download_source_uri
         from hub.services.webdav_service import validate_remote_webdav_url
 
-        # 1. WebDAV SSRF: block RFC 2765 IPv4-translated (::ffff:0:0:0/96) and RFC 6052/8215 NAT64 /48,/56,/64
+        # 1. WebDAV SSRF: block RFC 2765 IPv4-translated (::ffff:0:0:0/96) and ambiguous RFC 8215 NAT64 (64:ff9b:1::/48)
         for bad_url in (
             "https://[::ffff:0:127.0.0.1]/dav",
             "https://[::ffff:0:169.254.169.254]/latest/meta-data/",
@@ -4721,6 +4721,12 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             "https://[64:ff9b:1:0:7f:0:108:808]/dav",
             "https://[64:ff9b:1:0:a9:fea9:fe08:808]/dav",
             "https://[64:ff9b:1::102:300:0]/dav",
+            "https://[64:ff9b:1:7f01:0:0:808:808]/dav",
+            "https://[64:ff9b:1:a9fe:0:0:808:808]/dav",
+            "https://[64:ff9b:1:007f:0:0:808:808]/dav",
+            "https://[64:ff9b:1::108:808]/dav",
+            "http://[64:ff9b:1::192.168.1.50]/dav",
+            "http://[64:ff9b:1:cafe::192.168.1.50]/dav",
         ):
             with self.assertRaises(SecurityBoundaryError, msg=bad_url):
                 validate_remote_webdav_url(bad_url, resolve_dns=False)
@@ -4729,10 +4735,10 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
             with self.assertRaises(CloudProviderError, msg=f"cs:{bad_url}"):
                 _validate_provider_transfer_url(bad_url, resolve_dns=False)
 
-        # Legitimate LAN /96 NAT64 addresses remain permitted for WebDAV
+        # Legitimate LAN IPv4 / IPv6 ULA addresses remain permitted for WebDAV
         for ok_url in (
-            "http://[64:ff9b:1::192.168.1.50]/dav",
-            "http://[64:ff9b:1:cafe::192.168.1.50]/dav",
+            "http://192.168.31.200:5005/dav",
+            "http://[fd12:3456:789a::50]/dav",
         ):
             self.assertEqual(validate_remote_webdav_url(ok_url, resolve_dns=False), ok_url)
 

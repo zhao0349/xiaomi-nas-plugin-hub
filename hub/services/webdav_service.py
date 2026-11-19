@@ -62,6 +62,7 @@ SCHEDULE_INTERVAL_SEC: dict[str, int] = {
 SAFE_SUBFOLDER_RE = re.compile(r"^[^/\x00-\x1f\x7f\\]{1,120}$")
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
+_IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 MAX_WEBDAV_STATE_JSON_BYTES = 16 * 1024 * 1024
 MAX_WEBDAV_SECRETS_JSON_BYTES = 16 * 1024 * 1024
 
@@ -164,16 +165,6 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
                 out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
             if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
                 out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-            elif (ip_int >> 80) == 0x0064FF9B_0001:
-                out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-                packed = ip_obj.packed
-                if packed[6:12] != b"\x00" * 6 and packed[8] == 0:
-                    if packed[9:11] != b"\x00\x00" or packed[11:16] == b"\x00" * 5:
-                        out.append(ipaddress.IPv4Address(packed[6:8] + packed[9:11]))
-                    if packed[9:12] != b"\x00\x00\x00" or packed[12:16] == b"\x00" * 4:
-                        out.append(ipaddress.IPv4Address(packed[7:8] + packed[9:12]))
-                    if packed[9:12] != b"\x00\x00\x00" or packed[13:16] == b"\x00" * 3:
-                        out.append(ipaddress.IPv4Address(packed[9:13]))
         return out
 
     def _is_forbidden_dav_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -183,7 +174,10 @@ def validate_remote_webdav_url(raw_url: str, *, resolve_dns: bool = False) -> st
             or ip_obj.is_link_local
             or ip_obj.is_multicast
             or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
-            or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _IPV6_COMPAT_NETWORK)
+            or (
+                isinstance(ip_obj, ipaddress.IPv6Address)
+                and (ip_obj in _IPV6_COMPAT_NETWORK or ip_obj in _IPV6_LOCAL_NAT64_NETWORK)
+            )
         )
 
     def _check_ip(ip_str: str) -> None:
