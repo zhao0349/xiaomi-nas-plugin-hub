@@ -10946,6 +10946,72 @@ class CloudSyncBackendTest(unittest.TestCase):
                 release_a.set()
                 b2.close()
 
+    def test_delete_rollback_restores_only_deleted_task_without_requeueing_popped_sibling(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "SyncB").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / "SyncC").mkdir(parents=True)
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+                scheduler_poll_sec=60.0,
+            )
+            try:
+                backend.verify_and_save_app_id("115-open-884210")
+                gw.next_poll_result = {
+                    "status": "authorized",
+                    "accountId": "115-del-min",
+                    "accountName": "最小队列回滚账号",
+                    "accessToken": "tok-min-1",
+                }
+                backend.poll_qr_session()
+                tb = backend.create_task(
+                    name="待删任务B",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncB",
+                    cloud_path="/Cloud/B",
+                    schedule="manual",
+                )
+                tc = backend.create_task(
+                    name="兄弟任务C",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/SyncC",
+                    cloud_path="/Cloud/C",
+                    schedule="manual",
+                )
+                backend.mutate_task(task_id=tb["id"], action="run_now")
+                backend.mutate_task(task_id=tc["id"], action="run_now")
+
+                def _simulate_worker_pop_c_during_wait(account_id: str, target_task_id: str, timeout_sec: float = 4.0) -> bool:
+                    # Worker holds _lock while waiting is released, pops C, and starts executing it
+                    backend._job_queue = [j for j in backend._job_queue if j[2] != tc["id"]]
+                    return True
+
+                with (
+                    mock.patch.object(
+                        backend,
+                        "_wait_for_task_io_quiescence_locked",
+                        side_effect=_simulate_worker_pop_c_during_wait,
+                    ),
+                    mock.patch.object(backend, "_persist_locked", side_effect=OSError("disk full")),
+                ):
+                    with self.assertRaises(OSError):
+                        backend.mutate_task(task_id=tb["id"], action="delete")
+
+                with backend._lock:
+                    self.assertTrue(any(j[2] == tb["id"] for j in backend._job_queue))
+                    self.assertFalse(any(j[2] == tc["id"] for j in backend._job_queue))
+            finally:
+                backend.close()
+
 
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:

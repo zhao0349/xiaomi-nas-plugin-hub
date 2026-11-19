@@ -6847,7 +6847,9 @@ class CloudSyncBackend:
                 )
             if action == "delete":
                 prev_task = copy.deepcopy(task)
-                prev_queue = list(self._job_queue)
+                removed_task_jobs = [
+                    j for j in self._job_queue if j[1] == active_id and j[2] == task_id
+                ]
                 task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 task["status"] = "paused"
                 self._job_queue = [
@@ -6856,7 +6858,9 @@ class CloudSyncBackend:
                 if not self._wait_for_task_io_quiescence_locked(active_id, task_id):
                     task.clear()
                     task.update(prev_task)
-                    self._job_queue = prev_queue
+                    for j in removed_task_jobs:
+                        if j not in self._job_queue:
+                            self._job_queue.append(j)
                     self._reconcile_restored_jobs_locked(only_task_id=task_id)
                     raise SecurityBoundaryError(
                         "TASK_IO_BUSY",
@@ -6893,7 +6897,9 @@ class CloudSyncBackend:
                     acct["tasks"] = prev_tasks
                     acct["checkpoints"] = prev_ckpts
                     acct["deferredPartialCleanup"] = prev_deferred
-                    self._job_queue = prev_queue
+                    for j in removed_task_jobs:
+                        if j not in self._job_queue:
+                            self._job_queue.append(j)
                     self._reconcile_restored_jobs_locked(only_task_id=task_id)
                     raise
                 post_deferred = list(acct.get("deferredPartialCleanup") or [])
