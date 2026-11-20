@@ -3222,5 +3222,51 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual((pool / "u10001" / "data" / "CommitGuard" / "b.txt").read_bytes(), data_b)
 
 
+    def test_pcbackup_html_csp_allows_fixed_companion_origin_while_api_keeps_default_csp(self) -> None:
+        import urllib.request
+        from hub.security import DEFAULT_CSP
+        from hub.services.pcbackup_service import PCBACKUP_COMPANION_LOOPBACK_ORIGIN, PCBACKUP_HTML_CSP
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "nas" / "pool0" / "u10001" / "data"
+            pool.mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text("<!doctype html><html><body>pcbackup</body></html>", encoding="utf-8")
+            backend = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=root / "nas" / "pool0",
+                owner_id="u10001",
+            )
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=True,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp_html:
+                    self.assertEqual(resp_html.status, 200)
+                    html_csp = resp_html.headers.get("Content-Security-Policy", "")
+                    self.assertEqual(html_csp, PCBACKUP_HTML_CSP)
+                    self.assertIn(f"connect-src 'self' {PCBACKUP_COMPANION_LOOPBACK_ORIGIN}", html_csp)
+                    self.assertIn("script-src 'self'", html_csp)
+                    self.assertNotIn("*", html_csp)
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as resp_api:
+                    self.assertEqual(resp_api.status, 200)
+                    api_csp = resp_api.headers.get("Content-Security-Policy", "")
+                    self.assertEqual(api_csp, DEFAULT_CSP)
+                    self.assertNotIn(PCBACKUP_COMPANION_LOOPBACK_ORIGIN, api_csp)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

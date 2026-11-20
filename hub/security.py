@@ -2480,6 +2480,9 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return "", parsed, None
         return m.group("prefix"), m.group("subpath") or "/", m.group("user")
 
+    def _content_security_policy(self, content_type: str) -> str:
+        return DEFAULT_CSP
+
     def _send_bytes(
         self,
         status: int,
@@ -2493,7 +2496,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Content-Security-Policy", DEFAULT_CSP)
+        self.send_header("Content-Security-Policy", self._content_security_policy(content_type))
         for k, v in (extra_headers or {}).items():
             if k.lower() == "access-control-allow-origin" and v.strip() == "*":
                 raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")

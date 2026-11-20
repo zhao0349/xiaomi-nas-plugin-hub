@@ -30,7 +30,9 @@ from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from .pcbackup_companion import COMPANION_DEFAULT_HOST, COMPANION_DEFAULT_PORT
 from ..security import (
+    DEFAULT_CSP,
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
@@ -2481,8 +2483,21 @@ class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
         )
 
 
+PCBACKUP_COMPANION_LOOPBACK_ORIGIN = f"http://{COMPANION_DEFAULT_HOST}:{COMPANION_DEFAULT_PORT}"
+PCBACKUP_HTML_CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+    f"script-src 'self'; connect-src 'self' {PCBACKUP_COMPANION_LOOPBACK_ORIGIN}; "
+    "base-uri 'none'; form-action 'self'"
+)
+
+
 class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
     max_json_body_bytes = 12 * 1024 * 1024
+
+    def _content_security_policy(self, content_type: str) -> str:
+        if content_type.split(";", 1)[0].strip().lower() == "text/html":
+            return PCBACKUP_HTML_CSP
+        return DEFAULT_CSP
 
     @property
     def pb_server(self) -> PcBackupHTTPServer:
