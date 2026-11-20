@@ -11013,6 +11013,142 @@ class CloudSyncBackendTest(unittest.TestCase):
                 backend.close()
 
 
+    def test_115_list_children_rejects_premature_empty_page_and_preserves_download_ledger(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from hub.services.cloudsync_service import Open115TransferAdapter, RealHttpCloudProviderGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest_dir = root / "nas_dest"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            ledger_dir = root / "ledgers"
+            ledger_dir.mkdir(parents=True, exist_ok=True)
+            mode = ["empty_with_nonzero_count"]
+
+            class Fake115Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def _json(self, payload: dict[str, object]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    if length > 0:
+                        self.rfile.read(length)
+                    if self.path.startswith("/open/folder/get_info"):
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {"file_id": "dir-backup", "file_name": "BackupRoot"},
+                            }
+                        )
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    cid = qs.get("cid", ["0"])[0]
+                    offset = int(qs.get("offset", ["0"])[0])
+                    if parsed.path != "/open/ufile/files":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    if cid == "0":
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "count": 1,
+                                "data": [{"fn": "BackupRoot", "fc": "0", "fid": "dir-backup"}],
+                            }
+                        )
+                        return
+                    if mode[0] == "empty_with_nonzero_count":
+                        self._json({"state": True, "code": 0, "count": 2, "data": []})
+                    elif mode[0] == "truncated_second_page":
+                        if offset == 0:
+                            self._json(
+                                {
+                                    "state": True,
+                                    "code": 0,
+                                    "count": 3,
+                                    "data": [
+                                        {"fn": "a.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 10},
+                                        {"fn": "b.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 10},
+                                    ],
+                                }
+                            )
+                        else:
+                            self._json({"state": True, "code": 0, "count": 3, "data": []})
+                    elif mode[0] == "truly_empty":
+                        self._json({"state": True, "code": 0, "count": 0, "data": []})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake115Handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                adapter = Open115TransferAdapter(
+                    api_base=f"http://127.0.0.1:{port}",
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                # Pre-populate a transfer ledger checkpoint to ensure premature empty page never clears it
+                ledger_path = ledger_dir / "transfer_ledger.json"
+                ledger_path.write_text(
+                    json.dumps({"version": 1, "completedFiles": {"keep.txt": {"size": 4}}}),
+                    encoding="utf-8",
+                )
+                callbacks: list[tuple[int, int, bool]] = []
+
+                with self.assertRaises(CloudProviderError) as ctx1:
+                    adapter.execute_download(
+                        access_token="tok-115",
+                        host_nas_dir=dest_dir,
+                        cloud_path="/BackupRoot",
+                        resume_offset_bytes=0,
+                        progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
+                        upload_state_factory=lambda k: ledger_dir / f"{k}.json",
+                        partial_file_factory=lambda k: root / f"{k}.part",
+                    )
+                self.assertEqual(ctx1.exception.reason, "provider_error")
+                self.assertEqual(callbacks, [])
+                self.assertTrue(ledger_path.is_file(), "Ledger must be preserved when listing fails")
+
+                # Multi-page truncation must also fail closed
+                mode[0] = "truncated_second_page"
+                with self.assertRaises(CloudProviderError) as ctx2:
+                    adapter._list_children("tok-115", "dir-backup")
+                self.assertEqual(ctx2.exception.reason, "provider_error")
+
+                # Confirmed empty directory (count=0, data=[]) still completes cleanly
+                mode[0] = "truly_empty"
+                res = adapter.execute_download(
+                    access_token="tok-115",
+                    host_nas_dir=dest_dir,
+                    cloud_path="/BackupRoot",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
+                    upload_state_factory=lambda k: ledger_dir / f"{k}.json",
+                        partial_file_factory=lambda k: root / f"{k}.part",
+                )
+                self.assertEqual(res, {"completed": True, "transferredBytes": 0})
+                self.assertEqual(callbacks, [(100, 0, True)])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:
         fn()

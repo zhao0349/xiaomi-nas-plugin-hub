@@ -1994,13 +1994,21 @@ class Open115TransferAdapter:
             if "count" not in envelope:
                 raise CloudProviderError("provider_error", "115 文件列表响应缺少 count 字段")
             total_count = _parse_provider_int(envelope.get("count"), field_name="count", default=0)
+            if total_count < 0:
+                raise CloudProviderError("provider_error", f"115 文件列表返回非法负数 count={total_count}")
             if not isinstance(data, list):
                 raise CloudProviderError("provider_error", "115 文件列表 data 不是数组")
             for item in data:
-                if isinstance(item, dict):
-                    results.append(item)
-            if not data or len(results) >= total_count:
+                if not isinstance(item, dict):
+                    raise CloudProviderError("provider_error", "115 文件列表包含非对象条目")
+                results.append(item)
+            if len(results) >= total_count:
                 break
+            if not data:
+                raise CloudProviderError(
+                    "provider_error",
+                    f"115 目录列表提前返回空页（已获取 {len(results)} / 声明总数 {total_count}）",
+                )
             offset += len(data)
         return results
 
