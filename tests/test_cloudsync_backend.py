@@ -11015,7 +11015,11 @@ class CloudSyncBackendTest(unittest.TestCase):
 
     def test_115_list_children_rejects_premature_empty_page_and_preserves_download_ledger(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        from hub.services.cloudsync_service import Open115TransferAdapter, RealHttpCloudProviderGateway
+        from hub.services.cloudsync_service import (
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            TransferIoGuard,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -11023,7 +11027,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             dest_dir.mkdir(parents=True, exist_ok=True)
             ledger_dir = root / "ledgers"
             ledger_dir.mkdir(parents=True, exist_ok=True)
-            mode = ["empty_with_nonzero_count"]
+            state_box: dict[str, Any] = {"mode": "custom_count", "count": 2}
 
             class Fake115Handler(BaseHTTPRequestHandler):
                 def log_message(self, fmt: str, *args: object) -> None:
@@ -11072,9 +11076,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                             }
                         )
                         return
-                    if mode[0] == "empty_with_nonzero_count":
-                        self._json({"state": True, "code": 0, "count": 2, "data": []})
-                    elif mode[0] == "truncated_second_page":
+                    if state_box["mode"] == "custom_count":
+                        self._json({"state": True, "code": 0, "count": state_box["count"], "data": []})
+                    elif state_box["mode"] == "truncated_second_page":
                         if offset == 0:
                             self._json(
                                 {
@@ -11089,8 +11093,6 @@ class CloudSyncBackendTest(unittest.TestCase):
                             )
                         else:
                             self._json({"state": True, "code": 0, "count": 3, "data": []})
-                    elif mode[0] == "truly_empty":
-                        self._json({"state": True, "code": 0, "count": 0, "data": []})
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake115Handler)
             port = srv.server_address[1]
@@ -11103,47 +11105,74 @@ class CloudSyncBackendTest(unittest.TestCase):
                     part_bytes=65536,
                     map_http_error=RealHttpCloudProviderGateway._map_http_error,
                 )
-                # Pre-populate a transfer ledger checkpoint to ensure premature empty page never clears it
-                ledger_path = ledger_dir / "transfer_ledger.json"
-                ledger_path.write_text(
-                    json.dumps({"version": 1, "completedFiles": {"keep.txt": {"size": 4}}}),
-                    encoding="utf-8",
-                )
-                callbacks: list[tuple[int, int, bool]] = []
-
-                with self.assertRaises(CloudProviderError) as ctx1:
-                    adapter.execute_download(
-                        access_token="tok-115",
-                        host_nas_dir=dest_dir,
-                        cloud_path="/BackupRoot",
-                        resume_offset_bytes=0,
-                        progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
-                        upload_state_factory=lambda k: ledger_dir / f"{k}.json",
-                        partial_file_factory=lambda k: root / f"{k}.part",
+                factory = lambda k: ledger_dir / f"{k}.json"
+                guard = TransferIoGuard()
+                expected_completed = {"keep.txt": {"size": 4, "sha1": "a" * 40}}
+                self.assertTrue(
+                    guard.save_transfer_ledger(
+                        {"direction": "download", "completedFiles": expected_completed},
+                        upload_state_factory=factory,
                     )
-                self.assertEqual(ctx1.exception.reason, "provider_error")
-                self.assertEqual(callbacks, [])
-                self.assertTrue(ledger_path.is_file(), "Ledger must be preserved when listing fails")
+                )
+                self.assertEqual(
+                    guard.read_transfer_ledger(upload_state_factory=factory).get("completedFiles"),
+                    expected_completed,
+                )
+
+                # Invalid or contradictory counts with empty data MUST fail closed and keep production ledger + shards
+                for bad_count in (2, None, "", "   ", 0.5, "0.5", -1, True):
+                    callbacks: list[tuple[int, int, bool]] = []
+                    state_box["mode"] = "custom_count"
+                    state_box["count"] = bad_count
+                    with self.assertRaises(CloudProviderError) as ctx:
+                        adapter.execute_download(
+                            access_token="tok-115",
+                            host_nas_dir=dest_dir,
+                            cloud_path="/BackupRoot",
+                            resume_offset_bytes=0,
+                            progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
+                            upload_state_factory=factory,
+                            partial_file_factory=lambda k: root / f"{k}.part",
+                            io_guard=guard,
+                        )
+                    self.assertEqual(ctx.exception.reason, "provider_error", f"bad_count={bad_count!r}")
+                    self.assertEqual(callbacks, [], f"bad_count={bad_count!r}")
+                    self.assertEqual(
+                        guard.read_transfer_ledger(upload_state_factory=factory).get("completedFiles"),
+                        expected_completed,
+                        f"Production transfer ledger must stay intact for bad_count={bad_count!r}",
+                    )
 
                 # Multi-page truncation must also fail closed
-                mode[0] = "truncated_second_page"
+                state_box["mode"] = "truncated_second_page"
                 with self.assertRaises(CloudProviderError) as ctx2:
                     adapter._list_children("tok-115", "dir-backup")
                 self.assertEqual(ctx2.exception.reason, "provider_error")
 
-                # Confirmed empty directory (count=0, data=[]) still completes cleanly
-                mode[0] = "truly_empty"
-                res = adapter.execute_download(
-                    access_token="tok-115",
-                    host_nas_dir=dest_dir,
-                    cloud_path="/BackupRoot",
-                    resume_offset_bytes=0,
-                    progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
-                    upload_state_factory=lambda k: ledger_dir / f"{k}.json",
+                # Confirmed empty directory (count=0 or "0", data=[]) completes and clears production ledger
+                for zero_count in (0, "0"):
+                    self.assertTrue(
+                        guard.save_transfer_ledger(
+                            {"direction": "download", "completedFiles": expected_completed},
+                            upload_state_factory=factory,
+                        )
+                    )
+                    callbacks_ok: list[tuple[int, int, bool]] = []
+                    state_box["mode"] = "custom_count"
+                    state_box["count"] = zero_count
+                    res = adapter.execute_download(
+                        access_token="tok-115",
+                        host_nas_dir=dest_dir,
+                        cloud_path="/BackupRoot",
+                        resume_offset_bytes=0,
+                        progress_callback=lambda p, b, c: callbacks_ok.append((p, b, c)) or True,
+                        upload_state_factory=factory,
                         partial_file_factory=lambda k: root / f"{k}.part",
-                )
-                self.assertEqual(res, {"completed": True, "transferredBytes": 0})
-                self.assertEqual(callbacks, [(100, 0, True)])
+                        io_guard=guard,
+                    )
+                    self.assertEqual(res, {"completed": True, "transferredBytes": 0})
+                    self.assertEqual(callbacks_ok, [(100, 0, True)])
+                    self.assertEqual(guard.read_transfer_ledger(upload_state_factory=factory), {})
             finally:
                 srv.shutdown()
                 srv.server_close()

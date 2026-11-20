@@ -121,6 +121,23 @@ def _parse_provider_int(
         raise CloudProviderError("provider_error", f"云盘接口响应参数 {field_name} 不是有效整数") from exc
 
 
+def _parse_strict_non_negative_int(raw_value: Any, *, field_name: str) -> int:
+    """Strictly parse a non-negative integer (exact int or ASCII digit string only).
+
+    Rejects None, booleans, floats (e.g. 0.5), negative numbers, empty strings, and
+    non-digit strings so malformed pagination counts can never coerce to 0.
+    """
+    if type(raw_value) is int:
+        if raw_value < 0:
+            raise CloudProviderError("provider_error", f"115 文件列表返回非法负数 {field_name}={raw_value}")
+        return raw_value
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if stripped and stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+    raise CloudProviderError("provider_error", f"115 文件列表返回非法 {field_name}={raw_value!r}")
+
+
 def _safe_int(raw_value: Any, default: int = -1) -> int:
     if isinstance(raw_value, bool):
         return default
@@ -1993,9 +2010,7 @@ class Open115TransferAdapter:
             )
             if "count" not in envelope:
                 raise CloudProviderError("provider_error", "115 文件列表响应缺少 count 字段")
-            total_count = _parse_provider_int(envelope.get("count"), field_name="count", default=0)
-            if total_count < 0:
-                raise CloudProviderError("provider_error", f"115 文件列表返回非法负数 count={total_count}")
+            total_count = _parse_strict_non_negative_int(envelope.get("count"), field_name="count")
             if not isinstance(data, list):
                 raise CloudProviderError("provider_error", "115 文件列表 data 不是数组")
             for item in data:
