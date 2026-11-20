@@ -1852,9 +1852,9 @@ class NativeEntryTest(unittest.TestCase):
                 'ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n'
             )
             cached_unit = cached_cfg_dir / 'xiaomi-device-manager.service'
-            cached_unit.write_text(legacy_unit, encoding='utf-8')
+            cached_unit.write_bytes(legacy_unit.encode('utf-8'))
             unit_path = unit_dir / 'xiaomi-device-manager.service'
-            unit_path.write_text(legacy_unit, encoding='utf-8')
+            unit_path.write_bytes(legacy_unit.encode('utf-8'))
             manifest = {
                 'schemaVersion': 1,
                 'id': 'devicemanager',
@@ -1890,12 +1890,15 @@ class NativeEntryTest(unittest.TestCase):
             real_os_open = os.open
             real_os_write = os.write
             tracked_tmp_fds: set[int] = set()
+            norm_unit_dir = os.path.normcase(str(unit_dir.resolve()))
 
             def _tracking_open(path_arg: object, flags: int, *args: object, **kwargs: object) -> int:
                 fd = real_os_open(path_arg, flags, *args, **kwargs)
                 path_str = os.fspath(path_arg)
-                if isinstance(path_str, str) and str(unit_dir) in path_str and path_str.endswith('.tmp'):
-                    tracked_tmp_fds.add(fd)
+                if isinstance(path_str, str) and path_str.endswith('.tmp'):
+                    parent_norm = os.path.normcase(str(Path(path_str).parent.resolve()))
+                    if parent_norm == norm_unit_dir:
+                        tracked_tmp_fds.add(fd)
                 return fd
 
             def _enospc_on_unit_tmp_write(fd: int, data: object) -> int:
@@ -1915,15 +1918,16 @@ class NativeEntryTest(unittest.TestCase):
             self.assertFalse(res_fail['ok'])
             self.assertEqual(res_fail['restored'], [])
             self.assertEqual(mock_run_fail.call_count, 0)
-            self.assertEqual(unit_path.read_text(encoding='utf-8'), legacy_unit)
+            self.assertEqual(unit_path.read_bytes(), legacy_unit.encode('utf-8'))
             self.assertEqual([p.name for p in unit_dir.iterdir()], ['xiaomi-device-manager.service'])
-            self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
             mid_state = json.loads(state_file.read_text(encoding='utf-8'))
             self.assertTrue(mid_state.get('pendingBridgeDaemonReload'))
             self.assertTrue(mid_state.get('pendingBridgeRestart'))
 
             # 2. Once disk space recovers, retry MUST detect intact legacy unit, migrate atomically,
-            #    preserve 0644 unit / 0755 parent permissions, reload/restart systemd, and clear flags.
+            #    preserve LF bytes + 0644 unit / 0755 parent permissions on POSIX, reload/restart systemd, and clear flags.
             with patch('hub.installer.subprocess.run') as mock_run_ok:
                 mock_run_ok.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
                 res_ok = inst.restore_managed()
@@ -1933,11 +1937,14 @@ class NativeEntryTest(unittest.TestCase):
                 cmds,
                 [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'xiaomi-device-manager.service']],
             )
-            migrated_text = unit_path.read_text(encoding='utf-8')
+            migrated_bytes = unit_path.read_bytes()
+            self.assertNotIn(b'\r\n', migrated_bytes)
+            migrated_text = migrated_bytes.decode('utf-8')
             self.assertNotIn('/data/plugin/plugin-hub/native-access.json', migrated_text)
             self.assertIn('/data/plugin/xiaomi-device-manager/native-access.json', migrated_text)
-            self.assertEqual(stat.S_IMODE(unit_path.stat().st_mode), 0o644)
-            self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(unit_path.stat().st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
             self.assertEqual([p.name for p in unit_dir.iterdir()], ['xiaomi-device-manager.service'])
             final_state = json.loads(state_file.read_text(encoding='utf-8'))
             self.assertNotIn('pendingBridgeDaemonReload', final_state)
