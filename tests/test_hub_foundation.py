@@ -914,9 +914,53 @@ class HubFoundationTest(unittest.TestCase):
             self.assertEqual((cat_dir / "catalog.json").read_text(encoding="utf-8"), '{"corrupt": true}')
             verify_release_catalog(backup_dir, repo_root=None)
 
+            # 3b. Truncated SHA256SUMS.txt (only 1 line instead of all artifacts) alongside intact backup ->
+            #     MUST NOT delete backup (even when upstream precheck would later fail).
+            import shutil
+            shutil.rmtree(cat_dir)
+            shutil.copytree(backup_dir, cat_dir)
+            sums_lines = (cat_dir / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+            self.assertGreater(len(sums_lines), 1)
+            (cat_dir / "SHA256SUMS.txt").write_text(sums_lines[0] + "\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=False,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(backup_dir.is_dir())
+            verify_release_catalog(backup_dir, repo_root=None)
+
+            # 3c. Corrupted detached bundle .sig alongside intact backup (even if SHA256SUMS.txt matches it) ->
+            #     MUST verify detached bundle signature and preserve backup untouched.
+            shutil.rmtree(cat_dir)
+            shutil.copytree(backup_dir, cat_dir)
+            sig_files = list((cat_dir / "bundles").glob("*.sig"))
+            self.assertEqual(len(sig_files), 1)
+            sig_files[0].write_bytes(b"corrupted-detached-signature")
+            from hub.signing import sha256_digest
+            rewritten_sums = []
+            for artifact in sorted(p for p in cat_dir.rglob("*") if p.is_file()):
+                rel = artifact.relative_to(cat_dir).as_posix()
+                if rel in ("SHA256SUMS.txt", "verification.json"):
+                    continue
+                rewritten_sums.append(f"{sha256_digest(artifact)}  {rel}\n")
+            (cat_dir / "SHA256SUMS.txt").write_text("".join(rewritten_sums), encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(backup_dir.is_dir())
+            verify_release_catalog(backup_dir, repo_root=None)
+
             # 4. Valid verified output_dir alongside leftover .catalog-backup (crash right after final rename) ->
             #    leftover backup IS safely cleaned up and build succeeds.
-            import shutil
             shutil.rmtree(cat_dir)
             os.rename(backup_dir, cat_dir)
             shutil.copytree(cat_dir, backup_dir)

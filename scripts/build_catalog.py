@@ -248,69 +248,12 @@ def _is_verified_catalog_dir(catalog_dir: Path) -> bool:
         return False
     if any(entry.name not in MANAGED_CATALOG_ENTRIES for entry in entries):
         return False
-    required_files = (
-        "repository-public.pem",
-        "catalog.json",
-        "catalog.json.sig",
-        "SHA256SUMS.txt",
-    )
-    for rel in required_files:
-        candidate = catalog_dir / rel
-        if candidate.is_symlink() or not candidate.is_file():
-            return False
+    from scripts.verify_release import verify_catalog_integrity
+
     try:
-        catalog = load_verified_catalog(catalog_dir, catalog_dir / "repository-public.pem")
+        verify_catalog_integrity(catalog_dir)
     except Exception:
         return False
-    packages = catalog.get("packages")
-    if not isinstance(packages, list) or not packages:
-        return False
-    for pkg in packages:
-        if not isinstance(pkg, dict):
-            return False
-        try:
-            bundle_rel = validate_rel_posix_path(str(pkg.get("bundle", "")))
-            sig_rel = validate_rel_posix_path(str(pkg.get("signature", "")))
-            icon_rel = validate_rel_posix_path(str(pkg.get("icon", ""))) if pkg.get("icon") else None
-        except Exception:
-            return False
-        bundle_file = catalog_dir / bundle_rel
-        sig_file = catalog_dir / sig_rel
-        if bundle_file.is_symlink() or not bundle_file.is_file():
-            return False
-        if sig_file.is_symlink() or not sig_file.is_file():
-            return False
-        if icon_rel is not None:
-            icon_file = catalog_dir / icon_rel
-            if icon_file.is_symlink() or not icon_file.is_file():
-                return False
-        expected_sha = pkg.get("sha256")
-        if not isinstance(expected_sha, str) or sha256_digest(bundle_file) != expected_sha:
-            return False
-    try:
-        checksum_lines = [
-            line.strip()
-            for line in (catalog_dir / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
-            if line.strip()
-        ]
-    except Exception:
-        return False
-    if not checksum_lines:
-        return False
-    for line in checksum_lines:
-        parts = line.split("  ", 1)
-        if len(parts) != 2:
-            return False
-        expected_digest, rel = parts
-        try:
-            rel_safe = validate_rel_posix_path(rel)
-        except Exception:
-            return False
-        artifact = catalog_dir / rel_safe
-        if artifact.is_symlink() or not artifact.is_file():
-            return False
-        if sha256_digest(artifact) != expected_digest:
-            return False
     return True
 
 
