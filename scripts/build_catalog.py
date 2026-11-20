@@ -239,6 +239,114 @@ DEFAULT_PLUGIN_IDS = LOCAL_PLUGIN_IDS + MINAS_PLUGIN_IDS
 ALL_PLUGIN_IDS = DEFAULT_PLUGIN_IDS + MARKET_PLUGIN_IDS
 
 
+def _is_verified_catalog_dir(catalog_dir: Path) -> bool:
+    if catalog_dir.is_symlink() or not catalog_dir.is_dir():
+        return False
+    try:
+        entries = list(catalog_dir.iterdir())
+    except OSError:
+        return False
+    if any(entry.name not in MANAGED_CATALOG_ENTRIES for entry in entries):
+        return False
+    required_files = (
+        "repository-public.pem",
+        "catalog.json",
+        "catalog.json.sig",
+        "SHA256SUMS.txt",
+    )
+    for rel in required_files:
+        candidate = catalog_dir / rel
+        if candidate.is_symlink() or not candidate.is_file():
+            return False
+    try:
+        catalog = load_verified_catalog(catalog_dir, catalog_dir / "repository-public.pem")
+    except Exception:
+        return False
+    packages = catalog.get("packages")
+    if not isinstance(packages, list) or not packages:
+        return False
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            return False
+        try:
+            bundle_rel = validate_rel_posix_path(str(pkg.get("bundle", "")))
+            sig_rel = validate_rel_posix_path(str(pkg.get("signature", "")))
+            icon_rel = validate_rel_posix_path(str(pkg.get("icon", ""))) if pkg.get("icon") else None
+        except Exception:
+            return False
+        bundle_file = catalog_dir / bundle_rel
+        sig_file = catalog_dir / sig_rel
+        if bundle_file.is_symlink() or not bundle_file.is_file():
+            return False
+        if sig_file.is_symlink() or not sig_file.is_file():
+            return False
+        if icon_rel is not None:
+            icon_file = catalog_dir / icon_rel
+            if icon_file.is_symlink() or not icon_file.is_file():
+                return False
+        expected_sha = pkg.get("sha256")
+        if not isinstance(expected_sha, str) or sha256_digest(bundle_file) != expected_sha:
+            return False
+    try:
+        checksum_lines = [
+            line.strip()
+            for line in (catalog_dir / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+            if line.strip()
+        ]
+    except Exception:
+        return False
+    if not checksum_lines:
+        return False
+    for line in checksum_lines:
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            return False
+        expected_digest, rel = parts
+        try:
+            rel_safe = validate_rel_posix_path(rel)
+        except Exception:
+            return False
+        artifact = catalog_dir / rel_safe
+        if artifact.is_symlink() or not artifact.is_file():
+            return False
+        if sha256_digest(artifact) != expected_digest:
+            return False
+    return True
+
+
+def _recover_interrupted_catalog_swap(output_dir: Path, backup_dir: Path) -> None:
+    if not backup_dir.exists() and not backup_dir.is_symlink():
+        return
+    if backup_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlinked catalog backup directory: {backup_dir}")
+    if not backup_dir.is_dir():
+        raise RuntimeError(f"Catalog backup path exists and is not a directory: {backup_dir}")
+
+    if not output_dir.exists() and not output_dir.is_symlink():
+        os.rename(backup_dir, output_dir)
+        return
+    if output_dir.is_symlink():
+        raise RuntimeError(
+            f"Ambiguous catalog recovery state: output path is a symlink while backup exists: "
+            f"{output_dir} / {backup_dir}"
+        )
+    if output_dir.is_dir() and not any(output_dir.iterdir()):
+        output_dir.rmdir()
+        try:
+            os.rename(backup_dir, output_dir)
+        except BaseException:
+            output_dir.mkdir(exist_ok=True)
+            raise
+        return
+    if _is_verified_catalog_dir(output_dir):
+        shutil.rmtree(backup_dir)
+        return
+    raise RuntimeError(
+        f"Ambiguous catalog recovery state: {output_dir} is not a verified signed catalog while "
+        f"backup {backup_dir} still exists; refusing to delete backup"
+    )
+
+
 def build_catalog(
     minas_dir: Path,
     output_dir: Path,
@@ -251,6 +359,14 @@ def build_catalog(
     market_dir: Path | None = None,
     allow_missing_rclone: bool = False,
 ) -> dict[str, Any]:
+    if output_dir.is_symlink():
+        raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
+    output_dir = output_dir.resolve()
+    backup_dir = output_dir.parent / f".{output_dir.name}.catalog-backup"
+    # Crash recovery runs BEFORE upstream checkout / lock pre-checks so a previous
+    # hard-killed swap is restored even if subsequent pre-checks fail.
+    _recover_interrupted_catalog_swap(output_dir, backup_dir)
+
     lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
     expected_minas_commit = lock_data["upstreams"]["minas_plugin"]["commit"]
     if not allow_unverified_source:
@@ -265,18 +381,6 @@ def build_catalog(
     }
     if market_dir is not None:
         upstream_roots["plugin_market"] = market_dir
-
-    output_dir = output_dir.resolve()
-    backup_dir = output_dir.parent / f".{output_dir.name}.catalog-backup"
-    # Crash recovery: if a prior hard kill interrupted a swap after moving output_dir -> backup_dir,
-    # restore the previous signed catalog before running any checks or new builds.
-    if not output_dir.exists() and not output_dir.is_symlink() and backup_dir.is_dir() and not backup_dir.is_symlink():
-        os.rename(backup_dir, output_dir)
-    elif output_dir.exists() and backup_dir.exists():
-        if backup_dir.is_symlink():
-            backup_dir.unlink()
-        elif backup_dir.is_dir():
-            shutil.rmtree(backup_dir)
     signing_key_resolved = signing_key.resolve()
     for candidate_key in (signing_key_resolved, Path(os.path.abspath(str(signing_key)))):
         try:
@@ -371,10 +475,8 @@ def build_catalog(
 
         swapped_out = False
         if output_dir.exists():
-            if backup_dir.is_symlink():
-                backup_dir.unlink()
-            elif backup_dir.exists():
-                shutil.rmtree(backup_dir)
+            if backup_dir.is_symlink() or backup_dir.exists():
+                raise RuntimeError(f"Unexpected existing catalog backup path during swap: {backup_dir}")
             os.rename(output_dir, backup_dir)
             swapped_out = True
         try:

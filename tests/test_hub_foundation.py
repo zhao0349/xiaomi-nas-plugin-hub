@@ -836,5 +836,100 @@ class HubFoundationTest(unittest.TestCase):
             verify_release_catalog(cat_dir, repo_root=None)
 
 
+    def test_build_catalog_recovery_runs_before_upstream_precheck_and_protects_backup_against_empty_or_ambiguous_output(
+        self,
+    ) -> None:
+        import os
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sig = (cat_dir / "catalog.json.sig").read_bytes()
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # 1. SIGKILL leaves only .catalog-backup, and the next run fails upstream git pre-check
+            #    (allow_unverified_source=False on non-git checkout) -> backup MUST STILL be restored first.
+            os.rename(cat_dir, backup_dir)
+            self.assertFalse(cat_dir.exists())
+            with self.assertRaises(RuntimeError):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=False,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json.sig").read_bytes(), before_sig)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # 2. SIGKILL leaves .catalog-backup and an operator/script recreates an EMPTY output_dir ->
+            #    recovery MUST restore the backup into output_dir rather than deleting the backup.
+            os.rename(cat_dir, backup_dir)
+            cat_dir.mkdir()
+            with self.assertRaises(RuntimeError):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=False,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # 3. Ambiguous non-empty unverified output_dir alongside .catalog-backup ->
+            #    MUST fail closed and preserve BOTH output_dir and .catalog-backup untouched.
+            os.rename(cat_dir, backup_dir)
+            cat_dir.mkdir()
+            (cat_dir / "catalog.json").write_text('{"corrupt": true}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(backup_dir.is_dir())
+            self.assertEqual((backup_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json").read_text(encoding="utf-8"), '{"corrupt": true}')
+            verify_release_catalog(backup_dir, repo_root=None)
+
+            # 4. Valid verified output_dir alongside leftover .catalog-backup (crash right after final rename) ->
+            #    leftover backup IS safely cleaned up and build succeeds.
+            import shutil
+            shutil.rmtree(cat_dir)
+            os.rename(backup_dir, cat_dir)
+            shutil.copytree(cat_dir, backup_dir)
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            verify_release_catalog(cat_dir, repo_root=None)
+
 if __name__ == "__main__":
     unittest.main()
