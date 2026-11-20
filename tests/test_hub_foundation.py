@@ -1049,5 +1049,61 @@ class HubFoundationTest(unittest.TestCase):
             self.assertFalse(backup_dir.exists())
             verify_release_catalog(cat_dir, repo_root=None)
 
+    def test_verify_catalog_integrity_rejects_nested_metadata_filenames_in_subdirs(self) -> None:
+        import shutil
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import VerificationError, verify_catalog_integrity, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # Root-level verification.json is allowed (created by verify_release_catalog)
+            verify_release_catalog(cat_dir, repo_root=None)
+            self.assertTrue((cat_dir / "verification.json").is_file())
+            verify_catalog_integrity(cat_dir)
+
+            # Nested verification.json or SHA256SUMS.txt inside subdirs MUST NOT be silently ignored
+            for rogue_rel in ("bundles/verification.json", "icons/SHA256SUMS.txt"):
+                rogue_path = cat_dir / rogue_rel
+                rogue_path.write_text("stray", encoding="utf-8")
+                try:
+                    with self.assertRaisesRegex(VerificationError, "SHA256SUMS.txt file list mismatch"):
+                        verify_catalog_integrity(cat_dir)
+                    with self.assertRaisesRegex(VerificationError, "SHA256SUMS.txt file list mismatch"):
+                        verify_release_catalog(cat_dir, repo_root=None)
+
+                    # Crash recovery must also treat output_dir as unverified and preserve backup_dir
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir)
+                    shutil.copytree(cat_dir, backup_dir)
+                    (backup_dir / rogue_rel).unlink()
+                    with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                        build_catalog(
+                            minas_dir=minas,
+                            output_dir=cat_dir,
+                            signing_key=key_file,
+                            allow_unverified_source=True,
+                            plugin_ids=["devicemanager"],
+                        )
+                    self.assertTrue(backup_dir.is_dir())
+                    verify_release_catalog(backup_dir, repo_root=None)
+                finally:
+                    rogue_path.unlink(missing_ok=True)
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir)
+
 if __name__ == "__main__":
     unittest.main()

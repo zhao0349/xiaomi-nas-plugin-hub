@@ -197,9 +197,11 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
                 f"Symlink is not allowed in catalog directory: {p.relative_to(catalog_dir).as_posix()}"
             )
     actual_files = {
-        p.relative_to(catalog_dir).as_posix()
+        rel
         for p in catalog_dir.rglob("*")
-        if p.is_file() and p.name not in ("SHA256SUMS.txt", "verification.json")
+        if p.is_file()
+        for rel in (p.relative_to(catalog_dir).as_posix(),)
+        if rel not in ("SHA256SUMS.txt", "verification.json")
     }
     if set(recorded_sums.keys()) != actual_files:
         missing = sorted(actual_files - set(recorded_sums.keys()))
