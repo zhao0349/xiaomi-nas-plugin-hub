@@ -1623,5 +1623,109 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(body, b'{"ok":true}')
 
 
+    def test_restore_managed_reports_systemctl_failures_and_preserves_pending_migration_retries(self) -> None:
+        from hub.installer import HubInstaller
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_root = root / 'nas'
+            cat_dir = root / 'catalog'
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            (cat_dir / 'repository-public.pem').write_text('dummy', encoding='utf-8')
+            state_dir = nas_root / 'data' / 'plugin' / 'plugin-hub' / 'state'
+            state_dir.mkdir(parents=True, exist_ok=True)
+            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
+            (dm_base / 'current' / 'config').mkdir(parents=True, exist_ok=True)
+            unit_dir = nas_root / 'etc' / 'systemd' / 'system'
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            legacy_unit = (
+                '[Service]\n'
+                'Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json\n'
+                'ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n'
+            )
+            unit_path = unit_dir / 'xiaomi-device-manager.service'
+            unit_path.write_text(legacy_unit, encoding='utf-8')
+            (dm_base / 'current' / 'config' / 'xiaomi-device-manager.service').write_text(
+                legacy_unit, encoding='utf-8'
+            )
+            manifest = {
+                'schemaVersion': 1,
+                'id': 'devicemanager',
+                'name': 'Device Manager',
+                'version': '1.0.0',
+                'pluginId': 9001,
+                'port': 18991,
+                'service': 'xiaomi-device-manager.service',
+                'nginx': 'xiaomi-device-manager.conf',
+                'healthPath': '/api/health',
+                'firstPartySocketBridge': True,
+                'paths': {
+                    'releaseRoot': '/data/plugin/xiaomi-device-manager',
+                    'uiKey': 'devicemanager',
+                    'iconName': 'devicemanager.icon',
+                },
+                'registry': {'info': {'name': 'Device Manager', 'version': '1.0.0'}},
+            }
+            state_file = state_dir / 'devicemanager.json'
+            state_file.write_text(
+                json.dumps({'managed': True, 'userId': 'u10001', 'manifest': manifest}),
+                encoding='utf-8',
+            )
+
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=True,
+            )
+
+            # 1. Fail daemon-reload on attempt 1 -> must NOT report restored; unit is rewritten but retry flags remain persisted
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=1, stdout='', stderr='dbus unavailable')
+                res1 = inst.restore_managed()
+            self.assertFalse(res1['ok'])
+            self.assertEqual(res1['restored'], [])
+            self.assertEqual(len(res1['failed']), 1)
+            self.assertIn('daemon-reload', res1['failed'][0]['error'])
+            cmds1 = [c.args[0] for c in mock_run.call_args_list]
+            self.assertEqual(cmds1, [['systemctl', 'daemon-reload']])
+
+            # 2. Attempt 2: daemon-reload succeeds, restart fails -> must still call daemon-reload & restart, and report failed
+            def _reload_ok_restart_fail(cmd, **_kwargs):
+                if cmd == ['systemctl', 'daemon-reload']:
+                    return SimpleNamespace(returncode=0, stdout='', stderr='')
+                return SimpleNamespace(returncode=1, stdout='', stderr='restart failed')
+
+            with patch('hub.installer.subprocess.run', side_effect=_reload_ok_restart_fail) as mock_run2:
+                res2 = inst.restore_managed()
+            self.assertFalse(res2['ok'])
+            self.assertEqual(res2['restored'], [])
+            self.assertEqual(len(res2['failed']), 1)
+            self.assertIn('restart', res2['failed'][0]['error'])
+            cmds2 = [c.args[0] for c in mock_run2.call_args_list]
+            self.assertEqual(
+                cmds2,
+                [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'xiaomi-device-manager.service']],
+            )
+
+            # 3. Attempt 3: restart succeeds -> only restart needed now (reload already cleared), then clears restart flag
+            with patch('hub.installer.subprocess.run') as mock_run3:
+                mock_run3.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res3 = inst.restore_managed()
+            self.assertEqual(res3, {'ok': True, 'restored': ['devicemanager']})
+            cmds3 = [c.args[0] for c in mock_run3.call_args_list]
+            self.assertEqual(cmds3, [['systemctl', 'restart', 'xiaomi-device-manager.service']])
+
+            # 4. Steady-state attempt 4: uses --no-block start, and surfaces failure if start fails
+            with patch('hub.installer.subprocess.run') as mock_run4:
+                mock_run4.return_value = SimpleNamespace(returncode=1, stdout='', stderr='start failed')
+                res4 = inst.restore_managed()
+            self.assertFalse(res4['ok'])
+            self.assertEqual(res4['restored'], [])
+            cmds4 = [c.args[0] for c in mock_run4.call_args_list]
+            self.assertEqual(cmds4, [['systemctl', '--no-block', 'start', 'xiaomi-device-manager.service']])
+
+
 if __name__ == '__main__':
     unittest.main()

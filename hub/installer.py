@@ -1255,6 +1255,15 @@ class HubInstaller:
                     self._host(manifest["paths"]["releaseRoot"])
                 )
                 unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                pending_changed = False
+                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    pending_changed = True
+                if (unit_migrated or tok_changed) and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    pending_changed = True
+                if pending_changed:
+                    atomic_write_json(state_file, state, mode=0o600)
                 if state_updated or tok_changed or unit_migrated:
                     migrated.append(manifest["id"])
             except Exception:
@@ -1917,6 +1926,21 @@ class HubInstaller:
                     self._host(manifest["paths"]["releaseRoot"])
                 )
                 unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                needs_reload = bool(state.get("pendingBridgeDaemonReload")) or unit_migrated
+                needs_restart = (
+                    bool(state.get("pendingBridgeRestart"))
+                    or unit_migrated
+                    or (tok_changed and _is_first_party_socket_bridge(manifest))
+                )
+                pending_dirty = False
+                if needs_reload and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    pending_dirty = True
+                if needs_restart and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    pending_dirty = True
+                if pending_dirty:
+                    atomic_write_json(state_file, state, mode=0o600)
                 if self.execute_system:
                     if plugin_id == "motrix":
                         subprocess.run(
@@ -1935,15 +1959,49 @@ class HubInstaller:
                                 capture_output=True,
                                 check=False,
                             )
-                    if unit_migrated:
-                        subprocess.run(["systemctl", "daemon-reload"], check=False)
-                    if unit_migrated or (tok_changed and _is_first_party_socket_bridge(manifest)):
-                        subprocess.run(["systemctl", "restart", manifest["service"]], check=False)
-                    else:
-                        subprocess.run(
-                            ["systemctl", "--no-block", "start", manifest["service"]],
+                    if needs_reload:
+                        reload_proc = subprocess.run(
+                            ["systemctl", "daemon-reload"],
+                            capture_output=True,
+                            text=True,
                             check=False,
                         )
+                        if reload_proc.returncode != 0:
+                            err_detail = (reload_proc.stderr or reload_proc.stdout or "").strip()
+                            raise HubError(
+                                f"systemctl daemon-reload failed ({reload_proc.returncode})"
+                                + (f": {err_detail}" if err_detail else "")
+                            )
+                        if state.pop("pendingBridgeDaemonReload", None) is not None:
+                            atomic_write_json(state_file, state, mode=0o600)
+                    if needs_restart:
+                        restart_proc = subprocess.run(
+                            ["systemctl", "restart", manifest["service"]],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if restart_proc.returncode != 0:
+                            err_detail = (restart_proc.stderr or restart_proc.stdout or "").strip()
+                            raise HubError(
+                                f"systemctl restart {manifest['service']} failed ({restart_proc.returncode})"
+                                + (f": {err_detail}" if err_detail else "")
+                            )
+                        if state.pop("pendingBridgeRestart", None) is not None:
+                            atomic_write_json(state_file, state, mode=0o600)
+                    else:
+                        start_proc = subprocess.run(
+                            ["systemctl", "--no-block", "start", manifest["service"]],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if start_proc.returncode != 0:
+                            err_detail = (start_proc.stderr or start_proc.stdout or "").strip()
+                            raise HubError(
+                                f"systemctl start {manifest['service']} failed ({start_proc.returncode})"
+                                + (f": {err_detail}" if err_detail else "")
+                            )
                 restored.append(plugin_id)
             except Exception as exc:
                 failed.append({"stateFile": state_file.name, "error": str(exc)})
