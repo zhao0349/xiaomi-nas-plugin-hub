@@ -12,6 +12,7 @@
   "uiKey": "motrix",
   "iconSource": "src/ui/icon.png",
   "iconName": "motrix.icon",
+  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"

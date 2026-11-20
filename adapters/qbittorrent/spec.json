@@ -12,6 +12,7 @@
   "uiKey": "qbittorrent",
   "iconSource": "web/assets/qb.png",
   "iconName": "qbittorrent.icon",
+  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"

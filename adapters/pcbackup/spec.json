@@ -12,6 +12,7 @@
   "uiKey": "pcbackup",
   "iconSource": "src/ui/icon.png",
   "iconName": "pcbackup.icon",
+  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"

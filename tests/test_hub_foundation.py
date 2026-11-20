@@ -397,7 +397,7 @@ class HubFoundationTest(unittest.TestCase):
                 allow_unverified_source=True,
                 plugin_ids=["devicemanager", "dockerctl"],
             )
-            self.assertTrue((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").is_file())
+            self.assertTrue((cat_dir / "bundles" / "dockerctl-1.0.0-hub.2.bundle.zip").is_file())
 
             # Partial rebuild into the same output_dir cleans stale bundles and icons
             build_catalog(
@@ -407,7 +407,7 @@ class HubFoundationTest(unittest.TestCase):
                 allow_unverified_source=True,
                 plugin_ids=["devicemanager"],
             )
-            self.assertFalse((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").exists())
+            self.assertFalse((cat_dir / "bundles" / "dockerctl-1.0.0-hub.2.bundle.zip").exists())
             verify_release_catalog(cat_dir, repo_root=None)
 
             # Failed rebuild (e.g. market plugin requested without --market-dir) MUST preserve the prior signed catalog intact

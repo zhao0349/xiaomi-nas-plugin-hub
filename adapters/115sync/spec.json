@@ -12,6 +12,7 @@
   "uiKey": "115sync",
   "iconSource": "web/assets/115-sync-icon.png",
   "iconName": "115-sync.icon",
+  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"

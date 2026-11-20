@@ -12,6 +12,7 @@
   "uiKey": "dockerctl",
   "iconSource": "src/ui/icon.png",
   "iconName": "dockerctl.icon",
+  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"

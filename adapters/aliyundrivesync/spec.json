@@ -12,6 +12,7 @@
   "uiKey": "aliyundrivesync",
   "iconSource": "web/assets/aliyundrive-icon.png",
   "iconName": "aliyundrive-sync.icon",
+  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"

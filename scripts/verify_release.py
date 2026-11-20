@@ -88,10 +88,9 @@ def _smoke_verify_vendored_runtime(
     smoke_script = (
         "import importlib.util, os, sys; "
         "rt = os.path.realpath(sys.argv[1]); "
-        "vd = os.path.realpath(os.path.join(rt, '_vendor')); "
         "rr = os.path.realpath(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else ''; "
         "cwd = os.path.realpath(os.getcwd()); "
-        "sys.path[:] = [rt, vd] + ["
+        "sys.path[:] = [rt] + ["
         "p for p in sys.path "
         "if p and os.path.realpath(p) != cwd and (not rr or not os.path.realpath(p).startswith(rr))"
         "]; "
@@ -110,7 +109,7 @@ def _smoke_verify_vendored_runtime(
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     clean_env["PYTHONNOUSERSITE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-c", smoke_script, str(runtime_dir), repo_norm],
+        [sys.executable, "-I", "-c", smoke_script, str(runtime_dir), repo_norm],
         cwd=str(stage),
         env=clean_env,
         capture_output=True,
@@ -339,6 +338,15 @@ def verify_release_catalog(
             )
             if (manifest["id"], manifest["version"]) != (pkg["id"], pkg["version"]):
                 raise VerificationError(f"Manifest identity mismatch in {pkg['bundle']}")
+            if pkg.get("firstPartySocketBridge") != manifest.get("firstPartySocketBridge"):
+                raise VerificationError(f"Socket bridge flag mismatch in {pkg['bundle']}")
+            if manifest.get("firstPartySocketBridge") is True:
+                required = ["runtime/server.py", "runtime/ui/index.html", "ui/index.html"]
+                if pkg_id != "devicemanager":
+                    required.append("runtime/_vendor/hub/security.py")
+                for name in required:
+                    if not (stage / name).is_file():
+                        raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
             _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)
 
     if issues:

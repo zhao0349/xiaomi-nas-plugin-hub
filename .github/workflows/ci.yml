@@ -127,14 +127,13 @@ jobs:
               install "${plugin}"
           done
 
-          test -f "${NAS_ROOT}/data/plugin/xiaomi-device-manager/current/server.py"
-          test -x "${NAS_ROOT}/data/plugin/dockerctl/current/skopeo-container"
-          test -x "${NAS_ROOT}/home/u10001/plugin/dockerctl/src/ui/dockerctl.cgi"
-          test -x "${NAS_ROOT}/home/u10001/plugin/pcbackup/src/ui/pcbackup.cgi"
-          test -x "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/motrix.cgi"
-          test -d "${NAS_ROOT}/data/backup/plugins/pcbackup/state"
-          test -s "${NAS_ROOT}/data/backup/plugins/motrix/ws-ticket"
-          ls "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/assets"/window-chrome-motrix-*.js
+          for release in xiaomi-device-manager dockerctl pcbackup motrix webdav qbittorrent 115-sync aliyundrive-sync; do
+            plugin_root="${NAS_ROOT}/data/plugin/${release}"
+            test -s "${plugin_root}/current/server.py"
+            test -s "${plugin_root}/current/ui/index.html"
+            test -s "${plugin_root}/gateway-proxy-token"
+            test -s "${plugin_root}/native-access.json"
+          done
 
           # Simulate reboot wipe of volatile paths and run deployed hub.cli restore
           rm -rf "${NAS_ROOT}/home/u10001/plugin" "${NAS_ROOT}/data/plugin/www/u10001"

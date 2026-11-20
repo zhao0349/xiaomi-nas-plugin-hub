@@ -40,7 +40,7 @@ def _create_fake_minas_checkout(base: Path) -> Path:
 
 
 class DockerctlAdapterTest(unittest.TestCase):
-    def test_dockerctl_bundle_preserves_executable_permissions_and_coexists_with_devicemanager(self) -> None:
+    def test_dockerctl_bundle_includes_first_party_runtime_and_coexists_with_devicemanager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -57,13 +57,11 @@ class DockerctlAdapterTest(unittest.TestCase):
             self.assertIn("devicemanager", pkg_ids)
             self.assertIn("dockerctl", pkg_ids)
 
-            bundle_zip = catalog_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip"
+            bundle_zip = catalog_dir / "bundles" / "dockerctl-1.0.0-hub.2.bundle.zip"
             self.assertTrue(bundle_zip.is_file())
             with zipfile.ZipFile(bundle_zip, "r") as zf:
-                skopeo_info = zf.getinfo("runtime/skopeo-container")
-                cgi_info = zf.getinfo("ui/dockerctl.cgi")
-                self.assertEqual((skopeo_info.external_attr >> 16) & 0o777, 0o755)
-                self.assertEqual((cgi_info.external_attr >> 16) & 0o777, 0o755)
+                self.assertIn("runtime/_vendor/hub/services/dockerctl_service.py", zf.namelist())
+                self.assertEqual(zf.read("ui/index.html"), zf.read("runtime/ui/index.html"))
 
             nas_root = work / "nas-root"
             reg_path = nas_root / "data/plugin/u10001.list"
@@ -113,7 +111,7 @@ class DockerctlAdapterTest(unittest.TestCase):
             installer.install("devicemanager")
             res = installer.install("dockerctl")
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.0.0-hub.1")
+            self.assertEqual(res["version"], "1.0.0-hub.2")
             self.assertTrue(res["legacyMigration"]["disarmed"])
             self.assertFalse(legacy_restore_unit.exists())
             self.assertFalse(legacy_service_unit.exists())
@@ -127,11 +125,11 @@ class DockerctlAdapterTest(unittest.TestCase):
 
             # Verify nginx config and systemd unit rendering
             nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-dockerctl.conf").read_text(encoding="utf-8")
-            self.assertIn("^/plugin/u?10001/dockerctl/api/", nginx_conf)
-            self.assertIn("http://127.0.0.1:9302", nginx_conf)
+            self.assertIn("^/plugin/u?10001/dockerctl(?:/|$)", nginx_conf)
+            self.assertIn("http://unix:/run/xiaomi-dockerctl/http.sock", nginx_conf)
             systemd_unit = (nas_root / "etc/systemd/system/xiaomi-dockerctl.service").read_text(encoding="utf-8")
-            self.assertIn("Environment=SKOPEO_BIN=/data/plugin/dockerctl/current/skopeo-container", systemd_unit)
-            self.assertIn("Environment=COMPOSE_DIR=/data/backup/plugins/dockerctl/compose", systemd_unit)
+            self.assertIn("/data/plugin/dockerctl/current/server.py", systemd_unit)
+            self.assertIn("--host 127.0.0.1 --port 9302", systemd_unit)
 
             # Simulate NAS reboot and run deployed restore CLI
             shutil.rmtree(nas_root / "home/u10001/plugin")
@@ -337,7 +335,7 @@ class DockerctlAdapterTest(unittest.TestCase):
             self.assertIn("rollback was aborted", str(ctx.exception))
             self.assertEqual(restored_legacy_units, [])
             self.assertTrue(service_unit_path.is_file())
-            self.assertTrue((nas_root / "data/plugin/dockerctl/current/httpd.py").is_file())
+            self.assertTrue((nas_root / "data/plugin/dockerctl/current/server.py").is_file())
             self.assertFalse(legacy_service_unit.exists())
             self.assertTrue(live_marker.is_file())
 

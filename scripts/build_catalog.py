@@ -81,7 +81,7 @@ def build_plugin_bundle(
         raise RuntimeError(f"Missing plugin directory in upstream checkout: {plugin_src}")
 
     rclone_spec = spec.get("rcloneBinary")
-    missing_rclone = None
+    optional_runtime_paths: set[str] = set()
     if isinstance(rclone_spec, dict):
         rclone_rel = str(rclone_spec["path"])
         rclone_expected_sha = str(rclone_spec["sha256"])
@@ -95,7 +95,7 @@ def build_plugin_bundle(
                         f"expected {rclone_expected_sha}, got {actual_sha}"
                     )
         elif allow_missing_rclone or allow_unverified_source:
-            missing_rclone = rclone_rel
+            optional_runtime_paths.update((rclone_rel, rclone_rel.split("/", 1)[0]))
         else:
             raise RuntimeError(
                 f"Missing verified Linux ARM64 rclone binary at {rclone_file} "
@@ -105,12 +105,13 @@ def build_plugin_bundle(
 
     with tempfile.TemporaryDirectory(prefix=f"hub-bundle-{spec['id']}-") as tmp:
         stage = Path(tmp)
-        payload_root = adapter_dir if spec.get("firstPartySocketBridge") is True else plugin_src
-        for src_rel, dst_rel in spec["runtime"].items():
-            _copy_entry(payload_root / src_rel, stage / "runtime" / dst_rel)
-        for src_rel, dst_rel in spec.get("upstreamRuntime", {}).items():
-            if src_rel != missing_rclone:
-                _copy_entry(plugin_src / src_rel, stage / "runtime" / dst_rel)
+        # Icons and selected third-party binaries still come from the pinned checkout.
+        payload_root = adapter_dir if spec.get("payloadSource") == "adapter" else plugin_src
+        for source, entries in ((payload_root, spec["runtime"]), (plugin_src, spec.get("upstreamRuntime", {}))):
+            for src_rel, dst_rel in entries.items():
+                if src_rel in optional_runtime_paths and not (source / src_rel).exists():
+                    continue
+                _copy_entry(source / src_rel, stage / "runtime" / dst_rel)
         vendor_modules = spec.get("vendorModules")
         if vendor_modules is not None:
             if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
