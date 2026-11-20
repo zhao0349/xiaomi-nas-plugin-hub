@@ -768,5 +768,73 @@ class HubFoundationTest(unittest.TestCase):
             self.assertFalse((cat_dir / "catalog.json").exists())
 
 
+    def test_build_catalog_rolls_back_on_keyboard_interrupt_and_recovers_orphaned_backup(self) -> None:
+        import os
+        from unittest.mock import patch
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sig = (cat_dir / "catalog.json.sig").read_bytes()
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # 1. Simulate Ctrl+C (KeyboardInterrupt) right before staging_dir -> output_dir rename
+            real_rename = os.rename
+            rename_calls = 0
+
+            def _interrupt_on_second_rename(src: object, dst: object) -> None:
+                nonlocal rename_calls
+                rename_calls += 1
+                if rename_calls == 2:
+                    raise KeyboardInterrupt("simulated Ctrl+C mid-swap")
+                return real_rename(src, dst)
+
+            with patch("scripts.build_catalog.os.rename", side_effect=_interrupt_on_second_rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    build_catalog(
+                        minas_dir=minas,
+                        output_dir=cat_dir,
+                        signing_key=key_file,
+                        allow_unverified_source=True,
+                        plugin_ids=["devicemanager", "dockerctl"],
+                    )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json.sig").read_bytes(), before_sig)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # 2. Simulate hard SIGKILL leaving only .catalog-backup behind -> next startup recovers output_dir
+            real_rename(cat_dir, backup_dir)
+            self.assertFalse(cat_dir.exists())
+            self.assertTrue(backup_dir.is_dir())
+            with self.assertRaisesRegex(RuntimeError, "pass --market-dir"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["webdav"],
+                )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+
 if __name__ == "__main__":
     unittest.main()

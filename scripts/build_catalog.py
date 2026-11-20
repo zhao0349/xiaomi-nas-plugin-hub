@@ -267,6 +267,16 @@ def build_catalog(
         upstream_roots["plugin_market"] = market_dir
 
     output_dir = output_dir.resolve()
+    backup_dir = output_dir.parent / f".{output_dir.name}.catalog-backup"
+    # Crash recovery: if a prior hard kill interrupted a swap after moving output_dir -> backup_dir,
+    # restore the previous signed catalog before running any checks or new builds.
+    if not output_dir.exists() and not output_dir.is_symlink() and backup_dir.is_dir() and not backup_dir.is_symlink():
+        os.rename(backup_dir, output_dir)
+    elif output_dir.exists() and backup_dir.exists():
+        if backup_dir.is_symlink():
+            backup_dir.unlink()
+        elif backup_dir.is_dir():
+            shutil.rmtree(backup_dir)
     signing_key_resolved = signing_key.resolve()
     for candidate_key in (signing_key_resolved, Path(os.path.abspath(str(signing_key)))):
         try:
@@ -359,21 +369,21 @@ def build_catalog(
             checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
         (staging_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
 
-        backup_dir: Path | None = None
+        swapped_out = False
         if output_dir.exists():
-            backup_placeholder = Path(
-                tempfile.mkdtemp(prefix=f".{output_dir.name}.backup-", dir=output_dir.parent)
-            )
-            backup_placeholder.rmdir()
-            backup_dir = backup_placeholder
-            output_dir.rename(backup_dir)
+            if backup_dir.is_symlink():
+                backup_dir.unlink()
+            elif backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            os.rename(output_dir, backup_dir)
+            swapped_out = True
         try:
-            staging_dir.rename(output_dir)
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not output_dir.exists():
-                backup_dir.rename(output_dir)
+            os.rename(staging_dir, output_dir)
+        except BaseException:
+            if swapped_out and backup_dir.exists() and not output_dir.exists():
+                os.rename(backup_dir, output_dir)
             raise
-        if backup_dir is not None and backup_dir.exists():
+        if swapped_out and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
     finally:
         if staging_dir.exists():
