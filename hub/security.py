@@ -2698,6 +2698,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _current_entrypoint_channel(self) -> str:
         if self.zt_server.dev:
             return "dev"
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") and self._has_valid_cgi_proxy_token():
+            return "lan_panel"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
     def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
@@ -2741,7 +2743,11 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         expected = self.zt_server.cgi_proxy_token or self.zt_server.proxy_token
         if not expected:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native = self.headers.get("X-Xiaomi-Proxy-Token")
+        lan = self.headers.get("X-Xiaomi-LAN-Proxy-Token")
+        if native is not None and lan is not None:
+            return False
+        provided = (native or lan or "").strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),
@@ -3083,7 +3089,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             )
             if not self._has_valid_cgi_proxy_token():
                 html = html.replace("__COMMUNITY_BASE_PATH__", base_prefix)
-            html = html.replace("__PLUGIN_MARKET_PATH__", f"/plugin/{self.zt_server.uid_num}/pluginhub/")
+                html = html.replace("__PLUGIN_MARKET_PATH__", f"/plugin/{self.zt_server.uid_num}/pluginhub/")
             headers: dict[str, str] = {}
             if new_token:
                 cookie_path = (base_prefix + "/") if base_prefix else "/"

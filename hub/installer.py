@@ -2160,7 +2160,7 @@ class HubInstaller:
             result[key] = {"version": ver, "managed": True}
         return result
 
-    def catalog_status(self) -> dict[str, Any]:
+    def catalog_status(self, *, market_prefix: str | None = None) -> dict[str, Any]:
         """Return verified catalog enriched with unified categories, navigation, install status, and official app coexistence."""
         try:
             catalog = load_verified_catalog(self.catalog_dir, self.public_key)
@@ -2183,7 +2183,7 @@ class HubInstaller:
             ui_key = str(pkg.get("uiKey") or pkg_id)
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
-            if self.community_only:
+            if self.community_only or market_prefix is not None:
                 bridge_active = _is_first_party_socket_bridge(raw_pkg)
                 st_file = self.state_dir / f"{pkg_id}.json"
                 if st_file.is_file() and not st_file.is_symlink():
@@ -2194,7 +2194,8 @@ class HubInstaller:
                     except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
                         bridge_active = False
                 if bridge_active:
-                    pkg["entryUrl"] = f"/plugin/{self.uid_num}/pluginhub/apps/{pkg_id}/index.html#/"
+                    prefix = market_prefix or f"/plugin/{self.uid_num}/pluginhub"
+                    pkg["entryUrl"] = f"{prefix}/apps/{pkg_id}/index.html#/"
 
             item_inv = inv.get(pkg_id)
             if not item_inv:

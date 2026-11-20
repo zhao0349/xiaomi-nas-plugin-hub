@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.5"
+PLUGIN_VERSION = "1.0.0-hub.6"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -2140,6 +2140,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _current_channel(self) -> str:
         if getattr(self.dm_server, "dev", False):
             return "dev"
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") and self._has_valid_cgi_proxy_token():
+            return "lan_panel"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
     def _issue_session(self) -> tuple[str, str]:
@@ -2182,7 +2184,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         expected = self.dm_server.cgi_proxy_token or self.dm_server.proxy_token
         if not expected:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native = self.headers.get("X-Xiaomi-Proxy-Token")
+        lan = self.headers.get("X-Xiaomi-LAN-Proxy-Token")
+        if native is not None and lan is not None:
+            return False
+        provided = (native or lan or "").strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import http.client
 import json
 import mimetypes
 import os
@@ -22,6 +23,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .installer import HubError, HubInstaller
+from .native_entry import MANAGED_APP_BRIDGES, page_request
 from .security import (
     BoundedRevocationStore,
     GraduatedRiskController,
@@ -772,6 +774,58 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             raise HubError(f"Field {field!r} must be a string")
         return val
 
+    def _serve_lan_plugin(self, base_prefix: str, req_path: str) -> None:
+        # The market authenticates every hop, including static files and POSTs.
+        # The child authenticates its own session and CSRF on each mutation.
+        self.close_connection = True
+        session = self._require_auth()
+        if session is None:
+            return
+        if session["channel"] != "lan_direct":
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
+            return
+        app_id = req_path.split("/", 3)[2]
+        bridge = MANAGED_APP_BRIDGES.get(app_id)
+        if bridge is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "PLUGIN_NOT_FOUND"})
+            return
+        if self.command == "POST" and not self._check_same_origin_headers():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
+            return
+        owner = self.hub_server.user_id
+        env = {
+            "USER": owner,
+            "REQUEST_URI": f"/plugin/{owner}/pluginhub" + self.path[len(base_prefix):],
+            "REQUEST_METHOD": self.command,
+            "REMOTE_ADDR": self._effective_client_ip(),
+        }
+        for name in ("Host", "Origin", "Sec-Fetch-Site", "User-Agent", "Cookie", "Content-Type",
+                     "Content-Length", "Transfer-Encoding", "X-CSRF-Token", bridge[2][1]):
+            values = self.headers.get_all(name, [])
+            if len(values) > 1:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
+                return
+            if values:
+                key = name.upper().replace("-", "_")
+                env[key if name in ("Content-Type", "Content-Length") else "HTTP_" + key] = values[0]
+        installer = self.hub_server.installer
+        try:
+            status, headers, body = page_request(
+                env, self.rfile, {"user_id": owner, "allowed_users": [owner]},
+                state_dir=installer.state_dir, nas_root=installer.root,
+                proxy_token=self.hub_server.cgi_proxy_token, lan_market_prefix=base_prefix,
+            )
+        except (OSError, http.client.HTTPException, SecurityBoundaryError):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"})
+            return
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
@@ -797,6 +851,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
                 )
+                return
+            if req_path.startswith("/apps/"):
+                self._serve_lan_plugin(base_prefix, req_path)
                 return
             if base_prefix and parsed_raw.path == base_prefix:
                 if self._has_conflicting_client_identity():
@@ -842,10 +899,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             if req_path == "/api/catalog":
-                if not self._require_auth(mutate=False):
+                session = self._require_auth(mutate=False)
+                if not session:
                     return
                 try:
-                    status_data = self.hub_server.installer.catalog_status()
+                    if session["channel"] == "lan_direct":
+                        status_data = self.hub_server.installer.catalog_status(market_prefix=base_prefix)
+                    else:
+                        status_data = self.hub_server.installer.catalog_status()
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -958,6 +1019,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
         base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if req_path.startswith("/apps/"):
+            self._serve_lan_plugin(base_prefix, req_path)
+            return
         if req_path == "/api/auth/login":
             if not self._check_same_origin_headers():
                 self._drain_small_request_body()

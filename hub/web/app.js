@@ -226,6 +226,14 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
     openPluginSeq++;
     stop();
   });
+  // M5c interim standalone pages also expose a return link. Close the managed
+  // view here so following it cannot nest the market inside its own iframe.
+  frame.addEventListener('load', () => {
+    frame.contentDocument?.querySelector('[data-return-to-market]')?.addEventListener('click', event => {
+      event.preventDefault();
+      returnBtn.click();
+    });
+  });
   return stop;
 }
 
