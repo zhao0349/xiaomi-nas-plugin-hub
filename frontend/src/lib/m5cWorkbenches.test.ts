@@ -1,9 +1,12 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ThemeProvider } from '../components/ThemeProvider.tsx';
+import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
-import { M5C_WORKBENCH_TABS } from '../workbenches/M5cWorkbenchHost.tsx';
+import { M5C_PLUGIN_METADATA, M5cWorkbenchHost } from '../workbenches/M5cWorkbenchHost.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
+import { FolderBrowserModal } from '../components/FolderBrowserModal.tsx';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,6 +33,7 @@ import {
   inferDownloadTaskName,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
+  normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
   openChangeAppIdFlow,
   openCloudLogoutModal,
@@ -40,9 +44,11 @@ import {
   removeTransientModalLayer,
   isExplicitDemoSearch,
   resolveCreateSubfolderAttempt,
+  resolveDockerctlOverviewRequestTarget,
   resolveInitialWorkbenchExecutionMode,
   resolvePluginOpenRoute,
   buildPcBackupCompanionRequestHeaders,
+  buildPcBackupDraftJob,
   PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
   PC_BACKUP_COMPANION_TOKEN_HEADER,
   resolvePcBackupCompanionToken,
@@ -130,34 +136,34 @@ test('Type B Task Completion ProgressBar stays blue at 95% and 100% confirming, 
 
 test('WebDAV task form direction toggle swaps route summary endpoints while connection change resets remote path', () => {
   let form = createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS);
-  form = setWebdavDirectoryPath(form, 'nas', '/MiShare/Photos');
+  form = setWebdavDirectoryPath(form, 'nas', '/nas/pool0/u10001/data/Photos');
   form = setWebdavDirectoryPath(form, 'remote', '/Backup/Photos');
 
   const uploadRoute = computeWebdavRouteSummary(form, SEED_WEBDAV_CONNECTIONS);
-  assert.equal(uploadRoute.source, 'NAS (/MiShare/Photos)');
+  assert.equal(uploadRoute.source, 'NAS (/nas/pool0/u10001/data/Photos)');
   assert.equal(uploadRoute.destination, '家庭备份盘 (/Backup/Photos)');
   assert.equal(canSaveWebdavTask(form), true);
 
   // Direction toggle only swaps source/destination, preserving both paths
   const downloadForm = setWebdavDirection(form, 'download');
-  assert.equal(downloadForm.nasPath, '/MiShare/Photos');
+  assert.equal(downloadForm.nasPath, '/nas/pool0/u10001/data/Photos');
   assert.equal(downloadForm.remotePath, '/Backup/Photos');
   const downloadRoute = computeWebdavRouteSummary(downloadForm, SEED_WEBDAV_CONNECTIONS);
   assert.equal(downloadRoute.source, '家庭备份盘 (/Backup/Photos)');
-  assert.equal(downloadRoute.destination, 'NAS (/MiShare/Photos)');
+  assert.equal(downloadRoute.destination, 'NAS (/nas/pool0/u10001/data/Photos)');
 
   // Connection switch preserves task name, direction, NAS path, and schedule, but resets remotePath
   const switchedForm = setWebdavConnection(form, 'conn-work', SEED_WEBDAV_CONNECTIONS);
   assert.equal(switchedForm.name, form.name);
   assert.equal(switchedForm.direction, 'upload');
-  assert.equal(switchedForm.nasPath, '/MiShare/Photos');
+  assert.equal(switchedForm.nasPath, '/nas/pool0/u10001/data/Photos');
   assert.equal(switchedForm.schedule, '6h');
   assert.equal(switchedForm.remotePath, '');
   assert.equal(switchedForm.remotePlaceholder, '请选择工作盘中的目录');
   assert.equal(canSaveWebdavTask(switchedForm), false);
 
   const switchedRoute = computeWebdavRouteSummary(switchedForm, SEED_WEBDAV_CONNECTIONS);
-  assert.equal(switchedRoute.source, 'NAS (/MiShare/Photos)');
+  assert.equal(switchedRoute.source, 'NAS (/nas/pool0/u10001/data/Photos)');
   assert.equal(switchedRoute.destination, '待选择');
 
   const reselectedForm = setWebdavDirectoryPath(switchedForm, 'remote', '/Projects/2026');
@@ -165,6 +171,21 @@ test('WebDAV task form direction toggle swaps route summary endpoints while conn
   assert.equal(
     computeWebdavRouteSummary(reselectedForm, SEED_WEBDAV_CONNECTIONS).destination,
     '工作盘 (/Projects/2026)',
+  );
+
+  // Leading/trailing spaces in remote folder names MUST be preserved verbatim across selection & summary
+  const spacePathForm = setWebdavDirectoryPath(switchedForm, 'remote', '/Archive ');
+  assert.equal(spacePathForm.remotePath, '/Archive ');
+  assert.equal(canSaveWebdavTask(spacePathForm), true);
+  assert.equal(
+    computeWebdavRouteSummary(spacePathForm, SEED_WEBDAV_CONNECTIONS).destination,
+    '工作盘 (/Archive )',
+  );
+  const leadingSpaceForm = setWebdavDirectoryPath(switchedForm, 'remote', '/ Photos');
+  assert.equal(leadingSpaceForm.remotePath, '/ Photos');
+  assert.equal(
+    computeWebdavRouteSummary(leadingSpaceForm, SEED_WEBDAV_CONNECTIONS).destination,
+    '工作盘 (/ Photos)',
   );
 });
 
@@ -259,7 +280,7 @@ test('qBittorrent task status filter and fault-tolerant download task name parse
       serverConfirmedCompleted: false,
       status: 'transferring' as const,
       category: 'downloading' as const,
-      savePath: '/MiShare/Downloads',
+      savePath: '/nas/pool0/u10001/data',
       peersText: '28/45',
     },
     {
@@ -273,7 +294,7 @@ test('qBittorrent task status filter and fault-tolerant download task name parse
       serverConfirmedCompleted: true,
       status: 'completed' as const,
       category: 'completed' as const,
-      savePath: '/MiShare/Downloads',
+      savePath: '/nas/pool0/u10001/data',
       peersText: '0/12',
     },
   ];
@@ -343,7 +364,7 @@ test('Cloud Sync dual-level logout modal switches copy and button in-place and i
   assert.equal(level2.primaryButtonLabel, '清理并退出');
   assert.equal(level2.primaryButtonTone, 'danger');
   assert.equal(level2.showCompletedPaths, true);
-  assert.ok(level2.formattedCompletedPaths.includes('NAS · /MiShare/Photos'));
+  assert.ok(level2.formattedCompletedPaths.includes('NAS · /nas/pool0/u10001/data/Photos'));
   assert.ok(level2.formattedCompletedPaths.includes('115 网盘 · /Backup/MiNAS_Photos'));
 
   // Test Level 1 logout preserves App ID and pauses unfinished tasks
@@ -560,28 +581,28 @@ test('Live mode initial CloudSync state is strictly unconfigured with zero fake 
 });
 
 test('FolderBrowserModal subfolder creation guard rejects fake directory creation in live mode and allows sandbox creation in demo mode', () => {
-  const dirs = ['/MiShare', '/MiShare/Photos'];
+  const dirs = ['/nas/pool0/u10001/data', '/nas/pool0/u10001/data/Photos'];
 
   const liveAttempt = resolveCreateSubfolderAttempt({
     executionMode: 'live',
-    currentPath: '/MiShare/Photos',
+    currentPath: '/nas/pool0/u10001/data/Photos',
     customSubfolder: '2026_RAW',
     availableDirs: dirs,
   });
   assert.equal(liveAttempt.allowed, false);
   assert.deepEqual(liveAttempt.nextDirectories, dirs);
-  assert.equal(liveAttempt.selectedPath, '/MiShare/Photos');
+  assert.equal(liveAttempt.selectedPath, '/nas/pool0/u10001/data/Photos');
   assert.ok(liveAttempt.message?.includes('真实设备模式'));
 
   const demoAttempt = resolveCreateSubfolderAttempt({
     executionMode: 'demo',
-    currentPath: '/MiShare/Photos',
+    currentPath: '/nas/pool0/u10001/data/Photos',
     customSubfolder: '2026_RAW',
     availableDirs: dirs,
   });
   assert.equal(demoAttempt.allowed, true);
-  assert.deepEqual(demoAttempt.nextDirectories, ['/MiShare', '/MiShare/Photos', '/MiShare/Photos/2026_RAW']);
-  assert.equal(demoAttempt.selectedPath, '/MiShare/Photos/2026_RAW');
+  assert.deepEqual(demoAttempt.nextDirectories, ['/nas/pool0/u10001/data', '/nas/pool0/u10001/data/Photos', '/nas/pool0/u10001/data/Photos/2026_RAW']);
+  assert.equal(demoAttempt.selectedPath, '/nas/pool0/u10001/data/Photos/2026_RAW');
   assert.ok(demoAttempt.message?.startsWith('[演示模拟]'));
 });
 
@@ -666,7 +687,7 @@ test('PCBackup bridge target enforces fail-closed deviceScope==="local_pc" and c
   // NAS deviceScope rejected
   const nasScopeRejected = resolvePcBackupFolderBridgeOutcome({
     ok: true,
-    path: '/MiShare/Photos',
+    path: '/nas/pool0/u10001/data/Photos',
     deviceScope: 'nas',
     bridgeSource: 'native_host',
   });
@@ -791,14 +812,548 @@ test('index.css defines all M5c workbench interactive class selectors and valid 
   }
 });
 
-test('M5C_WORKBENCH_TABS managed ports match adapters/<id>/spec.json 1:1', () => {
+test('M5C_PLUGIN_METADATA managed ports match adapters/<id>/spec.json 1:1', () => {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const adaptersRoot = path.resolve(currentDir, '../../../adapters');
 
-  for (const tab of M5C_WORKBENCH_TABS) {
-    const specPath = path.join(adaptersRoot, tab.id, 'spec.json');
+  for (const meta of M5C_PLUGIN_METADATA) {
+    const specPath = path.join(adaptersRoot, meta.id, 'spec.json');
     const spec = JSON.parse(fs.readFileSync(specPath, 'utf8')) as { id: string; port: number };
-    assert.equal(tab.port, spec.port, `Port mismatch for ${tab.id}: expected ${spec.port}, got ${tab.port}`);
+    assert.equal(meta.port, spec.port, `Port mismatch for ${meta.id}: expected ${spec.port}, got ${meta.port}`);
   }
 });
 
+test('each first-party plugin workbench is strictly independent with only return-to-market navigation and zero sibling tabs', () => {
+  for (const meta of M5C_PLUGIN_METADATA) {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        ThemeProvider,
+        null,
+        React.createElement(M5cWorkbenchHost, {
+          activePluginId: meta.id,
+          initialExecutionMode: 'live',
+          onReturnToMarket: () => undefined,
+        }),
+      ),
+    );
+    assert.ok(html.includes('data-testid="m5c-return-market-btn"'));
+    assert.ok(html.includes('返回插件市场'));
+    assert.ok(html.includes(meta.label));
+    assert.ok(!html.includes('m5c-workbench-switcher'));
+    assert.ok(!html.includes('hg-m5c-switcher-bar'));
+    assert.ok(!html.includes('m5c-switch-'));
+    for (const sibling of M5C_PLUGIN_METADATA) {
+      if (sibling.id !== meta.id) {
+        assert.ok(
+          !html.includes(sibling.label),
+          `Plugin ${meta.id} must not render sibling plugin tab or reference "${sibling.label}"`,
+        );
+      }
+    }
+  }
+});
+
+test('Hub store entrypoints (main.tsx and App.tsx) do not bundle or contain any individual plugin UI', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const mainSrc = fs.readFileSync(path.resolve(currentDir, '../main.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(currentDir, '../App.tsx'), 'utf8');
+  for (const src of [mainSrc, appSrc]) {
+    assert.ok(!src.includes('DeviceManagerApp'), 'Hub store must not bundle DeviceManagerApp');
+    assert.ok(!src.includes('M5cWorkbenchHost'), 'Hub store must not bundle M5cWorkbenchHost');
+    assert.ok(!src.includes('DockerWorkbench'), 'Hub store must not bundle DockerWorkbench');
+    assert.ok(!src.includes('PcBackupWorkbench'), 'Hub store must not bundle PcBackupWorkbench');
+    assert.ok(!src.includes('CloudSyncWorkbench'), 'Hub store must not bundle CloudSyncWorkbench');
+  }
+});
+
+test('normalizeDockerOverviewPayload and DockerWorkbench preserve restarting state, images, and composeStacks in live mode', () => {
+  assert.equal(normalizeDockerOverviewPayload(null), null);
+  assert.equal(normalizeDockerOverviewPayload({ containers: 'bad' }), null);
+
+  const normalized = normalizeDockerOverviewPayload({
+    containers: [
+      {
+        id: 'c-1',
+        name: 'miot_central',
+        image: 'mi/central:1.0',
+        state: 'running',
+        statusText: 'Up 2d',
+        ports: 'host',
+        cpuPercent: 1.5,
+        memoryText: '32 MB',
+        restartPolicy: 'always',
+      },
+      {
+        id: 'c-2',
+        name: 'jellyfin',
+        image: 'jellyfin/jellyfin:latest',
+        state: 'restarting',
+        statusText: 'Restarting (1)',
+        ports: '8096:8096/tcp',
+        cpuPercent: 0,
+        memoryText: '0 B',
+        restartPolicy: 'unless-stopped',
+      },
+    ],
+    images: [
+      {
+        id: 'sha256:112233',
+        repository: 'jellyfin/jellyfin',
+        tag: 'latest',
+        sizeText: '950 MB',
+        pulledAtMs: 1700000000000,
+        createdAtMs: 1690000000000,
+        pulledAtLabel: '2026-11-10 00:00 UTC',
+        createdAtLabel: '7 days ago',
+        inUse: true,
+      },
+    ],
+    composeStacks: [
+      { name: 'media-stack', updatedAt: 1700000000 },
+      { name: '', updatedAt: 0 },
+    ],
+  });
+  assert.ok(normalized !== null);
+  assert.equal(normalized.containers[0].protectedSystem, true);
+  assert.equal(normalized.containers[1].state, 'restarting');
+  assert.equal(normalized.containers[1].restartPolicy, 'unless-stopped');
+  assert.equal(normalized.images.length, 1);
+  assert.equal(normalized.images[0].inUse, true);
+  assert.deepEqual(normalized.composeStacks, [{ name: 'media-stack', updatedAt: 1700000000 }]);
+  assert.deepEqual(normalized.unconfirmedComposeDeployments, []);
+
+  const liveHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: normalized,
+    }),
+  );
+  assert.ok(liveHtml.includes('◌ 重启中'));
+  assert.ok(liveHtml.includes('1 个'));
+  assert.ok(liveHtml.includes('已同步真实镜像快照 · 1 个使用中'));
+  assert.ok(liveHtml.includes('1 栈'));
+  assert.ok(liveHtml.includes('已部署栈：media-stack'));
+  assert.ok(!liveHtml.includes('data-testid="docker-unconfirmed-compose-banner"'));
+
+  const pendingNormalized = normalizeDockerOverviewPayload({
+    containers: [],
+    images: [],
+    composeStacks: [
+      { name: 'media-stack', updatedAt: 1700000100, pendingUpdate: true },
+    ],
+    unconfirmedComposeDeployments: [
+      { name: 'fresh-stack', kind: 'create', updatedAt: 1700000200 },
+      { name: 'media-stack', kind: 'update', updatedAt: 1700000300 },
+    ],
+  });
+  assert.ok(pendingNormalized !== null);
+  assert.deepEqual(pendingNormalized.composeStacks, [
+    { name: 'media-stack', updatedAt: 1700000100, pendingUpdate: true },
+  ]);
+  assert.deepEqual(pendingNormalized.unconfirmedComposeDeployments, [
+    { name: 'fresh-stack', kind: 'create', updatedAt: 1700000200 },
+    { name: 'media-stack', kind: 'update', updatedAt: 1700000300 },
+  ]);
+
+  const pendingHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: pendingNormalized,
+    }),
+  );
+  assert.ok(pendingHtml.includes('1 栈 · 2 待确认'));
+  assert.ok(pendingHtml.includes('media-stack（有待确认更新）'));
+  assert.ok(pendingHtml.includes('data-testid="docker-unconfirmed-compose-banner"'));
+  assert.ok(pendingHtml.includes('fresh-stack（新建待确认）'));
+  assert.ok(pendingHtml.includes('media-stack（更新待确认）'));
+});
+
+test('round3: isProtectedDockerContainer matches comma-separated aliases and resolveCreateSubfolderAttempt preserves boundary spaces while blocking traversal/DEL', () => {
+  assert.equal(isProtectedDockerContainer('/helper,/miot_central'), true);
+  assert.equal(isProtectedDockerContainer('sidecar, MIOT_CENTRAL '), true);
+  assert.equal(isProtectedDockerContainer('helper, jellyfin'), false);
+
+  const dirs = ['/nas/pool0/u10001/data/Photos'];
+  const trailRes = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: '2026 ',
+    availableDirs: dirs,
+  });
+  assert.equal(trailRes.allowed, true);
+  assert.equal(trailRes.nextPath, '/nas/pool0/u10001/data/Photos/2026 ');
+
+  const leadRes = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: ' 2026',
+    availableDirs: dirs,
+  });
+  assert.equal(leadRes.allowed, true);
+  assert.equal(leadRes.nextPath, '/nas/pool0/u10001/data/Photos/ 2026');
+
+  for (const badSub of ['../../etc', 'a/b', 'a\\b', '.', '..', 'bad\x7fname']) {
+    const badRes = resolveCreateSubfolderAttempt({
+      executionMode: 'demo',
+      currentPath: '/nas/pool0/u10001/data/Photos',
+      customSubfolder: badSub,
+      availableDirs: dirs,
+    });
+    assert.equal(badRes.allowed, false);
+    assert.equal(badRes.nextPath, null);
+    assert.deepEqual(badRes.nextDirectories, dirs);
+  }
+
+  const emptyBaseRes = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '',
+    customSubfolder: 'ValidSub',
+    availableDirs: [],
+  });
+  assert.equal(emptyBaseRes.allowed, false);
+  assert.equal(emptyBaseRes.nextPath, null);
+  assert.equal(emptyBaseRes.message, '请先选择父级目录后再新建子目录');
+});
+
+test('PcBackup folder bridge and draft job preserve trailing/leading boundary spaces without trimming', () => {
+  const blankOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '   ',
+    deviceScope: 'local_pc',
+    bridgeSource: 'native_host',
+  });
+  assert.equal(blankOutcome.ok, false);
+  assert.equal(blankOutcome.selectedPath, '');
+
+  const noSpaceOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '/home/Archive',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  const trailingSpaceOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: true,
+    path: '/home/Archive ',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  assert.equal(noSpaceOutcome.ok, true);
+  assert.equal(noSpaceOutcome.selectedPath, '/home/Archive');
+  assert.equal(trailingSpaceOutcome.ok, true);
+  assert.equal(trailingSpaceOutcome.selectedPath, '/home/Archive ');
+  assert.equal(trailingSpaceOutcome.notice, '已从这台电脑选择源目录：/home/Archive ');
+  assert.notEqual(noSpaceOutcome.selectedPath, trailingSpaceOutcome.selectedPath);
+
+  const nasNoSpace = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: 'Archive',
+    availableDirs: ['/nas/pool0/u10001/data/Photos'],
+  });
+  const nasTrailingSpace = resolveCreateSubfolderAttempt({
+    executionMode: 'demo',
+    currentPath: '/nas/pool0/u10001/data/Photos',
+    customSubfolder: 'Archive ',
+    availableDirs: ['/nas/pool0/u10001/data/Photos'],
+  });
+  assert.equal(nasNoSpace.nextPath, '/nas/pool0/u10001/data/Photos/Archive');
+  assert.equal(nasTrailingSpace.nextPath, '/nas/pool0/u10001/data/Photos/Archive ');
+
+  const blankDraft = buildPcBackupDraftJob({
+    sourcePath: '   ',
+    nasTargetPath: '/nas/pool0/u10001/data/Photos/Archive ',
+    schedule: '6h',
+    executionMode: 'demo',
+    nowMs: 1001,
+  });
+  assert.equal(blankDraft.ok, false);
+  assert.equal(blankDraft.job, null);
+
+  const draftNoSpace = buildPcBackupDraftJob({
+    sourcePath: noSpaceOutcome.selectedPath,
+    nasTargetPath: nasNoSpace.nextPath!,
+    schedule: '6h',
+    executionMode: 'demo',
+    nowMs: 1002,
+  });
+  const draftTrailingSpace = buildPcBackupDraftJob({
+    sourcePath: trailingSpaceOutcome.selectedPath,
+    nasTargetPath: nasTrailingSpace.nextPath!,
+    schedule: '6h',
+    executionMode: 'demo',
+    nowMs: 1003,
+  });
+  assert.equal(draftNoSpace.ok, true);
+  assert.equal(draftNoSpace.job?.sourcePath, '/home/Archive');
+  assert.equal(draftNoSpace.job?.nasTargetPath, '/nas/pool0/u10001/data/Photos/Archive');
+  assert.equal(draftTrailingSpace.ok, true);
+  assert.equal(draftTrailingSpace.job?.sourcePath, '/home/Archive ');
+  assert.equal(draftTrailingSpace.job?.nasTargetPath, '/nas/pool0/u10001/data/Photos/Archive ');
+  assert.ok(
+    draftTrailingSpace.notice?.includes('/home/Archive  → NAS (/nas/pool0/u10001/data/Photos/Archive )') ||
+      draftTrailingSpace.notice?.includes('/home/Archive  →') ||
+      draftTrailingSpace.notice?.includes('/home/Archive '),
+  );
+  assert.equal(
+    draftTrailingSpace.notice,
+    '[演示模拟] 已创建 PC 备份任务：/home/Archive  → NAS (/nas/pool0/u10001/data/Photos/Archive )（仅前端交互沙箱演示，未修改真实 NAS 或云端数据）',
+  );
+});
+
+test('round1 batch4: modal backdrop z-index, ShadowRoot theme/focus isolation, child modal gating, and AdaptivePicker breakpoint reset', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const indexCss = fs.readFileSync(path.resolve(currentDir, '../index.css'), 'utf8');
+  const themeSrc = fs.readFileSync(path.resolve(currentDir, '../components/ThemeProvider.tsx'), 'utf8');
+  const modalStackSrc = fs.readFileSync(path.resolve(currentDir, '../components/ModalStack.tsx'), 'utf8');
+  const focusHookSrc = fs.readFileSync(path.resolve(currentDir, '../components/useModalKeyboardFocus.ts'), 'utf8');
+  const pickerSrc = fs.readFileSync(path.resolve(currentDir, '../components/AdaptivePicker.tsx'), 'utf8');
+  const dlSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/DownloadWorkbench.tsx'), 'utf8');
+  const csSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/CloudSyncWorkbench.tsx'), 'utf8');
+  const wdSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/WebdavWorkbench.tsx'), 'utf8');
+  const dmSrc = fs.readFileSync(path.resolve(currentDir, '../DeviceManagerApp.tsx'), 'utf8');
+
+  const backdropMatch = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/);
+  assert.ok(backdropMatch !== null, 'Expected .hg-modal-backdrop CSS block');
+  assert.match(backdropMatch[0], /z-index:\s*190;/, '.hg-modal-backdrop must set z-index: 190 above .hg-topbar');
+
+  assert.ok(themeSrc.includes('themeTarget'), 'ThemeProvider must accept optional ShadowRoot themeTarget');
+  assert.ok(dmSrc.includes('themeTarget={context?.shadowHost}'), 'DeviceManagerApp must isolate ThemeProvider via shadowHost');
+
+  assert.ok(modalStackSrc.includes('rootNodeRef'), 'ModalStackHost must preserve owning ShadowRoot across close');
+  assert.ok(modalStackSrc.includes('currentRoot.activeElement'), 'ModalStackHost Tab trap must check ShadowRoot activeElement');
+
+  assert.ok(focusHookSrc.includes('rootNodeRef'), 'useModalKeyboardFocus must cache owning ShadowRoot across close');
+  assert.ok(
+    focusHookSrc.includes("currentRoot && 'activeElement' in currentRoot"),
+    'useModalKeyboardFocus must check ShadowRoot activeElement before focusing fallback',
+  );
+
+  assert.ok(pickerSrc.includes('composedPath'), 'AdaptivePicker outside-click must use composedPath for ShadowRoot');
+  assert.ok(
+    pickerSrc.includes('cancelMobilePickerDraft(prev)'),
+    'AdaptivePicker must reset open desktop/mobile draft when crossing 640px breakpoint',
+  );
+
+  assert.ok(dlSrc.includes('restoreNewTaskTriggerFocus'), 'DownloadWorkbench must restore trigger focus on close');
+  assert.ok(dlSrc.includes('disabled: folderModalOpen'), 'DownloadWorkbench must gate parent modal focus trap while child folder modal is open');
+  assert.ok(
+    csSrc.includes('disabled: folderPickerTarget !== null') &&
+      csSrc.includes("aria-modal={folderPickerTarget === null ? 'true' : undefined}"),
+    'CloudSyncWorkbench must gate parent modal while FolderBrowserModal is open',
+  );
+  assert.ok(
+    wdSrc.includes('restoreTaskTriggerFocus') && wdSrc.includes('disabled: folderPickerTarget !== null'),
+    'WebdavWorkbench must restore trigger focus and gate parent modal while child modal is open',
+  );
+});
+
+test('round2 batch3: frontend ShadowRoot canvas/font, Docker overview route/session, CloudSync live guards, empty FolderBrowserModal, and Escape layer isolation', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const indexCss = fs.readFileSync(path.resolve(currentDir, '../index.css'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(currentDir, '../App.tsx'), 'utf8');
+  const modalStackSrc = fs.readFileSync(path.resolve(currentDir, '../components/ModalStack.tsx'), 'utf8');
+  const pickerSrc = fs.readFileSync(path.resolve(currentDir, '../components/AdaptivePicker.tsx'), 'utf8');
+  const csSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/CloudSyncWorkbench.tsx'), 'utf8');
+
+  // CSS canvas + font stack on :host, .hg-app-shell, and .managed-plugin-host, plus ThemeProvider cross-root sync
+  const themeSrc = fs.readFileSync(path.resolve(currentDir, '../components/ThemeProvider.tsx'), 'utf8');
+  assert.ok(themeSrc.includes('hg-theme-change') && themeSrc.includes("window.addEventListener('storage'"));
+  const hostRule = indexCss.match(/:host\s*\{[^}]*\}/);
+  assert.ok(hostRule && hostRule[0].includes('var(--bg-canvas') && hostRule[0].includes('Plus Jakarta Sans'));
+  const appShellRule = indexCss.match(/\.hg-app-shell\s*\{[^}]*\}/);
+  assert.ok(appShellRule && appShellRule[0].includes('var(--bg-canvas)') && appShellRule[0].includes('Plus Jakarta Sans'));
+  const managedHostRule = indexCss.match(/\.managed-plugin-host\s*\{[^}]*\}/);
+  assert.ok(managedHostRule && managedHostRule[0].includes('var(--bg-ambient-1') && managedHostRule[0].includes('Plus Jakarta Sans'));
+
+  // AdaptivePicker registers desktop popover in activeTransientModalStack & ModalStack decouples autofocus from busy
+  assert.ok(pickerSrc.includes('registerTransientModalLayer') && pickerSrc.includes('isTransientModalLayerTop'));
+  assert.ok(modalStackSrc.includes('busyRef') && modalStackSrc.includes('[topModalId]'));
+
+  // App.tsx fetchCatalog uses sequence + AbortController + sessionTokenRef (no sessionToken dependency loop)
+  assert.ok(
+    appSrc.includes('catalogSeqRef') && appSrc.includes('catalogAbortRef') && appSrc.includes('sessionTokenRef'),
+  );
+
+  // Docker overview request resolution handles /dockerctl without trailing slash, Windows drive prefix, Hub proxy & X-Dockerctl-Session
+  assert.deepEqual(
+    resolveDockerctlOverviewRequestTarget('/C:/plugin/10001/dockerctl', '__COMMUNITY_BASE_PATH__', '__SESSION_TOKEN__'),
+    {
+      basePath: '/plugin/10001/dockerctl',
+      url: '/plugin/10001/dockerctl/api/overview',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  assert.deepEqual(
+    resolveDockerctlOverviewRequestTarget(
+      '/index.html',
+      '/C:/plugin/10001/pluginhub/apps/dockerctl/',
+      'dk-sess-123',
+    ),
+    {
+      basePath: '/plugin/10001/pluginhub/apps/dockerctl',
+      url: '/plugin/10001/pluginhub/apps/dockerctl/api/overview',
+      headers: { Accept: 'application/json', 'X-Dockerctl-Session': 'dk-sess-123' },
+    },
+  );
+  assert.equal(resolveDockerctlOverviewRequestTarget('/', '__COMMUNITY_BASE_PATH__', 'dk-sess-123'), null);
+
+  // FolderBrowserModal empty directory list in live mode renders explicit empty placeholder and disables subfolder creation
+  const emptyFolderHtml = renderToStaticMarkup(
+    React.createElement(FolderBrowserModal, {
+      modalId: 'test-empty-folder',
+      title: '选择 NAS 目录',
+      storageLabel: '小米 NAS',
+      directories: [],
+      initialPath: '',
+      executionMode: 'live',
+      onCancel: () => undefined,
+      onConfirm: () => undefined,
+    }),
+  );
+  assert.ok(emptyFolderHtml.includes('未选择目录'));
+  assert.ok(emptyFolderHtml.includes('data-testid="folder-browser-empty-list"'));
+
+  // CloudSyncWorkbench live mode gates rescan_qr and qr_refresh before mutating into demo QR state
+  const liveCloudHtml = renderToStaticMarkup(
+    React.createElement(CloudSyncWorkbench, {
+      providerId: '115sync',
+      executionMode: 'live',
+    }),
+  );
+  assert.ok(liveCloudHtml.includes('data-testid="cloudsync-workbench-115sync"'));
+  assert.ok(
+    csSrc.includes("if (action === 'rescan_qr') {\n      if (executionMode === 'live')") ||
+      csSrc.includes("if (action === 'rescan_qr') {\r\n      if (executionMode === 'live')"),
+  );
+  assert.ok(csSrc.includes('刷新${providerMeta.providerName}扫码授权码'));
+});
+
+test('round1 self-audit: Docker live compose/logs isolation, non-finite overview clamp, empty NAS dirs, and Hub App 401/logout controls', () => {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const appSrc = fs.readFileSync(path.resolve(currentDir, '../App.tsx'), 'utf8');
+  const dkSrc = fs.readFileSync(path.resolve(currentDir, '../workbenches/DockerWorkbench.tsx'), 'utf8');
+  const m5cSrc = fs.readFileSync(path.resolve(currentDir, './m5cWorkbenches.ts'), 'utf8');
+
+  // 1. Live DockerWorkbench starts with empty Compose YAML and disabled deploy button
+  const dkLiveHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      executionMode: 'live',
+      initialLiveSnapshot: {
+        containers: [],
+        images: [],
+        composeStacks: [],
+        unconfirmedComposeDeployments: [],
+      },
+    }),
+  );
+  assert.ok(!dkLiveHtml.includes('media-stack'));
+  assert.ok(!dkLiveHtml.includes('jellyfin-hw'));
+  assert.ok(dkSrc.includes('/api/containers/logs'));
+  assert.ok(!dkSrc.includes('[2026-11-09 08:15:02]') || dkSrc.includes("executionMode === 'demo'"));
+
+  // 2. normalizeDockerOverviewPayload clamps non-finite numeric fields to 0
+  const clamped = normalizeDockerOverviewPayload({
+    containers: [
+      {
+        id: 'c1',
+        name: 'web1',
+        image: 'nginx:1.25',
+        state: 'running',
+        cpuPercent: Number.NaN,
+      },
+    ],
+    images: [
+      {
+        id: 'sha256:1',
+        repository: 'nginx',
+        tag: '1.25',
+        pulledAtMs: Number.POSITIVE_INFINITY,
+        createdAtMs: Number.NaN,
+      },
+    ],
+    composeStacks: [{ name: 'st1', updatedAt: Number.NaN }],
+    unconfirmedComposeDeployments: [{ name: 'st2', kind: 'create', updatedAt: Number.POSITIVE_INFINITY }],
+  });
+  assert.ok(clamped !== null);
+  assert.equal(clamped.containers[0].cpuPercent, 0);
+  assert.equal(clamped.images[0].pulledAtMs, 0);
+  assert.equal(clamped.images[0].createdAtMs, 0);
+  assert.equal(clamped.composeStacks[0].updatedAt, 0);
+  assert.equal(clamped.unconfirmedComposeDeployments[0].updatedAt, 0);
+
+  // 3. EMPTY_NAS_DIRECTORIES constant & Hub App.tsx 401 session reset + LAN logout button
+  assert.ok(m5cSrc.includes('export const EMPTY_NAS_DIRECTORIES'));
+  assert.ok(appSrc.includes('const clearAuthSession'));
+  assert.ok(appSrc.includes('resp.status === 401'));
+  assert.ok(appSrc.includes('id="lanLogoutBtn"'));
+  assert.ok(appSrc.includes("hubUrl('api/auth/logout')"));
+});
+
+
+test('PCBackup companion bridge distinguishes cancel, 429 rate-limit, 503 picker-unavailable, and payload.ok===false', () => {
+  // 1. User cancelled native folder dialog (HTTP 200 { ok: false, cancelled: true, deviceScope: "local_pc" })
+  const cancelledOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    cancelled: true,
+    path: null,
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    status: 200,
+    companionToken: 'tok-1234',
+  });
+  assert.equal(cancelledOutcome.ok, false);
+  assert.equal(cancelledOutcome.cancelled, true);
+  assert.equal(cancelledOutcome.error, null);
+  assert.equal(cancelledOutcome.notice, '已取消本机目录选择');
+
+  // 2. Cancelled with deviceScope="nas" still fails closed as NAS rejection
+  const nasCancelled = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    cancelled: true,
+    path: null,
+    deviceScope: 'nas',
+    bridgeSource: 'local_companion',
+    status: 200,
+    companionToken: 'tok-1234',
+  });
+  assert.equal(nasCancelled.ok, false);
+  assert.notEqual(nasCancelled.cancelled, true);
+  assert.ok(nasCancelled.error?.includes('deviceScope="nas"'));
+
+  // 3. HTTP 429 COMPANION_RATE_LIMITED reports rate-limit wait time instead of unreachable
+  const rateLimited = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    status: 429,
+    errorCode: 'COMPANION_RATE_LIMITED',
+    retryAfterSec: 42,
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  assert.equal(rateLimited.ok, false);
+  assert.ok(rateLimited.error?.includes('HTTP 429'));
+  assert.ok(rateLimited.error?.includes('42 秒'));
+
+  // 4. HTTP 503 FOLDER_PICKER_UNAVAILABLE surfaces picker unavailability instead of unreachable
+  const pickerUnavailable = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    status: 503,
+    errorCode: 'FOLDER_PICKER_UNAVAILABLE',
+    errorMessage: '桌面目录选择器当前不可用（请检查桌面环境或 tkinter 支持）',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  assert.equal(pickerUnavailable.ok, false);
+  assert.ok(pickerUnavailable.error?.includes('桌面目录选择器当前不可用'));
+
+  // 5. PcBackupWorkbench source enforces payloadOk === true alongside res.ok and handles cancelled cleanly
+  const pcbSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'frontend/src/workbenches/PcBackupWorkbench.tsx'),
+    'utf8',
+  );
+  assert.ok(pcbSrc.includes('ok: res.ok && payloadOk === true'));
+  assert.ok(pcbSrc.includes('if (outcome.cancelled)'));
+});

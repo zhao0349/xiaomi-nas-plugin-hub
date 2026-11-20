@@ -22,11 +22,12 @@ export function resolveHubBasePrefix(
   pathname: string,
   injectedPrefix?: string | null,
 ): string {
-  const trimmedInjected = (injectedPrefix ?? '').trim();
+  const trimmedInjected = (injectedPrefix ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
   if (trimmedInjected.startsWith('/plugin/')) {
     return trimmedInjected.replace(/\/+$/, '');
   }
-  const match = (pathname || '').match(HUB_PATH_REGEX);
+  const cleanPathname = (pathname || '').replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+  const match = cleanPathname.match(HUB_PATH_REGEX);
   return match ? match[1] : '';
 }
 
@@ -35,8 +36,47 @@ export function resolveHubBasePrefix(
  * Never allows a Windows drive prefix or parent-directory escape into API/asset URLs.
  */
 export function buildHubResourceUrl(prefix: string, relativePath: string): string {
-  const cleanRel = relativePath.replace(/^\/+/, '');
-  const cleanPrefix = prefix.replace(/\/+$/, '');
+  const cleanPrefix = (prefix ?? '')
+    .trim()
+    .replace(/^\/[A-Za-z]:(?=\/|$)/, '')
+    .replace(/\/+$/, '');
+  if (
+    cleanPrefix &&
+    (cleanPrefix.includes('\\') ||
+      /^\/\//.test(cleanPrefix) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(cleanPrefix) ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(cleanPrefix))
+  ) {
+    throw new Error('Invalid Hub base prefix');
+  }
+
+  const rawRel = (relativePath ?? '').trim();
+  if (rawRel) {
+    if (
+      /^\/\//.test(rawRel) ||
+      /^\/?[A-Za-z]:(?:[\\/]|$)/.test(rawRel) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawRel) ||
+      rawRel.includes('\\')
+    ) {
+      throw new Error('Invalid Hub resource path');
+    }
+    const pathOnly = rawRel.split(/[?#]/)[0];
+    let decodedPath = pathOnly;
+    try {
+      decodedPath = decodeURIComponent(pathOnly);
+    } catch {
+      throw new Error('Invalid Hub resource path');
+    }
+    if (
+      decodedPath.includes('\\') ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+    ) {
+      throw new Error('Invalid Hub resource path');
+    }
+  }
+
+  const cleanRel = rawRel.replace(/^\/+/, '');
   if (!cleanPrefix) {
     return cleanRel ? `./${cleanRel}` : './';
   }
@@ -136,5 +176,86 @@ export function detectRuntimeCapabilities(
     clipboardWrite,
     directoryPicker,
     reducedMotion,
+  };
+}
+
+export interface LanLoginPayload {
+  userId: string;
+  token: string;
+  totpCode?: string;
+}
+
+/**
+ * Builds the `/api/auth/login` JSON payload while preserving leading/trailing whitespace
+ * in `adminToken` (so valid passwords with boundary spaces match the exact stored PBKDF2 digest),
+ * while trimming `userId` and optional `totpCode`.
+ */
+export function buildLanLoginPayload(
+  userId: string,
+  adminToken: string,
+  totpCode?: string,
+): LanLoginPayload | null {
+  const trimmedUser = userId.trim();
+  const trimmedTotp = (totpCode ?? '').trim();
+  if (!trimmedUser || !adminToken.trim()) {
+    return null;
+  }
+  const payload: LanLoginPayload = {
+    userId: trimmedUser,
+    token: adminToken,
+  };
+  if (trimmedTotp) {
+    payload.totpCode = trimmedTotp;
+  }
+  return payload;
+}
+
+export interface LanLogoutOutcome {
+  confirmed: boolean;
+  clearLocalSession: boolean;
+  message: string;
+}
+
+/**
+ * Classifies the result of `POST /api/auth/logout` so the UI only reports logout
+ * success after the server confirms session revocation (or reports 401 already invalid).
+ * On network or server errors, the browser HttpOnly cookie may still be active, so local
+ * tokens are preserved for retry and the user is explicitly warned.
+ */
+export function resolveLanLogoutOutcome(params: {
+  networkError?: boolean;
+  httpStatus?: number;
+  payloadOk?: boolean | null;
+  serverError?: string | null;
+}): LanLogoutOutcome {
+  if (params.networkError) {
+    return {
+      confirmed: false,
+      clearLocalSession: false,
+      message: '退出登录请求未送达服务端，浏览器会话可能仍有效，请检查网络后重试',
+    };
+  }
+  const status = typeof params.httpStatus === 'number' ? params.httpStatus : 0;
+  if (status >= 200 && status < 300 && params.payloadOk === true) {
+    return {
+      confirmed: true,
+      clearLocalSession: true,
+      message: '已退出局域网管理会话',
+    };
+  }
+  if (status === 401) {
+    return {
+      confirmed: true,
+      clearLocalSession: true,
+      message: '当前局域网管理会话已失效，请重新登录',
+    };
+  }
+  const detail = (params.serverError ?? '').trim();
+  return {
+    confirmed: false,
+    clearLocalSession: false,
+    message: detail
+      ? `服务端未能确认退出登录（${detail}），请重试`
+      : `服务端未能确认退出登录（HTTP ${status || '异常'}），请重试`,
   };
 }

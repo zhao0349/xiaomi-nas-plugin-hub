@@ -15,6 +15,7 @@ import {
   connectCloudSyncAccount,
   createInitialCloudSyncState,
   DEFAULT_NAS_DIRECTORIES,
+  EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   formatWorkbenchMutationFeedback,
@@ -61,19 +62,29 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskName, setNewTaskName] = useState<string>(`${providerMeta.providerName}增量同步`);
   const [newTaskDirection, setNewTaskDirection] = useState<WebdavDirection>('upload');
-  const [newTaskNasPath, setNewTaskNasPath] = useState<string>('/MiShare/Photos');
-  const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('/Backup/MiNAS_Photos');
+  const [newTaskNasPath, setNewTaskNasPath] = useState<string>(() =>
+    executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '',
+  );
+  const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>(() =>
+    executionMode === 'demo' ? '/Backup/MiNAS_Photos' : '',
+  );
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'cloud' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setState(createInitialCloudSyncState(providerId, executionMode));
+    setGuideExpanded(false);
     setHadPreviousConnection(executionMode === 'demo');
+    setNewTaskName(`${providerMeta.providerName}增量同步`);
+    setNewTaskDirection('upload');
+    setNewTaskNasPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
+    setNewTaskCloudPath(executionMode === 'demo' ? '/Backup/MiNAS_Photos' : '');
+    setNewTaskSchedule('6h');
     setNewTaskModalOpen(false);
     setFolderPickerTarget(null);
     setNotice(null);
-  }, [providerId, executionMode]);
+  }, [providerId, executionMode, providerMeta.providerName]);
 
   const logoutDialogRef = useRef<HTMLDivElement | null>(null);
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
@@ -94,8 +105,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     isOpen: newTaskModalOpen,
     dialogRef: newTaskDialogRef,
     triggerElementId: 'cloudsync-open-new-task-btn',
+    disabled: folderPickerTarget !== null,
     onCancel: () => {
-      setNewTaskModalOpen(false);
+      if (folderPickerTarget === null) {
+        setNewTaskModalOpen(false);
+      }
     },
   });
 
@@ -112,25 +126,27 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     const raw = state.appIdInput.trim();
     setState((prev) => startVerifyAppId(prev, raw));
 
-    if (!raw || raw.toLowerCase().includes('invalid') || raw.length < 4) {
+    if (!raw) {
       setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'));
       return;
     }
-    if (
-      executionMode === 'live' ||
-      raw.toLowerCase().includes('neterr') ||
-      raw.toLowerCase().includes('timeout')
-    ) {
+    if (executionMode === 'live') {
       setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
-      if (executionMode === 'live') {
-        setNotice(
-          formatWorkbenchMutationFeedback(
-            'live',
-            `${providerMeta.providerName} App ID 服务端预校验`,
-            '',
-          ).message,
-        );
-      }
+      setNotice(
+        formatWorkbenchMutationFeedback(
+          'live',
+          `${providerMeta.providerName} App ID 服务端预校验`,
+          '',
+        ).message,
+      );
+      return;
+    }
+    if (raw.toLowerCase().includes('invalid') || raw.length < 4) {
+      setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'));
+      return;
+    }
+    if (raw.toLowerCase().includes('neterr') || raw.toLowerCase().includes('timeout')) {
+      setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
       return;
     }
 
@@ -159,6 +175,16 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     if (action === 'rescan_qr') {
+      if (executionMode === 'live') {
+        setNotice(
+          formatWorkbenchMutationFeedback(
+            'live',
+            `重新获取${providerMeta.providerName}扫码授权码`,
+            '',
+          ).message,
+        );
+        return;
+      }
       setState((prev) => ({
         ...prev,
         phase: 'qr_connecting',
@@ -498,13 +524,23 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary hg-btn-sm"
-                    onClick={() =>
+                    onClick={() => {
+                      if (executionMode === 'live') {
+                        setNotice(
+                          formatWorkbenchMutationFeedback(
+                            'live',
+                            `刷新${providerMeta.providerName}扫码授权码`,
+                            '',
+                          ).message,
+                        );
+                        return;
+                      }
                       setState((prev) => ({
                         ...prev,
                         qrExpired: false,
                         qrCodeToken: `${providerId}-qr-${Date.now()}`,
-                      }))
-                    }
+                      }));
+                    }}
                     data-testid="cloudsync-qr-refresh-btn"
                   >
                     二维码已过期 · 重新获取
@@ -1015,7 +1051,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             ref={newTaskDialogRef}
             className="hg-modal-dialog"
             role="dialog"
-            aria-modal="true"
+            aria-modal={folderPickerTarget === null ? 'true' : undefined}
             aria-labelledby="cloudsync-new-task-modal-title"
           >
             <div className="hg-modal-header">
@@ -1162,7 +1198,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             folderPickerTarget === 'nas' ? '小米 NAS 本地存储池' : providerMeta.providerName
           }
           directories={
-            folderPickerTarget === 'nas' ? DEFAULT_NAS_DIRECTORIES : DEFAULT_CLOUD_DIRECTORIES
+            folderPickerTarget === 'nas'
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
+              : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
           }
           initialPath={folderPickerTarget === 'nas' ? newTaskNasPath : newTaskCloudPath}
           triggerElementId={

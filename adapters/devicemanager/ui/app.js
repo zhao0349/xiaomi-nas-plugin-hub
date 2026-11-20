@@ -73,35 +73,49 @@
     return root.querySelector('#' + id);
   }
 
+  function sanitizeMetaValue(val) {
+    var trimmed = String(val == null ? "" : val).trim();
+    if (!trimmed || /^__[A-Z0-9_]+__$/.test(trimmed)) return "";
+    return trimmed;
+  }
+
   function metaContent(name) {
-    if (name === 'session-token' && context.session) return context.session;
-    if (name === 'csrf-token' && context.csrf) return context.csrf;
-    if (name === 'plugin-base-path' && context.basePath) return context.basePath;
+    if (name === 'session-token' && context.session) return sanitizeMetaValue(context.session);
+    if (name === 'csrf-token' && context.csrf) return sanitizeMetaValue(context.csrf);
+    if (name === 'plugin-base-path' && context.basePath) return sanitizeMetaValue(context.basePath);
     var el = root.querySelector('meta[name="' + name + '"]');
-    return el ? (el.getAttribute("content") || "") : "";
+    return el ? sanitizeMetaValue(el.getAttribute("content") || "") : "";
+  }
+
+  function stripWinDrivePrefix(p) {
+    return String(p || "").replace(/^\/[A-Za-z]:(?=\/|$)/, "");
   }
 
   function resolveApiUrl(subPath) {
-    var injected = metaContent('plugin-base-path');
+    var injected = stripWinDrivePrefix(metaContent('plugin-base-path')).replace(/\/+$/, "");
     if (injected.indexOf('/plugin/') === 0) return injected + '/api/' + subPath.replace(/^\/+/, '');
-    var pathname = window.location.pathname || "/";
-    var match = pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
+    var pathname = stripWinDrivePrefix(window.location.pathname || "/");
+    var appSubMatch = pathname.match(/^(\/plugin\/[^\/]+\/pluginhub\/apps\/[^\/]+)/);
+    var match = appSubMatch || pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);
     var prefix = match
       ? match[1]
       : pathname.replace(/\/index\.html$/, "").replace(/\/$/, "");
     return prefix + "/api/" + subPath.replace(/^\/+/, "");
   }
 
-  var communityPrefix = metaContent('plugin-base-path');
   var returnLink = $('returnToMarket');
-  if (returnLink && communityPrefix.indexOf('/plugin/') === 0) {
-    var returnUrl = communityPrefix.replace(/\/apps\/devicemanager$/, '') + '/index.html#/';
-    returnLink.hidden = false;
-    returnLink.addEventListener('click', function (event) {
-      event.preventDefault();
-      if (context.onReturn) context.onReturn();
-      else window.location.assign(returnUrl);
-    });
+  var onReturnClick = null;
+  if (returnLink) {
+    if (typeof context.onReturn === 'function') {
+      returnLink.hidden = false;
+      onReturnClick = function (event) {
+        event.preventDefault();
+        context.onReturn();
+      };
+      returnLink.addEventListener('click', onReturnClick);
+    } else {
+      returnLink.hidden = true;
+    }
   }
 
   function authHeaders(withCsrf) {
@@ -124,13 +138,23 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function finiteNumberOrNull(val) {
+    if (typeof val === "number") return isFinite(val) ? val : null;
+    if (typeof val === "string" && val.trim() !== "") {
+      var parsed = Number(val);
+      return isFinite(parsed) ? parsed : null;
+    }
+    return null;
   }
 
   function fmtBytes(bytes) {
-    if (bytes == null || isNaN(bytes) || bytes < 0) return "未知";
+    var n = finiteNumberOrNull(bytes);
+    if (n == null || n < 0) return "未知";
     var units = ["B", "KB", "MB", "GB", "TB"];
-    var n = Number(bytes);
     var i = 0;
     while (n >= 1024 && i < units.length - 1) {
       n /= 1024;
@@ -140,13 +164,15 @@
   }
 
   function fmtRate(bps) {
-    if (bps == null || isNaN(bps) || bps < 0) return "未知";
-    return fmtBytes(bps) + "/s";
+    var n = finiteNumberOrNull(bps);
+    if (n == null || n < 0) return "未知";
+    return fmtBytes(n) + "/s";
   }
 
   function fmtUptime(sec) {
-    if (sec == null || isNaN(sec) || sec < 0) return "未知";
-    var s = Math.floor(Number(sec));
+    var n = finiteNumberOrNull(sec);
+    if (n == null || n < 0) return "未知";
+    var s = Math.floor(n);
     var d = Math.floor(s / 86400);
     var h = Math.floor((s % 86400) / 3600);
     var m = Math.floor((s % 3600) / 60);
@@ -156,8 +182,9 @@
   }
 
   function fmtDuration(sec) {
-    if (sec == null || isNaN(sec) || sec < 0) return "—";
-    var s = Math.max(0, Math.floor(Number(sec)));
+    var n = finiteNumberOrNull(sec);
+    if (n == null || n < 0) return "—";
+    var s = Math.max(0, Math.floor(n));
     var m = Math.floor(s / 60);
     var rem = s % 60;
     return m + " 分 " + rem + " 秒";
@@ -166,11 +193,12 @@
   function setBar(id, pct) {
     var el = $(id);
     if (!el) return;
-    if (pct == null || isNaN(pct)) {
+    var n = finiteNumberOrNull(pct);
+    if (n == null) {
       el.style.width = "0%";
       return;
     }
-    el.style.width = Math.min(100, Math.max(0, Number(pct))) + "%";
+    el.style.width = Math.min(100, Math.max(0, n)) + "%";
   }
 
   function showError(msg) {
@@ -262,7 +290,8 @@
     } else {
       tempBox.innerHTML = temps
         .map(function (t) {
-          var hot = Number(t.celsius) >= 70;
+          var cNum = finiteNumberOrNull(t.celsius);
+          var hot = cNum != null && cNum >= 70;
           return (
             '<div class="dm-chip' +
             (hot ? " hot" : "") +
@@ -275,7 +304,7 @@
             esc(t.chip) +
             ")</div>" +
             '<div class="dm-chip-val">' +
-            Number(t.celsius).toFixed(1) +
+            (cNum != null ? cNum.toFixed(1) : "—") +
             " °C</div>" +
             "</div>"
           );
@@ -397,7 +426,8 @@
         allTimestamps.push(atNum);
       }
       var rawVal = pt[currentHistoryMetric];
-      var hasValue = rawVal != null && !isNaN(Number(rawVal));
+      var numVal = finiteNumberOrNull(rawVal);
+      var hasValue = numVal != null;
       if (!hasValue) {
         if (valid.length > 0) {
           sawMissingSinceLastValid = true;
@@ -413,7 +443,7 @@
         (atNum - prev.at > HISTORY_MAX_GAP_MS || atNum < prev.at);
       valid.push({
         at: atNum,
-        value: Number(rawVal),
+        value: numVal,
         hasGapBefore: prev !== null && (sawMissingSinceLastValid || timeGapExceeded),
       });
       sawMissingSinceLastValid = false;
@@ -493,7 +523,7 @@
         : latestVal.toFixed(1) + "%";
 
     box.innerHTML =
-      '<div class="dm-row-sub" style="margin-bottom:6px">共 ' +
+      '<div class="dm-row-sub dm-chart-summary">共 ' +
       valid.length +
       " 个采样点 · 最新值 " +
       esc(unitLabel) +
@@ -936,9 +966,9 @@
           upsMutating = false;
           if (toggle) toggle.disabled = false;
           if (!active || mutationSeq !== upsMutationSeq) return;
-          if (reconciled) {
+          if (reconciled || upsSyncState === "idle") {
             upsSyncState = "idle";
-          } else {
+          } else if (upsSyncState === "reconciling") {
             upsSyncState = "unconfirmed";
             if (toggle) toggle.checked = lastRenderedUpsPolicy;
             if ($("upsPolicyState")) {
@@ -974,9 +1004,9 @@
           upsMutating = false;
           if (toggle) toggle.disabled = false;
           if (!active || mutationSeq !== upsMutationSeq) return;
-          if (reconciled) {
+          if (reconciled || upsSyncState === "idle") {
             upsSyncState = "idle";
-          } else {
+          } else if (upsSyncState === "reconciling") {
             upsSyncState = "unconfirmed";
             if (toggle) toggle.checked = lastRenderedUpsPolicy;
             if ($("upsPolicyState")) {
@@ -1029,16 +1059,21 @@
   }
   document.addEventListener("visibilitychange", onVisibilityChange);
 
-  $("refreshBtn").addEventListener("click", function () {
+  var refreshBtnEl = $("refreshBtn");
+  var onRefreshClick = function () {
     fetchLive(true);
     fetchDetails(true);
-  });
+  };
+  refreshBtnEl.addEventListener("click", onRefreshClick);
 
-  $("upsPolicyToggle").addEventListener("change", function (e) {
+  var upsToggleInput = $("upsPolicyToggle");
+  var onUpsToggleChange = function (e) {
     toggleUpsPolicy(e.target.checked);
-  });
+  };
+  upsToggleInput.addEventListener("change", onUpsToggleChange);
 
-  $("historyTabs").addEventListener("click", function (e) {
+  var historyTabsEl = $("historyTabs");
+  var onHistoryTabsClick = function (e) {
     var btn = e.target.closest(".dm-tab");
     if (!btn) return;
     currentHistoryMetric = btn.getAttribute("data-metric") || "cpuPercent";
@@ -1047,7 +1082,8 @@
       tabs[i].classList.toggle("active", tabs[i] === btn);
     }
     renderHistoryChart();
-  });
+  };
+  historyTabsEl.addEventListener("click", onHistoryTabsClick);
 
   startPolling();
   return function () {
@@ -1057,8 +1093,22 @@
     abortDetailsInFlight(true);
     abortUpsPostInFlight(true);
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    if (returnLink && onReturnClick && typeof returnLink.removeEventListener === 'function') {
+      returnLink.removeEventListener('click', onReturnClick);
+    }
+    if (refreshBtnEl && typeof refreshBtnEl.removeEventListener === 'function') {
+      refreshBtnEl.removeEventListener('click', onRefreshClick);
+    }
+    if (upsToggleInput && typeof upsToggleInput.removeEventListener === 'function') {
+      upsToggleInput.removeEventListener('change', onUpsToggleChange);
+    }
+    if (historyTabsEl && typeof historyTabsEl.removeEventListener === 'function') {
+      historyTabsEl.removeEventListener('click', onHistoryTabsClick);
+    }
   };
   }
 
+  globalThis.XiaomiNasPluginUI = globalThis.XiaomiNasPluginUI || {};
+  globalThis.XiaomiNasPluginUI.devicemanager = { mount: mount };
   globalThis.DeviceManagerUI = { mount: mount };
 })();

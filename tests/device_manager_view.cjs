@@ -96,13 +96,13 @@ async function verifyContainedOpening() {
   let scriptsLoaded = 0;
   hubContext.URL = URL;
   hubContext.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
-  hubContext.DeviceManagerUI = context.DeviceManagerUI;
+  hubContext.XiaomiNasPluginUI = context.XiaomiNasPluginUI;
   hubContext.DOMParser = class {
     parseFromString() {
       return { querySelector(selector) {
         if (selector === '.dm-shell') return element('div');
         const name = selector.match(/name="([^"]+)"/)[1];
-        return { content: { 'plugin-base-path': '/plugin/10001/pluginhub/apps/devicemanager', 'session-token': 'child-session', 'csrf-token': 'child-csrf' }[name] };
+        return { content: { 'plugin-base-path': '/plugin/10001/pluginhub/apps/devicemanager', 'plugin-shell-selector': '.dm-shell', 'session-token': 'child-session', 'csrf-token': 'child-csrf' }[name] };
       } };
     }
   };
@@ -670,7 +670,403 @@ async function verifyContainedOpening() {
   assert.match(remountRoot3.querySelector('#upsPolicyState').textContent, /已关闭/);
   stopRemount3();
 
-  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, timer.active=false, partial UCI, and segmented chart checks passed');
+  // Verify standalone HTML plugin (e.g. pcbackup without plugin-shell-selector or plugin-base-path meta)
+  // opens cleanly inside #managedPluginView using CSP-compliant external stylesheet + sandboxed iframe
+  const hubAppSource = fs.readFileSync('hub/web/app.js', 'utf8');
+  assert.equal(hubAppSource.includes('devicemanager'), false, 'hub/web/app.js must not hardcode devicemanager');
+  assert.equal(hubAppSource.includes('DeviceManagerUI'), false, 'hub/web/app.js must not fallback to DeviceManagerUI');
+  assert.equal(hubAppSource.includes('.dm-shell'), false, 'hub/web/app.js must not hardcode .dm-shell');
+
+  let adapterMountInvokedOnStandalone = false;
+  const origRegistry = hubContext.XiaomiNasPluginUI;
+  hubContext.XiaomiNasPluginUI = { pcbackup: { mount() { adapterMountInvokedOnStandalone = true; return () => {}; } } };
+  hubContext.DOMParser = class {
+    parseFromString() {
+      return { querySelector() { return null; } };
+    }
+  };
+  await hubContext.openManagedPlugin({
+    id: 'pcbackup',
+    name: 'PC 备份',
+    installedVersion: '1.6.4-hub.1',
+    entryUrl: '/plugin/10001/pcbackup/index.html#/',
+  });
+  assert.equal(adapterMountInvokedOnStandalone, false, 'Standalone plugin must NOT invoke inline UI adapter');
+  assert.equal(market.hidden, true);
+  assert.equal(container.hidden, false);
+  assert.equal(shadow.children.length, 2, 'Standalone plugin mounts external stylesheet link + wrapper via appendChild');
+  const styleLink = shadow.children[0];
+  assert.equal(styleLink.tagName, 'LINK', 'Standalone host must load external CSS link to comply with strict style-src self CSP');
+  assert.equal(styleLink.rel, 'stylesheet');
+  assert.equal(styleLink.attributes.ignore, 'true');
+  assert.equal(styleLink.href, 'https://127.0.0.1:12345/plugin/10001/pluginhub/styles.css');
+  const hostWrapper = shadow.children[1];
+  const headerBar = hostWrapper.children[0];
+  const frameEl = hostWrapper.children[1];
+  assert.equal(frameEl.tagName, 'IFRAME');
+  assert.equal(frameEl.attributes.sandbox, 'allow-scripts allow-same-origin allow-forms allow-downloads');
+  assert.equal(frameEl.src, '/plugin/10001/pcbackup/index.html#/');
+  const standaloneReturnBtn = headerBar.children[0];
+  assert.equal(standaloneReturnBtn.id, 'returnToMarket');
+  assert.equal(standaloneReturnBtn.textContent, '返回插件市场');
+  standaloneReturnBtn.events.click({ preventDefault() {} });
+  assert.equal(frameEl.src, 'about:blank');
+  assert.equal(market.hidden, false);
+  assert.equal(container.hidden, true);
+  assert.equal(shadow.children.length, 0);
+  hubContext.XiaomiNasPluginUI = origRegistry;
+
+  const dmAppSource = fs.readFileSync('adapters/devicemanager/ui/app.js', 'utf8');
+  assert.equal(/\bstyle\s*=/.test(dmAppSource), false, 'adapters/devicemanager/ui/app.js must not emit inline style= attributes under style-src self CSP');
+
+  // Verify Windows /C: drive prefix stripping and path traversal rejection in hub/web/navigation.js and fallback adapters/devicemanager/ui/app.js
+  const nav = require('../hub/web/navigation.js');
+  assert.equal(nav.basePrefix('/C:/plugin/10001/pluginhub/index.html', '/C:/plugin/10001/pluginhub/'), '/plugin/10001/pluginhub');
+  assert.equal(nav.basePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
+  assert.equal(nav.resourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'), '/plugin/10001/pluginhub/api/catalog');
+  assert.equal(nav.resourceUrl('', 'api/catalog'), './api/catalog');
+  assert.equal(nav.resourceUrl('', ''), './');
+  assert.throws(() => nav.resourceUrl('javascript:alert(1)', 'api/catalog'), /Invalid Hub base prefix/);
+  assert.throws(() => nav.resourceUrl('https://evil.example/x', 'api/catalog'), /Invalid Hub base prefix/);
+  assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', '../secret'), /Invalid Hub resource path/);
+  assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'catalog/%2e%2e/secret'), /Invalid Hub resource path/);
+  assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'https://evil.example/x'), /Invalid Hub resource path/);
+
+  // Verify standalone iframe syncs data-theme on #managedPluginView, blocks unsafe entryUrls, and skips redundant app.js when module adapter registers
+  const themeDocEl = {
+    attrs: { 'data-theme': 'dark', 'data-theme-mode': 'dark' },
+    getAttribute(k) { return this.attrs[k] || null; },
+  };
+  const themedContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    attachShadow() { this.shadowRoot = shadow; return shadow; },
+  };
+  const themedHubCtx = vm.createContext({
+    URL,
+    document: {
+      documentElement: themeDocEl,
+      createElement: element,
+      querySelector(sel) {
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return { content: '/plugin/10001/pluginhub' };
+      },
+      getElementById(id) { return id === 'marketView' ? market : id === 'managedPluginView' ? themedContainer : element('div'); },
+    },
+    window: { location: Object.freeze({ pathname: '/plugin/10001/pluginhub/index.html' }), addEventListener() {} },
+    HubNavigation: nav,
+    DOMParser: class { parseFromString() { return { querySelector() { return null; } }; } },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  });
+  themedHubCtx.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
+  const toastMsgs = [];
+  vm.runInContext(hubAppSource, themedHubCtx);
+  themedHubCtx.showToast = m => toastMsgs.push(m);
+  shadow.children = [];
+  await themedHubCtx.openManagedPlugin({ id: 'bad', name: 'Bad', entryUrl: 'https://evil.example/plugin/10001/bad/' });
+  assert.equal(toastMsgs[0], '插件入口地址不合法');
+  await themedHubCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', entryUrl: '/C:/plugin/10001/pcbackup/index.html#/' });
+  assert.equal(themedContainer.attrs['data-theme'], 'dark');
+  assert.equal(themedContainer.attrs['data-theme-mode'], 'dark');
+  shadow.children[1].children[0].children[0].events.click({ preventDefault() {} });
+  assert.equal(themedContainer.attrs['data-theme'], undefined);
+
+  // Verify module-based inline plugin skips legacy app.js when module registers XiaomiNasPluginUI adapter
+  const loadedScriptUrls = [];
+  const modContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attachShadow() { return shadow; },
+  };
+  const modHubCtx = vm.createContext({
+    URL,
+    document: {
+      createElement: element,
+      importNode: node => node,
+      body: {
+        append(script) {
+          loadedScriptUrls.push(script.src);
+          modHubCtx.XiaomiNasPluginUI = {
+            mockinline: { mount() { return () => {}; } },
+          };
+          queueMicrotask(() => script.onload());
+        },
+      },
+      querySelector(sel) {
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return { content: '/plugin/10001/pluginhub' };
+      },
+      getElementById(id) { return id === 'marketView' ? market : id === 'managedPluginView' ? modContainer : element('div'); },
+    },
+    window: { location: Object.freeze({ pathname: '/plugin/10001/pluginhub/index.html' }), addEventListener() {} },
+    HubNavigation: nav,
+    DOMParser: class {
+      parseFromString(html) {
+        if (html === 'standalone') {
+          return { querySelector() { return null; } };
+        }
+        return {
+          querySelector(sel) {
+            if (sel === '.mock-shell') return element('div');
+            const name = (sel.match(/name="([^"]+)"/) || [])[1];
+            return {
+              content: {
+                'plugin-base-path': '/plugin/10001/pluginhub/apps/mockinline',
+                'plugin-shell-selector': '.mock-shell',
+                'session-token': 's',
+                'csrf-token': 'c',
+              }[name],
+            };
+          },
+          querySelectorAll() {
+            return [{ getAttribute() { return './assets/mockinline.js'; } }];
+          },
+        };
+      }
+    },
+    fetch: async url => ({ ok: true, text: async () => (String(url).includes('/pcbackup/') ? 'standalone' : 'inline') }),
+  });
+  modHubCtx.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
+  vm.runInContext(hubAppSource, modHubCtx);
+  modHubCtx.showToast = m => { throw new Error(m); };
+  shadow.children = [];
+  await modHubCtx.openManagedPlugin({ id: 'mockinline', name: 'Mock', installedVersion: '1.0.0', entryUrl: '/plugin/10001/pluginhub/apps/mockinline/index.html#/' });
+  assert.equal(loadedScriptUrls.length, 1);
+  assert.match(loadedScriptUrls[0], /assets\/mockinline\.js\?v=1\.0\.0$/);
+  // Verify switching directly from a standalone iframe plugin to a module-based inline ShadowRoot plugin does not clobber openPluginSeq
+  shadow.children = [];
+  await modHubCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
+  assert.equal(modContainer.hidden, false);
+  assert.equal(shadow.children[1].children[1].tagName, 'IFRAME');
+  loadedScriptUrls.length = 0;
+  shadow.children = [];
+  await modHubCtx.openManagedPlugin({ id: 'mockinline', name: 'Mock', installedVersion: '2.0.0', entryUrl: '/plugin/10001/pluginhub/apps/mockinline/index.html#/' });
+  assert.equal(loadedScriptUrls.length, 1);
+  assert.match(loadedScriptUrls[0], /assets\/mockinline\.js\?v=2\.0\.0$/);
+  assert.equal(modContainer.hidden, false);
+  assert.equal(market.hidden, true);
+  assert.equal(shadow.children.length, 2);
+  shadow.children = [];
+
+  // Verify standalone adapters/devicemanager/ui/app.js hides #returnToMarket without context.onReturn and filters __...__ meta placeholders
+  const standaloneDmRoot = makeRoot();
+  const stopStandaloneDm = timeoutCtx.DeviceManagerUI.mount(standaloneDmRoot, {
+    basePath: '/plugin/10001/devicemanager',
+    session: '__SESSION_TOKEN__',
+    csrf: '__CSRF_TOKEN__',
+  });
+  assert.equal(standaloneDmRoot.querySelector('#returnToMarket').hidden, true);
+  stopStandaloneDm();
+
+  const winPrefixRequests = [];
+  const winPrefixCtx = vm.createContext({
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: {
+      location: Object.freeze({ pathname: '/C:/index.html' }),
+      setInterval() { return ++nextTimer; },
+      clearInterval() {},
+    },
+    fetch(url, options) { winPrefixRequests.push({ url, options }); return new Promise(() => {}); },
+  });
+  vm.runInContext(dmAppSource, winPrefixCtx);
+  const winPrefixRoot = makeRoot();
+  winPrefixRoot.querySelector = sel =>
+    String(sel).indexOf('meta[') === 0 ? null : makeRoot().querySelector(sel);
+  const stopWin = winPrefixCtx.DeviceManagerUI.mount(winPrefixRoot, {});
+  assert.equal(winPrefixRequests[0].url, '/api/live');
+  stopWin();
+
+  // Verify sub-app pathname (/plugin/<uid>/pluginhub/apps/devicemanager/index.html) without meta basePath resolves sub-app API,
+  // and fallback adapters/devicemanager/ui/app.js guards non-finite metrics and escapes single quotes.
+  const subAppRequests = [];
+  const subAppCtx = vm.createContext({
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/pluginhub/apps/devicemanager/index.html' }),
+      setInterval() { return ++nextTimer; },
+      clearInterval() {},
+    },
+    fetch(url, options) { subAppRequests.push({ url, options }); return new Promise(() => {}); },
+  });
+  vm.runInContext(dmAppSource, subAppCtx);
+  const subAppRoot = makeRoot();
+  subAppRoot.querySelector = sel =>
+    String(sel).indexOf('meta[') === 0 ? null : makeRoot().querySelector(sel);
+  const stopSubApp = subAppCtx.DeviceManagerUI.mount(subAppRoot, {});
+  assert.equal(subAppRequests[0].url, '/plugin/10001/pluginhub/apps/devicemanager/api/live');
+  assert.ok(dmAppSource.includes("replace(/'/g, \"&#39;\")"));
+  assert.ok(dmAppSource.includes('finiteNumberOrNull'));
+  stopSubApp();
+
+  // Verify hub/web/app.js reads updated meta tokens dynamically (not frozen at boot) and isolates Hub token from standalone plugins
+  let currentMetaTokens = { 'plugin-base-path': '/plugin/10001/pluginhub', 'session-token': '', 'csrf-token': '' };
+  const hubCalls = [];
+  const dynHubCtx = vm.createContext({
+    document: {
+      createElement: element,
+      querySelector(sel) {
+        const m = String(sel).match(/name="([^"]+)"/);
+        return m ? { content: currentMetaTokens[m[1]] || '' } : null;
+      },
+      getElementById() { return element('div'); },
+    },
+    window: {
+      location: Object.freeze({ pathname: '/C:/plugin/10001/pluginhub/index.html' }),
+      addEventListener() {},
+      setTimeout() { return 1; },
+      clearTimeout() {},
+    },
+    HubNavigation: nav,
+    fetch(url, options) {
+      hubCalls.push({ url, options });
+      return Promise.resolve({ ok: true, json: async () => ({ ok: true, catalog: { categories: [], packages: [], officialApps: [] } }), text: async () => '<html></html>' });
+    },
+  });
+  vm.runInContext(hubAppSource, dynHubCtx);
+  currentMetaTokens['session-token'] = 'fresh-hub-sess-2026';
+  currentMetaTokens['csrf-token'] = 'fresh-hub-csrf-2026';
+  await dynHubCtx.refreshCatalog();
+  assert.equal(hubCalls[hubCalls.length - 1].options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
+  await dynHubCtx.runMutation('install', { id: 'dockerctl', name: 'Docker' }, { disabled: false, textContent: '安装' });
+  const mutCall = hubCalls.find(c => c.url.endsWith('/api/install'));
+  assert.equal(mutCall.options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
+  assert.equal(mutCall.options.headers['X-CSRF-Token'], 'fresh-hub-csrf-2026');
+
+  // Verify openManagedPlugin sends X-Hub-Session ONLY to Hub-scoped /pluginhub/ routes, never to standalone plugin routes
+  dynHubCtx.DOMParser = class { parseFromString() { return { querySelector() { return null; } }; } };
+  await dynHubCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', installedVersion: '1.0', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
+  const standaloneFetch = hubCalls[hubCalls.length - 1];
+  assert.equal(standaloneFetch.url, '/plugin/10001/pcbackup/index.html');
+  assert.equal(standaloneFetch.options.headers, undefined);
+  await dynHubCtx.openManagedPlugin({ id: 'devicemanager', name: 'DM', installedVersion: '1.0', entryUrl: '/plugin/10001/pluginhub/apps/devicemanager/index.html#/' });
+  const hubChildFetch = hubCalls[hubCalls.length - 1];
+  assert.equal(hubChildFetch.options.headers['X-Hub-Session'], 'fresh-hub-sess-2026');
+
+
+  // Verify inline ShadowRoot plugin mount syncs data-theme / data-theme-mode onto container and cleans up on return & unmount
+  const inlineThemeDocEl = {
+    attrs: { 'data-theme': 'dark', 'data-theme-mode': 'dark' },
+    getAttribute(k) { return this.attrs[k] || null; },
+  };
+  const inlineThemeContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+    attachShadow() { this.shadowRoot = shadow; return shadow; },
+  };
+  let inlineUnmountCount = 0;
+  let capturedReturn = null;
+  let capturedWindowUnmount = null;
+  const inlineThemeHubCtx = vm.createContext({
+    URL,
+    document: {
+      documentElement: inlineThemeDocEl,
+      createElement: element,
+      importNode: node => node,
+      body: {
+        append(script) {
+          inlineThemeHubCtx.XiaomiNasPluginUI = {
+            themedinline: {
+              mount(_root, ctx) {
+                capturedReturn = ctx.onReturn;
+                return () => { inlineUnmountCount += 1; };
+              },
+            },
+          };
+          queueMicrotask(() => script.onload());
+        },
+      },
+      querySelector(sel) {
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return { content: '/plugin/10001/pluginhub' };
+      },
+      getElementById(id) {
+        return id === 'marketView' ? market : id === 'managedPluginView' ? inlineThemeContainer : element('div');
+      },
+    },
+    window: {
+      location: Object.freeze({ pathname: '/plugin/10001/pluginhub/index.html' }),
+      addEventListener(ev, fn) { if (ev === 'unmount') capturedWindowUnmount = fn; },
+    },
+    HubNavigation: nav,
+    DOMParser: class {
+      parseFromString() {
+        return {
+          querySelector(sel) {
+            if (sel === '.themed-shell') return element('div');
+            const name = (sel.match(/name="([^"]+)"/) || [])[1];
+            return {
+              content: {
+                'plugin-base-path': '/plugin/10001/pluginhub/apps/themedinline',
+                'plugin-shell-selector': '.themed-shell',
+                'session-token': 's',
+                'csrf-token': 'c',
+              }[name],
+            };
+          },
+          querySelectorAll() {
+            return [{ getAttribute() { return './assets/themedinline.js'; } }];
+          },
+        };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  });
+  inlineThemeHubCtx.__MICRO_APP_PUBLIC_PATH__ = 'https://127.0.0.1:12345/plugin/10001/pluginhub/';
+  vm.runInContext(hubAppSource, inlineThemeHubCtx);
+  inlineThemeHubCtx.showToast = m => { throw new Error(m); };
+  shadow.children = [];
+  await inlineThemeHubCtx.openManagedPlugin({
+    id: 'themedinline',
+    name: 'ThemedInline',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/themedinline/index.html#/',
+  });
+  assert.equal(inlineThemeContainer.attrs['data-theme'], 'dark');
+  assert.equal(inlineThemeContainer.attrs['data-theme-mode'], 'dark');
+  assert.equal(inlineThemeContainer.hidden, false);
+  capturedReturn();
+  assert.equal(inlineUnmountCount, 1);
+  assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+  assert.equal(inlineThemeContainer.hidden, true);
+  // External unmount also cleans up theme & adapter idempotently
+  await inlineThemeHubCtx.openManagedPlugin({
+    id: 'themedinline',
+    name: 'ThemedInline',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/themedinline/index.html#/',
+  });
+  assert.equal(inlineThemeContainer.attrs['data-theme'], 'dark');
+  capturedWindowUnmount();
+  assert.equal(inlineUnmountCount, 2);
+  assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+  assert.equal(inlineThemeContainer.hidden, true);
+
+  // Synchronous onReturn() during uiAdapter.mount() must leave market visible, container hidden, and invoke returned cleanup
+  let syncReturnUnmountCount = 0;
+  inlineThemeHubCtx.XiaomiNasPluginUI.themedinline = {
+    mount(_root, ctx) {
+      ctx.onReturn();
+      return () => { syncReturnUnmountCount += 1; };
+    },
+  };
+  await inlineThemeHubCtx.openManagedPlugin({
+    id: 'themedinline',
+    name: 'ThemedInline',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/themedinline/index.html#/',
+  });
+  assert.equal(syncReturnUnmountCount, 1);
+  assert.equal(market.hidden, false);
+  assert.equal(inlineThemeContainer.hidden, true);
+  assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+
+  console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }
 
 verifyContainedOpening().catch(error => { console.error(error); process.exitCode = 1; });

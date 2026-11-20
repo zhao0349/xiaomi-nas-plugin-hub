@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
 from hub.registry import RegistryCoordinator, RegistryError
+from hub.security import SecurityBoundaryError
 from hub.signing import (
     SignatureError,
     ensure_signing_key,
@@ -310,6 +314,796 @@ class HubFoundationTest(unittest.TestCase):
             self.assertIn("otherapp", reg_after_upgrade_fail)
             self.assertIn("thirdapp", reg_after_upgrade_fail)
 
+    def test_uninstall_rejects_invalid_plugin_id_and_manifest_id_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            (nas_root / "data/plugin").mkdir(parents=True, exist_ok=True)
+            catalog_dir, pub_key = _build_sample_catalog(work, plugin_id="demoapp", version="0.1.0")
+            installer = HubInstaller(
+                catalog_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False
+            )
+            installer.install("demoapp")
+
+            for bad_id in ("../escape", "demo/app", "", "DEMOAPP"):
+                with self.assertRaises(HubError):
+                    installer.uninstall(bad_id)
+
+            # A state file whose manifest["id"] differs from package_id MUST fail before deleting demoapp
+            spoof_state = installer.state_dir / "otherapp.json"
+            demo_state = json.loads((installer.state_dir / "demoapp.json").read_text(encoding="utf-8"))
+            spoof_state.write_text(json.dumps(demo_state), encoding="utf-8")
+            with self.assertRaisesRegex(HubError, "manifest id mismatch"):
+                installer.uninstall("otherapp")
+            self.assertTrue((installer.state_dir / "demoapp.json").is_file())
+
+            # Symlinked state/<id>.json MUST be rejected by both _read_state_file and uninstall()
+            outside_state = work / "outside-evilapp.json"
+            evil_doc = json.loads(json.dumps(demo_state))
+            evil_doc["manifest"]["id"] = "evilapp"
+            outside_state.write_text(json.dumps(evil_doc), encoding="utf-8")
+            sym_state = installer.state_dir / "evilapp.json"
+            try:
+                sym_state.symlink_to(outside_state)
+            except OSError:
+                sym_state = None
+            if sym_state is not None:
+                with self.assertRaises(SecurityBoundaryError):
+                    installer._read_state_file(sym_state)
+                with self.assertRaisesRegex(HubError, "not managed by Plugin Hub"):
+                    installer.uninstall("evilapp")
+                self.assertTrue((installer.state_dir / "demoapp.json").is_file())
+                self.assertTrue(outside_state.is_file())
+
+    def test_registry_rejects_symlinks_installer_community_only_live_and_catalog_build_verify(self) -> None:
+        from hub.registry import RegistryCoordinator, RegistryError
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            target_file = work / "outside.txt"
+            target_file.write_text("secret", encoding="utf-8")
+            lock_sym = work / "lock.sym"
+            reg_sym = work / "reg.sym"
+            reg_real = work / "reg.list"
+            lock_real = work / "real.lock"
+            try:
+                lock_sym.symlink_to(target_file)
+                reg_sym.symlink_to(target_file)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+
+            if can_symlink:
+                coord_lock_sym = RegistryCoordinator(reg_real, lock_sym)
+                with self.assertRaises(RegistryError):
+                    coord_lock_sym.load()
+                coord_reg_sym = RegistryCoordinator(reg_sym, lock_real)
+                with self.assertRaises(RegistryError):
+                    coord_reg_sym.load()
+                with self.assertRaises(RegistryError):
+                    coord_reg_sym.restore_plugin_entry("demoapp", None)
+
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager", "dockerctl"],
+            )
+            self.assertTrue((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").is_file())
+
+            # Partial rebuild into the same output_dir cleans stale bundles and icons
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            self.assertFalse((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").exists())
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # Failed rebuild (e.g. market plugin requested without --market-dir) MUST preserve the prior signed catalog intact
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sig = (cat_dir / "catalog.json.sig").read_bytes()
+            before_sums = (cat_dir / "SHA256SUMS.txt").read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "pass --market-dir"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["webdav"],
+                )
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json.sig").read_bytes(), before_sig)
+            self.assertEqual((cat_dir / "SHA256SUMS.txt").read_bytes(), before_sums)
+            dm_bundle_rel = json.loads(before_catalog.decode("utf-8"))["packages"][0]["bundle"]
+            self.assertTrue((cat_dir / dm_bundle_rel).is_file())
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # Injecting an undeclared .zip into SHA256SUMS.txt MUST be rejected by verify_release_catalog
+            rogue_zip = cat_dir / "bundles" / "rogue.bundle.zip"
+            rogue_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            from hub.signing import sha256_digest
+            sums_path = cat_dir / "SHA256SUMS.txt"
+            sums_path.write_text(
+                sums_path.read_text(encoding="utf-8") + f"{sha256_digest(rogue_zip)}  bundles/rogue.bundle.zip\n",
+                encoding="ascii",
+            )
+            with self.assertRaisesRegex(VerificationError, "Undeclared artifacts"):
+                verify_release_catalog(cat_dir, repo_root=None)
+
+            nas_root = work / "nas-root"
+            (nas_root / "data" / "plugin" / "plugin-hub").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False)
+            self.assertFalse(inst.community_only)
+            (nas_root / "data" / "plugin" / "plugin-hub" / "native-access.json").write_text(
+                json.dumps({"user_id": "u10001", "allowed_users": ["u10001"]}),
+                encoding="utf-8",
+            )
+            self.assertTrue(inst.community_only)
+
+            # Running HubInstaller from hub_current MUST NOT remove/backup hub_current even on install failure
+            import hub.installer as installer_mod
+            hub_current = nas_root / "data" / "plugin" / "plugin-hub" / "current"
+            (hub_current / "hub").mkdir(parents=True, exist_ok=True)
+            removed_paths: list[Path] = []
+            orig_remove = installer_mod._remove_path
+
+            def spy_remove(p: Path) -> None:
+                removed_paths.append(p)
+                orig_remove(p)
+
+            with (
+                patch.object(installer_mod, "HUB_PACKAGE_DIR", hub_current / "hub"),
+                patch.object(installer_mod, "_remove_path", side_effect=spy_remove),
+                patch.object(inst, "_run_cmd", side_effect=HubError("simulated nginx -t fail")),
+            ):
+                with self.assertRaises(HubError):
+                    inst.install("devicemanager")
+            self.assertNotIn(hub_current, removed_paths)
+            self.assertTrue((hub_current / "hub").is_dir())
+
+    def test_round2_audit_installer_manifest_service_and_verify_release_hardening(self) -> None:
+        from hub.manifest import validate_manifest
+        from hub.signing import SignatureError
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import FORBIDDEN_NAMES, VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        # 1. hub-store systemd unit passes NATIVE_ACCESS_FILE
+        unit_text = (REPO_ROOT / "adapters" / "hub-store" / "xiaomi-plugin-hub.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json", unit_text)
+
+        # 2. verify_release FORBIDDEN_NAMES blocks M5 credential & state files
+        for name in (
+            "gateway-proxy-token",
+            "session-signing.key",
+            "native-access.json",
+            "lan-auth.json",
+            "revoked-sessions.json",
+            "risk-freeze.json",
+            "webdav-secrets.json",
+            "cloudsync-state.json",
+        ):
+            self.assertIn(name, FORBIDDEN_NAMES)
+
+        # 3. validate_manifest and _install_requirements reject traversal / symlink in requirements
+        bad_manifest = {
+            "schemaVersion": 1,
+            "id": "demoplugin",
+            "name": "Demo",
+            "version": "1.0.0",
+            "pluginId": 1001,
+            "port": 18888,
+            "paths": {
+                "releaseRoot": "/data/plugin/demoplugin",
+                "uiKey": "demoplugin",
+                "iconName": "demo.icon",
+            },
+            "service": "xiaomi-demo.service",
+            "nginx": "xiaomi-demo.conf",
+            "healthPath": "/healthz",
+            "requirements": "runtime/../outside.txt",
+            "registry": {},
+        }
+        with self.assertRaises(SignatureError):
+            validate_manifest(bad_manifest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            fake_repo = work / "fake-repo"
+            fake_repo.mkdir()
+            (fake_repo / "gateway-proxy-token").write_text("secret-token", encoding="utf-8")
+            with self.assertRaisesRegex(VerificationError, "forbidden file name"):
+                verify_release_catalog(cat_dir, repo_root=fake_repo)
+
+            nas_root = work / "nas-root"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False)
+
+            # _install_requirements rejects symlinked requirements file
+            stage = work / "stage-req"
+            (stage / "runtime").mkdir(parents=True)
+            outside_req = work / "outside-req.txt"
+            outside_req.write_text("requests==2.32.0\n", encoding="utf-8")
+            try:
+                (stage / "runtime" / "requirements.txt").symlink_to(outside_req)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                with self.assertRaisesRegex(HubError, "Refusing symlink"):
+                    inst._install_requirements(
+                        stage,
+                        {**bad_manifest, "requirements": "runtime/requirements.txt"},
+                        work / "rel-out",
+                    )
+
+            # 4. install() prunes superseded releases after upgrade, and fresh-install rollback runs systemctl disable
+            res1 = inst.install("devicemanager")
+            self.assertTrue(res1["ok"])
+            dm_releases = nas_root / "data" / "plugin" / "xiaomi-device-manager" / "releases"
+            first_dirs = list(dm_releases.iterdir())
+            self.assertEqual(len(first_dirs), 1)
+            time.sleep(0.01)
+            res2 = inst.install("devicemanager")
+            self.assertTrue(res2["ok"])
+            second_dirs = list(dm_releases.iterdir())
+            self.assertEqual(len(second_dirs), 1)
+            self.assertNotEqual(second_dirs[0].name, first_dirs[0].name)
+
+            # Fresh install rollback disables units that were enabled before failure
+            fresh_root = work / "fresh-nas-root"
+            (fresh_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_fresh = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=fresh_root, execute_system=True)
+            cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd: list[str]) -> None:
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "restart"]:
+                    raise HubError("simulated start failure")
+
+            with (
+                patch.object(inst_fresh, "_unit_query", return_value=False),
+                patch.object(inst_fresh, "_run_cmd", side_effect=fake_run_cmd),
+                patch.object(inst_fresh, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                patch.object(inst_fresh, "_detect_nas_ip", return_value="127.0.0.1"),
+            ):
+                with self.assertRaises(HubError):
+                    inst_fresh.install("devicemanager")
+            self.assertIn(["systemctl", "disable", "xiaomi-device-manager.service"], cmds)
+            self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
+
+    def test_installer_provisions_gateway_proxy_token_and_atomic_symlink(self) -> None:
+        import os
+        from hub.installer import _link_or_copy_dir
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            hub_rt_root = work / "rt-nas-root"
+            hub_base = hub_rt_root / "data" / "plugin" / "plugin-hub"
+            hub_base.mkdir(parents=True)
+            (hub_base / "native-access.json").write_text('{"user_id":"u10001","allowed_users":["u10001"]}', encoding="utf-8")
+            inst_rt = HubInstaller(cat_dir, cat_dir / "repository-public.pem", "u10001", root=hub_rt_root, execute_system=False)
+            rel_created = inst_rt._deploy_hub_restore_runtime("op-test-1")
+            tok_path = hub_base / "gateway-proxy-token"
+            self.assertTrue(tok_path.is_file())
+            self.assertGreaterEqual(len(tok_path.read_text(encoding="utf-8").strip()), 32)
+            if os.name != "nt":
+                self.assertEqual(tok_path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(any(rel_created.rglob("__pycache__")))
+
+            # Atomic _link_or_copy_dir leaves no temp symlink files behind
+            target_a = work / "link-target-a"
+            target_b = work / "link-target-b"
+            target_a.mkdir()
+            target_b.mkdir()
+            link_slot = work / "slot" / "current"
+            _link_or_copy_dir(target_a, link_slot)
+            _link_or_copy_dir(target_b, link_slot)
+            self.assertEqual([p.name for p in link_slot.parent.iterdir()], ["current"])
+
+            # Symlinked gateway-proxy-token must fail closed
+            tok_path.unlink()
+            try:
+                tok_path.symlink_to(work / "outside-secret")
+                can_sym_tok = True
+            except OSError:
+                can_sym_tok = False
+            if can_sym_tok:
+                with self.assertRaisesRegex(HubError, "Refusing symlink gateway proxy token path"):
+                    inst_rt._deploy_hub_restore_runtime("op-test-2")
+
+
+    def test_installer_rollback_disables_preexisting_disabled_hub_restore_and_uninstall_rejects_symlink_releases(self) -> None:
+        import shutil
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+
+            # 1. Pre-existing disabled hub-restore unit must be disabled again if install rolls back
+            rb_root = work / "rb-nas-root"
+            unit_dir = rb_root / "etc" / "systemd" / "system"
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            (unit_dir / "xiaomi-plugin-hub-restore.service").write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+            (rb_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_rb = HubInstaller(
+                cat_dir,
+                cat_dir / "repository-public.pem",
+                "u10001",
+                root=rb_root,
+                execute_system=True,
+            )
+            cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd: list[str]) -> None:
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "restart"]:
+                    raise HubError("simulated restart failure")
+
+            with (
+                patch.object(inst_rb, "_unit_query", return_value=False),
+                patch.object(inst_rb, "_run_cmd", side_effect=fake_run_cmd),
+                patch.object(inst_rb, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                patch.object(inst_rb, "_detect_nas_ip", return_value="127.0.0.1"),
+            ):
+                with self.assertRaises(HubError):
+                    inst_rb.install("devicemanager")
+            self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
+
+            # 2. uninstall() must refuse symlinked releases dir and preserve external symlink target
+            un_root = work / "un-nas-root"
+            (un_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_un = HubInstaller(
+                cat_dir,
+                cat_dir / "repository-public.pem",
+                "u10001",
+                root=un_root,
+                execute_system=False,
+            )
+            self.assertTrue(inst_un.install("devicemanager")["ok"])
+            dm_root = un_root / "data" / "plugin" / "xiaomi-device-manager"
+            dm_releases = dm_root / "releases"
+            rel_name = next(dm_releases.iterdir()).name
+            external_dir = work / "external-user-data"
+            (external_dir / rel_name).mkdir(parents=True)
+            sentinel = external_dir / "important.txt"
+            sentinel.write_text("keep-me", encoding="utf-8")
+            shutil.rmtree(dm_releases)
+            try:
+                dm_releases.symlink_to(external_dir, target_is_directory=True)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                with self.assertRaisesRegex(HubError, "must not be a symlink"):
+                    inst_un.uninstall("devicemanager")
+                self.assertTrue(sentinel.is_file())
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me")
+
+
+    def test_build_catalog_refuses_signing_key_inside_output_dir_and_preserves_non_catalog_files(self) -> None:
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            note_file = cat_dir / "README.txt"
+            note_file.write_text("keep me", encoding="utf-8")
+            in_dir_key = cat_dir / "signing.pem"
+            in_dir_key.write_text("PRIVATE-KEY-PLACEHOLDER", encoding="utf-8")
+            ext_key = work / "keys" / "cat.pem"
+
+            # 1. Signing key inside output_dir MUST be rejected before touching anything
+            with self.assertRaisesRegex(RuntimeError, "Signing private key must reside outside output_dir"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=in_dir_key,
+                    create_key=True,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertEqual(in_dir_key.read_text(encoding="utf-8"), "PRIVATE-KEY-PLACEHOLDER")
+            self.assertEqual(note_file.read_text(encoding="utf-8"), "keep me")
+
+            # 2. Even with an external key, non-catalog files in output_dir MUST NOT be silently wiped
+            in_dir_key.unlink()
+            with self.assertRaisesRegex(RuntimeError, "non-catalog entries"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=ext_key,
+                    create_key=True,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertEqual(note_file.read_text(encoding="utf-8"), "keep me")
+            self.assertFalse((cat_dir / "catalog.json").exists())
+
+
+    def test_build_catalog_rolls_back_on_keyboard_interrupt_and_recovers_orphaned_backup(self) -> None:
+        import os
+        from unittest.mock import patch
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sig = (cat_dir / "catalog.json.sig").read_bytes()
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # 1. Simulate Ctrl+C (KeyboardInterrupt) right before staging_dir -> output_dir rename
+            real_rename = os.rename
+            rename_calls = 0
+
+            def _interrupt_on_second_rename(src: object, dst: object) -> None:
+                nonlocal rename_calls
+                rename_calls += 1
+                if rename_calls == 2:
+                    raise KeyboardInterrupt("simulated Ctrl+C mid-swap")
+                return real_rename(src, dst)
+
+            with patch("scripts.build_catalog.os.rename", side_effect=_interrupt_on_second_rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    build_catalog(
+                        minas_dir=minas,
+                        output_dir=cat_dir,
+                        signing_key=key_file,
+                        allow_unverified_source=True,
+                        plugin_ids=["devicemanager", "dockerctl"],
+                    )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json.sig").read_bytes(), before_sig)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # 2. Simulate hard SIGKILL leaving only .catalog-backup behind -> next startup recovers output_dir
+            real_rename(cat_dir, backup_dir)
+            self.assertFalse(cat_dir.exists())
+            self.assertTrue(backup_dir.is_dir())
+            with self.assertRaisesRegex(RuntimeError, "pass --market-dir"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["webdav"],
+                )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+
+    def test_build_catalog_recovery_runs_before_upstream_precheck_and_protects_backup_against_empty_or_ambiguous_output(
+        self,
+    ) -> None:
+        import os
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sig = (cat_dir / "catalog.json.sig").read_bytes()
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # 1. SIGKILL leaves only .catalog-backup, and the next run fails upstream git pre-check
+            #    (allow_unverified_source=False on non-git checkout) -> backup MUST STILL be restored first.
+            os.rename(cat_dir, backup_dir)
+            self.assertFalse(cat_dir.exists())
+            with self.assertRaises(RuntimeError):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=False,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json.sig").read_bytes(), before_sig)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # 2. SIGKILL leaves .catalog-backup and an operator/script recreates an EMPTY output_dir ->
+            #    recovery MUST restore the backup into output_dir rather than deleting the backup.
+            os.rename(cat_dir, backup_dir)
+            cat_dir.mkdir()
+            with self.assertRaises(RuntimeError):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=False,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            verify_release_catalog(cat_dir, repo_root=None)
+
+            # 3. Ambiguous non-empty unverified output_dir alongside .catalog-backup ->
+            #    MUST fail closed and preserve BOTH output_dir and .catalog-backup untouched.
+            os.rename(cat_dir, backup_dir)
+            cat_dir.mkdir()
+            (cat_dir / "catalog.json").write_text('{"corrupt": true}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(backup_dir.is_dir())
+            self.assertEqual((backup_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json").read_text(encoding="utf-8"), '{"corrupt": true}')
+            verify_release_catalog(backup_dir, repo_root=None)
+
+            # 3b. Truncated SHA256SUMS.txt (only 1 line instead of all artifacts) alongside intact backup ->
+            #     MUST NOT delete backup (even when upstream precheck would later fail).
+            import shutil
+            shutil.rmtree(cat_dir)
+            shutil.copytree(backup_dir, cat_dir)
+            sums_lines = (cat_dir / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+            self.assertGreater(len(sums_lines), 1)
+            (cat_dir / "SHA256SUMS.txt").write_text(sums_lines[0] + "\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=False,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(backup_dir.is_dir())
+            verify_release_catalog(backup_dir, repo_root=None)
+
+            # 3c. Corrupted detached bundle .sig alongside intact backup (even if SHA256SUMS.txt matches it) ->
+            #     MUST verify detached bundle signature and preserve backup untouched.
+            shutil.rmtree(cat_dir)
+            shutil.copytree(backup_dir, cat_dir)
+            sig_files = list((cat_dir / "bundles").glob("*.sig"))
+            self.assertEqual(len(sig_files), 1)
+            sig_files[0].write_bytes(b"corrupted-detached-signature")
+            from hub.signing import sha256_digest
+            rewritten_sums = []
+            for artifact in sorted(p for p in cat_dir.rglob("*") if p.is_file()):
+                rel = artifact.relative_to(cat_dir).as_posix()
+                if rel in ("SHA256SUMS.txt", "verification.json"):
+                    continue
+                rewritten_sums.append(f"{sha256_digest(artifact)}  {rel}\n")
+            (cat_dir / "SHA256SUMS.txt").write_text("".join(rewritten_sums), encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertTrue(backup_dir.is_dir())
+            verify_release_catalog(backup_dir, repo_root=None)
+
+            # 4. Valid verified output_dir alongside leftover .catalog-backup (crash right after final rename) ->
+            #    leftover backup IS safely cleaned up and build succeeds.
+            shutil.rmtree(cat_dir)
+            os.rename(backup_dir, cat_dir)
+            shutil.copytree(cat_dir, backup_dir)
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            self.assertTrue(cat_dir.is_dir())
+            self.assertFalse(backup_dir.exists())
+            verify_release_catalog(cat_dir, repo_root=None)
+
+    def test_build_catalog_rejects_empty_explicit_plugins_and_verifies_staging_before_swap(self) -> None:
+        from unittest.mock import patch
+        from scripts.build_catalog import build_catalog, main as build_catalog_main
+        from scripts.verify_release import VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sums = (cat_dir / "SHA256SUMS.txt").read_bytes()
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # 1. Explicit CLI --plugins resolving to empty (" , " and "") must fail and preserve existing catalog
+            for empty_arg in (" , ", ""):
+                with self.assertRaisesRegex(RuntimeError, "empty list"):
+                    build_catalog_main(
+                        [
+                            "--minas-dir",
+                            str(minas),
+                            "--output",
+                            str(cat_dir),
+                            "--signing-key",
+                            str(key_file),
+                            "--allow-unverified-source",
+                            "--plugins",
+                            empty_arg,
+                        ]
+                    )
+                self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+                self.assertEqual((cat_dir / "SHA256SUMS.txt").read_bytes(), before_sums)
+                self.assertFalse(backup_dir.exists())
+                verify_release_catalog(cat_dir, repo_root=None)
+
+            # 2. Direct API call with plugin_ids=[] or whitespace-only list also fails closed
+            for bad_ids in ([], ["  ", ""]):
+                with self.assertRaisesRegex(RuntimeError, "empty list"):
+                    build_catalog(
+                        minas_dir=minas,
+                        output_dir=cat_dir,
+                        signing_key=key_file,
+                        allow_unverified_source=True,
+                        plugin_ids=bad_ids,
+                    )
+                self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+
+            # 3. Failing staging integrity check before swap MUST preserve output_dir untouched
+            with patch(
+                "scripts.verify_release.verify_catalog_integrity",
+                side_effect=VerificationError("simulated staging integrity failure"),
+            ):
+                with self.assertRaisesRegex(VerificationError, "simulated staging integrity failure"):
+                    build_catalog(
+                        minas_dir=minas,
+                        output_dir=cat_dir,
+                        signing_key=key_file,
+                        allow_unverified_source=True,
+                        plugin_ids=["devicemanager", "dockerctl"],
+                    )
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "SHA256SUMS.txt").read_bytes(), before_sums)
+            self.assertFalse(backup_dir.exists())
+            verify_release_catalog(cat_dir, repo_root=None)
+
+    def test_verify_catalog_integrity_rejects_nested_metadata_filenames_in_subdirs(self) -> None:
+        import shutil
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import VerificationError, verify_catalog_integrity, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # Root-level verification.json is allowed (created by verify_release_catalog)
+            verify_release_catalog(cat_dir, repo_root=None)
+            self.assertTrue((cat_dir / "verification.json").is_file())
+            verify_catalog_integrity(cat_dir)
+
+            # Nested verification.json or SHA256SUMS.txt inside subdirs MUST NOT be silently ignored
+            for rogue_rel in ("bundles/verification.json", "icons/SHA256SUMS.txt"):
+                rogue_path = cat_dir / rogue_rel
+                rogue_path.write_text("stray", encoding="utf-8")
+                try:
+                    with self.assertRaisesRegex(VerificationError, "SHA256SUMS.txt file list mismatch"):
+                        verify_catalog_integrity(cat_dir)
+                    with self.assertRaisesRegex(VerificationError, "SHA256SUMS.txt file list mismatch"):
+                        verify_release_catalog(cat_dir, repo_root=None)
+
+                    # Crash recovery must also treat output_dir as unverified and preserve backup_dir
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir)
+                    shutil.copytree(cat_dir, backup_dir)
+                    (backup_dir / rogue_rel).unlink()
+                    with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                        build_catalog(
+                            minas_dir=minas,
+                            output_dir=cat_dir,
+                            signing_key=key_file,
+                            allow_unverified_source=True,
+                            plugin_ids=["devicemanager"],
+                        )
+                    self.assertTrue(backup_dir.is_dir())
+                    verify_release_catalog(backup_dir, repo_root=None)
+                finally:
+                    rogue_path.unlink(missing_ok=True)
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir)
 
 if __name__ == "__main__":
     unittest.main()

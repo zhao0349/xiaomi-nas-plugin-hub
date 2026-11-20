@@ -16,18 +16,26 @@ import sys
 import tempfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .manifest import (
     CATEGORY_LABELS,
+    PLUGIN_ID_RE,
     SEMVER_RE,
     compare_semver,
     load_verified_catalog,
     validate_manifest,
 )
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
-from .signing import SignatureError, extract_verified_bundle, sha256_digest, verify_detached
+from .security import SecurityBoundaryError, read_regular_file_bytes
+from .signing import (
+    SignatureError,
+    extract_verified_bundle,
+    sha256_digest,
+    validate_rel_posix_path,
+    verify_detached,
+)
 
 
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
@@ -143,6 +151,73 @@ def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
             pass
 
 
+def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
+    """Atomically write a regular file via a same-directory temp file without altering parent perms."""
+    if path.is_symlink():
+        raise HubError(f"Refusing symlink target path: {path}")
+    _mkdir_traversable(path.parent, 0o755)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    tmp_path: Path | None = None
+    fd: int | None = None
+    try:
+        for _ in range(16):
+            candidate = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(str(candidate), flags, mode)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise OSError(f"Failed to create unique temp file for {path}")
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while writing {tmp_path}")
+            written += n
+        os.fsync(fd)
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        os.close(fd)
+        fd = None
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _replace_tree_or_file(src: Path, dst: Path) -> None:
     _mkdir_traversable(dst.parent, 0o755)
     _remove_path(dst)
@@ -153,7 +228,12 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
         except OSError:
             pass
     if src.is_dir():
-        shutil.copytree(src, dst, symlinks=True)
+        shutil.copytree(
+            src,
+            dst,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir() and not p.is_symlink())):
             try:
                 os.chmod(sub_dir, 0o755)
@@ -161,6 +241,57 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
                 pass
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def _copy_regular_tree_no_symlinks(src_dir: Path, dst_dir: Path) -> None:
+    """Copy only non-symlink regular files and directories from an untrusted source tree."""
+    _mkdir_traversable(dst_dir, 0o755)
+    for root_str, dir_names, file_names in os.walk(src_dir, topdown=True, followlinks=False):
+        root_path = Path(root_str)
+        if root_path.is_symlink():
+            dir_names[:] = []
+            continue
+        rel = root_path.relative_to(src_dir)
+        target_root = dst_dir if str(rel) == "." else (dst_dir / rel)
+        _mkdir_traversable(target_root, 0o755)
+        safe_dirs: list[str] = []
+        for dname in dir_names:
+            cand_dir = root_path / dname
+            try:
+                dlst = os.lstat(cand_dir)
+            except OSError:
+                continue
+            if not stat.S_ISLNK(dlst.st_mode) and stat.S_ISDIR(dlst.st_mode):
+                safe_dirs.append(dname)
+        dir_names[:] = safe_dirs
+        for fname in file_names:
+            cand_file = root_path / fname
+            try:
+                flst = os.lstat(cand_file)
+            except OSError:
+                continue
+            if stat.S_ISLNK(flst.st_mode) or not stat.S_ISREG(flst.st_mode):
+                continue
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            if hasattr(os, "O_BINARY"):
+                flags |= getattr(os, "O_BINARY")
+            fd = os.open(cand_file, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                out_file = target_root / fname
+                with os.fdopen(fd, "rb") as rf:
+                    fd = -1
+                    with out_file.open("wb") as wf:
+                        shutil.copyfileobj(rf, wf)
+                try:
+                    os.chmod(out_file, stat.S_IMODE(fst.st_mode) & 0o644)
+                except OSError:
+                    pass
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
 
 def _remove_path(target: Path) -> None:
@@ -172,11 +303,37 @@ def _remove_path(target: Path) -> None:
 
 def _link_or_copy_dir(target_dir: Path, link_path: Path) -> None:
     _mkdir_traversable(link_path.parent, 0o755)
-    _remove_path(link_path)
+    tmp_link = link_path.parent / f".{link_path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
     try:
-        link_path.symlink_to(target_dir, target_is_directory=True)
+        tmp_link.symlink_to(target_dir, target_is_directory=True)
     except OSError:
-        shutil.copytree(target_dir, link_path)
+        _remove_path(link_path)
+        shutil.copytree(
+            target_dir,
+            link_path,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        for item in (link_path, *(p for p in link_path.rglob("*"))):
+            if item.is_symlink():
+                continue
+            try:
+                if item.is_dir():
+                    os.chmod(item, 0o755)
+                elif item.is_file():
+                    cur_mode = stat.S_IMODE(item.stat().st_mode)
+                    os.chmod(item, 0o755 if (cur_mode & 0o111) else 0o644)
+            except OSError:
+                pass
+        return
+    try:
+        os.replace(tmp_link, link_path)
+    except OSError:
+        try:
+            _remove_path(link_path)
+            os.replace(tmp_link, link_path)
+        except Exception:
+            tmp_link.unlink(missing_ok=True)
+            raise
 
 
 def _is_same_dir(path_a: Path, path_b: Path) -> bool:
@@ -186,6 +343,18 @@ def _is_same_dir(path_a: Path, path_b: Path) -> bool:
         return os.path.samefile(path_a, path_b)
     except OSError:
         return path_a.resolve() == path_b.resolve()
+
+
+def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
+    """Return True when an installed manifest uses first-party per-plugin socket isolation."""
+    if manifest.get("firstPartySocketBridge") is True:
+        return True
+    # Transitional compatibility for pre-PR#30 devicemanager state files lacking the explicit flag;
+    # removable in 1.0.0-hub.6+ once all active installations have upgraded through 1.0.0-hub.5.
+    return (
+        manifest.get("id") == "devicemanager"
+        and manifest.get("firstPartySocketBridge") is not False
+    )
 
 
 class HubInstaller:
@@ -211,12 +380,14 @@ class HubInstaller:
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
+        self.security_state_dir = self.hub_root / "security"
         self.ui_cache_dir = self.hub_root / "ui-cache"
         self.migrations_dir = self.hub_root / "migrations"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.security_state_dir.mkdir(parents=True, exist_ok=True)
         self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
         self.migrations_dir.mkdir(parents=True, exist_ok=True)
-        for priv_dir in (self.state_dir, self.ui_cache_dir, self.migrations_dir):
+        for priv_dir in (self.state_dir, self.security_state_dir, self.ui_cache_dir, self.migrations_dir):
             try:
                 os.chmod(priv_dir, 0o700)
             except OSError:
@@ -226,7 +397,11 @@ class HubInstaller:
             registry_path=self._host(f"/data/plugin/{self.user_id}.list"),
             lock_path=self._host("/run/lock/minas-plugin-restore.lock"),
         )
-        self.community_only = self._host('/data/plugin/plugin-hub/native-access.json').is_file()
+
+    @property
+    def community_only(self) -> bool:
+        native_access = self._host("/data/plugin/plugin-hub/native-access.json")
+        return not native_access.is_symlink() and native_access.is_file()
 
     def _publish_plugin(self, manifest: dict[str, Any]) -> None:
         if self.community_only:
@@ -373,7 +548,22 @@ class HubInstaller:
         requirements = manifest.get("requirements")
         if not requirements:
             return
-        req_path = staging_dir / str(requirements)
+        req_rel = str(requirements)
+        try:
+            validate_rel_posix_path(req_rel)
+        except SignatureError as exc:
+            raise HubError(f"Invalid manifest requirements path: {exc}") from exc
+        staging_resolved = staging_dir.resolve()
+        curr = staging_dir
+        for part in PurePosixPath(req_rel).parts:
+            curr = curr / part
+            if curr.is_symlink():
+                raise HubError(f"Refusing symlink in requirements path: {requirements}")
+        req_path = (staging_dir / req_rel).resolve()
+        try:
+            req_path.relative_to(staging_resolved)
+        except ValueError as exc:
+            raise HubError(f"Requirements path escaped staging directory: {requirements}") from exc
         if not req_path.is_file():
             raise HubError(f"Declared requirements file is missing in bundle: {requirements}")
         if not self.execute_system:
@@ -498,11 +688,37 @@ class HubInstaller:
             if not create:
                 return motrix_dir, service_uid, service_gid, None
             _mkdir_traversable(motrix_dir.parent, 0o755)
+            for shared_ancestor in (self._host("/data/backup"), self._host("/data/backup/plugins")):
+                try:
+                    anc_lst = os.lstat(shared_ancestor)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
+                    raise HubError(f"Refusing non-directory shared backup ancestor: {shared_ancestor}")
+                if (stat.S_IMODE(anc_lst.st_mode) & 0o755) != 0o755:
+                    try:
+                        os.chmod(shared_ancestor, 0o755)
+                    except OSError:
+                        pass
             motrix_dir.mkdir(mode=dir_mode, exist_ok=True)
             lst = os.lstat(motrix_dir)
 
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
             raise HubError(f"Refusing non-directory Motrix credential directory: {motrix_dir}")
+
+        if create:
+            for shared_ancestor in (self._host("/data/backup"), self._host("/data/backup/plugins")):
+                try:
+                    anc_lst = os.lstat(shared_ancestor)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
+                    raise HubError(f"Refusing non-directory shared backup ancestor: {shared_ancestor}")
+                if (stat.S_IMODE(anc_lst.st_mode) & 0o755) != 0o755:
+                    try:
+                        os.chmod(shared_ancestor, 0o755)
+                    except OSError:
+                        pass
 
         if os.name != "nt":
             dir_flags = (
@@ -563,6 +779,7 @@ class HubInstaller:
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
         )
         open_target: str | Path = entry_name if dir_fd is not None else (motrix_dir / entry_name)
         open_kwargs: dict[str, Any] = {"dir_fd": dir_fd} if dir_fd is not None else {}
@@ -761,6 +978,7 @@ class HubInstaller:
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
         )
         try:
             fd = os.open(token_file, create_flags, 0o600)
@@ -843,56 +1061,365 @@ class HubInstaller:
             _mkdir_traversable(hub_pkg_dst, 0o755)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            services_src = HUB_PACKAGE_DIR / "services"
+            if services_src.is_dir():
+                shutil.copytree(
+                    services_src,
+                    hub_pkg_dst / "services",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
-                shutil.copytree(web_src, hub_pkg_dst / "web", dirs_exist_ok=True)
+                shutil.copytree(
+                    web_src,
+                    hub_pkg_dst / "web",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
+            prev_web_config = current_hub_pkg / "web" / "config"
+            dst_web_config = hub_pkg_dst / "web" / "config"
+            if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():
+                _mkdir_traversable(dst_web_config.parent, 0o755)
+                shutil.copy2(prev_web_config, dst_web_config)
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
             _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
             native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
             if native_adapter.is_dir():
-                shutil.copytree(native_adapter, hub_release / 'adapters/hub-store', dirs_exist_ok=True)
+                native_dst = hub_release / 'adapters' / 'hub-store'
+                shutil.copytree(
+                    native_adapter,
+                    native_dst,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
+                for cgi_name in ('native-api.cgi', 'native-page.cgi'):
+                    cgi_path = native_dst / cgi_name
+                    if cgi_path.is_file() and not cgi_path.is_symlink():
+                        try:
+                            os.chmod(cgi_path, 0o755)
+                        except OSError:
+                            pass
+            for sub_dir in (
+                hub_release,
+                *(p for p in hub_release.rglob("*") if p.is_dir() and not p.is_symlink()),
+            ):
+                try:
+                    os.chmod(sub_dir, 0o755)
+                except OSError:
+                    pass
             created_hub_release = hub_release
             _link_or_copy_dir(hub_release, hub_current)
 
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
-        _mkdir_traversable(restore_unit_target.parent, 0o755)
-        restore_unit_target.write_bytes(rendered_unit.encode("utf-8"))
+        _atomic_write_file_bytes(restore_unit_target, rendered_unit.encode("utf-8"), mode=0o644)
+        native_access_path = self.hub_root / "native-access.json"
+        proxy_token_path = self.hub_root / "gateway-proxy-token"
+        if not native_access_path.is_symlink() and native_access_path.is_file():
+            if proxy_token_path.is_symlink():
+                raise HubError(f"Refusing symlink gateway proxy token path: {proxy_token_path}")
+            if not proxy_token_path.exists():
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                if hasattr(os, "O_BINARY"):
+                    flags |= getattr(os, "O_BINARY")
+                try:
+                    fd = os.open(proxy_token_path, flags, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        tok_bytes = secrets.token_urlsafe(48).encode("ascii")
+                        written = 0
+                        while written < len(tok_bytes):
+                            n = os.write(fd, tok_bytes[written:])
+                            if n <= 0:
+                                raise OSError("short write")
+                            written += n
+                        os.fsync(fd)
+                        if os.name != "nt" and hasattr(os, "fchmod"):
+                            os.fchmod(fd, 0o600)
+                    finally:
+                        os.close(fd)
+                try:
+                    os.chmod(proxy_token_path, 0o600)
+                except OSError:
+                    pass
+        return created_hub_release
+
+    def _ensure_plugin_gateway_credentials(
+        self,
+        release_root: Path,
+        created_paths: list[Path] | None = None,
+    ) -> bool:
+        """Provision per-plugin 0600 native-access.json and gateway-proxy-token distinct from Hub's.
+
+        Returns True when gateway-proxy-token was newly created or rotated.
+        """
+        if release_root.is_symlink():
+            raise HubError(f"Refusing symlink plugin release root: {release_root}")
+        _mkdir_traversable(release_root, 0o755)
+
+        allowed_users: list[str] = [self.user_id]
+        hub_na = self.hub_root / "native-access.json"
+        if not hub_na.is_symlink() and hub_na.is_file():
+            try:
+                na_doc = json.loads(read_regular_file_bytes(hub_na, max_bytes=65536).decode("utf-8"))
+                if isinstance(na_doc, dict) and isinstance(na_doc.get("allowed_users"), list):
+                    parsed_allowed = [str(u).strip() for u in na_doc["allowed_users"] if str(u).strip()]
+                    if parsed_allowed:
+                        allowed_users = parsed_allowed
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, SecurityBoundaryError):
+                pass
+
+        plugin_na = release_root / "native-access.json"
+        if plugin_na.is_symlink():
+            raise HubError(f"Refusing symlink plugin native access path: {plugin_na}")
+        na_existed = plugin_na.exists()
+        atomic_write_json(
+            plugin_na,
+            {"user_id": self.user_id, "allowed_users": allowed_users},
+            mode=0o600,
+        )
+        if not na_existed and created_paths is not None:
+            created_paths.append(plugin_na)
+
+        hub_tok = ""
+        hub_tok_path = self.hub_root / "gateway-proxy-token"
+        if not hub_tok_path.is_symlink() and hub_tok_path.is_file():
+            try:
+                hub_tok = read_regular_file_bytes(hub_tok_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                hub_tok = ""
+
+        plugin_tok_path = release_root / "gateway-proxy-token"
+        if plugin_tok_path.is_symlink():
+            raise HubError(f"Refusing symlink gateway proxy token path: {plugin_tok_path}")
+        if plugin_tok_path.exists():
+            try:
+                existing_tok = read_regular_file_bytes(plugin_tok_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                existing_tok = ""
+            existing_valid = len(existing_tok) >= 20 and all(
+                0x20 < ord(ch) < 0x7F for ch in existing_tok
+            )
+            if existing_valid and (not hub_tok or not secrets.compare_digest(existing_tok, hub_tok)):
+                try:
+                    os.chmod(plugin_tok_path, 0o600)
+                except OSError:
+                    pass
+                return False
+            plugin_tok_path.unlink()
+
+        tok = secrets.token_urlsafe(48)
+        while hub_tok and tok == hub_tok:
+            tok = secrets.token_urlsafe(48)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_BINARY"):
+            flags |= getattr(os, "O_BINARY")
         try:
-            os.chmod(restore_unit_target, 0o644)
+            fd = os.open(plugin_tok_path, flags, 0o600)
+        except FileExistsError:
+            return False
+        try:
+            tok_bytes = tok.encode("ascii")
+            written = 0
+            while written < len(tok_bytes):
+                n = os.write(fd, tok_bytes[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            os.fsync(fd)
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(plugin_tok_path, 0o600)
         except OSError:
             pass
-        return created_hub_release
+        if created_paths is not None:
+            created_paths.append(plugin_tok_path)
+        return True
+
+    def _needs_plugin_gateway_token_provision(self, release_root: Path) -> bool:
+        """Read-only check whether `_ensure_plugin_gateway_credentials` will create or rotate the plugin token."""
+        if release_root.is_symlink():
+            raise HubError(f"Refusing symlink plugin release root: {release_root}")
+        hub_tok = ""
+        hub_tok_path = self.hub_root / "gateway-proxy-token"
+        if not hub_tok_path.is_symlink() and hub_tok_path.is_file():
+            try:
+                hub_tok = read_regular_file_bytes(hub_tok_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                hub_tok = ""
+        plugin_tok_path = release_root / "gateway-proxy-token"
+        if plugin_tok_path.is_symlink():
+            raise HubError(f"Refusing symlink gateway proxy token path: {plugin_tok_path}")
+        if not plugin_tok_path.exists():
+            return True
+        try:
+            existing_tok = read_regular_file_bytes(plugin_tok_path, max_bytes=4096).decode("utf-8").strip()
+        except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+            existing_tok = ""
+        existing_valid = len(existing_tok) >= 20 and all(
+            0x20 < ord(ch) < 0x7F for ch in existing_tok
+        )
+        return not (existing_valid and (not hub_tok or not secrets.compare_digest(existing_tok, hub_tok)))
+
+    def _needs_legacy_bridge_unit_migration(self, manifest: dict[str, Any]) -> bool:
+        """Read-only check whether the installed systemd unit still references legacy hub native-access path."""
+        if not _is_first_party_socket_bridge(manifest):
+            return False
+        legacy_access = "/data/plugin/plugin-hub/native-access.json"
+        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
+        if service_target.is_symlink() or not service_target.is_file():
+            return False
+        try:
+            return legacy_access in service_target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    def _migrate_legacy_bridge_unit(self, manifest: dict[str, Any]) -> bool:
+        """Rewrite legacy plugin-hub NATIVE_ACCESS_FILE paths in installed first-party bridge units."""
+        if not _is_first_party_socket_bridge(manifest):
+            return False
+        legacy_access = "/data/plugin/plugin-hub/native-access.json"
+        rel_root = str(manifest["paths"]["releaseRoot"]).rstrip("/")
+        new_access = f"{rel_root}/native-access.json"
+        cached_unit = self._host(rel_root) / "current" / "config" / manifest["service"]
+        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
+        service_modified = False
+        for unit_path in (cached_unit, service_target):
+            if unit_path.is_symlink() or not unit_path.is_file():
+                continue
+            try:
+                raw_text = unit_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if legacy_access not in raw_text:
+                continue
+            updated = raw_text.replace(legacy_access, new_access).replace("\r\n", "\n")
+            _atomic_write_file_bytes(unit_path, updated.encode("utf-8"), mode=0o644)
+            if unit_path == service_target:
+                service_modified = True
+        return service_modified
+
+    def migrate_installed_gateway_bridges(self) -> list[str]:
+        """Provision missing plugin gateway tokens and rewrite legacy units for installed bridges."""
+        migrated: list[str] = []
+        if not self.state_dir.is_dir():
+            return migrated
+        for state_file in sorted(self.state_dir.glob("*.json")):
+            try:
+                state = self._read_state_file(state_file)
+                if state.get("managed") is not True:
+                    continue
+                raw_uid = str(state.get("userId") or "").strip()
+                norm_uid = (
+                    raw_uid
+                    if raw_uid.startswith("u")
+                    else (f"u{raw_uid}" if raw_uid else "")
+                )
+                if norm_uid != self.user_id:
+                    continue
+                manifest = validate_manifest(state.get("manifest"))
+                if not _is_first_party_socket_bridge(manifest):
+                    continue
+                state_updated = False
+                if (
+                    isinstance(state.get("manifest"), dict)
+                    and "firstPartySocketBridge" not in state["manifest"]
+                ):
+                    state["manifest"]["firstPartySocketBridge"] = True
+                    manifest = validate_manifest(state["manifest"])
+                    state_updated = True
+                release_root = self._host(manifest["paths"]["releaseRoot"])
+                will_change_token = self._needs_plugin_gateway_token_provision(release_root)
+                will_migrate_unit = self._needs_legacy_bridge_unit_migration(manifest)
+                pending_changed = False
+                if will_migrate_unit and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    pending_changed = True
+                if (will_migrate_unit or will_change_token) and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    pending_changed = True
+                # Write-ahead: persist intent flags BEFORE mutating unit file or token on disk
+                if state_updated or pending_changed:
+                    atomic_write_json(state_file, state, mode=0o600)
+                tok_changed = self._ensure_plugin_gateway_credentials(release_root)
+                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                post_pending_changed = False
+                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    post_pending_changed = True
+                if (unit_migrated or tok_changed) and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    post_pending_changed = True
+                if post_pending_changed:
+                    atomic_write_json(state_file, state, mode=0o600)
+                if state_updated or tok_changed or unit_migrated:
+                    migrated.append(manifest["id"])
+            except Exception:
+                continue
+        return migrated
 
     def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:
         """Migrate plugin-specific legacy runtime data into persistent storage before starting service."""
         migrated: list[str] = []
         if plugin_id == "dockerctl":
+            legacy_tmp_dir = self._host("/tmp/dockerctl")
             legacy_compose = self._host("/tmp/dockerctl/compose")
             persistent_compose = self._host("/data/backup/plugins/dockerctl/compose")
-            if legacy_compose.is_dir():
-                persistent_compose.mkdir(parents=True, exist_ok=True)
+            if (
+                not legacy_tmp_dir.is_symlink()
+                and not legacy_compose.is_symlink()
+                and legacy_compose.is_dir()
+            ):
+                _mkdir_traversable(self._host("/data/backup/plugins"), 0o755)
+                _mkdir_traversable(persistent_compose, 0o700)
                 for old_proj in sorted(legacy_compose.iterdir()):
-                    if not old_proj.is_dir():
+                    if old_proj.is_symlink() or not old_proj.is_dir() or old_proj.name in (".", ".."):
                         continue
                     dst_proj = persistent_compose / old_proj.name
                     if not dst_proj.exists() and not dst_proj.is_symlink():
                         created_paths.append(dst_proj)
-                        _replace_tree_or_file(old_proj, dst_proj)
+                        _copy_regular_tree_no_symlinks(old_proj, dst_proj)
                         migrated.append(old_proj.name)
         elif plugin_id == "pcbackup":
             target_state = self._host("/data/backup/plugins/pcbackup/state")
             if not target_state.exists() and not target_state.is_symlink():
                 legacy_etc = self._host(f"/home/{self.user_id}/plugin/pcbackup/etc")
                 backup_etc = self._host("/data/backup/plugins/pcbackup/pcbackup/etc")
-                source_etc = legacy_etc if legacy_etc.is_dir() else (backup_etc if backup_etc.is_dir() else None)
+                source_etc = (
+                    legacy_etc
+                    if (not legacy_etc.is_symlink() and legacy_etc.is_dir())
+                    else (
+                        backup_etc
+                        if (not backup_etc.is_symlink() and backup_etc.is_dir())
+                        else None
+                    )
+                )
                 parent_dir = target_state.parent
-                parent_dir.mkdir(parents=True, exist_ok=True)
+                _mkdir_traversable(self._host("/data/backup/plugins"), 0o755)
+                _mkdir_traversable(parent_dir, 0o700)
                 temp_dir = Path(tempfile.mkdtemp(prefix=".state-migrate-", dir=str(parent_dir)))
                 try:
                     if source_etc is not None:
-                        shutil.copytree(source_etc, temp_dir, symlinks=True, dirs_exist_ok=True)
+                        _copy_regular_tree_no_symlinks(source_etc, temp_dir)
                     created_paths.append(target_state)
                     os.replace(temp_dir, target_state)
                     if source_etc is not None:
@@ -1066,11 +1593,22 @@ class HubInstaller:
             raise HubError(str(exc)) from exc
 
         op_id = f"{int(time.time() * 1000)}-{os.getpid()}"
-        staging_dir = self.hub_root / "staging" / op_id
-        backup_dir = self.hub_root / "backups" / op_id
-        staging_dir.mkdir(parents=True, exist_ok=False)
-        backup_dir.mkdir(parents=True, exist_ok=False)
+        staging_root = self.hub_root / "staging"
+        backups_root = self.hub_root / "backups"
+        _mkdir_traversable(staging_root, 0o700)
+        _mkdir_traversable(backups_root, 0o700)
+        staging_dir = staging_root / op_id
+        backup_dir = backups_root / op_id
+        staging_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        for priv_dir in (staging_root, backups_root, staging_dir, backup_dir):
+            if not priv_dir.is_symlink():
+                try:
+                    os.chmod(priv_dir, 0o700)
+                except OSError:
+                    pass
 
+        preserve_backup_on_abort = False
         try:
             try:
                 extract_verified_bundle(bundle_path, staging_dir)
@@ -1120,6 +1658,7 @@ class HubInstaller:
             state_file = self.state_dir / f"{manifest['id']}.json"
             hub_current = self.hub_root / "current"
             hub_restore_unit = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
+            will_update_hub_current = not _is_same_dir(hub_current / "hub", HUB_PACKAGE_DIR)
 
             tracked = {
                 "ui": ui_target,
@@ -1130,9 +1669,10 @@ class HubInstaller:
                 "nginx": nginx_target,
                 "current": current_link,
                 "state": state_file,
-                "hub_current": hub_current,
                 "hub_restore_unit": hub_restore_unit,
             }
+            if will_update_hub_current:
+                tracked["hub_current"] = hub_current
             had_existing: dict[str, bool] = {}
             for key, path in tracked.items():
                 had_existing[key] = path.exists() or path.is_symlink()
@@ -1141,11 +1681,24 @@ class HubInstaller:
 
             legacy_rollback_journal: list[dict[str, Any]] = []
             migrated_data_paths: list[Path] = []
+            created_gateway_paths: list[Path] = []
             created_hub_release: Path | None = None
             motrix_container_was_running = False
             motrix_container_started = False
             new_service_started = False
             registry_modified = False
+            was_hub_restore_enabled = (
+                self._unit_query("is-enabled", HUB_RESTORE_UNIT_NAME)
+                if had_existing["hub_restore_unit"]
+                else False
+            )
+            was_service_enabled = (
+                self._unit_query("is-enabled", manifest["service"])
+                if had_existing["service"]
+                else False
+            )
+            hub_restore_enabled_here = False
+            service_enabled_here = False
 
             try:
                 migration_info = self._disarm_legacy_restore(
@@ -1170,6 +1723,11 @@ class HubInstaller:
                 _replace_tree_or_file(staging_dir / "ui", ui_target)
                 _link_or_copy_dir(ui_target, www_link)
                 _replace_tree_or_file(staging_dir / "icon", icon_target)
+                if icon_target.is_file() and not icon_target.is_symlink():
+                    try:
+                        os.chmod(icon_target, 0o644)
+                    except OSError:
+                        pass
 
                 svc_extra = (
                     {"__NAS_IP__": extra_vars["__NAS_IP__"]}
@@ -1184,22 +1742,22 @@ class HubInstaller:
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
                     extra=extra_vars,
                 ).replace("\r\n", "\n")
-                _mkdir_traversable(service_target.parent, 0o755)
-                _mkdir_traversable(nginx_target.parent, 0o755)
-                service_target.write_bytes(svc_content.encode("utf-8"))
-                nginx_target.write_bytes(nginx_content.encode("utf-8"))
-                try:
-                    os.chmod(service_target, 0o644)
-                    os.chmod(nginx_target, 0o600 if manifest["id"] == "motrix" else 0o644)
-                except OSError:
-                    pass
+                _atomic_write_file_bytes(service_target, svc_content.encode("utf-8"), mode=0o644)
+                _atomic_write_file_bytes(
+                    nginx_target,
+                    nginx_content.encode("utf-8"),
+                    mode=0o600 if manifest["id"] == "motrix" else 0o644,
+                )
 
                 _link_or_copy_dir(release_dir, current_link)
+                self._ensure_plugin_gateway_credentials(release_root, created_gateway_paths)
 
                 self._run_cmd(["nginx", "-t"])
                 self._run_cmd(["systemctl", "daemon-reload"])
                 self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
+                hub_restore_enabled_here = True
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
+                service_enabled_here = True
                 if manifest["id"] == "motrix":
                     motrix_container_was_running = self._container_query_running(
                         MOTRIX_CONTAINER_NAME
@@ -1233,12 +1791,63 @@ class HubInstaller:
                 for item in legacy_rollback_journal:
                     if item["prev_archive_backup"] is not None:
                         _remove_path(item["prev_archive_backup"])
+                # Prune superseded release directories now that the new release is active and recorded.
+                releases_root = release_root / "releases"
+                if releases_root.is_dir():
+                    keep_releases: set[Path] = {release_dir}
+                    try:
+                        keep_releases.add(release_dir.resolve())
+                    except OSError:
+                        pass
+                    if current_link.exists() or current_link.is_symlink():
+                        try:
+                            keep_releases.add(current_link.resolve())
+                        except OSError:
+                            pass
+                    for child in list(releases_root.iterdir()):
+                        if child in keep_releases:
+                            continue
+                        try:
+                            if child.resolve() in keep_releases:
+                                continue
+                        except OSError:
+                            pass
+                        try:
+                            _remove_path(child)
+                        except OSError:
+                            pass
+                if created_hub_release is not None:
+                    hub_releases_root = self.hub_root / "releases"
+                    if hub_releases_root.is_dir():
+                        keep_hub_releases: set[Path] = {created_hub_release}
+                        for candidate_keep in (
+                            created_hub_release,
+                            hub_current,
+                            HUB_PACKAGE_DIR.parent,
+                        ):
+                            try:
+                                keep_hub_releases.add(candidate_keep.resolve())
+                            except OSError:
+                                pass
+                        for child in list(hub_releases_root.iterdir()):
+                            if child in keep_hub_releases:
+                                continue
+                            try:
+                                if child.resolve() in keep_hub_releases:
+                                    continue
+                            except OSError:
+                                pass
+                            try:
+                                _remove_path(child)
+                            except OSError:
+                                pass
             except Exception as exc:
                 if new_service_started:
                     # Confirm the running new writer is stopped BEFORE touching program files or starting legacy writer
                     try:
                         self._stop_and_confirm_service_stopped(manifest["service"])
                     except Exception as stop_exc:
+                        preserve_backup_on_abort = True
                         raise HubError(
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
@@ -1252,11 +1861,17 @@ class HubInstaller:
                     try:
                         self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
                     except Exception as stop_exc:
+                        preserve_backup_on_abort = True
                         raise HubError(
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"container {MOTRIX_CONTAINER_NAME} could not be confirmed stopped ({stop_exc}); "
                             f"current program and user data were preserved to prevent orphaned download writer"
                         ) from exc
+                if self.execute_system:
+                    if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
+                        self._run_cmd_best_effort(["systemctl", "disable", manifest["service"]])
+                    if hub_restore_enabled_here and (not had_existing["hub_restore_unit"] or not was_hub_restore_enabled):
+                        self._run_cmd_best_effort(["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
                 for key, path in tracked.items():
                     _remove_path(path)
                     if had_existing[key]:
@@ -1264,6 +1879,8 @@ class HubInstaller:
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
+                for gw_path in reversed(created_gateway_paths):
+                    _remove_path(gw_path)
                 if not new_service_started:
                     for migrated_path in reversed(migrated_data_paths):
                         _remove_path(migrated_path)
@@ -1288,15 +1905,41 @@ class HubInstaller:
             }
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+            if not preserve_backup_on_abort:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+    @staticmethod
+    def _read_state_file(state_file: Path) -> dict[str, Any]:
+        raw = read_regular_file_bytes(state_file, max_bytes=1024 * 1024)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("Plugin state root must be a JSON object")
+        return parsed
 
     def uninstall(self, package_id: str) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}")
         state_file = self.state_dir / f"{package_id}.json"
-        if not state_file.is_file():
+        if state_file.is_symlink() or not state_file.is_file():
             raise HubError(f"Plugin {package_id!r} is not managed by Plugin Hub")
-        state = json.loads(state_file.read_text(encoding="utf-8"))
+        try:
+            state = self._read_state_file(state_file)
+        except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError) as exc:
+            raise HubError(f"Invalid plugin state for {package_id!r}: {exc}") from exc
         manifest = validate_manifest(state.get("manifest"))
+        if manifest["id"] != package_id:
+            raise HubError(f"Plugin state manifest id mismatch for {package_id!r}")
         release_root = self._host(manifest["paths"]["releaseRoot"])
-        releases_root = (release_root / "releases").resolve()
+        if release_root.is_symlink():
+            raise HubError("Managed releaseRoot must not be a symlink")
+        raw_releases_root = release_root / "releases"
+        if raw_releases_root.is_symlink():
+            raise HubError("Managed releases directory must not be a symlink")
+        releases_root = raw_releases_root.resolve()
+        try:
+            releases_root.relative_to(release_root.resolve())
+        except ValueError as exc:
+            raise HubError("Managed releases directory is outside plugin releaseRoot") from exc
         release_dir = Path(str(state.get("release", ""))).resolve()
         try:
             release_dir.relative_to(releases_root)
@@ -1317,11 +1960,15 @@ class HubInstaller:
             self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}"),
             self.ui_cache_dir / manifest["id"],
             release_root / "current",
+            release_root / "native-access.json",
+            release_root / "gateway-proxy-token",
         ]
         for path in cleanup_paths:
             _remove_path(path)
-        if releases_root.is_dir():
-            shutil.rmtree(releases_root)
+        if raw_releases_root.is_symlink():
+            raise HubError("Managed releases directory must not be a symlink")
+        if raw_releases_root.is_dir():
+            shutil.rmtree(raw_releases_root)
 
         if self.community_only:
             self.registry.restore_plugin_entry(manifest['id'], None)
@@ -1337,41 +1984,151 @@ class HubInstaller:
     def restore_managed(self) -> dict[str, Any]:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
         restored: list[str] = []
+        failed: list[dict[str, str]] = []
         for state_file in sorted(self.state_dir.glob("*.json")):
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            manifest = validate_manifest(state["manifest"])
-            plugin_id = manifest["id"]
-            ui_key = manifest["paths"]["uiKey"]
-            ui_cache = self.ui_cache_dir / plugin_id
-            ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
-            www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
-
-            self._disarm_legacy_restore(plugin_id, manifest["service"])
-            if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
-                _replace_tree_or_file(ui_cache, ui_target)
-            if ui_target.is_dir() and not www_link.exists():
-                _link_or_copy_dir(ui_target, www_link)
-
-            self._publish_plugin(manifest)
-            if self.execute_system:
-                if plugin_id == "motrix":
-                    subprocess.run(
-                        ["/data/docker/docker", "start", "motrix-server"],
-                        capture_output=True,
-                        check=False,
+            try:
+                state = self._read_state_file(state_file)
+                if state.get("managed") is not True:
+                    raise ValueError("Plugin state is not marked managed=True")
+                raw_uid = str(state.get("userId") or "").strip()
+                norm_uid = (
+                    raw_uid
+                    if raw_uid.startswith("u")
+                    else (f"u{raw_uid}" if raw_uid else "")
+                )
+                if norm_uid != self.user_id:
+                    raise ValueError(
+                        f"Plugin state owner {raw_uid!r} does not match {self.user_id!r}"
                     )
-                    egress_script = self._host(manifest["paths"]["releaseRoot"]) / "current" / "ensure-egress.sh"
-                    if egress_script.is_file():
-                        subprocess.run(["/bin/sh", str(egress_script)], capture_output=True, check=False)
-                subprocess.run(["systemctl", "--no-block", "start", manifest["service"]], check=False)
-            restored.append(plugin_id)
-        return {"ok": True, "restored": restored}
+                manifest = validate_manifest(state.get("manifest"))
+                plugin_id = manifest["id"]
+                if plugin_id != state_file.stem:
+                    raise ValueError(
+                        f"Plugin state id {plugin_id!r} mismatches file {state_file.name!r}"
+                    )
+                ui_key = manifest["paths"]["uiKey"]
+                ui_cache = self.ui_cache_dir / plugin_id
+                ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
+                www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
+
+                self._disarm_legacy_restore(plugin_id, manifest["service"])
+                if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
+                    _replace_tree_or_file(ui_cache, ui_target)
+                if ui_target.is_dir() and not www_link.exists():
+                    _link_or_copy_dir(ui_target, www_link)
+
+                self._publish_plugin(manifest)
+                state_dirty = False
+                if (
+                    _is_first_party_socket_bridge(manifest)
+                    and isinstance(state.get("manifest"), dict)
+                    and "firstPartySocketBridge" not in state["manifest"]
+                ):
+                    state["manifest"]["firstPartySocketBridge"] = True
+                    manifest = validate_manifest(state["manifest"])
+                    state_dirty = True
+                release_root = self._host(manifest["paths"]["releaseRoot"])
+                is_bridge = _is_first_party_socket_bridge(manifest)
+                will_change_token = is_bridge and self._needs_plugin_gateway_token_provision(release_root)
+                will_migrate_unit = self._needs_legacy_bridge_unit_migration(manifest)
+                needs_reload = bool(state.get("pendingBridgeDaemonReload")) or will_migrate_unit
+                needs_restart = bool(state.get("pendingBridgeRestart")) or will_migrate_unit or will_change_token
+                if needs_reload and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    state_dirty = True
+                if needs_restart and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    state_dirty = True
+                # Write-ahead: durably record reload/restart intent BEFORE mutating unit or credentials
+                if state_dirty:
+                    atomic_write_json(state_file, state, mode=0o600)
+                tok_changed = self._ensure_plugin_gateway_credentials(release_root)
+                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                post_dirty = False
+                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    needs_reload = True
+                    post_dirty = True
+                if (unit_migrated or (tok_changed and is_bridge)) and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    needs_restart = True
+                    post_dirty = True
+                if post_dirty:
+                    atomic_write_json(state_file, state, mode=0o600)
+                if self.execute_system:
+                    if plugin_id == "motrix":
+                        subprocess.run(
+                            ["/data/docker/docker", "start", "motrix-server"],
+                            capture_output=True,
+                            check=False,
+                        )
+                        egress_script = (
+                            self._host(manifest["paths"]["releaseRoot"])
+                            / "current"
+                            / "ensure-egress.sh"
+                        )
+                        if egress_script.is_file():
+                            subprocess.run(
+                                ["/bin/sh", str(egress_script)],
+                                capture_output=True,
+                                check=False,
+                            )
+                    if needs_reload:
+                        reload_proc = subprocess.run(
+                            ["systemctl", "daemon-reload"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if reload_proc.returncode != 0:
+                            err_detail = (reload_proc.stderr or reload_proc.stdout or "").strip()
+                            raise HubError(
+                                f"systemctl daemon-reload failed ({reload_proc.returncode})"
+                                + (f": {err_detail}" if err_detail else "")
+                            )
+                        if state.pop("pendingBridgeDaemonReload", None) is not None:
+                            atomic_write_json(state_file, state, mode=0o600)
+                    if needs_restart:
+                        restart_proc = subprocess.run(
+                            ["systemctl", "restart", manifest["service"]],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if restart_proc.returncode != 0:
+                            err_detail = (restart_proc.stderr or restart_proc.stdout or "").strip()
+                            raise HubError(
+                                f"systemctl restart {manifest['service']} failed ({restart_proc.returncode})"
+                                + (f": {err_detail}" if err_detail else "")
+                            )
+                        if state.pop("pendingBridgeRestart", None) is not None:
+                            atomic_write_json(state_file, state, mode=0o600)
+                    else:
+                        start_proc = subprocess.run(
+                            ["systemctl", "--no-block", "start", manifest["service"]],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if start_proc.returncode != 0:
+                            err_detail = (start_proc.stderr or start_proc.stdout or "").strip()
+                            raise HubError(
+                                f"systemctl start {manifest['service']} failed ({start_proc.returncode})"
+                                + (f": {err_detail}" if err_detail else "")
+                            )
+                restored.append(plugin_id)
+            except Exception as exc:
+                failed.append({"stateFile": state_file.name, "error": str(exc)})
+        res: dict[str, Any] = {"ok": not failed, "restored": restored}
+        if failed:
+            res["failed"] = failed
+        return res
 
     def installed(self) -> dict[str, str]:
         out: dict[str, str] = {}
         for state_file in sorted(self.state_dir.glob("*.json")):
             try:
-                state = json.loads(state_file.read_text(encoding="utf-8"))
+                state = self._read_state_file(state_file)
                 manifest = validate_manifest(state.get("manifest"))
                 out[manifest["id"]] = manifest["version"]
             except Exception:
@@ -1416,8 +2173,18 @@ class HubInstaller:
             ui_key = str(pkg.get("uiKey") or pkg_id)
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
-            if self.community_only and pkg_id == 'devicemanager':
-                pkg['entryUrl'] = f'/plugin/{self.uid_num}/pluginhub/apps/devicemanager/index.html#/'
+            if self.community_only:
+                bridge_active = _is_first_party_socket_bridge(raw_pkg)
+                st_file = self.state_dir / f"{pkg_id}.json"
+                if st_file.is_file() and not st_file.is_symlink():
+                    try:
+                        st_doc = self._read_state_file(st_file)
+                        if isinstance(st_doc.get("manifest"), dict):
+                            bridge_active = _is_first_party_socket_bridge(st_doc["manifest"])
+                    except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+                        bridge_active = False
+                if bridge_active:
+                    pkg["entryUrl"] = f"/plugin/{self.uid_num}/pluginhub/apps/{pkg_id}/index.html#/"
 
             item_inv = inv.get(pkg_id)
             if not item_inv:

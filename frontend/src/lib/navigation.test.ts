@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   resolveHubBasePrefix,
   buildHubResourceUrl,
+  buildLanLoginPayload,
+  resolveLanLogoutOutcome,
   detectHostEnvironment,
   detectRuntimeCapabilities,
 } from './navigation';
@@ -18,7 +20,7 @@ test('resolveHubBasePrefix prefers valid injected /plugin/ prefix and strips tra
   );
 });
 
-test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname', () => {
+test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname and injectedPrefix', () => {
   const paths = [
     '/plugin/10001/pluginhub/index.html',
     '/C:/plugin/10001/pluginhub/index.html',
@@ -32,11 +34,31 @@ test('resolveHubBasePrefix strips Windows Electron drive prefix from pathname', 
       '/plugin/u10001/pluginhub/api/catalog',
     ],
   );
+  assert.equal(
+    resolveHubBasePrefix('/C:/plugin/10001/pluginhub/index.html', '/C:/plugin/10001/pluginhub/'),
+    '/plugin/10001/pluginhub',
+  );
+  assert.equal(resolveHubBasePrefix('/C:/index.html', '__COMMUNITY_BASE_PATH__'), '');
 });
 
-test('buildHubResourceUrl resolves relative paths when prefix is empty (direct LAN root)', () => {
+test('buildHubResourceUrl resolves relative paths when prefix is empty (direct LAN root) and blocks drive/traversal escapes', () => {
   assert.equal(buildHubResourceUrl('', 'api/catalog'), './api/catalog');
   assert.equal(buildHubResourceUrl('', '/catalog/icons/devicemanager.png'), './catalog/icons/devicemanager.png');
+  assert.equal(
+    buildHubResourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'),
+    '/plugin/10001/pluginhub/api/catalog',
+  );
+  for (const unsafeRel of [
+    '../etc/passwd',
+    'catalog/%2e%2e/secret',
+    'catalog\\icon.png',
+    '//evil.example/api/catalog',
+    'https://evil.example/api/catalog',
+    '/C:/plugin/10001/pluginhub/api/catalog',
+  ]) {
+    assert.throws(() => buildHubResourceUrl('/plugin/10001/pluginhub', unsafeRel), /Invalid Hub resource path/);
+  }
+  assert.throws(() => buildHubResourceUrl('/plugin/10001/../pluginhub', 'api/catalog'), /Invalid Hub base prefix/);
 });
 
 test('detectRuntimeCapabilities does not disable backdropBlur merely because host is app-embedded', () => {
@@ -70,4 +92,55 @@ test('detectRuntimeCapabilities marks clipboard and directoryPicker as insecure_
   assert.equal(caps.entryMode, 'lan-direct');
   assert.equal(caps.clipboardWrite, 'insecure_context');
   assert.equal(caps.directoryPicker, 'insecure_context');
+});
+
+test('buildLanLoginPayload preserves leading/trailing spaces in password token while trimming userId and totpCode', () => {
+  assert.deepEqual(
+    buildLanLoginPayload(' u10001 ', '  Passphrase#2026!  ', ' 123456 '),
+    {
+      userId: 'u10001',
+      token: '  Passphrase#2026!  ',
+      totpCode: '123456',
+    },
+  );
+  assert.deepEqual(
+    buildLanLoginPayload('u10001', ' leading-only-secret', '   '),
+    {
+      userId: 'u10001',
+      token: ' leading-only-secret',
+    },
+  );
+  assert.equal(buildLanLoginPayload('u10001', '    '), null);
+  assert.equal(buildLanLoginPayload('   ', 'valid-secret-token'), null);
+});
+
+test('resolveLanLogoutOutcome only confirms logout on server 2xx ok=true or 401 expired session', () => {
+  const okRes = resolveLanLogoutOutcome({ httpStatus: 200, payloadOk: true });
+  assert.equal(okRes.confirmed, true);
+  assert.equal(okRes.clearLocalSession, true);
+  assert.equal(okRes.message, '已退出局域网管理会话');
+
+  const expiredRes = resolveLanLogoutOutcome({ httpStatus: 401, payloadOk: false });
+  assert.equal(expiredRes.confirmed, true);
+  assert.equal(expiredRes.clearLocalSession, true);
+  assert.match(expiredRes.message, /已失效/);
+
+  const netErr = resolveLanLogoutOutcome({ networkError: true });
+  assert.equal(netErr.confirmed, false);
+  assert.equal(netErr.clearLocalSession, false);
+  assert.match(netErr.message, /重试/);
+
+  const server503 = resolveLanLogoutOutcome({
+    httpStatus: 503,
+    payloadOk: false,
+    serverError: '撤销记录写入失败',
+  });
+  assert.equal(server503.confirmed, false);
+  assert.equal(server503.clearLocalSession, false);
+  assert.match(server503.message, /撤销记录写入失败/);
+  assert.match(server503.message, /重试/);
+
+  const malformed200 = resolveLanLogoutOutcome({ httpStatus: 200, payloadOk: null });
+  assert.equal(malformed200.confirmed, false);
+  assert.equal(malformed200.clearLocalSession, false);
 });

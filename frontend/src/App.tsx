@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildHubResourceUrl,
+  buildLanLoginPayload,
   detectRuntimeCapabilities,
   resolveHubBasePrefix,
+  resolveLanLogoutOutcome,
 } from './lib/navigation';
 import {
   closeModalById,
@@ -21,11 +23,6 @@ import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard } from './components/PluginCard';
-import { registerGlobalDeviceManagerMount } from './DeviceManagerApp';
-import { isM5cPluginId, resolvePluginOpenRoute, type ManagedM5cPluginId } from './lib/m5cWorkbenches';
-import { M5cWorkbenchHost } from './workbenches/M5cWorkbenchHost';
-
-registerGlobalDeviceManagerMount();
 
 interface UninstallModalPayload {
   pkg: CatalogPackage;
@@ -88,6 +85,12 @@ const HubStoreScreen: React.FC = () => {
   const [sessionToken, setSessionToken] = useState<string>(() =>
     readInitialToken('session-token', 'session', hubPrefix),
   );
+  const sessionTokenRef = useRef<string>(sessionToken);
+  sessionTokenRef.current = sessionToken;
+  const csrfTokenRef = useRef<string>(csrfToken);
+  csrfTokenRef.current = csrfToken;
+  const catalogSeqRef = useRef<number>(0);
+  const catalogAbortRef = useRef<AbortController | null>(null);
   const [catalog, setCatalog] = useState<CatalogPayload>({
     categories: [],
     packages: [],
@@ -100,8 +103,10 @@ const HubStoreScreen: React.FC = () => {
   const [requiresLanLogin, setRequiresLanLogin] = useState<boolean>(false);
   const [lanUserId, setLanUserId] = useState<string>('u10001');
   const [lanAdminToken, setLanAdminToken] = useState<string>('');
+  const [lanTotpCode, setLanTotpCode] = useState<string>('');
   const [lanLoginBusy, setLanLoginBusy] = useState<boolean>(false);
   const [lanLoginError, setLanLoginError] = useState<string | null>(null);
+  const totpInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -112,17 +117,23 @@ const HubStoreScreen: React.FC = () => {
   const [modalState, setModalState] = useState<ModalStackState<UninstallModalPayload>>(
     () => createModalStackState<UninstallModalPayload>(),
   );
-  const [activeM5cPlugin, setActiveM5cPlugin] = useState<ManagedM5cPluginId | null>(() => {
-    if (typeof window === 'undefined') {
-      return null;
-    }
-    const param = new URLSearchParams(window.location.search).get('workbench');
-    return isM5cPluginId(param) ? param : null;
-  });
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
     [hubPrefix],
+  );
+  const safeHubIconUrl = useCallback(
+    (iconRelPath: string) => {
+      if (!iconRelPath) {
+        return '';
+      }
+      try {
+        return hubUrl(`catalog/${iconRelPath}`);
+      } catch {
+        return '';
+      }
+    },
+    [hubUrl],
   );
 
   const capabilities = useMemo(() => detectRuntimeCapabilities(), []);
@@ -138,6 +149,13 @@ const HubStoreScreen: React.FC = () => {
       } catch {
         // Ignore storage quota / privacy mode errors
       }
+    } else {
+      document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+      try {
+        window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+      } catch {
+        // Ignore storage errors
+      }
     }
     if (csrfToken) {
       document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', csrfToken);
@@ -145,6 +163,13 @@ const HubStoreScreen: React.FC = () => {
         window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), csrfToken);
       } catch {
         // Ignore storage quota / privacy mode errors
+      }
+    } else {
+      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+      try {
+        window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+      } catch {
+        // Ignore storage errors
       }
     }
   }, [csrfToken, hubPrefix, sessionToken]);
@@ -206,8 +231,40 @@ const HubStoreScreen: React.FC = () => {
     };
   }, [showToast]);
 
+  const clearAuthSession = useCallback(
+    (message?: string) => {
+      if (typeof document !== 'undefined') {
+        document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+        document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+          window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      sessionTokenRef.current = '';
+      csrfTokenRef.current = '';
+      setSessionToken('');
+      setCsrfToken('');
+      setModalState(createModalStackState<UninstallModalPayload>());
+      setRequiresLanLogin(true);
+      if (message !== undefined) {
+        setErrorMessage(message);
+      }
+    },
+    [hubPrefix],
+  );
+
   const fetchCatalog = useCallback(
     async (isBackgroundRefresh = false, overrideSessionToken?: string) => {
+      const reqSeq = ++catalogSeqRef.current;
+      catalogAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      catalogAbortRef.current = controller;
+
       if (isBackgroundRefresh) {
         setRefreshing(true);
       } else {
@@ -218,7 +275,7 @@ const HubStoreScreen: React.FC = () => {
       try {
         const headers: Record<string, string> = {};
         const activeSession =
-          overrideSessionToken !== undefined ? overrideSessionToken : sessionToken;
+          overrideSessionToken !== undefined ? overrideSessionToken : sessionTokenRef.current;
         if (activeSession) {
           headers['X-Hub-Session'] = activeSession;
         }
@@ -227,6 +284,7 @@ const HubStoreScreen: React.FC = () => {
           credentials: 'same-origin',
           cache: 'no-store',
           headers,
+          signal: controller?.signal,
         });
 
         const body = (await resp.json().catch(() => null)) as {
@@ -236,23 +294,12 @@ const HubStoreScreen: React.FC = () => {
           error?: string;
         } | null;
 
+        if (reqSeq !== catalogSeqRef.current) {
+          return;
+        }
+
         if (resp.status === 401) {
-          if (typeof document !== 'undefined') {
-            document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
-            document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
-          }
-          if (typeof window !== 'undefined') {
-            try {
-              window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
-              window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
-            } catch {
-              // Ignore storage errors
-            }
-          }
-          setSessionToken('');
-          setCsrfToken('');
-          setRequiresLanLogin(true);
-          setErrorMessage(body?.error || '需要验证管理员身份以访问插件中心');
+          clearAuthSession(body?.error || '需要验证管理员身份以访问插件中心');
           return;
         }
 
@@ -264,28 +311,40 @@ const HubStoreScreen: React.FC = () => {
         setCatalog(body.catalog);
         setIsPreview(Boolean(body.preview));
       } catch (err) {
+        if (controller?.signal.aborted || reqSeq !== catalogSeqRef.current) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
         setErrorMessage(msg);
         if (isBackgroundRefresh) {
           showToast(msg);
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (catalogAbortRef.current === controller) {
+          catalogAbortRef.current = null;
+        }
+        if (reqSeq === catalogSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [hubPrefix, hubUrl, sessionToken, showToast],
+    [clearAuthSession, hubUrl, showToast],
   );
 
   useEffect(() => {
     void fetchCatalog(false);
+    return () => {
+      catalogSeqRef.current += 1;
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
+    };
   }, [fetchCatalog]);
 
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const trimmedUser = lanUserId.trim();
-    const trimmedToken = lanAdminToken.trim();
-    if (!trimmedUser || !trimmedToken) {
+    const loginPayload = buildLanLoginPayload(lanUserId, lanAdminToken, lanTotpCode);
+    if (!loginPayload) {
       setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
       return;
     }
@@ -297,17 +356,30 @@ const HubStoreScreen: React.FC = () => {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: trimmedUser, token: trimmedToken }),
+        body: JSON.stringify(loginPayload),
       });
       const body = (await resp.json().catch(() => null)) as {
         ok?: boolean;
         sessionToken?: string;
         csrfToken?: string;
+        errorCode?: string;
+        rateLimitScope?: string;
         error?: string;
       } | null;
 
       if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        throw new Error(body?.error || '登录验证失败，请核对账号白名单与管理令牌');
+        if (body?.errorCode === 'MFA_TOTP_REQUIRED' || body?.errorCode === 'INVALID_TOTP_CODE') {
+          totpInputRef.current?.focus();
+        }
+        let errMsg = body?.error || '登录验证失败，请核对账号白名单与管理令牌';
+        if (
+          body?.errorCode === 'LOGIN_RATE_LIMITED' &&
+          body?.rateLimitScope === 'global' &&
+          !errMsg.includes('小米')
+        ) {
+          errMsg += '（也可直接从小米智能存储 App 进入插件中心）';
+        }
+        throw new Error(errMsg);
       }
 
       document
@@ -322,9 +394,12 @@ const HubStoreScreen: React.FC = () => {
       } catch {
         // Ignore storage errors
       }
+      sessionTokenRef.current = body.sessionToken;
+      csrfTokenRef.current = body.csrfToken;
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
+      setLanTotpCode('');
       setRequiresLanLogin(false);
       showToast('已通过局域网管理认证');
       await fetchCatalog(false, body.sessionToken);
@@ -334,6 +409,49 @@ const HubStoreScreen: React.FC = () => {
       setLanLoginBusy(false);
     }
   };
+
+  const handleLanLogout = useCallback(async () => {
+    const activeSession = sessionTokenRef.current;
+    const activeCsrf = csrfTokenRef.current;
+    try {
+      const headers: Record<string, string> = {};
+      if (activeSession) {
+        headers['X-Hub-Session'] = activeSession;
+      }
+      if (activeCsrf) {
+        headers['X-CSRF-Token'] = activeCsrf;
+      }
+      const res = await fetch(hubUrl('api/auth/logout'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+      });
+      let payloadOk: boolean | null = null;
+      let serverError: string | null = null;
+      try {
+        const data = (await res.json()) as { ok?: unknown; error?: unknown };
+        payloadOk = typeof data?.ok === 'boolean' ? data.ok : null;
+        serverError = typeof data?.error === 'string' ? data.error : null;
+      } catch {
+        payloadOk = null;
+      }
+      const outcome = resolveLanLogoutOutcome({
+        httpStatus: res.status,
+        payloadOk,
+        serverError,
+      });
+      if (outcome.clearLocalSession) {
+        clearAuthSession(outcome.message);
+      } else {
+        setErrorMessage(outcome.message);
+      }
+      showToast(outcome.message);
+    } catch {
+      const outcome = resolveLanLogoutOutcome({ networkError: true });
+      setErrorMessage(outcome.message);
+      showToast(outcome.message);
+    }
+  }, [clearAuthSession, hubUrl, showToast]);
 
   const runPluginMutation = useCallback(
     async (action: 'install' | 'uninstall', pkg: CatalogPackage) => {
@@ -347,11 +465,13 @@ const HubStoreScreen: React.FC = () => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
         };
-        if (sessionToken) {
-          headers['X-Hub-Session'] = sessionToken;
+        const activeSession = sessionTokenRef.current || sessionToken;
+        const activeCsrf = csrfTokenRef.current || csrfToken;
+        if (activeSession) {
+          headers['X-Hub-Session'] = activeSession;
         }
-        if (csrfToken) {
-          headers['X-CSRF-Token'] = csrfToken;
+        if (activeCsrf) {
+          headers['X-CSRF-Token'] = activeCsrf;
         }
 
         const resp = await fetch(hubUrl(`api/${action}`), {
@@ -365,6 +485,13 @@ const HubStoreScreen: React.FC = () => {
           ok?: boolean;
           error?: string;
         } | null;
+
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return false;
+        }
 
         if (!resp.ok || !body?.ok) {
           throw new Error(body?.error || '操作未完成，请稍后重试');
@@ -388,29 +515,23 @@ const HubStoreScreen: React.FC = () => {
         });
       }
     },
-    [csrfToken, fetchCatalog, hubUrl, isPreview, sessionToken, showToast],
+    [clearAuthSession, csrfToken, fetchCatalog, hubUrl, isPreview, sessionToken, showToast],
   );
 
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
-      const route = resolvePluginOpenRoute({
-        pluginId: pkg.id,
-        entryUrl: pkg.entryUrl,
-        isPreview,
-        hasHostBridge: typeof window !== 'undefined' && typeof window.openManagedPlugin === 'function',
-        search: typeof window !== 'undefined' ? window.location.search : '',
-      });
-      if (route.target === 'm5c_workbench') {
-        setActiveM5cPlugin(route.pluginId);
+      if (!pkg.entryUrl || !pkg.entryUrl.trim()) {
         return;
       }
-      if (route.target === 'host_bridge' && typeof window.openManagedPlugin === 'function') {
+      if (isPreview) {
+        showToast('预览模式请部署至 NAS 后安装并打开对应独立插件');
+        return;
+      }
+      if (typeof window !== 'undefined' && typeof window.openManagedPlugin === 'function') {
         await window.openManagedPlugin(pkg);
         return;
       }
-      if (route.target === 'toast_fallback') {
-        showToast(`正在打开 ${pkg.name}`);
-      }
+      showToast(`正在打开 ${pkg.name}`);
     },
     [isPreview, showToast],
   );
@@ -459,17 +580,6 @@ const HubStoreScreen: React.FC = () => {
     topModalEntry?.payload?.pkg && busyByPluginId[topModalEntry.payload.pkg.id],
   );
 
-  if (activeM5cPlugin) {
-    return (
-      <M5cWorkbenchHost
-        activePluginId={activeM5cPlugin}
-        isHubPreview={isPreview}
-        onSelectPluginId={setActiveM5cPlugin}
-        onReturnToMarket={() => setActiveM5cPlugin(null)}
-      />
-    );
-  }
-
   return (
     <div className="hg-app-shell">
       {/* Sticky Top Bar (3-Zone Contract: Brand Wordmark — Metadata Summary — Theme & Refresh Actions) */}
@@ -497,18 +607,24 @@ const HubStoreScreen: React.FC = () => {
             </span>
           </div>
 
-          {/* Zone 3: Theme Switch + M5c Workbenches Entry + Refresh Action */}
+          {/* Zone 3: Theme Switch + Refresh Action + LAN Logout */}
           <div className="hg-topbar-actions">
-            <button
-              type="button"
-              className="hg-btn hg-btn-glass hg-btn-sm"
-              onClick={() => setActiveM5cPlugin('dockerctl')}
-              data-testid="open-m5c-workbenches-btn"
-            >
-              <HyperGlassIcon name="docker-box" size={14} />
-              <span>工作台预览</span>
-            </button>
             <ThemeSwitch />
+            {capabilities.entryMode === 'lan-direct' &&
+              !requiresLanLogin &&
+              Boolean(sessionToken) &&
+              !isPreview && (
+                <button
+                  id="lanLogoutBtn"
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-refresh"
+                  aria-label="退出登录"
+                  onClick={() => void handleLanLogout()}
+                >
+                  <HyperGlassIcon name="logout" size={15} />
+                  <span className="hg-refresh-text">退出登录</span>
+                </button>
+              )}
             <button
               id="refreshBtn"
               type="button"
@@ -567,7 +683,7 @@ const HubStoreScreen: React.FC = () => {
                   autoComplete="username"
                 />
               </div>
-              <div style={{ marginBottom: 16 }}>
+              <div style={{ marginBottom: 12 }}>
                 <label htmlFor="lan-admin-token" className="hg-field-label">
                   插件中心管理令牌（Admin Token）
                 </label>
@@ -579,6 +695,23 @@ const HubStoreScreen: React.FC = () => {
                   onChange={(e) => setLanAdminToken(e.target.value)}
                   placeholder="请输入 admin-token 文件内容"
                   autoComplete="current-password"
+                />
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label htmlFor="lan-totp-code" className="hg-field-label">
+                  动态验证码（仅启用 TOTP 双因素时填写）
+                </label>
+                <input
+                  ref={totpInputRef}
+                  id="lan-totp-code"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  className="hg-text-input"
+                  value={lanTotpCode}
+                  onChange={(e) => setLanTotpCode(e.target.value)}
+                  placeholder="6 位数字验证码（未启用可留空）"
+                  autoComplete="one-time-code"
                 />
               </div>
               {lanLoginError && (
@@ -675,7 +808,7 @@ const HubStoreScreen: React.FC = () => {
                     <PluginCard
                       key={pkg.id}
                       pkg={pkg}
-                      iconUrl={hubUrl(`catalog/${pkg.icon}`)}
+                      iconUrl={safeHubIconUrl(pkg.icon)}
                       busyAction={busyByPluginId[pkg.id] ?? null}
                       onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
                       onRequestUninstall={handleRequestUninstall}

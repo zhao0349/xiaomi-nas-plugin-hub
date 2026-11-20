@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,17 +24,29 @@ from hub.signing import (
     pack_deterministic_zip,
     sha256_digest,
     sign_detached,
+    validate_rel_posix_path,
 )
 
 
 def _copy_entry(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise RuntimeError(f"Refusing symlink in upstream source path: {src}")
     if not src.exists():
         raise RuntimeError(f"Required upstream source path does not exist: {src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        for entry in src.rglob("*"):
+            if entry.is_symlink():
+                raise RuntimeError(f"Refusing symlink inside upstream source directory: {entry}")
+        shutil.copytree(
+            src,
+            dst,
+            dirs_exist_ok=True,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     else:
-        shutil.copy2(src, dst)
+        shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def verify_upstream_checkout(checkout_dir: Path, expected_commit: str) -> str:
@@ -96,6 +109,30 @@ def build_plugin_bundle(
             if src_rel in skip_runtime_keys and not (plugin_src / src_rel).exists():
                 continue
             _copy_entry(plugin_src / src_rel, stage / "runtime" / dst_rel)
+        vendor_modules = spec.get("vendorModules")
+        if vendor_modules is not None:
+            if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
+                raise RuntimeError(f"spec.json vendorModules for {spec['id']!r} must be a list of relative POSIX paths")
+            hub_pkg_root = (REPO_ROOT / "hub").resolve()
+            vendor_root = stage / "runtime" / "_vendor"
+            for mod_rel in vendor_modules:
+                rel_p = validate_rel_posix_path(mod_rel)
+                if rel_p.parts[0] != "hub" or not mod_rel.endswith(".py"):
+                    raise RuntimeError(f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/")
+                raw_mod = REPO_ROOT / rel_p
+                if raw_mod.is_symlink() or not raw_mod.is_file():
+                    raise RuntimeError(f"Missing or symlink vendor module {mod_rel!r}")
+                if not raw_mod.resolve().is_relative_to(hub_pkg_root):
+                    raise RuntimeError(f"Vendor module {mod_rel!r} escapes hub/ directory")
+                dst_mod = vendor_root / rel_p
+                _copy_entry(raw_mod, dst_mod)
+                cur_pkg = vendor_root / "hub"
+                for seg in ("", *rel_p.parts[1:-1]):
+                    if seg:
+                        cur_pkg = cur_pkg / seg
+                    init_py = cur_pkg / "__init__.py"
+                    if not init_py.exists():
+                        init_py.write_text("", encoding="utf-8")
         _copy_entry(plugin_src / spec["ui"], stage / "ui")
         _copy_entry(plugin_src / spec["iconSource"], stage / "icon")
         service_src = (
@@ -130,6 +167,12 @@ def build_plugin_bundle(
         }
         if spec.get("requirements"):
             manifest["requirements"] = spec["requirements"]
+        if "firstPartySocketBridge" in spec:
+            if type(spec["firstPartySocketBridge"]) is not bool:
+                raise RuntimeError(
+                    f"spec.json firstPartySocketBridge for {spec['id']!r} must be a JSON boolean"
+                )
+            manifest["firstPartySocketBridge"] = spec["firstPartySocketBridge"]
         validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -170,14 +213,81 @@ def build_plugin_bundle(
             "sortid": frontend.get("sortid", spec["pluginId"]),
             "urls": frontend.get("url", []),
         },
+        **(
+            {"firstPartySocketBridge": manifest["firstPartySocketBridge"]}
+            if "firstPartySocketBridge" in manifest
+            else {}
+        ),
     }
 
 
 LOCAL_PLUGIN_IDS = ["devicemanager"]
 MINAS_PLUGIN_IDS = ["dockerctl", "pcbackup", "motrix"]
 MARKET_PLUGIN_IDS = ["webdav", "qbittorrent", "115sync", "aliyundrivesync"]
+MANAGED_CATALOG_ENTRIES = frozenset({
+    "bundles",
+    "icons",
+    "catalog.json",
+    "catalog.json.sig",
+    "SHA256SUMS.txt",
+    "verification.json",
+    "repository-public.pem",
+    "repository-public.sha256",
+})
+
 DEFAULT_PLUGIN_IDS = LOCAL_PLUGIN_IDS + MINAS_PLUGIN_IDS
 ALL_PLUGIN_IDS = DEFAULT_PLUGIN_IDS + MARKET_PLUGIN_IDS
+
+
+def _is_verified_catalog_dir(catalog_dir: Path) -> bool:
+    if catalog_dir.is_symlink() or not catalog_dir.is_dir():
+        return False
+    try:
+        entries = list(catalog_dir.iterdir())
+    except OSError:
+        return False
+    if any(entry.name not in MANAGED_CATALOG_ENTRIES for entry in entries):
+        return False
+    from scripts.verify_release import verify_catalog_integrity
+
+    try:
+        verify_catalog_integrity(catalog_dir)
+    except Exception:
+        return False
+    return True
+
+
+def _recover_interrupted_catalog_swap(output_dir: Path, backup_dir: Path) -> None:
+    if not backup_dir.exists() and not backup_dir.is_symlink():
+        return
+    if backup_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlinked catalog backup directory: {backup_dir}")
+    if not backup_dir.is_dir():
+        raise RuntimeError(f"Catalog backup path exists and is not a directory: {backup_dir}")
+
+    if not output_dir.exists() and not output_dir.is_symlink():
+        os.rename(backup_dir, output_dir)
+        return
+    if output_dir.is_symlink():
+        raise RuntimeError(
+            f"Ambiguous catalog recovery state: output path is a symlink while backup exists: "
+            f"{output_dir} / {backup_dir}"
+        )
+    if output_dir.is_dir() and not any(output_dir.iterdir()):
+        output_dir.rmdir()
+        try:
+            os.rename(backup_dir, output_dir)
+        except BaseException:
+            output_dir.mkdir(exist_ok=True)
+            raise
+        return
+    if _is_verified_catalog_dir(output_dir):
+        shutil.rmtree(backup_dir)
+        return
+    raise RuntimeError(
+        f"Ambiguous catalog recovery state: {output_dir} is not a verified signed catalog while "
+        f"backup {backup_dir} still exists; refusing to delete backup"
+    )
 
 
 def build_catalog(
@@ -192,6 +302,14 @@ def build_catalog(
     market_dir: Path | None = None,
     allow_missing_rclone: bool = False,
 ) -> dict[str, Any]:
+    if output_dir.is_symlink():
+        raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
+    output_dir = output_dir.resolve()
+    backup_dir = output_dir.parent / f".{output_dir.name}.catalog-backup"
+    # Crash recovery runs BEFORE upstream checkout / lock pre-checks so a previous
+    # hard-killed swap is restored even if subsequent pre-checks fail.
+    _recover_interrupted_catalog_swap(output_dir, backup_dir)
+
     lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
     expected_minas_commit = lock_data["upstreams"]["minas_plugin"]["commit"]
     if not allow_unverified_source:
@@ -206,15 +324,31 @@ def build_catalog(
     }
     if market_dir is not None:
         upstream_roots["plugin_market"] = market_dir
-
-    output_dir = output_dir.resolve()
-    pub_key = output_dir / "repository-public.pem"
-    fingerprint = ensure_signing_key(signing_key.resolve(), pub_key, create=create_key)
-    (output_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
+    signing_key_resolved = signing_key.resolve()
+    for candidate_key in (signing_key_resolved, Path(os.path.abspath(str(signing_key)))):
+        try:
+            candidate_key.relative_to(output_dir)
+        except ValueError:
+            continue
+        raise RuntimeError(
+            f"Signing private key must reside outside output_dir: {signing_key} -> {output_dir}"
+        )
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise RuntimeError(f"Output path exists and is not a directory: {output_dir}")
+        unexpected_entries = sorted(
+            entry.name for entry in output_dir.iterdir() if entry.name not in MANAGED_CATALOG_ENTRIES
+        )
+        if unexpected_entries:
+            raise RuntimeError(
+                f"Refusing to replace output_dir containing non-catalog entries: {unexpected_entries}"
+            )
 
     default_candidates = ALL_PLUGIN_IDS if market_dir is not None else DEFAULT_PLUGIN_IDS
     if plugin_ids is not None:
-        selected = plugin_ids
+        selected = [str(item).strip() for item in plugin_ids if str(item).strip()]
+        if not selected:
+            raise RuntimeError("Explicit plugin selection resolved to an empty list; at least one plugin ID is required")
     elif not allow_unverified_source:
         selected = list(default_candidates)
     else:
@@ -230,46 +364,83 @@ def build_catalog(
         if not selected:
             selected = list(default_candidates)
 
-    packages: list[dict[str, Any]] = []
+    resolved_targets: list[tuple[Path, Path]] = []
     for pid in selected:
         adapter_dir = adapters_root / pid
-        spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
+        spec_path = adapter_dir / "spec.json"
+        if not spec_path.is_file():
+            raise RuntimeError(f"Unknown plugin adapter {pid!r}: missing {spec_path}")
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
         source_key = spec.get("upstreamSource", "minas_plugin")
         if source_key not in upstream_roots:
             raise RuntimeError(
                 f"Plugin {pid!r} requires upstream source {source_key!r} (pass --market-dir)"
             )
-        packages.append(
-            build_plugin_bundle(
-                adapter_dir=adapter_dir,
-                upstream_root=upstream_roots[source_key],
-                catalog_dir=output_dir,
-                signing_key=signing_key.resolve(),
-                allow_unverified_source=allow_unverified_source,
-                allow_missing_rclone=allow_missing_rclone,
+        resolved_targets.append((adapter_dir, upstream_roots[source_key]))
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.staging-", dir=output_dir.parent))
+    try:
+        os.chmod(staging_dir, 0o755)
+        staged_pub_key = staging_dir / "repository-public.pem"
+        fingerprint = ensure_signing_key(signing_key.resolve(), staged_pub_key, create=create_key)
+        (staging_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
+
+        packages: list[dict[str, Any]] = []
+        for adapter_dir, upstream_root in resolved_targets:
+            packages.append(
+                build_plugin_bundle(
+                    adapter_dir=adapter_dir,
+                    upstream_root=upstream_root,
+                    catalog_dir=staging_dir,
+                    signing_key=signing_key.resolve(),
+                    allow_unverified_source=allow_unverified_source,
+                    allow_missing_rclone=allow_missing_rclone,
+                )
             )
-        )
-    catalog = {
-        "schemaVersion": 1,
-        "name": "Xiaomi NAS Plugin Hub",
-        "generatedAt": int(time.time()),
-        "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
-        "packages": packages,
-    }
-    catalog_path = output_dir / "catalog.json"
-    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    sign_detached(catalog_path, signing_key.resolve(), output_dir / "catalog.json.sig")
-    load_verified_catalog(output_dir, pub_key)
+        catalog = {
+            "schemaVersion": 1,
+            "name": "Xiaomi NAS Plugin Hub",
+            "generatedAt": int(time.time()),
+            "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
+            "packages": packages,
+        }
+        catalog_path = staging_dir / "catalog.json"
+        catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        sign_detached(catalog_path, signing_key.resolve(), staging_dir / "catalog.json.sig")
+        load_verified_catalog(staging_dir, staged_pub_key)
 
-    checksum_lines: list[str] = []
-    for artifact in sorted(p for p in output_dir.rglob("*") if p.is_file()):
-        rel = artifact.relative_to(output_dir).as_posix()
-        if rel in ("SHA256SUMS.txt", "verification.json"):
-            continue
-        checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
-    (output_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
+        checksum_lines: list[str] = []
+        for artifact in sorted(p for p in staging_dir.rglob("*") if p.is_file()):
+            rel = artifact.relative_to(staging_dir).as_posix()
+            if rel in ("SHA256SUMS.txt", "verification.json"):
+                continue
+            checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
+        (staging_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
 
-    return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(pub_key)}
+        from scripts.verify_release import verify_catalog_integrity
+
+        verify_catalog_integrity(staging_dir)
+
+        swapped_out = False
+        if output_dir.exists():
+            if backup_dir.is_symlink() or backup_dir.exists():
+                raise RuntimeError(f"Unexpected existing catalog backup path during swap: {backup_dir}")
+            os.rename(output_dir, backup_dir)
+            swapped_out = True
+        try:
+            os.rename(staging_dir, output_dir)
+        except BaseException:
+            if swapped_out and backup_dir.exists() and not output_dir.exists():
+                os.rename(backup_dir, output_dir)
+            raise
+        if swapped_out and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(output_dir / "repository-public.pem")}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -301,7 +472,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip git commit verification (for synthetic offline unit test fixtures only)",
     )
     args = parser.parse_args(argv)
-    plugin_ids = [item.strip() for item in args.plugins.split(",") if item.strip()] if args.plugins else None
+    plugin_ids = (
+        [item.strip() for item in args.plugins.split(",") if item.strip()]
+        if args.plugins is not None
+        else None
+    )
     info = build_catalog(
         minas_dir=args.minas_dir,
         market_dir=args.market_dir,

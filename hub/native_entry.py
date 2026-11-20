@@ -7,21 +7,206 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
+import stat
 import sys
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .registry import atomic_write_json
+from .security import SecurityBoundaryError, read_regular_file_bytes
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
+PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
 SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
+
+DEFAULT_MAX_BODY_BYTES = 65536
+ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
+    ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
+    ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
+    ('dockerctl', '/api/compose/up'): 256 * 1024,
+}
+ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
+    'target',
+    'connectionId',
+    'parent',
+    'filter',
+    'sort',
+    'id',
+    'tail',
+    'channel',
+    'category',
+    'q',
+    'workbench',
+    'demo',
+    'mode',
+    'tab',
+    'seq',
+    'clientId',
+    'v',
+})
+
+
+def _is_valid_gateway_token(token: str) -> bool:
+    return len(token) >= 20 and all(0x20 < ord(ch) < 0x7F for ch in token)
+
+
+def _sanitize_forwarded_query(raw_query: str) -> str:
+    if not raw_query:
+        return ''
+    safe_pairs = [
+        (k, v)
+        for k, v in parse_qsl(raw_query, keep_blank_values=True)
+        if k in ALLOWED_BRIDGE_QUERY_KEYS and not _has_control_chars(v)
+    ]
+    return urlencode(safe_pairs)
+
+# Managed plugins activate their dedicated Unix socket bridge uniformly when their installed
+# package manifest sets `"firstPartySocketBridge": true` (zero plugin-specific hardcoding).
+MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
+    'devicemanager': (
+        'devicemanager',
+        '/run/xiaomi-device-manager/http.sock',
+        ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session'),
+        'xiaomi_devicemanager_session',
+    ),
+    'dockerctl': (
+        'dockerctl',
+        '/run/xiaomi-dockerctl/http.sock',
+        ('HTTP_X_DOCKERCTL_SESSION', 'X-Dockerctl-Session'),
+        'xiaomi_dockerctl_session',
+    ),
+    'pcbackup': (
+        'pcbackup',
+        '/run/xiaomi-pcbackup/http.sock',
+        ('HTTP_X_PCBACKUP_SESSION', 'X-Pcbackup-Session'),
+        'xiaomi_pcbackup_session',
+    ),
+    'motrix': (
+        'motrix',
+        '/run/xiaomi-motrix/http.sock',
+        ('HTTP_X_MOTRIX_SESSION', 'X-Motrix-Session'),
+        'xiaomi_motrix_session',
+    ),
+    'webdav': (
+        'webdav',
+        '/run/xiaomi-webdav/http.sock',
+        ('HTTP_X_WEBDAV_SESSION', 'X-Webdav-Session'),
+        'xiaomi_webdav_session',
+    ),
+    'qbittorrent': (
+        'qbittorrent',
+        '/run/xiaomi-qbittorrent/http.sock',
+        ('HTTP_X_QBITTORRENT_SESSION', 'X-Qbittorrent-Session'),
+        'xiaomi_qbittorrent_session',
+    ),
+    '115sync': (
+        '115sync',
+        '/run/xiaomi-115-sync/http.sock',
+        ('HTTP_X_115SYNC_SESSION', 'X-115sync-Session'),
+        'xiaomi_115sync_session',
+    ),
+    'aliyundrivesync': (
+        'aliyundrivesync',
+        '/run/xiaomi-aliyundrive-sync/http.sock',
+        ('HTTP_X_ALIYUNDRIVESYNC_SESSION', 'X-Aliyundrivesync-Session'),
+        'xiaomi_aliyundrivesync_session',
+    ),
+}
+
+MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
+    'devicemanager': '/data/plugin/xiaomi-device-manager',
+    'dockerctl': '/data/plugin/dockerctl',
+    'pcbackup': '/data/plugin/pcbackup',
+    'motrix': '/data/plugin/motrix',
+    'webdav': '/data/plugin/webdav',
+    'qbittorrent': '/data/plugin/qbittorrent',
+    '115sync': '/data/plugin/115-sync',
+    'aliyundrivesync': '/data/plugin/aliyundrive-sync',
+}
+
+
+def _resolve_plugin_proxy_token_file(
+    state_dir: Path,
+    release_root_posix: str,
+    nas_root: Path | None = None,
+) -> Path | None:
+    rel_posix = release_root_posix.lstrip('/')
+    if nas_root is not None:
+        return nas_root / rel_posix / 'gateway-proxy-token'
+    norm_tail = tuple(p.lower() for p in state_dir.parts[-4:])
+    if len(state_dir.parts) >= 4 and norm_tail == ('data', 'plugin', 'plugin-hub', 'state'):
+        return state_dir.parents[3] / rel_posix / 'gateway-proxy-token'
+    return None
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _clean_single_line(value: str | None, max_len: int = 256) -> str:
+    raw = (value or '').strip()
+    if not raw or _has_control_chars(raw):
+        return ''
+    return raw[:max_len]
+
+
+def _verify_gateway_origin_headers(env: Mapping[str, str], method: str) -> tuple[bool, dict[str, str]]:
+    raw_host = env.get('HTTP_HOST', '')
+    raw_origin = env.get('HTTP_ORIGIN', '')
+    raw_sec_site = env.get('HTTP_SEC_FETCH_SITE', '')
+    if _has_control_chars(raw_host) or _has_control_chars(raw_origin) or _has_control_chars(raw_sec_site):
+        return False, {}
+
+    effective_host = _clean_single_line(raw_host, 255)
+    if not effective_host:
+        srv_name = _clean_single_line(env.get('SERVER_NAME'), 255)
+        srv_port = _clean_single_line(env.get('SERVER_PORT'), 16)
+        if srv_name:
+            effective_host = (
+                f'{srv_name}:{srv_port}'
+                if srv_port and srv_port not in ('80', '443')
+                else srv_name
+            )
+
+    origin = _clean_single_line(raw_origin, 512)
+    sec_site = _clean_single_line(raw_sec_site, 64)
+    if method == 'POST':
+        if sec_site and sec_site.lower() not in ('same-origin', 'none'):
+            return False, {}
+        if origin:
+            if origin.lower() == 'null':
+                return False, {}
+            try:
+                parsed_origin = urlsplit(origin)
+            except ValueError:
+                return False, {}
+            if parsed_origin.scheme not in ('http', 'https') or not parsed_origin.netloc:
+                return False, {}
+            if not effective_host or parsed_origin.netloc.lower() != effective_host.lower():
+                return False, {}
+
+    verified_headers: dict[str, str] = {}
+    if effective_host:
+        verified_headers['Host'] = effective_host
+    if origin:
+        verified_headers['Origin'] = origin
+    if sec_site:
+        verified_headers['Sec-Fetch-Site'] = sec_site
+    remote_addr = _clean_single_line(env.get('REMOTE_ADDR'), 128)
+    if remote_addr:
+        verified_headers['X-Real-IP'] = remote_addr
+    user_agent = _clean_single_line(env.get('HTTP_USER_AGENT'), 128)
+    if user_agent:
+        verified_headers['User-Agent'] = user_agent
+    return True, verified_headers
 
 
 def entry_descriptor() -> dict:
@@ -64,6 +249,7 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param SCRIPT_FILENAME {runtime}/native-page.cgi;
     fastcgi_param NAS_AUTH_METHOD "3";
     fastcgi_param NAS_SET_USER "0";
+    fastcgi_read_timeout 90s;
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
     return '\n\n'.join(blocks) + '\n'
@@ -80,67 +266,297 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
-def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_dir: Path = Path(BASE / 'state')) -> tuple[int, list, bytes]:
+def _norm_uid(value: str | None) -> str:
+    cleaned = (value or '').strip()
+    if re.fullmatch(r'u?[0-9]+', cleaned):
+        return f"u{cleaned.lstrip('u')}"
+    return cleaned
+
+
+def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
+    if not raw_cookie or not cookie_name:
+        return None
+    if any((ord(c) < 32 and c != '\t') or ord(c) == 127 for c in raw_cookie):
+        return None
+    try:
+        parsed = SimpleCookie(raw_cookie)
+        morsel = parsed.get(cookie_name)
+        if morsel is not None:
+            val = morsel.value
+            if _has_control_chars(val) or ';' in val:
+                return None
+            return val
+    except CookieError:
+        pass
+    for segment in raw_cookie.split(';'):
+        if '=' not in segment:
+            continue
+        k, v = segment.split('=', 1)
+        if k.strip() != cookie_name:
+            continue
+        cleaned = v.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
+        if _has_control_chars(cleaned) or ';' in cleaned:
+            return None
+        return cleaned
+    return None
+
+
+def page_request(
+    env: Mapping[str, str],
+    stream: BinaryIO,
+    access: dict,
+    state_dir: Path = Path(BASE / 'state'),
+    proxy_token: str | None = None,
+    nas_root: Path | None = None,
+) -> tuple[int, list, bytes]:
     # USER is set by fcgi-cgi after NAS_AUTH_METHOD=3, never from an HTTP header.
-    account = env.get('USER', '')
-    if account not in access['allowed_users']:
+    account = (env.get('USER') or '').strip()
+    allowed_set = {_norm_uid(str(u)) for u in (access.get('allowed_users') or []) if str(u).strip()}
+    if not account or _norm_uid(account) not in allowed_set:
         return 403, [('Content-Type', 'text/plain; charset=utf-8')], '此账号不在社区市场白名单中'.encode()
-    parsed_uri = urlsplit(env.get('REQUEST_URI', '/'))
+    raw_req_uri = env.get('REQUEST_URI', '/')
+    if _has_control_chars(raw_req_uri):
+        return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
+    try:
+        parsed_uri = urlsplit(raw_req_uri)
+    except ValueError:
+        return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     path = parsed_uri.path
+    if _has_control_chars(path):
+        return 400, [('Content-Type', 'text/plain; charset=utf-8')], b'Invalid request URI'
     query = parsed_uri.query or env.get('QUERY_STRING', '')
-    owner = access['user_id']
-    match = re.fullmatch(r'/plugin/(?:' + re.escape(owner) + '|' + re.escape(owner[1:]) + r')/pluginhub(/.*)?', path)
+    owner = str(access['user_id'])
+    owner_u = _norm_uid(owner)
+    owner_num = owner_u.lstrip('u')
+    match = re.fullmatch(r'/plugin/(?:' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/pluginhub(/.*)?', path)
     if not match:
         return 404, [], b'Not found'
     subpath = match[1] or '/'
     public_prefix = path[:len(path) - len(match[1])] if match[1] else path
-    backend_prefix = f'/plugin/{owner}/pluginhub'
+    backend_prefix = f'/plugin/{owner_u}/pluginhub'
     socket_path = SOCKET
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
     cookie_name = 'xiaomi_plugin_hub_session'
+    app_id: str | None = None
+    app_proxy_token: str | None = None
     if subpath.startswith('/apps/'):
-        child = re.fullmatch(r'/apps/devicemanager(/.*)?', subpath)
-        if not child:
+        child = re.fullmatch(r'/apps/([a-z0-9-]+)(/.*)?', subpath)
+        if not child or child[1] not in MANAGED_APP_BRIDGES:
             return 404, [], b'Not found'
-        state_file = state_dir / 'devicemanager.json'
-        if not state_file.is_file():
+        app_id = child[1]
+        ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
+        state_file = state_dir / f'{app_id}.json'
+        if state_file.is_symlink() or not state_file.is_file():
             return 404, [], b'Plugin is not installed'
-        state = json.loads(state_file.read_text(encoding='utf-8'))
-        if not state.get('managed') or state.get('userId') != owner or state['manifest']['id'] != 'devicemanager':
+        try:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, 'O_NOFOLLOW', 0)
+                | getattr(os, 'O_CLOEXEC', 0)
+                | getattr(os, 'O_NONBLOCK', 0)
+                | getattr(os, 'O_BINARY', 0)
+            )
+            fd = os.open(state_file, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                    return 404, [], b'Plugin is not installed'
+                chunks: list[bytes] = []
+                remaining = 1024 * 1024 + 1
+                while remaining > 0:
+                    buf = os.read(fd, min(65536, remaining))
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    remaining -= len(buf)
+                raw_state = b''.join(chunks)
+            finally:
+                os.close(fd)
+            if len(raw_state) > 1024 * 1024:
+                return 404, [], b'Plugin is not installed'
+            state = json.loads(raw_state.decode('utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError):
             return 404, [], b'Plugin is not installed'
-        public_prefix += '/apps/devicemanager'
-        backend_prefix = f'/plugin/{owner}/devicemanager'
-        subpath = child[1] or '/'
-        socket_path = '/run/xiaomi-device-manager/http.sock'
-        session_header = ('HTTP_X_DEVICEMANAGER_SESSION', 'X-DeviceManager-Session')
-        cookie_name = 'xiaomi_devicemanager_session'
+        if not isinstance(state, dict):
+            return 404, [], b'Plugin is not installed'
+        manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
+        if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
+            return 404, [], b'Plugin is not installed'
+        # Transitional compatibility for pre-PR#30 devicemanager state files; removable in 1.0.0-hub.6+.
+        bridge_active = manifest.get('firstPartySocketBridge') is True or (
+            app_id == 'devicemanager' and manifest.get('firstPartySocketBridge') is not False
+        )
+        if not bridge_active:
+            return 404, [], b'Plugin native socket bridge is not active'
+        paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
+        raw_rel_root = paths_obj.get('releaseRoot')
+        effective_release_root = (
+            str(raw_rel_root)
+            if isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root)
+            else MANAGED_APP_RELEASE_ROOTS.get(app_id, f'/data/plugin/{app_id}')
+        )
+        plugin_tok_file = _resolve_plugin_proxy_token_file(
+            state_dir,
+            effective_release_root,
+            nas_root=nas_root,
+        )
+        hub_proxy_tok = (
+            proxy_token if proxy_token is not None else str(access.get('proxy_token') or '')
+        ).strip()
+        if plugin_tok_file is not None and (plugin_tok_file.exists() or plugin_tok_file.is_symlink()):
+            try:
+                plugin_tok = read_regular_file_bytes(plugin_tok_file, max_bytes=4096).decode('utf-8').strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                return (
+                    503,
+                    [('Content-Type', 'application/json; charset=utf-8')],
+                    json.dumps(
+                        {
+                            'ok': False,
+                            'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                            'error': '插件网关凭证未就绪，请更新或重装该插件',
+                        },
+                        ensure_ascii=False,
+                    ).encode('utf-8'),
+                )
+            if not _is_valid_gateway_token(plugin_tok) or (
+                hub_proxy_tok
+                and secrets.compare_digest(plugin_tok.encode("utf-8"), hub_proxy_tok.encode("utf-8"))
+            ):
+                return (
+                    503,
+                    [('Content-Type', 'application/json; charset=utf-8')],
+                    json.dumps(
+                        {
+                            'ok': False,
+                            'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                            'error': '插件网关凭证未就绪，请更新或重装该插件',
+                        },
+                        ensure_ascii=False,
+                    ).encode('utf-8'),
+                )
+            app_proxy_token = plugin_tok
+        elif hub_proxy_tok:
+            return (
+                503,
+                [('Content-Type', 'application/json; charset=utf-8')],
+                json.dumps(
+                    {
+                        'ok': False,
+                        'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                        'error': '插件网关凭证未就绪，请更新或重装该插件',
+                    },
+                    ensure_ascii=False,
+                ).encode('utf-8'),
+            )
+        public_prefix += f'/apps/{app_id}'
+        backend_prefix = f'/plugin/{owner_u}/{ui_key}'
+        subpath = child[2] or '/'
+        socket_path = app_sock
+        session_header = app_hdr
+        cookie_name = app_cookie
     if subpath == '/' and not path.endswith('/'):
-        loc = path + '/' + (f'?{query}' if query else '')
+        safe_query = _sanitize_forwarded_query(query)
+        loc = path + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
-    length = int(env.get('CONTENT_LENGTH') or 0)
-    if length < 0 or length > 65536:
+    if (env.get('HTTP_TRANSFER_ENCODING') or '').strip():
+        return 400, [], b'Transfer-Encoding not supported'
+    raw_len = (env.get('CONTENT_LENGTH') or '').strip()
+    if raw_len:
+        if not raw_len.isascii() or not raw_len.isdigit():
+            return 400, [], b'Invalid Content-Length'
+        length = int(raw_len)
+    else:
+        length = 0
+    max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else 0
+    if length < 0:
+        return 400, [], b'Invalid Content-Length'
+    if method == 'GET' and length > 0:
+        return 400, [], b'GET requests must not include a body'
+    if length > max_body:
         return 413, [], b'Request too large'
-    headers = {'X-Xiaomi-Authenticated-User': account}
-    cookies = SimpleCookie(env.get('HTTP_COOKIE', ''))
-    if cookie_name in cookies:
-        headers['Cookie'] = cookie_name + '=' + cookies[cookie_name].coded_value
-    for cgi_name, header in (
-        session_header,
-        ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token'), ('CONTENT_TYPE', 'Content-Type'),
-    ):
-        if env.get(cgi_name):
-            headers[header] = env[cgi_name]
-    connection = UnixConnection('localhost', timeout=60, socket_path=socket_path)
+    origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(env, method)
+    if not origin_ok:
+        return (
+            403,
+            [('Content-Type', 'application/json; charset=utf-8')],
+            b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
+        )
+    headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
+    if app_id is not None:
+        effective_proxy_token = app_proxy_token or ''
+    else:
+        effective_proxy_token = (
+            proxy_token
+            if proxy_token is not None
+            else str(access.get('proxy_token') or '')
+        ).strip()
+    if effective_proxy_token:
+        if not _is_valid_gateway_token(effective_proxy_token):
+            return 503, [], b'Community market unavailable'
+        headers['X-Xiaomi-Proxy-Token'] = effective_proxy_token
+    cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
+    if cookie_val is not None:
+        headers['Cookie'] = cookie_name + '=' + cookie_val
+    forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')]
+    if method == 'POST':
+        forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
+    for cgi_name, header in forward_header_map:
+        val = _clean_single_line(env.get(cgi_name), 512)
+        if val:
+            headers[header] = val
+    forwarded_query = _sanitize_forwarded_query(query)
+    upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
+    req_body: bytes | None = stream.read(length) if method == 'POST' else None
+    if method == 'POST' and (req_body is None or len(req_body) != length):
+        return 400, [], b'Incomplete request body'
+    if app_id is None and subpath in ('/api/install', '/api/uninstall'):
+        upstream_timeout = 85
+    elif app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up'):
+        upstream_timeout = 75
+    else:
+        upstream_timeout = 60
+    connection = UnixConnection('localhost', timeout=upstream_timeout, socket_path=socket_path)
     try:
-        connection.request(method, backend_prefix + subpath, stream.read(length), headers)
+        connection.request(method, upstream_uri, req_body, headers)
         response = connection.getresponse()
-        allowed = {'content-type', 'set-cookie', 'content-security-policy', 'x-frame-options', 'x-content-type-options'}
-        response_headers = [(k, v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/') if k.lower() == 'set-cookie' else v)
-                            for k, v in response.getheaders() if k.lower() in allowed]
-        body = response.read().replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
+        allowed = {
+            'content-type',
+            'set-cookie',
+            'location',
+            'retry-after',
+            'content-security-policy',
+            'x-frame-options',
+            'x-content-type-options',
+        }
+        response_headers: list[tuple[str, str]] = []
+        for k, v in response.getheaders():
+            kl = k.lower()
+            if kl not in allowed:
+                continue
+            if _has_control_chars(k) or _has_control_chars(v):
+                continue
+            if kl == 'set-cookie':
+                v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
+            elif kl == 'location' and (
+                v == backend_prefix
+                or v.startswith(backend_prefix + '/')
+                or v.startswith(backend_prefix + '?')
+            ):
+                v = public_prefix + v[len(backend_prefix):]
+            response_headers.append((k, v))
+        raw_ct = next((v for k, v in response_headers if k.lower() == 'content-type'), '').lower()
+        ct_media = raw_ct.split(';', 1)[0].strip()
+        body = response.read()
+        if ct_media in ('text/html', 'application/xhtml+xml') or (
+            not ct_media and body.lstrip().startswith(b'<')
+        ):
+            body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
         return response.status, response_headers, body
     finally:
         connection.close()
@@ -148,13 +564,54 @@ def page_request(env: Mapping[str, str], stream: BinaryIO, access: dict, state_d
 
 def cgi_main() -> None:
     try:
-        access = json.loads(ACCESS_FILE.read_text(encoding='utf-8'))
-        status, headers, body = page_request(os.environ, sys.stdin.buffer, access)
-    except (OSError, ValueError, http.client.HTTPException):
+        access = json.loads(read_regular_file_bytes(ACCESS_FILE, max_bytes=65536).decode('utf-8'))
+        if not isinstance(access, dict):
+            raise ValueError('Invalid native access configuration')
+        proxy_token = read_regular_file_bytes(PROXY_TOKEN_FILE, max_bytes=4096).decode('utf-8').strip()
+        if not _is_valid_gateway_token(proxy_token):
+            raise ValueError('Invalid gateway proxy token')
+        status, headers, body = page_request(os.environ, sys.stdin.buffer, access, proxy_token=proxy_token)
+    except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
     output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()
-    output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in headers)
+    safe_headers = [
+        (name, value)
+        for name, value in headers
+        if not _has_control_chars(str(name)) and not _has_control_chars(str(value))
+    ]
+    output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in safe_headers)
     sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+
+
+def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
+    missing: list[Path] = []
+    curr = dir_path
+    while not curr.exists() and not curr.is_symlink():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for new_dir in reversed(missing):
+        new_dir.mkdir(mode=mode, exist_ok=True)
+        try:
+            os.chmod(new_dir, mode)
+        except OSError:
+            pass
+
+
+def _chmod_public_tree(tree_root: Path) -> None:
+    for item in (tree_root, *(p for p in tree_root.rglob('*'))):
+        if item.is_symlink():
+            continue
+        try:
+            if item.is_dir():
+                os.chmod(item, 0o755)
+            elif item.is_file():
+                cur_mode = stat.S_IMODE(item.stat().st_mode)
+                is_exec = item.suffix in ('.cgi', '.sh') or bool(cur_mode & 0o111)
+                os.chmod(item, 0o755 if is_exec else 0o644)
+        except OSError:
+            pass
 
 
 def install(user_id: str, root: Path, catalog: Path) -> None:
@@ -163,23 +620,69 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         return root / Path(path).as_posix().lstrip('/')
     base = target(BASE)
     runtime = base / 'current'
-    runtime.mkdir(parents=True, exist_ok=True)
+    _mkdir_traversable(runtime, 0o755)
+    for d in (base, runtime):
+        if d.is_dir() and not d.is_symlink():
+            try:
+                os.chmod(d, 0o755)
+            except OSError:
+                pass
     # The payload contains only project sources and the already verified public catalog.
     for directory in ('hub', 'adapters/hub-store', 'adapters/hub-restore'):
         source = SOURCE / directory
-        if source.resolve() != (runtime / directory).resolve():
-            shutil.copytree(source, runtime / directory, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
-    if catalog.resolve() != (base / 'catalog').resolve():
-        shutil.copytree(catalog, base / 'catalog', dirs_exist_ok=True)
+        dst_dir = runtime / directory
+        _mkdir_traversable(dst_dir.parent, 0o755)
+        if source.resolve() != dst_dir.resolve():
+            shutil.copytree(source, dst_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
+        _chmod_public_tree(dst_dir)
+    if (runtime / 'adapters').is_dir() and not (runtime / 'adapters').is_symlink():
+        try:
+            os.chmod(runtime / 'adapters', 0o755)
+        except OSError:
+            pass
+    catalog_dst = base / 'catalog'
+    if catalog.resolve() != catalog_dst.resolve():
+        _mkdir_traversable(catalog_dst, 0o755)
+        shutil.copytree(catalog, catalog_dst, dirs_exist_ok=True)
+    _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
     atomic_write_json(base / 'native-entry.json', entry_descriptor(), mode=0o644)
-    atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'])
+    atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'], mode=0o644)
     for name in ('native-api.cgi', 'native-page.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
-    if not (base / 'admin-token').exists():
-        import secrets
-        (base / 'admin-token').write_text(secrets.token_urlsafe(48), encoding='ascii')
-        (base / 'admin-token').chmod(0o600)
+    for name, generator in (
+        ('admin-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
+        ('session-signing.key', lambda: secrets.token_bytes(32)),
+        ('gateway-proxy-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
+    ):
+        secret_path = base / name
+        if secret_path.is_symlink():
+            raise RuntimeError(f'Refusing symlink secret path: {secret_path}')
+        if name == 'gateway-proxy-token' and secret_path.exists():
+            try:
+                cur_tok = read_regular_file_bytes(secret_path, max_bytes=4096).decode('utf-8').strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                cur_tok = ''
+            if not _is_valid_gateway_token(cur_tok):
+                secret_path.unlink()
+        if not secret_path.exists():
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, 'O_NOFOLLOW', 0)
+                | getattr(os, 'O_CLOEXEC', 0)
+            )
+            if hasattr(os, 'O_BINARY'):
+                flags |= getattr(os, 'O_BINARY')
+            try:
+                fd = os.open(secret_path, flags, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(fd, 'wb') as fh:
+                    fh.write(generator())
+            secret_path.chmod(0o600)
     service = (SOURCE / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
     service = service.replace('__NAS_USER_ID__', user_id).replace(
         '--socket-group www-data', '--socket-group www-data --native-access-file /data/plugin/plugin-hub/native-access.json')
@@ -187,10 +690,30 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service),
         ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx),
     ):
-        p = target(path); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding='utf-8', newline='\n')
+        p = target(path)
+        _mkdir_traversable(p.parent, 0o755)
+        p.write_text(text, encoding='utf-8', newline='\n')
+        try:
+            os.chmod(p, 0o644)
+        except OSError:
+            pass
     icon = target('/data/plugin/www/icon/pluginhub.icon')
-    icon.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_traversable(icon.parent, 0o755)
     shutil.copyfile(SOURCE / 'hub/web/icon.png', icon)
+    try:
+        os.chmod(icon, 0o644)
+    except OSError:
+        pass
+    if (base / 'state').is_dir():
+        from .installer import HubInstaller
+
+        HubInstaller(
+            catalog_dir=catalog_dst,
+            public_key=catalog_dst / 'repository-public.pem',
+            user_id=user_id,
+            root=root,
+            execute_system=False,
+        ).migrate_installed_gateway_bridges()
 
 
 def main() -> None:

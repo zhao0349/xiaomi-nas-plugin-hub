@@ -294,12 +294,15 @@ export const WEBDAV_SCHEDULE_OPTIONS: readonly AdaptivePickerOption<WebdavSchedu
   { value: '24h', label: '每 24 小时' },
 ] as const;
 
+export const EMPTY_NAS_DIRECTORIES: readonly string[] = [] as const;
+
 export const DEFAULT_NAS_DIRECTORIES: readonly string[] = [
-  '/MiShare/Photos',
-  '/MiShare/FamilyVideo',
-  '/MiShare/Documents',
-  '/MiShare/WorkArchive',
-  '/MiShare/MediaLibrary',
+  '/nas/pool0/u10001/data',
+  '/nas/pool0/u10001/data/Photos',
+  '/nas/pool0/u10001/data/FamilyVideo',
+  '/nas/pool0/u10001/data/Documents',
+  '/nas/pool0/u10001/data/WorkArchive',
+  '/nas/pool0/u10001/data/MediaLibrary',
 ] as const;
 
 export const SEED_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
@@ -357,7 +360,7 @@ export function createInitialWebdavTaskForm(
     name: '家庭相册夜间同步',
     direction: 'upload',
     connectionId: firstConn ? firstConn.id : '',
-    nasPath: '/MiShare/Photos',
+    nasPath: firstConn ? '/nas/pool0/u10001/data/Photos' : '',
     remotePath: firstConn?.directories[0] ?? '',
     remotePlaceholder: firstConn ? `请选择${firstConn.name}中的目录` : '请选择远程目录',
     schedule: '6h',
@@ -400,19 +403,18 @@ export function setWebdavDirectoryPath(
   target: 'nas' | 'remote',
   selectedPath: string,
 ): WebdavTaskFormState {
-  const normalized = selectedPath.trim();
-  if (!normalized) {
+  if (!selectedPath.trim()) {
     return state;
   }
   if (target === 'nas') {
     return {
       ...state,
-      nasPath: normalized,
+      nasPath: selectedPath,
     };
   }
   return {
     ...state,
-    remotePath: normalized,
+    remotePath: selectedPath,
   };
 }
 
@@ -421,9 +423,9 @@ export function computeWebdavRouteSummary(
   connections: readonly WebdavConnection[],
 ): WebdavRouteSummary {
   const conn = connections.find((item) => item.id === state.connectionId);
-  const nasEndpoint = state.nasPath.trim() ? `NAS (${state.nasPath.trim()})` : '待选择';
+  const nasEndpoint = state.nasPath.trim() ? `NAS (${state.nasPath})` : '待选择';
   const remoteEndpoint =
-    state.remotePath.trim() && conn ? `${conn.name} (${state.remotePath.trim()})` : '待选择';
+    state.remotePath.trim() && conn ? `${conn.name} (${state.remotePath})` : '待选择';
 
   if (state.direction === 'upload') {
     return {
@@ -512,9 +514,117 @@ export interface DockerImageItem {
   inUse: boolean;
 }
 
+export interface DockerComposeStackItem {
+  name: string;
+  updatedAt: number;
+  pendingUpdate?: boolean;
+}
+
+export interface DockerUnconfirmedComposeDeploymentItem {
+  name: string;
+  kind: 'create' | 'update';
+  updatedAt: number;
+}
+
+export interface DockerOverviewSnapshot {
+  containers: DockerContainerItem[];
+  images: DockerImageItem[];
+  composeStacks: DockerComposeStackItem[];
+  unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[];
+}
+
+export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSnapshot | null {
+  if (!data || typeof data !== 'object') {
+    return null;
+  }
+  const obj = data as Record<string, unknown>;
+  if (!Array.isArray(obj.containers)) {
+    return null;
+  }
+  const containers: DockerContainerItem[] = obj.containers.map((rawItem, idx) => {
+    const raw = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+    const name = String(raw.name ?? `container-${idx}`);
+    const rawState = raw.state;
+    const state: DockerContainerItem['state'] =
+      rawState === 'running' ? 'running' : rawState === 'restarting' ? 'restarting' : 'exited';
+    const rawPolicy = raw.restartPolicy;
+    const restartPolicy: DockerRestartPolicy =
+      rawPolicy === 'no' ||
+      rawPolicy === 'always' ||
+      rawPolicy === 'unless-stopped' ||
+      rawPolicy === 'on-failure'
+        ? rawPolicy
+        : 'no';
+    const rawCpu = Number(raw.cpuPercent ?? raw.cpu_percent ?? 0);
+    return {
+      id: String(raw.id ?? `c-${idx}`),
+      name,
+      image: String(raw.image ?? 'unknown:latest'),
+      state,
+      statusText: String(raw.statusText ?? raw.status ?? (state === 'running' ? '运行中' : '已停止')),
+      ports: String(raw.ports ?? '-'),
+      cpuPercent: Number.isFinite(rawCpu) ? rawCpu : 0,
+      memoryText: String(raw.memoryText ?? raw.memory ?? '0 B'),
+      restartPolicy,
+      protectedSystem: Boolean(raw.protectedSystem) || isProtectedDockerContainer(name),
+    };
+  });
+  const images: DockerImageItem[] = Array.isArray(obj.images)
+    ? obj.images.map((rawItem, idx) => {
+        const raw = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+        const pulledAtMs = Number(raw.pulledAtMs ?? 0);
+        const createdAtMs = Number(raw.createdAtMs ?? 0);
+        return {
+          id: String(raw.id ?? `img-${idx}`),
+          repository: String(raw.repository ?? '<none>'),
+          tag: String(raw.tag ?? 'latest'),
+          sizeText: String(raw.sizeText ?? '0 B'),
+          pulledAtMs: Number.isFinite(pulledAtMs) ? pulledAtMs : 0,
+          createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+          pulledAtLabel: String(raw.pulledAtLabel ?? '--'),
+          createdAtLabel: String(raw.createdAtLabel ?? '--'),
+          inUse: Boolean(raw.inUse),
+        };
+      })
+    : [];
+  const composeStacks: DockerComposeStackItem[] = Array.isArray(obj.composeStacks)
+    ? obj.composeStacks
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((raw) => {
+          const updatedAt = Number(raw.updatedAt ?? 0);
+          const entry: DockerComposeStackItem = {
+            name: String(raw.name ?? ''),
+            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+          };
+          if (raw.pendingUpdate === true) {
+            entry.pendingUpdate = true;
+          }
+          return entry;
+        })
+        .filter((s) => Boolean(s.name))
+    : [];
+  const unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[] = Array.isArray(
+    obj.unconfirmedComposeDeployments,
+  )
+    ? obj.unconfirmedComposeDeployments
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((raw) => {
+          const updatedAt = Number(raw.updatedAt ?? 0);
+          return {
+            name: String(raw.name ?? ''),
+            kind: raw.kind === 'update' ? ('update' as const) : ('create' as const),
+            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+          };
+        })
+        .filter((u) => Boolean(u.name))
+    : [];
+  return { containers, images, composeStacks, unconfirmedComposeDeployments };
+}
+
 export function isProtectedDockerContainer(containerName: string): boolean {
-  const normalized = containerName.trim().toLowerCase().replace(/^\//, '');
-  return normalized === 'miot_central';
+  return containerName
+    .split(',')
+    .some((part) => part.trim().replace(/^\/+/, '').toLowerCase() === 'miot_central');
 }
 
 export interface DockerContainersEmptyStatePresentation {
@@ -630,6 +740,7 @@ export function buildPcBackupCompanionRequestHeaders(
 
 export interface PcBackupFolderBridgeOutcome {
   ok: boolean;
+  cancelled?: boolean;
   selectedPath: string;
   error: string | null;
   notice: string | null;
@@ -647,8 +758,12 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
   bridgeSource?: 'native_host' | 'local_companion';
   status?: number | null;
   companionToken?: string | null;
+  cancelled?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  retryAfterSec?: number | null;
 }): PcBackupFolderBridgeOutcome {
-  const cleanedPath = typeof response.path === 'string' ? response.path.trim() : '';
+  const rawPath = typeof response.path === 'string' ? response.path : '';
   const hasCompanionToken =
     typeof response.companionToken === 'string' && response.companionToken.trim().length > 0;
 
@@ -682,7 +797,52 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     };
   }
 
-  if (response.ok && cleanedPath.length > 0) {
+  if (response.status === 429 || response.errorCode === 'COMPANION_RATE_LIMITED') {
+    const retrySec =
+      typeof response.retryAfterSec === 'number' &&
+      Number.isFinite(response.retryAfterSec) &&
+      response.retryAfterSec > 0
+        ? Math.ceil(response.retryAfterSec)
+        : null;
+    return {
+      ok: false,
+      selectedPath: '',
+      error: retrySec
+        ? `本机伴侣配对校验过于频繁（HTTP 429），请等待 ${retrySec} 秒后重试。`
+        : '本机伴侣配对校验过于频繁（HTTP 429），请稍后重试。',
+      notice: null,
+    };
+  }
+
+  if (response.status === 503 || response.errorCode === 'FOLDER_PICKER_UNAVAILABLE') {
+    const detail =
+      typeof response.errorMessage === 'string' && response.errorMessage.trim().length > 0
+        ? response.errorMessage.trim()
+        : '桌面目录选择器当前不可用（请检查本机桌面环境或图形界面支持）';
+    return {
+      ok: false,
+      selectedPath: '',
+      error: detail,
+      notice: null,
+    };
+  }
+
+  if (
+    response.cancelled === true &&
+    !response.ok &&
+    (response.deviceScope === 'local_pc' ||
+      (response.bridgeSource === 'native_host' && response.deviceScope == null))
+  ) {
+    return {
+      ok: false,
+      cancelled: true,
+      selectedPath: '',
+      error: null,
+      notice: '已取消本机目录选择',
+    };
+  }
+
+  if (response.ok && rawPath.trim().length > 0) {
     if (response.deviceScope !== 'local_pc') {
       return {
         ok: false,
@@ -694,9 +854,9 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     }
     return {
       ok: true,
-      selectedPath: cleanedPath,
+      selectedPath: rawPath,
       error: null,
-      notice: `已从这台电脑选择源目录：${cleanedPath}`,
+      notice: `已从这台电脑选择源目录：${rawPath}`,
     };
   }
 
@@ -723,6 +883,50 @@ export interface PcBackupJobItem {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   lastSyncAt: string;
+}
+
+export function buildPcBackupDraftJob(input: {
+  sourcePath: string;
+  nasTargetPath: string;
+  schedule: WebdavSchedule;
+  executionMode: WorkbenchExecutionMode;
+  nowMs?: number;
+}): {
+  ok: boolean;
+  notice: string | null;
+  job: PcBackupJobItem | null;
+} {
+  if (!input.sourcePath.trim() || !input.nasTargetPath.trim()) {
+    return { ok: false, notice: null, job: null };
+  }
+  const feedback = formatWorkbenchMutationFeedback(
+    input.executionMode,
+    '启动 PC 增量备份任务',
+    `已创建 PC 备份任务：${input.sourcePath} → NAS (${input.nasTargetPath})`,
+  );
+  if (!feedback.allowedInFrontend) {
+    return { ok: false, notice: feedback.message, job: null };
+  }
+  const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === input.schedule);
+  return {
+    ok: true,
+    notice: feedback.message,
+    job: {
+      id: `pc-job-${input.nowMs ?? Date.now()}`,
+      pcName: 'Current-PC-Client',
+      sourcePath: input.sourcePath,
+      nasTargetPath: input.nasTargetPath,
+      scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
+      addedFiles: 19,
+      modifiedFiles: 4,
+      unchangedFiles: 640,
+      transferredBytesText: '480 MB / 505 MB',
+      percent: 95,
+      serverConfirmedCompleted: false,
+      status: 'transferring',
+      lastSyncAt: '正在传输增量分块 (95%)…',
+    },
+  };
 }
 
 // ============================================================================
@@ -965,9 +1169,9 @@ export function createInitialCloudSyncState(
     quotaUsedText: is115 ? '3.82 TB' : '1.46 TB',
     quotaTotalText: is115 ? '15.00 TB' : '8.00 TB',
     completedPaths: [
-      { side: 'NAS', path: '/MiShare/Photos' },
+      { side: 'NAS', path: '/nas/pool0/u10001/data/Photos' },
       { side: 'CLOUD', path: '/Backup/MiNAS_Photos' },
-      { side: 'NAS', path: '/MiShare/FamilyVideo' },
+      { side: 'NAS', path: '/nas/pool0/u10001/data/FamilyVideo' },
       { side: 'CLOUD', path: '/Backup/MiNAS_Video' },
     ],
   };
@@ -978,7 +1182,7 @@ export function createInitialCloudSyncState(
     quotaUsedText: '420 GB',
     quotaTotalText: '5.00 TB',
     completedPaths: [
-      { side: 'NAS', path: '/MiShare/WorkArchive' },
+      { side: 'NAS', path: '/nas/pool0/u10001/data/WorkArchive' },
       { side: 'CLOUD', path: '/StudioBackup/Archive' },
     ],
   };
@@ -1004,7 +1208,7 @@ export function createInitialCloudSyncState(
           accountId: defaultAccountId,
           name: `${providerLabel}相册增量备份`,
           direction: 'upload',
-          nasPath: '/MiShare/Photos',
+          nasPath: '/nas/pool0/u10001/data/Photos',
           cloudPath: '/Backup/MiNAS_Photos',
           schedule: '6h',
           percent: 100,
@@ -1017,7 +1221,7 @@ export function createInitialCloudSyncState(
           accountId: defaultAccountId,
           name: `${providerLabel}家庭视频归档`,
           direction: 'upload',
-          nasPath: '/MiShare/FamilyVideo',
+          nasPath: '/nas/pool0/u10001/data/FamilyVideo',
           cloudPath: '/Backup/MiNAS_Video',
           schedule: '24h',
           percent: 100,
@@ -1492,8 +1696,8 @@ export function resolveCreateSubfolderAttempt(options: {
   customSubfolder: string;
   availableDirs: readonly string[];
 }): CreateSubfolderAttemptResult {
-  const cleaned = options.customSubfolder.trim().replace(/^\/+|\/+$/g, '');
-  if (!cleaned) {
+  const rawSubfolder = options.customSubfolder;
+  if (!rawSubfolder || !rawSubfolder.trim()) {
     return {
       allowed: false,
       nextPath: null,
@@ -1502,8 +1706,33 @@ export function resolveCreateSubfolderAttempt(options: {
       message: null,
     };
   }
+  if (!options.currentPath || !options.currentPath.trim()) {
+    return {
+      allowed: false,
+      nextPath: null,
+      nextDirectories: [...options.availableDirs],
+      selectedPath: options.currentPath,
+      message: '请先选择父级目录后再新建子目录',
+    };
+  }
+  if (
+    rawSubfolder.includes('/') ||
+    rawSubfolder.includes('\\') ||
+    rawSubfolder === '.' ||
+    rawSubfolder === '..' ||
+    rawSubfolder.length > 120 ||
+    /[\x00-\x1f\x7f]/.test(rawSubfolder)
+  ) {
+    return {
+      allowed: false,
+      nextPath: null,
+      nextDirectories: [...options.availableDirs],
+      selectedPath: options.currentPath,
+      message: '子目录名称格式非法（禁止路径分隔符、.. 或控制字符）',
+    };
+  }
   const base = options.currentPath.replace(/\/+$/, '') || '';
-  const nextPath = `${base}/${cleaned}`;
+  const nextPath = `${base}/${rawSubfolder}`;
   const feedback = formatWorkbenchMutationFeedback(
     options.executionMode,
     `新建子目录「${nextPath}」`,
@@ -1527,5 +1756,51 @@ export function resolveCreateSubfolderAttempt(options: {
     nextDirectories,
     selectedPath: nextPath,
     message: feedback.message,
+  };
+}
+
+export interface DockerctlOverviewRequestTarget {
+  basePath: string;
+  url: string;
+  headers: Record<string, string>;
+}
+
+export function resolveDockerctlOverviewRequestTarget(
+  pathname: string,
+  metaBasePath?: string | null,
+  metaSessionToken?: string | null,
+): DockerctlOverviewRequestTarget | null {
+  const cleanMetaBase = (metaBasePath ?? '')
+    .trim()
+    .replace(/^\/[A-Za-z]:(?=\/|$)/, '')
+    .replace(/\/+$/, '');
+  let basePath = '';
+  if (
+    cleanMetaBase &&
+    !/^__[A-Z0-9_]+__$/.test(cleanMetaBase) &&
+    /^\/plugin\/[^/]+(?:\/pluginhub\/apps)?\/dockerctl$/i.test(cleanMetaBase)
+  ) {
+    basePath = cleanMetaBase;
+  } else {
+    const cleanPathname = (pathname ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+    const match = cleanPathname.match(
+      /^(\/plugin\/[^/]+\/pluginhub\/apps\/dockerctl|\/plugin\/[^/]+\/dockerctl|\/dockerctl)(?:\/|$)/i,
+    );
+    if (match) {
+      basePath = match[1];
+    }
+  }
+  if (!basePath) {
+    return null;
+  }
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  const cleanSession = (metaSessionToken ?? '').trim();
+  if (cleanSession && !/^__[A-Z0-9_]+__$/.test(cleanSession)) {
+    headers['X-Dockerctl-Session'] = cleanSession;
+  }
+  return {
+    basePath,
+    url: `${basePath}/api/overview`,
+    headers,
   };
 }

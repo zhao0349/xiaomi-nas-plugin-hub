@@ -16,15 +16,18 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import socketserver
 import stat
@@ -33,10 +36,10 @@ import threading
 import time
 from datetime import datetime
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlparse
 
 try:
@@ -45,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.1"
+PLUGIN_VERSION = "1.0.0-hub.5"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -81,7 +84,8 @@ def prepare_unix_socket_path(
     sock_file = Path(socket_path)
     sock_dir = sock_file.parent
     gid = resolve_socket_gid(socket_group)
-    dir_mode = 0o700 if socket_group == "" else 0o750
+    is_private_socket = isinstance(socket_group, str) and not socket_group.strip()
+    dir_mode = 0o700 if is_private_socket else 0o750
 
     try:
         st = os.lstat(sock_file)
@@ -109,9 +113,13 @@ def prepare_unix_socket_path(
                 os.chmod(new_dir, dir_mode)
             except OSError:
                 pass
-    elif not sock_dir.is_dir():
-        raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
     else:
+        try:
+            dir_st = os.lstat(sock_dir)
+        except OSError as exc:
+            raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}") from exc
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
         runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
         dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
         if runtime_dir_env:
@@ -171,13 +179,24 @@ def _default_statvfs_reader(mount_path: Path) -> tuple[int, int] | None:
 def _ensure_private_dir(dir_path: Path) -> None:
     missing: list[Path] = []
     curr = dir_path
-    while not curr.exists() and not curr.is_symlink():
-        missing.append(curr)
-        if curr.parent == curr:
+    while True:
+        try:
+            lst = os.lstat(curr)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                raise OSError(f"Refusing unsafe state directory: {curr}")
             break
-        curr = curr.parent
+        except NotADirectoryError as exc:
+            raise OSError(f"Refusing unsafe state directory: {curr}") from exc
+        except FileNotFoundError:
+            missing.append(curr)
+            if curr.parent == curr:
+                break
+            curr = curr.parent
     for new_dir in reversed(missing):
         new_dir.mkdir(mode=0o700, exist_ok=True)
+        lst_new = os.lstat(new_dir)
+        if stat.S_ISLNK(lst_new.st_mode) or not stat.S_ISDIR(lst_new.st_mode):
+            raise OSError(f"Refusing symlinked state directory: {new_dir}")
         try:
             os.chmod(new_dir, 0o700)
         except OSError:
@@ -188,25 +207,112 @@ def _ensure_private_dir(dir_path: Path) -> None:
         pass
 
 
-def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+def _read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OSError(f"Refusing non-regular file: {path}")
+    if os.name != "nt" and lst.st_nlink != 1:
+        raise OSError(f"Refusing hard-linked sensitive file: {path}")
+    if lst.st_size > max_bytes:
+        raise OSError(f"Sensitive file exceeds size bound: {path}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError("Opened descriptor is not a regular file")
+        if os.name != "nt" and (
+            fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev
+        ):
+            raise OSError("File changed during open")
+        if fst.st_size > max_bytes:
+            raise OSError("Sensitive file exceeds size bound")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            buf = os.read(fd, min(65536, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise OSError("Sensitive file exceeds size bound")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
     _ensure_private_dir(path.parent)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
-        os.chmod(tmp_path, mode)
-    except OSError:
+        existing = os.lstat(path)
+        if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
+            raise OSError(f"Refusing to overwrite non-regular target: {path}")
+    except FileNotFoundError:
         pass
-    tmp_path.replace(path)
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    if len(tmp_name.encode("utf-8")) > 255:
+        tmp_name = f".dm-{os.getpid()}-{secrets.token_hex(10)}.tmp"
+    tmp_path = path.parent / tmp_name
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if hasattr(os, "O_BINARY"):
+        flags |= getattr(os, "O_BINARY")
+    fd = os.open(tmp_path, flags, mode)
     try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, payload[written:])
+            if n <= 0:
+                raise OSError("Short write")
+            written += n
+        os.fsync(fd)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except Exception:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    try:
+        if os.name == "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        if os.name == "nt":
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, encoded, mode=mode)
 
 
 def _read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -246,10 +352,13 @@ def parse_loadavg(text: str | None) -> dict[str, float | None]:
     if len(parts) < 3:
         return {"load1": None, "load5": None, "load15": None}
     try:
+        vals = [float(parts[0]), float(parts[1]), float(parts[2])]
+        if not all(math.isfinite(v) and v >= 0.0 for v in vals):
+            return {"load1": None, "load5": None, "load15": None}
         return {
-            "load1": round(float(parts[0]), 2),
-            "load5": round(float(parts[1]), 2),
-            "load15": round(float(parts[2]), 2),
+            "load1": round(vals[0], 2),
+            "load5": round(vals[1], 2),
+            "load15": round(vals[2], 2),
         }
     except ValueError:
         return {"load1": None, "load5": None, "load15": None}
@@ -258,10 +367,16 @@ def parse_loadavg(text: str | None) -> dict[str, float | None]:
 def parse_meminfo(text: str | None) -> dict[str, Any]:
     if not text:
         return {
+            "available": False,
             "percent": None,
             "totalBytes": None,
             "usedBytes": None,
+            "availBytes": None,
             "availableBytes": None,
+            "cachedBytes": None,
+            "swapTotalBytes": None,
+            "swapUsedBytes": None,
+            "swapPercent": None,
             "source": "unavailable",
         }
     values_kb: dict[str, int] = {}
@@ -276,10 +391,16 @@ def parse_meminfo(text: str | None) -> dict[str, Any]:
     total_kb = values_kb.get("MemTotal", 0)
     if total_kb <= 0:
         return {
+            "available": False,
             "percent": None,
             "totalBytes": None,
             "usedBytes": None,
+            "availBytes": None,
             "availableBytes": None,
+            "cachedBytes": None,
+            "swapTotalBytes": None,
+            "swapUsedBytes": None,
+            "swapPercent": None,
             "source": "unavailable",
         }
     if "MemAvailable" in values_kb:
@@ -293,21 +414,42 @@ def parse_meminfo(text: str | None) -> dict[str, Any]:
     avail_bytes = min(total_bytes, avail_kb * 1024)
     used_bytes = max(0, total_bytes - avail_bytes)
     percent = round((used_bytes / total_bytes) * 100.0, 1)
+    cached_bytes = max(0, values_kb.get("Cached", 0)) * 1024 if "Cached" in values_kb else None
+    swap_total_kb = max(0, values_kb.get("SwapTotal", 0))
+    swap_total_bytes = swap_total_kb * 1024
+    if "SwapTotal" in values_kb and swap_total_bytes > 0:
+        swap_free_kb = max(0, values_kb.get("SwapFree", 0))
+        swap_free_bytes = min(swap_total_bytes, swap_free_kb * 1024)
+        swap_used_bytes = max(0, swap_total_bytes - swap_free_bytes)
+        swap_percent: float | None = round((swap_used_bytes / swap_total_bytes) * 100.0, 1)
+    else:
+        swap_used_bytes = 0
+        swap_percent = None
     return {
+        "available": True,
         "percent": percent,
         "totalBytes": total_bytes,
         "usedBytes": used_bytes,
+        "availBytes": avail_bytes,
         "availableBytes": avail_bytes,
+        "cachedBytes": cached_bytes,
+        "swapTotalBytes": swap_total_bytes,
+        "swapUsedBytes": swap_used_bytes,
+        "swapPercent": swap_percent,
         "source": "proc_meminfo",
     }
 
 
 def list_active_physical_interfaces(sys_root: Path) -> list[str]:
     net_dir = sys_root / "class" / "net"
-    if not net_dir.is_dir():
+    try:
+        if not net_dir.is_dir():
+            return []
+        entries = sorted(net_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
         return []
     active: list[str] = []
-    for entry in sorted(net_dir.iterdir(), key=lambda p: p.name):
+    for entry in entries:
         name = entry.name
         if any(name == prefix or name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES):
             continue
@@ -352,13 +494,16 @@ def parse_net_dev_counters(text: str | None, allowed_interfaces: list[str]) -> t
 
 def list_physical_disks(sys_root: Path) -> list[str]:
     block_dir = sys_root / "block"
-    if not block_dir.is_dir():
+    try:
+        if not block_dir.is_dir():
+            return []
+        return sorted(
+            entry.name
+            for entry in block_dir.iterdir()
+            if PHYSICAL_DISK_RE.fullmatch(entry.name)
+        )
+    except OSError:
         return []
-    return sorted(
-        entry.name
-        for entry in block_dir.iterdir()
-        if PHYSICAL_DISK_RE.fullmatch(entry.name)
-    )
 
 
 def parse_diskstats_counters(text: str | None, allowed_disks: list[str]) -> tuple[int, int] | None:
@@ -392,85 +537,104 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
     drive_index = 1
 
     hwmon_base = sys_root / "class" / "hwmon"
-    if hwmon_base.is_dir():
-        for hw_dir in sorted(hwmon_base.iterdir(), key=lambda p: p.name):
+    try:
+        hw_dirs = sorted(hwmon_base.iterdir(), key=lambda p: p.name) if hwmon_base.is_dir() else []
+    except OSError:
+        hw_dirs = []
+    for hw_dir in hw_dirs:
+        try:
             if not hw_dir.is_dir():
                 continue
-            chip = _read_text(hw_dir / "name") or hw_dir.name
             entries = sorted(hw_dir.iterdir(), key=lambda p: p.name)
-            for item in entries:
-                fname = item.name
-                if fname.startswith("temp") and fname.endswith("_input"):
-                    idx = fname[4:-6]
-                    raw_text = _read_text(item)
-                    if raw_text is None:
-                        continue
-                    try:
-                        raw_val = int(raw_text)
-                    except ValueError:
-                        continue
-                    celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
-                    label = _read_text(hw_dir / f"temp{idx}_label") or ""
-                    if not label:
-                        if chip == "drivetemp":
-                            label = f"硬盘{drive_index}"
-                            drive_index += 1
-                        else:
-                            label = f"{chip}:temp{idx}"
-                    temperatures.append(
-                        {
-                            "source": "hwmon",
-                            "chip": chip,
-                            "label": label,
-                            "celsius": round(celsius, 1),
-                        }
-                    )
-                elif fname.startswith("fan") and fname.endswith("_input"):
-                    idx = fname[3:-6]
-                    raw_text = _read_text(item)
-                    if raw_text is None:
-                        continue
-                    try:
-                        rpm = int(raw_text)
-                    except ValueError:
-                        continue
-                    label = _read_text(hw_dir / f"fan{idx}_label") or f"{chip}:fan{idx}"
-                    fans.append(
-                        {
-                            "source": "hwmon",
-                            "chip": chip,
-                            "label": label,
-                            "rpm": max(0, rpm),
-                        }
-                    )
+        except OSError:
+            continue
+        chip = _read_text(hw_dir / "name") or hw_dir.name
+        for item in entries:
+            fname = item.name
+            if fname.startswith("temp") and fname.endswith("_input"):
+                idx = fname[4:-6]
+                raw_text = _read_text(item)
+                if raw_text is None:
+                    continue
+                try:
+                    raw_val = int(raw_text)
+                except ValueError:
+                    continue
+                celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
+                label = _read_text(hw_dir / f"temp{idx}_label") or ""
+                if not label:
+                    if chip == "drivetemp":
+                        label = f"硬盘{drive_index}"
+                        drive_index += 1
+                    else:
+                        label = f"{chip}:temp{idx}"
+                temperatures.append(
+                    {
+                        "id": f"{hw_dir.name}:temp{idx}",
+                        "source": "hwmon",
+                        "chip": chip,
+                        "label": label,
+                        "celsius": round(celsius, 1),
+                    }
+                )
+            elif fname.startswith("fan") and fname.endswith("_input"):
+                idx = fname[3:-6]
+                raw_text = _read_text(item)
+                if raw_text is None:
+                    continue
+                try:
+                    rpm = int(raw_text)
+                except ValueError:
+                    continue
+                label = _read_text(hw_dir / f"fan{idx}_label") or f"{chip}:fan{idx}"
+                fans.append(
+                    {
+                        "id": f"{hw_dir.name}:fan{idx}",
+                        "source": "hwmon",
+                        "chip": chip,
+                        "label": label,
+                        "rpm": max(0, rpm),
+                    }
+                )
 
     thermal_base = sys_root / "class" / "thermal"
-    if thermal_base.is_dir():
-        for tz_dir in sorted(thermal_base.iterdir(), key=lambda p: p.name):
+    try:
+        tz_dirs = sorted(thermal_base.iterdir(), key=lambda p: p.name) if thermal_base.is_dir() else []
+    except OSError:
+        tz_dirs = []
+    for tz_dir in tz_dirs:
+        try:
             if not tz_dir.name.startswith("thermal_zone") or not tz_dir.is_dir():
                 continue
-            raw_text = _read_text(tz_dir / "temp")
-            if raw_text is None:
-                continue
-            try:
-                raw_val = int(raw_text)
-            except ValueError:
-                continue
-            celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
-            tz_type = _read_text(tz_dir / "type") or tz_dir.name
-            temperatures.append(
-                {
-                    "source": "thermal",
-                    "chip": tz_dir.name,
-                    "label": tz_type,
-                    "celsius": round(celsius, 1),
-                }
-            )
+        except OSError:
+            continue
+        raw_text = _read_text(tz_dir / "temp")
+        if raw_text is None:
+            continue
+        try:
+            raw_val = int(raw_text)
+        except ValueError:
+            continue
+        celsius = raw_val / 1000.0 if abs(raw_val) >= 200 else float(raw_val)
+        tz_type = _read_text(tz_dir / "type") or tz_dir.name
+        temperatures.append(
+            {
+                "id": tz_dir.name,
+                "source": "thermal",
+                "chip": tz_dir.name,
+                "label": tz_type,
+                "celsius": round(celsius, 1),
+            }
+        )
 
     if temperatures:
         hottest = max(temperatures, key=lambda item: float(item["celsius"]))
+        avg_celsius = round(sum(float(item["celsius"]) for item in temperatures) / len(temperatures), 1)
         summary = {
             "maxCelsius": hottest["celsius"],
+            "avgCelsius": avg_celsius,
+            "tempCount": len(temperatures),
+            "fanCount": len(fans),
             "sensorLabel": hottest["label"],
             "sensorSource": hottest["source"],
             "chip": hottest["chip"],
@@ -478,6 +642,9 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
     else:
         summary = {
             "maxCelsius": None,
+            "avgCelsius": None,
+            "tempCount": 0,
+            "fanCount": len(fans),
             "sensorLabel": None,
             "sensorSource": None,
             "chip": None,
@@ -491,15 +658,20 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
     }
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _extract_ata_attr(smart_payload: dict[str, Any], attr_id: int) -> int | None:
-    table = smart_payload.get("ata_smart_attributes", {}).get("table")
+    table = _as_dict(smart_payload.get("ata_smart_attributes")).get("table")
     if not isinstance(table, list):
         return None
     for entry in table:
         if isinstance(entry, dict) and entry.get("id") == attr_id:
-            raw = entry.get("raw")
-            if isinstance(raw, dict) and isinstance(raw.get("value"), int):
-                return int(raw["value"])
+            raw = _as_dict(entry.get("raw"))
+            val = raw.get("value")
+            if type(val) is int:
+                return val
     return None
 
 
@@ -507,13 +679,13 @@ def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bo
     power_mode = str(smart_payload.get("power_mode") or "").lower()
     if "standby" in power_mode or "sleep" in power_mode:
         return True
-    messages = smart_payload.get("smartctl", {}).get("messages")
+    messages = _as_dict(smart_payload.get("smartctl")).get("messages")
     if isinstance(messages, list):
         for msg in messages:
             text = str(msg.get("string") if isinstance(msg, dict) else msg).lower()
             if "standby" in text or "sleep" in text:
                 return True
-    if "standby" in stdout.lower() and not smart_payload.get("smart_status"):
+    if "standby" in stdout.lower() and not _as_dict(smart_payload.get("smart_status")):
         return True
     return False
 
@@ -546,6 +718,7 @@ class UpsMonitor:
         self.retry_throttle_sec = retry_throttle_sec
 
         self._lock = threading.Lock()
+        self._tick_lock = threading.Lock()
         self._boot_id = self.boot_id_reader()
         self._policy_enabled = self._load_policy()
         self._started_boottime: float | None = None
@@ -553,6 +726,7 @@ class UpsMonitor:
         self._last_shutdown_attempt: float | None = None
         self._last_state: str | None = None
         self._last_health: str | None = None
+        self._uci_probed = False
         self._client_seqs: dict[str, int] = {}
         self._load_timer()
 
@@ -563,20 +737,22 @@ class UpsMonitor:
 
     def _load_policy(self) -> bool:
         try:
-            data = json.loads(self.config_file.read_text(encoding="utf-8"))
+            raw = _read_regular_file_bytes(self.config_file, max_bytes=65536).decode("utf-8")
+            data = json.loads(raw)
             if isinstance(data, dict) and isinstance(data.get("upsAutoShutdown"), bool):
                 return data["upsAutoShutdown"]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
         return False
 
     def _save_policy(self, enabled: bool) -> None:
         payload: dict[str, Any] = {}
         try:
-            existing = json.loads(self.config_file.read_text(encoding="utf-8"))
+            raw = _read_regular_file_bytes(self.config_file, max_bytes=65536).decode("utf-8")
+            existing = json.loads(raw)
             if isinstance(existing, dict):
                 payload.update(existing)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
         payload["upsAutoShutdown"] = bool(enabled)
         _atomic_write_json(self.config_file, payload)
@@ -586,17 +762,24 @@ class UpsMonitor:
             self._unlink_timer_file()
             return
         try:
-            saved = json.loads(self.timer_file.read_text(encoding="utf-8"))
+            raw = _read_regular_file_bytes(self.timer_file, max_bytes=16384).decode("utf-8")
+            saved = json.loads(raw)
             if not isinstance(saved, dict):
                 self._unlink_timer_file()
                 return
             saved_boot = saved.get("boot_id")
-            started_bt = float(saved["started_boottime"])
-            started_at = int(saved["started_at"])
+            raw_bt = saved["started_boottime"]
+            raw_at = saved["started_at"]
+            if isinstance(raw_bt, bool) or isinstance(raw_at, bool):
+                self._unlink_timer_file()
+                return
+            started_bt = float(raw_bt)
+            started_at = int(raw_at)
             now_bt = self.clock()
             if (
                 not self._boot_id
                 or saved_boot != self._boot_id
+                or not math.isfinite(started_bt)
                 or started_bt < 0
                 or started_bt > now_bt
             ):
@@ -604,7 +787,7 @@ class UpsMonitor:
                 return
             self._started_boottime = started_bt
             self._started_at = started_at
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
             self._unlink_timer_file()
 
     def _save_timer(self) -> None:
@@ -666,6 +849,7 @@ class UpsMonitor:
                 self._save_policy(target_enabled)
                 if client_seq is not None and client_seq > 0:
                     key = (client_id or "default").strip() or "default"
+                    self._client_seqs.pop(key, None)
                     self._client_seqs[key] = client_seq
                     if len(self._client_seqs) > 64:
                         oldest_key = next(iter(self._client_seqs))
@@ -674,53 +858,67 @@ class UpsMonitor:
                 self._policy_enabled = target_enabled
                 if not self._policy_enabled:
                     self._reset_timer_locked()
-        snap = self.snapshot()
+            snap = self._format_snapshot_locked(self.clock())
         snap["applied"] = not stale
         return snap
 
     def tick(self) -> dict[str, Any]:
-        state, health = self.read_uci_ups()
-        now_bt = self.clock()
-        should_shutdown = False
+        with self._tick_lock:
+            state, health = self.read_uci_ups()
+            now_bt = self.clock()
+            should_shutdown = False
 
-        with self._lock:
-            self._last_state = state
-            self._last_health = health
-            if not self._policy_enabled or state != "UPS":
-                if self._started_boottime is not None:
-                    self._reset_timer_locked()
-                return self._format_snapshot_locked(now_bt)
-
-            if self._started_boottime is None:
-                self._started_boottime = now_bt
-                self._started_at = int(self.wall_clock())
-                self._save_timer()
-
-            elapsed = max(0.0, now_bt - self._started_boottime)
-            if elapsed >= self.shutdown_after_sec and (
-                self._last_shutdown_attempt is None
-                or (now_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
-            ):
-                should_shutdown = True
-
-            snap = self._format_snapshot_locked(now_bt)
-
-        if should_shutdown:
-            confirm_state, confirm_health = self.read_uci_ups()
             with self._lock:
-                self._last_state = confirm_state
-                self._last_health = confirm_health
-                still_enabled = self._policy_enabled
-                if not still_enabled or confirm_state != "UPS":
-                    self._reset_timer_locked()
+                self._uci_probed = True
+                self._last_state = state
+                self._last_health = health
+                if not self._policy_enabled or state != "UPS":
+                    if self._started_boottime is not None:
+                        self._reset_timer_locked()
                     return self._format_snapshot_locked(now_bt)
-                self._last_shutdown_attempt = now_bt
+
+                if self._started_boottime is None:
+                    self._started_boottime = now_bt
+                    self._started_at = int(self.wall_clock())
+                    self._save_timer()
+
+                elapsed = max(0.0, now_bt - self._started_boottime)
+                if elapsed >= self.shutdown_after_sec and (
+                    self._last_shutdown_attempt is None
+                    or (now_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
+                ):
+                    should_shutdown = True
+
                 snap = self._format_snapshot_locked(now_bt)
-            try:
-                self.shutdown_executor()
-            except Exception:
-                pass
-        return snap
+
+            if should_shutdown:
+                confirm_state, confirm_health = self.read_uci_ups()
+                confirm_bt = self.clock()
+                do_exec = False
+                with self._lock:
+                    self._uci_probed = True
+                    self._last_state = confirm_state
+                    self._last_health = confirm_health
+                    if not self._policy_enabled or confirm_state != "UPS":
+                        self._reset_timer_locked()
+                        return self._format_snapshot_locked(confirm_bt)
+                    if (
+                        self._started_boottime is not None
+                        and max(0.0, confirm_bt - self._started_boottime) >= self.shutdown_after_sec
+                        and (
+                            self._last_shutdown_attempt is None
+                            or (confirm_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
+                        )
+                    ):
+                        self._last_shutdown_attempt = confirm_bt
+                        do_exec = True
+                    snap = self._format_snapshot_locked(confirm_bt)
+                if do_exec:
+                    try:
+                        self.shutdown_executor()
+                    except Exception:
+                        pass
+            return snap
 
     def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
         available = bool(self._last_state or self._last_health)
@@ -752,10 +950,16 @@ class UpsMonitor:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            if self._last_state is None and self._last_health is None:
-                state, health = self.read_uci_ups()
-                self._last_state = state
-                self._last_health = health
+            need_probe = not self._uci_probed and self._last_state is None and self._last_health is None
+        if need_probe:
+            state, health = self.read_uci_ups()
+            with self._lock:
+                if not self._uci_probed:
+                    self._uci_probed = True
+                    if self._last_state is None and self._last_health is None:
+                        self._last_state = state
+                        self._last_health = health
+        with self._lock:
             return self._format_snapshot_locked(self.clock())
 
 
@@ -805,10 +1009,12 @@ class DeviceMonitorBackend:
         self._latest_snapshot: dict[str, Any] | None = None
 
         self._drive_lock = threading.Lock()
+        self._drive_probe_lock = threading.Lock()
         self._drive_cache: dict[str, Any] | None = None
         self._drive_cache_clock: float | None = None
 
         self._docker_lock = threading.Lock()
+        self._docker_probe_lock = threading.Lock()
         self._docker_stats_cache: dict[str, dict[str, str]] = {}
         self._docker_stats_clock: float | None = None
         self._docker_stats_wall_ms: int | None = None
@@ -828,11 +1034,14 @@ class DeviceMonitorBackend:
         )
 
     def _load_history(self) -> list[dict[str, Any]]:
+        if self.max_history_points <= 0:
+            return []
         try:
-            raw = json.loads(self.history_file.read_text(encoding="utf-8"))
+            raw_bytes = _read_regular_file_bytes(self.history_file, max_bytes=4 * 1024 * 1024)
+            raw = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(raw, list):
                 return [item for item in raw if isinstance(item, dict)][-self.max_history_points :]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             pass
         return []
 
@@ -847,27 +1056,28 @@ class DeviceMonitorBackend:
         if not raw:
             return None
         try:
-            return max(0, int(float(raw.split()[0])))
-        except (ValueError, IndexError):
+            val = float(raw.split()[0])
+            return max(0, int(val)) if math.isfinite(val) else None
+        except (ValueError, IndexError, OverflowError):
             return None
 
     def sample_live_snapshot(self) -> dict[str, Any]:
         """Collect one counter reading, update deltas and the shared live snapshot."""
-        now_bt = self.clock()
-        now_wall = self.wall_clock()
-        now_ms = int(now_wall * 1000)
-
-        load = parse_loadavg(_read_text(self.proc_root / "loadavg"))
-        cores = os.cpu_count() or 1
-        cur_cpu = parse_cpu_jiffies(_read_text(self.proc_root / "stat"))
-
-        interfaces = list_active_physical_interfaces(self.sys_root)
-        cur_net = parse_net_dev_counters(_read_text(self.proc_root / "net" / "dev"), interfaces)
-
-        disks = list_physical_disks(self.sys_root)
-        cur_disk = parse_diskstats_counters(_read_text(self.proc_root / "diskstats"), disks)
-
         with self._snapshot_lock:
+            now_bt = self.clock()
+            now_wall = self.wall_clock()
+            now_ms = int(now_wall * 1000)
+
+            load = parse_loadavg(_read_text(self.proc_root / "loadavg"))
+            cores = os.cpu_count() or 1
+            cur_cpu = parse_cpu_jiffies(_read_text(self.proc_root / "stat"))
+
+            interfaces = list_active_physical_interfaces(self.sys_root)
+            cur_net = parse_net_dev_counters(_read_text(self.proc_root / "net" / "dev"), interfaces)
+
+            disks = list_physical_disks(self.sys_root)
+            cur_disk = parse_diskstats_counters(_read_text(self.proc_root / "diskstats"), disks)
+
             dt = (now_bt - self._prev_clock) if self._prev_clock is not None else 0.0
             cpu_pct = compute_cpu_percent(self._prev_cpu, cur_cpu) if dt > 0 else None
             cpu_source = "proc_stat"
@@ -1029,7 +1239,16 @@ class DeviceMonitorBackend:
         }
         window_ms = int(self.history_interval_sec * 900)
         with self._history_lock:
-            if self._history and (point["at"] - int(self._history[-1].get("at", 0))) < window_ms:
+            if self.max_history_points <= 0:
+                self._history.clear()
+                self._save_history_locked()
+                return point
+            last_at: int | None = None
+            if self._history:
+                raw_last_at = self._history[-1].get("at", 0)
+                if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
+                    last_at = int(raw_last_at)
+            if last_at is not None and (point["at"] - last_at) < window_ms:
                 self._history[-1] = point
             else:
                 self._history.append(point)
@@ -1047,103 +1266,161 @@ class DeviceMonitorBackend:
         }
 
     def collect_drives(self, force: bool = False) -> dict[str, Any]:
-        now_bt = self.clock()
-        with self._drive_lock:
-            if (
-                not force
-                and self._drive_cache is not None
-                and self._drive_cache_clock is not None
-                and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
-            ):
-                return copy_snapshot(self._drive_cache)
+        if not force:
+            now_bt = self.clock()
+            with self._drive_lock:
+                if (
+                    self._drive_cache is not None
+                    and self._drive_cache_clock is not None
+                    and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
+                ):
+                    return copy_snapshot(self._drive_cache)
 
-        rc, out, _err = self.cmd_runner(
-            ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA"],
-            5.0,
-        )
-        if rc != 0 or not out.strip():
-            result = {
-                "available": False,
-                "cachedAtMs": None,
-                "ttlSec": self.drive_ttl_sec,
-                "standbyProtected": True,
-                "items": [],
-            }
-            return result
+        with self._drive_probe_lock:
+            if not force:
+                now_bt = self.clock()
+                with self._drive_lock:
+                    if (
+                        self._drive_cache is not None
+                        and self._drive_cache_clock is not None
+                        and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
+                    ):
+                        return copy_snapshot(self._drive_cache)
 
-        try:
-            block_devices = json.loads(out).get("blockdevices", [])
-        except (json.JSONDecodeError, AttributeError):
-            return {
-                "available": False,
-                "cachedAtMs": None,
-                "ttlSec": self.drive_ttl_sec,
-                "standbyProtected": True,
-                "items": [],
-            }
-
-        items: list[dict[str, Any]] = []
-        for blk in block_devices:
-            if not isinstance(blk, dict):
-                continue
-            name = str(blk.get("name") or "")
-            if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
-                continue
-            s_rc, s_out, _s_err = self.cmd_runner(
-                [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
-                8.0,
+            rc, out, _err = self.cmd_runner(
+                ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA"],
+                5.0,
             )
-            try:
-                smart = json.loads(s_out) if s_out.strip() else {}
-            except json.JSONDecodeError:
-                smart = {}
-            if not isinstance(smart, dict):
-                smart = {}
-
-            standby = _is_smart_standby(s_rc, s_out, smart)
-            cap = smart.get("user_capacity", {}).get("bytes") or blk.get("size")
-            cap_bytes = int(cap) if isinstance(cap, (int, float)) or (isinstance(cap, str) and cap.isdigit()) else None
-
-            temp_c = smart.get("temperature", {}).get("current")
-            if temp_c is None:
-                nvme_temp = smart.get("nvme_smart_health_information_log", {}).get("temperature")
-                if isinstance(nvme_temp, (int, float)):
-                    temp_c = nvme_temp
-
-            smart_passed = None if standby else smart.get("smart_status", {}).get("passed")
-            smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
-
-            items.append(
-                {
-                    "device": f"/dev/{name}",
-                    "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
-                    "serial": str(smart.get("serial_number") or blk.get("serial") or "").strip(),
-                    "capacityBytes": cap_bytes,
-                    "rotationRate": smart.get("rotation_rate"),
-                    "standby": standby,
-                    "smartAvailable": smart_avail,
-                    "smartPassed": smart_passed if isinstance(smart_passed, bool) else None,
-                    "temperatureCelsius": float(temp_c) if isinstance(temp_c, (int, float)) else None,
-                    "powerOnHours": smart.get("power_on_time", {}).get("hours") if not standby else None,
-                    "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
-                    "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
-                    "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
-                    "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
+            if rc != 0 or not out.strip():
+                return {
+                    "available": False,
+                    "cachedAtMs": None,
+                    "ttlSec": self.drive_ttl_sec,
+                    "standbyProtected": True,
+                    "items": [],
                 }
-            )
 
-        cached_at_ms = int(self.wall_clock() * 1000)
-        payload = {
-            "available": True,
-            "cachedAtMs": cached_at_ms,
-            "ttlSec": self.drive_ttl_sec,
-            "standbyProtected": True,
-            "items": items,
-        }
-        with self._drive_lock:
-            self._drive_cache = payload
-            self._drive_cache_clock = now_bt
-        return copy_snapshot(payload)
+            try:
+                parsed_lsblk = json.loads(out)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                return {
+                    "available": False,
+                    "cachedAtMs": None,
+                    "ttlSec": self.drive_ttl_sec,
+                    "standbyProtected": True,
+                    "items": [],
+                }
+            block_devices = parsed_lsblk.get("blockdevices") if isinstance(parsed_lsblk, dict) else None
+            if block_devices is None:
+                block_devices = []
+            if not isinstance(block_devices, list):
+                return {
+                    "available": False,
+                    "cachedAtMs": None,
+                    "ttlSec": self.drive_ttl_sec,
+                    "standbyProtected": True,
+                    "items": [],
+                }
+
+            items: list[dict[str, Any]] = []
+            for blk in block_devices:
+                if not isinstance(blk, dict):
+                    continue
+                name = str(blk.get("name") or "")
+                if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
+                    continue
+                s_rc, s_out, _s_err = self.cmd_runner(
+                    [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
+                    8.0,
+                )
+                try:
+                    smart = json.loads(s_out) if s_out.strip() else {}
+                except (json.JSONDecodeError, ValueError, RecursionError):
+                    smart = {}
+                if not isinstance(smart, dict):
+                    smart = {}
+
+                standby = _is_smart_standby(s_rc, s_out, smart)
+                raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
+                if raw_cap is None:
+                    raw_cap = blk.get("size")
+                if isinstance(raw_cap, bool):
+                    cap_bytes: int | None = None
+                elif isinstance(raw_cap, int):
+                    cap_bytes = raw_cap if raw_cap >= 0 else None
+                elif isinstance(raw_cap, float):
+                    cap_bytes = int(raw_cap) if math.isfinite(raw_cap) and raw_cap >= 0 else None
+                elif isinstance(raw_cap, str) and raw_cap.isascii() and raw_cap.isdigit():
+                    cap_bytes = int(raw_cap)
+                else:
+                    cap_bytes = None
+
+                raw_temp = _as_dict(smart.get("temperature")).get("current")
+                temp_c: float | None = (
+                    float(raw_temp)
+                    if isinstance(raw_temp, (int, float))
+                    and not isinstance(raw_temp, bool)
+                    and math.isfinite(float(raw_temp))
+                    else None
+                )
+                if temp_c is None:
+                    nvme_temp = _as_dict(smart.get("nvme_smart_health_information_log")).get("temperature")
+                    if (
+                        isinstance(nvme_temp, (int, float))
+                        and not isinstance(nvme_temp, bool)
+                        and math.isfinite(float(nvme_temp))
+                    ):
+                        temp_c = float(nvme_temp)
+
+                raw_passed = None if standby else _as_dict(smart.get("smart_status")).get("passed")
+                smart_passed = raw_passed if type(raw_passed) is bool else None
+                smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
+
+                raw_rot = smart.get("rotation_rate")
+                rot_rate = raw_rot if type(raw_rot) is int and raw_rot >= 0 else None
+
+                raw_poh = None if standby else _as_dict(smart.get("power_on_time")).get("hours")
+                if isinstance(raw_poh, bool):
+                    poh_hours: int | None = None
+                elif isinstance(raw_poh, int):
+                    poh_hours = raw_poh if raw_poh >= 0 else None
+                elif isinstance(raw_poh, float) and math.isfinite(raw_poh) and raw_poh >= 0:
+                    poh_hours = int(raw_poh)
+                else:
+                    poh_hours = None
+
+                items.append(
+                    {
+                        "device": f"/dev/{name}",
+                        "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
+                        "serial": str(smart.get("serial_number") or blk.get("serial") or "").strip(),
+                        "capacityBytes": cap_bytes,
+                        "rotationRate": rot_rate,
+                        "standby": standby,
+                        "smartAvailable": smart_avail,
+                        "smartPassed": smart_passed,
+                        "temperatureCelsius": temp_c,
+                        "powerOnHours": poh_hours,
+                        "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
+                        "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
+                        "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
+                        "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
+                    }
+                )
+
+            finish_bt = self.clock()
+            cached_at_ms = int(self.wall_clock() * 1000)
+            payload = {
+                "available": True,
+                "cachedAtMs": cached_at_ms,
+                "ttlSec": self.drive_ttl_sec,
+                "standbyProtected": True,
+                "items": items,
+            }
+            with self._drive_lock:
+                self._drive_cache = payload
+                self._drive_cache_clock = finish_bt
+            return copy_snapshot(payload)
 
     def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:
         now_bt = self.clock()
@@ -1157,39 +1434,52 @@ class DeviceMonitorBackend:
                     self._docker_stats_wall_ms,
                 )
 
-        rc, out, _err = self.cmd_runner(
-            [self.docker_bin, "stats", "--no-stream", "--format", "{{json .}}"],
-            8.0,
-        )
-        stats_map: dict[str, dict[str, str]] = {}
-        if rc == 0 and out.strip():
-            for line in out.splitlines():
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                name = str(row.get("Name") or "").strip().lstrip("/")
-                if not name:
-                    continue
-                stats_map[name] = {
-                    "cpuPercent": str(row.get("CPUPerc") or ""),
-                    "memoryPercent": str(row.get("MemPerc") or ""),
-                    "memoryUsage": str(row.get("MemUsage") or ""),
-                    "networkIo": str(row.get("NetIO") or ""),
-                    "blockIo": str(row.get("BlockIO") or ""),
-                    "pids": str(row.get("PIDs") or ""),
-                }
-        wall_ms = int(self.wall_clock() * 1000)
-        with self._docker_lock:
-            self._docker_stats_cache = {k: dict(v) for k, v in stats_map.items()}
-            self._docker_stats_clock = now_bt
-            self._docker_stats_wall_ms = wall_ms
-        return stats_map, wall_ms
+        with self._docker_probe_lock:
+            now_bt = self.clock()
+            with self._docker_lock:
+                if (
+                    self._docker_stats_clock is not None
+                    and (now_bt - self._docker_stats_clock) < self.docker_stats_ttl_sec
+                ):
+                    return (
+                        {k: dict(v) for k, v in self._docker_stats_cache.items()},
+                        self._docker_stats_wall_ms,
+                    )
+
+            rc, out, _err = self.cmd_runner(
+                [self.docker_bin, "stats", "--no-stream", "--format", "{{json .}}"],
+                8.0,
+            )
+            stats_map: dict[str, dict[str, str]] = {}
+            if rc == 0 and out.strip():
+                for line in out.splitlines():
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    name = str(row.get("Name") or "").strip().lstrip("/")
+                    if not name:
+                        continue
+                    stats_map[name] = {
+                        "cpuPercent": str(row.get("CPUPerc") or ""),
+                        "memoryPercent": str(row.get("MemPerc") or ""),
+                        "memoryUsage": str(row.get("MemUsage") or ""),
+                        "networkIo": str(row.get("NetIO") or ""),
+                        "blockIo": str(row.get("BlockIO") or ""),
+                        "pids": str(row.get("PIDs") or ""),
+                    }
+            finish_bt = self.clock()
+            wall_ms = int(self.wall_clock() * 1000)
+            with self._docker_lock:
+                self._docker_stats_cache = {k: dict(v) for k, v in stats_map.items()}
+                self._docker_stats_clock = finish_bt
+                self._docker_stats_wall_ms = wall_ms
+            return stats_map, wall_ms
 
     def collect_docker(self) -> dict[str, Any]:
-        rc, out, err = self.cmd_runner(
+        rc, out, _err = self.cmd_runner(
             [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
             5.0,
         )
@@ -1200,12 +1490,13 @@ class DeviceMonitorBackend:
                 "statsTtlSec": self.docker_stats_ttl_sec,
                 "serviceActive": False,
                 "version": None,
-                "error": (err or "docker unavailable").strip()[:200],
+                "error": "docker unavailable",
                 "counts": {"total": 0, "running": 0, "exited": 0, "other": 0},
                 "containers": [],
             }
 
         raw_containers: list[dict[str, Any]] = []
+        container_aliases: list[list[str]] = []
         counts = {"total": 0, "running": 0, "exited": 0, "other": 0}
         for line in out.splitlines():
             if not line.strip():
@@ -1216,7 +1507,12 @@ class DeviceMonitorBackend:
                 continue
             if not isinstance(row, dict):
                 continue
-            name = str(row.get("Names") or "").strip().lstrip("/")
+            cnames = [
+                part.strip().lstrip("/")
+                for part in str(row.get("Names") or "").split(",")
+                if part.strip().lstrip("/")
+            ]
+            name = cnames[0] if cnames else ""
             state = str(row.get("State") or "").strip().lower()
             counts["total"] += 1
             if state == "running":
@@ -1225,6 +1521,7 @@ class DeviceMonitorBackend:
                 counts["exited"] += 1
             else:
                 counts["other"] += 1
+            container_aliases.append(cnames)
             raw_containers.append(
                 {
                     "id": str(row.get("ID") or ""),
@@ -1234,7 +1531,7 @@ class DeviceMonitorBackend:
                     "status": str(row.get("Status") or ""),
                     "ports": str(row.get("Ports") or ""),
                     "runningFor": str(row.get("RunningFor") or ""),
-                    "system": name == "miot_central",
+                    "system": any(n.lower() == "miot_central" for n in cnames),
                     "stats": None,
                 }
             )
@@ -1243,9 +1540,12 @@ class DeviceMonitorBackend:
         cached_ms: int | None = int(self.wall_clock() * 1000)
         if counts["running"] > 0:
             stats_map, cached_ms = self._get_docker_stats()
-            for container in raw_containers:
+            for container, cnames in zip(raw_containers, container_aliases):
                 if container["state"] == "running":
-                    container["stats"] = stats_map.get(container["name"])
+                    container["stats"] = next(
+                        (stats_map[n] for n in cnames if n in stats_map),
+                        None,
+                    )
 
         ver_rc, ver_out, _ = self.cmd_runner(
             [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
@@ -1283,7 +1583,10 @@ NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"
 
 def parse_plugin_route(raw_path: str) -> tuple[str, str, str | None]:
     """Parse optional `/plugin/<uid>/devicemanager` prefix into (base_prefix, sub_path, route_user)."""
-    parsed = urlparse(raw_path).path
+    try:
+        parsed = urlparse(raw_path).path
+    except ValueError:
+        return "", "/", None
     match = re.match(r"^(/plugin/([^/]+)/devicemanager)(/.*)?$", parsed)
     if match:
         base_prefix = match.group(1)
@@ -1299,37 +1602,258 @@ def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
     return base_prefix, sub_path
 
 
+def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
+    if not raw_cookie or not cookie_name:
+        return None
+    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in raw_cookie):
+        return None
+    try:
+        parsed = SimpleCookie(raw_cookie)
+        morsel = parsed.get(cookie_name)
+        if morsel is not None:
+            val = morsel.value
+            if any(ord(c) < 32 or ord(c) == 127 for c in val) or ";" in val:
+                return None
+            return val
+    except CookieError:
+        pass
+    for segment in raw_cookie.split(";"):
+        if "=" not in segment:
+            continue
+        k, v = segment.split("=", 1)
+        if k.strip() != cookie_name:
+            continue
+        cleaned = v.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
+        if any(ord(c) < 32 or ord(c) == 127 for c in cleaned) or ";" in cleaned:
+            return None
+        return cleaned
+    return None
+
+
+def _normalize_admin_users(admin_users: set[str] | list[str] | tuple[str, ...] | None, user_id: str) -> set[str]:
+    raw_owner = (user_id or "u10001").strip() or "u10001"
+    base_uid = raw_owner if raw_owner.startswith("u") else f"u{raw_owner}"
+    base_num = base_uid.lstrip("u")
+    if admin_users is None:
+        return {base_uid, base_num}
+    normalized: set[str] = set()
+    for raw in admin_users:
+        entry = str(raw).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if re.fullmatch(r"u?[0-9]+", entry):
+            num = entry.lstrip("u")
+            normalized.add(f"u{num}")
+            normalized.add(num)
+    return normalized
+
+
+def _account_in_admin_users(account: str | None, admin_users: set[str]) -> bool:
+    cleaned = (account or "").strip()
+    if not cleaned:
+        return False
+    if cleaned in admin_users:
+        return True
+    if re.fullmatch(r"u?[0-9]+", cleaned):
+        num = cleaned.lstrip("u")
+        return (f"u{num}" in admin_users) or (num in admin_users)
+    return False
+
+
+def _split_dn_tokens(dn: str) -> list[str]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    escaped = False
+    for ch in dn:
+        if escaped:
+            buf.append("\\")
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+            continue
+        if not in_quote and ch in (",", "/", ";", "+"):
+            tok = "".join(buf).strip()
+            if tok:
+                tokens.append(tok)
+            buf.clear()
+            continue
+        buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    tok = "".join(buf).strip()
+    if tok:
+        tokens.append(tok)
+    return tokens
+
+
+def _unescape_dn_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        val = val[1:-1].strip()
+    out: list[str] = []
+    idx = 0
+    n = len(val)
+    while idx < n:
+        ch = val[idx]
+        if ch == "\\" and idx + 1 < n:
+            nxt = val[idx + 1]
+            if idx + 2 < n and nxt in "0123456789abcdefABCDEF" and val[idx + 2] in "0123456789abcdefABCDEF":
+                byte_val = int(val[idx + 1 : idx + 3], 16)
+                if 0x20 <= byte_val < 0x7F:
+                    out.append(chr(byte_val))
+                    idx += 3
+                    continue
+            out.append(nxt)
+            idx += 2
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out).strip()
+
+
 def is_authorized_admin_dn(
     dn: str,
     user_id: str,
     admin_users: set[str] | None = None,
 ) -> bool:
-    uid_num = user_id.lstrip("u")
+    uid_num = user_id[1:] if user_id.startswith("u") else user_id
     if not uid_num:
         return False
-    if admin_users is not None and user_id not in admin_users and uid_num not in admin_users:
+    norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
+    if admin_users is not None and not _account_in_admin_users(norm_user, admin_users):
         return False
-    for ou in re.findall(r"(?:^|[,/;\s])(?:OU|ROLE)=([^,/;\s]+)", dn, flags=re.IGNORECASE):
-        if ou.lower() in NON_ADMIN_ROLES:
-            return False
-    cns = re.findall(r"(?:^|[,/;\s])CN=([^,/;\s]+)", dn)
+    cns: list[str] = []
+    for tok in _split_dn_tokens(dn):
+        if "=" not in tok:
+            continue
+        raw_k, raw_v = tok.split("=", 1)
+        attr = raw_k.strip().upper()
+        val = _unescape_dn_value(raw_v)
+        if attr in ("OU", "ROLE"):
+            if val.lower() in NON_ADMIN_ROLES:
+                return False
+        elif attr == "CN":
+            cns.append(val)
     if not cns:
         return False
     valid_exact = {
-        user_id,
+        norm_user,
         uid_num,
         f"nas.{uid_num}",
-        f"nas.{user_id}",
+        f"nas.{norm_user}",
         f"admin.{uid_num}",
-        f"admin.{user_id}",
+        f"admin.{norm_user}",
     }
     valid_prefixes = (
         f"nas.{uid_num}.",
-        f"nas.{user_id}.",
+        f"nas.{norm_user}.",
         f"admin.{uid_num}.",
-        f"admin.{user_id}.",
+        f"admin.{norm_user}.",
     )
-    return any(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
+    return all(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
+
+
+@contextlib.contextmanager
+def _sigterm_shutdown_context() -> Iterator[tuple[threading.Event, Callable[[Any | None], None], list[bool]]]:
+    """Install a main-thread-only SIGTERM handler that wakes `serve_forever()` cleanly."""
+    stop_requested = threading.Event()
+    active_box: list[Any] = [None]
+    dispatched_box: list[bool] = [False]
+    installed = False
+    prev_handler: Any = None
+
+    def _register(srv: Any | None) -> None:
+        if srv is None:
+            active_box[0] = None
+            return
+        if stop_requested.is_set():
+            return
+        active_box[0] = srv
+        if stop_requested.is_set() and not dispatched_box[0]:
+            active_box[0] = None
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_requested.set()
+            srv_obj = active_box[0]
+            if srv_obj is not None:
+                active_box[0] = None
+                dispatched_box[0] = True
+                threading.Thread(
+                    target=srv_obj.shutdown,
+                    name="sigterm-shutdown",
+                    daemon=True,
+                ).start()
+
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        installed = True
+    try:
+        yield stop_requested, _register, dispatched_box
+    finally:
+        active_box[0] = None
+        if installed:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+
+def _read_stream_with_deadline(
+    rfile: Any,
+    conn: Any,
+    length: int,
+    *,
+    timeout_sec: float,
+) -> bytes:
+    """Read up to `length` bytes from `rfile` bounded by a total monotonic deadline."""
+    if length <= 0:
+        return b""
+    has_timeout_api = conn is not None and hasattr(conn, "settimeout")
+    prev_timeout = (
+        conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    chunks: list[bytes] = []
+    remaining = length
+    first_iter = True
+    try:
+        read_fn = rfile.read1 if callable(getattr(type(rfile), "read1", None)) else rfile.read
+        while remaining > 0:
+            if has_timeout_api:
+                if first_iter:
+                    conn.settimeout(float(timeout_sec))
+                    first_iter = False
+                else:
+                    rem_sec = deadline - time.monotonic()
+                    if rem_sec <= 0.0:
+                        raise TimeoutError("Request body read deadline exceeded")
+                    conn.settimeout(max(0.05, rem_sec))
+            elif not first_iter and time.monotonic() >= deadline:
+                raise TimeoutError("Request body read deadline exceeded")
+            else:
+                first_iter = False
+            chunk = read_fn(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if remaining > 0 and time.monotonic() >= deadline:
+                raise TimeoutError("Request body read deadline exceeded")
+    finally:
+        if has_timeout_api:
+            try:
+                conn.settimeout(prev_timeout)
+            except Exception:
+                pass
+    return b"".join(chunks)
 
 
 class DeviceManagerHTTPServer(ThreadingHTTPServer):
@@ -1345,25 +1869,30 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         admin_users: set[str] | None = None,
         trusted_proxy: bool | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
+        health_only: bool = False,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
         self.require_account_header = require_account_header
+        self.health_only = health_only
         self.proxy_token = proxy_token
+        self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
         self._bound_unix_socket = False
+        self._bound_socket_identity: tuple[int, int] | None = None
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
-        self.uid_num = self.user_id.lstrip("u")
-        self.admin_users = (
-            {str(u) for u in admin_users}
-            if admin_users is not None
-            else {self.user_id, self.uid_num}
+        self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
+        self.admin_users = _normalize_admin_users(admin_users, self.user_id)
+        self.secret_key = (
+            b""
+            if health_only
+            else self._load_or_create_secret(backend.state_dir / "session.key")
         )
-        self.secret_key = self._load_or_create_secret(backend.state_dir / "session.key")
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")
@@ -1387,11 +1916,17 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         if self.is_unix_socket and self.socket_path is not None:
             gid = resolve_socket_gid(self.socket_group)
             prepare_unix_socket_path(self.socket_path, socket_group=self.socket_group)
-            sock_mode = 0o600 if self.socket_group == "" else 0o660
+            is_private_socket = isinstance(self.socket_group, str) and not self.socket_group.strip()
+            sock_mode = 0o600 if is_private_socket else 0o660
             old_umask = os.umask(0o177)
             try:
                 socketserver.TCPServer.server_bind(self)
                 self._bound_unix_socket = True
+                try:
+                    st_bound = os.lstat(self.socket_path)
+                    self._bound_socket_identity = (int(st_bound.st_dev), int(st_bound.st_ino))
+                except OSError:
+                    self._bound_socket_identity = None
             finally:
                 os.umask(old_umask)
             if gid is not None and hasattr(os, "chown"):
@@ -1416,28 +1951,24 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         if self.socket_path is not None and self._bound_unix_socket:
             try:
                 st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode):
+                if stat.S_ISSOCK(st.st_mode) and (
+                    self._bound_socket_identity is None
+                    or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
+                ):
                     self.socket_path.unlink()
             except OSError:
                 pass
 
     @staticmethod
     def _load_or_create_secret(key_file: Path) -> bytes:
-        try:
-            if key_file.is_file():
-                raw = key_file.read_bytes()
-                if len(raw) >= 32:
-                    return raw
-        except OSError:
-            pass
+        if key_file.exists() or key_file.is_symlink():
+            raw = _read_regular_file_bytes(key_file, max_bytes=4096)
+            if len(raw) < 32:
+                raise OSError(f"Corrupted session key file: {key_file}")
+            return hmac.new(raw, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
         secret = secrets.token_bytes(32)
-        try:
-            _ensure_private_dir(key_file.parent)
-            key_file.write_bytes(secret)
-            os.chmod(key_file, 0o600)
-        except OSError:
-            pass
-        return secret
+        _atomic_write_bytes(key_file, secret, mode=0o600)
+        return hmac.new(secret, b"xiaomi-device-manager:session:v1", hashlib.sha256).digest()
 
 
 class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
@@ -1452,6 +1983,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         user_id: str | None = None,
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
+        cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
     ) -> None:
@@ -1464,6 +1996,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
             admin_users=admin_users,
             trusted_proxy=True,
             proxy_token=proxy_token,
+            cgi_proxy_token=cgi_proxy_token,
             socket_group=socket_group,
             require_account_header=require_account_header,
         )
@@ -1503,11 +2036,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         )
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _send_json(
         self,
@@ -1521,9 +2054,15 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _sign(self, text: str) -> str:
         return hmac.new(self.dm_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
 
+    def _current_channel(self) -> str:
+        if getattr(self.dm_server, "dev", False):
+            return "dev"
+        return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
+
     def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
-        body = f"{expires}.{self.dm_server.user_id}.{secrets.token_urlsafe(24)}"
+        channel = self._current_channel()
+        body = f"{expires}.{self.dm_server.user_id}.{channel}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign(body)}"
         csrf = self._sign(f"csrf:{token}")
         return token, csrf
@@ -1532,9 +2071,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get("X-DeviceManager-Session", "").strip()
         if hdr:
             return hdr
-        cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        morsel = cookie.get(COOKIE_NAME)
-        return morsel.value if morsel else None
+        return _extract_cookie_value(self.headers.get("Cookie", ""), COOKIE_NAME)
 
     def _is_matching_route_user(self) -> bool:
         _, _, route_user = parse_plugin_route(getattr(self, "path", "/"))
@@ -1543,60 +2080,43 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             self.dm_server.uid_num,
         }:
             return False
-        return (
-            self.dm_server.user_id in self.dm_server.admin_users
-            or self.dm_server.uid_num in self.dm_server.admin_users
+        return _account_in_admin_users(self.dm_server.user_id, self.dm_server.admin_users)
+
+    def _has_valid_proxy_token(self) -> bool:
+        if not self.dm_server.trusted_proxy:
+            return False
+        if not self.dm_server.proxy_token:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(self.dm_server.proxy_token).encode("utf-8"),
+        )
+
+    def _has_valid_cgi_proxy_token(self) -> bool:
+        if not self.dm_server.trusted_proxy:
+            return False
+        expected = self.dm_server.cgi_proxy_token or self.dm_server.proxy_token
+        if not expected:
+            return False
+        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(expected).encode("utf-8"),
         )
 
     def _is_trusted_proxy(self) -> bool:
-        if not getattr(self.dm_server, "trusted_proxy", True):
+        if not self.dm_server.trusted_proxy:
             return False
-        proxy_token = getattr(self.dm_server, "proxy_token", None)
-        if proxy_token:
-            provided = self.headers.get("X-Xiaomi-Proxy-Token", "").strip()
-            return bool(provided) and secrets.compare_digest(provided, str(proxy_token))
+        if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
+            return self._has_valid_cgi_proxy_token()
+        if self.dm_server.proxy_token:
+            return self._has_valid_proxy_token()
         return True
 
-    def _verify_session(self) -> dict[str, Any] | None:
-        if not self._is_matching_route_user():
-            return None
-        if not self.dm_server.dev and not self._is_trusted_proxy():
-            return None
-        token = self._extract_token()
-        if not token or len(token) > 256:
-            return None
-        try:
-            body, sig = token.rsplit(".", 1)
-            expires_str, token_user, _nonce = body.split(".", 2)
-            expires = int(expires_str)
-        except (ValueError, TypeError):
-            return None
-        if token_user != self.dm_server.user_id:
-            return None
-        if expires < int(time.time()):
-            return None
-        if not secrets.compare_digest(self._sign(body), sig):
-            return None
-        return {
-            "token": token,
-            "csrf": self._sign(f"csrf:{token}"),
-            "expires": expires,
-        }
-
-    def _is_trusted_client(self) -> bool:
-        if not self._is_matching_route_user():
-            return False
-        if self.dm_server.dev:
-            return True
-        if not self._is_trusted_proxy():
-            return False
-        if self.dm_server.require_account_header:
-            return self.headers.get('X-Xiaomi-Authenticated-User', '').strip() in self.dm_server.admin_users
-        role_hdr = self.headers.get("X-Xiaomi-Client-Role", "").strip().lower()
-        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
-            return False
-        verify_hdr = self.headers.get("X-Xiaomi-Client-Verify", "").strip()
-        dn_hdr = self.headers.get("X-Xiaomi-Client-DN", "").strip()
+    def _has_valid_mtls_headers(self) -> bool:
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
         if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
             return False
         return is_authorized_admin_dn(
@@ -1605,37 +2125,180 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             self.dm_server.admin_users,
         )
 
+    def _verify_session(self) -> dict[str, Any] | None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            return None
+        if not self._is_matching_route_user():
+            return None
+        if not self.dm_server.dev and not self._is_trusted_proxy():
+            return None
+        token = self._extract_token()
+        if not token or len(token) > 320 or not token.isascii():
+            return None
+        try:
+            body, sig = token.rsplit(".", 1)
+            parts = body.split(".")
+            if len(parts) != 4:
+                return None
+            expires_str, token_user, channel, _nonce = parts
+            expires = int(expires_str)
+        except (ValueError, TypeError):
+            return None
+        if token_user != self.dm_server.user_id:
+            return None
+        if expires < int(time.time()):
+            return None
+        if not secrets.compare_digest(self._sign(body).encode("utf-8"), sig.encode("utf-8")):
+            return None
+        if channel != self._current_channel():
+            return None
+        return {
+            "token": token,
+            "csrf": self._sign(f"csrf:{token}"),
+            "expires": expires,
+        }
+
+    def _has_mtls_attempt_headers(self) -> bool:
+        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
+        verify_val = (raw_verify or "").strip().upper()
+        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
+        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
+
+    def _is_trusted_client(self) -> bool:
+        if not self._is_matching_route_user():
+            return False
+        if self.dm_server.dev:
+            return True
+        if not self.dm_server.trusted_proxy:
+            return False
+        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
+        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
+            return False
+        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
+        if raw_account is not None:
+            if not self._has_valid_cgi_proxy_token():
+                return False
+            account = raw_account.strip()
+            if not account or not _account_in_admin_users(account, self.dm_server.admin_users):
+                return False
+            if has_mtls_hdrs:
+                return self._has_valid_mtls_headers()
+            return True
+        if not self._is_trusted_proxy():
+            return False
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
+            return False
+        return self._has_valid_mtls_headers()
+
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if self.dm_server.require_account_header:
-            return not self._is_trusted_client()
-        if not self.dm_server.dev and not self._is_trusted_proxy():
-            if (
-                self.headers.get("X-Xiaomi-Client-Verify")
-                or self.headers.get("X-Xiaomi-Client-DN")
-                or self.headers.get("X-Xiaomi-Client-Role")
-                or self.headers.get("X-Xiaomi-Proxy-Token")
-            ):
-                return True
+        if self.dm_server.dev:
             return False
-        if (
-            self.headers.get("X-Xiaomi-Client-Verify")
-            or self.headers.get("X-Xiaomi-Client-DN")
-            or self.headers.get("X-Xiaomi-Client-Role")
-        ):
+        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
+        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
+        if not self._is_trusted_proxy():
+            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
+        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
             return not self._is_trusted_client()
         return False
 
-    def _drain_small_request_body(self, max_bytes: int = 2048) -> None:
+    def _header_values(self, name: str) -> list[str]:
+        hdrs = self.headers
+        if hasattr(hdrs, "get_all"):
+            return [str(v) for v in (hdrs.get_all(name) or [])]
+        val = hdrs.get(name)
+        if val is None:
+            lower = name.lower()
+            for k, v in hdrs.items():
+                if str(k).lower() == lower:
+                    return [str(v)]
+            return []
+        return [str(val)]
+
+    def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if 0 < length <= max_bytes:
-                self.rfile.read(length)
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
+                return
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                return
+            if not cl_values:
+                return
+            raw_cl = cl_values[0].strip()
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                return
+            length = int(raw_cl)
+            if length == 0:
+                return
+            if length > max_bytes:
+                self.close_connection = True
+                return
+            drained = _read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=0.5,
+            )
+            if len(drained) != length:
+                self.close_connection = True
         except Exception:
-            pass
+            self.close_connection = True
+
+    def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
+        try:
+            raw = _read_stream_with_deadline(
+                self.rfile,
+                getattr(self, "connection", None),
+                length,
+                timeout_sec=timeout_sec,
+            )
+        except (OSError, TimeoutError) as exc:
+            self.close_connection = True
+            raise ValueError("Failed to read complete request body") from exc
+        if len(raw) != length:
+            self.close_connection = True
+            raise ValueError("Incomplete request body")
+        return raw
+
+    def _check_same_origin_headers(self) -> bool:
+        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_site and sec_site not in ("same-origin", "none"):
+            return False
+        origin_vals = self._header_values("Origin")
+        host_vals = self._header_values("Host")
+        if len(origin_vals) > 1 or len(host_vals) > 1:
+            return False
+        origin = origin_vals[0].strip() if origin_vals else ""
+        host = host_vals[0].strip() if host_vals else ""
+        if origin:
+            if origin.lower() == "null":
+                return False
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return False
+            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
+                return False
+            if not host or parsed_origin.netloc.lower() != host.lower():
+                return False
+        return True
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
+        if getattr(getattr(self, "server", None), "health_only", False):
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口不提供管理接口"},
+            )
+            return None
         if self._has_conflicting_client_identity():
             if mutate:
                 self._drain_small_request_body()
@@ -1654,8 +2317,18 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             )
             return None
         if mutate:
+            if not self._check_same_origin_headers():
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源状态变更请求"},
+                )
+                return None
             csrf_hdr = self.headers.get("X-CSRF-Token", "").strip()
-            if not secrets.compare_digest(str(sess["csrf"]), csrf_hdr):
+            if not csrf_hdr or not secrets.compare_digest(
+                str(sess["csrf"]).encode("utf-8"),
+                csrf_hdr.encode("utf-8"),
+            ):
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -1665,10 +2338,18 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return sess
 
     def _resolve_static(self, rel_path: str) -> Path | None:
-        candidate = (self.dm_server.ui_dir / unquote(rel_path).lstrip("/")).resolve()
+        rel_clean = unquote(rel_path).lstrip("/")
+        if "\x00" in rel_clean:
+            return None
         try:
-            candidate.relative_to(self.dm_server.ui_dir.resolve())
-        except ValueError:
+            ui_root = self.dm_server.ui_dir.resolve()
+            candidate = (self.dm_server.ui_dir / rel_clean).resolve()
+            candidate.relative_to(ui_root)
+        except (ValueError, OSError):
+            return None
+        if os.path.normcase(str(candidate)) == os.path.normcase(
+            str((self.dm_server.ui_dir / "index.html").resolve())
+        ):
             return None
         return candidate if candidate.is_file() else None
 
@@ -1710,97 +2391,198 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
-        base_prefix, sub_path = normalize_plugin_route(self.path)
-        if sub_path == "/healthz":
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "service": "xiaomi-device-manager",
-                    "version": PLUGIN_VERSION,
-                },
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
-            return
-        if sub_path in ("/", "/index.html"):
-            self._serve_index(base_prefix)
-            return
-        if sub_path == "/api/live":
-            if not self._require_auth(mutate=False):
-                return
-            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
-            return
-        if sub_path == "/api/details":
-            if not self._require_auth(mutate=False):
-                return
-            self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
-            return
-        if sub_path.startswith("/api/"):
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-
-        static_file = self._resolve_static(sub_path)
-        if static_file is None:
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
-        self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
-
-    def do_POST(self) -> None:
-        _base_prefix, sub_path = normalize_plugin_route(self.path)
-        if sub_path != "/api/ups/policy":
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
-            return
-        if not self._require_auth(mutate=True):
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 2048:
-                raise ValueError("Invalid request body length")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
-                raise ValueError("Field 'enabled' must be a boolean")
-            raw_seq = body.get("clientSeq")
-            if raw_seq is not None and (
-                not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
-            ):
-                raise ValueError("Field 'clientSeq' must be a positive integer")
-            raw_client_id = body.get("clientId")
-            if raw_client_id is not None and (
-                not isinstance(raw_client_id, str) or len(raw_client_id) > 128
-            ):
-                raise ValueError("Field 'clientId' must be a string up to 128 chars")
-            effective_client_id = (
-                raw_client_id
-                or self.headers.get("X-DeviceManager-Session", "")
-                or "default"
+            parsed_raw = urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
             )
-            ups_state = self.dm_server.backend.ups.set_policy(
-                body["enabled"],
-                client_id=effective_client_id,
-                client_seq=raw_seq,
-            )
-            if ups_state.get("applied") is False:
+            return
+        try:
+            base_prefix, sub_path = normalize_plugin_route(self.path)
+            if sub_path == "/healthz":
                 self._send_json(
-                    HTTPStatus.CONFLICT,
+                    HTTPStatus.OK,
                     {
-                        "ok": False,
-                        "applied": False,
-                        "error": "忽略过期的乱序 UPS 策略请求",
-                        "ups": ups_state,
+                        "ok": True,
+                        "service": "xiaomi-device-manager",
+                        "version": PLUGIN_VERSION,
                     },
                 )
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "applied": True, "ups": ups_state},
-            )
-        except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-        except OSError:
+            if getattr(getattr(self, "server", None), "health_only", False):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+                )
+                return
+            if base_prefix and parsed_raw.path == base_prefix:
+                if self._has_conflicting_client_identity():
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "当前账号无设备管家管理权限"},
+                    )
+                    return
+                safe_query = "".join(c for c in parsed_raw.query if ord(c) >= 32 and ord(c) != 127)
+                redirect_target = f"{base_prefix}/" + (f"?{safe_query}" if safe_query else "")
+                self._send_bytes(
+                    HTTPStatus.FOUND,
+                    b"",
+                    "text/plain; charset=utf-8",
+                    {"Location": redirect_target},
+                )
+                return
+            if sub_path in ("/", "/index.html"):
+                self._serve_index(base_prefix)
+                return
+            if sub_path == "/api/live":
+                if not self._require_auth(mutate=False):
+                    return
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
+                return
+            if sub_path == "/api/details":
+                if not self._require_auth(mutate=False):
+                    return
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
+                return
+            if sub_path.startswith("/api/"):
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+
+            static_file = self._resolve_static(sub_path)
+            if static_file is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            suffix = static_file.suffix.lower()
+            if suffix in (".js", ".mjs"):
+                mime = "application/javascript; charset=utf-8"
+            elif suffix == ".css":
+                mime = "text/css; charset=utf-8"
+            elif suffix == ".svg":
+                mime = "image/svg+xml"
+            else:
+                mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
+            self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
+        except Exception:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+            )
+
+    def do_POST(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        try:
+            if getattr(getattr(self, "server", None), "health_only", False):
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 GET /healthz"},
+                )
+                return
+            _base_prefix, sub_path = normalize_plugin_route(self.path)
+            if sub_path != "/api/ups/policy":
+                self._drain_small_request_body()
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            sess = self._require_auth(mutate=True)
+            if not sess:
+                return
+            try:
+                if self._header_values("Transfer-Encoding"):
+                    self.close_connection = True
+                    raise ValueError("Transfer-Encoding is not supported")
+                cl_values = self._header_values("Content-Length")
+                if len(cl_values) > 1:
+                    self.close_connection = True
+                    raise ValueError("Duplicate Content-Length header")
+                raw_cl = cl_values[0].strip() if cl_values else "0"
+                if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                    self.close_connection = True
+                    raise ValueError("Invalid request body length")
+                length = int(raw_cl)
+                if length <= 0 or length > 2048:
+                    if length > 0:
+                        self._drain_small_request_body(max_bytes=65536)
+                    self.close_connection = True
+                    raise ValueError("Invalid request body length")
+                raw_body = self._read_exact_body(length, timeout_sec=5.0)
+                try:
+                    body = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                    raise ValueError("Invalid JSON request body") from exc
+                if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+                    raise ValueError("Field 'enabled' must be a boolean")
+                unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}
+                if unexpected_fields:
+                    raise ValueError(f"Unexpected fields: {', '.join(sorted(unexpected_fields))}")
+                raw_seq = body.get("clientSeq")
+                if raw_seq is not None and (
+                    not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq <= 0
+                ):
+                    raise ValueError("Field 'clientSeq' must be a positive integer")
+                raw_client_id = body.get("clientId")
+                if raw_client_id is not None and (
+                    not isinstance(raw_client_id, str) or len(raw_client_id) > 128
+                ):
+                    raise ValueError("Field 'clientId' must be a string up to 128 chars")
+                effective_client_id = (
+                    (raw_client_id.strip() if isinstance(raw_client_id, str) else "")
+                    or self.headers.get("X-DeviceManager-Session", "").strip()
+                    or str(sess["token"])
+                )
+                ups_state = self.dm_server.backend.ups.set_policy(
+                    body["enabled"],
+                    client_id=effective_client_id,
+                    client_seq=raw_seq,
+                )
+                if ups_state.get("applied") is False:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "applied": False,
+                            "error": "忽略过期的乱序 UPS 策略请求",
+                            "ups": ups_state,
+                        },
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "applied": True, "ups": ups_state},
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except OSError:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
+                )
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
             )
 
 
@@ -1846,111 +2628,210 @@ def start_background_workers(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS Unified Device Manager")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18080")))
+    parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument(
         "--unix-socket",
-        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET),
+        default=os.environ.get("UNIX_SOCKET", DEFAULT_UNIX_SOCKET).strip(),
         help="Permission-isolated Unix domain socket path for Nginx reverse proxy",
     )
     parser.add_argument(
         "--socket-group",
-        default=os.environ.get("SOCKET_GROUP", DEFAULT_SOCKET_GROUP),
+        default=os.environ.get("SOCKET_GROUP", "").strip() or DEFAULT_SOCKET_GROUP,
         help="Group name or GID granted rw access to the Unix domain socket",
     )
     parser.add_argument(
         "--ui-dir",
         type=Path,
         default=Path(
-            os.environ.get("STATIC_DIR", str(Path(__file__).resolve().parent / "ui"))
+            os.environ.get("STATIC_DIR", "").strip() or str(Path(__file__).resolve().parent / "ui")
         ),
     )
     parser.add_argument(
         "--state-dir",
         type=Path,
         default=Path(
-            os.environ.get("STATE_DIR", "/data/plugin/xiaomi-device-manager/state")
+            os.environ.get("STATE_DIR", "").strip() or "/data/plugin/xiaomi-device-manager/state"
         ),
     )
     parser.add_argument(
         "--pool-mount",
         type=Path,
-        default=Path(os.environ.get("POOL_MOUNT", "/nas/pool0")),
+        default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"),
     )
-    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     parser.add_argument("--dev", action="store_true")
-    parser.add_argument('--native-access-file', type=Path, default=os.environ.get('NATIVE_ACCESS_FILE'))
+    _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
+    parser.add_argument('--native-access-file', type=Path, default=None)
+    _raw_proxy_token_file = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
+    parser.add_argument('--proxy-token-file', type=Path, default=Path(_raw_proxy_token_file) if _raw_proxy_token_file else None)
     args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(f"Invalid PORT environment value: {raw_port!r}")
+        else:
+            args.port = 18080
+    if not (0 <= int(args.port) <= 65535):
+        parser.error(f"Port out of range (0..65535): {args.port}")
+    args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
+    raw_uid = (args.user_id or "").strip() or "u10001"
+    owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+    effective_native_access = (
+        args.native_access_file
+        if args.native_access_file is not None
+        else (Path(_raw_native_access) if _raw_native_access else None)
+    )
+    optional_native_access = args.native_access_file is None and bool(_raw_native_access)
     admin_users = None
-    if args.native_access_file:
-        access = json.loads(args.native_access_file.read_text(encoding='utf-8'))
-        if access['user_id'] != args.user_id or not access['allowed_users']:
-            raise SystemExit('Native access configuration does not match the service owner')
-        admin_users = set(access['allowed_users'])
+    na_loaded = False
+    if effective_native_access is not None:
+        na_path = Path(effective_native_access)
+        if not (optional_native_access and not na_path.exists() and not na_path.is_symlink()):
+            try:
+                access = json.loads(_read_regular_file_bytes(na_path, max_bytes=65536).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise SystemExit(f"Invalid native access configuration {na_path}: {exc}") from exc
+            if not isinstance(access, dict):
+                raise SystemExit("Native access configuration must be a JSON object")
+            raw_acc_uid = access.get("user_id")
+            if not isinstance(raw_acc_uid, str):
+                raise SystemExit('Native access configuration does not match the service owner')
+            access_uid_raw = raw_acc_uid.strip()
+            access_uid = access_uid_raw if access_uid_raw.startswith("u") else f"u{access_uid_raw}"
+            allowed = access.get("allowed_users")
+            if (
+                not access_uid_raw
+                or access_uid != owner_uid
+                or not isinstance(allowed, list)
+                or not allowed
+                or not all(isinstance(u, str) for u in allowed)
+            ):
+                raise SystemExit('Native access configuration does not match the service owner')
+            admin_users = {u.strip() for u in allowed if u.strip()}
+            if not admin_users:
+                raise SystemExit('Native access configuration has no valid allowed_users')
+            na_loaded = True
+
+    proxy_token: str | None = None
+    explicit_token_path = Path(args.proxy_token_file) if args.proxy_token_file is not None else None
+    candidate_token_path = explicit_token_path
+    if candidate_token_path is None and effective_native_access is not None and na_loaded:
+        candidate_token_path = Path(effective_native_access).parent / "gateway-proxy-token"
+    if candidate_token_path is not None:
+        if explicit_token_path is not None or candidate_token_path.exists() or candidate_token_path.is_symlink():
+            try:
+                tok = _read_regular_file_bytes(candidate_token_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}") from exc
+            if len(tok) < 20 or not all(0x20 < ord(ch) < 0x7F for ch in tok):
+                raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}")
+            proxy_token = tok
 
     backend = DeviceMonitorBackend(
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
-        docker_bin=os.environ.get("DOCKER_BIN", "/data/docker/docker"),
-        smartctl_bin=os.environ.get("SMARTCTL_BIN", "/usr/sbin/smartctl"),
+        docker_bin=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker",
+        smartctl_bin=os.environ.get("SMARTCTL_BIN", "").strip() or "/usr/sbin/smartctl",
     )
     stop_event = threading.Event()
-    backend.sample_live_snapshot()
-    backend.ups.tick()
-    start_background_workers(backend, stop_event)
-
-    if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
-        unix_srv = DeviceManagerUnixHTTPServer(
-            args.unix_socket,
-            backend=backend,
-            ui_dir=args.ui_dir,
-            dev=False,
-            user_id=args.user_id,
-            socket_group=args.socket_group,
-            admin_users=admin_users,
-            require_account_header=bool(args.native_access_file),
-        )
-        health_srv = DeviceManagerHTTPServer(
-            (args.host, args.port),
-            backend=backend,
-            ui_dir=args.ui_dir,
-            dev=False,
-            user_id=args.user_id,
-            trusted_proxy=False,
-        )
-        health_thread = threading.Thread(
-            target=health_srv.serve_forever,
-            name="dm-health-tcp",
-            daemon=True,
-        )
-        health_thread.start()
+    worker_threads: list[threading.Thread] = []
+    with _sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
         try:
-            unix_srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
+            backend.sample_live_snapshot()
+            backend.ups.tick()
+            worker_threads = start_background_workers(backend, stop_event)
+
+            if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+                unix_srv: DeviceManagerUnixHTTPServer | None = None
+                health_srv: DeviceManagerHTTPServer | None = None
+                health_thread: threading.Thread | None = None
+                health_started = False
+                try:
+                    unix_srv = DeviceManagerUnixHTTPServer(
+                        args.unix_socket,
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        dev=False,
+                        user_id=owner_uid,
+                        proxy_token=None,
+                        cgi_proxy_token=proxy_token,
+                        socket_group=args.socket_group,
+                        admin_users=admin_users,
+                        require_account_header=bool(admin_users is not None),
+                    )
+                    health_srv = DeviceManagerHTTPServer(
+                        (args.host, args.port),
+                        backend=backend,
+                        ui_dir=args.ui_dir,
+                        dev=False,
+                        user_id=owner_uid,
+                        trusted_proxy=False,
+                        health_only=True,
+                    )
+                    health_thread = threading.Thread(
+                        target=health_srv.serve_forever,
+                        name="dm-health-tcp",
+                        daemon=True,
+                    )
+                    health_thread.start()
+                    health_started = True
+                    register_active_server(unix_srv)
+                    if not stop_requested.is_set() or dispatched_box[0]:
+                        try:
+                            unix_srv.serve_forever()
+                        except KeyboardInterrupt:
+                            pass
+                finally:
+                    register_active_server(None)
+                    try:
+                        if unix_srv is not None:
+                            unix_srv.server_close()
+                    finally:
+                        try:
+                            if health_started and health_srv is not None:
+                                health_srv.shutdown()
+                        finally:
+                            try:
+                                if health_started and health_thread is not None:
+                                    health_thread.join(timeout=2.0)
+                            finally:
+                                if health_srv is not None:
+                                    health_srv.server_close()
+                return 0
+
+            server: DeviceManagerHTTPServer | None = None
+            try:
+                server = DeviceManagerHTTPServer(
+                    (args.host, args.port),
+                    backend=backend,
+                    ui_dir=args.ui_dir,
+                    dev=args.dev,
+                    user_id=owner_uid,
+                    admin_users=admin_users,
+                    trusted_proxy=bool(args.dev),
+                    proxy_token=None,
+                    cgi_proxy_token=None,
+                )
+                register_active_server(server)
+                if not stop_requested.is_set() or dispatched_box[0]:
+                    try:
+                        server.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+            finally:
+                register_active_server(None)
+                if server is not None:
+                    server.server_close()
+            return 0
         finally:
             stop_event.set()
-            unix_srv.server_close()
-            health_srv.shutdown()
-            health_srv.server_close()
-        return 0
-
-    server = DeviceManagerHTTPServer(
-        (args.host, args.port),
-        backend=backend,
-        ui_dir=args.ui_dir,
-        dev=args.dev,
-        user_id=args.user_id,
-    )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_event.set()
-        server.server_close()
-    return 0
+            for wt in worker_threads:
+                wt.join(timeout=3.0)
 
 
 if __name__ == "__main__":

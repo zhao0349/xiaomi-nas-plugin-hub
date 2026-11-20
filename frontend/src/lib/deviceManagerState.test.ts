@@ -24,6 +24,8 @@ import {
 import {
   createDeviceManagerRuntimeController,
   DeviceManagerApp,
+  resolveDeviceManagerBasePath,
+  resolveMetaToken,
   type DetailsSnapshotPayload,
   type LiveSnapshotPayload,
 } from '../DeviceManagerApp.tsx';
@@ -1248,5 +1250,264 @@ describe('DeviceManagerRuntimeController & Workbench Integration (Slow Poll, GET
     assert.equal(liveReconcileCount409, 1, '409 rejection must trigger forced GET /api/live reconciliation');
     assert.equal(stateBox.live?.ups?.policyEnabled, false, 'State must remain synced with server false');
     ctrl3.stop();
+  });
+
+  it('computes fallback maxCelsius/avgCelsius from sensor readings when summary fields are null', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: {
+            ok: true,
+            updatedAt: '15:00:00',
+            sensors: {
+              temperatures: [
+                { id: 'hwmon0:temp1', label: 'Core 0', celsius: 42.0, source: 'hwmon' },
+                { id: 'thermal_zone0', label: 'acpitz', celsius: 52.0, source: 'thermal' },
+              ],
+              fans: [
+                { id: 'hwmon0:fan1', label: 'Chassis Fan', rpm: 1200, source: 'hwmon' },
+              ],
+              summary: {
+                maxCelsius: null,
+                avgCelsius: null,
+              },
+            },
+          },
+        },
+      }),
+    );
+    assert.match(html, /52\.0°C/);
+    assert.match(html, /47\.0°C/);
+    assert.match(html, /1200 RPM/);
+  });
+
+  it('isolates embedded ShadowRoot basePath/meta tokens from outer Hub Store document metas', () => {
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const hostMetas: Record<string, string> = {
+      'plugin-base-path': '/plugin/10001/pluginhub',
+      'session-token': 'hub-host-session',
+      'csrf-token': 'hub-host-csrf',
+    };
+    const shadowMetas: Record<string, string> = {
+      'plugin-base-path': '/plugin/10001/pluginhub/apps/devicemanager',
+      'session-token': 'dm-shadow-session',
+      'csrf-token': 'dm-shadow-csrf',
+    };
+    (globalThis as { document?: unknown }).document = {
+      querySelector(selector: string) {
+        const match = selector.match(/meta\[name="([^"]+)"\]/);
+        const name = match?.[1] ?? '';
+        return name in hostMetas ? { content: hostMetas[name] } : null;
+      },
+    };
+    (globalThis as { window?: unknown }).window = {
+      location: { pathname: '/plugin/10001/pluginhub/index.html' },
+    };
+    try {
+      const emptyShadowHost = {
+        querySelector() {
+          return null;
+        },
+      } as unknown as ShadowRoot;
+      assert.equal(resolveDeviceManagerBasePath('', emptyShadowHost), '');
+      assert.equal(resolveMetaToken('session-token', '', emptyShadowHost), '');
+      assert.equal(resolveMetaToken('csrf-token', '', emptyShadowHost), '');
+
+      const populatedShadowHost = {
+        querySelector(selector: string) {
+          const match = selector.match(/meta\[name="([^"]+)"\]/);
+          const name = match?.[1] ?? '';
+          return name in shadowMetas ? { content: shadowMetas[name] } : null;
+        },
+      } as unknown as ShadowRoot;
+      assert.equal(
+        resolveDeviceManagerBasePath('', populatedShadowHost),
+        '/plugin/10001/pluginhub/apps/devicemanager',
+      );
+      assert.equal(resolveMetaToken('session-token', '', populatedShadowHost), 'dm-shadow-session');
+      assert.equal(resolveMetaToken('csrf-token', '', populatedShadowHost), 'dm-shadow-csrf');
+
+      // Standalone document mode still reads document metas when not embedded in ShadowRoot
+      assert.equal(resolveDeviceManagerBasePath(''), '/plugin/10001/pluginhub');
+      assert.equal(resolveMetaToken('session-token', ''), 'hub-host-session');
+      assert.equal(resolveMetaToken('csrf-token', ''), 'hub-host-csrf');
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('clears reconciling state to idle on newer live snapshot without downgrading to unconfirmed if older reconcile fails', async () => {
+    const liveQueue: Array<{ resolve: (val: Response) => void; reject: (err: unknown) => void }> = [];
+    const transitions: string[] = [];
+    let latestLivePolicy = false;
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-reconcile-race',
+      csrfToken: 'csrf-reconcile-race',
+      policyTimeoutMs: 5000,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/ups/policy') && init?.method === 'POST') {
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ ok: false, error: 'upstream error' }),
+          } as Response;
+        }
+        if (url.endsWith('/api/live')) {
+          return new Promise<Response>((resolve, reject) => {
+            liveQueue.push({ resolve, reject });
+          });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }) as typeof fetch,
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      onLiveUpdate: (u) => {
+        const next = u(null);
+        latestLivePolicy = Boolean(next?.ups?.policyEnabled);
+      },
+      onDetailsUpdate: () => {},
+      onToast: () => {},
+      onPolicySyncStateChange: (s) => transitions.push(s),
+    });
+
+    const togglePromise = ctrl.toggleUpsPolicy(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ctrl.getState().policySyncState, 'reconciling');
+    assert.equal(liveQueue.length, 1);
+
+    // Concurrent manual refresh fires GET #2 while reconcile GET #1 is still pending
+    const manualRefreshPromise = ctrl.fetchLive({ force: true });
+    assert.equal(liveQueue.length, 2);
+
+    // Newer GET #2 succeeds first -> clears 'reconciling' to 'idle'
+    liveQueue[1].resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        ups: {
+          available: true,
+          state: 'ADAPTER',
+          health: 'HEALTH',
+          policyEnabled: true,
+          shutdownAfterSec: 300,
+        },
+      }),
+    } as Response);
+    assert.equal(await manualRefreshPromise, true);
+    assert.equal(ctrl.getState().policySyncState, 'idle');
+    assert.equal(latestLivePolicy, true);
+
+    // Older reconcile GET #1 fails -> MUST NOT revert 'idle' back to 'unconfirmed'
+    liveQueue[0].reject(new Error('older reconcile failed'));
+    await togglePromise;
+    assert.equal(ctrl.getState().policySyncState, 'idle');
+    assert.deepEqual(transitions, ['submitting', 'reconciling', 'idle']);
+    ctrl.stop();
+  });
+
+  it('guards non-finite telemetry/chart values, distinguishes loading from empty drives/docker, and surfaces channel errors', async () => {
+    const geom = deriveChartGeometry(
+      [
+        { at: 1000, cpuPercent: 15 } as unknown as HistoryPoint,
+        { at: 2000, cpuPercent: '' } as unknown as HistoryPoint,
+        { at: 3000, cpuPercent: Number.POSITIVE_INFINITY } as unknown as HistoryPoint,
+        { at: 4000, cpuPercent: Number.NaN } as unknown as HistoryPoint,
+        { at: 5000, cpuPercent: 45 } as unknown as HistoryPoint,
+      ],
+      'cpuPercent',
+      600,
+      180,
+      180000,
+    );
+    assert.equal(geom.plottedPoints.length, 2);
+    assert.ok(geom.plottedPoints.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)));
+    assert.doesNotMatch(geom.linePath, /NaN|Infinity/);
+
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: {
+            ok: true,
+            cpu: { percent: Number.NaN, cores: 4 },
+            memory: { available: true, percent: Number.POSITIVE_INFINITY, usedBytes: 1024, totalBytes: 2048 },
+            storage: { percent: Number.NaN, usedBytes: 1024, freeBytes: 3072, totalBytes: 4096 },
+            sensors: {
+              temperatures: [{ id: 't-nan', label: 'Core 0', celsius: Number.NaN, source: 'hwmon' }],
+              fans: [],
+              summary: { maxCelsius: Number.NaN, avgCelsius: Number.POSITIVE_INFINITY },
+            },
+          },
+          initialDetails: null,
+        },
+      }),
+    );
+    assert.match(loadingHtml, /正在读取物理磁盘 SMART 状态…/);
+    assert.match(loadingHtml, /正在读取 Docker 容器状态…/);
+    assert.doesNotMatch(loadingHtml, /NaN|Infinity/);
+    assert.match(loadingHtml, /不可用/);
+
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(DeviceManagerApp, {
+        context: {
+          initialLive: { ok: true },
+          initialDetails: {
+            ok: true,
+            drives: { available: true, cachedAtMs: 1000, ttlSec: 60, items: [] },
+            docker: {
+              available: true,
+              cachedAtMs: 1000,
+              statsTtlSec: 10,
+              serviceActive: true,
+              version: '27.0.0',
+              error: null,
+              containers: [],
+            },
+          },
+        },
+      }),
+    );
+    assert.match(emptyHtml, /暂无匹配的物理磁盘/);
+    assert.match(emptyHtml, /当前没有创建的 Docker 容器/);
+
+    const channelErrors: Array<string | null> = [];
+    let shouldFail = true;
+    const errCtrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager',
+      sessionToken: 'sess-err',
+      csrfToken: 'csrf-err',
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      fetchImpl: (async () => {
+        if (shouldFail) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({ ok: false, error: '后端采样暂不可用' }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true }),
+        } as Response;
+      }) as typeof fetch,
+      onLiveUpdate: () => {},
+      onDetailsUpdate: () => {},
+      onToast: () => {},
+      onChannelError: (msg) => channelErrors.push(msg),
+    });
+
+    assert.equal(await errCtrl.fetchLive({ force: true }), false);
+    assert.equal(channelErrors[channelErrors.length - 1], '后端采样暂不可用');
+    shouldFail = false;
+    assert.equal(await errCtrl.fetchLive({ force: true }), true);
+    assert.equal(channelErrors[channelErrors.length - 1], null);
+    errCtrl.stop();
   });
 });

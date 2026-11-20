@@ -4,8 +4,9 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import {
   buildPcBackupCompanionRequestHeaders,
+  buildPcBackupDraftJob,
   DEFAULT_NAS_DIRECTORIES,
-  formatWorkbenchMutationFeedback,
+  EMPTY_NAS_DIRECTORIES,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
@@ -25,8 +26,12 @@ declare global {
     xiaomiPcBackupBridge?: {
       selectFolder?: () => Promise<{
         ok?: boolean;
+        cancelled?: boolean;
         path?: string | null;
         deviceScope?: string | null;
+        errorCode?: string | null;
+        error?: string | null;
+        retryAfterSec?: number | null;
       }>;
     };
   }
@@ -49,7 +54,7 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
     id: 'pc-job-1',
     pcName: 'Xiaomi-Book-Pro-16',
     sourcePath: 'C:\\Users\\Designer\\Documents\\StudioProjects',
-    nasTargetPath: '/MiShare/WorkArchive/StudioProjects',
+    nasTargetPath: '/nas/pool0/u10001/data/WorkArchive/StudioProjects',
     scheduleLabel: '每 6 小时增量同步',
     addedFiles: 42,
     modifiedFiles: 18,
@@ -64,7 +69,7 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
     id: 'pc-job-2',
     pcName: 'Desktop-Workstation-RTX',
     sourcePath: 'D:\\LightroomCatalog\\2026_RAW',
-    nasTargetPath: '/MiShare/Photos/Lightroom_RAW',
+    nasTargetPath: '/nas/pool0/u10001/data/Photos/Lightroom_RAW',
     scheduleLabel: '每 24 小时增量同步',
     addedFiles: 128,
     modifiedFiles: 6,
@@ -90,7 +95,9 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
       metaToken: readMetaCompanionToken(),
     }) ?? '',
   );
-  const [nasTargetPath, setNasTargetPath] = useState<string>('/MiShare/Photos');
+  const [nasTargetPath, setNasTargetPath] = useState<string>(() =>
+    executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '',
+  );
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [jobs, setJobs] = useState<PcBackupJobItem[]>(() =>
@@ -99,7 +106,10 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
   useEffect(() => {
     setJobs(executionMode === 'demo' ? SEED_PC_JOBS : []);
+    setNasTargetPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
     setLocalPcPath('');
+    setSchedule('6h');
+    setFolderModalOpen(false);
     setBridgeError(null);
     setNotice(null);
   }, [executionMode]);
@@ -131,13 +141,22 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         }
         const ipcResult = await window.xiaomiPcBackupBridge.selectFolder();
         const outcome = resolvePcBackupFolderBridgeOutcome({
-          ok: ipcResult?.ok !== false,
+          ok: ipcResult?.ok !== false && ipcResult?.cancelled !== true,
           path: typeof ipcResult?.path === 'string' ? ipcResult.path : null,
           deviceScope: typeof ipcResult?.deviceScope === 'string' ? ipcResult.deviceScope : null,
           bridgeSource: 'native_host',
+          cancelled: ipcResult?.cancelled === true,
+          errorCode: typeof ipcResult?.errorCode === 'string' ? ipcResult.errorCode : null,
+          errorMessage: typeof ipcResult?.error === 'string' ? ipcResult.error : null,
+          retryAfterSec: typeof ipcResult?.retryAfterSec === 'number' ? ipcResult.retryAfterSec : null,
         });
         if (outcome.ok) {
           setLocalPcPath(outcome.selectedPath);
+          setBridgeError(null);
+          setNotice(outcome.notice);
+          return;
+        }
+        if (outcome.cancelled) {
           setBridgeError(null);
           setNotice(outcome.notice);
           return;
@@ -168,25 +187,53 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         method: 'POST',
         headers: buildPcBackupCompanionRequestHeaders(resolvedToken),
       });
+      let payloadOk: boolean | null = null;
       let path: string | null = null;
       let deviceScope: string | null = null;
+      let cancelled = false;
+      let errorCode: string | null = null;
+      let errorMessage: string | null = null;
+      let retryAfterSec: number | null = null;
       try {
-        const payload = (await res.json()) as { path?: unknown; deviceScope?: unknown };
+        const payload = (await res.json()) as {
+          ok?: unknown;
+          path?: unknown;
+          deviceScope?: unknown;
+          cancelled?: unknown;
+          errorCode?: unknown;
+          error?: unknown;
+          retryAfterSec?: unknown;
+        };
+        payloadOk = typeof payload?.ok === 'boolean' ? payload.ok : null;
         path = typeof payload?.path === 'string' ? payload.path : null;
         deviceScope = typeof payload?.deviceScope === 'string' ? payload.deviceScope : null;
+        cancelled = payload?.cancelled === true;
+        errorCode = typeof payload?.errorCode === 'string' ? payload.errorCode : null;
+        errorMessage = typeof payload?.error === 'string' ? payload.error : null;
+        retryAfterSec = typeof payload?.retryAfterSec === 'number' ? payload.retryAfterSec : null;
       } catch {
+        payloadOk = false;
         path = null;
       }
       const outcome = resolvePcBackupFolderBridgeOutcome({
-        ok: res.ok,
+        ok: res.ok && payloadOk === true,
         path,
         deviceScope,
         bridgeSource: 'local_companion',
         status: res.status,
         companionToken: resolvedToken,
+        cancelled,
+        errorCode,
+        errorMessage,
+        retryAfterSec,
       });
       if (outcome.ok) {
         setLocalPcPath(outcome.selectedPath);
+        setBridgeError(null);
+        setNotice(outcome.notice);
+        return;
+      }
+      if (outcome.cancelled) {
         setBridgeError(null);
         setNotice(outcome.notice);
         return;
@@ -213,38 +260,20 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   };
 
   const handleCreateJob = () => {
-    const trimmedSource = localPcPath.trim();
-    const trimmedTarget = nasTargetPath.trim();
-    if (!trimmedSource || !trimmedTarget) {
-      return;
-    }
-    const feedback = formatWorkbenchMutationFeedback(
+    const draft = buildPcBackupDraftJob({
+      sourcePath: localPcPath,
+      nasTargetPath,
+      schedule,
       executionMode,
-      '启动 PC 增量备份任务',
-      `已创建 PC 备份任务：${trimmedSource} → NAS (${trimmedTarget})`,
-    );
-    if (!feedback.allowedInFrontend) {
-      setNotice(feedback.message);
+    });
+    if (!draft.ok || !draft.job) {
+      if (draft.notice) {
+        setNotice(draft.notice);
+      }
       return;
     }
-    const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === schedule);
-    const newJob: PcBackupJobItem = {
-      id: `pc-job-${Date.now()}`,
-      pcName: 'Current-PC-Client',
-      sourcePath: trimmedSource,
-      nasTargetPath: trimmedTarget,
-      scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
-      addedFiles: 19,
-      modifiedFiles: 4,
-      unchangedFiles: 640,
-      transferredBytesText: '480 MB / 505 MB',
-      percent: 95,
-      serverConfirmedCompleted: false,
-      status: 'transferring',
-      lastSyncAt: '正在传输增量分块 (95%)…',
-    };
-    setJobs((prev) => [newJob, ...prev]);
-    setNotice(feedback.message);
+    setJobs((prev) => [draft.job!, ...prev]);
+    setNotice(draft.notice);
   };
 
   return (
@@ -533,7 +562,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           modalId="pcbackup-nas-folder-modal"
           title="选择小米 NAS 备份目标目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={DEFAULT_NAS_DIRECTORIES}
+          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES}
           initialPath={nasTargetPath}
           triggerElementId="pcbackup-choose-nas-btn"
           executionMode={executionMode}

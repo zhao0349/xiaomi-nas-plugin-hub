@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from .installer import HubError, HubInstaller
+from .registry import RegistryError
+from .security import SecurityBoundaryError
+from .signing import SignatureError
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Xiaomi NAS Plugin Hub lifecycle manager")
     parser.add_argument("--catalog-dir", type=Path, default=Path("/data/plugin/plugin-hub/catalog"))
     parser.add_argument(
@@ -55,12 +60,12 @@ def main(argv: list[str] | None = None) -> int:
             result = {"ok": True, "catalog": installer.catalog_status()}
         else:
             result = {"ok": True, "inventory": installer.inventory()}
-    except HubError as exc:
+    except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
 
     print(json.dumps(result, ensure_ascii=False))
-    return 0
+    return 0 if result.get("ok", True) else 1
 
 
 if __name__ == "__main__":

@@ -12,16 +12,25 @@ local function read_json(path)
     return value
 end
 
+local function norm_uid(val)
+    if type(val) ~= 'string' or val == '' then return '' end
+    if val:match('^u?[0-9]+$') then
+        return 'u' .. val:gsub('^u', '')
+    end
+    return val
+end
+
 -- Load while CGI still runs as root, before LuCI may switch to the caller UID.
 local access = read_json('/data/plugin/plugin-hub/native-access.json')
 local descriptor = read_json('/data/plugin/plugin-hub/native-entry.json')
 common.waitExec = function(executable, ...)
     local args = {...}
     local user = nixio.getenv('USER')
-    local owner = access and user == access.user_id and args[2] == user
+    local norm_user = norm_uid(user)
+    local owner = access and norm_user ~= '' and norm_user == norm_uid(access.user_id) and norm_uid(args[2]) == norm_user
     local allowed = false
     for _, account in ipairs(access and access.allowed_users or {}) do
-        if account == user then allowed = true end
+        if norm_uid(account) == norm_user then allowed = true end
     end
     local command = executable == 'plugincenter' and args[1] == '-u'
     local is_list = command and #args == 3 and args[3] == 'list'

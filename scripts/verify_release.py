@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -39,18 +40,88 @@ FORBIDDEN_NAMES = {
     ".env",
     "admin-token",
     "session.key",
+    "session-signing.key",
     "signing.pem",
     "signing-key.pem",
     "nas-root-key",
     "operator-token",
     "ws-ticket",
+    "gateway-proxy-token",
+    "native-access.json",
+    "lan-auth.json",
+    "revoked-sessions.json",
+    "risk-freeze.json",
+    "trusted-login-sources.json",
+    "webdav-secrets.json",
+    "cloudsync-state.json",
 }
-EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", "artifacts", "node_modules"}
+EXCLUDED_DIRS = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "artifacts",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".ruff_cache",
+}
 UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_browser/htdocs"
 
 
 class VerificationError(RuntimeError):
     """Raised when release verification detects a checksum, signature, or privacy violation."""
+
+
+def _smoke_verify_vendored_runtime(
+    stage: Path,
+    bundle_name: str,
+    repo_root: Path | None,
+) -> None:
+    runtime_dir = stage / "runtime"
+    vendor_dir = runtime_dir / "_vendor"
+    server_py = runtime_dir / "server.py"
+    if not (vendor_dir.is_dir() and server_py.is_file()):
+        return
+    repo_norm = str(repo_root.resolve()) if repo_root is not None else ""
+    smoke_script = (
+        "import importlib.util, os, sys; "
+        "rt = os.path.realpath(sys.argv[1]); "
+        "vd = os.path.realpath(os.path.join(rt, '_vendor')); "
+        "rr = os.path.realpath(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else ''; "
+        "cwd = os.path.realpath(os.getcwd()); "
+        "sys.path[:] = [rt, vd] + ["
+        "p for p in sys.path "
+        "if p and os.path.realpath(p) != cwd and (not rr or not os.path.realpath(p).startswith(rr))"
+        "]; "
+        "spec = importlib.util.spec_from_file_location('vendored_server_smoke', os.path.join(rt, 'server.py')); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "assert spec and spec.loader; "
+        "spec.loader.exec_module(mod); "
+        "bad_path = [p for p in sys.path if 'plugin-hub' in str(p).replace('\\\\', '/')]; "
+        "assert not bad_path, f'plugin-hub leaked into sys.path: {bad_path}'; "
+        "bad_mod = ["
+        "name for name, m in sys.modules.items() "
+        "if rr and getattr(m, '__file__', None) and os.path.realpath(str(m.__file__)).startswith(rr)"
+        "]; "
+        "assert not bad_mod, f'modules imported from repo instead of _vendor: {bad_mod}'"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["PYTHONNOUSERSITE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", smoke_script, str(runtime_dir), repo_norm],
+        cwd=str(stage),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        raise VerificationError(f"Vendored runtime smoke import failed in {bundle_name}: {detail}")
 
 
 def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[tuple[str, str]]:
@@ -66,18 +137,32 @@ def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[
     return issues
 
 
-def verify_release_catalog(
-    catalog_dir: Path,
-    repo_root: Path | None = REPO_ROOT,
-) -> dict[str, Any]:
+def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
+    """Read-only integrity check for a signed catalog directory.
+
+    Verifies:
+    - no symlinks in catalog_dir (including catalog_dir itself)
+    - repository-public.pem matches repository-public.sha256
+    - SHA256SUMS.txt covers the exact set of catalog files and every digest matches
+    - catalog.json detached signature and schema verify cleanly
+    - declared artifacts match actual files (no missing or undeclared files)
+    - every bundle matches catalog sha256 and verifies its detached ECDSA signature
+    """
+    if catalog_dir.is_symlink() or not catalog_dir.is_dir():
+        raise VerificationError(f"Catalog path is not a regular directory: {catalog_dir}")
     catalog_dir = catalog_dir.resolve()
     sums_file = catalog_dir / "SHA256SUMS.txt"
     pub_key = catalog_dir / "repository-public.pem"
     pub_fp_file = catalog_dir / "repository-public.sha256"
 
-    if not sums_file.is_file():
+    if sums_file.is_symlink() or not sums_file.is_file():
         raise VerificationError(f"Missing SHA256SUMS.txt in {catalog_dir}")
-    if not pub_key.is_file() or not pub_fp_file.is_file():
+    if (
+        pub_key.is_symlink()
+        or not pub_key.is_file()
+        or pub_fp_file.is_symlink()
+        or not pub_fp_file.is_file()
+    ):
         raise VerificationError("Missing repository-public.pem or repository-public.sha256")
 
     openssl = find_openssl()
@@ -92,6 +177,102 @@ def verify_release_catalog(
         raise VerificationError(
             f"Public key fingerprint mismatch: expected {expected_fp}, got {recorded_fp}"
         )
+
+    recorded_sums: dict[str, str] = {}
+    for line in sums_file.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            raise VerificationError(f"Malformed line in SHA256SUMS.txt: {line!r}")
+        digest, rel_name = parts
+        validate_rel_posix_path(rel_name)
+        if rel_name in recorded_sums:
+            raise VerificationError(f"Duplicate entry in SHA256SUMS.txt: {rel_name!r}")
+        recorded_sums[rel_name] = digest
+
+    for p in catalog_dir.rglob("*"):
+        if p.is_symlink():
+            raise VerificationError(
+                f"Symlink is not allowed in catalog directory: {p.relative_to(catalog_dir).as_posix()}"
+            )
+    actual_files = {
+        rel
+        for p in catalog_dir.rglob("*")
+        if p.is_file()
+        for rel in (p.relative_to(catalog_dir).as_posix(),)
+        if rel not in ("SHA256SUMS.txt", "verification.json")
+    }
+    if set(recorded_sums.keys()) != actual_files:
+        missing = sorted(actual_files - set(recorded_sums.keys()))
+        extra = sorted(set(recorded_sums.keys()) - actual_files)
+        raise VerificationError(
+            f"SHA256SUMS.txt file list mismatch: missing={missing}, extra={extra}"
+        )
+
+    for rel_name, expected_digest in sorted(recorded_sums.items()):
+        target = catalog_dir / rel_name
+        actual_digest = sha256_digest(target)
+        if actual_digest != expected_digest:
+            raise VerificationError(
+                f"Checksum mismatch for {rel_name}: expected {expected_digest}, got {actual_digest}"
+            )
+
+    catalog = load_verified_catalog(catalog_dir, pub_key)
+    packages = catalog.get("packages")
+    if not isinstance(packages, list) or not packages:
+        raise VerificationError("Verified catalog contains no packages")
+    declared_artifacts = {
+        "catalog.json",
+        "catalog.json.sig",
+        "repository-public.pem",
+        "repository-public.sha256",
+    }
+    for pkg in packages:
+        declared_artifacts.add(pkg["bundle"])
+        declared_artifacts.add(pkg["signature"])
+        if pkg.get("icon"):
+            declared_artifacts.add(pkg["icon"])
+    undeclared_files = sorted(actual_files - declared_artifacts)
+    if undeclared_files:
+        raise VerificationError(f"Undeclared artifacts in catalog directory: {undeclared_files}")
+    missing_declared = sorted(declared_artifacts - actual_files)
+    if missing_declared:
+        raise VerificationError(f"Missing declared artifacts in catalog directory: {missing_declared}")
+    for pkg in packages:
+        pkg_id = pkg["id"]
+        if pkg.get("category") not in CATEGORY_LABELS:
+            raise VerificationError(f"Package {pkg_id} missing valid category")
+        nav = pkg.get("navigation")
+        if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
+            raise VerificationError(f"Package {pkg_id} missing valid navigation metadata")
+
+        bundle_file = catalog_dir / pkg["bundle"]
+        sig_file = catalog_dir / pkg["signature"]
+        if sha256_digest(bundle_file) != pkg["sha256"]:
+            raise VerificationError(f"Catalog sha256 mismatch for bundle {pkg['bundle']}")
+        verify_detached(bundle_file, sig_file, pub_key)
+
+    return {
+        "catalog_dir": catalog_dir,
+        "pub_key": pub_key,
+        "expected_fp": expected_fp,
+        "recorded_sums": recorded_sums,
+        "actual_files": actual_files,
+        "catalog": catalog,
+        "packages": packages,
+    }
+
+
+def verify_release_catalog(
+    catalog_dir: Path,
+    repo_root: Path | None = REPO_ROOT,
+) -> dict[str, Any]:
+    integrity = verify_catalog_integrity(catalog_dir)
+    catalog_dir = integrity["catalog_dir"]
+    expected_fp = integrity["expected_fp"]
+    recorded_sums = integrity["recorded_sums"]
+    packages = integrity["packages"]
 
     issues: list[tuple[str, str]] = []
     source_files_scanned = 0
@@ -113,55 +294,14 @@ def verify_release_catalog(
             issues.extend(_scan_bytes(rel.as_posix(), item.read_bytes()))
             source_files_scanned += 1
 
-    # Verify SHA256SUMS.txt completeness and accuracy
-    recorded_sums: dict[str, str] = {}
-    for line in sums_file.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("  ", 1)
-        if len(parts) != 2:
-            raise VerificationError(f"Malformed line in SHA256SUMS.txt: {line!r}")
-        digest, rel_name = parts
-        validate_rel_posix_path(rel_name)
-        recorded_sums[rel_name] = digest
-
-    actual_files = {
-        p.relative_to(catalog_dir).as_posix()
-        for p in catalog_dir.rglob("*")
-        if p.is_file() and p.name not in ("SHA256SUMS.txt", "verification.json")
-    }
-    if set(recorded_sums.keys()) != actual_files:
-        missing = sorted(actual_files - set(recorded_sums.keys()))
-        extra = sorted(set(recorded_sums.keys()) - actual_files)
-        raise VerificationError(
-            f"SHA256SUMS.txt file list mismatch: missing={missing}, extra={extra}"
-        )
-
-    for rel_name, expected_digest in sorted(recorded_sums.items()):
-        target = catalog_dir / rel_name
-        actual_digest = sha256_digest(target)
-        if actual_digest != expected_digest:
-            raise VerificationError(
-                f"Checksum mismatch for {rel_name}: expected {expected_digest}, got {actual_digest}"
-            )
+    for rel_name in sorted(recorded_sums.keys()):
         if not rel_name.endswith(".zip"):
+            target = catalog_dir / rel_name
             issues.extend(_scan_bytes(f"catalog/{rel_name}", target.read_bytes()))
 
-    catalog = load_verified_catalog(catalog_dir, pub_key)
-    packages = catalog["packages"]
     for pkg in packages:
         pkg_id = pkg["id"]
-        if pkg.get("category") not in CATEGORY_LABELS:
-            raise VerificationError(f"Package {pkg_id} missing valid category")
-        nav = pkg.get("navigation")
-        if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
-            raise VerificationError(f"Package {pkg_id} missing valid navigation metadata")
-
         bundle_file = catalog_dir / pkg["bundle"]
-        sig_file = catalog_dir / pkg["signature"]
-        if sha256_digest(bundle_file) != pkg["sha256"]:
-            raise VerificationError(f"Catalog sha256 mismatch for bundle {pkg['bundle']}")
-        verify_detached(bundle_file, sig_file, pub_key)
 
         with zipfile.ZipFile(bundle_file) as zf:
             if zf.testzip() is not None:
@@ -173,10 +313,20 @@ def verify_release_catalog(
                 if set(rel_p.parts) & FORBIDDEN_NAMES:
                     issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
                 is_rclone = entry.filename.endswith("/bin/rclone")
+                entry_bytes = zf.read(entry)
+                if not is_rclone and (
+                    b"plugin-hub/" in entry_bytes or b"/data/plugin/plugin-hub" in entry_bytes
+                ):
+                    issues.append(
+                        (
+                            f"{pkg['bundle']}!{entry.filename}",
+                            "forbidden hub coupling path (plugin-hub/)",
+                        )
+                    )
                 issues.extend(
                     _scan_bytes(
                         f"{pkg['bundle']}!{entry.filename}",
-                        zf.read(entry),
+                        entry_bytes,
                         is_rclone_binary=is_rclone,
                     )
                 )
@@ -189,6 +339,7 @@ def verify_release_catalog(
             )
             if (manifest["id"], manifest["version"]) != (pkg["id"], pkg["version"]):
                 raise VerificationError(f"Manifest identity mismatch in {pkg['bundle']}")
+            _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)
 
     if issues:
         formatted = ", ".join(f"{name} ({kind})" for name, kind in issues[:10])

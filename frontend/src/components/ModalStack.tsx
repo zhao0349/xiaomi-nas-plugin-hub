@@ -28,13 +28,42 @@ export function ModalStackHost<TPayload = unknown>({
   renderFooter,
   busy = false,
 }: ModalStackHostProps<TPayload>): React.ReactElement | null {
+  const stackRootRef = useRef<HTMLDivElement | null>(null);
+  const rootNodeRef = useRef<
+    (Document & { getElementById?: (id: string) => HTMLElement | null })
+    | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+    | null
+  >(null);
   const topDialogRef = useRef<HTMLDivElement | null>(null);
   const prevStackLengthRef = useRef<number>(stack.length);
+  const busyRef = useRef<boolean>(busy);
+  busyRef.current = busy;
+  const onPopTopRef = useRef(onPopTop);
+  onPopTopRef.current = onPopTop;
+  const topModalId = stack.length > 0 ? stack[stack.length - 1].id : null;
+  const hasOpenModal = stack.length > 0;
+
+  // Capture owning Document or ShadowRoot while mounted so focus restoration still finds trigger inside ShadowRoot after stack empties
+  useEffect(() => {
+    if (stack.length > 0) {
+      const node = (stackRootRef.current?.getRootNode?.() ??
+        topDialogRef.current?.getRootNode?.()) as
+        | (Document & { getElementById?: (id: string) => HTMLElement | null })
+        | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+        | undefined;
+      if (node) {
+        rootNodeRef.current = node;
+      }
+    }
+  }, [stack.length]);
 
   // Restore focus to the trigger control when a modal layer is popped
   useEffect(() => {
     if (stack.length < prevStackLengthRef.current && lastRestoredTriggerId) {
-      const triggerEl = document.getElementById(lastRestoredTriggerId);
+      const rootNode = rootNodeRef.current;
+      const triggerEl =
+        rootNode?.getElementById?.(lastRestoredTriggerId) ??
+        (typeof document !== 'undefined' ? document.getElementById(lastRestoredTriggerId) : null);
       if (triggerEl && typeof triggerEl.focus === 'function') {
         triggerEl.focus();
       }
@@ -44,7 +73,7 @@ export function ModalStackHost<TPayload = unknown>({
 
   // Lock background body scroll while any modal is open
   useEffect(() => {
-    if (stack.length === 0) {
+    if (stack.length === 0 || typeof document === 'undefined' || !document.body) {
       return;
     }
     const prevOverflow = document.body.style.overflow;
@@ -54,31 +83,48 @@ export function ModalStackHost<TPayload = unknown>({
     };
   }, [stack.length]);
 
-  // Focus first focusable element inside the newly opened top modal and trap Escape/Tab
+  // Focus first focusable element inside the newly opened top modal (decoupled from busy toggles)
   useEffect(() => {
-    if (stack.length === 0) {
+    if (!topModalId) {
       return;
     }
     const dialogNode = topDialogRef.current;
-    if (dialogNode) {
-      const focusables = Array.from(
-        dialogNode.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      );
-      if (focusables.length > 0) {
-        // Focus the primary cancel or close button initially for safe keyboard operation
-        const preferred =
-          dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
-          focusables[0];
-        preferred.focus();
-      }
+    if (!dialogNode) {
+      return;
+    }
+    const currentRoot = dialogNode.getRootNode?.() as
+      | (Document | ShadowRoot)
+      | undefined;
+    const activeEl =
+      ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+        (typeof document !== 'undefined' ? document.activeElement : null)) as Node | null;
+    if (activeEl && dialogNode.contains(activeEl)) {
+      return;
+    }
+    const focusables = Array.from(
+      dialogNode.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+    );
+    if (focusables.length > 0) {
+      // Focus the primary cancel or close button initially for safe keyboard operation
+      const preferred =
+        dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
+        focusables[0];
+      preferred.focus();
+    }
+  }, [topModalId]);
+
+  // Trap Escape and Tab while at least one modal is open
+  useEffect(() => {
+    if (!hasOpenModal) {
+      return;
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        if (!busy) {
-          onPopTop();
+        if (!busyRef.current) {
+          onPopTopRef.current();
         }
         return;
       }
@@ -91,7 +137,12 @@ export function ModalStackHost<TPayload = unknown>({
           event.preventDefault();
           return;
         }
-        const activeEl = document.activeElement as HTMLElement | null;
+        const currentRoot = topDialogRef.current.getRootNode?.() as
+          | (Document | ShadowRoot)
+          | undefined;
+        const activeEl =
+          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+            (typeof document !== 'undefined' ? document.activeElement : null)) as HTMLElement | null;
         const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
         const nextIndex = cycleFocusIndex(
           currentIndex,
@@ -107,14 +158,14 @@ export function ModalStackHost<TPayload = unknown>({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [stack, busy, onPopTop]);
+  }, [hasOpenModal]);
 
   if (stack.length === 0) {
     return null;
   }
 
   return (
-    <div className="hg-modal-stack-root">
+    <div ref={stackRootRef} className="hg-modal-stack-root">
       {stack.map((entry, index) => {
         const isTop = index === stack.length - 1;
         const titleId = `hg-modal-title-${entry.id}`;

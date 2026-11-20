@@ -50,6 +50,8 @@ class FrontendBuildGateTest(unittest.TestCase):
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
 
         tracked_bundles = [
@@ -72,6 +74,8 @@ class FrontendBuildGateTest(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         subprocess.run(
             [npm_bin, "run", "test:unit"],
@@ -80,6 +84,8 @@ class FrontendBuildGateTest(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         subprocess.run(
             [npm_bin, "run", "build"],
@@ -88,6 +94,8 @@ class FrontendBuildGateTest(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         for path, digest_before in hashes_before.items():

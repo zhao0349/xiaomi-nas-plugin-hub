@@ -173,6 +173,7 @@ export interface DeviceManagerRuntimeEnv {
   onPageHiddenChange?: (hidden: boolean) => void;
   onMutatingChange?: (mutating: boolean) => void;
   onPolicySyncStateChange?: (state: UpsPolicySyncState) => void;
+  onChannelError?: (message: string | null) => void;
 }
 
 export interface DeviceManagerRuntimeController {
@@ -190,8 +191,11 @@ export interface DeviceManagerRuntimeController {
   };
 }
 
-export function resolveDeviceManagerBasePath(explicitBase?: string): string {
-  const cleanedExplicit = (explicitBase ?? '').trim();
+export function resolveDeviceManagerBasePath(
+  explicitBase?: string,
+  shadowHost?: ShadowRoot | HTMLElement | null,
+): string {
+  const cleanedExplicit = (explicitBase ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
   if (
     cleanedExplicit &&
     cleanedExplicit !== '__COMMUNITY_BASE_PATH__' &&
@@ -199,16 +203,23 @@ export function resolveDeviceManagerBasePath(explicitBase?: string): string {
   ) {
     return cleanedExplicit.replace(/\/+$/, '');
   }
-  if (typeof document !== 'undefined') {
+  const metaRoot: ParentNode | null = shadowHost
+    ? typeof shadowHost.querySelector === 'function'
+      ? shadowHost
+      : null
+    : typeof document !== 'undefined'
+      ? document
+      : null;
+  if (metaRoot) {
     const metaVal =
-      document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ??
-      '';
+      (metaRoot.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content?.trim() ?? '')
+        .replace(/^\/[A-Za-z]:(?=\/|$)/, '');
     if (metaVal && metaVal !== '__COMMUNITY_BASE_PATH__' && !metaVal.startsWith('__')) {
       return metaVal.replace(/\/+$/, '');
     }
   }
-  if (typeof window !== 'undefined') {
-    const pathname = (window.location.pathname || '').replace(/^\/[A-Za-z]:(?=\/)/, '');
+  if (!shadowHost && typeof window !== 'undefined') {
+    const pathname = (window.location.pathname || '').replace(/^\/[A-Za-z]:(?=\/|$)/, '');
     const appSubRoute = pathname.match(/^(\/plugin\/[^/]+\/pluginhub\/apps\/[^/]+)/);
     if (appSubRoute) {
       return appSubRoute[1];
@@ -221,7 +232,11 @@ export function resolveDeviceManagerBasePath(explicitBase?: string): string {
   return '';
 }
 
-export function resolveMetaToken(name: string, fallback?: string): string {
+export function resolveMetaToken(
+  name: string,
+  fallback?: string,
+  shadowHost?: ShadowRoot | HTMLElement | null,
+): string {
   const trimmedFallback = (fallback ?? '').trim();
   if (
     trimmedFallback &&
@@ -230,8 +245,15 @@ export function resolveMetaToken(name: string, fallback?: string): string {
   ) {
     return trimmedFallback;
   }
-  if (typeof document !== 'undefined') {
-    const val = document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content?.trim() ?? '';
+  const metaRoot: ParentNode | null = shadowHost
+    ? typeof shadowHost.querySelector === 'function'
+      ? shadowHost
+      : null
+    : typeof document !== 'undefined'
+      ? document
+      : null;
+  if (metaRoot) {
+    const val = metaRoot.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content?.trim() ?? '';
     if (val && val !== '__CSRF_TOKEN__' && val !== '__SESSION_TOKEN__') {
       return val;
     }
@@ -324,6 +346,9 @@ export function createDeviceManagerRuntimeController(
   let activePolicyControl: InFlightRequestControl | null = null;
 
   const setPolicySync = (next: UpsPolicySyncState) => {
+    if (policySyncState === next) {
+      return;
+    }
     policySyncState = next;
     if (active) {
       env.onPolicySyncStateChange?.(next);
@@ -448,7 +473,11 @@ export function createDeviceManagerRuntimeController(
         return false;
       }
       onSuccess(result.body);
-      if (channel === 'live' && policySyncState === 'unconfirmed') {
+      env.onChannelError?.(null);
+      if (
+        channel === 'live' &&
+        (policySyncState === 'unconfirmed' || policySyncState === 'reconciling')
+      ) {
         setPolicySync('idle');
       }
       return true;
@@ -459,6 +488,7 @@ export function createDeviceManagerRuntimeController(
         shouldReportChannelError(seqTracker, channel, reqSeq)
       ) {
         const msg = err instanceof Error ? err.message : defaultErrorPrefix;
+        env.onChannelError?.(msg);
         env.onToast(msg);
       }
       return false;
@@ -608,7 +638,7 @@ export function createDeviceManagerRuntimeController(
         env.onToast(err instanceof Error ? err.message : '更新 UPS 策略失败');
         // Keep mutating=true while awaiting reconciliation GET so no conflicting POST can race
         const reconciled = await fetchLive({ force: true });
-        if (active && !policyControl.expectedAbort) {
+        if (active && !policyControl.expectedAbort && policySyncState === 'reconciling') {
           setPolicySync(reconciled ? 'idle' : 'unconfirmed');
         }
       }
@@ -706,16 +736,16 @@ export const DeviceManagerWorkbench: React.FC<{
 }> = ({ context }) => {
   const { resolvedTheme } = useTheme();
   const basePath = useMemo(
-    () => resolveDeviceManagerBasePath(context?.basePath),
-    [context?.basePath],
+    () => resolveDeviceManagerBasePath(context?.basePath, context?.shadowHost),
+    [context?.basePath, context?.shadowHost],
   );
   const sessionToken = useMemo(
-    () => resolveMetaToken('session-token', context?.session),
-    [context?.session],
+    () => resolveMetaToken('session-token', context?.session, context?.shadowHost),
+    [context?.session, context?.shadowHost],
   );
   const csrfToken = useMemo(
-    () => resolveMetaToken('csrf-token', context?.csrf),
-    [context?.csrf],
+    () => resolveMetaToken('csrf-token', context?.csrf, context?.shadowHost),
+    [context?.csrf, context?.shadowHost],
   );
 
   const [live, setLive] = useState<LiveSnapshotPayload | null>(
@@ -731,6 +761,7 @@ export const DeviceManagerWorkbench: React.FC<{
     () => context?.initialPolicySyncState ?? 'idle',
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [channelError, setChannelError] = useState<string | null>(null);
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
@@ -788,6 +819,7 @@ export const DeviceManagerWorkbench: React.FC<{
       onPageHiddenChange: setPageHidden,
       onMutatingChange: setUpsMutating,
       onPolicySyncStateChange: setUpsPolicySyncState,
+      onChannelError: setChannelError,
     });
     controllerRef.current = ctrl;
     ctrl.start();
@@ -847,9 +879,18 @@ export const DeviceManagerWorkbench: React.FC<{
     [details?.docker?.cachedAtMs, details?.docker?.statsTtlSec],
   );
 
-  const cpuPercent = live?.cpu?.percent ?? null;
-  const memPercent = live?.memory?.percent ?? null;
-  const storagePercent = live?.storage?.percent ?? null;
+  const cpuPercent =
+    typeof live?.cpu?.percent === 'number' && Number.isFinite(live.cpu.percent)
+      ? live.cpu.percent
+      : null;
+  const memPercent =
+    typeof live?.memory?.percent === 'number' && Number.isFinite(live.memory.percent)
+      ? live.memory.percent
+      : null;
+  const storagePercent =
+    typeof live?.storage?.percent === 'number' && Number.isFinite(live.storage.percent)
+      ? live.storage.percent
+      : null;
 
   const cpuSubText = useMemo(() => {
     if (!live?.cpu) {
@@ -911,14 +952,23 @@ export const DeviceManagerWorkbench: React.FC<{
   }, [live?.diskIo?.devices]);
 
   const thermalSummary = live?.sensors?.summary;
-  const maxTempText =
-    thermalSummary?.maxCelsius !== null && thermalSummary?.maxCelsius !== undefined
-      ? `${thermalSummary.maxCelsius.toFixed(1)}°C`
-      : '--°C';
-  const avgTempText =
-    thermalSummary?.avgCelsius !== null && thermalSummary?.avgCelsius !== undefined
-      ? `${thermalSummary.avgCelsius.toFixed(1)}°C`
-      : '--°C';
+  const tempItems = (live?.sensors?.temperatures ?? []).filter(
+    (item) => typeof item.celsius === 'number' && Number.isFinite(item.celsius),
+  );
+  const maxTempValue =
+    typeof thermalSummary?.maxCelsius === 'number' && Number.isFinite(thermalSummary.maxCelsius)
+      ? thermalSummary.maxCelsius
+      : tempItems.length > 0
+        ? Math.max(...tempItems.map((item) => item.celsius))
+        : null;
+  const maxTempText = maxTempValue !== null ? `${maxTempValue.toFixed(1)}°C` : '--°C';
+  const avgTempValue =
+    typeof thermalSummary?.avgCelsius === 'number' && Number.isFinite(thermalSummary.avgCelsius)
+      ? thermalSummary.avgCelsius
+      : tempItems.length > 0
+        ? tempItems.reduce((sum, item) => sum + item.celsius, 0) / tempItems.length
+        : null;
+  const avgTempText = avgTempValue !== null ? `${avgTempValue.toFixed(1)}°C` : '--°C';
 
   const renderUpsSection = (placement: 'top-promoted' | 'normal') => (
     <section
@@ -1096,6 +1146,11 @@ export const DeviceManagerWorkbench: React.FC<{
       </header>
 
       <main className="hg-main hg-dm-main">
+        {channelError && (
+          <div id="channelErrorBanner" className="hg-modal-danger-box" role="alert">
+            <span>{channelError}</span>
+          </div>
+        )}
         {/* Dynamic Top-Promotion: Render UPS Panel ABOVE overview grid when on battery or UNHEALTH */}
         {upsModel.promotedToTop && renderUpsSection('top-promoted')}
 
@@ -1269,9 +1324,11 @@ export const DeviceManagerWorkbench: React.FC<{
           <div id="drivesList" className="hg-dm-drives-grid">
             {driveModels.length === 0 ? (
               <div className="hg-dm-empty-box">
-                {details?.drives?.available === false
-                  ? '未检测到物理磁盘或当前环境不支持 lsblk / smartctl'
-                  : '正在读取物理磁盘 SMART 状态…'}
+                {details === null || details.drives === undefined
+                  ? '正在读取物理磁盘 SMART 状态…'
+                  : details.drives.available === false
+                    ? '未检测到物理磁盘或当前环境不支持 lsblk / smartctl'
+                    : '暂无匹配的物理磁盘'}
               </div>
             ) : (
               driveModels.map((drv) => (
@@ -1366,19 +1423,24 @@ export const DeviceManagerWorkbench: React.FC<{
                 {(live?.sensors?.temperatures ?? []).length === 0 ? (
                   <div className="hg-dm-empty-box">未检测到温度传感器通道</div>
                 ) : (
-                  (live?.sensors?.temperatures ?? []).map((t) => {
-                    const warn = t.celsius >= 70 && t.celsius < 85;
-                    const danger = t.celsius >= 85;
+                  (live?.sensors?.temperatures ?? []).map((t, idx) => {
+                    const hasCelsius =
+                      typeof t.celsius === 'number' && Number.isFinite(t.celsius);
+                    const warn = hasCelsius && t.celsius >= 70 && t.celsius < 85;
+                    const danger = hasCelsius && t.celsius >= 85;
                     const toneClass = danger
                       ? 'hg-tone-danger'
                       : warn
                         ? 'hg-tone-warn'
                         : 'hg-tone-ok';
                     return (
-                      <div key={t.id} className="hg-dm-sensor-chip">
-                        <span className="hg-dm-sensor-label">{t.label || t.id}</span>
+                      <div
+                        key={t.id || `${t.source || 'temp'}:${t.label || 'sensor'}:${idx}`}
+                        className="hg-dm-sensor-chip"
+                      >
+                        <span className="hg-dm-sensor-label">{t.label || t.id || `温度探头 ${idx + 1}`}</span>
                         <strong className={`hg-dm-sensor-val tabular-nums ${toneClass}`}>
-                          {t.celsius.toFixed(1)}°C
+                          {hasCelsius ? `${t.celsius.toFixed(1)}°C` : '—'}
                         </strong>
                       </div>
                     );
@@ -1396,9 +1458,12 @@ export const DeviceManagerWorkbench: React.FC<{
                 {(live?.sensors?.fans ?? []).length === 0 ? (
                   <div className="hg-dm-empty-box">未检测到转速传感器或风扇处于被动散热模式</div>
                 ) : (
-                  (live?.sensors?.fans ?? []).map((f) => (
-                    <div key={f.id} className="hg-dm-sensor-chip">
-                      <span className="hg-dm-sensor-label">{f.label || f.id}</span>
+                  (live?.sensors?.fans ?? []).map((f, idx) => (
+                    <div
+                      key={f.id || `${f.source || 'fan'}:${f.label || 'fan'}:${idx}`}
+                      className="hg-dm-sensor-chip"
+                    >
+                      <span className="hg-dm-sensor-label">{f.label || f.id || `风扇 ${idx + 1}`}</span>
                       <strong className="hg-dm-sensor-val tabular-nums">{f.rpm} RPM</strong>
                     </div>
                   ))
@@ -1450,9 +1515,11 @@ export const DeviceManagerWorkbench: React.FC<{
           <div id="dockerList" className="hg-dm-docker-list">
             {containerModels.length === 0 ? (
               <div className="hg-dm-empty-box">
-                {details?.docker?.available === false
-                  ? '当前未读取到容器列表'
-                  : '当前没有创建的 Docker 容器'}
+                {details === null || details.docker === undefined
+                  ? '正在读取 Docker 容器状态…'
+                  : details.docker.available === false
+                    ? '当前未读取到容器列表'
+                    : '当前没有创建的 Docker 容器'}
               </div>
             ) : (
               containerModels.map((cnt) => (
@@ -1534,7 +1601,7 @@ export const DeviceManagerWorkbench: React.FC<{
 export const DeviceManagerApp: React.FC<{
   context?: DeviceManagerMountContext;
 }> = ({ context }) => (
-  <ThemeProvider>
+  <ThemeProvider themeTarget={context?.shadowHost}>
     <DeviceManagerWorkbench context={context} />
   </ThemeProvider>
 );
@@ -1574,11 +1641,13 @@ export function mountHyperGlassDeviceManager(
 
 export function registerGlobalDeviceManagerMount(): void {
   if (typeof globalThis !== 'undefined') {
-    (
-      globalThis as unknown as {
-        __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
-      }
-    ).__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
+    const g = globalThis as unknown as {
+      __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
+      XiaomiNasPluginUI?: Record<string, { mount: typeof mountHyperGlassDeviceManager }>;
+    };
+    g.__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
+    g.XiaomiNasPluginUI = g.XiaomiNasPluginUI ?? {};
+    g.XiaomiNasPluginUI.devicemanager = { mount: mountHyperGlassDeviceManager };
   }
 }
 

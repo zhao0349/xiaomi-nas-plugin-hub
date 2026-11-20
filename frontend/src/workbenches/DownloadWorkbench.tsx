@@ -5,6 +5,7 @@ import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
+  EMPTY_NAS_DIRECTORIES,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
@@ -32,7 +33,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'transferring',
     category: 'downloading',
-    savePath: '/MiShare/MediaLibrary',
+    savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '种子 64 · 用户 18',
   },
   {
@@ -46,7 +47,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'confirming',
     category: 'downloading',
-    savePath: '/MiShare/FamilyVideo',
+    savePath: '/nas/pool0/u10001/data/FamilyVideo',
     peersText: '种子 42 · 用户 9',
   },
   {
@@ -60,7 +61,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: true,
     status: 'completed',
     category: 'completed',
-    savePath: '/MiShare/WorkArchive',
+    savePath: '/nas/pool0/u10001/data/WorkArchive',
     peersText: '种子 19 · 用户 5',
   },
   {
@@ -74,7 +75,7 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'paused',
     category: 'stopped',
-    savePath: '/MiShare/Documents',
+    savePath: '/nas/pool0/u10001/data/Documents',
     peersText: '种子 0 · 用户 0',
   },
 ];
@@ -91,7 +92,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'transferring',
     category: 'downloading',
-    savePath: '/MiShare/WorkArchive',
+    savePath: '/nas/pool0/u10001/data/WorkArchive',
     peersText: 'HTTP/2 多连接并发 · 16 通道',
   },
   {
@@ -105,7 +106,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'confirming',
     category: 'downloading',
-    savePath: '/MiShare/Documents',
+    savePath: '/nas/pool0/u10001/data/Documents',
     peersText: 'Aria2 RPC · 校验阶段',
   },
   {
@@ -119,7 +120,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: true,
     status: 'completed',
     category: 'completed',
-    savePath: '/MiShare/MediaLibrary',
+    savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '已完成 · SHA-256 一致',
   },
   {
@@ -133,7 +134,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     serverConfirmedCompleted: false,
     status: 'paused',
     category: 'stopped',
-    savePath: '/MiShare/MediaLibrary',
+    savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '已暂停 · 保留断点会话',
   },
 ];
@@ -149,7 +150,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   );
 
   useEffect(() => {
+    setFilter('all');
     setTasks(executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : []);
+    setDownloadLimitMib(isQb ? 80 : 120);
+    setUploadLimitMib(isQb ? 20 : 30);
+    setNewTaskModalOpen(false);
+    setFolderModalOpen(false);
+    setMagnetOrUrl(
+      isQb
+        ? 'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Xiaomi-NAS-Linux-Image.iso'
+        : 'https://mirrors.xiaomi.example.com/images/Xiaomi-NAS-SDK-2026.tar.zst',
+    );
+    setSavePath(executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '');
     setNotice(null);
   }, [executionMode, isQb]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
@@ -161,18 +173,33 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       ? 'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Xiaomi-NAS-Linux-Image.iso'
       : 'https://mirrors.xiaomi.example.com/images/Xiaomi-NAS-SDK-2026.tar.zst',
   );
-  const [savePath, setSavePath] = useState<string>('/MiShare/MediaLibrary');
+  const [savePath, setSavePath] = useState<string>(() =>
+    executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '',
+  );
   const [notice, setNotice] = useState<string | null>(null);
 
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
 
-  useModalKeyboardFocus({
+  const { restoreTriggerFocus: restoreNewTaskTriggerFocus } = useModalKeyboardFocus({
     layerId: `download-new-task-modal-${providerId}`,
     isOpen: newTaskModalOpen,
     dialogRef: newTaskDialogRef,
     triggerElementId: 'download-open-new-task-btn',
-    onCancel: () => setNewTaskModalOpen(false),
+    disabled: folderModalOpen,
+    onCancel: () => {
+      if (!folderModalOpen) {
+        setNewTaskModalOpen(false);
+      }
+    },
   });
+
+  const handleCloseNewTaskModal = () => {
+    if (folderModalOpen) {
+      return;
+    }
+    setNewTaskModalOpen(false);
+    restoreNewTaskTriggerFocus();
+  };
 
   const visibleTasks = filterDownloadTasks(tasks, filter);
 
@@ -288,6 +315,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
     if (!feedback.allowedInFrontend) {
       setNewTaskModalOpen(false);
+      restoreNewTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
@@ -308,6 +336,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
     setTasks((prev) => [created, ...prev]);
     setNewTaskModalOpen(false);
+    restoreNewTaskTriggerFocus();
     setNotice(feedback.message);
   };
 
@@ -536,17 +565,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       {newTaskModalOpen ? (
         <div
           className="hg-modal-backdrop"
-          role="dialog"
-          aria-modal={folderModalOpen ? undefined : 'true'}
-          aria-labelledby="download-new-task-modal-title"
+          role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget && !folderModalOpen) {
-              setNewTaskModalOpen(false);
+              handleCloseNewTaskModal();
             }
           }}
           data-testid="download-new-task-modal"
         >
-          <div ref={newTaskDialogRef} className="hg-modal-dialog" tabIndex={-1}>
+          <div
+            ref={newTaskDialogRef}
+            className="hg-modal-dialog"
+            role="dialog"
+            aria-modal={folderModalOpen ? undefined : 'true'}
+            aria-labelledby="download-new-task-modal-title"
+            tabIndex={-1}
+          >
             <div className="hg-modal-header">
               <h3 id="download-new-task-modal-title" className="hg-modal-title">
                 新建{isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务
@@ -555,7 +589,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-modal-close-btn"
                 aria-label="关闭新建下载弹窗"
-                onClick={() => setNewTaskModalOpen(false)}
+                onClick={handleCloseNewTaskModal}
                 data-testid="download-new-task-close-btn"
               >
                 <HyperGlassIcon name="close" size={16} />
@@ -604,7 +638,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-ghost"
-                onClick={() => setNewTaskModalOpen(false)}
+                onClick={handleCloseNewTaskModal}
               >
                 取消
               </button>
@@ -626,7 +660,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           modalId="download-save-folder-modal"
           title="选择下载任务保存目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={DEFAULT_NAS_DIRECTORIES}
+          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES}
           initialPath={savePath}
           triggerElementId="download-choose-folder-btn"
           executionMode={executionMode}

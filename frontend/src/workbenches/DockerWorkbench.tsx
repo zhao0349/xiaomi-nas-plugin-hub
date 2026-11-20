@@ -11,14 +11,20 @@ import {
   type DockerRestartPolicy,
   formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
+  normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
+  resolveDockerctlOverviewRequestTarget,
   sortDockerImages,
+  type DockerComposeStackItem,
+  type DockerUnconfirmedComposeDeploymentItem,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
 
 export interface DockerLiveSnapshotSeed {
   containers: DockerContainerItem[];
   images?: DockerImageItem[];
+  composeStacks?: DockerComposeStackItem[];
+  unconfirmedComposeDeployments?: DockerUnconfirmedComposeDeploymentItem[];
 }
 
 export interface DockerWorkbenchProps {
@@ -119,8 +125,8 @@ services:
     ports:
       - "8096:8096"
     volumes:
-      - /MiShare/Docker/jellyfin/config:/config
-      - /MiShare/MediaLibrary:/media:ro
+      - /nas/pool0/u10001/data/docker/jellyfin/config:/config
+      - /nas/pool0/u10001/data/media:/media:ro
 `;
 
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
@@ -144,13 +150,31 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     return initialLiveSnapshot?.images ?? [];
   });
+  const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(() => {
+    if (executionMode === 'demo') {
+      return [
+        { name: 'media-stack', updatedAt: 0 },
+        { name: 'home-automation', updatedAt: 0 },
+      ];
+    }
+    return initialLiveSnapshot?.composeStacks ?? [];
+  });
+  const [unconfirmedComposeDeployments, setUnconfirmedComposeDeployments] = useState<
+    DockerUnconfirmedComposeDeploymentItem[]
+  >(() =>
+    executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
+  );
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(() =>
     executionMode === 'live' && initialLiveSnapshot !== null,
   );
   const [pullInput, setPullInput] = useState('');
   const [composeModalOpen, setComposeModalOpen] = useState(false);
-  const [composeYaml, setComposeYaml] = useState(DEFAULT_COMPOSE_YAML);
+  const [composeYaml, setComposeYaml] = useState(() =>
+    executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '',
+  );
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
+  const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
+  const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const logsDialogRef = useRef<HTMLDivElement | null>(null);
@@ -195,54 +219,193 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         ? SEED_IMAGES
         : (initialLiveSnapshot?.images ?? []),
     );
+    setComposeStacks(
+      executionMode === 'demo'
+        ? [
+            { name: 'media-stack', updatedAt: 0 },
+            { name: 'home-automation', updatedAt: 0 },
+          ]
+        : (initialLiveSnapshot?.composeStacks ?? []),
+    );
+    setUnconfirmedComposeDeployments(
+      executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
+    );
     setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
     setSelectedIds([]);
+    setPullInput('');
+    setComposeModalOpen(false);
+    setComposeYaml(executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '');
+    setLogContainer(null);
+    setLiveLogsText(null);
+    setLiveLogsLoading(false);
     setStatusNotice(null);
   }, [executionMode, initialLiveSnapshot]);
 
-  // Probe live backend /api/overview only in live mode under standalone /dockerctl route
   useEffect(() => {
-    if (
-      executionMode !== 'live' ||
-      typeof window === 'undefined' ||
-      !window.location.pathname.toLowerCase().includes('/dockerctl')
-    ) {
+    if (!logContainer || executionMode !== 'live') {
+      setLiveLogsText(null);
+      setLiveLogsLoading(false);
       return;
     }
+    if (typeof window === 'undefined') {
+      setLiveLogsText(
+        '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。',
+      );
+      setLiveLogsLoading(false);
+      return;
+    }
+    const metaBasePath =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
+        : null;
+    const metaSessionToken =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="session-token"]')?.content
+        : null;
+    const target = resolveDockerctlOverviewRequestTarget(
+      window.location.pathname,
+      metaBasePath,
+      metaSessionToken,
+    );
+    if (!target) {
+      setLiveLogsLoading(false);
+      setLiveLogsText(
+        '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。',
+      );
+      return;
+    }
+    let cancelled = false;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 3500);
-    fetch('./api/overview', {
-      headers: { Accept: 'application/json' },
+    setLiveLogsLoading(true);
+    setLiveLogsText(null);
+    const logsUrl = `${target.basePath}/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=200`;
+    fetch(logsUrl, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: target.headers,
       signal: controller.signal,
     })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && Array.isArray(data.containers)) {
-          setLiveSnapshotLoaded(true);
-          setContainers(
-            data.containers.map((raw: Record<string, unknown>, idx: number) => {
-              const name = String(raw.name ?? `container-${idx}`);
-              return {
-                id: String(raw.id ?? `c-${idx}`),
-                name,
-                image: String(raw.image ?? 'unknown:latest'),
-                state: raw.state === 'running' ? 'running' : 'exited',
-                statusText: String(raw.status ?? '运行中'),
-                ports: String(raw.ports ?? '-'),
-                cpuPercent: Number(raw.cpu_percent ?? 0),
-                memoryText: String(raw.memory ?? '64 MB'),
-                restartPolicy: 'unless-stopped',
-                protectedSystem: isProtectedDockerContainer(name),
-              };
-            }),
+      .then(async (res) => {
+        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || !data || data.ok === false) {
+          const errMsg =
+            data && typeof data.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : `读取容器日志失败 (${res.status})`;
+          throw new Error(errMsg);
+        }
+        return typeof data.logs === 'string' && data.logs.trim() ? data.logs : '(容器暂无日志输出)';
+      })
+      .then((logs) => {
+        if (!cancelled) {
+          setLiveLogsText(logs);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLiveLogsText(
+            err instanceof Error && err.name === 'AbortError'
+              ? '读取容器实时日志超时（真实设备模式下不展示伪造日志）。'
+              : err instanceof Error
+                ? err.message
+                : '读取容器实时日志失败（真实设备模式下不展示伪造日志）。',
           );
         }
       })
-      .catch(() => {
-        // In live mode, keep empty state and never fall back to seed data
+      .finally(() => {
+        window.clearTimeout(timer);
+        if (!cancelled) {
+          setLiveLogsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [executionMode, logContainer]);
+
+  // Probe live backend /api/overview only in live mode under standalone /dockerctl route
+  useEffect(() => {
+    if (executionMode !== 'live' || typeof window === 'undefined') {
+      return;
+    }
+    const metaBasePath =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
+        : null;
+    const metaSessionToken =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="session-token"]')?.content
+        : null;
+    const target = resolveDockerctlOverviewRequestTarget(
+      window.location.pathname,
+      metaBasePath,
+      metaSessionToken,
+    );
+    if (!target) {
+      return;
+    }
+    let cancelled = false;
+    let timedOut = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 3500);
+    fetch(target.url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: target.headers,
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || (data && data.ok === false)) {
+          const errText =
+            data && typeof data.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : `读取 Docker 实时状态失败 (${res.status})`;
+          throw new Error(errText);
+        }
+        const normalized = normalizeDockerOverviewPayload(data);
+        if (!normalized) {
+          throw new Error('读取 Docker 实时状态返回格式异常');
+        }
+        return normalized;
+      })
+      .then((normalized) => {
+        if (cancelled) {
+          return;
+        }
+        setLiveSnapshotLoaded(true);
+        setContainers(normalized.containers);
+        setImages(normalized.images);
+        setComposeStacks(normalized.composeStacks);
+        setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
+        setStatusNotice(null);
+      })
+      .catch((err) => {
+        if (cancelled) {
+          return;
+        }
+        if (timedOut) {
+          setStatusNotice('读取 Docker 实时状态超时，当前保持空状态等待重试');
+          return;
+        }
+        if (controller.signal.aborted) {
+          return;
+        }
+        setStatusNotice(
+          err instanceof Error ? err.message : '读取 Docker 实时状态失败，当前保持空状态',
+        );
       })
       .finally(() => window.clearTimeout(timer));
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
       controller.abort();
     };
@@ -382,12 +545,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-images-val">
-            {executionMode === 'demo' ? `${images.length} 个` : '未获取'}
+            {executionMode === 'demo' || liveSnapshotLoaded ? `${images.length} 个` : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
             {executionMode === 'demo'
               ? '演示占用空间 2.47 GB · 支持增量复用'
-              : '尚未获取本地镜像层快照'}
+              : liveSnapshotLoaded
+                ? `已同步真实镜像快照 · ${images.filter((i) => i.inUse).length} 个使用中`
+                : '尚未获取本地镜像层快照'}
           </div>
         </article>
 
@@ -399,15 +564,49 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-compose-val">
-            {executionMode === 'demo' ? '2 栈 · 3 网络' : '未获取'}
+            {executionMode === 'demo'
+              ? '2 栈 · 3 网络'
+              : liveSnapshotLoaded
+                ? `${composeStacks.length} 栈${unconfirmedComposeDeployments.length > 0 ? ` · ${unconfirmedComposeDeployments.length} 待确认` : ''}`
+                : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
             {executionMode === 'demo'
               ? '演示沙箱拓扑状态'
-              : '尚未连接 Docker 守护进程接口'}
+              : liveSnapshotLoaded
+                ? (() => {
+                    const stackSummary =
+                      composeStacks.length > 0
+                        ? `已部署栈：${composeStacks
+                            .map((s) => `${s.name}${s.pendingUpdate ? '（有待确认更新）' : ''}`)
+                            .join('、')}`
+                        : '当前尚未通过本面板部署 Compose 栈';
+                    if (unconfirmedComposeDeployments.length === 0) {
+                      return stackSummary;
+                    }
+                    const unconfirmedText = unconfirmedComposeDeployments
+                      .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+                      .join('、');
+                    return `${stackSummary} · 待核对部署：${unconfirmedText}`;
+                  })()
+                : '尚未连接 Docker 守护进程接口'}
           </div>
         </article>
       </section>
+
+      {executionMode === 'live' && unconfirmedComposeDeployments.length > 0 ? (
+        <div
+          className="hg-modal-info-box"
+          role="status"
+          data-testid="docker-unconfirmed-compose-banner"
+        >
+          检测到未确认提交的 Compose 编排记录：
+          {unconfirmedComposeDeployments
+            .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+            .join('、')}
+          。请在「Compose 编排」中核对并重新验证提交。
+        </div>
+      ) : null}
 
       {statusNotice ? (
         <div className="hg-modal-info-box" role="status" data-testid="docker-status-notice">
@@ -510,10 +709,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       <span className="hg-dm-docker-name">{container.name}</span>
                       <span
                         className={`hg-dm-status-pill ${
-                          container.state === 'running' ? 'hg-pill-ok' : 'hg-pill-neutral'
+                          container.state === 'running'
+                            ? 'hg-pill-ok'
+                            : container.state === 'restarting'
+                              ? 'hg-pill-warn'
+                              : 'hg-pill-neutral'
                         }`}
                       >
-                        {container.state === 'running' ? '● 运行中' : '○ 已停止'}
+                        {container.state === 'running'
+                          ? '● 运行中'
+                          : container.state === 'restarting'
+                            ? '◌ 重启中'
+                            : '○ 已停止'}
                       </span>
                       {isProtected ? (
                         <span
@@ -536,7 +743,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <div className="hg-dm-docker-stats hg-tabular-nums">
                     <div className="hg-dm-docker-stat-cell">
                       <span>CPU 占用</span>
-                      <strong>{container.cpuPercent.toFixed(1)}%</strong>
+                      <strong>
+                        {(Number.isFinite(container.cpuPercent) ? container.cpuPercent : 0).toFixed(1)}%
+                      </strong>
                     </div>
                     <div className="hg-dm-docker-stat-cell">
                       <span>内存占用</span>
@@ -577,10 +786,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       data-testid={`docker-toggle-btn-${container.name}`}
                     >
                       <HyperGlassIcon
-                        name={container.state === 'running' ? 'pause' : 'play'}
+                        name={
+                          container.state === 'running' || container.state === 'restarting'
+                            ? 'pause'
+                            : 'play'
+                        }
                         size={15}
                       />
-                      <span>{container.state === 'running' ? '停止' : '启动'}</span>
+                      <span>
+                        {container.state === 'running' || container.state === 'restarting'
+                          ? '停止'
+                          : '启动'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -659,7 +876,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           <div className="hg-workbench-stack" data-testid="docker-compose-view">
             <div className="hg-wb-toolbar">
               <div>
-                <h4 className="hg-dm-panel-title">media-stack · docker-compose.yml</h4>
+                <h4 className="hg-dm-panel-title">
+                  {executionMode === 'demo'
+                    ? 'media-stack · docker-compose.yml'
+                    : composeStacks[0]?.name
+                      ? `${composeStacks[0].name} · docker-compose.yml`
+                      : 'Compose 编排配置 · docker-compose.yml'}
+                </h4>
                 <p className="hg-dm-panel-kicker">
                   内嵌高对比度凹陷代码视口 (--surface-recessed)，支持一键校验与热更新
                 </p>
@@ -667,16 +890,32 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
+                disabled={executionMode === 'live' && !composeYaml.trim()}
                 onClick={() => handleDeployCompose(false)}
               >
                 <HyperGlassIcon name="check-circle" size={15} />
                 <span>验证并部署 Compose</span>
               </button>
             </div>
+            {executionMode === 'live' &&
+            (composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0) ? (
+              <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
+                待核对 Compose 候选更新/未提交部署：
+                {unconfirmedComposeDeployments.length > 0
+                  ? unconfirmedComposeDeployments
+                      .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+                      .join('、')
+                  : composeStacks
+                      .filter((s) => s.pendingUpdate)
+                      .map((s) => `${s.name}（更新待确认）`)
+                      .join('、')}
+              </div>
+            ) : null}
             <textarea
               className="hg-recessed-code"
               value={composeYaml}
               onChange={(e) => setComposeYaml(e.target.value)}
+              placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
               aria-label="Docker Compose YAML 编辑器"
               rows={11}
             />
@@ -752,11 +991,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </button>
             </div>
             <div className="hg-modal-body">
-              <pre className="hg-recessed-code hg-tabular-nums">
-{`[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})
-[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}
-[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})
-[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`}
+              <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
+                {executionMode === 'demo'
+                  ? `[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})\n[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}\n[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})\n[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`
+                  : liveLogsLoading
+                    ? '正在读取容器实时日志…'
+                    : (liveLogsText ??
+                        '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。')}
               </pre>
             </div>
             <div className="hg-modal-footer">
@@ -807,6 +1048,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 className="hg-recessed-code"
                 value={composeYaml}
                 onChange={(e) => setComposeYaml(e.target.value)}
+                placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
                 rows={10}
               />
             </div>
@@ -821,6 +1063,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
+                disabled={executionMode === 'live' && !composeYaml.trim()}
                 onClick={() => handleDeployCompose(true)}
               >
                 验证并部署

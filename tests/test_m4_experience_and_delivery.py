@@ -1054,7 +1054,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 ctx_logout_403.exception.close()
 
                 expired_revoked = "1.u10001.deadbeef.expiredsig"
-                server.revoked_tokens.add(expired_revoked)
+                server.revocation_store.revoke(expired_revoked, 1)
                 req_logout = urllib.request.Request(
                     f"{base_url}/plugin/u10001/pluginhub/api/auth/logout",
                     data=b"{}",
@@ -1068,8 +1068,8 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 with opener.open(req_logout, timeout=5) as resp_logout:
                     self.assertEqual(resp_logout.status, 200)
                     self.assertIn("; Secure", resp_logout.headers.get("Set-Cookie", ""))
-                self.assertNotIn(expired_revoked, server.revoked_tokens)
-                self.assertIn(session_token, server.revoked_tokens)
+                self.assertFalse(server.revocation_store.is_revoked(expired_revoked))
+                self.assertTrue(server.revocation_store.is_revoked(session_token))
 
                 with self.assertRaises(urllib.error.HTTPError) as ctx_after_logout:
                     opener.open(

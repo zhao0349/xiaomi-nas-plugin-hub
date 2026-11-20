@@ -9,6 +9,7 @@ import {
   computeWebdavRouteSummary,
   createInitialWebdavTaskForm,
   DEFAULT_NAS_DIRECTORIES,
+  EMPTY_NAS_DIRECTORIES,
   formatWorkbenchMutationFeedback,
   SEED_WEBDAV_CONNECTIONS,
   setWebdavConnection,
@@ -56,10 +57,10 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       name: '家庭相册夜间同步',
       direction: 'upload',
       connectionId: 'conn-home',
-      nasPath: '/MiShare/Photos',
+      nasPath: '/nas/pool0/u10001/data/Photos',
       remotePath: '/Backup/Photos',
       scheduleLabel: '每 6 小时',
-      routeSummaryText: 'NAS (/MiShare/Photos) → 家庭备份盘 (/Backup/Photos)',
+      routeSummaryText: 'NAS (/nas/pool0/u10001/data/Photos) → 家庭备份盘 (/Backup/Photos)',
     },
   ];
   const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>(() =>
@@ -70,6 +71,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     setSavedTasks(executionMode === 'demo' ? seedTasks : []);
     setHttpsEnabled(executionMode === 'demo');
     setReadOnlyGuest(false);
+    setTaskModalOpen(false);
     setFormState(
       createInitialWebdavTaskForm(executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
     );
@@ -139,21 +141,27 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
 
   const canSave = useMemo(() => canSaveWebdavTask(formState), [formState]);
 
+  const { restoreTriggerFocus: restoreTaskTriggerFocus } = useModalKeyboardFocus({
+    layerId: 'webdav-parent-task-modal',
+    isOpen: taskModalOpen,
+    dialogRef: parentTaskDialogRef,
+    triggerElementId: 'webdav-open-task-modal-btn',
+    disabled: folderPickerTarget !== null,
+    onCancel: () => {
+      if (folderPickerTarget === null) {
+        setTaskModalOpen(false);
+      }
+    },
+  });
+
   const handleCloseParentTaskModal = () => {
     if (folderPickerTarget !== null) {
       // Child modal is on top; do not close parent
       return;
     }
     setTaskModalOpen(false);
+    restoreTaskTriggerFocus();
   };
-
-  useModalKeyboardFocus({
-    layerId: 'webdav-parent-task-modal',
-    isOpen: taskModalOpen,
-    dialogRef: parentTaskDialogRef,
-    triggerElementId: 'webdav-open-task-modal-btn',
-    onCancel: handleCloseParentTaskModal,
-  });
 
   const handleSaveTask = () => {
     if (!canSave) {
@@ -166,6 +174,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     );
     if (!feedback.allowedInFrontend) {
       setTaskModalOpen(false);
+      restoreTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
@@ -184,6 +193,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     };
     setSavedTasks((prev) => [nextTask, ...prev]);
     setTaskModalOpen(false);
+    restoreTaskTriggerFocus();
     setNotice(feedback.message);
   };
 
@@ -271,8 +281,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               </span>
               <span className="hg-ups-switch-note">
                 {executionMode === 'live'
-                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可读取 /MiShare/MediaLibrary'
-                  : '限制 guest 账号仅可读取 /MiShare/MediaLibrary，禁止删除与覆写'}
+                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可只读访问机主授权的数据目录'
+                  : '限制 guest 账号仅可只读访问机主数据目录（/nas/pool0/<owner>/data），禁止删除与覆写'}
               </span>
             </div>
             <span className="hg-ups-switch-control">
@@ -582,8 +592,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           }
           directories={
             folderPickerTarget === 'nas'
-              ? DEFAULT_NAS_DIRECTORIES
-              : (activeConnection?.directories ?? [])
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
+              : (activeConnection?.directories ?? EMPTY_NAS_DIRECTORIES)
           }
           initialPath={
             folderPickerTarget === 'nas'

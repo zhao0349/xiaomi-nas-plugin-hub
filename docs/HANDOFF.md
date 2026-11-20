@@ -1,387 +1,191 @@
 # 开发交接
 
-**当前优先事项（2026-11-09）**：已完成 **M5a · 前端工程基座与社区插件中心（`hub/web/`）全链路贯通切片**、**Issue #25 · 全仓前后端分离与前端零信任安全架构规范（[docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)）定稿落盘**、**M5b · 监控工作台切片（`adapters/devicemanager/ui/` HyperGlass 重写与共享图表/三语义进度条原语闭环）** 及 **M5c · 存储、容器、同步、下载与备份工作台切片（PR #29，分支 `feat/m5c-workbenches-frontend`）**。下一项具体工作为由后端专项智能体接手 M5c 后端契约落地与存量后端代码 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规量尺收口，随后进入 **M5d · 全端视觉走查、无障碍审计与性能压测**。
+**更新日期**：2026-11-20（分支 `feat/m5-backend-closure-and-security` / PR #30 合并前收口基线 `9ac9c98`）
 
-更新日期：2026-11-09。
+---
 
-## 当前状态
+## 一、全局约定
 
-- 已完成：
-  - 整合目标、官方市场共存设计、阶段计划与开发约定。
-  - **M0 基线核实**（PR #1，分支 `m0-baseline`）：核实两份上游仓库锁定提交可达（见 [upstreams.lock.json](../upstreams.lock.json)），完成许可证与再分发审计（见 [上游记录](UPSTREAMS.md)），交付 `bundle-v1` 与 `sysmon` 差异清单、协调设计及 `pcbackup` / `motrix` 上游真实契约基线（见 [架构与决策](ARCHITECTURE.md)）。
-  - **M1 离线实现**（PR #2，分支 `m1-sysmon-offline`）：
-    - **M1a 基础模块**（[`hub/`](../hub/)）：实现兼容 `bundle-v1` 的 OpenSSL P-256 分离签名与校验（[`hub/signing.py`](../hub/signing.py)）、清单与目录校验（[`hub/manifest.py`](../hub/manifest.py)）、`/run/lock/minas-plugin-restore.lock` 排他锁 + 临时文件原子替换的注册表协调器及单条目回滚（[`hub/registry.py`](../hub/registry.py)）、支持隔离根目录的安装/升级/卸载/事务级回滚/开机恢复管理器（[`hub/installer.py`](../hub/installer.py)）及命令行入口（[`hub/cli.py`](../hub/cli.py)）。
-    - **M1b 监控包适配与恢复交接**（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）：交付初始监控插件适配清单、systemd 单元、独立 Nginx 反代配置、安装事务自动部署并启用的统一受管开机恢复单元 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 与 `/data/plugin/plugin-hub/current/hub/cli.py`，以及校核上游锁定 commit 的包构建器；完成旧恢复服务的事务级停用交接、失败回滚与重启后恢复/卸载后不复活的离线验证（后续在 Issue #7 中合并入统一的 [`adapters/devicemanager/`](../adapters/devicemanager/)）。
-  - **M2a `dockerctl` 离线适配与 CI 自动化**（PR #3，分支 `m2a-dockerctl`）：
-    - 新增 [`adapters/dockerctl/`](../adapters/dockerctl/)（[`spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service)、[`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)），完成 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）签名包构建、shebang 脚本可执行权限保留（`runtime/skopeo-container`）、旧 `/tmp/dockerctl/compose/*` 到 `/data/backup/plugins/dockerctl/compose/*` 的单向合并迁移与失败回滚，以及与 `sysmon` 和官方应用的共存、重启恢复和卸载保留用户 Compose 数据验证。
-    - 新增 GitHub Actions 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 Linux 环境自动执行 Markdown 链接校验、单元测试以及基于锁定上游 commit 的离线签名目录构建与安装/恢复全链路验证。
-  - **M2b `pcbackup` 离线适配及状态迁移**（PR #4，分支 `m2b-pcbackup`）：
-    - 新增 [`adapters/pcbackup/`](../adapters/pcbackup/)（[`spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service)、[`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)），完成 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）签名包构建、独立 Nginx 大文件直通反代（`client_max_body_size 256m`、`proxy_request_buffering off`、`proxy_read_timeout 3600s`）及 `PCBACKUP_DATA=/data/backup/plugins/pcbackup/state` 与 `PLUG_USER=__NAS_USER_ID__` 注入。
-    - 在 [`hub/installer.py`](../hub/installer.py) 中实现与上游 `scripts/control` 对齐的单向状态迁移：仅当 `/data/backup/plugins/pcbackup/state` 尚不存在时，在停用旧 `pcbackup.service` 后从 `/home/<user>/plugin/pcbackup/etc`（或 `/data/backup/plugins/pcbackup/pcbackup/etc`）通过同级临时目录原子重命名迁移到 `/data/backup/plugins/pcbackup/state`，保留原 `etc` 作为备份；当 `/data/backup/plugins/pcbackup/state` 已存在时在升级、重装、回退与卸载中绝不覆盖。
-  - **M3a `motrix` 离线适配**（PR #5，分支 `m3a-motrix`）：
-    - 新增 [`adapters/motrix/`](../adapters/motrix/)（[`spec.json`](../adapters/motrix/spec.json)、[`motrix-web-proxy.service`](../adapters/motrix/motrix-web-proxy.service)、[`xiaomi-motrix.conf`](../adapters/motrix/xiaomi-motrix.conf)），完成 `motrix`（`0.3.30-hub.1`，ID `95`，端口 `8080`）签名包构建。
-    - 在 [`hub/installer.py`](../hub/installer.py) 中对齐上游 `deploy/install-web-proxy.sh`、`deploy/restore.sh` 与 `scripts/control`：自动读取或生成持久化 `/data/backup/plugins/motrix/ws-ticket`（有服务组时，目录和票据归 root 与服务组所有，权限分别为 `0750`、`0640`），读取 `/data/motrix-server/data/operator-token`，在安装暂存区执行 `patch-web-assets.py` 注入插件前缀与 ticket，`launch_web_proxy.py --ticket-file` 读取票据，服务单元仅引用票据文件。代理监听 `/run/motrix-web-proxy/proxy.sock`，Nginx 配置 `xiaomi-motrix.conf` 的权限为 `0600`（同时接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf`、`motrix-restore.service` 与 `restore.sh`），在安装就绪阶段同时探测 `http://127.0.0.1:8080/healthz` 与 `/run/motrix-web-proxy/proxy.sock` 的 `/healthz`，并在卸载与启动后回退时停止 `motrix-server` 容器（同时完整保留 `/data/motrix-server/data`、`/nas/pool0/<user>/data/motrix-downloads` 与 `ws-ticket`）。
-  - **M3b 市场内插件统一构建与兼容验证**（PR #6，分支 `m3b-market-plugins`）：
-    - 新增 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`adapters/webdav/spec.json`](../adapters/webdav/spec.json)、[`adapters/qbittorrent/spec.json`](../adapters/qbittorrent/spec.json)、[`adapters/115sync/spec.json`](../adapters/115sync/spec.json) 与 [`adapters/aliyundrivesync/spec.json`](../adapters/aliyundrivesync/spec.json)，使 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 支持通过 `--market-dir` 从锁定的 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建全套 9 款社区插件签名目录（不向本仓库复制任何上游源码或图标）。
-    - 在 [`hub/installer.py`](../hub/installer.py) 中补齐 `manifest["requirements"]`（如 `115sync` 的 `runtime/requirements.txt` -> `/data/plugin/115-sync/current/lib`）校验与安装支持；在 [`hub/signing.py`](../hub/signing.py) 中对 ELF 二进制与 `/bin/*`（如 `webdav` 的 `runtime/bin/rclone`）自动赋予 `0755` 可执行权限并校验 `rclone` 锁定 SHA-256（`a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a`）；在 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 中将 `Before=` 扩展覆盖 `nginx.service` 与全部 9 款插件服务，解决 `devicemanager`、`115sync`、`aliyundrivesync` 的 Nginx `alias /home/<user>/plugin/<uiKey>/src/ui/` 在 NAS 重启后丢失前端资源的恢复缺口。
-  - **M4 体验与交付**（PR #8，分支 `m4-experience-delivery`）：
-    - 在 9 款插件 `adapters/*/spec.json`、[`hub/manifest.py`](../hub/manifest.py)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 [`hub/installer.py`](../hub/installer.py)（`catalog_status()`）中完成统一分类（`monitoring`、`container`、`backup`、`download`、`files`）、独立同源导航元数据（`entryUrl: /plugin/<uid>/<uiKey>/`，不跨插件共享认证令牌）、版本状态（`not_installed`、`installed`、`update_available`、`external`）与官方应用只读共存状态汇总，并自动生成 `SHA256SUMS.txt`。
-    - 新增自研插件中心 Web 服务 [`hub/server.py`](../hub/server.py)、响应式桌面/窄屏前端 [`hub/web/`](../hub/web/)（[`index.html`](../hub/web/index.html)、[`styles.css`](../hub/web/styles.css)、[`app.js`](../hub/web/app.js)）与服务模板 [`adapters/hub-store/`](../adapters/hub-store/)，以及固定版本签名目录完整性与隐私扫描校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 和升级回退说明（见 [部署与回退计划](DEPLOYMENT.md)）。
-  - **Issue #7 整合 `sysmon` 与设备管家：单一监控插件、统一采样与 UPS 能力（新安装方案）**（分支 `fix/issue-7-unified-devicemanager`）：
-    - 新增 [docs/MONITORING_MERGE.md](MONITORING_MERGE.md)，在 [`adapters/devicemanager/`](../adapters/devicemanager/) 中交付仓库自研后端 [`runtime/server.py`](../adapters/devicemanager/runtime/server.py)、响应式桌面/移动端前端 [`ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`app.js`](../adapters/devicemanager/ui/app.js)）、原创图标 [`assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png) 及部署模板 [`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) / [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf)。
-    - 统一身份为 `devicemanager`（名称 `设备管家`，版本 `1.0.0-hub.1`，ID `11001`，端口 `18080`），持久化状态目录固定为 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`，与 `releases/` 及 systemd `RuntimeDirectory` 分离）；实现单调时钟计数器差分（CPU `/proc/stat`、物理网卡与物理磁盘 `B/s`）、多路 `hwmon`/`thermal` 传感器温度与 `fan*_input` 转速、300s 缓存 + `smartctl -n standby,0` 磁盘休眠保护、10s 缓存 Docker 只读统计、60s/1440 点历史持久化及默认关闭的 UPS 连续 300s 自动关机策略（同 `boot_id` 跨服务重启恢复计时、跨主机重启自动作废）。
-    - 移除原 `adapters/sysmon/`、`xiaomi-sysmon.service` 恢复依赖与 `tests/test_sysmon_adapter.py`，标准插件目录收敛为 8 款插件（`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）。
-- 未开始：M5 前端重写、局域网直连管理面板、设备管家以外子插件的实机部署、云盘授权账户与本项目真实重启/OTA 验证。市场单入口的授权部署与移动网络验收已完成，见 [本轮记录](NATIVE_ENTRY.md)。
-- 上游复制限制：`nijez/xiaomi-nas-plugin-market` 与 `lvmaple/minas_plugin` 均未对自编代码声明开源许可证，直接复制上游源码或分发预构建包仍为许可阻塞；本仓库仅包含自研代码与配置模板。
-- 目标设备 RP05、固件 1.0.9.464 的本轮服务与访问条件已经实机核对，限制见 [本轮记录](NATIVE_ENTRY.md)。
+1. **唯一原生入口与单插件独立视图**：
+   - 保持 `pluginhub` 作为唯一原生市场入口，严格遵循三层启动层级（宿主插件中心 → 单插件独立视图），禁止跨插件切换栏与市场顶栏快捷预览入口。
+   - 各插件同源导航路径为 `/plugin/<uid>/<uiKey>/`，严禁跨插件共享认证令牌。
+   - 宿主环境差异按实际能力适配，不默认认定小米 App 缺失视觉特性，也不固定硬编码替代样式。
+2. **零信任安全基线与独立网关隔离**：
+   - 全仓遵循 [零信任安全架构规范](SECURITY_ARCHITECTURE.md) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md)。
+   - 受管第一方插件按已安装清单 `firstPartySocketBridge: true` 门禁启用 Unix Socket 桥接；`HubInstaller` 在各插件 `<releaseRoot>` 下独立签发 `0600` 权限的 `native-access.json` 与 `gateway-proxy-token`（卸载同步清理），`/apps/<id>/` 转发仅注入目标插件自身令牌，缺失令牌返回结构化 `503`（`PLUGIN_GATEWAY_TOKEN_MISSING`）。
+   - 局域网登录通道与代理通道严格解耦：直连登录按真实对端套接字 IP 与可信源桶限流；Nginx 剥离客户端伪造头；生产态伴随 TCP 监听仅开放健康探针（`health_only=True`）。
+   - 数据池文件读写统一经 `DataPoolSandbox` 锚定 `/nas/pool0/<owner>/data`（防符号链接逃逸与父目录穿越），各服务暂存区隔离在用户数据目录之外。
+3. **跨平台落盘、独立封装与版本兼容边界**：
+   - 所有 systemd unit、Nginx 配置与凭据文件在任何平台写出均须保持严格 LF 换行（底层 `os.open` 带 `O_BINARY` 并通过同目录临时文件 `fsync` + `os.replace` 原子替换）。
+   - **上游复制限制**：`lvmaple/minas_plugin` 与 `nijez/xiaomi-nas-plugin-market` 均未对自编代码声明开源许可证，禁止直接复制上游源码或分发预构建包；本仓库仅包含自研代码、配置模板与锁定提交校验脚本。
+   - 独立打包插件通过 `vendorModules` / `_vendor` 自包含运行，禁止在插件包中静态耦合 `plugin-hub/` 路径；仅面向已发布版本保持平滑兼容并按逐版本顺序升级。
+4. **授权红线**：
+   - 不得将本交接文档当作真机部署、自动合并、NAS 重启、UPS 关机、云盘真实账号授权或其余插件实机部署的授权。
 
-## 下一位智能体的首个任务
+---
 
-1. 先读 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md)，按新前端实现批次确定直连入口的协议/可信 HTTPS、登录和资源基址，再交付同时验证直连与 App 的首个页面切片。不要重开旧前端闪烁修复或继续部署旧补丁；本批文档不构成新面板部署授权。
-2. 保持 `pluginhub` 唯一原生入口。[UI/UX 设计规范](UI_UX_DESIGN.md) 描述完整体验，[前端技术栈约定](FRONTEND_STACK.md) 描述交付方式；宿主差异按能力适配，不默认认定小米 App 缺失模糊效果等能力，也不固定替代视觉。重启、UPS 关机、云盘授权或其余插件部署仍须对应授权。
-3. 若上游仓库（`lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market`）发布新提交并需升级锁定版本：先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量回归测试。
+## 二、当前现状
 
-不得把本交接文档当作真机部署或自动合并授权。
+### 1. 已完成里程碑
 
-## M5 云盘退出登录与重新授权（115、阿里云盘）
+- **M0–M4 & Issue #7（基础架构、8 插件统一目录与设备管家）**：完成上游许可与提交锁定、P-256 分离签名目录构建与只读发布完整性/隐私扫描校验、带锁 `.list` 注册表协调与单键回滚、旧恢复服务事务级交接、开机自动恢复（`xiaomi-plugin-hub-restore.service`）、自研插件中心服务（`hub/server.py`）与统一设备管家 `devicemanager`（移除重复 `sysmon`，标准目录收敛为 8 款插件：`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）。
+- **RP05 单入口与旧桌面端兼容验收**：完成市场单入口受认证聚合部署、旧桌面端分类与设备管家内嵌容器验收，详见 [单入口验收](NATIVE_ENTRY.md)、[RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) 与 [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md)。
+- **Issue #25 & M5a / M5b / M5c 前端工作台切片**：完成零信任安全架构定稿、React + TypeScript + Vite 前端工程基座、HyperGlass 插件中心、设备管家监控工作台及存储/容器/云盘同步/下载/PC 备份前端工作台切片。
+- **PR #30 · M5c 第一方后端全量落地与全仓安全基线收口**：
+  - 交付 [`hub/security.py`](../hub/security.py) 及 7 款第一方后端服务（`115sync`、`aliyundrivesync`、`pcbackup` 与零依赖单文件 PC 伴侣、`dockerctl`、`webdav`、`qbittorrent`、`motrix`），全链路补齐 SSRF/DNS Pinning、Compose 严格 AST 校验、数据池沙箱、分片增量账本、崩溃自愈与多轮独立复审加固。
+  - `devicemanager` 升级至 `1.0.0-hub.5`，默认启用 `firstPartySocketBridge: true` 与每插件独立网关令牌，并兼容 PR #30 前存量状态与历史桥接单元的平滑无损迁移。
+  - 目录构建器（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）与发布校验器（[`scripts/verify_release.py`](../scripts/verify_release.py)）共用只读完整性校验 `verify_catalog_integrity()`，禁止构建空插件列表，崩溃恢复在所有预检前运行且绝不误删可发布备份。
 
-**现有行为（锁定上游源码静态核对）**。两个插件的已连接卡片都有“解除连接”，调用 `POST /api/auth/unbind`。解绑清除本插件在 NAS 上保存的令牌和账号信息，保留 App ID，把现有任务的定时开关设为关闭，允许再次发起扫码授权。该操作不删除已写入的 NAS 文件或云端文件，也未调用提供商的授权撤销接口。真实账号退出、再授权及运行中传输尚待验证。[115 解绑](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-115-sync-plugin/server.py#L422-L432) · [阿里云盘解绑](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-aliyundrive-sync-plugin/server.py#L541-L550)
+### 2. 分期打包状态与 M5 云盘账号隔离契约
 
-**后端缺口**。两者都按插件保存一份任务列表。解绑后，状态接口仍能返回旧任务，任务路径、运行摘要和日志未按云盘账号隔离；阿里云盘任务还保留用于增量比对的文件清单。重新授权会替换当前账号，原任务可被手动运行或重新启用。解绑也没有等待已排队或运行中的传输结束。仅在页面隐藏旧任务不足以隔离账号。[115 状态与任务](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-115-sync-plugin/server.py#L312-L333) · [阿里云盘任务与增量清单](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/projects/xiaomi-aliyundrive-sync-plugin/server.py#L595-L630)
+- **7 款新第一方后端当前处于 `staged`（已合入代码、尚未打包启用）状态**：除 `devicemanager` 外，`adapters/{115sync,aliyundrivesync,dockerctl,motrix,pcbackup,qbittorrent,webdav}/spec.json` 仍保留既有上游打包定义且未开启 `firstPartySocketBridge`，待下一阶段结合 `vendorModules` 与前端 `live` 接口接线一并切换。
+- **M5 云盘退出登录与账号隔离（115、阿里云盘）**：第一方后端（[`hub/services/cloudsync_service.py`](../hub/services/cloudsync_service.py)）已落地单活跃账号归属隔离、双模式退出（默认暂停保存断点 vs `wipeLocalData: true` 清理当前账号元数据/未完成产物并汇总已完成目录位置）、候选 App ID 内存先验后存、官方开放平台扫码协议与自动 `refreshToken` 续期；真实开放平台双账号并发/暂停续传及真实校验时点仍待获授权真实账号验收。
 
-**后端待实现的行为与验收**（分别适用于 115、阿里云盘）：
+### 3. 尚未验证的真机与外部依赖条件
 
-1. **账号归属与两项独立操作。** 同一插件一次只有一个活跃账号；以网盘提供商和可验证的稳定账号标识限定任务、日志、目录缓存、部分文件和断点的归属。App ID 是应用配置，退出账号的两种模式都保留它。更换 App ID 不迁移任务归属，不删除已同步文件。昵称或 App ID 相同不能证明是同一账号。无法确认归属的历史记录隔离停用，多账号原地切换归档待议。
-2. **普通退出（默认）。** 先阻止新任务启动和定时重排，暂停排队中及运行中的任务，将可恢复的传输位置、任务状态和部分文件持久化，再使本机登录态、令牌及未完成授权会话失效。保留其他账号工作数据和文件；退出期间的旧作业不得继续写入新会话。断点未成功保存时返回失败，保留可恢复状态。A 重新授权并确认身份后可从有效断点继续；B 不能读取、调度或续传 A 的任务。
-3. **退出并清理当前账号（显式选择）。** 先停止该账号全部任务和定时调度，再清空任务列表、断点、目录缓存、日志、增量清单及其他账号元数据，删除可确认属于该账号、由插件管理的临时文件和未完成产物。保留所有来源文件、已完成的本地及云端文件、其他账号的数据及插件的 App ID。按任务归属和明确记录的产物定位清理目标，不递归清空共享目录。清理前汇总已完成数据的实际存放位置，区分 NAS 与云端，支持多个目录。部分清理失败应允许针对原账号重试，所有请求完成后才报告清理成功。
-4. **首次配置与手动更换 App ID。** 候选值先在内存中通过对应网盘的官方应用授权流程验证可用性（例如以该候选 ID 成功发起扫码授权，并确认平台在此步已校验应用资格；若平台延后校验，则等到可确认的步骤）。单靠格式或能生成二维码图片不足以确认可用。确认后才写入持久配置；明确无效或暂时无法验证均不得覆盖旧值，区分无效、验证暂不可用、用户授权过期。验证失败保留原账号会话与任务。有效新 ID 替换后，使用新应用重新授权；原应用的用户令牌和未完成授权不得沿用。若有活跃传输，按普通退出规则先暂停并保存断点，再切换；无法完成时保留原配置。
+- RP05（固件 `1.0.9.464`）真机部署、真机 `systemd`/`Nginx` 重载、设备管家以外子插件的实机部署与真实重启/OTA 验证。
+- 真实 Docker Daemon 容器拉取/Compose 启停、外部 WebDAV 服务端联调，以及 `115sync` / `aliyundrivesync` 真实开发者 App ID 与真实账号扫码授权与外网令牌刷新（离线与未授权环境下严格返回真实状态，绝不伪造成功）。
 
-验收以两个独立账号与测试目录验证上述边界：A 传输中普通退出，B 登录后看不到 A 的任务，A 重登可续传；A 清理退出时，即使与 B 共用父目录，A 的部分文件与元数据清除，双方已完成文件和 B 的任务仍保留；首次提交无效 ID 不留配置，更换时提交无效 ID 或验证超时均不改变原配置，提交有效 ID 后可重新授权。运行中暂停与恢复、两家对候选 ID 的实际校验时点和真实账号授权尚待验证。
+---
 
-## 已解决的设计与实现问题（M0-M1 及 Issue #7）
+## 三、下一步计划与入口
 
-1. **`bundle-v1` 与统一监控插件（`devicemanager`）目录/服务要求**：已通过 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service) 与 [`xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf) 统一系统监控入口（`127.0.0.1:18080`，健康探针 `/healthz`），并移除重复的 `sysmon`。
-2. **注册表读改写与失败回滚协调**：[`hub/registry.py`](../hub/registry.py) 已实现 `/run/lock/minas-plugin-restore.lock` 跨进程排他锁 + 同目录临时文件 `fsync` 原子替换，校验 `pluginId` 与 `port` 冲突；安装失败回滚通过 `restore_plugin_entry` 仅在锁内恢复或移除目标插件键，不覆盖并发写入的其他插件条目。
-3. **旧部署与恢复服务事务级交接**：[`hub/installer.py`](../hub/installer.py) 在安装事务内执行 `systemctl disable --now`（校验返回码）并将旧 unit 与 `/data/backup/plugins/<id>/restore.sh` 归档至 `/data/plugin/plugin-hub/migrations/<id>/`；若后续安装步骤失败则原位恢复旧 unit、脚本与启用状态。
-4. **市场与插件重启恢复**：安装时自动部署 `/data/plugin/plugin-hub/current/hub/cli.py` 并渲染启用 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，开机从 `/data/plugin/plugin-hub/state/*.json` 和 `ui-cache/` 恢复 `/home/<user>/plugin/<uiKey>/src/ui`、`www` 软链与 `.list` 条目。
-5. **后续 Motrix 与 PC 备份扩展**：保持 M1 最小化，M2b 适配 `pcbackup` 时对齐上游 [scripts/control](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-pcbackup/scripts/control) 的 `PCBACKUP_DATA=/data/backup/plugins/pcbackup/state` 与首次从 `${HOME_DIR}/etc` 的单向状态迁移；M3 适配 `motrix` 时对齐上游 [install-web-proxy.sh](https://github.com/lvmaple/minas_plugin/blob/3f53223f5325742cc48876ffd1f786c066e5603d/xiaomi-nas-plugin-motrix/deploy/install-web-proxy.sh) 的 `motrix-web-proxy.service`（`/run/motrix-web-proxy/proxy.sock`）与容器伴随生命周期。
+### 1. 下一位智能体的核心任务
 
-## 阶段完成记录
+1. **M5c 前后端联调与独立打包切换**：
+   - 将 M5c 前端工作台 `live` 模式请求与 7 款第一方后端接口联调合流，参照 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 明确直连入口协议/登录/资源基址。
+   - 切换 7 款插件的 `vite.config.mts` 与 `adapters/<id>/spec.json`（引入 `vendorModules` 独立静态/运行时闭包并启用 `firstPartySocketBridge: true` 与第一方 systemd 单元），同步更新发布校验与离线 E2E 门禁。
+2. **推进 M5d 质量收口**：开展全端（桌面/移动/小米 App 宿主）视觉走查、无障碍审计与性能压测；不要重开旧前端闪烁修复或继续部署旧补丁。
+3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量测试。
 
-### M0 基线核实（2026-11-06）
+### 2. 关键文档与代码入口
 
-- **分支 / PR**：`m0-baseline`（提交 `c43e99d`、`6c5c1c9`，PR #1）
-- **改动行为**：新增 [upstreams.lock.json](../upstreams.lock.json) 锁定上游仓库提交与许可状态；更新 [docs/UPSTREAMS.md](UPSTREAMS.md) 与 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 交付许可证审计、`bundle-v1` 与 `sysmon` 差异清单、注册表锁协调、旧恢复服务交接、重启恢复设计，以及 `pcbackup` (`PCBACKUP_DATA` / `/data/backup/plugins/pcbackup/state` / `${HOME_DIR}/etc`) 与 `motrix` (`motrix-web-proxy.service` / `/run/motrix-web-proxy/proxy.sock`) 的上游契约基线。
-- **运行的验证与结果**：文档相对链接、内容一致性、[upstreams.lock.json](../upstreams.lock.json) JSON 语法与 `git diff --check` 全部通过（离线环境）。
-- **尚未验证的真机条件**：目标 NAS 型号/固件、Nginx 实际加载顺序、重启后 `/etc/config/plugin` `ports` 表行为。
-- **下一项具体工作**：执行 M1 离线实现。
+| 类别 | 入口 | 说明 |
+| --- | --- | --- |
+| 架构与路线 | [架构与决策](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [上游记录](UPSTREAMS.md) | 目录结构、注册表锁、重启恢复与上游许可审计 |
+| 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略与 RP05 宿主机限制 |
+| 前端与设计 | [UI/UX 设计规范](UI_UX_DESIGN.md) · [前端技术栈约定](FRONTEND_STACK.md) · [`frontend/`](../frontend/) | HyperGlass 规范、React/Vite 工程与构建门禁 |
+| 验收与部署 | [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) | 发布校验、升级回退、监控采样与 UPS 策略 |
+| 历史实机记录 | [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) · [单入口验收](NATIVE_ENTRY.md) · [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md) | RP05 实机联调与旧客户端兼容验收档案 |
+| 核心后端代码 | [`hub/`](../hub/) · [`hub/services/`](../hub/services/) · [`adapters/`](../adapters/) | 安装器、网关、安全原语、7 款业务服务与插件模板 |
+| 构建与测试 | [`scripts/build_catalog.py`](../scripts/build_catalog.py) · [`scripts/verify_release.py`](../scripts/verify_release.py) · [`tests/`](../tests/) | 离线目录构建、发布完整性校验与全量回归测试 |
 
-### M1 最小共存与 `sysmon` 离线实现（2026-11-06）
+---
 
-- **分支 / PR**：`m1-sysmon-offline`（PR #2）
-- **改动行为**：
-  - M1a：新增 [`hub/`](../hub/) 包与 [`tests/test_hub_foundation.py`](../tests/test_hub_foundation.py)，实现 P-256 分离签名构建/校验、带锁 `.list` 合并、冲突检查与单键回滚、隔离根目录安装/升级/卸载/回滚与受管恢复。
-  - M1b：新增 `adapters/sysmon/`（后于 Issue #7 合并移除）、[`adapters/hub-restore/`](../adapters/hub-restore/)、[`scripts/build_catalog.py`](../scripts/build_catalog.py) 与 `tests/test_sysmon_adapter.py`，完成初始监控插件签名包构建、旧 `sysmon-restore.service` 事务级交接与失败还原、安装期部署 `/data/plugin/plugin-hub/current/hub/cli.py` 与 `xiaomi-plugin-hub-restore.service`，以及模拟重启恢复验证。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
-  - `python -X utf8 -m unittest discover -s tests -v`：7 项测试全部通过（签名防篡改、官方条目保留与 ID/端口冲突拦截、隔离目录安装/升级/卸载、并发写入下失败回滚保留其他条目与旧版本、上游锁定 commit 校验、旧恢复服务交接失败回滚与停用失败阻断、已部署 `/data/plugin/plugin-hub/current/hub/cli.py` 重启恢复与卸载后不复活）。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建签名目录并运行 `python -X utf8 -m hub.cli ... install/inventory/restore/uninstall sysmon`：全部通过。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机条件**：目标 NAS 型号/固件上 `xiaomi-sysmon.service`、`xiaomi-plugin-hub-restore.service` 与 `xiaomi-sysmon.conf` 的实际 systemd/Nginx 重载、`plugin.cgi` 下静态资源加载、真实重启后与官方市场共存表现。
-- **下一项具体工作**：进入 M2a（`dockerctl` 离线适配）。
+## 四、更新日志
 
-### M2a `dockerctl` 离线适配与 CI 自动化（2026-11-06）
+### M5c 第一方后端闭环与全仓零信任安全加固（PR #30，2026-11-13 — 2026-11-20）
 
-- **分支 / PR**：`m2a-dockerctl`（PR #3）
-- **改动行为**：
-  - 新增 [`adapters/dockerctl/spec.json`](../adapters/dockerctl/spec.json)、[`xiaomi-dockerctl.service`](../adapters/dockerctl/xiaomi-dockerctl.service) 与 [`xiaomi-dockerctl.conf`](../adapters/dockerctl/xiaomi-dockerctl.conf)，将 `dockerctl`（`1.0.0-hub.1`，ID `97`，端口 `9302`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表。
-  - 更新 [`hub/signing.py`](../hub/signing.py) 对含 `#!` shebang 的无后缀脚本（如 `runtime/skopeo-container`）自动赋予 `0755` 可执行权限；更新 [`hub/installer.py`](../hub/installer.py) 支持旧 `/tmp/dockerctl/compose/*` 到 `/data/backup/plugins/dockerctl/compose/*` 的单向合并迁移（已存在项目不覆盖；新服务启动前若安装失败则撤销本次新增迁移目录，新服务启动后若失败则必须先确认新服务已停止再执行程序回退并保留最新迁移/写入数据，若停止确认失败则中止破坏性回退以防止双写入者并发），并将 systemd/Nginx 模板写出统一规范为 LF 换行。
-  - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-dockerctl.service`，新增 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [`tests/test_dockerctl_adapter.py`](../tests/test_dockerctl_adapter.py)。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：10 项测试全部通过。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` 的签名目录，并验证隔离安装、重启恢复与卸载保留 Compose 数据。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机条件**：目标 NAS 上 `/data/docker/docker` 实际容器列表/启停/Compose 操作、`skopeo-container` 远端镜像摘要探测及 Nginx `/plugin/u<uid>/dockerctl/api/` 反代延迟。
-- **下一项具体工作**：进入 M2b（`pcbackup` 离线适配及状态迁移）。
+- 2026-11-20 22:54:48 提交9ac9c98 ：修复 目录完整性校验按文件名而非相对根目录路径排除元文件，导致子目录残留同名 `SHA256SUMS.txt` 或 `verification.json` 逃逸校验的问题
+- 2026-11-20 22:51:49 提交0fe9dc7 ：修复 部分场景下由仓库构建脚本显式传入空插件列表时，仍可构建空目录并覆盖旧目录的问题（直接取消空插件列表构建并在替换前校验暂存目录完整性）
+- 2026-11-20 21:56:52 提交826086f c43fe33 e5c8d90 ：修复 安装器覆写 systemd/Nginx 单元及凭据文件在磁盘写满时可能截断原文件、以及 Windows 下缺少 `O_BINARY` 将 LF 转为 CRLF 的问题，统一改为二进制原子替换并补齐跨平台测试
+- 2026-11-20 18:20:30 提交a0ad11b ：修复 115 与阿里云盘下载目录遍历遇到缺失或未知条目类型时静默跳过、误判为空目录并清空传输账本的问题
+- 2026-11-20 21:40:01 提交e6adcd0 270c341 8a2d92e 0175909 55fda3b ：修复 目录构建直接覆写输出目录及异常中断后可能误删有效备份或私钥的问题，改为先暂存构建再原子切换，并前置崩溃恢复与共享只读完整签名校验
+- 2026-11-20 16:28:48 提交6ab245d ：优化 下载后端状态轮询写盘策略，仅在任务字段实际变化时标记脏状态并持久化
+- 2026-11-20 16:17:28 提交ab04184 ：修复 PC 备份页面 CSP `connect-src` 拦截本机伴侣服务固定回环地址连接的问题
+- 2026-11-20 16:09:52 提交16163f7 ：修复 局域网登出在未获得服务端确认或 401 过期前即清除本地登录态的问题
+- 2026-11-20 17:45:39 提交33bded3 8412b33 ：修复 受管恢复与桥接迁移忽略 `systemctl` 返回码及崩溃后丢失待重载/重启意图的问题，改为先持久化意图标记再修改单元与令牌
+- 2026-11-20 17:44:55 提交9d44d21 2575fed ：修复 115 目录分页响应提前返回空页或非法 `count` 时误判为空目录并清空下载断点的问题
+- 2026-11-20 10:28:32 提交fc54e43 ：修复 安装失败回滚误停既有恢复服务、卸载缺少符号链接防护及 PC 备份提交阶段并发上传竞争的问题
+- 2026-11-20 09:29:33 提交f7d50e8 ：修复 插件签名包解压缺少严格路径校验与流式大小上限的问题，改为有界流式安全解压
+- 2026-11-20 09:00:00 提交feedb32 ：修复 Docker Compose 执行继承宿主机敏感环境变量，以及 PC 备份伴侣服务未响应取消与错误载荷的问题
+- 2026-11-19 16:17:46 提交09e0035 ：修复 插件中心内联挂载插件时若同步触发返回回调，未及时执行退出清理的问题
+- 2026-11-19 16:16:50 提交b8cd2fb ：修复 云盘删除任务写盘失败回滚时整表覆写队列、导致期间已出队的其他任务被重复入队的问题
+- 2026-11-19 16:15:01 提交7a95731 15a1193 aed287a ：修复 IPv4-translated 与 RFC 8215 本地 NAT64（`64:ff9b:1::/48`）SSRF 绕过、Compose 挂载绕过及 `/catalog/icons/` 路径穿越问题，对歧义 NAT64 网段直接拒绝
+- 2026-11-19 11:50:26 提交fff45ce ：修复 云盘传输并发围栏与回滚竞态、插件中心内联主题同步及 PC 伴侣构造函数令牌校验缺口
+- 2026-11-19 16:20:21 提交1da2579 aaffba6 ：修复 PR #30 前存量 `devicemanager` 状态文件升级迁移中断的问题，并统一服务端代理属性校验风格
+- 2026-11-18 17:52:59 提交f1d0d8e ：修复 网关转发剥离静态资源 `?v=` 缓存参数及接受含非法字符网关令牌的问题，损坏令牌启动时自动重建
+- 2026-11-18 17:49:28 提交fbc6b5f ：修复 PC 伴侣 `--companion-token-file` 未拦截符号链接/硬链接与控制字符令牌的问题
+- 2026-11-18 17:48:24 提交3cbea28 7c8f489 ：修复 令牌非恒定时间比较及 Unix Socket 生产模式未配置 `proxy_token` 时漏校 `cgi_proxy_token` 的问题
+- 2026-11-18 15:01:42 提交630e137 ：修复 会话吊销落盘失败时非溢出吊销记录丢失的问题，改为在内存中持续保留吊销状态
+- 2026-11-18 14:52:27 提交ce4c08c ：修复 PC 伴侣日志泄露外置令牌与 `devicemanager` 冗余会话代次字段，并新增独立 `_vendor` 运行时导入冒烟校验与显式 `nas_root` 参数
+- 2026-11-18 14:47:54 提交5e9bc1a ：优化 局域网登录全局冷却策略，豁免近期已认证的可信登录源并向前端返回限流作用域提示
+- 2026-11-18 14:44:58 提交4396871 ：修复 历史桥接单元仍指向旧版插件中心凭证路径的问题，自动迁移并升级 `devicemanager` 至 `1.0.0-hub.5`
+- 2026-11-18 14:44:58 提交3451a92 9fc5a56 ：修复 慢速 HTTP 请求体绕过读取超时及非法认证载荷误触发登录限流的问题，补充总读取截止时间并兼容模拟流对象
+- 2026-11-18 14:36:02 提交a046372 4070339 ：修复 会话吊销表满容与 Hub 会话代次来源分裂的问题，统一单一 `sessionEpoch` 真相源并在容量溢出时全通道递增代次
+- 2026-11-18 08:48:40 提交5d5c0f9 ：优化 三大服务端监听队列上限至 64，缓解并发突发连接被内核丢弃的问题
+- 2026-11-18 08:40:51 提交4bafab0 3ed502c ：优化 PC 伴侣服务为纯标准库零依赖单文件实现，移除命令行 `--companion-token` 暴露并提前拦截非法 Host/Origin 与慢速 POST 排空超时
+- 2026-11-18 08:38:48 提交2289496 2968b68 56db8e3 ：修复 云盘控制面与数据面绕过安全 opener、DNS 重绑定及已关闭 `HTTPError` 读取异常的问题，改为连接期固定已校验 IP 并全链路注入 `opener_factory`
+- 2026-11-18 08:32:00 提交d552edb ：新增 每插件独立网关代理令牌与 `vendorModules`/`_vendor` 自包含运行打包能力，解除子插件对 `plugin-hub` 目录的运行时耦合
+- 2026-11-18 08:25:23 提交4f91514 ：修复 Docker Compose `cap_add` 权限收敛不足的问题，改为最小白名单校验
+- 2026-11-18 08:24:18 提交b9064f4 ：修复 局域网登录限流非原子、锁内执行 PBKDF2 阻塞以及 TOTP 时钟回拨重放的问题
+- 2026-11-17 20:57:48 提交752500a dbacd2a b5ca9ec 6e8921d 93deaeb ：修复 全仓多轮安全自查暴露的 HTTP 帧边界、POST 排空超时、umask 0077 权限、符号链接父目录、DN 边界及 `SIGTERM` 优雅停机问题
+- 2026-11-17 18:58:59 提交f1e8bd8 1492df7 d2addb0 942cdbb ：修复 多轮自查暴露的 `rclone` 停机退出码归类、传输重定向/Range/IDN 规范化、代理隔离、115 非目录路径拦截及线程清理问题
+- 2026-11-17 18:59:00 提交a20c656 94a4f1b e798544 0afbb08 ：修复 前端多轮自查暴露的 ShadowRoot 主题与焦点隔离、空令牌同步、401/登出联动、图表有限值护栏、弹窗层级及实时日志路由问题
+- 2026-11-16 23:49:14 提交1652e8b f52634b d5ce776 7de54e9 ：修复 复审暴露的 `cgi_proxy_token` 与 `proxy_token` 分离、非 mTLS HTTPS 入口、Cookie/UID 规范化、注册表软链防护、认证代次轮转及崩溃日志问题
+- 2026-11-17 00:01:38 提交b177ba0 71465f3 ：修复 Docker Compose YAML 解析与 network/tmpfs/日志隔离，以及 WebDAV `rclone` 停机与并发隔离问题
+- 2026-11-17 00:45:35 提交352d9c1 3051c45 188e559 ：修复 云盘传输错误映射、生命周期围栏、清理结果代次回传、上传状态预记录及过期二维码淘汰问题
+- 2026-11-16 17:50:02 提交ae79dc2 ：修复 认证头信任边界与直连 mTLS 耦合问题，绑定网关代理令牌并在 Nginx 剥离客户端伪造头
+- 2026-11-16 17:36:49 提交cfcc5d4 d74cd58 ：修复 Docker 长耗时操作触发 503 网关超时及概览接口历史记录膨胀的问题，改为异步操作轮询与非阻塞栈读取
+- 2026-11-16 17:41:00 提交543627b 0ff35ce ：修复 云盘任务创建与退出接口未校验 `expectedAccountId` 与 `sessionEpoch` 导致跨账号误操作的问题
+- 2026-11-16 15:03:06 提交86d5f4c 982ee42 eedb90f d2cd00a aa3a113 ：修复 全仓复审暴露的 DEL 控制字符拦截、容器别名冲突、Compose 挂载回滚、磁力 BEP-9 解析、PC 备份目录 tombstone 恢复及已完成任务误暂停问题
+- 2026-11-16 15:43:54 提交9e3411a c90a644 eee2fb8 2826b72 ：修复 Docker Compose 更新直接覆盖线上配置及重试覆盖未确认候选文件的问题，改为独立暂存并在前端展示未确认部署状态
+- 2026-11-16 15:45:38 提交6fb6095 4a95f13 5731681 ef63bb4 ：修复 WebDAV 连接变更污染运行态、路由摘要未刷新、读写字节上限不对称及定时任务未在锁内复核到期状态的问题
+- 2026-11-16 15:53:56 提交2ad54ad 3009728 ：修复 PC 备份最新已提交会话重复提交不幂等，以及前端文件夹桥接与草稿路径丢失边界空格的问题
+- 2026-11-16 09:58:08 提交b7f93d7 2b1ef1e 35eb52b 4e8e168 ：修复 云盘、WebDAV、数据池沙箱与局域网登录密码中合法边界空格被意外裁剪的问题，并检测云盘下载目标冲突
+- 2026-11-16 09:50:22 提交f66ee37 1b41a42 8499ee0 4fd481b bd0b677 ：修复 云盘扫码重扫、OAuth 令牌刷新落盘失败回退、并发建任务与登出回滚竞态，以及建目录前未先校验云路径与账号状态的问题
+- 2026-11-16 10:00:21 提交e627536 ：修复 局域网登录非凭据错误被计入失败次数触发误限流的问题，改为仅无效密码或 TOTP 计入
+- 2026-11-16 06:47:54 提交9408523 29e38e4 2cadd19 ：修复 首轮全仓自查暴露的沙箱校验、HTTP 边界、原子落盘、TOTP 登录、原生桥接及各工作台定时/生命周期护栏问题
+- 2026-11-16 01:05:28 提交e6b0e40 c5256a3 ：修复 PC 备份 `relPath` 边界空格被裁切、清单目标重复及临时文件/tombstone 名称超出 255 字节 `NAME_MAX` 上限的问题
+- 2026-11-16 01:13:59 提交b994c3c 4fb6dc7 ebbd7e7 ：修复 云盘清理登出前未检查数据池就绪、任务未先落盘即入队及高频进度写盘放大问题
+- 2026-11-16 01:15:51 提交2f89357 b99e590 296497f ：修复 WebDAV 部分落盘产生无密码连接及写盘/调度失败后内存状态未回滚的问题，改为两阶段凭据提交与失败回滚
+- 2026-11-16 01:17:58 提交8ed1de5 84c3924 ：修复 Docker Compose 部署失败未还原旧定义、暴露未提交栈及镜像时间戳丢失数字时区偏移的问题
+- 2026-11-15 23:24:43 提交6b52e42 476955a ea73e6f ：修复 PC 备份等长大文件重试复用过期 `nasStat`、提交前删除缺少归属日志及崩溃残留未清理的问题
+- 2026-11-15 23:24:43 提交75d18fd 6ebfdfc 9bccd3c dd0ed2d ：修复 下载引擎在父子保存目录共存、离线清理、大清单读取与写盘失败下的兄弟文件保护、状态回滚及 qBittorrent `priority=0` 跳过问题
+- 2026-11-15 01:44:36 提交680f1ee d8479af ：修复 数据池与暂存区父目录链路在路径解析前未校验符号链接逃逸的问题
+- 2026-11-15 01:50:02 提交a0afa9c 4be19cd 29ae338 ：修复 PC 备份未认领文件保护、目录 tombstone 追踪、数据池离线删任务保留延迟清理及提交中途 `ENOSPC` 渐进式恢复问题
+- 2026-11-15 02:39:03 提交abe3d73 1a44a29 1db2e3f 1a9fbc6 0b04053 cc701fe 7b95862 ：修复 下载任务删文件前校验文件指纹、延迟取消后台回收、加任务前容量预检、零字节文件允许、校验快照卸载至 sidecar 及 qBittorrent 关联意图预持久化问题
+- 2026-11-15 02:20:41 提交6afa056 bd7a890 3cc2e6b 7be23ee 5a3e894 ：修复 云盘与 WebDAV 上传前未校验源目录可读、云盘自动重命名按 `remoteFileId` 对账、下载续传本地 SHA-1 复核及异常后保留定时重试的问题
+- 2026-11-14 20:57:39 提交1ada0a3 1ce5f42 51fb296 ：修复 数据池沙箱路径锚定不严与暂存区混入用户数据目录的问题，统一锚定 `/nas/pool0/<owner>/data` 并移除 `/MiShare`
+- 2026-11-14 21:11:50 提交895eb1a f5a75fe c44dbaf ab0bb85 ：修复 下载后端重启状态超限、删除已完成任务误删已有文件、延迟取消未持久化及重复磁力任务拦截问题
+- 2026-11-14 21:28:11 提交163b9a7 572e260 9f402e7 fe020f8 ：修复 PC 备份重叠目录检测未规范化路径、`.del` 覆盖、误归档外部目录及等长修改漏检问题
+- 2026-11-14 21:51:11 提交c99e427 8be259a b430770 ：修复 云盘跳过已提交上传前未核验远端文件存活，以及网络抖动误判令牌过期中断定时重试的问题
+- 2026-11-14 21:50:03 提交a5ecb23 ：修复 并发部署同名 Docker Compose 栈导致配置文件互相覆写的问题，改为按栈名串行加锁
+- 2026-11-14 21:56:45 提交9646fe1 ：修复 独立插件框架样式加载与 iframe 沙箱约束不足的问题，移除 `devicemanager` 宿主回退
+- 2026-11-14 18:08:01 提交afc0eff 84a8607 6d8f70b d5e0523 b063488 57d8408 7dcdd51 ：修复 qBittorrent 延迟入队标签持久化、WebDAV 异步互斥同步与卡死看门狗、PC 备份数据池暂存与文件/目录切换、云盘 PKCE 持久化与按账号串行续期问题
+- 2026-11-14 17:20:30 提交bd93f75 ：移除 意外纳入版本追踪的本地 `.opencode` 目录并补充 `.gitignore` 规则
+- 2026-11-14 11:46:47 提交395d5e4 93009ed 91493f9 ：移除 前端跨插件切换栏与市场顶栏快捷预览，将插件 UI 与插件中心解耦并确立严格单插件独立视图架构
+- 2026-11-14 11:52:50 提交100c19d 4b471f8 ：修复 原生网关 `/api/compose/up` 请求体上限不足、缺失浏览器 Origin 校验及未转发对端上下文的问题
+- 2026-11-14 12:34:57 提交7b57795 fc21472 7c50ec2 be60444 ：修复 部分损坏认证/冻结状态未 fail-closed、IPv6 内嵌与非规范 IPv4 SSRF 绕过、Compose 命名卷越权及多命名模式下误删已有文件的问题
+- 2026-11-14 00:24:11 提交4e14162 36c300e 0f7d8e2 753dfff b4f7abf 4af64f2 01db950 ：修复 Hub 安全状态目录与恢复扫描耦合、损坏 `lan-auth.json` 降级关闭 MFA、直连限流信任可伪造 `X-Real-IP` 及原生桥接门禁/体长/查询白名单缺口
+- 2026-11-14 08:42:12 提交67108a2 1f266f2 2327826 ba181e5 ：修复 Docker Compose 变量插值绕过、WebDAV 凭据未绑定远端源且缺少后台周期调度，以及 PC 备份过期会话回写（返回 409）问题
+- 2026-11-14 09:01:38 提交0d37adf 014c5ad 3766d99 9259a7f 383dc9c ：修复 Motrix 运行时探活端口冲突（迁至 `18123`）、磁力 tracker/BEP-9 SSRF 校验、qBittorrent HTTP 种子标签关联及状态实时对账问题
+- 2026-11-14 09:57:57 提交7fe2195 eee1f76 3c9b184 64d4810 76fd2f9 6cb5f69 c028c2f ：修复 115/阿里云盘 `wipeLocalData` 布尔校验、下载 `.part` 路径哈希防冲突、115 官方扫码状态轮询、重启任务自愈、CDN 合法 JSON 放行、跨轮增量清单与 `refreshToken` 自动续期问题
+- 2026-11-13 11:08:58 提交2f3ffec ad22e8f ：修复 Docker Compose 行正则审计易绕过及按容器 ID 操作可绕过 `miot_central` 保护的问题，改为严格 AST 解析与容器 ID 反查
+- 2026-11-13 15:04:55 提交ae98e84 8d7f83e 1302e11 ：修复 下载后端缺少真实 Motrix v2 HTTP RPC / qBittorrent WebAPI 驱动及完成清单校验的问题
+- 2026-11-13 22:00:45 提交33c1a50 e8caf91 4004118 f334f64 5ad0175 5a3dc7d 4895fec 5791867 d976726 ：修复 云盘后端模拟传输与协议缺口，落地 115/阿里云盘真实开放平台分片协议、会话代次围栏、刷盘检查点与 16 分片身份账本
+- 2026-11-13 12:38:06 提交d24f9fa eecf386 fbe558b ：修复 PC 备份大文件校验内存占用与清单读写上限不对称，改为 64 KiB 流式 SHA-256 与清单分拆，并修复分级风控丢失极端事件窗口的问题
+- 2026-11-13 10:36:37 提交a3a533f 8766ad9 787747d b94a9f8 dff23bd ：新增 全仓零信任安全基线核心模块（`hub/security.py`）与 7 款第一方后端服务（`115sync`、`aliyundrivesync`、`pcbackup` 及 PC 伴侣、`dockerctl`、`webdav`、`qbittorrent`、`motrix`）
 
-### M2b `pcbackup` 离线适配及状态迁移（2026-11-06）
+### M5a / M5b / M5c 前端 HyperGlass 工作台与零信任规范（PR #24–#29，2026-11-08 — 2026-11-13）
 
-- **分支 / PR**：`m2b-pcbackup`（PR #4）
-- **改动行为**：
-  - 新增 [`adapters/pcbackup/spec.json`](../adapters/pcbackup/spec.json)、[`xiaomi-pcbackup.service`](../adapters/pcbackup/xiaomi-pcbackup.service) 与 [`xiaomi-pcbackup.conf`](../adapters/pcbackup/xiaomi-pcbackup.conf)，将 `pcbackup`（`1.6.4-hub.1`，ID `96`，端口 `9303`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 全链路验证。
-  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `pcbackup` 首次从 `/home/<user>/plugin/pcbackup/etc` 到 `/data/backup/plugins/pcbackup/state` 的原子单向状态迁移（先停用旧 `pcbackup.service` 冻结写入，通过 `.state-migrate-*` 临时目录拷贝并原子替换；若在新服务启动前安装失败则自动清理新创建的 `state` 并还原旧服务，若新服务已启动则必须先确认新服务停止再回退程序并保留最新状态，停止确认失败时中止破坏性回退防止双写入者并发；若 `/data/backup/plugins/pcbackup/state` 已存在则绝不覆盖）。
-  - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `xiaomi-pcbackup.service`，新增 [`tests/test_pcbackup_adapter.py`](../tests/test_pcbackup_adapter.py)。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：13 项测试全部通过。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` 的签名目录，并验证隔离安装、状态迁移、升级不覆盖最新任务/断点、重启恢复与卸载保留用户状态。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机条件**：目标 NAS 上真实浏览器/原生桥接分块上传、`proxy_request_buffering off` 下的大目录增量与断点续传、`/nas/pool0/<user>/data` 实际落盘权限。
-- **下一项具体工作**：进入 M3a（`motrix` 离线适配）。
+- 2026-11-13 09:24:14 提交3681f60 e33c021 1d6e760 2759823 4f9d824 b1ab43e 3080c23 85d8dc0 ：新增 M5c 存储、容器、云盘同步、下载与 PC 备份 HyperGlass 前端工作台、纯状态机与 `AdaptivePicker`/`FolderBrowserModal` 基础组件
+- 2026-11-13 09:24:14 提交7dfb8b3 597ce9c 30cc2cd 8eb2b96 cd3a64a 98cb16d 83bb9e5 7c34d87 2d61875 ：修复 M5c 工作台 live/demo 模式数据串扰、未确认实时状态被误当真机事实展示，以及二维码过期触发与 ShadowRoot 焦点恢复问题
+- 2026-11-13 09:24:14 提交18615bf 8f6b0c0 76addf1 3e26878 5ad058c 3613dc7 5281b47 ：修复 PC 备份伴侣回环地址/`local_pc` 作用域与 CORS 预检契约不统一、CSS 变量选择器错位及受管端口与 `spec.json` 不一致的问题
+- 2026-11-13 09:18:47 提交94af5af ：新增 M5b 设备管家 HyperGlass 监控工作台与共享图表/进度条前端原语
+- 2026-11-13 09:18:47 提交3b0c2d4 d6c3178 18fdafa 332f048 b3e52f8 f3c8d68 ：修复 设备管家 UPS 策略并发解锁、单请求超时看门狗、单实例 `clientSeq` 乱序拒收（HTTP 409）与图表断档绘制问题并补齐 E2E 测试
+- 2026-11-09 15:10:05 提交7554528 ：修复 `docs/FRONTEND_STACK.md` 中受损的 UTF-8 乱码字符
+- 2026-11-08 21:16:00 提交20a8b6a ：新增 全仓前后端分离与前端零信任安全架构基线规范（Issue #25，`docs/SECURITY_ARCHITECTURE.md`）
+- 2026-11-08 19:06:10 提交7887ee6 8e82c5b 71a3e79 19f318b ：新增 M5a React + TypeScript + Vite 前端工程基座与插件中心切片，接通局域网登录、确定性构建门禁并清理过期吊销令牌
 
-### M3a `motrix` 离线适配（2026-11-06）
+### RP05 实机单入口验收与设计规范定稿（PR #11–#23，2026-11-07 — 2026-11-08）
 
-- **分支 / PR**：`m3a-motrix`（PR #5）
-- **改动行为**：
-  - 新增 [`adapters/motrix/spec.json`](../adapters/motrix/spec.json)、[`motrix-web-proxy.service`](../adapters/motrix/motrix-web-proxy.service) 与 [`xiaomi-motrix.conf`](../adapters/motrix/xiaomi-motrix.conf)，将 `motrix`（`0.3.30-hub.1`，ID `95`，端口 `8080`）纳入 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 默认构建列表与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 全链路验证。
-  - 更新 [`hub/installer.py`](../hub/installer.py) 支持 `motrix` 的持久化 `/data/backup/plugins/motrix/ws-ticket` 管理、`/data/motrix-server/data/operator-token` 读取、安装期调用 `patch-web-assets.py` 将前端静态资源打补丁后写入 `ui-cache/motrix` 与 `/home/<user>/plugin/motrix/src/ui`、接管归档旧 `/etc/nginx/conf.d/luci/motrix.conf` 与 `motrix-restore.service`、设置 `xiaomi-motrix.conf` 权限为 `0600`，在安装与开机恢复时协调 `motrix-server` 容器与 `ensure-egress.sh`，在安装就绪阶段双端校验容器端口 `127.0.0.1:8080/healthz` 与代理 Unix socket `/run/motrix-web-proxy/proxy.sock`（`/healthz`），并在卸载或安装失败回退时停止 `motrix-server` 容器（若停止确认失败则中止破坏性回退）。
-  - 更新 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 顺序包含 `motrix-web-proxy.service`，新增 [`tests/test_motrix_adapter.py`](../tests/test_motrix_adapter.py)。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：16 项测试全部通过。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）执行 `scripts/build_catalog.py` 构建含 `sysmon` + `dockerctl` + `pcbackup` + `motrix` 的四插件签名目录，并实测真实上游 `patch-web-assets.py` 资源补丁、隔离安装、重启恢复与卸载保留下载数据。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机条件**：目标 NAS 上 `ghcr.io/agalwood/motrix-server:2.0.0-beta.40` 容器实际运行、`iptables` `MOTRIX_EGRESS` 出网规则、真实 HTTP/BT 下载任务暂停继续与落盘、WebSocket `/rpc/events` 事件推送。
-- **下一项具体工作**：进入 M3b（按需插件契约兼容验证）。
+- 2026-11-08 12:50:35 提交ddbe211 ：新增 NAS 运行环境限制与直连/App 双入口前端策略规范（`docs/RUNTIME_CONSTRAINTS.md`）
+- 2026-11-08 12:11:24 提交6553d57 9fce638 997b08d 336d7f6 ：修复 旧版桌面端插件分类、设备管家内嵌容器导航及 Electron Shadow DOM 挂载与字体继承问题
+- 2026-11-08 00:17:21 提交2d1850b 81b9011 087adb9 ：修复 RP05 单入口受认证只读聚合与固件移除旧客户端条目的目录状态汇报问题
+- 2026-11-08 00:14:51 提交4b8a8a8 aa6b283 44989f0 ：新增 HyperGlass UI/UX 全端设计规范（Issue #12）与前端技术栈协同约定（Issue #16），并同步架构文档状态
+- 2026-11-07 18:54:16 提交c7c6305 e2929cf d08844a ：新增 115/阿里云盘账号隔离缺口记录、分级退出登录与候选 App ID 先验后存需求基线
 
-### M3b 市场内插件统一构建与兼容验证（2026-11-06）
+### M0–M4 基础架构、8 插件统一目录与设备管家整合（PR #1–#9，2026-11-06 — 2026-11-07）
 
-- **分支 / PR**：`m3b-market-plugins`（PR #6）
-- **改动行为**：
-  - 新增 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)（ID `11001`，端口 `18080`）、[`adapters/webdav/spec.json`](../adapters/webdav/spec.json)（ID `11003`，端口 `18120`）、[`adapters/qbittorrent/spec.json`](../adapters/qbittorrent/spec.json)（ID `11004`，端口 `18122`）、[`adapters/115sync/spec.json`](../adapters/115sync/spec.json)（ID `1000`，端口 `18115`）与 [`adapters/aliyundrivesync/spec.json`](../adapters/aliyundrivesync/spec.json)（ID `1002`，端口 `18117`），扩展 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 支持 `--market-dir` 与 `--allow-missing-rclone`，实现从两份锁定上游提交一并生成 9 款社区插件签名目录。
-  - 更新 [`hub/installer.py`](../hub/installer.py) 新增 `_install_requirements()`，支持 `115sync` 的 `requirements: "runtime/requirements.txt"` 校验与 `--target <release/lib>` 依赖安装；更新 [`hub/signing.py`](../hub/signing.py) 对 ELF 二进制及 `/bin/*` 赋予 `0755` 权限；更新 [`xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service) 的 `Before=` 覆盖 `nginx.service` 与全部 9 款受管插件服务，确保开机在 Nginx 与各插件服务启动前恢复 `/home/<user>/plugin/<uiKey>/src/ui`；新增 [`tests/test_market_plugins.py`](../tests/test_market_plugins.py) 并更新 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：19 项测试全部通过。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）执行 `scripts/build_catalog.py` 构建 9 款插件签名目录，完成全 9 款插件与官方应用（`baidupan`、`xunlei`）共存安装、模拟重启恢复与卸载保留持久化数据验证。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机与授权账户条件**：
-  - `115sync` / `aliyundrivesync`：需用户真实 115 OpenAPI / 阿里云盘扫码授权账户及外网可达环境以验证真实云端目录同步、断点续传与令牌刷新（未伪造授权完成）。
-  - `webdav`：需在 ARM64 NAS 真机放入经校验的 `rclone-v1.75.0-linux-arm64` 二进制（SHA-256 `a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a`）并验证客户端证书 DN 校验与远端 WebDAV 定时备份任务。
-  - `qbittorrent`：需在 NAS 真机 Docker 环境拉取 `ghcr.io/linuxserver/qbittorrent` 镜像并验证磁力/种子真实下载与 `--stop-owned` 容器回收。
-  - `devicemanager`：需在 NAS 真机验证 `/usr/sbin/smartctl` 磁盘健康与 `/data/docker/docker` 实时容器采样。
-- **下一项具体工作**：进入 M4（体验收敛、分类/状态元数据与可验证交付文档）。
-
-### M4 体验收敛、响应式插件中心与可验证交付（2026-11-06）
-
-- **分支 / PR**：`m4-experience-delivery`（PR #8）
-- **改动行为**：
-  - 为全部 9 款插件（[`adapters/*/spec.json`](../adapters/)）与 [`scripts/build_catalog.py`](../scripts/build_catalog.py) 增加统一分类（`monitoring`、`container`、`backup`、`download`、`files`）、独立同源导航元数据（`navigation.entryPath` / `sortid` / `urls`）及自动生成的 `SHA256SUMS.txt`；在 [`hub/installer.py`](../hub/installer.py) 中新增 `catalog_status()` 并在 [`hub/cli.py`](../hub/cli.py) 中新增 `status` 子命令。
-  - 新增自研插件中心服务 [`hub/server.py`](../hub/server.py)、响应式桌面/移动端前端 [`hub/web/`](../hub/web/)（含 `@media (max-width: 640px)` 窄屏布局、分类筛选、官方应用只读共存栏、独立同源打开入口与 CSRF 保护的安装/升级/卸载操作）及部署模板 [`adapters/hub-store/`](../adapters/hub-store/)。
-  - 新增发布包与仓库隐私/完整性校验器 [`scripts/verify_release.py`](../scripts/verify_release.py) 与回归测试 [`tests/test_m4_experience_and_delivery.py`](../tests/test_m4_experience_and_delivery.py)，更新 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [部署与回退计划](DEPLOYMENT.md)。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境 + GitHub Actions Ubuntu CI）：
-  - `python -X utf8 -m unittest discover -s tests -v`：本阶段当时的 23 项测试全部通过。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 9 款签名包并执行 `scripts/verify_release.py`，31 项文件校验和、分离签名、包内清单与隐私扫描全部通过。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机与授权账户条件**：真机客户端 WebView 渲染、真机重启与 OTA 兼容性、`115sync` / `aliyundrivesync` 真实云盘账号授权、`webdav` ARM64 `rclone` 真机运行及 `motrix` / `qbittorrent` 真机容器下载落盘。
-- **下一项具体工作**：执行 Issue #7（整合 `sysmon` 与设备管家为单一监控插件）。
-
-- 插件中心在身份冲突、缺少会话和 CSRF 错误时均在拒绝响应前只读取一次请求体。
-
-### Issue #7 整合 `sysmon` 与设备管家（2026-11-06）
-
-- **分支 / PR**：`fix/issue-7-unified-devicemanager`
-- **改动行为**：
-  - 批次 A：新增 [docs/MONITORING_MERGE.md](MONITORING_MERGE.md) 并更新 [docs/ARCHITECTURE.md](ARCHITECTURE.md)，明确 `devicemanager`（`1.0.0-hub.1`，ID `11001`，端口 `18080`）单一监控身份、`/data/plugin/xiaomi-device-manager/state/` 持久目录、接口契约（`GET /healthz`、`GET /api/live`、`GET /api/details`、`POST /api/ups/policy`）与默认关闭的 UPS 自动关机策略。
-  - 批次 B：新增 [`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py) 与 [`tests/test_devicemanager_monitoring.py`](../tests/test_devicemanager_monitoring.py)，实现单调时钟差分采样、多传感器温度与风扇转速、300s 缓存 + `smartctl -n standby,0` 休眠保护、10s 缓存 Docker 只读统计、60s/1440 点历史落盘与 `UpsMonitor`（默认关闭、连续 300s 阈值、同 `boot_id` 跨服务重启恢复、跨主机重启作废、30s 重试节流）。
-  - 批次 C：新增 [`adapters/devicemanager/xiaomi-device-manager.service`](../adapters/devicemanager/xiaomi-device-manager.service)、[`adapters/devicemanager/xiaomi-device-manager.conf`](../adapters/devicemanager/xiaomi-device-manager.conf) 与 [`adapters/devicemanager/ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`app.js`](../adapters/devicemanager/ui/app.js)），支持 `/plugin/<user>/devicemanager/*` 路由、客户端证书头校验、会话 Cookie + CSRF 令牌保护及桌面/窄屏仪表盘展示。
-  - 批次 D：新增原创图标 [`adapters/devicemanager/assets/devicemanager.png`](../adapters/devicemanager/assets/devicemanager.png)，更新 [`adapters/devicemanager/spec.json`](../adapters/devicemanager/spec.json)、[`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`hub/installer.py`](../hub/installer.py) 与 [`adapters/hub-restore/xiaomi-plugin-hub-restore.service`](../adapters/hub-restore/xiaomi-plugin-hub-restore.service)，一次性删除 `adapters/sysmon/` 与 `tests/test_sysmon_adapter.py`，将标准插件目录收敛为 8 款插件。
-  - 批次 E：更新全量离线测试、CI 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与交接文档，完成 8 插件目录构建、签名与隐私校验及生命周期验证。
-- **运行的验证与结果**（Windows 11 / PowerShell 7 / Python 3.14.10 / OpenSSL 3.5.9 离线环境）：
-  - `python -X utf8 -m unittest discover -s tests -v`：本阶段当时的 27 项测试全部通过。
-  - 使用本地检出的 `lvmaple/minas_plugin`（`3f53223f5325742cc48876ffd1f786c066e5603d`）与 `nijez/xiaomi-nas-plugin-market`（`8cce2f1340ab07221072abad272beee5e0f9c715`）构建 8 款签名包并执行 `scripts/verify_release.py`：28 项文件校验和、分离签名、包内清单与 59 项仓库源码隐私扫描全部通过。
-  - 文档相对链接校验与 `git diff --check`：通过。
-- **尚未验证的真机条件**：目标固件 UCI/传感器、SMART 休眠行为、Docker 只读统计、客户端认证与实际开机顺序；UPS 自动关机先使用模拟执行器验证，真实断电/关机须有明确测试授权。
-- 设备管家的 UPS 策略接口同样覆盖三种认证拒绝路径，拒绝响应前只读取一次请求体。
-- 合并后的主干共发现 30 项单元测试。下一项工作见上文“下一位智能体的首个任务”。
-
-## RP05 实机验收补记（2026-11-07）
-
-固件 1.0.9.464 上，社区市场和设备管家均能启动。正常目录更新期间，plugincenter 将用户列表中的两个社区条目标为已下架并执行卸载。后续客户端 info 查询对应的 CGI 响应错误码为 5000。原生客户端入口验收仍未通过。
-
-市场目录现在会区分本地托管记录与用户注册条目：注册条目消失后显示“客户端入口已移除”，保留卸载操作。下一步须确认独立于官方目录同步的受支持登记方式；系统启动脚本中的本地 MPK 安装用于系统插件，尚无证据表明社区签名包可通过该路径注册。
-
-### 单入口修复与远程验收（2026-11-08）
-
-- 分支：`codex/native-market-entry`。独立 CGI 保留固件认证，在读取层组合所有者的 `pluginhub` 列表和详情；不写用户列表或共享目录缓存。市场页面和后端逐次校验项目白名单。实现、资源清单及撤下步骤见 [单入口记录](NATIVE_ENTRY.md)。
-- 验证：新增 4 项和既有 5 项相关回归通过；NAS 官方 Lua 处理函数验收通过；真实 HTTPS 认证链、家人拒绝访问、官方刷新后立即读取均通过。用户已确认所有者手机移动网络打开成功。
-- 收尾：Nginx、Docker、社区市场 active，设备管家 inactive。部署基线仅留在设备项目备份目录；官方条目完整保留。无重启、无子插件部署。
-- 下一项：子插件仅采用社区托管状态与导航，随后分批实机验收；当前交付不声称全插件或重启/OTA 验收完成。
-
-### 旧前端客户端兼容与设备管家往返（2026-11-08）
-
-- 分支：`codex/legacy-client-navigation`。详细根因、资源变化与证据见 [旧前端客户端验收](LEGACY_CLIENT_ACCEPTANCE.md)。
-- 验证：19 项相关回归、固件 Lua 读取扩展、设备内认证链与四类客户端列表规则重放通过；正常官方刷新后两账户列表不变。手机图标及设备管家进入/返回已确认正常；最终桌面 GUI 结果待正常重开客户端后复核。
-- 收尾：两个项目服务、Nginx 和 Docker 均 active；设备管家版本 `1.0.0-hub.2`，官方用户列表仅保留原有官方键，市场为唯一原生入口。白名单及设备管家配置与签名状态保留。
-
-### M5a 前端工程基座与社区插件中心全链路切片（2026-11-08）
-
-- **分支 / PR**：`feat/m5a-hub-store-frontend`（PR #24）
-- **改动行为**：
-  - 建立前端工程基座（[`.nvmrc`](../.nvmrc)、[`package.json`](../package.json)、[`package-lock.json`](../package-lock.json)、[`tsconfig.json`](../tsconfig.json)、[`vite.config.mts`](../vite.config.mts)），配置 `base: "./"`、`build.target: "es2020"`、确定性输出至 [`hub/web/assets/hub-store.js`](../hub/web/assets/hub-store.js) 与 [`hub/web/styles.css`](../hub/web/styles.css)。
-  - 新增纯函数模块与 `node --test` 单元测试（[`frontend/src/lib/navigation.ts`](../frontend/src/lib/navigation.ts)、[`frontend/src/lib/modalStack.ts`](../frontend/src/lib/modalStack.ts)、[`frontend/src/lib/pluginCardState.ts`](../frontend/src/lib/pluginCardState.ts)），新增同步外链零闪烁初始化脚本 [`hub/web/theme-init.js`](../hub/web/theme-init.js)（遵循 `script-src 'self'` CSP，检测 `backdrop-filter: blur(16px)` 与触控能力，不因小米宿主标识误关闭模糊）。
-  - 实现 M5a 共享原语与 [`hub/web/`](../hub/web/) HyperGlass 社区插件中心：双主题色彩变量（Daylight Frosted Ceramic / Obsidian Liquid Glass）、固定 `16px` 像素排版基准、自绘双色调 SVG 图标体系（[`HyperGlassIcon.tsx`](../frontend/src/components/HyperGlassIcon.tsx)）、分段控制器（[`SegmentedControl.tsx`](../frontend/src/components/SegmentedControl.tsx)）、三段式多层模态框栈（[`ModalStack.tsx`](../frontend/src/components/ModalStack.tsx)，支持 `Tab` 焦点陷阱、`Escape` 逐层关闭与关闭后焦点归还触发控件）、单行官方应用只读共存栏与五态（含 `entry_missing`）插件卡片（[`PluginCard.tsx`](../frontend/src/components/PluginCard.tsx)，版本行内联 `[↑ 升级]` / `[↺ 回退至仓库版]`、`<button type="button">` 按钮契约及 `#managedPluginView` Shadow DOM `appendChild` + `ignore="true"` 子插件挂载）。
-  - 在 [`hub/native_entry.py`](../hub/native_entry.py)、[`hub/server.py`](../hub/server.py) 与 Nginx 反代模板中补齐无尾斜杠入口 `302` 规范化重定向（保留 query string）、`/assets/*` 与 `/theme-init.js` 静态资源类型及 `Cache-Control: no-store`，并新增局域网直连白名单管理员登录/登出接口（`POST /api/auth/login`、`POST /api/auth/logout`）。
-- **运行的验证与结果**：
-  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 类型检查、12 项前端纯逻辑单元测试与 Vite 生产构建全部通过。
-  - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含 `test_frontend_build_gate.py` 锁定 Node 22 / `npm ci` / `typecheck` / `test:unit` / `build` 与产物一致性门禁）（含无尾斜杠重定向、受管子插件 Shadow DOM 挂载与清理、局域网直连登录/CSRF 校验及离线发布包校验）全部通过。
-  - Playwright 真实浏览器（桌面 `1440x900` 与窄屏 `390x844`）端到端验证：从无尾斜杠 `/plugin/u10001/pluginhub?from=test` 启动真实 `hub/server.py`，验证 `302` 重定向、相对路径静态资源与 API 请求、亮暗主题切换、键盘打开卸载确认弹窗、`Tab` 焦点循环、`Escape` 单层关闭与焦点归还触发按钮，控制台零报错。
-- **尚未验证的真机条件**：新构建 `hub/web/` 产物尚未推送至真机部署目录进行小米桌面端/手机端 WebView 实机回归。
-- **下一项具体工作**：推进 **Issue #25 · 全仓前后端分离与前端零信任安全架构规范落盘** 及后续模块量尺与 **M5b · 监控工作台切片**。
-
-### Issue #25 全仓前后端分离与前端零信任安全架构规范落盘（2026-11-08）
-
-- **分支 / PR**：`docs/issue-25-security-architecture`
-- **改动行为**：
-  - 新增 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)，将 Issue #25 定稿的“一文双层”全仓安全架构规范（6 条上位安全公理、8 个工程控制维度、7 项模块与 PR 必过安全门禁及三步推进路线）正式固化为仓库权威文档。
-  - 更新 [AGENTS.md](../AGENTS.md)、[README.md](../README.md) 与 [docs/ARCHITECTURE.md](ARCHITECTURE.md)，建立安全架构基线的阅读入口与技术边界索引。
-- **运行的验证与结果**：
-  - 全仓 Markdown UTF-8 编码无损校验（零 `\ufffd` 替换字符）、相对链接可达性校验与 `git diff --check` 全部通过。
-  - `python3 -X utf8 -m unittest discover -s tests -v` 全量单元与集成测试通过。
-- **尚未验证的真机条件**：本批次为纯架构规范文档落盘（第一步“锁定尺子”），各存量模块的实际合规差距（Gap List）与固件 `DEV_TYPE` 等标记为 `[EVIDENCE_PENDING]` 的底层证据将在第二步“全面量尺”及实机阶段逐项核验。
-- **下一项具体工作**：按 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) §4.2 开展存量模块安全合规量尺（Gap List）并推进 **M5b · 监控工作台切片**。
-
-### M5b 监控工作台切片与共享图表/进度条原语闭环（2026-11-08）
-
-- **分支 / PR**：`feat/m5b-devicemanager-frontend`（PR #27）
-- **改动行为**：
-  - 新增纯逻辑与状态派生模块 [`frontend/src/lib/deviceManagerState.ts`](../frontend/src/lib/deviceManagerState.ts) 及单元测试 [`frontend/src/lib/deviceManagerState.test.ts`](../frontend/src/lib/deviceManagerState.test.ts)：
-    - 双通道单调递增请求序号追踪器（`createPollingSequenceTracker` / `issueChannelRequest` / `acceptChannelResponse`），严格按通道请求序号丢弃乱序旧响应，不依赖 `sampledAtMs` 墙钟比较（消除 NTP/手动时钟回拨导致前端界面冻结风险，符合 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) §3.4）。
-    - 三语义进度条状态模型（`deriveProgressBarModel`）：覆盖容量/负载型（`< 75%` 常规、`75%–89%` 琥珀预警、`>= 90%` 绯红告警 + 文字标签）、任务完成度型（`0%–99%` 主色蓝、`100%` 未经服务端确认保持主色蓝并标注 `已传输 100% · 正在确认`、仅服务端确认 `completed` 转翡翠绿 `已完成`）与 UPS 关机倒计时型（按 `elapsedSec / shutdownAfterSec` 从左向右填充，始终采用高显著度红橙渐变并显示 `预计 MM 分 SS 秒 后安全关机` 与 `已等待 MM 分 SS 秒 / 阈值 05 分 00 秒`）。
-    - UPS 三维正交状态模型（`deriveUpsPanelModel`）：解耦供电来源（`ADAPTER | UPS`）、硬件健康（`HEALTH | UNHEALTH`）与保护策略开关（`policyEnabled`），在 `state === "UPS"` 或 `health === "UNHEALTH"` 时自动将 UPS 面板动态顶置（Top-Promotion）至 6 卡片概览区上方，并明确说明关闭策略开关后立即清除倒计时且后续断电不再自动关机。
-    - 分区缓存新鲜度时间戳、SMART `standby: true` 磁盘休眠保护提示（`休眠中 · 本次未读取 SMART（未唤醒磁盘）`）、`miot_central` 系统核心容器受保护徽标与 24 小时交互趋势图几何计算及跨轮询锁定采样点对账（`deriveChartGeometry` / `reconcileSelectedPoint`）。
-  - 新增共享原语 [`frontend/src/components/ProgressBar.tsx`](../frontend/src/components/ProgressBar.tsx)、[`frontend/src/components/InteractiveChart.tsx`](../frontend/src/components/InteractiveChart.tsx)（外层毛玻璃卡片 + 内层 `--surface-recessed` 高对比度凹槽画布、支持鼠标悬停十字准星与移动端点击锁定采样点、`touch-action: pan-y` 保留纵向滚动、轮询刷新不重置选中点），并在 [`frontend/src/components/HyperGlassIcon.tsx`](../frontend/src/components/HyperGlassIcon.tsx) 中补齐硬件与遥测自绘双色调 SVG 图标。
-  - 新增 [`frontend/src/DeviceManagerApp.tsx`](../frontend/src/DeviceManagerApp.tsx) 与独立入口 [`frontend/src/devicemanager-main.tsx`](../frontend/src/devicemanager-main.tsx)，更新 [`vite.config.mts`](../vite.config.mts)、[`adapters/devicemanager/ui/`](../adapters/devicemanager/ui/)（[`index.html`](../adapters/devicemanager/ui/index.html)、[`app.js`](../adapters/devicemanager/ui/app.js)、[`standalone.js`](../adapters/devicemanager/ui/standalone.js)、[`theme-init.js`](../adapters/devicemanager/ui/theme-init.js)、[`styles.css`](../adapters/devicemanager/ui/styles.css)、[`assets/devicemanager.js`](../adapters/devicemanager/ui/assets/devicemanager.js)）与 [`tests/test_frontend_build_gate.py`](../tests/test_frontend_build_gate.py)，使 `npm run build` 同时生成 `hub/web/` 与 `adapters/devicemanager/ui/` 两个完全独立的静态资源闭包，同时支持独立路由（`/plugin/<uid>/devicemanager/`）与插件中心 `#managedPluginView` Shadow DOM 挂载及清理。
-- **前后端分离与后端交接说明**：
-  - **M5b 后端契约核对**：现有 [`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py) 的 `GET /api/live`、`GET /api/details`、`POST /api/ups/policy` 与嵌套静态资源解析（`_resolve_static` 支持 `ui/assets/devicemanager.js`、`ui/theme-init.js`、`ui/styles.css`）已完整满足 M5b 前端全部数据与安全头（`script-src 'self'; style-src 'self'`）需求，无需大规模后端改造。
-  - **留待后端专项智能体跟进的事项**（按计划在 M5b、M5c 前端完成后统一处理）：
-    1. 历史代码安全基线合规修正：对照 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 对 M5a 及更早阶段遗留的后端/脚本模块开展系统性量尺与修正。
-    2. M5c 各业务插件后端配合项：`115sync` / `aliyundrivesync` 的按云盘账号隔离任务/断点及两级退出登录 API（见上文“M5 云盘退出登录与重新授权”章节）、`dockerctl` 预设应用目录与容器操作错误原因枚举、`webdav` 与 `pcbackup` 路径/操作意图白名单校验。
-- **运行的验证与结果**：
-  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 类型检查、24 项前端纯逻辑单元测试（5 个测试套件）与双端静态闭包生产构建全部通过。
-  - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含扩展后的 `test_frontend_build_gate.py`、`test_devicemanager_monitoring.py`、`test_native_entry.py` 及 `tests/device_manager_view.cjs`）全部通过。
-  - Playwright 真实无头浏览器（桌面 `1440×900` 与移动端 `390×844`）端到端验证：验证 6 卡片 Bento 实时遥测、UPS 正常市电底置与断电倒计时自动顶置（`top-promoted` / `case_b_ups_countdown`）、24 小时凹槽趋势图渲染、SMART 休眠保护横幅、Docker `miot_central` 系统受保护徽标、深浅色主题切换及移动端 `390px` 视口零横向溢出（`scrollWidth === innerWidth === 390`），控制台零报错。
-- **尚未验证的真机条件**：新构建的 `adapters/devicemanager/ui/` HyperGlass 静态资源尚未推送至 RP05 真机进行小米客户端 WebView 实机回归。
-- **下一项具体工作**：推进 **M5c · 存储、容器、同步与备份工作台切片（`dockerctl`、`pcbackup`、`webdav`、`115sync`、`aliyundrivesync`）**。
-
-### M5c 存储、容器、同步、下载与备份工作台切片（2026-11-09）
-
-- **分支 / PR**：`feat/m5c-workbenches-frontend`（PR #29，基于 `feat/m5b-devicemanager-frontend` 堆叠构建，零触碰 M5b 专有源码文件）
-- **改动行为**：
-  - 新增纯逻辑状态机模块 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 与单元测试 [`frontend/src/lib/m5cWorkbenches.test.ts`](../frontend/src/lib/m5cWorkbenches.test.ts)：
-    - `AdaptivePicker` 纯逻辑：第 II 类 3D 滚轮（`computeWheelViewport`：首尾边缘显示 3 项、居中显示 5 项，`stepWheelIndex`）与移动端草稿缓冲状态机（`openMobilePickerDraft` / `updateMobilePickerDraft` / `cancelMobilePickerDraft` / `confirmMobilePickerDraft`，取消回退、确定提交）。
-    - Type B 任务完成型进度条状态机（`resolveTaskProgressPresentation`）：`0%–99%` 传输中保持主色蓝，`100%` 未经服务端校验确认时保持主色蓝并标注 `已传输 100% · 正在确认`，仅当服务端返回 `serverConfirmedCompleted: true`（`completed`）时转为翡翠绿 `已完成`。
-    - `webdav` 任务表单与目录路由状态机（`createInitialWebdavTaskForm` / `setWebdavDirection` / `setWebdavConnection` / `setWebdavDirectoryPath` / `computeWebdavRouteSummary` / `canSaveWebdavTask`）：切换备份方向动态对调摘要中 `NAS (<路径>)` 与 `<连接名> (<路径>)` 的来源/目的地位置且不清空已选路径；切换远程连接立即清空原连接下的远程目录、更新占位提示并在重选前禁用 `[保存任务]`。
-    - `dockerctl` 容器与镜像纯逻辑（`isProtectedDockerContainer` 识别 `miot_central` 受保护系统核心容器、`sortDockerImages` 支持 `最近拉取 / 最早拉取 / 创建时间`、`DOCKER_RESTART_POLICY_OPTIONS` 双行说明选项）。
-    - `pcbackup` 跨端防呆纯逻辑（`PC_BACKUP_STEP_1_TITLE = "1 · 选择这台电脑上的源目录"`、`resolvePcBackupSourceStepMode` 桌面端本机目录选取 vs 移动端显示跨设备提示 `请在要备份的电脑上打开桌面客户端，选择源目录`）。
-    - `qbittorrent` / `motrix` 下载工作台纯逻辑（`filterDownloadTasks` 四态 1-Tap 筛选 `全部 / 下载中 / 已完成 / 已停止`、`stepSpeedLimitValue` 速率限额步进计算）。
-    - `115sync` / `aliyundrivesync` 云盘同步五态状态机（`startVerifyAppId` / `resolveVerifyAppIdFailure` / `resolveVerifyAppIdSuccess` 先验后存机制、`connectCloudSyncAccount` / `getActiveAccountTasks` 按 `accountId` 严格隔离任务、`getCloudLogoutModalPresentation` / `executeCloudLogoutSuccess` 两级退出登录原地互斥切换文案与按钮及 3 类失败恢复动作、`getCloudExceptionPresentation` 三类异常分流）。
-  - 新增共享原语 [`frontend/src/components/AdaptivePicker.tsx`](../frontend/src/components/AdaptivePicker.tsx)（桌面端锚定毛玻璃浮层 + 视口底部智能向上翻转、移动端底部抽屉仅顶部单操作栏 `取消 | 标题 | 确定`，严禁底部重复按钮栏）与 [`frontend/src/components/FolderBrowserModal.tsx`](../frontend/src/components/FolderBrowserModal.tsx)（支持嵌套于父级任务弹窗之上、`Escape` 仅关闭最顶层目录弹窗并将焦点精确归还触发按钮）。
-  - 新增 7 款 M5c 插件的 HyperGlass 工作台组件与统一宿主：
-    - [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx)（`dockerctl`）
-    - [`frontend/src/workbenches/PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx)（`pcbackup`）
-    - [`frontend/src/workbenches/WebdavWorkbench.tsx`](../frontend/src/workbenches/WebdavWorkbench.tsx)（`webdav`）
-    - [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx)（覆盖 `qbittorrent` 与 `motrix`）及 Motrix 双主题 CSS 变量桥接样式表 [`adapters/motrix/xiaomi-theme.css`](../adapters/motrix/xiaomi-theme.css)
-    - [`frontend/src/workbenches/CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx)（覆盖 `115sync` 与 `aliyundrivesync`）
-    - [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 并在 [`frontend/src/App.tsx`](../frontend/src/App.tsx) 中完成挂载闭环（支持从插件卡片打开、顶栏 `[插件工作台]` 入口及 `?workbench=<id>` 直达参数）。
-- **前后端分离与留待后端专项智能体实现的 API 交接清单**：
-  - 本次 M5c 严格聚焦前端工作台与状态机闭环；对于需要较大规模新建或改造的后端接口，前端已采用确定性状态契约与优雅降级占位，请后端专项智能体按以下契约对接：
-    1. **`115sync` 与 `aliyundrivesync` 后端接口改造**（对照上文“M5 云盘退出登录与重新授权”章节）：
-       - **App ID 先验后存接口（建议 `POST /api/app-id/verify`）**：接收候选 `{ appId: string }`，在内存中向对应网盘开放平台发起设备码预校验；仅验证通过后才持久化更新 `app_id` 并清理旧授权会话；若返回 `invalid_app_id`（映射前端 `此 App ID 不可用，请核对后重新输入`）或 `network_error`（映射前端 `暂时无法验证，请重试`），严禁覆盖磁盘已保存的 `savedAppId` 与当前活跃账号会话。
-       - **按云盘账号（`account_id`）隔离任务、断点与缓存（`GET /api/status`、`GET /api/tasks`、`POST /api/tasks`）**：任务、增量清单、目录缓存与断点记录必须绑定网盘提供商返回的稳定 `account_id`；切换或新登录账号 B 时严禁返回账号 A 的任务记录。
-       - **两级退出登录接口（建议 `POST /api/auth/logout`，请求体 `{ wipeLocalData: boolean }`）**：
-         - `wipeLocalData: false`（默认一级退出）：阻止新调度、暂停当前账号排队/运行中任务并持久化断点进度，随后销毁本机登录令牌（保留 `savedAppId`）；若暂停/保存断点失败则返回 `pause_failed`，保留已连接态供前端触发 `[重试]`。
-         - `wipeLocalData: true`（二级清理退出）：停止当前账号全部任务，删除该账号的任务记录、断点、目录缓存与未完成临时分片，保留已同步完成的本地/云端文件与 `savedAppId`，并在响应或状态接口中提供已完成目录汇总 `completedPaths: Array<{ side: "NAS" | "CLOUD", path: string }>`；若部分清理未完成则返回 `cleanup_incomplete`，保留恢复上下文供前端触发 `[继续清理]`。
-       - **状态异常枚举字段**：在 `GET /api/status` 中区分 `app_id_invalid`（`App ID 已失效`）、`auth_expired`（`授权已失效`）与 `network_unreachable`（`暂时无法连接`）。
-    2. **`pcbackup` 本机目录选择桥接与分块确认状态**：
-       - 桌面端本机文件夹选取**严禁调用发往远端 NAS 同源的相对路径 `./api/select-folder`**，改为优先调用小米桌面客户端宿主注入的 `window.xiaomiPcBackupBridge.selectFolder()` IPC，次选请求这台电脑本机环回伴侣服务 `POST http://127.0.0.1:19303/api/select-folder`（必须携带请求头 `X-PCBackup-Companion-Token: <本机伴侣配对码>`，且响应必须显式返回 `{ ok: true, path: string, deviceScope: "local_pc" }`；对缺失/未知 `deviceScope`、`deviceScope: "nas"` 或 `401/403` 严格执行 fail-closed 拒绝）；当分块上传达 `100%` 但服务端尚在合并校验时返回 `status: "confirming", serverConfirmedCompleted: false`，校验落盘完成后返回 `status: "completed", serverConfirmedCompleted: true`。
-    3. **`webdav`、`dockerctl`、`qbittorrent`、`motrix` 后端安全基线收口**：
-       - 对照 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 落实路径规范化与挂载根目录白名单校验、`miot_central` 容器后端拒止停删保护、操作错误原因枚举化返回。
-- **运行的验证与结果**：
-  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 类型检查、42 项前端纯逻辑单元测试（6 个测试套件，含新增的 10 项 `m5cWorkbenches.test.ts` 测试）与生产构建全部通过。
-  - `python3 -X utf8 -m unittest discover -s tests -v`：40 项单元与集成测试（含 `test_frontend_build_gate.py` 产物哈希一致性门禁）全部通过。
-  - Playwright 真实无头浏览器（桌面 `1440×900` 与移动端 `390×844`）端到端验证：逐一验证 `dockerctl`（`miot_central` 受保护禁用启停、第 III 类双行重启策略选择器、第 II 类桌面毛玻璃浮层与移动端 `390×844` 3D 滚轮底部抽屉排序）、`webdav`（新建任务方向切换动态对调来源/目的地、切换远程连接自动清空远程目录并禁用保存、嵌套 `FolderBrowserModal` 按 `Escape` 仅关闭内层目录弹窗且焦点精确归还 `#webdav-select-remote-dir-btn`）、`qbittorrent` / `motrix`（第 I 类分段筛选、`100% · 正在确认` Type B 进度条、`MiB/s` 步进限速器）、`115sync` / `aliyundrivesync`（两级退出弹窗勾选复选框原地互斥替换文案/按钮与已完成路径清单、`#FFFFFF` 纯白静区二维码、次账号 `还没有同步任务` 严格账号隔离、三类异常分流）以及 `pcbackup`（桌面端源目录选择器 vs 移动端 `390×844` 跨设备提示卡片），桌面与移动端 `390px` 视口均零横向溢出（`scrollWidth === innerWidth === 390`），控制台零报错。
-- **尚未验证的真机条件**：M5c 工作台静态产物尚未推送至 RP05 真机部署目录及真实云盘开放平台账户下进行实机联调。
-- **下一项具体工作**：由后端专项智能体按上文交接契约完成 M5c 后端 API 实现与历史后端代码 [docs/SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md) 合规修正。
-
-
-### 2026-04-12 — M5c 工作台 PR #29 评审意见收口与 #27 合并冲突解决
-
-- **完成内容**：
-  - **合并冲突解决（与 PR #27 `feat/m5b-devicemanager-frontend` 对齐）**：将 `origin/feat/m5b-devicemanager-frontend` 最新修订（含 `DeviceManagerRuntimeController` 慢轮询防饥饿、GET/POST 乱序防护与客户端实例标识隔离）合并入 `feat/m5c-workbenches-frontend`，重新编译生成 `hub/web/assets/hub-store.js` 与 `adapters/devicemanager/ui/assets/devicemanager.js` 并通过 `test_frontend_build_gate.py` 产物哈希门禁。
-  - **显式运行模式边界（`WorkbenchExecutionMode: "live" | "demo"`，回应评审 [P1] #1）**：
-    - 在 [`frontend/src/App.tsx`](../frontend/src/App.tsx) 中修复插件打开分流：非预览态下优先调用宿主注入的 `window.openManagedPlugin` 打开真实受管插件入口；仅在 Hub 预览模式（`isPreview === true`）、显式 `?demo=1` / `?mode=demo` 参数或未注入宿主桥接时进入本地 M5c 工作台宿主。
-    - 在 [`frontend/src/workbenches/M5cWorkbenchHost.tsx`](../frontend/src/workbenches/M5cWorkbenchHost.tsx) 与 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中建立 `live`（真实设备模式）与 `demo`（交互演示沙箱）双模式边界：在 `live` 模式下当对应后端写接口尚未就绪或不可达时，所有写操作（App ID 验证保存、扫码登录/退出清理、容器启停/策略变更/镜像拉取/Compose 部署、PC 增量备份任务创建、WebDAV 任务保存、下载任务新增/暂停/完成确认）均明确拒绝在前端伪造成功状态并给出阻断提示；在 `demo` 模式下展示醒目横幅 `交互演示模式 · 非真实 NAS 设备状态`，所有演示流转均带 `[演示模拟]` 前缀，并在云盘二维码下方标注 `演示示意图形 · 非真实开放平台授权二维码`。
-  - **云盘退出登录超时恢复语义修复（回应评审 [P1] #2）**：
-    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增纯函数 `executeCloudLogoutRecoveryAction`，并在 [`frontend/src/workbenches/CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx) 中将恢复按钮 `[data-testid="cloudsync-logout-recovery-action-btn"]` 与主确认按钮解耦：当 `logoutFailure === "timeout_unknown"` 时点击 `[↻ 刷新状态]`（`refresh_status`）仅执行状态对账并关闭超时警告，严格保留当前账号已连接态及该账号下的全部任务记录（即使此前勾选了 `同时清理本机同步记录与缓存` 亦绝不误删任务或强制登出）；仅 `continue_cleanup` 与 `retry_logout` 在对应恢复分支下执行清理或重试退出。
-  - **PC 增量备份本机目录桥接防伪造（回应评审 [P1] #3，后续已收口为桌面宿主 IPC / 本机 `127.0.0.1:19303` 环回桥接）**：
-    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `resolvePcBackupFolderBridgeOutcome`，并在 [`frontend/src/workbenches/PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx) 中将初始 `localPcPath` 置空（`""`）：当本机桥接（`window.xiaomiPcBackupBridge.selectFolder()` 或 `http://127.0.0.1:19303/api/select-folder`）失败、超时、缺少配对令牌或未显式返回 `deviceScope === "local_pc"` 时，前端立即展示桥接错误卡片 `[data-testid="pcbackup-bridge-error"]`，绝不回退填入示例路径 `D:\CreativeWorkspace\2026_Design_Source`，且在未选择有效源目录时保持 `[启动增量备份任务]` 按钮禁用；仅在 `demo` 沙箱模式下提供显式按钮 `[填充演示源目录（仅沙箱演练）]`。
-  - **Type B 任务完成型进度条单一权威判据收口（回应评审 [P2] #4）**：
-    - 修正 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中 `resolveTaskProgressPresentation`：移除 `|| status === "completed"` 短路条件，仅当 `serverConfirmedCompleted === true` 且 `percent >= 100` 时才返回翡翠绿 `tone: "success"` 与 `已完成`；即便传入 `status === "completed"` 但 `serverConfirmedCompleted === false`，仍严格保持科技蓝 `已传输 100% · 正在确认`。同时在 `DownloadWorkbench.tsx` 的 `live` 模式下隐藏前端伪造确认按钮。
-  - **下载链接任务名容错解码（回应评审 [P2] #5）**：
-    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `safeDecodeUriComponent` 与 `inferDownloadTaskName` 并在 [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 中替换裸 `decodeURIComponent`：对含裸 `%`（如 `https://example.org/100%-complete.zip`）或截断 UTF-8 序列（如 `%E0%A4%A`）的链接安全回退保留原字符并正常解码其余合法百分号序列，彻底消除 `URIError` 崩溃。
-  - **全量弹窗与移动端底部抽屉的键盘 `Escape` 栈式关闭及焦点环管理（回应评审 [P2] #6）**：
-    - 新增 [`frontend/src/components/useModalKeyboardFocus.ts`](../frontend/src/components/useModalKeyboardFocus.ts) 并在 `CloudSyncWorkbench`、`WebdavWorkbench`、`DownloadWorkbench`、`DockerWorkbench`、`FolderBrowserModal` 与 `AdaptivePicker` 移动端底部抽屉中统一接入：基于 `pushTransientModalLayer` / `isTopTransientModalLayer` 维护全局瞬态浮层栈，按 `Escape` 仅关闭当前最顶层弹窗/抽屉（如先关闭内层 `FolderBrowserModal` 并将焦点归还 `#webdav-select-nas-dir-btn` / `#download-choose-folder-btn`，再次按 `Escape` 才关闭外层任务弹窗并归还触发按钮焦点），同时提供初始焦点进入与 `Tab` / `Shift+Tab` 焦点环锁定。
-- **运行的验证与结果**：
-  - `npm run typecheck && npm run test:unit && npm run build`：TypeScript 零错误，47 项前端单元测试（6 个测试套件，含针对上述 6 项评审意见新增的专项回归断言）与生产构建全部通过。
-  - `python3 -X utf8 -m unittest discover -s tests -v`：41 项 Python 单元与集成测试（含 `test_frontend_build_gate.py` 产物哈希门禁）全部通过。
-  - Playwright 真实浏览器（`1440×900` 桌面端与 `390×844` 移动端）回归验证：逐一实测 `pcbackup` 桥接失败零伪造路径且禁用提交、`115sync` 超时态点击 `↻ 刷新状态` 保持已连接且 4 条任务完整保留、`qbittorrent` 输入 `https://example.org/100%-complete.zip` 正常创建 `100%-complete.zip` 任务、`webdav` 与 `qbittorrent` 双层嵌套弹窗连续按 `Escape` 逐层关闭且焦点精确归还触发按钮、移动端 `390×844` `AdaptivePicker` 底部抽屉 `Escape` 关闭，控制台零未捕获异常。
-
-
-### 2026-04-12 — M5c 工作台 PR #29 第二轮复审（A–E）收口与架构交付边界说明
-
-- **完成内容**：
-  - **`[P1]` A. 真实设备模式 (`live`) 零演示种子数据与 `demo ↔ live` 状态严格隔离**：
-    - `createInitialCloudSyncState(providerId, executionMode)` 在 `executionMode === "live"` 时返回纯净的 `phase: "unconfigured"` 初始态（`savedAppId: ""`、`activeAccount: null`、`knownAccounts: {}`、`tasksByAccountId: {}`），绝不渲染模拟已连接账号、虚构容量或伪完成任务。
-    - `DockerWorkbench`、`DownloadWorkbench`、`WebdavWorkbench` 与 `PcBackupWorkbench` 在 `live` 模式下均初始化为空列表并展示真实空态提示（`*-live-empty-state`），仅在 `demo` 模式下加载演练种子数据。
-    - `M5cWorkbenchHost` 对所有子工作台按 `${pluginId}-${executionMode}` 绑定 React `key` 并在各工作台内监听 `executionMode` 切换重置状态，杜绝 `demo → live` 切换时残留演示状态。
-  - **`[P1]` B. 收口全量可变控件与故障演练触发器的 `live / demo` 门禁**：
-    - `WebdavWorkbench` 的「启用 HTTPS 加密访问」与「家庭访客只读沙箱权限」开关、`DownloadWorkbench` 的全局下载/上传限速 `-/+` 步进器以及 `FolderBrowserModal` 的「新建子目录」（`resolveCreateSubfolderAttempt`）在 `live` 模式下均接入统一门禁 `formatWorkbenchMutationFeedback`，未连接后端接口时拒绝在前端假生效并展示明确告警。
-    - `CloudSyncWorkbench` 的 3 项状态巡检演练按钮、App ID 错误模拟按钮、二维码过期模拟按钮及退出弹窗的 3 项异常恢复演练按钮均严格限定在 `executionMode === "demo"` 下渲染与触发。
-  - **`[P2]` C. `timeout_unknown → ↻ 刷新状态` 三态对账语义（禁止将“未确认已退出”伪装为“已确认仍在线”）**：
-    - 在 `executeCloudLogoutRecoveryAction` 中引入 `CloudLogoutReconciliationStatus`（`"confirmed_connected" | "confirmed_logged_out" | "unavailable"`）：`live` 模式下当状态查询接口不可达/无回执时默认走 `"unavailable"`，返回 `outcome: "reconciliation_unavailable"`，**保留 `logoutFailure: "timeout_unknown"` 与本地任务记录不变**，并明确提示“账号状态查询接口不可达，尚未核实服务端是否已完成退出”；仅在收到服务端权威回执或处于 `demo` 沙箱时才解除超时未知态。
-  - **`[P2]` D. 显式 `?demo=1` / `?mode=demo` 在宿主桥接存在时的打开优先级**：
-    - 在 `frontend/src/lib/m5cWorkbenches.ts` 中新增 `isExplicitDemoSearch` 与 `resolvePluginOpenRoute` 并接入 `frontend/src/App.tsx` 的 `handleOpenPlugin`：当 URL 显式携带 `?demo=1`、`?demo=true` 或 `?mode=demo` 时，即便宿主环境存在 `window.openManagedPlugin`，点击 M5c 插件卡片也优先进入 Hub 内 M5c 演示沙箱；并补充 `hasHostBridge × isPreview × demo/live` 全矩阵单元测试。
-  - **`[P2/后端交接]` E. PC 增量备份本机目录选择桥接的目标 Origin 与设备归属契约**：
-    - 前端在 `resolvePcBackupFolderBridgeTarget` 中移除发往 NAS 同源的相对路径 `./api/select-folder`，改为优先调用桌面客户端 WebView 注入的 `window.xiaomiPcBackupBridge.selectFolder()` IPC，次选请求用户电脑本机环回地址 `http://127.0.0.1:19303/api/select-folder`（Chromium 将 `http://127.0.0.1` 视为 Secure Context），并在 `resolvePcBackupFolderBridgeOutcome` 中校验 `deviceScope !== "nas"`，从源头杜绝向远端 NAS origin 发起“选本机目录”请求。
-    - **桌面伴侣桥接交接契约（含 CORS `OPTIONS` 预检与 PNA 响应头规范，回应 F2）**：
-      - PC 桌面伴侣进程仅绑定本机环回 `127.0.0.1:19303`（校验 `Host: 127.0.0.1:19303`）；
-      - 由于跨源请求携带自定义头 `X-PCBackup-Companion-Token`，浏览器会先发起 `OPTIONS /api/select-folder` 预检请求。伴侣端处理 `OPTIONS` 预检时**不要求携带业务配对令牌**，在校验 `Origin` 属于受信任 NAS 局域网/管理端白名单后，必须返回：
-        - `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>`（禁止使用 `*`，并附带 `Vary: Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network`）
-        - `Access-Control-Allow-Methods: POST, OPTIONS`
-        - `Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`
-        - `Access-Control-Allow-Private-Network: true`（响应 Chromium PNA 预检 `Access-Control-Request-Private-Network: true`）
-      - 实际 `POST /api/select-folder` 请求阶段同时强校验 `Origin` 白名单、`Host: 127.0.0.1:19303` 与请求头 `X-PCBackup-Companion-Token`：
-        - **正式 `POST` 响应同样必须携带 CORS 响应头（回应 F2a）**：凡 `Origin` 命中受信任白名单的正式 `POST` 响应（无论 `200 OK` 成功响应还是 Token 校验失败的 `401/403` 响应），均必须与 `OPTIONS` 预检保持一致，回显 `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>` 并设置 `Vary: Origin`，确保浏览器 CORS 引挚允许前端 `fetch()` 读取状态码（如精准识别 `401/403` 配对码错误）与 JSON 响应体 `{ "ok": true, "path": "<PC 本地绝对路径>", "deviceScope": "local_pc" }`；对未命中白名单的非法 `Origin` 则直接拒绝且不返回 `Access-Control-Allow-Origin`；
-        - NAS 端 `pcbackup` 服务不得实现或代理 `/api/select-folder`。
-  - **PR #29 阶段交付定义与后续每插件独立静态资源闭包切换清单（回应补充架构审查）**：
-    - **当前阶段边界**：目前 `scripts/build_catalog.py` 中仅 `devicemanager`（M5b）属于 `LOCAL_PLUGIN_IDS`（从 `adapters/devicemanager/ui/` 打包）；其余 7 款 M5c 插件（`MINAS_PLUGIN_IDS` 与 `MARKET_PLUGIN_IDS`）在后端契约完成前仍由 `scripts/build_catalog.py` 从 `upstreams.lock.json` 锁定的外部上游仓库提取原 `ui/` 与 CGI 运行时打包，并通过 `.github/workflows/ci.yml` 的离线目录构建与恢复门禁。因此 PR #29 定位为 **M5c 声明式工作台组件、纯函数状态机与共享原语（`AdaptivePicker`、`FolderBrowserModal`）前端切片**（挂载于 Hub 工作台宿主）。
-    - **后续前后端合流与每插件独立包闭包验收事项**：待 M5c 后端专项完成上述各插件 API 后，依次为 7 款插件在 `vite.config.mts` 中配置独立构建入口输出至 `adapters/<id>/ui/`，将 `adapters/<id>/spec.json` 切换为本地静态闭包，更新 `test_frontend_build_gate.py` 与 `.bundle.zip` 离线安装恢复断言，并评估将 M5c 专有 CSS 从 `adapters/devicemanager/ui/styles.css` 拆分按入口按需加载。
-
-### 2026-04-12 — M5c 工作台 PR #29 第三轮复审（A1/A2/E1/E2/E3）收口与第一方全量重写架构定位
-
-- **完成内容**：
-  - **`[P1]` A1. `DockerWorkbench` 真实设备模式 (`live`) 状态隔离、Bento 概览去伪造与组件级 SSR 渲染回归测试**：
-    - 修复 [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx) 的 `containers` 与 `images` 初始 `useState` 及 `useEffect`：仅当 `executionMode === "demo"` 时加载 `SEED_CONTAINERS` 与 `SEED_IMAGES`；`live` 模式下严格初始化为空数组 `[]`。
-    - 修复 `DockerWorkbench` 顶部 4 张 Bento 概览卡：在 `live` 模式下（尚未接入 Docker Engine 查询接口前），将运行中容器、受保护核心容器、本地镜像占用与 Compose 编排栈统一展示为 `待连接` 与未核实说明，不再显示硬编码 `2.47 GB` 或 `2 栈 · 3 网络`。
-    - 在 [`frontend/src/lib/m5cWorkbenches.test.ts`](../frontend/src/lib/m5cWorkbenches.test.ts) 中新增基于 `renderToStaticMarkup` 的组件级渲染测试，直接断言 `<DockerWorkbench executionMode="live" />` 实际渲染 DOM 不含任何种子容器或伪造统计。
-  - **`[P2]` A2. `DownloadWorkbench` 与 `WebdavWorkbench` 未核实配置状态显式标注与远程预设连接隔离**：
-    - `DownloadWorkbench` 在 `live` 模式下将全局下载/上传限速显示为 `未读取`（而非未从服务端读取的本地常量 `80/20 MiB/s` 或 `120/30 MiB/s`）。
-    - `WebdavWorkbench` 在 `live` 模式下为「启用 HTTPS 加密访问」与「家庭访客只读沙箱权限」开关显式渲染 `未读取 · 待连接` 徽标与说明；同时将新建任务弹窗的可用远程连接列表在 `live` 下收口为空列表 `[]`（不再把 `SEED_WEBDAV_CONNECTIONS` 中的 `家庭备份盘` / `工作盘` / `异地灾备节点` 暴露为真实设备连接选项），并在 `m5cWorkbenches.test.ts` 中补充对应的组件级 SSR 渲染测试。
-  - **`[P2]` E1 & E2. `pcbackup` 本机目录桥接 `deviceScope === "local_pc"` 严格 fail-closed 校验与 `X-PCBackup-Companion-Token` 配对鉴权契约**：
-    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中收紧 `resolvePcBackupFolderBridgeOutcome`：仅当响应显式满足 `deviceScope === "local_pc"` 时才允许采用返回路径；任何缺失（`undefined`/`null`/`""`）、未知值或 `"nas"` 均按 fail-closed 拒绝并返回明确错误提示。同步移除 `PcBackupWorkbench.tsx` 对桌面宿主 IPC 响应的 `local_pc` 默认兜底。
-    - 完整定义并实现浏览器环回桥接配对令牌契约：新增 `PC_BACKUP_COMPANION_TOKEN_HEADER`（`X-PCBackup-Companion-Token`）、`resolvePcBackupCompanionToken`（按手动输入配对码 → `window.__PCBACKUP_COMPANION_TOKEN__` → `<meta name="pcbackup-companion-token">` 优先级解析）与 `buildPcBackupCompanionRequestHeaders`；在 `PcBackupWorkbench.tsx` 第一步提供配对码输入框（桌面客户端 IPC 免填，浏览器访问时必填），未提供配对码或收到伴侣服务 `401/403` 时直接阻断并提示，杜绝裸调 `127.0.0.1:19303`。
-  - **`[P2]` E3. 文档交接契约前后统一与第一方插件全量重写架构记录（对齐仓库所有者指令 `#issuecomment-6756436081`）**：
-    - 统一修订本文档历史交接章节与 [`docs/UI_UX_DESIGN.md`](UI_UX_DESIGN.md) 中的 `pcbackup` 目录选择桥接描述，消除旧 `./api/select-folder` 表述冲突。
-    - **第一方全量重写定位与统一导航层级（Owner 架构决策）**：
-      1. 鉴于外部上游开发者未就开源协议授权作出回应，本仓库对全部 7 款业务插件（`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）采取**本仓库第一方独立原创重写（First-Party Original Rewrite）**策略：外部上游仅作为功能与用户需求参考，前后端代码、UI 资源与配置模板均由本仓库独立原创编写，并在重写过程中修复上游已知缺陷、交互短板与缺失能力。
-      2. **标准启动与返回层级**：用户体验链路统一为 **`小米官方插件市场 / 局域网入口 → 本仓库插件市场 (hub/web/) → 各类第一方插件工作台`**，并在各插件工作台顶栏提供显式的 **`[← 返回插件市场]`** 上一层导航入口。
-
-### 2026-04-12 — M5c 工作台 PR #29 第四轮复审（F1/F2）收口与版本兼容性边界约定
-
-- **完成内容**：
-  - **`[P2]` F1. `DockerWorkbench` 真实设备模式 (`live`) 三态容器列表语义区分（未获取快照 vs 服务端确认零容器 vs 非空列表）**：
-    - 在 [`frontend/src/lib/m5cWorkbenches.ts`](../frontend/src/lib/m5cWorkbenches.ts) 中新增 `resolveDockerContainersEmptyState(executionMode, liveSnapshotLoaded)` 并在 [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx) 中接入：
-      - 当 `!liveSnapshotLoaded`（尚未获取到守护进程快照）时，渲染 `data-testid="docker-live-empty-state"`（`尚未获取到真实 Docker 守护进程容器快照…`），顶部 Bento 显示 `待连接`；
-      - 当 `liveSnapshotLoaded && containers.length === 0`（服务端已成功返回 `{ containers: [] }` 空列表）时，渲染 `data-testid="docker-live-verified-empty-containers"`（`已连接 Docker 守护进程 · 当前暂无容器实例（0 个容器）。`），与顶部 Bento 的 `0 / 0` 精确对齐；
-    - 在 [`frontend/src/lib/m5cWorkbenches.test.ts`](../frontend/src/lib/m5cWorkbenches.test.ts) 中新增对 `initialLiveSnapshot={{ containers: [] }}` 的组件级 SSR 渲染断言。
-  - **`[P2]` F2. PC 伴侣环回接口 CORS `OPTIONS` 预检与 `Access-Control-Allow-Headers` 交接规范补齐**：
-    - 在上文 PC 桌面伴侣交接章节中完整明确了 `OPTIONS /api/select-folder` 预检响应头（`Access-Control-Allow-Origin`、`Vary`、`Access-Control-Allow-Methods: POST, OPTIONS`、`Access-Control-Allow-Headers: X-PCBackup-Companion-Token, Accept, Content-Type`、`Access-Control-Allow-Private-Network: true`）与预检免业务 Token、正式 `POST` 强校验 Token/Origin/Host 的分阶段契约。
-  - **兼容性与数据迁移边界全局工程约定（对齐仓库所有者指令 `#issuecomment-6757097230`）**：
-    1. **不考虑对外部上游插件的任何版本兼容或旧数据迁移**：本仓库第一方插件为独立原创重写，上游仓库仅作功能参考，与上游任何现有版本之间均不存在升降级关系，后续开发无需考虑上游旧配置、旧任务或旧断点的兼容迁移。
-    2. **首发正式 `release` / `pre-release` 前不考虑中间态兼容与迁移（正式发布后实行单跳逐版本升级约束）**：当前仓库处于私有开发阶段，未完备代码不会部署至真机自用或对外分发；在发布首个正式 `release` / `pre-release` 前无需考虑任何中间状态的数据迁移。后续发布正式版本后，仅需维护**自紧邻的上一个正式 `release` / `pre-release` 起**的兼容性与迁移流程（更新器与发行说明将明确要求用户按正式版本逐版升级或仅允许从指定的紧邻前序版本升级，不支持跨多版本跳级），绝不为开发过程中的中间提交编写迁移逻辑。
-
-### 2026-04-12 — M5c 工作台 PR #29 第五轮复审（F2a）收口与逐版本升级策略补充
-
-- **完成内容**：
-  - **`[P2]` F2a. PC 伴侣环回接口正式 `POST` 响应（含 `2xx` 与 `401/403`）CORS `Access-Control-Allow-Origin` 回显契约补齐**：
-    - 在上文 PC 桌面伴侣交接章节中明确：不仅 `OPTIONS` 预检需要返回 `Access-Control-Allow-Origin: <经白名单校验的调用方 Origin>` 与 `Vary: Origin`，所有来自白名单 `Origin` 的正式 `POST /api/select-folder` 响应（含 `2xx` 成功及 Token 校验失败的 `401/403` 错误响应）同样必须回显匹配的 `Access-Control-Allow-Origin` 与 `Vary: Origin`，确保浏览器允许前端读取 `res.status`（区分 `401/403` 配对码拒绝与网络不可达）及响应 JSON；非白名单 `Origin` 一律不返回 ACAO 头并直接拒绝。
-  - **发布后单跳逐版本升级边界补充**：
-    - 在兼容性与数据迁移边界约定中补充明确：正式发布后仅支持从紧邻的上一个 `release` / `pre-release` 逐版本升级，更新器与文档明确约束不允许跨多个已发布版本跳级升级。
-
+- 2026-11-07 12:27:29 提交4f57d8a 64497c9 696bf4c e9ba931 be0479e ：修复 管理员客户端鉴权、SemVer 预发布排序、Unix Socket 代理组隔离及服务私有 umask 与状态文件权限问题
+- 2026-11-07 13:40:57 提交cfa57f2 205deca 11799a3 ：修复 Motrix `ws-ticket` 暴露在全局可读 systemd 单元与服务可写文件的问题，改为 root 所有且组只读的 `dir_fd` 安全打开
+- 2026-11-07 14:16:07 提交c2401b9 cf936f7 23e0e73 f36598b ：修复 Unix Socket 上早期鉴权/路由拒绝 POST 请求时未单次排空小请求体导致客户端连接重置的问题
+- 2026-11-07 00:03:46 提交9329e11 2f8b9fa e3cb7eb 5ada4b4 5d999dc ：新增 自研统一设备管家插件 `devicemanager`（单调时钟监控、SMART 休眠保护与默认关闭的 UPS 自动关机），并移除重复的 `sysmon`
+- 2026-11-06 23:25:34 提交3732f1f ：新增 M4 插件中心自研 Web 服务（`hub/server.py`）、响应式前端、`SHA256SUMS.txt` 清单及发布完整性/隐私扫描校验器（`scripts/verify_release.py`）
+- 2026-11-06 23:06:30 提交8bf905a a13befe ：新增 M3b 市场插件统一构建与安装支持（`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`），补齐 `requirements` 安装、`rclone` 摘要校验与全插件开机恢复
+- 2026-11-06 22:29:25 提交b005858 1e8dc28 ：新增 M3a `motrix` 离线适配、`ws-ticket` 代理与前端补丁注入，并支持卸载/回退时停用 `motrix-server` 容器
+- 2026-11-06 21:11:48 提交cf91e47 af1c464 7ae454d ：新增 M2b `pcbackup` 离线适配与旧状态目录首次单向原子迁移，确保停服失败时中止破坏性回退
+- 2026-11-06 21:09:14 提交bb07b2e b191482 dbd0248 ：新增 M2a `dockerctl` 离线适配、Compose 数据单向迁移与 GitHub Actions Linux CI 自动化验证
+- 2026-11-06 19:20:53 提交06f833e 12b0ec2 39f5937 ：新增 M1 离线插件中心基础框架（P-256 分离签名、带锁 `.list` 注册表协调与事务级安装/恢复）及旧恢复服务平滑交接
+- 2026-11-06 19:04:52 提交52ecd7e c43e99d 6c5c1c9 ：新增 M0 项目架构与交接基线，锁定上游仓库提交（`upstreams.lock.json`）并完成许可证与 `pcbackup`/`motrix` 契约审计

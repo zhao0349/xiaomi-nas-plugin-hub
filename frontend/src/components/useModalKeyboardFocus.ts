@@ -11,6 +11,17 @@ const FOCUSABLE_SELECTOR =
 
 let activeTransientModalStack: string[] = [];
 
+export function registerTransientModalLayer(layerId: string): () => void {
+  activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
+  return () => {
+    activeTransientModalStack = removeTransientModalLayer(activeTransientModalStack, layerId);
+  };
+}
+
+export function isTransientModalLayerTop(layerId: string): boolean {
+  return isTopTransientModalLayer(activeTransientModalStack, layerId);
+}
+
 export interface UseModalKeyboardFocusOptions {
   layerId: string;
   isOpen: boolean;
@@ -37,15 +48,20 @@ export function useModalKeyboardFocus({
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const rootNodeRef = useRef<
+    (Document & { getElementById?: (id: string) => HTMLElement | null })
+    | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+    | null
+  >(null);
 
   const restoreTriggerFocus = useCallback(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
       return;
     }
-    const rootNode = dialogRef.current?.getRootNode?.() as
+    const rootNode = (dialogRef.current?.getRootNode?.() ?? rootNodeRef.current) as
       | (Document & { getElementById?: (id: string) => HTMLElement | null })
       | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
-      | undefined;
+      | null;
     const targetById = triggerElementId
       ? (rootNode?.getElementById?.(triggerElementId) ?? document.getElementById(triggerElementId))
       : null;
@@ -67,8 +83,12 @@ export function useModalKeyboardFocus({
     }
 
     const initialRoot = dialogRef.current?.getRootNode?.() as
-      | (Document | ShadowRoot)
+      | (Document & { getElementById?: (id: string) => HTMLElement | null })
+      | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
       | undefined;
+    if (initialRoot) {
+      rootNodeRef.current = initialRoot;
+    }
     previousActiveElementRef.current =
       ((initialRoot && 'activeElement' in initialRoot ? initialRoot.activeElement : null) ??
         document.activeElement) as HTMLElement | null;
@@ -80,7 +100,17 @@ export function useModalKeyboardFocus({
       if (!container) {
         return;
       }
-      if (container.contains(document.activeElement)) {
+      const currentRoot = container.getRootNode?.() as
+        | (Document & { getElementById?: (id: string) => HTMLElement | null })
+        | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
+        | undefined;
+      if (currentRoot) {
+        rootNodeRef.current = currentRoot;
+      }
+      const activeEl =
+        ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+          document.activeElement) as Node | null;
+      if (activeEl && container.contains(activeEl)) {
         return;
       }
       const preferred = container.querySelector<HTMLElement>('[data-autofocus="true"]');
