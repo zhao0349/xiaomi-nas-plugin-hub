@@ -4808,5 +4808,131 @@ services:
             self.assertFalse((data_root / "budget$$2026").exists())
             self.assertTrue(out_json["services"]["app"]["volumes"][0].endswith("/budget$$2026:/data:ro"))
 
+
+    def test_compose_environment_blocks_host_env_inheritance_and_sanitizes_subprocess_env(self) -> None:
+        from hub.security import DataPoolSandbox
+        from hub.services.dockerctl_service import (
+            _sanitized_docker_subprocess_env,
+            audit_and_rewrite_compose_yaml,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            sb = DataPoolSandbox(pool, owner_id="u10001", require_mount=False)
+
+            # 1. Valueless list entry inherits host env in Docker Compose -> must be denied
+            valueless_list_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    environment:
+      - GATEWAY_PROXY_TOKEN
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx1:
+                audit_and_rewrite_compose_yaml(valueless_list_yaml, sb, stack_name="env1", create_host_dirs=False)
+            self.assertEqual(ctx1.exception.code, "COMPOSE_INTERPOLATION_DENIED")
+
+            # 2. Mapping entry with null value inherits host env in Docker Compose -> must be denied
+            null_map_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    environment:
+      GATEWAY_PROXY_TOKEN: null
+      TZ: Asia/Shanghai
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx2:
+                audit_and_rewrite_compose_yaml(null_map_yaml, sb, stack_name="env2", create_host_dirs=False)
+            self.assertEqual(ctx2.exception.code, "COMPOSE_INTERPOLATION_DENIED")
+
+            # 3. YAML implicit empty mapping value (parsed as None) -> must also be denied
+            empty_map_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    environment:
+      HUB_SESSION_SECRET:
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx3:
+                audit_and_rewrite_compose_yaml(empty_map_yaml, sb, stack_name="env3", create_host_dirs=False)
+            self.assertEqual(ctx3.exception.code, "COMPOSE_INTERPOLATION_DENIED")
+
+            # 4. Malformed key name or non-scalar value -> INVALID_COMPOSE_YAML
+            bad_key_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    environment:
+      - "1BAD_KEY=value"
+"""
+            with self.assertRaises(SecurityBoundaryError) as ctx4:
+                audit_and_rewrite_compose_yaml(bad_key_yaml, sb, stack_name="env4", create_host_dirs=False)
+            self.assertEqual(ctx4.exception.code, "INVALID_COMPOSE_YAML")
+
+            # 5. Explicit literal values (including empty string, int, bool, escaped $$) are allowed
+            valid_list_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    environment:
+      - TZ=Asia/Shanghai
+      - EMPTY_VAL=
+      - PRICE=$$100
+"""
+            out_list = json.loads(
+                audit_and_rewrite_compose_yaml(valid_list_yaml, sb, stack_name="env5", create_host_dirs=False)
+            )
+            self.assertEqual(
+                out_list["services"]["app"]["environment"],
+                ["TZ=Asia/Shanghai", "EMPTY_VAL=", "PRICE=$$100"],
+            )
+
+            valid_map_yaml = """
+services:
+  app:
+    image: nginx:alpine
+    environment:
+      TZ: Asia/Shanghai
+      EMPTY_VAL: ""
+      WORKERS: 4
+      DEBUG: false
+"""
+            out_map = json.loads(
+                audit_and_rewrite_compose_yaml(valid_map_yaml, sb, stack_name="env6", create_host_dirs=False)
+            )
+            self.assertEqual(
+                out_map["services"]["app"]["environment"],
+                {"TZ": "Asia/Shanghai", "EMPTY_VAL": "", "WORKERS": 4, "DEBUG": False},
+            )
+
+            # 6. Defense-in-depth: subprocess env scrubber strips secret/token/auth variables
+            scrubbed = _sanitized_docker_subprocess_env(
+                {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": "/root",
+                    "DOCKER_HOST": "unix:///var/run/docker.sock",
+                    "GATEWAY_PROXY_TOKEN": "super-secret-token",
+                    "HUB_SESSION_SECRET": "session-secret",
+                    "WEBDAV_PASSWORD": "pw",
+                    "MY_API_KEY": "key",
+                    "COOKIE_JAR": "sid=1",
+                    "DOCKER_AUTH_CONFIG": "{}",
+                }
+            )
+            self.assertEqual(scrubbed["PATH"], "/usr/bin:/bin")
+            self.assertEqual(scrubbed["DOCKER_HOST"], "unix:///var/run/docker.sock")
+            for forbidden in (
+                "GATEWAY_PROXY_TOKEN",
+                "HUB_SESSION_SECRET",
+                "WEBDAV_PASSWORD",
+                "MY_API_KEY",
+                "COOKIE_JAR",
+                "DOCKER_AUTH_CONFIG",
+            ):
+                self.assertNotIn(forbidden, scrubbed)
+
+
 if __name__ == "__main__":
     unittest.main()

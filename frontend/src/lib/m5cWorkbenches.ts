@@ -740,6 +740,7 @@ export function buildPcBackupCompanionRequestHeaders(
 
 export interface PcBackupFolderBridgeOutcome {
   ok: boolean;
+  cancelled?: boolean;
   selectedPath: string;
   error: string | null;
   notice: string | null;
@@ -757,6 +758,10 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
   bridgeSource?: 'native_host' | 'local_companion';
   status?: number | null;
   companionToken?: string | null;
+  cancelled?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  retryAfterSec?: number | null;
 }): PcBackupFolderBridgeOutcome {
   const rawPath = typeof response.path === 'string' ? response.path : '';
   const hasCompanionToken =
@@ -789,6 +794,51 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
       error:
         '检测到目录选择响应来自远端 NAS（deviceScope="nas"）而非这台电脑的本机伴侣服务，已拒绝将该路径作为本机源目录。',
       notice: null,
+    };
+  }
+
+  if (response.status === 429 || response.errorCode === 'COMPANION_RATE_LIMITED') {
+    const retrySec =
+      typeof response.retryAfterSec === 'number' &&
+      Number.isFinite(response.retryAfterSec) &&
+      response.retryAfterSec > 0
+        ? Math.ceil(response.retryAfterSec)
+        : null;
+    return {
+      ok: false,
+      selectedPath: '',
+      error: retrySec
+        ? `本机伴侣配对校验过于频繁（HTTP 429），请等待 ${retrySec} 秒后重试。`
+        : '本机伴侣配对校验过于频繁（HTTP 429），请稍后重试。',
+      notice: null,
+    };
+  }
+
+  if (response.status === 503 || response.errorCode === 'FOLDER_PICKER_UNAVAILABLE') {
+    const detail =
+      typeof response.errorMessage === 'string' && response.errorMessage.trim().length > 0
+        ? response.errorMessage.trim()
+        : '桌面目录选择器当前不可用（请检查本机桌面环境或图形界面支持）';
+    return {
+      ok: false,
+      selectedPath: '',
+      error: detail,
+      notice: null,
+    };
+  }
+
+  if (
+    response.cancelled === true &&
+    !response.ok &&
+    (response.deviceScope === 'local_pc' ||
+      (response.bridgeSource === 'native_host' && response.deviceScope == null))
+  ) {
+    return {
+      ok: false,
+      cancelled: true,
+      selectedPath: '',
+      error: null,
+      notice: '已取消本机目录选择',
     };
   }
 

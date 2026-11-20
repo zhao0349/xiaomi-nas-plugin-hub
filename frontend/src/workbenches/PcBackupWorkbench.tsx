@@ -26,8 +26,12 @@ declare global {
     xiaomiPcBackupBridge?: {
       selectFolder?: () => Promise<{
         ok?: boolean;
+        cancelled?: boolean;
         path?: string | null;
         deviceScope?: string | null;
+        errorCode?: string | null;
+        error?: string | null;
+        retryAfterSec?: number | null;
       }>;
     };
   }
@@ -137,13 +141,22 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         }
         const ipcResult = await window.xiaomiPcBackupBridge.selectFolder();
         const outcome = resolvePcBackupFolderBridgeOutcome({
-          ok: ipcResult?.ok !== false,
+          ok: ipcResult?.ok !== false && ipcResult?.cancelled !== true,
           path: typeof ipcResult?.path === 'string' ? ipcResult.path : null,
           deviceScope: typeof ipcResult?.deviceScope === 'string' ? ipcResult.deviceScope : null,
           bridgeSource: 'native_host',
+          cancelled: ipcResult?.cancelled === true,
+          errorCode: typeof ipcResult?.errorCode === 'string' ? ipcResult.errorCode : null,
+          errorMessage: typeof ipcResult?.error === 'string' ? ipcResult.error : null,
+          retryAfterSec: typeof ipcResult?.retryAfterSec === 'number' ? ipcResult.retryAfterSec : null,
         });
         if (outcome.ok) {
           setLocalPcPath(outcome.selectedPath);
+          setBridgeError(null);
+          setNotice(outcome.notice);
+          return;
+        }
+        if (outcome.cancelled) {
           setBridgeError(null);
           setNotice(outcome.notice);
           return;
@@ -174,25 +187,53 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         method: 'POST',
         headers: buildPcBackupCompanionRequestHeaders(resolvedToken),
       });
+      let payloadOk: boolean | null = null;
       let path: string | null = null;
       let deviceScope: string | null = null;
+      let cancelled = false;
+      let errorCode: string | null = null;
+      let errorMessage: string | null = null;
+      let retryAfterSec: number | null = null;
       try {
-        const payload = (await res.json()) as { path?: unknown; deviceScope?: unknown };
+        const payload = (await res.json()) as {
+          ok?: unknown;
+          path?: unknown;
+          deviceScope?: unknown;
+          cancelled?: unknown;
+          errorCode?: unknown;
+          error?: unknown;
+          retryAfterSec?: unknown;
+        };
+        payloadOk = typeof payload?.ok === 'boolean' ? payload.ok : null;
         path = typeof payload?.path === 'string' ? payload.path : null;
         deviceScope = typeof payload?.deviceScope === 'string' ? payload.deviceScope : null;
+        cancelled = payload?.cancelled === true;
+        errorCode = typeof payload?.errorCode === 'string' ? payload.errorCode : null;
+        errorMessage = typeof payload?.error === 'string' ? payload.error : null;
+        retryAfterSec = typeof payload?.retryAfterSec === 'number' ? payload.retryAfterSec : null;
       } catch {
+        payloadOk = false;
         path = null;
       }
       const outcome = resolvePcBackupFolderBridgeOutcome({
-        ok: res.ok,
+        ok: res.ok && payloadOk === true,
         path,
         deviceScope,
         bridgeSource: 'local_companion',
         status: res.status,
         companionToken: resolvedToken,
+        cancelled,
+        errorCode,
+        errorMessage,
+        retryAfterSec,
       });
       if (outcome.ok) {
         setLocalPcPath(outcome.selectedPath);
+        setBridgeError(null);
+        setNotice(outcome.notice);
+        return;
+      }
+      if (outcome.cancelled) {
         setBridgeError(null);
         setNotice(outcome.notice);
         return;

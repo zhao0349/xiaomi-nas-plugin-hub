@@ -1291,3 +1291,69 @@ test('round1 self-audit: Docker live compose/logs isolation, non-finite overview
   assert.ok(appSrc.includes("hubUrl('api/auth/logout')"));
 });
 
+
+test('PCBackup companion bridge distinguishes cancel, 429 rate-limit, 503 picker-unavailable, and payload.ok===false', () => {
+  // 1. User cancelled native folder dialog (HTTP 200 { ok: false, cancelled: true, deviceScope: "local_pc" })
+  const cancelledOutcome = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    cancelled: true,
+    path: null,
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    status: 200,
+    companionToken: 'tok-1234',
+  });
+  assert.equal(cancelledOutcome.ok, false);
+  assert.equal(cancelledOutcome.cancelled, true);
+  assert.equal(cancelledOutcome.error, null);
+  assert.equal(cancelledOutcome.notice, '已取消本机目录选择');
+
+  // 2. Cancelled with deviceScope="nas" still fails closed as NAS rejection
+  const nasCancelled = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    cancelled: true,
+    path: null,
+    deviceScope: 'nas',
+    bridgeSource: 'local_companion',
+    status: 200,
+    companionToken: 'tok-1234',
+  });
+  assert.equal(nasCancelled.ok, false);
+  assert.notEqual(nasCancelled.cancelled, true);
+  assert.ok(nasCancelled.error?.includes('deviceScope="nas"'));
+
+  // 3. HTTP 429 COMPANION_RATE_LIMITED reports rate-limit wait time instead of unreachable
+  const rateLimited = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    status: 429,
+    errorCode: 'COMPANION_RATE_LIMITED',
+    retryAfterSec: 42,
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  assert.equal(rateLimited.ok, false);
+  assert.ok(rateLimited.error?.includes('HTTP 429'));
+  assert.ok(rateLimited.error?.includes('42 秒'));
+
+  // 4. HTTP 503 FOLDER_PICKER_UNAVAILABLE surfaces picker unavailability instead of unreachable
+  const pickerUnavailable = resolvePcBackupFolderBridgeOutcome({
+    ok: false,
+    status: 503,
+    errorCode: 'FOLDER_PICKER_UNAVAILABLE',
+    errorMessage: '桌面目录选择器当前不可用（请检查桌面环境或 tkinter 支持）',
+    deviceScope: 'local_pc',
+    bridgeSource: 'local_companion',
+    companionToken: 'tok-1234',
+  });
+  assert.equal(pickerUnavailable.ok, false);
+  assert.ok(pickerUnavailable.error?.includes('桌面目录选择器当前不可用'));
+
+  // 5. PcBackupWorkbench source enforces payloadOk === true alongside res.ok and handles cancelled cleanly
+  const pcbSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'frontend/src/workbenches/PcBackupWorkbench.tsx'),
+    'utf8',
+  );
+  assert.ok(pcbSrc.includes('ok: res.ok && payloadOk === true'));
+  assert.ok(pcbSrc.includes('if (outcome.cancelled)'));
+});

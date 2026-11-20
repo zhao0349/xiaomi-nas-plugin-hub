@@ -30,7 +30,7 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..security import (
     DataPoolSandbox,
@@ -56,6 +56,22 @@ OPERATION_ID_RE = re.compile(r"^dk-op-[0-9a-f]{12}$")
 MAX_RETAINED_OPERATIONS = 64
 NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 CAP_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SENSITIVE_SUBPROCESS_ENV_FRAGMENTS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "COOKIE",
+    "AUTH",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "API_KEY",
+    "ACCESS_KEY",
+    "SESSION_KEY",
+    "SIGNING_KEY",
+    "PROXY_KEY",
+)
 ALLOWED_CAPS = frozenset(
     {
         "CHOWN",
@@ -124,6 +140,18 @@ def build_curated_app_presets(data_logical_root: str) -> tuple[dict[str, Any], .
     )
 
 
+def _sanitized_docker_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Strip secret/token/credential host variables before invoking docker / docker compose."""
+    source = os.environ if base_env is None else base_env
+    sanitized: dict[str, str] = {}
+    for key, val in source.items():
+        upper_key = str(key).upper()
+        if any(frag in upper_key for frag in _SENSITIVE_SUBPROCESS_ENV_FRAGMENTS):
+            continue
+        sanitized[str(key)] = str(val)
+    return sanitized
+
+
 def _default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> tuple[int, str, str]:
     try:
         res = subprocess.run(
@@ -134,6 +162,7 @@ def _default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> tuple[int
             errors="replace",
             timeout=timeout_sec,
             check=False,
+            env=_sanitized_docker_subprocess_env(),
         )
         return res.returncode, res.stdout, res.stderr
     except subprocess.TimeoutExpired as exc:
@@ -913,6 +942,78 @@ def _audit_and_rewrite_service_volume(
     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes 条目必须为字符串或映射对象", int(HTTPStatus.BAD_REQUEST))
 
 
+def _audit_service_environment(
+    raw_env: Any,
+    *,
+    svc_name: str,
+) -> list[str] | dict[str, str | int | float | bool] | None:
+    """Validate services.<svc>.environment and block valueless/null host-env inheritance."""
+    if raw_env is None:
+        return None
+    if isinstance(raw_env, list):
+        clean_list: list[str] = []
+        for idx, item in enumerate(raw_env):
+            if not isinstance(item, str):
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_YAML",
+                    f"服务 {svc_name} 的 environment[{idx}] 必须为字符串",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if "=" not in item:
+                raise SecurityBoundaryError(
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    f"安全基线禁止在服务 {svc_name} 的 environment 中省略等号与字面量值 ({item!r})，防止从宿主机进程环境继承变量",
+                )
+            key, val = item.split("=", 1)
+            if not ENV_VAR_NAME_RE.fullmatch(key):
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_YAML",
+                    f"服务 {svc_name} 的 environment 变量名非法: {key!r}",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if "\x00" in val:
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_YAML",
+                    f"服务 {svc_name} 的 environment 变量 {key!r} 包含非法空字节",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            clean_list.append(f"{key}={val}")
+        return clean_list
+    if isinstance(raw_env, dict):
+        clean_map: dict[str, str | int | float | bool] = {}
+        for key, val in raw_env.items():
+            if not isinstance(key, str) or not ENV_VAR_NAME_RE.fullmatch(key):
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_YAML",
+                    f"服务 {svc_name} 的 environment 变量名非法: {key!r}",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if val is None:
+                raise SecurityBoundaryError(
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    f"安全基线禁止在服务 {svc_name} 的 environment 中将变量 {key!r} 设为 null 继承宿主机环境；如需空值请显式使用空字符串",
+                )
+            if not isinstance(val, (str, int, float, bool)):
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_YAML",
+                    f"服务 {svc_name} 的 environment 变量 {key!r} 必须为标量字面量",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if isinstance(val, str) and "\x00" in val:
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_YAML",
+                    f"服务 {svc_name} 的 environment 变量 {key!r} 包含非法空字节",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            clean_map[key] = val
+        return clean_map
+    raise SecurityBoundaryError(
+        "INVALID_COMPOSE_YAML",
+        f"服务 {svc_name} 的 environment 必须为键值映射或 KEY=VALUE 字符串列表",
+        int(HTTPStatus.BAD_REQUEST),
+    )
+
+
 def _reject_compose_interpolation(node: Any, path: str = "$") -> None:
     """Reject unescaped Docker Compose `$VAR` / `${...}` interpolation while allowing `$$` literal escapes."""
     if isinstance(node, str):
@@ -1441,6 +1542,16 @@ def audit_and_rewrite_compose_yaml(
                             )
                 clean_log["options"] = clean_log_opts
             clean_svc["logging"] = clean_log
+
+        if "environment" in clean_svc:
+            audited_env = _audit_service_environment(
+                clean_svc["environment"],
+                svc_name=svc_name,
+            )
+            if audited_env is None:
+                clean_svc.pop("environment", None)
+            else:
+                clean_svc["environment"] = audited_env
 
         if "volumes" in clean_svc and clean_svc["volumes"] is not None:
             raw_vols = clean_svc["volumes"]
