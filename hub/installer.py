@@ -1757,7 +1757,7 @@ class HubInstaller:
                 if self.execute_system:
                     if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
                         self._run_cmd_best_effort(["systemctl", "disable", manifest["service"]])
-                    if hub_restore_enabled_here and not had_existing["hub_restore_unit"] and not was_hub_restore_enabled:
+                    if hub_restore_enabled_here and (not had_existing["hub_restore_unit"] or not was_hub_restore_enabled):
                         self._run_cmd_best_effort(["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
                 for key, path in tracked.items():
                     _remove_path(path)
@@ -1817,7 +1817,16 @@ class HubInstaller:
         if manifest["id"] != package_id:
             raise HubError(f"Plugin state manifest id mismatch for {package_id!r}")
         release_root = self._host(manifest["paths"]["releaseRoot"])
-        releases_root = (release_root / "releases").resolve()
+        if release_root.is_symlink():
+            raise HubError("Managed releaseRoot must not be a symlink")
+        raw_releases_root = release_root / "releases"
+        if raw_releases_root.is_symlink():
+            raise HubError("Managed releases directory must not be a symlink")
+        releases_root = raw_releases_root.resolve()
+        try:
+            releases_root.relative_to(release_root.resolve())
+        except ValueError as exc:
+            raise HubError("Managed releases directory is outside plugin releaseRoot") from exc
         release_dir = Path(str(state.get("release", ""))).resolve()
         try:
             release_dir.relative_to(releases_root)
@@ -1843,8 +1852,10 @@ class HubInstaller:
         ]
         for path in cleanup_paths:
             _remove_path(path)
-        if releases_root.is_dir():
-            shutil.rmtree(releases_root)
+        if raw_releases_root.is_symlink():
+            raise HubError("Managed releases directory must not be a symlink")
+        if raw_releases_root.is_dir():
+            shutil.rmtree(raw_releases_root)
 
         if self.community_only:
             self.registry.restore_plugin_entry(manifest['id'], None)

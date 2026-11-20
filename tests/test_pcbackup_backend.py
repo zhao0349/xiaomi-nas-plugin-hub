@@ -3151,5 +3151,76 @@ class PcBackupBackendTest(unittest.TestCase):
                         comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local"])
 
 
+    def test_upload_chunk_rejected_once_commit_started_preserves_interrupted_commit_recovery(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True)
+            backend = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                require_pool_ready=True,
+                require_pool_mount=False,
+            )
+            job = backend.create_job(
+                pc_name="Laptop-Commit-Guard",
+                source_path="C:\\Work",
+                nas_target_path="/nas/pool0/u10001/data/CommitGuard",
+                schedule="6h",
+            )
+            data_a = b"alpha-payload"
+            data_b = b"beta-payload"
+            sha_a = hashlib.sha256(data_a).hexdigest()
+            sha_b = hashlib.sha256(data_b).hexdigest()
+            plan = backend.plan_incremental_sync(
+                job_id=job["id"],
+                files=[
+                    {"relPath": "a.txt", "size": len(data_a), "sha256": sha_a},
+                    {"relPath": "b.txt", "size": len(data_b), "sha256": sha_b},
+                ],
+            )
+            sid = plan["sessionId"]
+            backend.upload_chunk(job_id=job["id"], session_id=sid, rel_path="a.txt", offset=0, chunk_bytes=data_a)
+            backend.upload_chunk(job_id=job["id"], session_id=sid, rel_path="b.txt", offset=0, chunk_bytes=data_b)
+
+            # Simulate interrupted commit right after publishing a.txt (b.txt fails on first attempt)
+            real_replace = backend._stream_atomic_replace
+            calls = {"n": 0}
+
+            def fail_second_replace(part_file, dest_file, expected_size, expected_sha256):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated mid-commit disk error")
+                return real_replace(part_file, dest_file, expected_size, expected_sha256)
+
+            with mock.patch.object(backend, "_stream_atomic_replace", side_effect=fail_second_replace):
+                with self.assertRaises(OSError):
+                    backend.commit_incremental_sync(job_id=job["id"], session_id=sid)
+
+            # a.txt was already published and its .part file was deleted; a 0-byte upload_chunk must NOT recreate it!
+            part_a = backend._session_staging_dir(sid) / f"{hashlib.sha256(b'a.txt').hexdigest()}.part"
+            self.assertFalse(part_a.exists())
+            with self.assertRaises(SecurityBoundaryError) as ctx:
+                backend.upload_chunk(
+                    job_id=job["id"],
+                    session_id=sid,
+                    rel_path="a.txt",
+                    offset=len(data_a),
+                    chunk_bytes=b"",
+                )
+            self.assertEqual(ctx.exception.code, "COMMIT_IN_PROGRESS")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertFalse(part_a.exists())
+
+            # Retrying commit_incremental_sync must still succeed cleanly
+            committed = backend.commit_incremental_sync(job_id=job["id"], session_id=sid)
+            self.assertTrue(committed["ok"])
+            self.assertEqual((pool / "u10001" / "data" / "CommitGuard" / "a.txt").read_bytes(), data_a)
+            self.assertEqual((pool / "u10001" / "data" / "CommitGuard" / "b.txt").read_bytes(), data_b)
+
+
 if __name__ == "__main__":
     unittest.main()

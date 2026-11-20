@@ -627,5 +627,84 @@ class HubFoundationTest(unittest.TestCase):
                     inst_rt._deploy_hub_restore_runtime("op-test-2")
 
 
+    def test_installer_rollback_disables_preexisting_disabled_hub_restore_and_uninstall_rejects_symlink_releases(self) -> None:
+        import shutil
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+
+            # 1. Pre-existing disabled hub-restore unit must be disabled again if install rolls back
+            rb_root = work / "rb-nas-root"
+            unit_dir = rb_root / "etc" / "systemd" / "system"
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            (unit_dir / "xiaomi-plugin-hub-restore.service").write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+            (rb_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_rb = HubInstaller(
+                cat_dir,
+                cat_dir / "repository-public.pem",
+                "u10001",
+                root=rb_root,
+                execute_system=True,
+            )
+            cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd: list[str]) -> None:
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "restart"]:
+                    raise HubError("simulated restart failure")
+
+            with (
+                patch.object(inst_rb, "_unit_query", return_value=False),
+                patch.object(inst_rb, "_run_cmd", side_effect=fake_run_cmd),
+                patch.object(inst_rb, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                patch.object(inst_rb, "_detect_nas_ip", return_value="127.0.0.1"),
+            ):
+                with self.assertRaises(HubError):
+                    inst_rb.install("devicemanager")
+            self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
+
+            # 2. uninstall() must refuse symlinked releases dir and preserve external symlink target
+            un_root = work / "un-nas-root"
+            (un_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            inst_un = HubInstaller(
+                cat_dir,
+                cat_dir / "repository-public.pem",
+                "u10001",
+                root=un_root,
+                execute_system=False,
+            )
+            self.assertTrue(inst_un.install("devicemanager")["ok"])
+            dm_root = un_root / "data" / "plugin" / "xiaomi-device-manager"
+            dm_releases = dm_root / "releases"
+            rel_name = next(dm_releases.iterdir()).name
+            external_dir = work / "external-user-data"
+            (external_dir / rel_name).mkdir(parents=True)
+            sentinel = external_dir / "important.txt"
+            sentinel.write_text("keep-me", encoding="utf-8")
+            shutil.rmtree(dm_releases)
+            try:
+                dm_releases.symlink_to(external_dir, target_is_directory=True)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                with self.assertRaisesRegex(HubError, "must not be a symlink"):
+                    inst_un.uninstall("devicemanager")
+                self.assertTrue(sentinel.is_file())
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me")
+
+
 if __name__ == "__main__":
     unittest.main()

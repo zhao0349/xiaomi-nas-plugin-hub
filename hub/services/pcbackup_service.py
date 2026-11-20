@@ -1309,6 +1309,12 @@ class PcBackupBackend:
                     "当前增量备份会话所基于的历史清单版本已过期，请重新生成增量清单",
                     int(HTTPStatus.CONFLICT),
                 )
+            if sess.get("commitStarted"):
+                raise SecurityBoundaryError(
+                    "COMMIT_IN_PROGRESS",
+                    "当前增量备份会话已进入提交落盘阶段，禁止继续上传分片，请重试提交或重新生成增量计划",
+                    int(HTTPStatus.CONFLICT),
+                )
             if norm_rel not in sess["uploadedOffsets"]:
                 raise SecurityBoundaryError(
                     "UNPLANNED_FILE",
