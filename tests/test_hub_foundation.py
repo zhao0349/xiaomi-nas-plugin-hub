@@ -410,6 +410,25 @@ class HubFoundationTest(unittest.TestCase):
             self.assertFalse((cat_dir / "bundles" / "dockerctl-1.0.0-hub.1.bundle.zip").exists())
             verify_release_catalog(cat_dir, repo_root=None)
 
+            # Failed rebuild (e.g. market plugin requested without --market-dir) MUST preserve the prior signed catalog intact
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sig = (cat_dir / "catalog.json.sig").read_bytes()
+            before_sums = (cat_dir / "SHA256SUMS.txt").read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "pass --market-dir"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=key_file,
+                    allow_unverified_source=True,
+                    plugin_ids=["webdav"],
+                )
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "catalog.json.sig").read_bytes(), before_sig)
+            self.assertEqual((cat_dir / "SHA256SUMS.txt").read_bytes(), before_sums)
+            dm_bundle_rel = json.loads(before_catalog.decode("utf-8"))["packages"][0]["bundle"]
+            self.assertTrue((cat_dir / dm_bundle_rel).is_file())
+            verify_release_catalog(cat_dir, repo_root=None)
+
             # Injecting an undeclared .zip into SHA256SUMS.txt MUST be rejected by verify_release_catalog
             rogue_zip = cat_dir / "bundles" / "rogue.bundle.zip"
             rogue_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)

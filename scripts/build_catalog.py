@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -255,22 +256,8 @@ def build_catalog(
         upstream_roots["plugin_market"] = market_dir
 
     output_dir = output_dir.resolve()
-    pub_key = output_dir / "repository-public.pem"
-    fingerprint = ensure_signing_key(signing_key.resolve(), pub_key, create=create_key)
-    for stale_dir in (output_dir / "bundles", output_dir / "icons"):
-        if stale_dir.is_symlink():
-            stale_dir.unlink()
-        elif stale_dir.exists():
-            shutil.rmtree(stale_dir)
-    for stale_file in (
-        output_dir / "catalog.json",
-        output_dir / "catalog.json.sig",
-        output_dir / "SHA256SUMS.txt",
-        output_dir / "verification.json",
-    ):
-        if stale_file.is_symlink() or stale_file.is_file():
-            stale_file.unlink()
-    (output_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
+    if output_dir.exists() and not output_dir.is_dir():
+        raise RuntimeError(f"Output path exists and is not a directory: {output_dir}")
 
     default_candidates = ALL_PLUGIN_IDS if market_dir is not None else DEFAULT_PLUGIN_IDS
     if plugin_ids is not None:
@@ -290,46 +277,81 @@ def build_catalog(
         if not selected:
             selected = list(default_candidates)
 
-    packages: list[dict[str, Any]] = []
+    resolved_targets: list[tuple[Path, Path]] = []
     for pid in selected:
         adapter_dir = adapters_root / pid
-        spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
+        spec_path = adapter_dir / "spec.json"
+        if not spec_path.is_file():
+            raise RuntimeError(f"Unknown plugin adapter {pid!r}: missing {spec_path}")
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
         source_key = spec.get("upstreamSource", "minas_plugin")
         if source_key not in upstream_roots:
             raise RuntimeError(
                 f"Plugin {pid!r} requires upstream source {source_key!r} (pass --market-dir)"
             )
-        packages.append(
-            build_plugin_bundle(
-                adapter_dir=adapter_dir,
-                upstream_root=upstream_roots[source_key],
-                catalog_dir=output_dir,
-                signing_key=signing_key.resolve(),
-                allow_unverified_source=allow_unverified_source,
-                allow_missing_rclone=allow_missing_rclone,
+        resolved_targets.append((adapter_dir, upstream_roots[source_key]))
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.staging-", dir=output_dir.parent))
+    try:
+        os.chmod(staging_dir, 0o755)
+        staged_pub_key = staging_dir / "repository-public.pem"
+        fingerprint = ensure_signing_key(signing_key.resolve(), staged_pub_key, create=create_key)
+        (staging_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
+
+        packages: list[dict[str, Any]] = []
+        for adapter_dir, upstream_root in resolved_targets:
+            packages.append(
+                build_plugin_bundle(
+                    adapter_dir=adapter_dir,
+                    upstream_root=upstream_root,
+                    catalog_dir=staging_dir,
+                    signing_key=signing_key.resolve(),
+                    allow_unverified_source=allow_unverified_source,
+                    allow_missing_rclone=allow_missing_rclone,
+                )
             )
-        )
-    catalog = {
-        "schemaVersion": 1,
-        "name": "Xiaomi NAS Plugin Hub",
-        "generatedAt": int(time.time()),
-        "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
-        "packages": packages,
-    }
-    catalog_path = output_dir / "catalog.json"
-    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    sign_detached(catalog_path, signing_key.resolve(), output_dir / "catalog.json.sig")
-    load_verified_catalog(output_dir, pub_key)
+        catalog = {
+            "schemaVersion": 1,
+            "name": "Xiaomi NAS Plugin Hub",
+            "generatedAt": int(time.time()),
+            "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
+            "packages": packages,
+        }
+        catalog_path = staging_dir / "catalog.json"
+        catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        sign_detached(catalog_path, signing_key.resolve(), staging_dir / "catalog.json.sig")
+        load_verified_catalog(staging_dir, staged_pub_key)
 
-    checksum_lines: list[str] = []
-    for artifact in sorted(p for p in output_dir.rglob("*") if p.is_file()):
-        rel = artifact.relative_to(output_dir).as_posix()
-        if rel in ("SHA256SUMS.txt", "verification.json"):
-            continue
-        checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
-    (output_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
+        checksum_lines: list[str] = []
+        for artifact in sorted(p for p in staging_dir.rglob("*") if p.is_file()):
+            rel = artifact.relative_to(staging_dir).as_posix()
+            if rel in ("SHA256SUMS.txt", "verification.json"):
+                continue
+            checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
+        (staging_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
 
-    return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(pub_key)}
+        backup_dir: Path | None = None
+        if output_dir.exists():
+            backup_placeholder = Path(
+                tempfile.mkdtemp(prefix=f".{output_dir.name}.backup-", dir=output_dir.parent)
+            )
+            backup_placeholder.rmdir()
+            backup_dir = backup_placeholder
+            output_dir.rename(backup_dir)
+        try:
+            staging_dir.rename(output_dir)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not output_dir.exists():
+                backup_dir.rename(output_dir)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(output_dir / "repository-public.pem")}
 
 
 def main(argv: list[str] | None = None) -> int:
