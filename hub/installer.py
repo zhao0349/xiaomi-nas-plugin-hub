@@ -1191,6 +1191,44 @@ class HubInstaller:
             created_paths.append(plugin_tok_path)
         return True
 
+    def _needs_plugin_gateway_token_provision(self, release_root: Path) -> bool:
+        """Read-only check whether `_ensure_plugin_gateway_credentials` will create or rotate the plugin token."""
+        if release_root.is_symlink():
+            raise HubError(f"Refusing symlink plugin release root: {release_root}")
+        hub_tok = ""
+        hub_tok_path = self.hub_root / "gateway-proxy-token"
+        if not hub_tok_path.is_symlink() and hub_tok_path.is_file():
+            try:
+                hub_tok = read_regular_file_bytes(hub_tok_path, max_bytes=4096).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+                hub_tok = ""
+        plugin_tok_path = release_root / "gateway-proxy-token"
+        if plugin_tok_path.is_symlink():
+            raise HubError(f"Refusing symlink gateway proxy token path: {plugin_tok_path}")
+        if not plugin_tok_path.exists():
+            return True
+        try:
+            existing_tok = read_regular_file_bytes(plugin_tok_path, max_bytes=4096).decode("utf-8").strip()
+        except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+            existing_tok = ""
+        existing_valid = len(existing_tok) >= 20 and all(
+            0x20 < ord(ch) < 0x7F for ch in existing_tok
+        )
+        return not (existing_valid and (not hub_tok or not secrets.compare_digest(existing_tok, hub_tok)))
+
+    def _needs_legacy_bridge_unit_migration(self, manifest: dict[str, Any]) -> bool:
+        """Read-only check whether the installed systemd unit still references legacy hub native-access path."""
+        if not _is_first_party_socket_bridge(manifest):
+            return False
+        legacy_access = "/data/plugin/plugin-hub/native-access.json"
+        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
+        if service_target.is_symlink() or not service_target.is_file():
+            return False
+        try:
+            return legacy_access in service_target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+
     def _migrate_legacy_bridge_unit(self, manifest: dict[str, Any]) -> bool:
         """Rewrite legacy plugin-hub NATIVE_ACCESS_FILE paths in installed first-party bridge units."""
         if not _is_first_party_socket_bridge(manifest):
@@ -1249,20 +1287,30 @@ class HubInstaller:
                 ):
                     state["manifest"]["firstPartySocketBridge"] = True
                     manifest = validate_manifest(state["manifest"])
-                    atomic_write_json(state_file, state, mode=0o600)
                     state_updated = True
-                tok_changed = self._ensure_plugin_gateway_credentials(
-                    self._host(manifest["paths"]["releaseRoot"])
-                )
-                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                release_root = self._host(manifest["paths"]["releaseRoot"])
+                will_change_token = self._needs_plugin_gateway_token_provision(release_root)
+                will_migrate_unit = self._needs_legacy_bridge_unit_migration(manifest)
                 pending_changed = False
-                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
+                if will_migrate_unit and state.get("pendingBridgeDaemonReload") is not True:
                     state["pendingBridgeDaemonReload"] = True
                     pending_changed = True
-                if (unit_migrated or tok_changed) and state.get("pendingBridgeRestart") is not True:
+                if (will_migrate_unit or will_change_token) and state.get("pendingBridgeRestart") is not True:
                     state["pendingBridgeRestart"] = True
                     pending_changed = True
-                if pending_changed:
+                # Write-ahead: persist intent flags BEFORE mutating unit file or token on disk
+                if state_updated or pending_changed:
+                    atomic_write_json(state_file, state, mode=0o600)
+                tok_changed = self._ensure_plugin_gateway_credentials(release_root)
+                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                post_pending_changed = False
+                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    post_pending_changed = True
+                if (unit_migrated or tok_changed) and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    post_pending_changed = True
+                if post_pending_changed:
                     atomic_write_json(state_file, state, mode=0o600)
                 if state_updated or tok_changed or unit_migrated:
                     migrated.append(manifest["id"])
@@ -1914,6 +1962,7 @@ class HubInstaller:
                     _link_or_copy_dir(ui_target, www_link)
 
                 self._publish_plugin(manifest)
+                state_dirty = False
                 if (
                     _is_first_party_socket_bridge(manifest)
                     and isinstance(state.get("manifest"), dict)
@@ -1921,25 +1970,34 @@ class HubInstaller:
                 ):
                     state["manifest"]["firstPartySocketBridge"] = True
                     manifest = validate_manifest(state["manifest"])
-                    atomic_write_json(state_file, state, mode=0o600)
-                tok_changed = self._ensure_plugin_gateway_credentials(
-                    self._host(manifest["paths"]["releaseRoot"])
-                )
-                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
-                needs_reload = bool(state.get("pendingBridgeDaemonReload")) or unit_migrated
-                needs_restart = (
-                    bool(state.get("pendingBridgeRestart"))
-                    or unit_migrated
-                    or (tok_changed and _is_first_party_socket_bridge(manifest))
-                )
-                pending_dirty = False
+                    state_dirty = True
+                release_root = self._host(manifest["paths"]["releaseRoot"])
+                is_bridge = _is_first_party_socket_bridge(manifest)
+                will_change_token = is_bridge and self._needs_plugin_gateway_token_provision(release_root)
+                will_migrate_unit = self._needs_legacy_bridge_unit_migration(manifest)
+                needs_reload = bool(state.get("pendingBridgeDaemonReload")) or will_migrate_unit
+                needs_restart = bool(state.get("pendingBridgeRestart")) or will_migrate_unit or will_change_token
                 if needs_reload and state.get("pendingBridgeDaemonReload") is not True:
                     state["pendingBridgeDaemonReload"] = True
-                    pending_dirty = True
+                    state_dirty = True
                 if needs_restart and state.get("pendingBridgeRestart") is not True:
                     state["pendingBridgeRestart"] = True
-                    pending_dirty = True
-                if pending_dirty:
+                    state_dirty = True
+                # Write-ahead: durably record reload/restart intent BEFORE mutating unit or credentials
+                if state_dirty:
+                    atomic_write_json(state_file, state, mode=0o600)
+                tok_changed = self._ensure_plugin_gateway_credentials(release_root)
+                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
+                post_dirty = False
+                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
+                    state["pendingBridgeDaemonReload"] = True
+                    needs_reload = True
+                    post_dirty = True
+                if (unit_migrated or (tok_changed and is_bridge)) and state.get("pendingBridgeRestart") is not True:
+                    state["pendingBridgeRestart"] = True
+                    needs_restart = True
+                    post_dirty = True
+                if post_dirty:
                     atomic_write_json(state_file, state, mode=0o600)
                 if self.execute_system:
                     if plugin_id == "motrix":
