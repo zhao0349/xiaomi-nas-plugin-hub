@@ -346,7 +346,9 @@ def build_catalog(
 
     default_candidates = ALL_PLUGIN_IDS if market_dir is not None else DEFAULT_PLUGIN_IDS
     if plugin_ids is not None:
-        selected = plugin_ids
+        selected = [str(item).strip() for item in plugin_ids if str(item).strip()]
+        if not selected:
+            raise RuntimeError("Explicit plugin selection resolved to an empty list; at least one plugin ID is required")
     elif not allow_unverified_source:
         selected = list(default_candidates)
     else:
@@ -416,6 +418,10 @@ def build_catalog(
             checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
         (staging_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
 
+        from scripts.verify_release import verify_catalog_integrity
+
+        verify_catalog_integrity(staging_dir)
+
         swapped_out = False
         if output_dir.exists():
             if backup_dir.is_symlink() or backup_dir.exists():
@@ -466,7 +472,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip git commit verification (for synthetic offline unit test fixtures only)",
     )
     args = parser.parse_args(argv)
-    plugin_ids = [item.strip() for item in args.plugins.split(",") if item.strip()] if args.plugins else None
+    plugin_ids = (
+        [item.strip() for item in args.plugins.split(",") if item.strip()]
+        if args.plugins is not None
+        else None
+    )
     info = build_catalog(
         minas_dir=args.minas_dir,
         market_dir=args.market_dir,

@@ -975,5 +975,79 @@ class HubFoundationTest(unittest.TestCase):
             self.assertFalse(backup_dir.exists())
             verify_release_catalog(cat_dir, repo_root=None)
 
+    def test_build_catalog_rejects_empty_explicit_plugins_and_verifies_staging_before_swap(self) -> None:
+        from unittest.mock import patch
+        from scripts.build_catalog import build_catalog, main as build_catalog_main
+        from scripts.verify_release import VerificationError, verify_release_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            key_file = work / "keys" / "cat.pem"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=key_file,
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            before_catalog = (cat_dir / "catalog.json").read_bytes()
+            before_sums = (cat_dir / "SHA256SUMS.txt").read_bytes()
+            backup_dir = cat_dir.parent / f".{cat_dir.name}.catalog-backup"
+
+            # 1. Explicit CLI --plugins resolving to empty (" , " and "") must fail and preserve existing catalog
+            for empty_arg in (" , ", ""):
+                with self.assertRaisesRegex(RuntimeError, "empty list"):
+                    build_catalog_main(
+                        [
+                            "--minas-dir",
+                            str(minas),
+                            "--output",
+                            str(cat_dir),
+                            "--signing-key",
+                            str(key_file),
+                            "--allow-unverified-source",
+                            "--plugins",
+                            empty_arg,
+                        ]
+                    )
+                self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+                self.assertEqual((cat_dir / "SHA256SUMS.txt").read_bytes(), before_sums)
+                self.assertFalse(backup_dir.exists())
+                verify_release_catalog(cat_dir, repo_root=None)
+
+            # 2. Direct API call with plugin_ids=[] or whitespace-only list also fails closed
+            for bad_ids in ([], ["  ", ""]):
+                with self.assertRaisesRegex(RuntimeError, "empty list"):
+                    build_catalog(
+                        minas_dir=minas,
+                        output_dir=cat_dir,
+                        signing_key=key_file,
+                        allow_unverified_source=True,
+                        plugin_ids=bad_ids,
+                    )
+                self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+
+            # 3. Failing staging integrity check before swap MUST preserve output_dir untouched
+            with patch(
+                "scripts.verify_release.verify_catalog_integrity",
+                side_effect=VerificationError("simulated staging integrity failure"),
+            ):
+                with self.assertRaisesRegex(VerificationError, "simulated staging integrity failure"):
+                    build_catalog(
+                        minas_dir=minas,
+                        output_dir=cat_dir,
+                        signing_key=key_file,
+                        allow_unverified_source=True,
+                        plugin_ids=["devicemanager", "dockerctl"],
+                    )
+            self.assertEqual((cat_dir / "catalog.json").read_bytes(), before_catalog)
+            self.assertEqual((cat_dir / "SHA256SUMS.txt").read_bytes(), before_sums)
+            self.assertFalse(backup_dir.exists())
+            verify_release_catalog(cat_dir, repo_root=None)
+
 if __name__ == "__main__":
     unittest.main()
