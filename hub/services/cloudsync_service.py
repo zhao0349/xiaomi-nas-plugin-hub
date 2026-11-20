@@ -2681,7 +2681,12 @@ class Open115TransferAdapter:
                 name = _validate_safe_remote_entry_name(str(item.get("fn") or ""))
                 rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
                 raw_fc = item.get("fc")
-                fc = str(raw_fc).strip() if raw_fc is not None else ""
+                if isinstance(raw_fc, bool) or raw_fc is None:
+                    raise CloudProviderError(
+                        "provider_error",
+                        f"115 目录项 ({rel_posix}) 缺少或包含非法类型字段 fc={raw_fc!r}",
+                    )
+                fc = str(raw_fc).strip()
                 fid = str(item.get("fid") or "").strip()
                 if not fid:
                     raise CloudProviderError("provider_error", f"115 目录项 ({rel_posix}) 缺少 fid")
@@ -2712,6 +2717,11 @@ class Open115TransferAdapter:
                             "size": max(0, _parse_provider_int(item.get("fs"), field_name="fs", default=0)),
                             "sha1": str(item.get("sha1") or "").strip().lower(),
                         }
+                    )
+                else:
+                    raise CloudProviderError(
+                        "provider_error",
+                        f"115 目录项 ({rel_posix}) 包含未知类型字段 fc={raw_fc!r}",
                     )
 
         _walk_115(root_cid, "")
@@ -3555,13 +3565,19 @@ class AliyunDriveOpenTransferAdapter:
                     raise CloudProviderError("provider_error", "阿里云盘文件列表 items 不是数组")
                 for item in items:
                     if not isinstance(item, dict):
-                        continue
+                        raise CloudProviderError("provider_error", "阿里云盘文件列表包含非对象条目")
                     name = _validate_safe_remote_entry_name(str(item.get("name") or ""))
                     fid = str(item.get("file_id") or "").strip()
                     if not fid:
                         raise CloudProviderError("provider_error", f"阿里云盘目录项 ({name}) 缺少 file_id")
                     rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
-                    item_type = str(item.get("type") or "").strip()
+                    raw_type = item.get("type")
+                    if not isinstance(raw_type, str):
+                        raise CloudProviderError(
+                            "provider_error",
+                            f"阿里云盘目录项 ({rel_posix}) 缺少或包含非法类型字段 type={raw_type!r}",
+                        )
+                    item_type = raw_type.strip()
                     if item_type == "folder":
                         if fid in seen_folder_ids:
                             raise CloudProviderError("provider_error", f"阿里云盘目录树存在循环引用 ({rel_posix})")
@@ -3587,6 +3603,11 @@ class AliyunDriveOpenTransferAdapter:
                                 "size": max(0, _parse_provider_int(item.get("size"), field_name="size", default=0)),
                                 "sha1": c_hash,
                             }
+                        )
+                    else:
+                        raise CloudProviderError(
+                            "provider_error",
+                            f"阿里云盘目录项 ({rel_posix}) 包含未知类型字段 type={raw_type!r}",
                         )
                 next_marker = str(res.get("next_marker") or "").strip()
                 if not next_marker:

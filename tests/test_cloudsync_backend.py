@@ -11178,6 +11178,173 @@ class CloudSyncBackendTest(unittest.TestCase):
                 srv.server_close()
 
 
+    def test_download_walk_rejects_missing_or_unknown_entry_types_and_preserves_ledger(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from hub.services.cloudsync_service import (
+            AliyunDriveOpenTransferAdapter,
+            Open115TransferAdapter,
+            RealHttpCloudProviderGateway,
+            TransferIoGuard,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest_dir = root / "nas_dest"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            ledger_dir = root / "ledgers"
+            ledger_dir.mkdir(parents=True, exist_ok=True)
+            state_box: dict[str, Any] = {"items_115": [], "items_ali": []}
+
+            class FakeCloudHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def _json(self, payload: dict[str, object]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw_body = self.rfile.read(length) if length > 0 else b""
+                    if self.path.startswith("/open/folder/get_info"):
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "data": {"file_id": "dir-backup", "file_name": "BackupRoot"},
+                            }
+                        )
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        self._json({"default_drive_id": "drv-1"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/get_by_path":
+                        self._json({"file_id": "ali-root", "type": "folder"})
+                        return
+                    if self.path == "/adrive/v1.0/openFile/list":
+                        body = json.loads(raw_body.decode("utf-8") or "{}")
+                        if body.get("parent_file_id") == "ali-root":
+                            self._json({"items": state_box["items_ali"], "next_marker": ""})
+                            return
+                        self._json({"items": [], "next_marker": ""})
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    cid = qs.get("cid", ["0"])[0]
+                    if parsed.path != "/open/ufile/files":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    if cid == "0":
+                        self._json(
+                            {
+                                "state": True,
+                                "code": 0,
+                                "count": 1,
+                                "data": [{"fn": "BackupRoot", "fc": "0", "fid": "dir-backup"}],
+                            }
+                        )
+                        return
+                    items = state_box["items_115"]
+                    self._json({"state": True, "code": 0, "count": len(items), "data": items})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCloudHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                adapter_115 = Open115TransferAdapter(
+                    api_base=f"http://127.0.0.1:{port}",
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                adapter_ali = AliyunDriveOpenTransferAdapter(
+                    api_base=f"http://127.0.0.1:{port}",
+                    timeout_sec=4.0,
+                    part_bytes=65536,
+                    map_http_error=RealHttpCloudProviderGateway._map_http_error,
+                )
+                factory = lambda k: ledger_dir / f"{k}.json"
+                guard = TransferIoGuard()
+                expected_completed = {"keep.txt": {"size": 4, "sha1": "a" * 40}}
+                self.assertTrue(
+                    guard.save_transfer_ledger(
+                        {"direction": "download", "completedFiles": expected_completed},
+                        upload_state_factory=factory,
+                    )
+                )
+
+                # 115 cases: omitted fc, None fc, empty fc, unknown fc, boolean fc
+                bad_115_items: list[dict[str, Any]] = [
+                    {"fn": "doc.txt", "fid": "f1", "pc": "pc1", "fs": 10},
+                    {"fn": "doc.txt", "fc": None, "fid": "f1", "pc": "pc1", "fs": 10},
+                    {"fn": "doc.txt", "fc": "", "fid": "f1", "pc": "pc1", "fs": 10},
+                    {"fn": "doc.txt", "fc": "2", "fid": "f1", "pc": "pc1", "fs": 10},
+                    {"fn": "doc.txt", "fc": True, "fid": "f1", "pc": "pc1", "fs": 10},
+                ]
+                for bad_item in bad_115_items:
+                    callbacks: list[tuple[int, int, bool]] = []
+                    state_box["items_115"] = [bad_item]
+                    with self.assertRaises(CloudProviderError) as ctx:
+                        adapter_115.execute_download(
+                            access_token="tok-115",
+                            host_nas_dir=dest_dir,
+                            cloud_path="/BackupRoot",
+                            resume_offset_bytes=0,
+                            progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
+                            upload_state_factory=factory,
+                            partial_file_factory=lambda k: root / f"{k}.part",
+                            io_guard=guard,
+                        )
+                    self.assertEqual(ctx.exception.reason, "provider_error")
+                    self.assertEqual(callbacks, [])
+                    self.assertEqual(list(dest_dir.iterdir()), [])
+                    self.assertEqual(
+                        guard.read_transfer_ledger(upload_state_factory=factory).get("completedFiles"),
+                        expected_completed,
+                    )
+
+                # AliyunDrive cases: omitted type, None type, unknown type, non-dict item
+                bad_ali_items: list[Any] = [
+                    {"name": "doc.txt", "file_id": "a1", "size": 10},
+                    {"name": "doc.txt", "file_id": "a1", "type": None, "size": 10},
+                    {"name": "doc.txt", "file_id": "a1", "type": "symlink", "size": 10},
+                    "not-a-dict-entry",
+                ]
+                for bad_item in bad_ali_items:
+                    callbacks = []
+                    state_box["items_ali"] = [bad_item]
+                    with self.assertRaises(CloudProviderError) as ctx:
+                        adapter_ali.execute_download(
+                            access_token="tok-ali",
+                            host_nas_dir=dest_dir,
+                            cloud_path="/BackupRoot",
+                            resume_offset_bytes=0,
+                            progress_callback=lambda p, b, c: callbacks.append((p, b, c)) or True,
+                            upload_state_factory=factory,
+                            partial_file_factory=lambda k: root / f"{k}.part",
+                            io_guard=guard,
+                        )
+                    self.assertEqual(ctx.exception.reason, "provider_error")
+                    self.assertEqual(callbacks, [])
+                    self.assertEqual(list(dest_dir.iterdir()), [])
+                    self.assertEqual(
+                        guard.read_transfer_ledger(upload_state_factory=factory).get("completedFiles"),
+                        expected_completed,
+                    )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 def _run_capture(fn: Any, err_box: list[Exception]) -> None:
     try:
         fn()
