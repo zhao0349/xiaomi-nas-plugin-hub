@@ -1825,5 +1825,123 @@ class NativeEntryTest(unittest.TestCase):
             self.assertNotIn('pendingBridgeRestart', final_state)
 
 
+    def test_migrate_legacy_bridge_unit_atomic_write_preserves_unit_on_enospc(self) -> None:
+        import errno
+        import os
+        import stat
+        import hub.installer as installer_mod
+        from hub.installer import HubInstaller
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_root = root / 'nas'
+            cat_dir = root / 'catalog'
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            (cat_dir / 'repository-public.pem').write_text('dummy', encoding='utf-8')
+            state_dir = nas_root / 'data' / 'plugin' / 'plugin-hub' / 'state'
+            state_dir.mkdir(parents=True, exist_ok=True)
+            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
+            cached_cfg_dir = dm_base / 'current' / 'config'
+            cached_cfg_dir.mkdir(parents=True, exist_ok=True)
+            unit_dir = nas_root / 'etc' / 'systemd' / 'system'
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(unit_dir, 0o755)
+            legacy_unit = (
+                '[Service]\n'
+                'Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json\n'
+                'ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n'
+            )
+            cached_unit = cached_cfg_dir / 'xiaomi-device-manager.service'
+            cached_unit.write_text(legacy_unit, encoding='utf-8')
+            unit_path = unit_dir / 'xiaomi-device-manager.service'
+            unit_path.write_text(legacy_unit, encoding='utf-8')
+            manifest = {
+                'schemaVersion': 1,
+                'id': 'devicemanager',
+                'name': 'Device Manager',
+                'version': '1.0.0',
+                'pluginId': 9001,
+                'port': 18991,
+                'service': 'xiaomi-device-manager.service',
+                'nginx': 'xiaomi-device-manager.conf',
+                'healthPath': '/api/health',
+                'firstPartySocketBridge': True,
+                'paths': {
+                    'releaseRoot': '/data/plugin/xiaomi-device-manager',
+                    'uiKey': 'devicemanager',
+                    'iconName': 'devicemanager.icon',
+                },
+                'registry': {'info': {'name': 'Device Manager', 'version': '1.0.0'}},
+            }
+            state_file = state_dir / 'devicemanager.json'
+            state_file.write_text(
+                json.dumps({'managed': True, 'userId': 'u10001', 'manifest': manifest}),
+                encoding='utf-8',
+            )
+
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / 'repository-public.pem',
+                user_id='u10001',
+                root=nas_root,
+                execute_system=True,
+            )
+
+            real_os_open = os.open
+            real_os_write = os.write
+            tracked_tmp_fds: set[int] = set()
+
+            def _tracking_open(path_arg: object, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_os_open(path_arg, flags, *args, **kwargs)
+                path_str = os.fspath(path_arg)
+                if isinstance(path_str, str) and str(unit_dir) in path_str and path_str.endswith('.tmp'):
+                    tracked_tmp_fds.add(fd)
+                return fd
+
+            def _enospc_on_unit_tmp_write(fd: int, data: object) -> int:
+                if fd in tracked_tmp_fds:
+                    tracked_tmp_fds.discard(fd)
+                    raise OSError(errno.ENOSPC, 'No space left on device')
+                return real_os_write(fd, data)
+
+            # 1. ENOSPC mid-write on service_target temp file MUST NOT truncate the installed unit
+            #    and MUST clean up temp files and fail restore_managed without restarting.
+            with (
+                patch.object(installer_mod.os, 'open', side_effect=_tracking_open),
+                patch.object(installer_mod.os, 'write', side_effect=_enospc_on_unit_tmp_write),
+                patch('hub.installer.subprocess.run') as mock_run_fail,
+            ):
+                res_fail = inst.restore_managed()
+            self.assertFalse(res_fail['ok'])
+            self.assertEqual(res_fail['restored'], [])
+            self.assertEqual(mock_run_fail.call_count, 0)
+            self.assertEqual(unit_path.read_text(encoding='utf-8'), legacy_unit)
+            self.assertEqual([p.name for p in unit_dir.iterdir()], ['xiaomi-device-manager.service'])
+            self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
+            mid_state = json.loads(state_file.read_text(encoding='utf-8'))
+            self.assertTrue(mid_state.get('pendingBridgeDaemonReload'))
+            self.assertTrue(mid_state.get('pendingBridgeRestart'))
+
+            # 2. Once disk space recovers, retry MUST detect intact legacy unit, migrate atomically,
+            #    preserve 0644 unit / 0755 parent permissions, reload/restart systemd, and clear flags.
+            with patch('hub.installer.subprocess.run') as mock_run_ok:
+                mock_run_ok.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res_ok = inst.restore_managed()
+            self.assertEqual(res_ok, {'ok': True, 'restored': ['devicemanager']})
+            cmds = [c.args[0] for c in mock_run_ok.call_args_list]
+            self.assertEqual(
+                cmds,
+                [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'xiaomi-device-manager.service']],
+            )
+            migrated_text = unit_path.read_text(encoding='utf-8')
+            self.assertNotIn('/data/plugin/plugin-hub/native-access.json', migrated_text)
+            self.assertIn('/data/plugin/xiaomi-device-manager/native-access.json', migrated_text)
+            self.assertEqual(stat.S_IMODE(unit_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
+            self.assertEqual([p.name for p in unit_dir.iterdir()], ['xiaomi-device-manager.service'])
+            final_state = json.loads(state_file.read_text(encoding='utf-8'))
+            self.assertNotIn('pendingBridgeDaemonReload', final_state)
+            self.assertNotIn('pendingBridgeRestart', final_state)
+
 if __name__ == '__main__':
     unittest.main()

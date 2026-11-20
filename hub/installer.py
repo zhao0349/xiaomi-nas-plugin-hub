@@ -151,6 +151,70 @@ def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
             pass
 
 
+def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
+    """Atomically write a regular file via a same-directory temp file without altering parent perms."""
+    if path.is_symlink():
+        raise HubError(f"Refusing symlink target path: {path}")
+    _mkdir_traversable(path.parent, 0o755)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    tmp_path: Path | None = None
+    fd: int | None = None
+    try:
+        for _ in range(16):
+            candidate = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(str(candidate), flags, mode)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise OSError(f"Failed to create unique temp file for {path}")
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while writing {tmp_path}")
+            written += n
+        os.fsync(fd)
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        os.close(fd)
+        fd = None
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _replace_tree_or_file(src: Path, dst: Path) -> None:
     _mkdir_traversable(dst.parent, 0o755)
     _remove_path(dst)
@@ -1045,12 +1109,7 @@ class HubInstaller:
 
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
-        _mkdir_traversable(restore_unit_target.parent, 0o755)
-        restore_unit_target.write_bytes(rendered_unit.encode("utf-8"))
-        try:
-            os.chmod(restore_unit_target, 0o644)
-        except OSError:
-            pass
+        _atomic_write_file_bytes(restore_unit_target, rendered_unit.encode("utf-8"), mode=0o644)
         native_access_path = self.hub_root / "native-access.json"
         proxy_token_path = self.hub_root / "gateway-proxy-token"
         if not native_access_path.is_symlink() and native_access_path.is_file():
@@ -1249,12 +1308,7 @@ class HubInstaller:
             if legacy_access not in raw_text:
                 continue
             updated = raw_text.replace(legacy_access, new_access).replace("\r\n", "\n")
-            _mkdir_traversable(unit_path.parent, 0o755)
-            unit_path.write_bytes(updated.encode("utf-8"))
-            try:
-                os.chmod(unit_path, 0o644)
-            except OSError:
-                pass
+            _atomic_write_file_bytes(unit_path, updated.encode("utf-8"), mode=0o644)
             if unit_path == service_target:
                 service_modified = True
         return service_modified
@@ -1683,15 +1737,12 @@ class HubInstaller:
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
                     extra=extra_vars,
                 ).replace("\r\n", "\n")
-                _mkdir_traversable(service_target.parent, 0o755)
-                _mkdir_traversable(nginx_target.parent, 0o755)
-                service_target.write_bytes(svc_content.encode("utf-8"))
-                nginx_target.write_bytes(nginx_content.encode("utf-8"))
-                try:
-                    os.chmod(service_target, 0o644)
-                    os.chmod(nginx_target, 0o600 if manifest["id"] == "motrix" else 0o644)
-                except OSError:
-                    pass
+                _atomic_write_file_bytes(service_target, svc_content.encode("utf-8"), mode=0o644)
+                _atomic_write_file_bytes(
+                    nginx_target,
+                    nginx_content.encode("utf-8"),
+                    mode=0o600 if manifest["id"] == "motrix" else 0o644,
+                )
 
                 _link_or_copy_dir(release_dir, current_link)
                 self._ensure_plugin_gateway_credentials(release_root, created_gateway_paths)
