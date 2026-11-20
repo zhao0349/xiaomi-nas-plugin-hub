@@ -209,3 +209,53 @@ export function buildLanLoginPayload(
   }
   return payload;
 }
+
+export interface LanLogoutOutcome {
+  confirmed: boolean;
+  clearLocalSession: boolean;
+  message: string;
+}
+
+/**
+ * Classifies the result of `POST /api/auth/logout` so the UI only reports logout
+ * success after the server confirms session revocation (or reports 401 already invalid).
+ * On network or server errors, the browser HttpOnly cookie may still be active, so local
+ * tokens are preserved for retry and the user is explicitly warned.
+ */
+export function resolveLanLogoutOutcome(params: {
+  networkError?: boolean;
+  httpStatus?: number;
+  payloadOk?: boolean | null;
+  serverError?: string | null;
+}): LanLogoutOutcome {
+  if (params.networkError) {
+    return {
+      confirmed: false,
+      clearLocalSession: false,
+      message: '退出登录请求未送达服务端，浏览器会话可能仍有效，请检查网络后重试',
+    };
+  }
+  const status = typeof params.httpStatus === 'number' ? params.httpStatus : 0;
+  if (status >= 200 && status < 300 && params.payloadOk === true) {
+    return {
+      confirmed: true,
+      clearLocalSession: true,
+      message: '已退出局域网管理会话',
+    };
+  }
+  if (status === 401) {
+    return {
+      confirmed: true,
+      clearLocalSession: true,
+      message: '当前局域网管理会话已失效，请重新登录',
+    };
+  }
+  const detail = (params.serverError ?? '').trim();
+  return {
+    confirmed: false,
+    clearLocalSession: false,
+    message: detail
+      ? `服务端未能确认退出登录（${detail}），请重试`
+      : `服务端未能确认退出登录（HTTP ${status || '异常'}），请重试`,
+  };
+}

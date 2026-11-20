@@ -4,6 +4,7 @@ import {
   resolveHubBasePrefix,
   buildHubResourceUrl,
   buildLanLoginPayload,
+  resolveLanLogoutOutcome,
   detectHostEnvironment,
   detectRuntimeCapabilities,
 } from './navigation';
@@ -111,4 +112,35 @@ test('buildLanLoginPayload preserves leading/trailing spaces in password token w
   );
   assert.equal(buildLanLoginPayload('u10001', '    '), null);
   assert.equal(buildLanLoginPayload('   ', 'valid-secret-token'), null);
+});
+
+test('resolveLanLogoutOutcome only confirms logout on server 2xx ok=true or 401 expired session', () => {
+  const okRes = resolveLanLogoutOutcome({ httpStatus: 200, payloadOk: true });
+  assert.equal(okRes.confirmed, true);
+  assert.equal(okRes.clearLocalSession, true);
+  assert.equal(okRes.message, '已退出局域网管理会话');
+
+  const expiredRes = resolveLanLogoutOutcome({ httpStatus: 401, payloadOk: false });
+  assert.equal(expiredRes.confirmed, true);
+  assert.equal(expiredRes.clearLocalSession, true);
+  assert.match(expiredRes.message, /已失效/);
+
+  const netErr = resolveLanLogoutOutcome({ networkError: true });
+  assert.equal(netErr.confirmed, false);
+  assert.equal(netErr.clearLocalSession, false);
+  assert.match(netErr.message, /重试/);
+
+  const server503 = resolveLanLogoutOutcome({
+    httpStatus: 503,
+    payloadOk: false,
+    serverError: '撤销记录写入失败',
+  });
+  assert.equal(server503.confirmed, false);
+  assert.equal(server503.clearLocalSession, false);
+  assert.match(server503.message, /撤销记录写入失败/);
+  assert.match(server503.message, /重试/);
+
+  const malformed200 = resolveLanLogoutOutcome({ httpStatus: 200, payloadOk: null });
+  assert.equal(malformed200.confirmed, false);
+  assert.equal(malformed200.clearLocalSession, false);
 });

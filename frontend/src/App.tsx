@@ -4,6 +4,7 @@ import {
   buildLanLoginPayload,
   detectRuntimeCapabilities,
   resolveHubBasePrefix,
+  resolveLanLogoutOutcome,
 } from './lib/navigation';
 import {
   closeModalById,
@@ -420,16 +421,36 @@ const HubStoreScreen: React.FC = () => {
       if (activeCsrf) {
         headers['X-CSRF-Token'] = activeCsrf;
       }
-      await fetch(hubUrl('api/auth/logout'), {
+      const res = await fetch(hubUrl('api/auth/logout'), {
         method: 'POST',
         credentials: 'same-origin',
         headers,
       });
+      let payloadOk: boolean | null = null;
+      let serverError: string | null = null;
+      try {
+        const data = (await res.json()) as { ok?: unknown; error?: unknown };
+        payloadOk = typeof data?.ok === 'boolean' ? data.ok : null;
+        serverError = typeof data?.error === 'string' ? data.error : null;
+      } catch {
+        payloadOk = null;
+      }
+      const outcome = resolveLanLogoutOutcome({
+        httpStatus: res.status,
+        payloadOk,
+        serverError,
+      });
+      if (outcome.clearLocalSession) {
+        clearAuthSession(outcome.message);
+      } else {
+        setErrorMessage(outcome.message);
+      }
+      showToast(outcome.message);
     } catch {
-      // Clear local credentials even if network fails
+      const outcome = resolveLanLogoutOutcome({ networkError: true });
+      setErrorMessage(outcome.message);
+      showToast(outcome.message);
     }
-    clearAuthSession('已退出局域网管理会话');
-    showToast('已退出局域网管理会话');
   }, [clearAuthSession, hubUrl, showToast]);
 
   const runPluginMutation = useCallback(
