@@ -2146,7 +2146,8 @@ class DownloadBackend:
                             task["downloadSpeedText"] = "0 B/s"
                             task["uploadSpeedText"] = _format_speed_compact(ul_speed)
                             task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
-                            dirty = True
+                            if task != task_prev:
+                                dirty = True
                             continue
 
                     eng_status = str(engine_state.get("status") or "").lower()
@@ -2163,6 +2164,8 @@ class DownloadBackend:
                         dl_bytes = 0
                         pct = 0
                     else:
+                        if task != task_prev:
+                            dirty = True
                         continue
 
                     task["percent"] = pct
@@ -2185,7 +2188,8 @@ class DownloadBackend:
                             task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
                         else:
                             task["etaText"] = f"下载进行中 ({pct}%)"
-                    dirty = True
+                    if task != task_prev:
+                        dirty = True
                 except SecurityBoundaryError as exc:
                     if exc.code == "STATE_CAPACITY_EXCEEDED":
                         raise

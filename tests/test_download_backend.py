@@ -3588,5 +3588,79 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(events, ["backend.close"])
 
 
+    def test_get_status_does_not_rewrite_state_when_polled_task_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Downloads").mkdir(parents=True)
+
+            engine_snapshot: dict[str, Any] = {
+                "engineCompleted": False,
+                "status": "paused",
+                "totalBytes": 1024,
+                "downloadedBytes": 256,
+                "downloadSpeed": 0,
+                "uploadSpeed": 0,
+            }
+
+            class _StaticPollDriver(StubDownloadDriver):
+                def query_task_completion(self, gid: str) -> dict[str, Any]:
+                    return dict(engine_snapshot)
+
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=_StaticPollDriver(),
+            )
+            try:
+                created = backend.create_task(
+                    source_uri="https://example.com/archive.iso",
+                    save_path="/nas/pool0/u10001/data/Downloads",
+                )
+                self.assertEqual(created["status"], "transferring")
+
+                # First poll transitions queued -> paused and persists once
+                real_persist = backend._persist_locked
+                persist_calls = 0
+
+                def _counting_persist() -> None:
+                    nonlocal persist_calls
+                    persist_calls += 1
+                    real_persist()
+
+                from unittest import mock
+                with mock.patch.object(backend, "_persist_locked", side_effect=_counting_persist):
+                    first = backend.get_status()["tasks"][0]
+                    self.assertEqual(first["status"], "paused")
+                    self.assertEqual(persist_calls, 1)
+
+                    # 5 repeated polls with identical paused state MUST trigger 0 extra persists / fsyncs
+                    for _ in range(5):
+                        polled = backend.get_status()["tasks"][0]
+                        self.assertEqual(polled["status"], "paused")
+                    self.assertEqual(persist_calls, 1)
+
+                    # Transition to confirming (engineCompleted=True without on-disk file) persists once, then stays clean
+                    engine_snapshot.update({"engineCompleted": True, "status": "complete", "downloadedBytes": 1024})
+                    confirming = backend.get_status()["tasks"][0]
+                    self.assertEqual(confirming["status"], "confirming")
+                    self.assertEqual(persist_calls, 2)
+                    for _ in range(3):
+                        self.assertEqual(backend.get_status()["tasks"][0]["status"], "confirming")
+                    self.assertEqual(persist_calls, 2)
+
+                    # Real progress change back to transferring persists again
+                    engine_snapshot.update(
+                        {"engineCompleted": False, "status": "downloading", "downloadedBytes": 512, "downloadSpeed": 128}
+                    )
+                    active = backend.get_status()["tasks"][0]
+                    self.assertEqual(active["status"], "transferring")
+                    self.assertEqual(persist_calls, 3)
+            finally:
+                backend.close()
+
+
 if __name__ == "__main__":
     unittest.main()
