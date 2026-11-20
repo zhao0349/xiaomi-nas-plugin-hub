@@ -1,0 +1,19 @@
+[Unit]
+Description=Xiaomi NAS 115sync workbench
+After=network.target xiaomi-plugin-hub-restore.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/data/plugin/115-sync/current
+RuntimeDirectory=xiaomi-115-sync
+RuntimeDirectoryMode=0750
+UMask=0077
+Environment=NAS_USER_ID=__NAS_USER_ID__
+Environment=STATIC_DIR=/data/plugin/115-sync/current/ui
+ExecStart=/usr/bin/python3 /data/plugin/115-sync/current/server.py --host 127.0.0.1 --port 18115 --unix-socket /run/xiaomi-115-sync/http.sock --socket-group www-data --native-access-file /data/plugin/115-sync/native-access.json --proxy-token-file /data/plugin/115-sync/gateway-proxy-token
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

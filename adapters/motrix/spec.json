@@ -1,30 +1,35 @@
 {
   "id": "motrix",
   "name": "Motrix 下载",
-  "version": "0.3.30-hub.1",
+  "version": "0.3.30-hub.2",
   "category": "download",
   "summary": "Motrix Server 下载管理器",
   "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-motrix",
   "pluginId": 95,
-  "port": 8080,
+  "port": 18123,
   "releaseRoot": "/data/plugin/motrix",
   "uiKey": "motrix",
   "iconSource": "src/ui/icon.png",
   "iconName": "motrix.icon",
   "runtime": {
-    "src/files/web_proxy.py": "web_proxy.py",
-    "deploy/ensure-egress.sh": "ensure-egress.sh",
-    "deploy/patch-web-assets.py": "patch-web-assets.py",
-    "scripts/control": "control",
+    "runtime/server.py": "server.py",
+    "ui": "ui"
+  },
+  "upstreamRuntime": {
     "licenses": "licenses"
   },
-  "ui": "src/ui",
+  "vendorModules": [
+    "hub/security.py",
+    "hub/services/download_service.py"
+  ],
+  "ui": "ui",
   "serviceTemplate": "motrix-web-proxy.service",
   "service": "motrix-web-proxy.service",
   "nginxTemplate": "xiaomi-motrix.conf",
   "nginx": "xiaomi-motrix.conf",
   "healthPath": "/healthz",
+  "firstPartySocketBridge": true,
   "registry": {
     "icon": "/icon/motrix.icon",
     "progress": "100",

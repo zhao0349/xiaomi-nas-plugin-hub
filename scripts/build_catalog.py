@@ -81,7 +81,7 @@ def build_plugin_bundle(
         raise RuntimeError(f"Missing plugin directory in upstream checkout: {plugin_src}")
 
     rclone_spec = spec.get("rcloneBinary")
-    skip_runtime_keys: set[str] = set()
+    missing_rclone = None
     if isinstance(rclone_spec, dict):
         rclone_rel = str(rclone_spec["path"])
         rclone_expected_sha = str(rclone_spec["sha256"])
@@ -95,7 +95,7 @@ def build_plugin_bundle(
                         f"expected {rclone_expected_sha}, got {actual_sha}"
                     )
         elif allow_missing_rclone or allow_unverified_source:
-            skip_runtime_keys.add(rclone_rel.split("/", 1)[0])
+            missing_rclone = rclone_rel
         else:
             raise RuntimeError(
                 f"Missing verified Linux ARM64 rclone binary at {rclone_file} "
@@ -105,10 +105,12 @@ def build_plugin_bundle(
 
     with tempfile.TemporaryDirectory(prefix=f"hub-bundle-{spec['id']}-") as tmp:
         stage = Path(tmp)
+        payload_root = adapter_dir if spec.get("firstPartySocketBridge") is True else plugin_src
         for src_rel, dst_rel in spec["runtime"].items():
-            if src_rel in skip_runtime_keys and not (plugin_src / src_rel).exists():
-                continue
-            _copy_entry(plugin_src / src_rel, stage / "runtime" / dst_rel)
+            _copy_entry(payload_root / src_rel, stage / "runtime" / dst_rel)
+        for src_rel, dst_rel in spec.get("upstreamRuntime", {}).items():
+            if src_rel != missing_rclone:
+                _copy_entry(plugin_src / src_rel, stage / "runtime" / dst_rel)
         vendor_modules = spec.get("vendorModules")
         if vendor_modules is not None:
             if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
@@ -133,7 +135,7 @@ def build_plugin_bundle(
                     init_py = cur_pkg / "__init__.py"
                     if not init_py.exists():
                         init_py.write_text("", encoding="utf-8")
-        _copy_entry(plugin_src / spec["ui"], stage / "ui")
+        _copy_entry(payload_root / spec["ui"], stage / "ui")
         _copy_entry(plugin_src / spec["iconSource"], stage / "icon")
         service_src = (
             adapter_dir / spec["serviceTemplate"]

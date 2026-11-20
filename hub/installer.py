@@ -345,6 +345,10 @@ def _is_same_dir(path_a: Path, path_b: Path) -> bool:
         return path_a.resolve() == path_b.resolve()
 
 
+def _uses_legacy_motrix_proxy(manifest: dict[str, Any]) -> bool:
+    return manifest["id"] == "motrix" and manifest.get("firstPartySocketBridge") is not True
+
+
 def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
     """Return True when an installed manifest uses first-party per-plugin socket isolation."""
     if manifest.get("firstPartySocketBridge") is True:
@@ -1711,7 +1715,7 @@ class HubInstaller:
                     else:
                         migration_info["migratedState"] = migrated_items
                 extra_vars: dict[str, str] | None = None
-                if manifest["id"] == "motrix":
+                if _uses_legacy_motrix_proxy(manifest):
                     extra_vars = self._ensure_motrix_credentials_and_patch_ui(
                         staging_dir, migrated_data_paths
                     )
@@ -1746,7 +1750,7 @@ class HubInstaller:
                 _atomic_write_file_bytes(
                     nginx_target,
                     nginx_content.encode("utf-8"),
-                    mode=0o600 if manifest["id"] == "motrix" else 0o644,
+                    mode=0o600 if _uses_legacy_motrix_proxy(manifest) else 0o644,
                 )
 
                 _link_or_copy_dir(release_dir, current_link)
@@ -1758,7 +1762,7 @@ class HubInstaller:
                 hub_restore_enabled_here = True
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
                 service_enabled_here = True
-                if manifest["id"] == "motrix":
+                if _uses_legacy_motrix_proxy(manifest):
                     motrix_container_was_running = self._container_query_running(
                         MOTRIX_CONTAINER_NAME
                     )
@@ -1772,7 +1776,13 @@ class HubInstaller:
                 self._run_cmd(["systemctl", "reload", "nginx"])
                 if self.execute_system:
                     self._wait_health(f"http://127.0.0.1:{manifest['port']}{manifest['healthPath']}")
-                    if manifest["id"] == "motrix":
+                    if _is_first_party_socket_bridge(manifest):
+                        from .native_entry import MANAGED_APP_BRIDGES
+
+                        self._wait_unix_socket_health(
+                            self._host(MANAGED_APP_BRIDGES[manifest["id"]][1]), "/healthz"
+                        )
+                    elif _uses_legacy_motrix_proxy(manifest):
                         self._wait_unix_socket_health(
                             self._host(MOTRIX_PROXY_SOCK_PATH), manifest["healthPath"]
                         )
@@ -1948,7 +1958,7 @@ class HubInstaller:
 
         self._disarm_legacy_restore(manifest["id"], manifest["service"])
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
-        if manifest["id"] == "motrix":
+        if _uses_legacy_motrix_proxy(manifest):
             self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
 
         ui_key = manifest["paths"]["uiKey"]
@@ -2056,7 +2066,7 @@ class HubInstaller:
                 if post_dirty:
                     atomic_write_json(state_file, state, mode=0o600)
                 if self.execute_system:
-                    if plugin_id == "motrix":
+                    if _uses_legacy_motrix_proxy(manifest):
                         subprocess.run(
                             ["/data/docker/docker", "start", "motrix-server"],
                             capture_output=True,

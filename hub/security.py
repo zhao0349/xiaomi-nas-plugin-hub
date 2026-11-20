@@ -3081,6 +3081,9 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             html = html.replace("__CSRF_TOKEN__", str(sess["csrf"])).replace(
                 "__SESSION_TOKEN__", str(sess["token"])
             )
+            if not self._has_valid_cgi_proxy_token():
+                html = html.replace("__COMMUNITY_BASE_PATH__", base_prefix)
+            html = html.replace("__PLUGIN_MARKET_PATH__", f"/plugin/{self.zt_server.uid_num}/pluginhub/")
             headers: dict[str, str] = {}
             if new_token:
                 cookie_path = (base_prefix + "/") if base_prefix else "/"

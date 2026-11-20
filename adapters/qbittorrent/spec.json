@@ -1,7 +1,7 @@
 {
   "id": "qbittorrent",
   "name": "qB 下载",
-  "version": "0.1.0-rc1",
+  "version": "0.1.0-rc2",
   "category": "download",
   "summary": "磁力与种子下载、暂停继续和限速；首次启动需拉取独立 Docker 镜像",
   "upstreamSource": "plugin_market",
@@ -13,20 +13,25 @@
   "iconSource": "web/assets/qb.png",
   "iconName": "qbittorrent.icon",
   "runtime": {
-    "server.py": "server.py",
-    "engine.py": "engine.py",
-    "web": "web",
-    "licenses": "licenses",
-    "README.md": "README.md"
+    "runtime/server.py": "server.py",
+    "ui": "ui"
   },
-  "ui": "web",
-  "serviceSource": "deploy/xiaomi-qbittorrent.service",
+  "upstreamRuntime": {
+    "licenses": "licenses"
+  },
+  "vendorModules": [
+    "hub/security.py",
+    "hub/services/download_service.py"
+  ],
+  "ui": "ui",
+  "serviceTemplate": "xiaomi-qbittorrent.service",
   "service": "xiaomi-qbittorrent.service",
-  "nginxSource": "deploy/xiaomi-qbittorrent.nginx.conf",
+  "nginxTemplate": "xiaomi-qbittorrent.conf",
   "nginx": "xiaomi-qbittorrent.conf",
   "healthPath": "/healthz",
+  "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/qbittorrent.icon?v=0.1.0-rc1",
+    "icon": "/icon/qbittorrent.icon?v=0.1.0-rc2",
     "frontend": {
       "title": "qB 下载",
       "desc": "下载任务管理",

@@ -250,6 +250,7 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param NAS_AUTH_METHOD "3";
     fastcgi_param NAS_SET_USER "0";
     fastcgi_read_timeout 90s;
+    client_max_body_size 12m;
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
     return '\n\n'.join(blocks) + '\n'
