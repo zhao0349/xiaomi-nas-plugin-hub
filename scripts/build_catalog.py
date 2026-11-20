@@ -224,6 +224,17 @@ def build_plugin_bundle(
 LOCAL_PLUGIN_IDS = ["devicemanager"]
 MINAS_PLUGIN_IDS = ["dockerctl", "pcbackup", "motrix"]
 MARKET_PLUGIN_IDS = ["webdav", "qbittorrent", "115sync", "aliyundrivesync"]
+MANAGED_CATALOG_ENTRIES = frozenset({
+    "bundles",
+    "icons",
+    "catalog.json",
+    "catalog.json.sig",
+    "SHA256SUMS.txt",
+    "verification.json",
+    "repository-public.pem",
+    "repository-public.sha256",
+})
+
 DEFAULT_PLUGIN_IDS = LOCAL_PLUGIN_IDS + MINAS_PLUGIN_IDS
 ALL_PLUGIN_IDS = DEFAULT_PLUGIN_IDS + MARKET_PLUGIN_IDS
 
@@ -256,8 +267,25 @@ def build_catalog(
         upstream_roots["plugin_market"] = market_dir
 
     output_dir = output_dir.resolve()
-    if output_dir.exists() and not output_dir.is_dir():
-        raise RuntimeError(f"Output path exists and is not a directory: {output_dir}")
+    signing_key_resolved = signing_key.resolve()
+    for candidate_key in (signing_key_resolved, Path(os.path.abspath(str(signing_key)))):
+        try:
+            candidate_key.relative_to(output_dir)
+        except ValueError:
+            continue
+        raise RuntimeError(
+            f"Signing private key must reside outside output_dir: {signing_key} -> {output_dir}"
+        )
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise RuntimeError(f"Output path exists and is not a directory: {output_dir}")
+        unexpected_entries = sorted(
+            entry.name for entry in output_dir.iterdir() if entry.name not in MANAGED_CATALOG_ENTRIES
+        )
+        if unexpected_entries:
+            raise RuntimeError(
+                f"Refusing to replace output_dir containing non-catalog entries: {unexpected_entries}"
+            )
 
     default_candidates = ALL_PLUGIN_IDS if market_dir is not None else DEFAULT_PLUGIN_IDS
     if plugin_ids is not None:

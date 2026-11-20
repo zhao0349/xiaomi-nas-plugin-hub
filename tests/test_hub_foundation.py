@@ -725,5 +725,48 @@ class HubFoundationTest(unittest.TestCase):
                 self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me")
 
 
+    def test_build_catalog_refuses_signing_key_inside_output_dir_and_preserves_non_catalog_files(self) -> None:
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            note_file = cat_dir / "README.txt"
+            note_file.write_text("keep me", encoding="utf-8")
+            in_dir_key = cat_dir / "signing.pem"
+            in_dir_key.write_text("PRIVATE-KEY-PLACEHOLDER", encoding="utf-8")
+            ext_key = work / "keys" / "cat.pem"
+
+            # 1. Signing key inside output_dir MUST be rejected before touching anything
+            with self.assertRaisesRegex(RuntimeError, "Signing private key must reside outside output_dir"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=in_dir_key,
+                    create_key=True,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertEqual(in_dir_key.read_text(encoding="utf-8"), "PRIVATE-KEY-PLACEHOLDER")
+            self.assertEqual(note_file.read_text(encoding="utf-8"), "keep me")
+
+            # 2. Even with an external key, non-catalog files in output_dir MUST NOT be silently wiped
+            in_dir_key.unlink()
+            with self.assertRaisesRegex(RuntimeError, "non-catalog entries"):
+                build_catalog(
+                    minas_dir=minas,
+                    output_dir=cat_dir,
+                    signing_key=ext_key,
+                    create_key=True,
+                    allow_unverified_source=True,
+                    plugin_ids=["devicemanager"],
+                )
+            self.assertEqual(note_file.read_text(encoding="utf-8"), "keep me")
+            self.assertFalse((cat_dir / "catalog.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
