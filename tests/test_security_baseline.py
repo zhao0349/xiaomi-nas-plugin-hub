@@ -4425,5 +4425,68 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+
+    def test_validate_rel_posix_path_and_extract_verified_bundle_block_zip_slip_and_forged_size(self) -> None:
+        import struct
+        import zipfile
+        from hub.signing import SignatureError, extract_verified_bundle, validate_rel_posix_path
+
+        # 1. Backslash traversal, Windows drive letters, NUL/control chars must all fail
+        for bad_member in (
+            "..\\..\\evil.txt",
+            "sub\\..\\..\\evil.txt",
+            "C:evil.txt",
+            "C:/evil.txt",
+            "dir/file\x00.txt",
+            "dir/file\n.txt",
+            "/etc/passwd",
+            "../escape.txt",
+            "",
+        ):
+            with self.assertRaises(SignatureError, msg=f"Expected rejection for {bad_member!r}"):
+                validate_rel_posix_path(bad_member)
+
+        # Valid POSIX relative path succeeds
+        self.assertEqual(validate_rel_posix_path("runtime/server.py").as_posix(), "runtime/server.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 2. Forged ZIP header file_size (zip bomb): actual decompressed stream exceeds limit
+            bomb_zip = root / "forged.zip"
+            payload = b"A" * 16384
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                zf.writestr("runtime/data.bin", payload)
+            raw_zip = bytearray(bomb_zip.read_bytes())
+            # Tamper local header and central directory uncompressed size (16384 -> 10) while keeping compressed stream & CRC intact
+            orig_le = struct.pack("<I", len(payload))
+            forged_le = struct.pack("<I", 10)
+            self.assertEqual(raw_zip.count(orig_le), 2)
+            raw_zip = bytearray(bytes(raw_zip).replace(orig_le, forged_le))
+            bomb_zip.write_bytes(raw_zip)
+
+            stage_bomb = root / "stage-bomb"
+            with self.assertRaises(SignatureError):
+                extract_verified_bundle(bomb_zip, stage_bomb, max_expanded_bytes=4096)
+            self.assertFalse((stage_bomb / "runtime" / "data.bin").exists())
+
+            stage_mismatch = root / "stage-mismatch"
+            with self.assertRaises(SignatureError):
+                extract_verified_bundle(bomb_zip, stage_mismatch, max_expanded_bytes=32768)
+            self.assertFalse((stage_mismatch / "runtime" / "data.bin").exists())
+
+            # 3. Normal extraction preserves file content and executable permissions
+            ok_zip = root / "ok.zip"
+            with zipfile.ZipFile(ok_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zi = zipfile.ZipInfo("runtime/run.sh")
+                zi.external_attr = (0o100755 & 0xFFFF) << 16
+                zf.writestr(zi, b"#!/bin/sh\necho ok\n")
+                zf.writestr("manifest.json", b'{"id":"demo"}\n')
+            stage_ok = root / "stage-ok"
+            extract_verified_bundle(ok_zip, stage_ok, max_expanded_bytes=4096)
+            self.assertEqual((stage_ok / "manifest.json").read_bytes(), b'{"id":"demo"}\n')
+            if os.name != "nt":
+                self.assertEqual(os.stat(stage_ok / "runtime" / "run.sh").st_mode & 0o777, 0o755)
+
+
 if __name__ == "__main__":
     unittest.main()

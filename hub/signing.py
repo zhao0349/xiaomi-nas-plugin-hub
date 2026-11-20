@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 
@@ -113,8 +114,18 @@ def verify_detached(payload: Path, signature: Path, public_key: Path) -> None:
 
 
 def validate_rel_posix_path(member_name: str) -> PurePosixPath:
+    if (
+        not isinstance(member_name, str)
+        or not member_name
+        or "\\" in member_name
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in member_name)
+    ):
+        raise SignatureError(f"Unsafe archive path: {member_name!r}")
     rel = PurePosixPath(member_name)
     if rel.is_absolute() or not rel.parts or any(p in ("", ".", "..") for p in rel.parts):
+        raise SignatureError(f"Unsafe archive path: {member_name!r}")
+    first = rel.parts[0]
+    if len(first) >= 2 and first[0].isalpha() and first[1] == ":":
         raise SignatureError(f"Unsafe archive path: {member_name!r}")
     return rel
 
@@ -142,33 +153,120 @@ def pack_deterministic_zip(source_dir: Path, target_zip: Path) -> None:
             zf.writestr(info, raw_bytes)
 
 
-def extract_verified_bundle(bundle_zip: Path, dest_dir: Path) -> None:
+def extract_verified_bundle(
+    bundle_zip: Path,
+    dest_dir: Path,
+    *,
+    max_expanded_bytes: int = MAX_EXPANDED_BYTES,
+) -> None:
     if bundle_zip.stat().st_size > MAX_BUNDLE_BYTES:
         raise SignatureError("Bundle exceeds 64 MiB compressed limit")
-    total_size = 0
+    declared_total = 0
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    try:
+        os.chmod(dest_root, 0o755)
+    except OSError:
+        pass
     with zipfile.ZipFile(bundle_zip) as zf:
         entries = zf.infolist()
         if len(entries) > MAX_BUNDLE_FILES:
             raise SignatureError("Bundle exceeds maximum file count")
+        validated_entries: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
         for info in entries:
-            validate_rel_posix_path(info.filename)
-            total_size += info.file_size
-            if total_size > MAX_EXPANDED_BYTES:
+            rel = validate_rel_posix_path(info.filename)
+            if info.file_size < 0:
+                raise SignatureError(f"Bundle contains invalid negative entry size: {info.filename}")
+            declared_total += info.file_size
+            if declared_total > max_expanded_bytes:
                 raise SignatureError("Bundle exceeds 192 MiB expanded limit")
             mode = info.external_attr >> 16
-            if stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+            if (
+                stat.S_ISLNK(mode)
+                or stat.S_ISCHR(mode)
+                or stat.S_ISBLK(mode)
+                or stat.S_ISFIFO(mode)
+                or stat.S_ISSOCK(mode)
+            ):
                 raise SignatureError(f"Bundle contains disallowed special file: {info.filename}")
-        zf.extractall(dest_dir)
-        for sub_dir in (dest_dir, *(p for p in dest_dir.rglob("*") if p.is_dir())):
+            validated_entries.append((info, rel))
+
+        actual_total = 0
+        for info, rel in validated_entries:
+            target = dest_root.joinpath(*rel.parts)
+            # Refuse any symlink along parent chain or target
+            cur = dest_root
+            for seg in rel.parts[:-1]:
+                cur = cur / seg
+                if cur.is_symlink():
+                    raise SignatureError(f"Refusing symlink directory during extraction: {info.filename}")
+                if not cur.exists():
+                    cur.mkdir(mode=0o755, exist_ok=True)
+                    try:
+                        os.chmod(cur, 0o755)
+                    except OSError:
+                        pass
+                elif not cur.is_dir():
+                    raise SignatureError(f"Archive path conflicts with non-directory parent: {info.filename}")
+            if target.is_symlink():
+                raise SignatureError(f"Refusing symlink target during extraction: {info.filename}")
             try:
-                os.chmod(sub_dir, 0o755)
-            except OSError:
-                pass
-        for info in entries:
-            mode = ((info.external_attr >> 16) & 0o777) or 0o644
-            extracted_file = dest_dir / info.filename
-            if extracted_file.is_file():
+                target.resolve(strict=False).relative_to(dest_root)
+            except ValueError as exc:
+                raise SignatureError(f"Archive member escapes destination root: {info.filename}") from exc
+
+            if info.is_dir():
+                if target.exists() and not target.is_dir():
+                    raise SignatureError(f"Archive directory conflicts with existing file: {info.filename}")
+                target.mkdir(mode=0o755, exist_ok=True)
                 try:
-                    os.chmod(extracted_file, mode)
+                    os.chmod(target, 0o755)
                 except OSError:
                     pass
+                continue
+
+            if target.exists() and target.is_dir():
+                raise SignatureError(f"Archive file conflicts with existing directory: {info.filename}")
+
+            file_mode = ((info.external_attr >> 16) & 0o777) or 0o644
+            open_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_TRUNC
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            if hasattr(os, "O_BINARY"):
+                open_flags |= getattr(os, "O_BINARY")
+            fd = os.open(target, open_flags, 0o644)
+            entry_written = 0
+            try:
+                with os.fdopen(fd, "wb") as out_fh, zf.open(info, "r") as src_fh:
+                    while True:
+                        read_limit = min(65536, max_expanded_bytes - actual_total + 1)
+                        chunk = src_fh.read(read_limit)
+                        if not chunk:
+                            break
+                        entry_written += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_total > max_expanded_bytes:
+                            raise SignatureError("Bundle exceeds 192 MiB expanded limit")
+                        out_fh.write(chunk)
+                if entry_written != info.file_size:
+                    raise SignatureError(f"Archive member size mismatch: {info.filename}")
+            except (zipfile.BadZipFile, zlib.error) as exc:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise SignatureError(f"Corrupted or forged archive member: {info.filename}") from exc
+            except Exception:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.chmod(target, file_mode)
+            except OSError:
+                pass
