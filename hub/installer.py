@@ -156,11 +156,14 @@ def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -
     if path.is_symlink():
         raise HubError(f"Refusing symlink target path: {path}")
     _mkdir_traversable(path.parent, 0o755)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     tmp_path: Path | None = None
     fd: int | None = None
     try:
@@ -776,6 +779,7 @@ class HubInstaller:
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
         )
         open_target: str | Path = entry_name if dir_fd is not None else (motrix_dir / entry_name)
         open_kwargs: dict[str, Any] = {"dir_fd": dir_fd} if dir_fd is not None else {}
@@ -974,6 +978,7 @@ class HubInstaller:
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
         )
         try:
             fd = os.open(token_file, create_flags, 0o600)

@@ -1943,5 +1943,42 @@ class NativeEntryTest(unittest.TestCase):
             self.assertNotIn('pendingBridgeDaemonReload', final_state)
             self.assertNotIn('pendingBridgeRestart', final_state)
 
+    def test_atomic_write_file_bytes_uses_o_binary_and_preserves_lf_bytes(self) -> None:
+        import os
+        import hub.installer as installer_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'etc' / 'systemd' / 'system' / 'demo.service'
+            payload = b'[Unit]\nDescription=Demo\n\n[Service]\nExecStart=/usr/bin/python3 app.py\n'
+
+            # 1. Real write preserves exact LF bytes with zero CRLF translation.
+            installer_mod._atomic_write_file_bytes(target, payload, mode=0o644)
+            written = target.read_bytes()
+            self.assertEqual(written, payload)
+            self.assertNotIn(b'\r\n', written)
+
+            # 2. Verify O_BINARY bit is always included in os.open flags when supported by platform.
+            real_os_open = os.open
+            fake_binary_bit = getattr(os, 'O_BINARY', 1 << 29)
+            observed_flags: list[int] = []
+
+            def _capture_open(path_arg: object, flags: int, *args: object, **kwargs: object) -> int:
+                path_str = os.fspath(path_arg)
+                if isinstance(path_str, str) and path_str.endswith('.tmp'):
+                    observed_flags.append(flags)
+                    if not hasattr(os, 'O_BINARY'):
+                        flags &= ~fake_binary_bit
+                return real_os_open(path_arg, flags, *args, **kwargs)
+
+            with (
+                patch.object(installer_mod.os, 'O_BINARY', fake_binary_bit, create=True),
+                patch.object(installer_mod.os, 'open', side_effect=_capture_open),
+            ):
+                installer_mod._atomic_write_file_bytes(target, payload, mode=0o644)
+
+            self.assertEqual(len(observed_flags), 1)
+            self.assertNotEqual(observed_flags[0] & fake_binary_bit, 0)
+            self.assertEqual(target.read_bytes(), payload)
+
 if __name__ == '__main__':
     unittest.main()
