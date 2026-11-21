@@ -1,7 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import {
+  resolveWorkbenchRuntimeContext,
+  workbenchApiGet,
+  workbenchApiPost,
+} from '../lib/workbenchClient';
 import {
   buildPcBackupCompanionRequestHeaders,
   buildPcBackupDraftJob,
@@ -53,7 +58,7 @@ const SEED_PC_JOBS: PcBackupJobItem[] = [
   {
     id: 'pc-job-1',
     pcName: 'Xiaomi-Book-Pro-16',
-    sourcePath: 'C:\\Users\\Designer\\Documents\\StudioProjects',
+    sourcePath: 'D:\\Workspace\\StudioProjects',
     nasTargetPath: '/nas/pool0/u10001/data/WorkArchive/StudioProjects',
     scheduleLabel: '每 6 小时增量同步',
     addedFiles: 42,
@@ -103,18 +108,86 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const [jobs, setJobs] = useState<PcBackupJobItem[]>(() =>
     executionMode === 'demo' ? SEED_PC_JOBS : [],
   );
+  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(() =>
+    executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES,
+  );
+  const [poolReady, setPoolReady] = useState<boolean>(() => executionMode === 'demo');
+  const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
+  const [dirLoadError, setDirLoadError] = useState<string | null>(null);
+  const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+
+  const fetchLiveStatus = useCallback(
+    async (opts?: { signal?: AbortSignal; clearNotice?: boolean }) => {
+      if (executionMode !== 'live' || typeof window === 'undefined') {
+        return false;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+      if (!ctx) {
+        return false;
+      }
+      setLoadingStatus(true);
+      try {
+        const res = await workbenchApiGet<{
+          ok?: boolean;
+          poolReady?: boolean;
+          jobs?: PcBackupJobItem[];
+          directories?: string[];
+        }>(ctx, '/api/status', { signal: opts?.signal });
+        if (opts?.signal?.aborted) {
+          return false;
+        }
+        if (!res.ok || !res.data) {
+          setNotice(res.error || '读取 PC 备份服务端状态失败');
+          return false;
+        }
+        setLiveLoaded(true);
+        setPoolReady(Boolean(res.data.poolReady));
+        setJobs(Array.isArray(res.data.jobs) ? res.data.jobs : []);
+        const dirs = Array.isArray(res.data.directories) ? res.data.directories : [];
+        setNasDirectories(dirs);
+        setNasTargetPath((prev) => (prev.trim() ? prev : (dirs[0] ?? '')));
+        if (opts?.clearNotice !== false) {
+          setNotice(null);
+        }
+        return true;
+      } finally {
+        if (!opts?.signal?.aborted) {
+          setLoadingStatus(false);
+        }
+      }
+    },
+    [executionMode],
+  );
 
   useEffect(() => {
     setJobs(executionMode === 'demo' ? SEED_PC_JOBS : []);
+    setNasDirectories(executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES);
+    setPoolReady(executionMode === 'demo');
+    setLiveLoaded(false);
     setNasTargetPath(executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '');
     setLocalPcPath('');
     setSchedule('6h');
     setFolderModalOpen(false);
+    setDirLoadError(null);
     setBridgeError(null);
     setNotice(null);
+    setMutationBusy(false);
   }, [executionMode]);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [bridgeError, setBridgeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (executionMode !== 'live' || typeof window === 'undefined') {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchLiveStatus({ signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
+  }, [executionMode, fetchLiveStatus]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -259,21 +332,155 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     );
   };
 
-  const handleCreateJob = () => {
-    const draft = buildPcBackupDraftJob({
-      sourcePath: localPcPath,
-      nasTargetPath,
-      schedule,
-      executionMode,
-    });
-    if (!draft.ok || !draft.job) {
-      if (draft.notice) {
-        setNotice(draft.notice);
+  const handleCreateJob = async () => {
+    if (executionMode !== 'live') {
+      const draft = buildPcBackupDraftJob({
+        sourcePath: localPcPath,
+        nasTargetPath,
+        schedule,
+        executionMode,
+      });
+      if (!draft.ok || !draft.job) {
+        if (draft.notice) {
+          setNotice(draft.notice);
+        }
+        return;
+      }
+      setJobs((prev) => [draft.job!, ...prev]);
+      setNotice(draft.notice);
+      return;
+    }
+
+    if (!localPcPath.trim() || !nasTargetPath.trim()) {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      const fallback = buildPcBackupDraftJob({
+        sourcePath: localPcPath,
+        nasTargetPath,
+        schedule,
+        executionMode: 'live',
+      });
+      if (fallback.notice) {
+        setNotice(fallback.notice);
       }
       return;
     }
-    setJobs((prev) => [draft.job!, ...prev]);
-    setNotice(draft.notice);
+
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; job?: PcBackupJobItem }>(ctx, '/api/jobs', {
+        pcName: 'PC-Client',
+        sourcePath: localPcPath,
+        nasTargetPath,
+        schedule,
+      });
+      if (!res.ok || !res.data?.job) {
+        setNotice(res.error || '创建 PC 增量备份任务失败');
+        return;
+      }
+      await fetchLiveStatus({ clearNotice: false });
+      setNotice(`已创建 PC 备份任务：${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleJobAction = async (jobId: string, action: 'pause' | 'resume' | 'delete') => {
+    if (executionMode !== 'live') {
+      const label = action === 'delete' ? '删除备份任务' : action === 'pause' ? '暂停备份任务' : '恢复备份任务';
+      setNotice(
+        `[演示模拟] 已${label}（仅前端交互沙箱演示，未修改真实 NAS 或云端数据）`,
+      );
+      if (action === 'delete') {
+        setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      } else {
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: action === 'pause' ? 'paused' : 'transferring',
+                  lastSyncAt: action === 'pause' ? '已暂停 · 保留分片断点' : '已恢复 · 等待增量扫描',
+                }
+              : j,
+          ),
+        );
+      }
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/jobs/action', {
+        jobId,
+        action,
+      });
+      if (!res.ok) {
+        setNotice(res.error || '操作 PC 备份任务失败');
+        return;
+      }
+      await fetchLiveStatus({ clearNotice: false });
+      setNotice(
+        action === 'delete'
+          ? '已删除 PC 备份任务（NAS 数据目录下的已落盘备份文件完整保留）'
+          : action === 'pause'
+            ? '已暂停任务并保留分片断点'
+            : '已恢复 PC 备份任务',
+      );
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleBrowseDirectories = async (parentPath?: string) => {
+    if (executionMode !== 'live') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      return;
+    }
+    setLoadingDirectories(true);
+    setDirLoadError(null);
+    try {
+      const qs = parentPath ? `?parent=${encodeURIComponent(parentPath)}` : '';
+      const res = await workbenchApiGet<{ ok?: boolean; directories?: string[] }>(
+        ctx,
+        `/api/directories${qs}`,
+      );
+      if (!res.ok || !res.data) {
+        setDirLoadError(res.error || '读取 NAS 目录失败');
+        return;
+      }
+      setNasDirectories(Array.isArray(res.data.directories) ? res.data.directories : []);
+    } finally {
+      setLoadingDirectories(false);
+    }
+  };
+
+  const handleCreateSubfolder = async (parentPath: string, name: string) => {
+    const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+    if (!ctx) {
+      return { ok: false, error: '当前未连接到 PC 备份服务端接口' };
+    }
+    const res = await workbenchApiPost<{ ok?: boolean; path?: string; directories?: string[] }>(
+      ctx,
+      '/api/directories/mkdir',
+      { parentPath, name },
+    );
+    if (!res.ok || !res.data?.path) {
+      return { ok: false, error: res.error || '新建子目录失败' };
+    }
+    const updatedDirs = Array.isArray(res.data.directories) ? res.data.directories : undefined;
+    if (updatedDirs) {
+      setNasDirectories(updatedDirs);
+    }
+    return { ok: true, path: res.data.path, directories: updatedDirs };
   };
 
   return (
@@ -432,7 +639,12 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                     id="pcbackup-choose-nas-btn"
                     type="button"
                     className="hg-btn"
-                    onClick={() => setFolderModalOpen(true)}
+                    onClick={() => {
+                      setFolderModalOpen(true);
+                      if (executionMode === 'live') {
+                        void handleBrowseDirectories();
+                      }
+                    }}
                     data-testid="pcbackup-choose-nas-btn"
                   >
                     选择目录…
@@ -453,8 +665,8 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-primary"
-                  disabled={!localPcPath.trim() || !nasTargetPath.trim()}
-                  onClick={handleCreateJob}
+                  disabled={!localPcPath.trim() || !nasTargetPath.trim() || mutationBusy}
+                  onClick={() => void handleCreateJob()}
                   data-testid="pcbackup-create-job-btn"
                 >
                   <HyperGlassIcon name="check-circle" size={15} />
@@ -480,12 +692,28 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               </p>
             </div>
           </div>
+          {executionMode === 'live' ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={loadingStatus || mutationBusy}
+              onClick={() => void fetchLiveStatus()}
+              data-testid="pcbackup-refresh-btn"
+            >
+              <HyperGlassIcon name="refresh" size={14} className={loadingStatus ? 'hg-spin' : ''} />
+              <span>{loadingStatus ? '正在刷新…' : '刷新任务'}</span>
+            </button>
+          ) : null}
         </div>
 
         <div className="hg-dm-docker-list" data-testid="pcbackup-jobs-list">
           {jobs.length === 0 ? (
             <div className="hg-modal-info-box" data-testid="pcbackup-live-empty-state">
-              尚未获取到服务端 PC 增量备份任务快照（真实设备模式下不展示模拟已完成任务）。
+              {liveLoaded
+                ? poolReady
+                  ? '已连接 PC 备份服务端 · 当前暂无已创建的备份任务，请在上方填写源目录与目标目录创建。'
+                  : '已连接 PC 备份服务端 · 数据存储池暂未就绪（/nas/pool0），挂载就绪后可创建备份任务。'
+                : '尚未获取到服务端 PC 增量备份任务快照（真实设备模式下不展示模拟已完成任务）。'}
             </div>
           ) : null}
           {jobs.map((job) => {
@@ -505,14 +733,36 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                     <span className="hg-dm-drive-dev">{job.pcName}</span>
                     <span className="hg-dm-drive-model">{job.sourcePath}</span>
                   </div>
-                  <span
-                    className={`hg-dm-status-pill ${
-                      progress.tone === 'success' ? 'hg-pill-ok' : 'hg-pill-system'
-                    }`}
-                    data-testid={`pcbackup-job-status-${job.id}`}
-                  >
-                    {progress.statusText}
-                  </span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <span
+                      className={`hg-dm-status-pill ${
+                        progress.tone === 'success' ? 'hg-pill-ok' : 'hg-pill-system'
+                      }`}
+                      data-testid={`pcbackup-job-status-${job.id}`}
+                    >
+                      {progress.statusText}
+                    </span>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      disabled={mutationBusy}
+                      onClick={() =>
+                        void handleJobAction(job.id, job.status === 'paused' ? 'resume' : 'pause')
+                      }
+                      data-testid={`pcbackup-toggle-${job.id}`}
+                    >
+                      {job.status === 'paused' ? '继续' : '暂停'}
+                    </button>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      disabled={mutationBusy}
+                      onClick={() => void handleJobAction(job.id, 'delete')}
+                      data-testid={`pcbackup-delete-${job.id}`}
+                    >
+                      删除
+                    </button>
+                  </div>
                 </div>
 
                 <div className="hg-dm-docker-meta hg-tabular-nums">
@@ -565,10 +815,14 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           modalId="pcbackup-nas-folder-modal"
           title="选择小米 NAS 备份目标目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES}
+          directories={nasDirectories}
           initialPath={nasTargetPath}
           triggerElementId="pcbackup-choose-nas-btn"
           executionMode={executionMode}
+          loadingDirectories={loadingDirectories}
+          loadError={dirLoadError}
+          onBrowseDirectory={executionMode === 'live' ? (dir) => void handleBrowseDirectories(dir) : undefined}
+          onCreateSubfolder={executionMode === 'live' ? handleCreateSubfolder : undefined}
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setNasTargetPath(selected);

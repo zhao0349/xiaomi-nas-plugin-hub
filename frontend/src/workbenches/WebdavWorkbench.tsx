@@ -1,8 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import {
+  resolveWorkbenchRuntimeContext,
+  workbenchApiGet,
+  workbenchApiPost,
+} from '../lib/workbenchClient';
 import {
   type AdaptivePickerOption,
   canSaveWebdavTask,
@@ -16,6 +21,7 @@ import {
   setWebdavDirection,
   setWebdavDirectoryPath,
   WEBDAV_SCHEDULE_OPTIONS,
+  type WebdavConnection,
   type WebdavDirection,
   type WebdavTaskFormState,
   type WorkbenchExecutionMode,
@@ -34,78 +40,260 @@ interface SavedWebdavTask {
   remotePath: string;
   scheduleLabel: string;
   routeSummaryText: string;
+  status?: string;
+  lastRunText?: string;
 }
+
+interface RawBackendWebdavConnection {
+  id: string;
+  name: string;
+  url: string;
+  username?: string;
+  hasPassword?: boolean;
+}
+
+const SEED_WEBDAV_TASKS: SavedWebdavTask[] = [
+  {
+    id: 'webdav-task-seed-1',
+    name: '家庭相册夜间同步',
+    direction: 'upload',
+    connectionId: 'conn-home',
+    nasPath: '/nas/pool0/u10001/data/Photos',
+    remotePath: '/Backup/Photos',
+    scheduleLabel: '每 6 小时',
+    routeSummaryText: 'NAS (/nas/pool0/u10001/data/Photos) → 家庭备份盘 (/Backup/Photos)',
+  },
+];
 
 export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   executionMode = 'live',
 }) => {
+  const [liveConnections, setLiveConnections] = useState<WebdavConnection[]>([]);
   const availableConnections = useMemo(
-    () => (executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
-    [executionMode],
+    () => (executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : liveConnections),
+    [executionMode, liveConnections],
   );
   const [httpsEnabled, setHttpsEnabled] = useState(() => executionMode === 'demo');
   const [readOnlyGuest, setReadOnlyGuest] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState<boolean>(() => executionMode === 'demo');
+  const [poolReady, setPoolReady] = useState<boolean>(() => executionMode === 'demo');
+  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(() =>
+    executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES,
+  );
+  const [remoteDirectories, setRemoteDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
+  const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
+  const [dirLoadError, setDirLoadError] = useState<string | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [connModalOpen, setConnModalOpen] = useState(false);
+  const [connNameInput, setConnNameInput] = useState('');
+  const [connUrlInput, setConnUrlInput] = useState('');
+  const [connUserInput, setConnUserInput] = useState('');
+  const [connPassInput, setConnPassInput] = useState('');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
     createInitialWebdavTaskForm(executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
   );
-  const seedTasks: SavedWebdavTask[] = [
-    {
-      id: 'webdav-task-seed-1',
-      name: '家庭相册夜间同步',
-      direction: 'upload',
-      connectionId: 'conn-home',
-      nasPath: '/nas/pool0/u10001/data/Photos',
-      remotePath: '/Backup/Photos',
-      scheduleLabel: '每 6 小时',
-      routeSummaryText: 'NAS (/nas/pool0/u10001/data/Photos) → 家庭备份盘 (/Backup/Photos)',
-    },
-  ];
   const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>(() =>
-    executionMode === 'demo' ? seedTasks : [],
+    executionMode === 'demo' ? SEED_WEBDAV_TASKS : [],
+  );
+
+  const fetchLiveStatus = useCallback(
+    async (opts?: { signal?: AbortSignal; clearNotice?: boolean }) => {
+      if (executionMode !== 'live' || typeof window === 'undefined') {
+        return false;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('webdav');
+      if (!ctx) {
+        return false;
+      }
+      setLoadingStatus(true);
+      try {
+        const res = await workbenchApiGet<{
+          ok?: boolean;
+          poolReady?: boolean;
+          settings?: { httpsEnabled?: boolean; readOnlyGuest?: boolean };
+          connections?: RawBackendWebdavConnection[];
+          tasks?: SavedWebdavTask[];
+          nasDirectories?: string[];
+        }>(ctx, '/api/status', { signal: opts?.signal });
+        if (opts?.signal?.aborted) {
+          return false;
+        }
+        if (!res.ok || !res.data) {
+          setNotice(res.error || '读取 WebDAV 服务端状态失败');
+          return false;
+        }
+        setSettingsLoaded(true);
+        setPoolReady(Boolean(res.data.poolReady));
+        if (res.data.settings) {
+          setHttpsEnabled(Boolean(res.data.settings.httpsEnabled));
+          setReadOnlyGuest(Boolean(res.data.settings.readOnlyGuest));
+        }
+        const mappedConns: WebdavConnection[] = Array.isArray(res.data.connections)
+          ? res.data.connections.map((c) => ({
+              id: String(c.id),
+              name: String(c.name),
+              url: String(c.url),
+              username: String(c.username ?? ''),
+              tlsVerified: String(c.url).toLowerCase().startsWith('https://'),
+              status: 'online',
+              directories: ['/'],
+            }))
+          : [];
+        setLiveConnections(mappedConns);
+        setSavedTasks(Array.isArray(res.data.tasks) ? res.data.tasks : []);
+        const nextNasDirs = Array.isArray(res.data.nasDirectories) ? res.data.nasDirectories : [];
+        setNasDirectories(nextNasDirs);
+        setFormState((prev) => {
+          const validConn = mappedConns.some((c) => c.id === prev.connectionId)
+            ? prev.connectionId
+            : (mappedConns[0]?.id ?? '');
+          const firstConn = mappedConns.find((c) => c.id === validConn);
+          return {
+            ...prev,
+            connectionId: validConn,
+            nasPath: prev.nasPath.trim() ? prev.nasPath : (nextNasDirs[0] ?? ''),
+            remotePlaceholder: firstConn ? `请选择${firstConn.name}中的目录` : '请选择远程目录',
+          };
+        });
+        if (opts?.clearNotice !== false) {
+          setNotice(null);
+        }
+        return true;
+      } finally {
+        if (!opts?.signal?.aborted) {
+          setLoadingStatus(false);
+        }
+      }
+    },
+    [executionMode],
   );
 
   useEffect(() => {
-    setSavedTasks(executionMode === 'demo' ? seedTasks : []);
+    setSavedTasks(executionMode === 'demo' ? SEED_WEBDAV_TASKS : []);
+    setLiveConnections([]);
     setHttpsEnabled(executionMode === 'demo');
     setReadOnlyGuest(false);
+    setSettingsLoaded(executionMode === 'demo');
+    setPoolReady(executionMode === 'demo');
+    setNasDirectories(executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES);
+    setRemoteDirectories(EMPTY_NAS_DIRECTORIES);
     setTaskModalOpen(false);
+    setConnModalOpen(false);
     setFormState(
       createInitialWebdavTaskForm(executionMode === 'demo' ? SEED_WEBDAV_CONNECTIONS : []),
     );
     setFolderPickerTarget(null);
+    setDirLoadError(null);
     setNotice(null);
+    setMutationBusy(false);
   }, [executionMode]);
 
-  const handleToggleHttps = (nextValue: boolean) => {
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      '切换 WebDAV HTTPS 加密访问 (端口 5006)',
-      `已${nextValue ? '启用' : '关闭'} WebDAV HTTPS 加密访问`,
-    );
-    setNotice(feedback.message);
-    if (!feedback.allowedInFrontend) {
+  useEffect(() => {
+    if (executionMode !== 'live' || typeof window === 'undefined') {
       return;
     }
-    setHttpsEnabled(nextValue);
+    const controller = new AbortController();
+    void fetchLiveStatus({ signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
+  }, [executionMode, fetchLiveStatus]);
+
+  const handleToggleHttps = async (nextValue: boolean) => {
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        '切换 WebDAV HTTPS 加密访问 (端口 5006)',
+        `已${nextValue ? '启用' : '关闭'} WebDAV HTTPS 加密访问`,
+      );
+      setNotice(feedback.message);
+      setHttpsEnabled(nextValue);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      setNotice(
+        formatWorkbenchMutationFeedback('live', '切换 WebDAV HTTPS 加密访问偏好', '').message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; settings?: { httpsEnabled?: boolean } }>(
+        ctx,
+        '/api/settings',
+        { httpsEnabled: nextValue },
+      );
+      if (!res.ok || !res.data?.settings) {
+        setNotice(res.error || '更新 WebDAV HTTPS 偏好失败');
+        return;
+      }
+      setSettingsLoaded(true);
+      setHttpsEnabled(Boolean(res.data.settings.httpsEnabled));
+      setNotice(`已保存 WebDAV HTTPS 访问偏好为${res.data.settings.httpsEnabled ? '启用' : '关闭'}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
-  const handleToggleReadOnlyGuest = (nextValue: boolean) => {
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      '切换 WebDAV 家庭访客只读沙箱权限',
-      `已${nextValue ? '启用' : '关闭'}家庭访客只读沙箱权限`,
-    );
-    setNotice(feedback.message);
-    if (!feedback.allowedInFrontend) {
+  const handleToggleReadOnlyGuest = async (nextValue: boolean) => {
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        '切换 WebDAV 家庭访客只读沙箱权限',
+        `已${nextValue ? '启用' : '关闭'}家庭访客只读沙箱权限`,
+      );
+      setNotice(feedback.message);
+      setReadOnlyGuest(nextValue);
       return;
     }
-    setReadOnlyGuest(nextValue);
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      setNotice(
+        formatWorkbenchMutationFeedback('live', '切换 WebDAV 家庭访客只读偏好', '').message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; settings?: { readOnlyGuest?: boolean } }>(
+        ctx,
+        '/api/settings',
+        { readOnlyGuest: nextValue },
+      );
+      if (!res.ok || !res.data?.settings) {
+        setNotice(res.error || '更新家庭访客只读权限偏好失败');
+        return;
+      }
+      setSettingsLoaded(true);
+      setReadOnlyGuest(Boolean(res.data.settings.readOnlyGuest));
+      setNotice(
+        `已保存家庭访客只读沙箱偏好为${res.data.settings.readOnlyGuest ? '启用' : '关闭'}`,
+      );
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const parentTaskDialogRef = useRef<HTMLDivElement | null>(null);
+  const connDialogRef = useRef<HTMLDivElement | null>(null);
+
+  const { restoreTriggerFocus: restoreConnTriggerFocus } = useModalKeyboardFocus({
+    layerId: 'webdav-connection-modal',
+    isOpen: connModalOpen,
+    dialogRef: connDialogRef,
+    triggerElementId: 'webdav-open-conn-modal-btn',
+    onCancel: () => setConnModalOpen(false),
+  });
+
+  const handleCloseConnModal = () => {
+    setConnModalOpen(false);
+    restoreConnTriggerFocus();
+  };
 
   // Category III Dual-line options for remote WebDAV connections (Name + Full URL)
   const connectionPickerOptions = useMemo<AdaptivePickerOption<string>[]>(
@@ -163,38 +351,237 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     restoreTaskTriggerFocus();
   };
 
-  const handleSaveTask = () => {
+  const handleSaveTask = async () => {
     if (!canSave) {
       return;
     }
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `保存 WebDAV 同步任务「${formState.name.trim()}」`,
-      `已保存 WebDAV 同步任务「${formState.name.trim()}」`,
-    );
-    if (!feedback.allowedInFrontend) {
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `保存 WebDAV 同步任务「${formState.name.trim()}」`,
+        `已保存 WebDAV 同步任务「${formState.name.trim()}」`,
+      );
+      const scheduleLabel =
+        WEBDAV_SCHEDULE_OPTIONS.find((item) => item.value === formState.schedule)?.label ??
+        '每 6 小时';
+      const nextTask: SavedWebdavTask = {
+        id: `webdav-task-${Date.now()}`,
+        name: formState.name.trim(),
+        direction: formState.direction,
+        connectionId: formState.connectionId,
+        nasPath: formState.nasPath,
+        remotePath: formState.remotePath,
+        scheduleLabel,
+        routeSummaryText: `${routeSummary.source} → ${routeSummary.destination}`,
+      };
+      setSavedTasks((prev) => [nextTask, ...prev]);
       setTaskModalOpen(false);
       restoreTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
-    const scheduleLabel =
-      WEBDAV_SCHEDULE_OPTIONS.find((item) => item.value === formState.schedule)?.label ??
-      '每 6 小时';
-    const nextTask: SavedWebdavTask = {
-      id: `webdav-task-${Date.now()}`,
-      name: formState.name.trim(),
-      direction: formState.direction,
-      connectionId: formState.connectionId,
-      nasPath: formState.nasPath,
-      remotePath: formState.remotePath,
-      scheduleLabel,
-      routeSummaryText: `${routeSummary.source} → ${routeSummary.destination}`,
-    };
-    setSavedTasks((prev) => [nextTask, ...prev]);
-    setTaskModalOpen(false);
-    restoreTaskTriggerFocus();
-    setNotice(feedback.message);
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      setTaskModalOpen(false);
+      restoreTaskTriggerFocus();
+      setNotice(
+        formatWorkbenchMutationFeedback('live', `保存 WebDAV 同步任务「${formState.name.trim()}」`, '')
+          .message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; task?: SavedWebdavTask }>(
+        ctx,
+        '/api/tasks',
+        {
+          name: formState.name.trim(),
+          direction: formState.direction,
+          connectionId: formState.connectionId,
+          nasPath: formState.nasPath,
+          remotePath: formState.remotePath,
+          schedule: formState.schedule,
+        },
+      );
+      if (!res.ok || !res.data?.task) {
+        setNotice(res.error || '保存 WebDAV 同步任务失败');
+        return;
+      }
+      setTaskModalOpen(false);
+      restoreTaskTriggerFocus();
+      await fetchLiveStatus({ clearNotice: false });
+      setNotice(`已保存 WebDAV 同步任务：${res.data.task.name}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleSaveConnection = async () => {
+    if (executionMode !== 'live') {
+      setConnModalOpen(false);
+      restoreConnTriggerFocus();
+      setNotice('[演示模拟] 远程 WebDAV 连接节点已就绪');
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      setNotice(formatWorkbenchMutationFeedback('live', '添加远程 WebDAV 连接', '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; connection?: RawBackendWebdavConnection }>(
+        ctx,
+        '/api/connections',
+        {
+          name: connNameInput,
+          url: connUrlInput,
+          username: connUserInput,
+          password: connPassInput,
+        },
+      );
+      if (!res.ok || !res.data?.connection) {
+        setNotice(res.error || '保存远程 WebDAV 连接失败');
+        return;
+      }
+      setConnNameInput('');
+      setConnUrlInput('');
+      setConnUserInput('');
+      setConnPassInput('');
+      setConnModalOpen(false);
+      restoreConnTriggerFocus();
+      await fetchLiveStatus({ clearNotice: false });
+      setNotice(`已添加远程 WebDAV 连接：${res.data.connection.name}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleDeleteConnection = async (connectionId: string, name: string) => {
+    if (executionMode !== 'live') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/connections/delete', {
+        id: connectionId,
+      });
+      if (!res.ok) {
+        setNotice(res.error || '删除远程 WebDAV 连接失败');
+        return;
+      }
+      await fetchLiveStatus({ clearNotice: false });
+      setNotice(`已删除远程 WebDAV 连接：${name}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleTaskAction = async (taskId: string, action: 'run_now' | 'delete', taskName: string) => {
+    if (executionMode !== 'live') {
+      if (action === 'delete') {
+        setSavedTasks((prev) => prev.filter((t) => t.id !== taskId));
+      }
+      setNotice(`[演示模拟] 已${action === 'run_now' ? '触发同步' : '删除任务'}：${taskName}`);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/tasks/action', {
+        taskId,
+        action,
+      });
+      if (!res.ok) {
+        setNotice(res.error || '操作 WebDAV 任务失败');
+        return;
+      }
+      await fetchLiveStatus({ clearNotice: false });
+      setNotice(
+        action === 'run_now' ? `已触发后台同步任务：${taskName}` : `已删除 WebDAV 任务：${taskName}`,
+      );
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleBrowseDirectories = async (target: 'nas' | 'remote', parentPath?: string) => {
+    if (executionMode !== 'live') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      return;
+    }
+    setLoadingDirectories(true);
+    setDirLoadError(null);
+    try {
+      const qs =
+        target === 'remote'
+          ? `?target=remote&connectionId=${encodeURIComponent(activeConnection?.id ?? '')}&parent=${encodeURIComponent(parentPath || '/')}`
+          : `?target=nas&parent=${encodeURIComponent(parentPath || '')}`;
+      const res = await workbenchApiGet<{ ok?: boolean; directories?: string[] }>(
+        ctx,
+        `/api/directories${qs}`,
+      );
+      if (!res.ok || !res.data) {
+        setDirLoadError(res.error || '读取目录列表失败');
+        return;
+      }
+      const list = Array.isArray(res.data.directories) ? res.data.directories : [];
+      if (target === 'remote') {
+        setRemoteDirectories(list);
+      } else {
+        setNasDirectories(list);
+      }
+    } finally {
+      setLoadingDirectories(false);
+    }
+  };
+
+  const handleCreateSubfolder = async (parentPath: string, name: string) => {
+    const target = folderPickerTarget ?? 'nas';
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      return { ok: false, error: '当前未连接到 WebDAV 服务端接口' };
+    }
+    const payload =
+      target === 'remote'
+        ? {
+            target: 'remote',
+            connectionId: activeConnection?.id ?? '',
+            parentPath,
+            name,
+          }
+        : {
+            target: 'nas',
+            parentPath,
+            name,
+          };
+    const res = await workbenchApiPost<{ ok?: boolean; path?: string; directories?: string[] }>(
+      ctx,
+      '/api/directories/mkdir',
+      payload,
+    );
+    if (!res.ok || !res.data?.path) {
+      return { ok: false, error: res.error || '新建子目录失败' };
+    }
+    const dirs = Array.isArray(res.data.directories) ? res.data.directories : undefined;
+    if (target === 'nas' && dirs) {
+      setNasDirectories(dirs);
+    }
+    if (target === 'remote') {
+      void handleBrowseDirectories('remote', parentPath);
+    }
+    return { ok: true, path: res.data.path, directories: dirs };
   };
 
   return (
@@ -220,16 +607,40 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
             </div>
           </div>
 
-          <button
-            id="webdav-open-task-modal-btn"
-            type="button"
-            className="hg-btn hg-btn-primary"
-            onClick={() => setTaskModalOpen(true)}
-            data-testid="webdav-open-task-modal-btn"
-          >
-            <HyperGlassIcon name="plus" size={15} />
-            <span>新建 WebDAV 备份任务</span>
-          </button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {executionMode === 'live' ? (
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => void fetchLiveStatus()}
+                data-testid="webdav-refresh-btn"
+              >
+                <HyperGlassIcon name="refresh" size={14} className={loadingStatus ? 'hg-spin' : ''} />
+                <span>{loadingStatus ? '正在刷新…' : '刷新状态'}</span>
+              </button>
+            ) : null}
+            <button
+              id="webdav-open-conn-modal-btn"
+              type="button"
+              className="hg-btn"
+              onClick={() => setConnModalOpen(true)}
+              data-testid="webdav-open-conn-modal-btn"
+            >
+              <HyperGlassIcon name="plus" size={15} />
+              <span>添加远程连接</span>
+            </button>
+            <button
+              id="webdav-open-task-modal-btn"
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => setTaskModalOpen(true)}
+              data-testid="webdav-open-task-modal-btn"
+            >
+              <HyperGlassIcon name="plus" size={15} />
+              <span>新建 WebDAV 备份任务</span>
+            </button>
+          </div>
         </div>
 
         <div className="hg-wb-grid-2">
@@ -239,17 +650,19 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 启用 HTTPS 加密访问 (端口 5006)
                 {executionMode === 'live' ? (
                   <span
-                    className="hg-dm-status-pill hg-pill-warn"
+                    className={`hg-dm-status-pill ${settingsLoaded ? 'hg-pill-ok' : 'hg-pill-warn'}`}
                     style={{ marginLeft: 8 }}
                     data-testid="webdav-https-config-status"
                   >
-                    未读取 · 待连接
+                    {settingsLoaded ? '已同步偏好' : '未读取 · 待连接'}
                   </span>
                 ) : null}
               </span>
               <span className="hg-ups-switch-note">
                 {executionMode === 'live'
-                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 默认挂载地址：https://xiaomi-nas.local:5006/dav'
+                  ? settingsLoaded
+                    ? '已持久化 HTTPS 配置偏好（当前打包版本聚焦远程 WebDAV 双向同步，暂未启用本地 5006 监听）'
+                    : '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 默认挂载地址：https://xiaomi-nas.local:5006/dav'
                   : '强制 TLS 1.3 传输加密，挂载地址：https://xiaomi-nas.local:5006/dav'}
               </span>
             </div>
@@ -258,7 +671,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={httpsEnabled}
-                onChange={(e) => handleToggleHttps(e.target.checked)}
+                disabled={mutationBusy}
+                onChange={(e) => void handleToggleHttps(e.target.checked)}
                 data-testid="webdav-https-checkbox"
               />
               <span className="hg-ups-slider" />
@@ -271,17 +685,19 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 家庭访客只读沙箱权限
                 {executionMode === 'live' ? (
                   <span
-                    className="hg-dm-status-pill hg-pill-warn"
+                    className={`hg-dm-status-pill ${settingsLoaded ? 'hg-pill-ok' : 'hg-pill-warn'}`}
                     style={{ marginLeft: 8 }}
                     data-testid="webdav-guest-config-status"
                   >
-                    未读取 · 待连接
+                    {settingsLoaded ? '已同步偏好' : '未读取 · 待连接'}
                   </span>
                 ) : null}
               </span>
               <span className="hg-ups-switch-note">
                 {executionMode === 'live'
-                  ? '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可只读访问机主授权的数据目录'
+                  ? settingsLoaded
+                    ? '已持久化家庭访客只读偏好 · 仅作用于 /nas/pool0/<owner>/data 授权作用域'
+                    : '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可只读访问机主授权的数据目录'
                   : '限制 guest 账号仅可只读访问机主数据目录（/nas/pool0/<owner>/data），禁止删除与覆写'}
               </span>
             </div>
@@ -290,7 +706,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={readOnlyGuest}
-                onChange={(e) => handleToggleReadOnlyGuest(e.target.checked)}
+                disabled={mutationBusy}
+                onChange={(e) => void handleToggleReadOnlyGuest(e.target.checked)}
                 data-testid="webdav-readonly-guest-checkbox"
               />
               <span className="hg-ups-slider" />
@@ -298,6 +715,50 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           </label>
         </div>
       </section>
+
+      {/* Remote WebDAV Connections */}
+      {availableConnections.length > 0 ? (
+        <section className="hg-dm-panel">
+          <div className="hg-dm-panel-head">
+            <h3 className="hg-dm-panel-title">远程 WebDAV 连接节点</h3>
+            <span className="hg-dm-status-pill hg-pill-system">{availableConnections.length} 个节点</span>
+          </div>
+          <div className="hg-dm-docker-list">
+            {availableConnections.map((conn) => (
+              <div key={conn.id} className="hg-dm-docker-row">
+                <div className="hg-dm-docker-main">
+                  <div className="hg-dm-docker-title-row">
+                    <span className="hg-dm-docker-name">{conn.name}</span>
+                    <span className="hg-dm-status-pill hg-pill-ok">
+                      {conn.tlsVerified ? 'HTTPS' : 'HTTP'}
+                    </span>
+                  </div>
+                  <div className="hg-dm-docker-meta hg-tabular-nums">
+                    <span>{conn.url}</span>
+                    {conn.username ? (
+                      <>
+                        <span>·</span>
+                        <span>账号：{conn.username}</span>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+                {executionMode === 'live' ? (
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-danger"
+                    disabled={mutationBusy}
+                    onClick={() => void handleDeleteConnection(conn.id, conn.name)}
+                    data-testid={`webdav-delete-conn-${conn.id}`}
+                  >
+                    删除连接
+                  </button>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Saved WebDAV Tasks */}
       <section className="hg-dm-panel">
@@ -309,7 +770,11 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         <div className="hg-dm-docker-list" data-testid="webdav-saved-tasks">
           {savedTasks.length === 0 ? (
             <div className="hg-modal-info-box" data-testid="webdav-live-empty-state">
-              尚未获取到服务端已保存的 WebDAV 同步任务快照（真实设备模式下不展示模拟任务）。
+              {settingsLoaded
+                ? poolReady
+                  ? '已连接 WebDAV 服务端 · 当前暂无已配置的 WebDAV 同步任务。'
+                  : '已连接 WebDAV 服务端 · 数据存储池暂未就绪（/nas/pool0）。'
+                : '尚未获取到服务端已保存的 WebDAV 同步任务快照（真实设备模式下不展示模拟任务）。'}
             </div>
           ) : null}
           {savedTasks.map((task) => (
@@ -329,7 +794,33 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                   <span>路径：{task.routeSummaryText}</span>
                   <span>·</span>
                   <span>计划：{task.scheduleLabel}</span>
+                  {task.lastRunText ? (
+                    <>
+                      <span>·</span>
+                      <span>{task.lastRunText}</span>
+                    </>
+                  ) : null}
                 </div>
+              </div>
+              <div className="hg-card-btn-pair">
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-primary"
+                  disabled={mutationBusy || task.status === 'running'}
+                  onClick={() => void handleTaskAction(task.id, 'run_now', task.name)}
+                  data-testid={`webdav-run-task-${task.id}`}
+                >
+                  {task.status === 'running' ? '同步中…' : '立即同步'}
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-danger"
+                  disabled={mutationBusy || task.status === 'running'}
+                  onClick={() => void handleTaskAction(task.id, 'delete', task.name)}
+                  data-testid={`webdav-delete-task-${task.id}`}
+                >
+                  删除
+                </button>
               </div>
             </div>
           ))}
@@ -476,7 +967,12 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                       id="webdav-select-nas-dir-btn"
                       type="button"
                       className="hg-btn"
-                      onClick={() => setFolderPickerTarget('nas')}
+                      onClick={() => {
+                        setFolderPickerTarget('nas');
+                        if (executionMode === 'live') {
+                          void handleBrowseDirectories('nas');
+                        }
+                      }}
                       data-testid="webdav-select-nas-dir-btn"
                     >
                       选择目录…
@@ -493,9 +989,14 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                     <input
                       id="webdav-remote-path-input"
                       type="text"
-                      readOnly
+                      readOnly={executionMode === 'demo'}
                       className="hg-input hg-tabular-nums"
                       value={formState.remotePath}
+                      onChange={(e) =>
+                        executionMode === 'live'
+                          ? setFormState((prev) => ({ ...prev, remotePath: e.target.value }))
+                          : undefined
+                      }
                       placeholder={formState.remotePlaceholder}
                       data-testid="webdav-remote-path-input"
                     />
@@ -507,6 +1008,9 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                       onClick={() => {
                         if (activeConnection) {
                           setFolderPickerTarget('remote');
+                          if (executionMode === 'live') {
+                            void handleBrowseDirectories('remote', formState.remotePath || '/');
+                          }
                         }
                       }}
                       data-testid="webdav-select-remote-dir-btn"
@@ -564,11 +1068,122 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                disabled={!canSave}
-                onClick={handleSaveTask}
+                disabled={!canSave || mutationBusy}
+                onClick={() => void handleSaveTask()}
                 data-testid="webdav-task-save-btn"
               >
                 保存任务
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Remote WebDAV Connection Modal */}
+      {connModalOpen ? (
+        <div
+          className="hg-modal-overlay"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              handleCloseConnModal();
+            }
+          }}
+          data-testid="webdav-conn-modal-overlay"
+        >
+          <div
+            ref={connDialogRef}
+            className="hg-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="webdav-conn-modal-title"
+            tabIndex={-1}
+            data-testid="webdav-conn-modal"
+          >
+            <div className="hg-modal-header">
+              <div>
+                <h3 id="webdav-conn-modal-title" className="hg-modal-title">
+                  添加远程 WebDAV 连接
+                </h3>
+                <p className="hg-modal-subtitle">
+                  仅允许安全公网/局域网 HTTPS/HTTP 节点，凭据加密存储在受保护状态文件
+                </p>
+              </div>
+              <button
+                type="button"
+                className="hg-modal-close"
+                aria-label="关闭添加连接弹窗"
+                onClick={handleCloseConnModal}
+              >
+                <HyperGlassIcon name="close" size={16} />
+              </button>
+            </div>
+            <div className="hg-modal-body">
+              <div className="hg-workbench-stack" style={{ gap: 12 }}>
+                <div>
+                  <label className="hg-field-label" htmlFor="webdav-conn-name-input">
+                    连接名称
+                  </label>
+                  <input
+                    id="webdav-conn-name-input"
+                    type="text"
+                    className="hg-input"
+                    placeholder="例如：家庭备份盘"
+                    value={connNameInput}
+                    onChange={(e) => setConnNameInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="hg-field-label" htmlFor="webdav-conn-url-input">
+                    WebDAV 服务地址
+                  </label>
+                  <input
+                    id="webdav-conn-url-input"
+                    type="url"
+                    className="hg-input hg-tabular-nums"
+                    placeholder="https://dav.example.com/webdav"
+                    value={connUrlInput}
+                    onChange={(e) => setConnUrlInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="hg-field-label" htmlFor="webdav-conn-user-input">
+                    用户名（可选）
+                  </label>
+                  <input
+                    id="webdav-conn-user-input"
+                    type="text"
+                    className="hg-input"
+                    value={connUserInput}
+                    onChange={(e) => setConnUserInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="hg-field-label" htmlFor="webdav-conn-pass-input">
+                    访问密码 / 应用专用口令（可选）
+                  </label>
+                  <input
+                    id="webdav-conn-pass-input"
+                    type="password"
+                    className="hg-input"
+                    value={connPassInput}
+                    onChange={(e) => setConnPassInput(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="hg-modal-footer">
+              <button type="button" className="hg-btn" onClick={handleCloseConnModal}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                disabled={!connNameInput.trim() || !connUrlInput.trim() || mutationBusy}
+                onClick={() => void handleSaveConnection()}
+                data-testid="webdav-conn-save-btn"
+              >
+                保存连接
               </button>
             </div>
           </div>
@@ -593,8 +1208,10 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           }
           directories={
             folderPickerTarget === 'nas'
-              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
-              : (activeConnection?.directories ?? EMPTY_NAS_DIRECTORIES)
+              ? nasDirectories
+              : executionMode === 'demo'
+                ? (activeConnection?.directories ?? EMPTY_NAS_DIRECTORIES)
+                : remoteDirectories
           }
           initialPath={
             folderPickerTarget === 'nas'
@@ -608,6 +1225,14 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           }
           isTopModal={true}
           executionMode={executionMode}
+          loadingDirectories={loadingDirectories}
+          loadError={dirLoadError}
+          onBrowseDirectory={
+            executionMode === 'live'
+              ? (dir) => void handleBrowseDirectories(folderPickerTarget, dir)
+              : undefined
+          }
+          onCreateSubfolder={executionMode === 'live' ? handleCreateSubfolder : undefined}
           onCancel={() => setFolderPickerTarget(null)}
           onConfirm={(selectedPath) => {
             const target = folderPickerTarget;

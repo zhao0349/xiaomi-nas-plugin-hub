@@ -1,7 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import {
+  resolveWorkbenchRuntimeContext,
+  workbenchApiGet,
+  workbenchApiPost,
+} from '../lib/workbenchClient';
 import {
   DOCKER_IMAGE_SORT_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
@@ -13,7 +18,6 @@ import {
   isProtectedDockerContainer,
   normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
-  resolveDockerctlOverviewRequestTarget,
   sortDockerImages,
   type DockerComposeStackItem,
   type DockerUnconfirmedComposeDeploymentItem,
@@ -169,6 +173,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   );
   const [pullInput, setPullInput] = useState('');
   const [composeModalOpen, setComposeModalOpen] = useState(false);
+  const [composeStackName, setComposeStackName] = useState(() =>
+    executionMode === 'demo' ? 'media-stack' : '',
+  );
   const [composeYaml, setComposeYaml] = useState(() =>
     executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '',
   );
@@ -176,6 +183,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
   const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const [refreshingOverview, setRefreshingOverview] = useState<boolean>(false);
 
   const logsDialogRef = useRef<HTMLDivElement | null>(null);
   const composeDialogRef = useRef<HTMLDivElement | null>(null);
@@ -234,12 +243,68 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setSelectedIds([]);
     setPullInput('');
     setComposeModalOpen(false);
+    setComposeStackName(executionMode === 'demo' ? 'media-stack' : '');
     setComposeYaml(executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '');
     setLogContainer(null);
     setLiveLogsText(null);
     setLiveLogsLoading(false);
     setStatusNotice(null);
+    setMutationBusy(false);
   }, [executionMode, initialLiveSnapshot]);
+
+  const fetchLiveOverview = useCallback(
+    async (opts?: { sortOrder?: DockerImageSortOrder; signal?: AbortSignal; clearNoticeOnSuccess?: boolean }) => {
+      if (executionMode !== 'live' || typeof window === 'undefined') {
+        return false;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+      if (!ctx) {
+        return false;
+      }
+      setRefreshingOverview(true);
+      try {
+        const sort = opts?.sortOrder ?? imageSort;
+        const res = await workbenchApiGet<Record<string, unknown>>(
+          ctx,
+          `/api/overview?sort=${encodeURIComponent(sort)}`,
+          { timeoutMs: 8000, signal: opts?.signal },
+        );
+        if (opts?.signal?.aborted) {
+          return false;
+        }
+        if (!res.ok || !res.data) {
+          setStatusNotice(
+            res.timedOut
+              ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
+              : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
+          );
+          return false;
+        }
+        const normalized = normalizeDockerOverviewPayload(res.data);
+        if (!normalized) {
+          setStatusNotice('读取 Docker 实时状态返回格式异常');
+          return false;
+        }
+        setLiveSnapshotLoaded(true);
+        setContainers(normalized.containers);
+        setImages(normalized.images);
+        setComposeStacks(normalized.composeStacks);
+        setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
+        setComposeStackName((prev) =>
+          prev.trim() ? prev : (normalized.composeStacks[0]?.name ?? ''),
+        );
+        if (opts?.clearNoticeOnSuccess !== false) {
+          setStatusNotice(null);
+        }
+        return true;
+      } finally {
+        if (!opts?.signal?.aborted) {
+          setRefreshingOverview(false);
+        }
+      }
+    },
+    [executionMode, imageSort],
+  );
 
   useEffect(() => {
     if (!logContainer || executionMode !== 'live') {
@@ -254,162 +319,56 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setLiveLogsLoading(false);
       return;
     }
-    const metaBasePath =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
-        : null;
-    const metaSessionToken =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLMetaElement>('meta[name="session-token"]')?.content
-        : null;
-    const target = resolveDockerctlOverviewRequestTarget(
-      window.location.pathname,
-      metaBasePath,
-      metaSessionToken,
-    );
-    if (!target) {
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
       setLiveLogsLoading(false);
       setLiveLogsText(
         '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。',
       );
       return;
     }
-    let cancelled = false;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
     setLiveLogsLoading(true);
     setLiveLogsText(null);
-    const logsUrl = `${target.basePath}/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=200`;
-    fetch(logsUrl, {
-      method: 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      headers: target.headers,
+    const logsPath = `/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=200`;
+    void workbenchApiGet<{ ok?: boolean; logs?: string; error?: string }>(ctx, logsPath, {
+      timeoutMs: 6000,
       signal: controller.signal,
-    })
-      .then(async (res) => {
-        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        if (!res.ok || !data || data.ok === false) {
-          const errMsg =
-            data && typeof data.error === 'string' && data.error.trim()
-              ? data.error.trim()
-              : `读取容器日志失败 (${res.status})`;
-          throw new Error(errMsg);
-        }
-        return typeof data.logs === 'string' && data.logs.trim() ? data.logs : '(容器暂无日志输出)';
-      })
-      .then((logs) => {
-        if (!cancelled) {
-          setLiveLogsText(logs);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setLiveLogsText(
-            err instanceof Error && err.name === 'AbortError'
-              ? '读取容器实时日志超时（真实设备模式下不展示伪造日志）。'
-              : err instanceof Error
-                ? err.message
-                : '读取容器实时日志失败（真实设备模式下不展示伪造日志）。',
-          );
-        }
-      })
-      .finally(() => {
-        window.clearTimeout(timer);
-        if (!cancelled) {
-          setLiveLogsLoading(false);
-        }
-      });
+    }).then((res) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      setLiveLogsLoading(false);
+      if (!res.ok || !res.data) {
+        setLiveLogsText(
+          res.timedOut
+            ? '读取容器实时日志超时（真实设备模式下不展示伪造日志）。'
+            : res.error || '读取容器实时日志失败（真实设备模式下不展示伪造日志）。',
+        );
+        return;
+      }
+      setLiveLogsText(
+        typeof res.data.logs === 'string' && res.data.logs.trim()
+          ? res.data.logs
+          : '(容器暂无日志输出)',
+      );
+    });
     return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
       controller.abort();
     };
   }, [executionMode, logContainer]);
 
-  // Probe live backend /api/overview only in live mode under standalone /dockerctl route
+  // Probe live backend /api/overview in live mode when mounted under valid standalone/gateway route
   useEffect(() => {
     if (executionMode !== 'live' || typeof window === 'undefined') {
       return;
     }
-    const metaBasePath =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
-        : null;
-    const metaSessionToken =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLMetaElement>('meta[name="session-token"]')?.content
-        : null;
-    const target = resolveDockerctlOverviewRequestTarget(
-      window.location.pathname,
-      metaBasePath,
-      metaSessionToken,
-    );
-    if (!target) {
-      return;
-    }
-    let cancelled = false;
-    let timedOut = false;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 3500);
-    fetch(target.url, {
-      method: 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      headers: target.headers,
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        if (!res.ok || (data && data.ok === false)) {
-          const errText =
-            data && typeof data.error === 'string' && data.error.trim()
-              ? data.error.trim()
-              : `读取 Docker 实时状态失败 (${res.status})`;
-          throw new Error(errText);
-        }
-        const normalized = normalizeDockerOverviewPayload(data);
-        if (!normalized) {
-          throw new Error('读取 Docker 实时状态返回格式异常');
-        }
-        return normalized;
-      })
-      .then((normalized) => {
-        if (cancelled) {
-          return;
-        }
-        setLiveSnapshotLoaded(true);
-        setContainers(normalized.containers);
-        setImages(normalized.images);
-        setComposeStacks(normalized.composeStacks);
-        setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
-        setStatusNotice(null);
-      })
-      .catch((err) => {
-        if (cancelled) {
-          return;
-        }
-        if (timedOut) {
-          setStatusNotice('读取 Docker 实时状态超时，当前保持空状态等待重试');
-          return;
-        }
-        if (controller.signal.aborted) {
-          return;
-        }
-        setStatusNotice(
-          err instanceof Error ? err.message : '读取 Docker 实时状态失败，当前保持空状态',
-        );
-      })
-      .finally(() => window.clearTimeout(timer));
+    void fetchLiveOverview({ signal: controller.signal });
     return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [executionMode]);
+  }, [executionMode, fetchLiveOverview]);
 
   const sortedImages = useMemo(
     () => sortDockerImages(images, imageSort),
@@ -422,96 +381,340 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     );
   };
 
-  const handleRestartPolicyChange = (id: string, nextPolicy: DockerRestartPolicy) => {
+  const inferStackName = useCallback((): string => {
+    const manual = composeStackName.trim().toLowerCase();
+    if (manual) {
+      return manual;
+    }
+    const nameMatch = composeYaml.match(/^\s*name\s*:\s*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?/m);
+    if (nameMatch) {
+      return nameMatch[1].toLowerCase();
+    }
+    return composeStacks[0]?.name ?? '';
+  }, [composeStackName, composeStacks, composeYaml]);
+
+  const pollDockerOperation = useCallback(
+    async (
+      ctx: NonNullable<ReturnType<typeof resolveWorkbenchRuntimeContext>>,
+      opId: string,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 750));
+        const res = await workbenchApiGet<{
+          ok?: boolean;
+          status?: string;
+          error?: string;
+        }>(ctx, `/api/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
+        if (!res.ok || !res.data) {
+          return { ok: false, error: res.error || '查询后台操作状态失败' };
+        }
+        if (res.data.status === 'succeeded') {
+          return { ok: true };
+        }
+        if (res.data.status === 'failed') {
+          return { ok: false, error: res.data.error || '后台执行失败' };
+        }
+      }
+      return { ok: false, error: '后台操作耗时较长，请稍后点击「刷新状态」确认结果' };
+    },
+    [],
+  );
+
+  const handleRestartPolicyChange = async (id: string, nextPolicy: DockerRestartPolicy) => {
     const target = containers.find((c) => c.id === id);
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `更新容器「${target?.name ?? id}」重启策略`,
-      `已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`,
-    );
-    if (!feedback.allowedInFrontend) {
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `更新容器「${target?.name ?? id}」重启策略`,
+        `已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`,
+      );
+      setContainers((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, restartPolicy: nextPolicy } : item)),
+      );
       setStatusNotice(feedback.message);
       return;
     }
-    setContainers((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, restartPolicy: nextPolicy } : item)),
-    );
-    setStatusNotice(feedback.message);
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          'live',
+          `更新容器「${target?.name ?? id}」重启策略`,
+          '',
+        ).message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/containers/restart-policy', {
+        id: target?.id ?? id,
+        restartPolicy: nextPolicy,
+      });
+      if (!res.ok) {
+        setStatusNotice(res.error || '更新容器重启策略失败');
+        return;
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
-  const handleToggleContainerState = (container: DockerContainerItem) => {
+  const handleToggleContainerState = async (container: DockerContainerItem) => {
     if (isProtectedDockerContainer(container.name) || container.protectedSystem) {
       setStatusNotice('miot_central 为小米 NAS 系统核心容器，禁止停止或删除');
       return;
     }
-    const nextState = container.state === 'running' ? 'exited' : 'running';
-    const actionVerb = nextState === 'running' ? '启动' : '停止';
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `${actionVerb}容器「${container.name}」`,
-      `已${actionVerb}容器「${container.name}」`,
-    );
-    if (!feedback.allowedInFrontend) {
+    const action = container.state === 'running' || container.state === 'restarting' ? 'stop' : 'start';
+    const nextState = action === 'start' ? 'running' : 'exited';
+    const actionVerb = action === 'start' ? '启动' : '停止';
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `${actionVerb}容器「${container.name}」`,
+        `已${actionVerb}容器「${container.name}」`,
+      );
+      setContainers((prev) =>
+        prev.map((item) =>
+          item.id === container.id
+            ? {
+                ...item,
+                state: nextState,
+                statusText: nextState === 'running' ? '运行中 · 刚刚启动' : '已停止 · 刚刚操作',
+                cpuPercent: nextState === 'running' ? 2.4 : 0,
+              }
+            : item,
+        ),
+      );
       setStatusNotice(feedback.message);
       return;
     }
-    setContainers((prev) =>
-      prev.map((item) =>
-        item.id === container.id
-          ? {
-              ...item,
-              state: nextState,
-              statusText: nextState === 'running' ? '运行中 · 刚刚启动' : '已停止 · 刚刚操作',
-              cpuPercent: nextState === 'running' ? 2.4 : 0,
-            }
-          : item,
-      ),
-    );
-    setStatusNotice(feedback.message);
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback('live', `${actionVerb}容器「${container.name}」`, '').message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; containers?: unknown[] }>(
+        ctx,
+        '/api/containers/action',
+        { id: container.id, action },
+      );
+      if (!res.ok) {
+        setStatusNotice(res.error || `${actionVerb}容器失败`);
+        return;
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已${actionVerb}容器「${container.name}」`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
-  const handlePullImage = () => {
+  const handleBatchContainerAction = async (action: 'start' | 'stop' | 'restart') => {
+    if (selectedIds.length === 0) {
+      return;
+    }
+    const label = action === 'start' ? '批量启动' : action === 'stop' ? '批量停止' : '批量重启';
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `${label} ${selectedIds.length} 个容器`,
+        `已${label} ${selectedIds.length} 个选中容器`,
+      );
+      setStatusNotice(feedback.message);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', `${label}容器`, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/containers/action', {
+        ids: selectedIds,
+        action,
+      });
+      if (!res.ok) {
+        setStatusNotice(res.error || `${label}失败`);
+        return;
+      }
+      setSelectedIds([]);
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已完成${label}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handlePullImage = async () => {
     const trimmed = pullInput.trim();
     if (!trimmed) {
       return;
     }
-    const [repo, tag = 'latest'] = trimmed.split(':');
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `拉取镜像 ${repo}:${tag}`,
-      `已加入镜像拉取队列并就绪：${repo}:${tag}`,
-    );
-    if (!feedback.allowedInFrontend) {
+    if (executionMode !== 'live') {
+      const [repo, tag = 'latest'] = trimmed.split(':');
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `拉取镜像 ${repo}:${tag}`,
+        `已加入镜像拉取队列并就绪：${repo}:${tag}`,
+      );
+      const now = Date.now();
+      const newImg: DockerImageItem = {
+        id: `sha256:${now.toString(16).slice(-6)}`,
+        repository: repo,
+        tag,
+        sizeText: '312 MB',
+        pulledAtMs: now,
+        createdAtMs: now - 3600_000,
+        pulledAtLabel: '刚刚拉取',
+        createdAtLabel: '今日创建',
+        inUse: false,
+      };
+      setImages((prev) => [newImg, ...prev]);
+      setPullInput('');
       setStatusNotice(feedback.message);
       return;
     }
-    const now = Date.now();
-    const newImg: DockerImageItem = {
-      id: `sha256:${now.toString(16).slice(-6)}`,
-      repository: repo,
-      tag,
-      sizeText: '312 MB',
-      pulledAtMs: now,
-      createdAtMs: now - 3600_000,
-      pulledAtLabel: '刚刚拉取',
-      createdAtLabel: '今日创建',
-      inUse: false,
-    };
-    setImages((prev) => [newImg, ...prev]);
-    setPullInput('');
-    setStatusNotice(feedback.message);
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback('live', `拉取镜像 ${trimmed}`, '').message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在拉取镜像 ${trimmed}…`);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        operationId?: string;
+        operationStatus?: string;
+        status?: string;
+        pulledImage?: string;
+      }>(ctx, '/api/images/pull', { image: trimmed, waitTimeoutSec: 3 });
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || '拉取镜像失败');
+        return;
+      }
+      if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
+        const opRes = await pollDockerOperation(ctx, res.data.operationId);
+        if (!opRes.ok) {
+          setStatusNotice(opRes.error || '拉取镜像失败');
+          return;
+        }
+      }
+      setPullInput('');
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已完成镜像拉取：${res.data.pulledImage || trimmed}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
-  const handleDeployCompose = (fromModal: boolean) => {
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      '验证并部署 Compose 编排栈 media-stack',
-      '已验证 Compose 语法并下发 docker compose up -d (media-stack)',
-    );
-    if (fromModal) {
-      setComposeModalOpen(false);
+  const handleRemoveImage = async (img: DockerImageItem) => {
+    const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `删除镜像 ${ref}`,
+        `已删除镜像 ${ref}`,
+      );
+      setImages((prev) => prev.filter((item) => item.id !== img.id));
+      setStatusNotice(feedback.message);
+      return;
     }
-    setStatusNotice(feedback.message);
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', `删除镜像 ${ref}`, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/images/remove', {
+        image: ref,
+      });
+      if (!res.ok) {
+        setStatusNotice(res.error || '删除镜像失败');
+        return;
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已删除镜像：${ref}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleDeployCompose = async (fromModal: boolean) => {
+    const resolvedStack = inferStackName();
+    if (executionMode !== 'live') {
+      const feedback = formatWorkbenchMutationFeedback(
+        executionMode,
+        `验证并部署 Compose 编排栈 ${resolvedStack || 'media-stack'}`,
+        `已验证 Compose 语法并下发 docker compose up -d (${resolvedStack || 'media-stack'})`,
+      );
+      if (fromModal) {
+        setComposeModalOpen(false);
+      }
+      setStatusNotice(feedback.message);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      if (fromModal) {
+        setComposeModalOpen(false);
+      }
+      setStatusNotice(
+        formatWorkbenchMutationFeedback('live', `验证并部署 Compose 编排栈 ${resolvedStack || ''}`, '')
+          .message,
+      );
+      return;
+    }
+    if (!resolvedStack || !composeYaml.trim()) {
+      setStatusNotice('请填写 Compose 编排栈名称（小写字母/数字/连字符）与 YAML 内容');
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在校验并部署 Compose 栈 ${resolvedStack}…`);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        operationId?: string;
+        operationStatus?: string;
+      }>(ctx, '/api/compose/up', {
+        stackName: resolvedStack,
+        yaml: composeYaml,
+        waitTimeoutSec: 3,
+      });
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || 'Compose 校验或部署失败');
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
+        const opRes = await pollDockerOperation(ctx, res.data.operationId);
+        if (!opRes.ok) {
+          setStatusNotice(opRes.error || 'Compose 部署未完成');
+          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+          return;
+        }
+      }
+      if (fromModal) {
+        setComposeModalOpen(false);
+        restoreComposeTriggerFocus();
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已验证并部署 Compose 编排栈：${resolvedStack}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   return (
@@ -640,30 +843,74 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             ))}
           </div>
 
-          {activeTab === 'containers' ? (
-            <button
-              id="docker-open-compose-modal-btn"
-              type="button"
-              className="hg-btn hg-btn-primary"
-              onClick={() => setComposeModalOpen(true)}
-              data-testid="docker-open-compose-modal"
-            >
-              <HyperGlassIcon name="compose-topology" size={15} />
-              <span>Compose 编排部署</span>
-            </button>
-          ) : null}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            {executionMode === 'live' ? (
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={refreshingOverview || mutationBusy}
+                onClick={() => void fetchLiveOverview()}
+                data-testid="docker-refresh-btn"
+              >
+                <HyperGlassIcon name="refresh" size={14} className={refreshingOverview ? 'hg-spin' : ''} />
+                <span>{refreshingOverview ? '正在刷新…' : '刷新状态'}</span>
+              </button>
+            ) : null}
 
-          {activeTab === 'images' ? (
-            <AdaptivePicker
-              label="镜像排序方式"
-              sheetTitle="选择镜像排序方式"
-              variant="wheel"
-              options={DOCKER_IMAGE_SORT_OPTIONS}
-              value={imageSort}
-              onChange={setImageSort}
-              testId="docker-image-sort-picker"
-            />
-          ) : null}
+            {activeTab === 'containers' && selectedIds.length > 0 ? (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={mutationBusy}
+                  onClick={() => void handleBatchContainerAction('start')}
+                >
+                  启动所选 ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={mutationBusy}
+                  onClick={() => void handleBatchContainerAction('stop')}
+                >
+                  停止所选
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={mutationBusy}
+                  onClick={() => void handleBatchContainerAction('restart')}
+                >
+                  重启所选
+                </button>
+              </div>
+            ) : null}
+
+            {activeTab === 'containers' ? (
+              <button
+                id="docker-open-compose-modal-btn"
+                type="button"
+                className="hg-btn hg-btn-primary"
+                onClick={() => setComposeModalOpen(true)}
+                data-testid="docker-open-compose-modal"
+              >
+                <HyperGlassIcon name="compose-topology" size={15} />
+                <span>Compose 编排部署</span>
+              </button>
+            ) : null}
+
+            {activeTab === 'images' ? (
+              <AdaptivePicker
+                label="镜像排序方式"
+                sheetTitle="选择镜像排序方式"
+                variant="wheel"
+                options={DOCKER_IMAGE_SORT_OPTIONS}
+                value={imageSort}
+                onChange={setImageSort}
+                testId="docker-image-sort-picker"
+              />
+            ) : null}
+          </div>
         </div>
 
         {/* Tab 1: Containers */}
@@ -761,8 +1008,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       variant="dual-line"
                       options={DOCKER_RESTART_POLICY_OPTIONS}
                       value={container.restartPolicy}
-                      disabled={isProtected}
-                      onChange={(next) => handleRestartPolicyChange(container.id, next)}
+                      disabled={isProtected || mutationBusy}
+                      onChange={(next) => void handleRestartPolicyChange(container.id, next)}
                       testId={`docker-restart-picker-${container.name}`}
                     />
                   </div>
@@ -781,8 +1028,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     <button
                       type="button"
                       className="hg-btn"
-                      disabled={isProtected}
-                      onClick={() => handleToggleContainerState(container)}
+                      disabled={isProtected || mutationBusy}
+                      onClick={() => void handleToggleContainerState(container)}
                       data-testid={`docker-toggle-btn-${container.name}`}
                     >
                       <HyperGlassIcon
@@ -821,8 +1068,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                disabled={!pullInput.trim()}
-                onClick={handlePullImage}
+                disabled={!pullInput.trim() || mutationBusy}
+                onClick={() => void handlePullImage()}
               >
                 <HyperGlassIcon name="download-install" size={15} />
                 <span>拉取镜像</span>
@@ -866,6 +1113,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     <span>体积</span>
                     <strong>{img.sizeText}</strong>
                   </div>
+                  {!img.inUse ? (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      disabled={mutationBusy}
+                      onClick={() => void handleRemoveImage(img)}
+                      data-testid={`docker-image-remove-${img.repository}`}
+                    >
+                      删除镜像
+                    </button>
+                  ) : null}
                 </div>
               ))}
             </div>
@@ -891,12 +1149,26 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                disabled={executionMode === 'live' && !composeYaml.trim()}
-                onClick={() => handleDeployCompose(false)}
+                disabled={(executionMode === 'live' && !composeYaml.trim()) || mutationBusy}
+                onClick={() => void handleDeployCompose(false)}
               >
                 <HyperGlassIcon name="check-circle" size={15} />
                 <span>验证并部署 Compose</span>
               </button>
+            </div>
+            <div>
+              <label className="hg-field-label" htmlFor="docker-compose-stack-name-input">
+                编排栈名称（stackName，留空时将尝试从 YAML 顶层 name 字段提取）
+              </label>
+              <input
+                id="docker-compose-stack-name-input"
+                type="text"
+                className="hg-input hg-tabular-nums"
+                placeholder="例如 media-stack（仅允许小写字母、数字、连字符和下划线）"
+                value={composeStackName}
+                onChange={(e) => setComposeStackName(e.target.value)}
+                data-testid="docker-compose-stack-name-input"
+              />
             </div>
             {executionMode === 'live' &&
             (composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0) ? (
@@ -1045,11 +1317,25 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </button>
             </div>
             <div className="hg-modal-body">
+              <div style={{ marginBottom: 12 }}>
+                <label className="hg-field-label" htmlFor="docker-compose-modal-stack-name">
+                  编排栈名称 (stackName)
+                </label>
+                <input
+                  id="docker-compose-modal-stack-name"
+                  type="text"
+                  className="hg-input hg-tabular-nums"
+                  placeholder="例如 media-stack"
+                  value={composeStackName}
+                  onChange={(e) => setComposeStackName(e.target.value)}
+                />
+              </div>
               <textarea
                 className="hg-recessed-code"
                 value={composeYaml}
                 onChange={(e) => setComposeYaml(e.target.value)}
                 placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
+                aria-label="Compose YAML 内容"
                 rows={10}
               />
             </div>
@@ -1064,8 +1350,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                disabled={executionMode === 'live' && !composeYaml.trim()}
-                onClick={() => handleDeployCompose(true)}
+                disabled={(executionMode === 'live' && !composeYaml.trim()) || mutationBusy}
+                onClick={() => void handleDeployCompose(true)}
               >
                 验证并部署
               </button>

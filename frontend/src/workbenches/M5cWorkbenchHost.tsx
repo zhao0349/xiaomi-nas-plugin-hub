@@ -54,7 +54,7 @@ export const M5C_PLUGIN_METADATA: readonly M5cPluginWorkbenchMeta[] = [
     label: 'Motrix 下载',
     subtitle: 'Aria2 多线程 RPC · HyperGlass 双主题桥接 · 分片校验',
     icon: 'plugin-download',
-    port: 8080,
+    port: 18123,
   },
   {
     id: '115sync',
@@ -117,6 +117,7 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
               className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
               aria-label="返回插件市场"
               onClick={onReturnToMarket}
+              data-return-to-market="true"
               data-testid="m5c-return-market-btn"
             >
               <HyperGlassIcon name="arrow-left" size={15} />

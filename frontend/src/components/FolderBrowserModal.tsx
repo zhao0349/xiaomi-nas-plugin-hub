@@ -6,6 +6,13 @@ import {
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
 
+export interface FolderCreateSubfolderResponse {
+  ok: boolean;
+  path?: string;
+  directories?: string[];
+  error?: string;
+}
+
 export interface FolderBrowserModalProps {
   modalId: string;
   title: string;
@@ -15,6 +22,10 @@ export interface FolderBrowserModalProps {
   triggerElementId?: string;
   isTopModal?: boolean;
   executionMode?: WorkbenchExecutionMode;
+  loadingDirectories?: boolean;
+  loadError?: string | null;
+  onBrowseDirectory?: (dirPath: string) => Promise<void> | void;
+  onCreateSubfolder?: (parentPath: string, name: string) => Promise<FolderCreateSubfolderResponse>;
   onCancel: () => void;
   onConfirm: (selectedPath: string) => void;
 }
@@ -28,6 +39,10 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   triggerElementId,
   isTopModal = true,
   executionMode = 'demo',
+  loadingDirectories = false,
+  loadError = null,
+  onBrowseDirectory,
+  onCreateSubfolder,
   onCancel,
   onConfirm,
 }) => {
@@ -39,10 +54,19 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   const [availableDirs, setAvailableDirs] = useState<string[]>(() => [...directories]);
   const [subfolderNotice, setSubfolderNotice] = useState<string | null>(null);
   const [subfolderNoticeIsError, setSubfolderNoticeIsError] = useState<boolean>(false);
+  const [creatingSubfolder, setCreatingSubfolder] = useState<boolean>(false);
 
   useEffect(() => {
     setAvailableDirs([...directories]);
-    setSelectedPath(initialPath.trim() ? initialPath : (directories[0] ?? ''));
+    setSelectedPath((prev) => {
+      if (initialPath.trim()) {
+        return initialPath;
+      }
+      if (prev.trim() && directories.includes(prev)) {
+        return prev;
+      }
+      return directories[0] ?? '';
+    });
     setSubfolderNotice(null);
     setSubfolderNoticeIsError(false);
   }, [directories, initialPath]);
@@ -68,7 +92,57 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     restoreTriggerFocus();
   };
 
-  const handleAddSubfolder = () => {
+  const handleAddSubfolder = async () => {
+    if (executionMode === 'live' && onCreateSubfolder) {
+      if (!customSubfolder || !customSubfolder.trim()) {
+        return;
+      }
+      if (!selectedPath.trim()) {
+        setSubfolderNotice('请先选择父级目录后再新建子目录');
+        setSubfolderNoticeIsError(true);
+        return;
+      }
+      if (
+        customSubfolder.includes('/') ||
+        customSubfolder.includes('\\') ||
+        customSubfolder === '.' ||
+        customSubfolder === '..' ||
+        customSubfolder.length > 120 ||
+        /[\x00-\x1f\x7f]/.test(customSubfolder)
+      ) {
+        setSubfolderNotice('子目录名称格式非法（禁止路径分隔符、.. 或控制字符）');
+        setSubfolderNoticeIsError(true);
+        return;
+      }
+      setCreatingSubfolder(true);
+      setSubfolderNotice(null);
+      setSubfolderNoticeIsError(false);
+      try {
+        const res = await onCreateSubfolder(selectedPath, customSubfolder);
+        if (!res.ok || !res.path) {
+          setSubfolderNotice(res.error || '新建子目录失败');
+          setSubfolderNoticeIsError(true);
+          return;
+        }
+        const nextList = Array.isArray(res.directories) && res.directories.length > 0
+          ? res.directories
+          : availableDirs.includes(res.path)
+            ? availableDirs
+            : [...availableDirs, res.path];
+        setAvailableDirs(nextList);
+        setSelectedPath(res.path);
+        setCustomSubfolder('');
+        setSubfolderNotice(`已创建子目录：${res.path}`);
+        setSubfolderNoticeIsError(false);
+      } catch (err) {
+        setSubfolderNotice(err instanceof Error && err.message ? err.message : '新建子目录请求失败');
+        setSubfolderNoticeIsError(true);
+      } finally {
+        setCreatingSubfolder(false);
+      }
+      return;
+    }
+
     const attempt = resolveCreateSubfolderAttempt({
       executionMode,
       currentPath: selectedPath,
@@ -135,10 +209,31 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             <code className="hg-folder-current-code" data-testid="folder-browser-selected-path">
               {selectedPath.trim() ? selectedPath : '未选择目录'}
             </code>
+            {onBrowseDirectory && selectedPath.trim() ? (
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={loadingDirectories}
+                onClick={() => void onBrowseDirectory(selectedPath)}
+                data-testid="folder-browser-drilldown-btn"
+              >
+                展开下级
+              </button>
+            ) : null}
           </div>
 
+          {loadError ? (
+            <div className="hg-modal-danger-box" role="alert" data-testid="folder-browser-load-error">
+              {loadError}
+            </div>
+          ) : null}
+
           <div className="hg-folder-tree-list" role="listbox" aria-label={title}>
-            {availableDirs.length === 0 ? (
+            {loadingDirectories && availableDirs.length === 0 ? (
+              <div className="hg-modal-info-box" data-testid="folder-browser-loading">
+                正在读取服务端目录列表…
+              </div>
+            ) : availableDirs.length === 0 ? (
               <div className="hg-modal-info-box" data-testid="folder-browser-empty-list">
                 {executionMode === 'live'
                   ? '尚未从服务端读取可用目录列表（真实设备模式下不展示默认演示路径）。'
@@ -173,9 +268,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           {subfolderNotice ? (
             <div
               className={
-                subfolderNoticeIsError || executionMode === 'live'
-                  ? 'hg-modal-danger-box'
-                  : 'hg-modal-info-box'
+                subfolderNoticeIsError ? 'hg-modal-danger-box' : 'hg-modal-info-box'
               }
               role="status"
               data-testid="folder-browser-subfolder-notice"
@@ -189,7 +282,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               type="text"
               className="hg-input hg-folder-new-input"
               aria-label="新建子目录名称"
-              disabled={!selectedPath.trim()}
+              disabled={!selectedPath.trim() || creatingSubfolder}
               placeholder={
                 selectedPath.trim()
                   ? '在当前路径下新建子目录名（如 2026_Archive）'
@@ -200,18 +293,18 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  handleAddSubfolder();
+                  void handleAddSubfolder();
                 }
               }}
             />
             <button
               type="button"
               className="hg-btn"
-              onClick={handleAddSubfolder}
-              disabled={!selectedPath.trim() || !customSubfolder.trim()}
+              onClick={() => void handleAddSubfolder()}
+              disabled={!selectedPath.trim() || !customSubfolder.trim() || creatingSubfolder}
             >
               <HyperGlassIcon name="folder-plus" size={15} />
-              <span>新建子目录</span>
+              <span>{creatingSubfolder ? '正在创建…' : '新建子目录'}</span>
             </button>
           </div>
         </div>
