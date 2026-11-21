@@ -27,6 +27,7 @@ import {
   executeCloudLogoutSuccess,
   filterDownloadTasks,
   formatWorkbenchMutationFeedback,
+  mergeDirectoryOptions,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
@@ -1487,4 +1488,22 @@ test('encodeQrMatrix produces valid square ISO-18004 matrices and rejects invali
   const rows = matrix.map((row) => row.map(Number).join('')).join('\n');
   assert.equal(createHash('sha256').update(rows).digest('hex'),
     '41b8151336da64146ec72b1c1c4b2f0fb2199caad3b828f9d1cbcf32a2c365ef');
+});
+
+test('mergeDirectoryOptions preserves parent/sibling paths during drilldown and keeps newly created paths', () => {
+  const initial = ['/data/share', '/data/share/Backups', '/data/share/Photos'];
+  const drilled = mergeDirectoryOptions(initial, ['/data/share/Backups', '/data/share/Backups/2026']);
+  assert.deepEqual(drilled, [
+    '/data/share',
+    '/data/share/Backups',
+    '/data/share/Photos',
+    '/data/share/Backups/2026',
+  ]);
+
+  // Even if server directories response is capped and omits the created subfolder, preservePaths keeps it.
+  const afterMkdir = mergeDirectoryOptions(drilled, ['/data/share/Backups'], {
+    preservePaths: ['/data/share/Backups/z_new_archive'],
+  });
+  assert.equal(afterMkdir.includes('/data/share'), true);
+  assert.equal(afterMkdir.includes('/data/share/Backups/z_new_archive'), true);
 });

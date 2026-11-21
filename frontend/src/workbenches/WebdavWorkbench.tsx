@@ -16,6 +16,7 @@ import {
   DEFAULT_NAS_DIRECTORIES,
   EMPTY_NAS_DIRECTORIES,
   formatWorkbenchMutationFeedback,
+  mergeDirectoryOptions,
   SEED_WEBDAV_CONNECTIONS,
   setWebdavConnection,
   setWebdavDirection,
@@ -83,6 +84,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   const [remoteDirectories, setRemoteDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
+  const dirBrowseSeqRef = useRef(0);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
@@ -149,11 +151,13 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           const validConn = mappedConns.some((c) => c.id === prev.connectionId)
             ? prev.connectionId
             : (mappedConns[0]?.id ?? '');
+          const connChanged = validConn !== prev.connectionId;
           const firstConn = mappedConns.find((c) => c.id === validConn);
           return {
             ...prev,
             connectionId: validConn,
             nasPath: prev.nasPath.trim() ? prev.nasPath : (nextNasDirs[0] ?? ''),
+            remotePath: connChanged ? '' : prev.remotePath,
             remotePlaceholder: firstConn ? `请选择${firstConn.name}中的目录` : '请选择远程目录',
           };
         });
@@ -319,6 +323,13 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       null,
     [availableConnections, formState.connectionId],
   );
+
+  useEffect(() => {
+    dirBrowseSeqRef.current += 1;
+    setRemoteDirectories(EMPTY_NAS_DIRECTORIES);
+    setDirLoadError(null);
+    setLoadingDirectories(false);
+  }, [activeConnection?.id]);
 
   const routeSummary = useMemo(
     () => computeWebdavRouteSummary(formState, availableConnections),
@@ -519,29 +530,39 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     if (!ctx) {
       return;
     }
+    const targetConnId = activeConnection?.id ?? '';
+    if (target === 'remote' && !targetConnId) {
+      return;
+    }
+    const reqSeq = ++dirBrowseSeqRef.current;
     setLoadingDirectories(true);
     setDirLoadError(null);
     try {
       const qs =
         target === 'remote'
-          ? `?target=remote&connectionId=${encodeURIComponent(activeConnection?.id ?? '')}&parent=${encodeURIComponent(parentPath || '/')}`
+          ? `?target=remote&connectionId=${encodeURIComponent(targetConnId)}&parent=${encodeURIComponent(parentPath || '/')}`
           : `?target=nas&parent=${encodeURIComponent(parentPath || '')}`;
       const res = await workbenchApiGet<{ ok?: boolean; directories?: string[] }>(
         ctx,
         `/api/directories${qs}`,
       );
+      if (reqSeq !== dirBrowseSeqRef.current) {
+        return;
+      }
       if (!res.ok || !res.data) {
         setDirLoadError(res.error || '读取目录列表失败');
         return;
       }
       const list = Array.isArray(res.data.directories) ? res.data.directories : [];
       if (target === 'remote') {
-        setRemoteDirectories(list);
+        setRemoteDirectories((prev) => mergeDirectoryOptions(prev, list));
       } else {
-        setNasDirectories(list);
+        setNasDirectories((prev) => mergeDirectoryOptions(prev, list));
       }
     } finally {
-      setLoadingDirectories(false);
+      if (reqSeq === dirBrowseSeqRef.current) {
+        setLoadingDirectories(false);
+      }
     }
   };
 
@@ -551,11 +572,12 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     if (!ctx) {
       return { ok: false, error: '当前未连接到 WebDAV 服务端接口' };
     }
+    const targetConnId = activeConnection?.id ?? '';
     const payload =
       target === 'remote'
         ? {
             target: 'remote',
-            connectionId: activeConnection?.id ?? '',
+            connectionId: targetConnId,
             parentPath,
             name,
           }
@@ -572,14 +594,25 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     if (!res.ok || !res.data?.path) {
       return { ok: false, error: res.error || '新建子目录失败' };
     }
-    const dirs = Array.isArray(res.data.directories) ? res.data.directories : undefined;
-    if (target === 'nas' && dirs) {
-      setNasDirectories(dirs);
+    const createdPath = res.data.path;
+    const dirs = Array.isArray(res.data.directories) ? res.data.directories : [];
+    if (target === 'nas') {
+      const merged = mergeDirectoryOptions(nasDirectories, dirs, {
+        preservePaths: [createdPath],
+      });
+      setNasDirectories((prev) =>
+        mergeDirectoryOptions(prev, dirs, { preservePaths: [createdPath] }),
+      );
+      return { ok: true, path: createdPath, directories: merged };
     }
-    if (target === 'remote') {
-      void handleBrowseDirectories('remote', parentPath);
-    }
-    return { ok: true, path: res.data.path, directories: dirs };
+    const mergedRemote = mergeDirectoryOptions(remoteDirectories, dirs, {
+      preservePaths: [createdPath],
+    });
+    setRemoteDirectories((prev) =>
+      mergeDirectoryOptions(prev, dirs, { preservePaths: [createdPath] }),
+    );
+    void handleBrowseDirectories('remote', parentPath);
+    return { ok: true, path: createdPath, directories: mergedRemote };
   };
 
   return (
@@ -1003,7 +1036,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                         if (activeConnection) {
                           setFolderPickerTarget('remote');
                           if (executionMode === 'live') {
-                            void handleBrowseDirectories('remote', formState.remotePath || '/');
+                            void handleBrowseDirectories('remote', '/');
                           }
                         }
                       }}

@@ -120,7 +120,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           return;
         }
         const nextList = Array.isArray(res.directories) && res.directories.length > 0
-          ? res.directories
+          ? (res.directories.includes(res.path) ? res.directories : [...res.directories, res.path])
           : availableDirs.includes(res.path)
             ? availableDirs
             : [...availableDirs, res.path];

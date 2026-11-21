@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -12,6 +12,7 @@ import {
   buildPcBackupDraftJob,
   DEFAULT_NAS_DIRECTORIES,
   EMPTY_NAS_DIRECTORIES,
+  mergeDirectoryOptions,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
   type PcBackupJobItem,
@@ -116,6 +117,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
+  const dirBrowseSeqRef = useRef(0);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
@@ -445,6 +447,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     if (!ctx) {
       return;
     }
+    const reqSeq = ++dirBrowseSeqRef.current;
     setLoadingDirectories(true);
     setDirLoadError(null);
     try {
@@ -453,13 +456,19 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         ctx,
         `/api/directories${qs}`,
       );
+      if (reqSeq !== dirBrowseSeqRef.current) {
+        return;
+      }
       if (!res.ok || !res.data) {
         setDirLoadError(res.error || '读取 NAS 目录失败');
         return;
       }
-      setNasDirectories(Array.isArray(res.data.directories) ? res.data.directories : []);
+      const fetched = Array.isArray(res.data.directories) ? res.data.directories : [];
+      setNasDirectories((prev) => mergeDirectoryOptions(prev, fetched));
     } finally {
-      setLoadingDirectories(false);
+      if (reqSeq === dirBrowseSeqRef.current) {
+        setLoadingDirectories(false);
+      }
     }
   };
 
@@ -476,11 +485,15 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     if (!res.ok || !res.data?.path) {
       return { ok: false, error: res.error || '新建子目录失败' };
     }
-    const updatedDirs = Array.isArray(res.data.directories) ? res.data.directories : undefined;
-    if (updatedDirs) {
-      setNasDirectories(updatedDirs);
-    }
-    return { ok: true, path: res.data.path, directories: updatedDirs };
+    const createdPath = res.data.path;
+    const updatedDirs = Array.isArray(res.data.directories) ? res.data.directories : [];
+    const merged = mergeDirectoryOptions(nasDirectories, updatedDirs, {
+      preservePaths: [createdPath],
+    });
+    setNasDirectories((prev) =>
+      mergeDirectoryOptions(prev, updatedDirs, { preservePaths: [createdPath] }),
+    );
+    return { ok: true, path: createdPath, directories: merged };
   };
 
   return (

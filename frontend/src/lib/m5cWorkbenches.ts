@@ -1796,3 +1796,23 @@ export function resolveDockerctlOverviewRequestTarget(
     headers,
   };
 }
+
+export function mergeDirectoryOptions(
+  existing: readonly string[],
+  incoming: readonly string[],
+  options?: { replace?: boolean; preservePaths?: readonly (string | undefined | null)[] },
+): string[] {
+  const cleanIncoming = incoming.filter(
+    (item): item is string => typeof item === 'string' && item.trim().length > 0,
+  );
+  const cleanPreserved = (options?.preservePaths ?? []).filter(
+    (item): item is string => typeof item === 'string' && item.trim().length > 0,
+  );
+  if (options?.replace) {
+    return Array.from(new Set([...cleanIncoming, ...cleanPreserved]));
+  }
+  const cleanExisting = existing.filter(
+    (item): item is string => typeof item === 'string' && item.trim().length > 0,
+  );
+  return Array.from(new Set([...cleanExisting, ...cleanIncoming, ...cleanPreserved]));
+}
