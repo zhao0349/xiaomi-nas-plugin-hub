@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-21。PR #31 已完成 M5c 后端打包和双入口接入，前端 live 工作台与 M5d 最终走查待完成。
+**更新日期**：2026-11-21。PR #31 已完成 M5c 彻底收束（7 款第一方后端随签名包启用 + 7 份独立 React HyperGlass 前端工作台 live 全链路联调与构建闭环）及 M5d 终态验收（四端实时 Chromium 走查 25 幅截图 `--strict` 全绿与五维硬件资源边界验证），待 PR 审阅合流及后续获授权真机实机验收。
 
 ---
 
@@ -35,16 +35,16 @@
   - 交付 [`hub/security.py`](../hub/security.py) 及 7 款第一方后端服务（`115sync`、`aliyundrivesync`、`pcbackup` 与零依赖单文件 PC 伴侣、`dockerctl`、`webdav`、`qbittorrent`、`motrix`），全链路补齐 SSRF/DNS Pinning、Compose 严格 AST 校验、数据池沙箱、分片增量账本、崩溃自愈与多轮独立复审加固。
   - `devicemanager` 升级至 `1.0.0-hub.5`，默认启用 `firstPartySocketBridge: true` 与每插件独立网关令牌，并兼容 PR #30 前存量状态与历史桥接单元的平滑无损迁移。
   - 目录构建器（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）与发布校验器（[`scripts/verify_release.py`](../scripts/verify_release.py)）共用只读完整性校验 `verify_catalog_integrity()`，禁止构建空插件列表，崩溃恢复在所有预检前运行且绝不误删可发布备份。
-- **PR #31 · M5c 彻底收束与 M5d 全端收口（进行中；已基于 `main` `cce0ae9` 完成变基与 M5d 第一阶段基线合流）**：
-  - 已完成 M5d 第一阶段（[M5d 审计报告](M5D_AUDIT_REPORT.md)）：交付零第三方依赖的四端 Chromium CDP 走查与基础无障碍门禁 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py)（`--strict` 接入 CI 并归档 22 幅证据截图）、全端视觉/无障碍修复与 RP05（4 核 A55 / `3.73 GiB` 零 Swap / `/data` eMMC / `/nas/pool0`）五维硬件资源上限加固 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py)，并完整保留 PR #30 全仓零信任安全校验。
-  - 七款服务已随签名包启用。当前剩余工作是将独立工作台接入对应服务，并在最终静态产物上重跑 M5d 走查。
+- **PR #31 · M5c 彻底收束与 M5d 全端收口（已完成开发与门禁验证；待 PR 审阅合流）**：
+  - **M5c 彻底收束**：完成 [`frontend/src/lib/workbenchClient.ts`](../frontend/src/lib/workbenchClient.ts)、[`frontend/src/lib/qrSvg.ts`](../frontend/src/lib/qrSvg.ts)（零依赖 ISO-18004 SVG 二维码）及全部 7 款工作台（`dockerctl`、`pcbackup`、`webdav`、`qbittorrent`、`motrix`、`115sync`、`aliyundrivesync`）`live` 模式与第一方后端零信任 API 全链路联调；扩展 [Vite 构建](../vite.config.mts) 在 7 个 `adapters/<id>/ui/` 输出严格单插件隔离的生产闭环（含 `assets/<id>.js`、`styles.css`、`theme-init.js` 与零内联脚本 CSP 入口页），并升级 [`hub/web/app.js`](../hub/web/app.js) 隐藏内嵌重复顶栏及打通同源 `postMessage`/主题同步。
+  - **M5d 终态收口**：[M5d 审计报告](M5D_AUDIT_REPORT.md) 与 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py) 已移除临时预览页并基于 7 款实建 UI 闭包及实时后端 HTTP 服务跑通四端 `--strict`（25 幅截图，含同源 `<iframe>` 内嵌返回闭环，`0` 溢出/`0` 未命名/`0` 低对比度/`0` JS 及 CSP 报错）；保留 RP05 五维硬件资源上限加固 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py) 与完整门禁 [`tests/test_frontend_build_gate.py`](../tests/test_frontend_build_gate.py)、[`tests/test_m5c_packaged_backends.py`](../tests/test_m5c_packaged_backends.py)。
 
 ### 2. 分期打包状态与 M5 云盘账号隔离契约
 
-- **七款第一方后端已打包启用**。每个包自带 `server.py`、所需的 `_vendor/hub` 模块和独立 UI。安装器按包启用专用 Unix socket，同时检查 socket 与回环 TCP 健康端口。生产 WebDAV 包仍需要经摘要校验的 ARM64 rclone，离线合约测试可省略它。
-- **前端接入**。七个 `adapters/<id>/ui/index.html` 目前是带交接注释的临时入口。通过市场返回的 `entryUrl` 打开页面，从 `plugin-base-path` 读取请求前缀，从页面读取本插件的会话和 CSRF。固件网关与已登录的 LAN 市场均提供 `/apps/<id>/`。LAN 市场逐请求验证机主会话；子插件校验自己的 Cookie 或 `X-<id>-Session` 和写操作所需的 `X-CSRF-Token`。健康端口仅供探活。
-- **WebDAV 本地共享**。工作台 API 保存 HTTPS 和访客只读偏好；这些字段只描述配置。当前安装包提供远程 WebDAV 传输，未提供本地 5006 共享监听器。
-- **下载引擎**。Motrix 工作台回环探活端口为 `18123`，默认引擎端口为 `8080`。第一方安装、恢复与卸载仅管理工作台服务；Motrix Server 与 qBittorrent Web API 需要可用的外部引擎和相应凭据。
+- **七款第一方后端已打包启用**：每个包自带 `server.py`、所需的 `_vendor/hub` 模块和独立 React HyperGlass `ui/` 闭环。安装器按包启用专用 Unix socket，同时检查 socket 与回环 TCP 健康端口。生产 WebDAV 包仍需要经摘要校验的 ARM64 rclone，离线合约测试可省略它。
+- **前端接入闭环**：7 个 `adapters/<id>/ui/index.html` 均已接入各自独立打包的 `./assets/<id>.js`、`./styles.css`、`./theme-init.js`，保留 `plugin-base-path`、`plugin-market-path`、`csrf-token`、`session-token` 及 `m5c-ui-engine="react-hyperglass"` 元数据契约。固件网关与已登录 LAN 市场均提供 `/apps/<id>/`；Hub 内嵌 `<iframe>` 自动隐藏重复外层顶栏并通过同源 `postMessage` 与 `[data-return-to-market]` 返回插件市场。
+- **WebDAV 本地共享**：工作台 API 保存 HTTPS 和访客只读偏好；这些字段只描述配置。当前安装包提供远程 WebDAV 传输，未提供本地 5006 共享监听器。
+- **下载引擎**：Motrix 工作台回环探活端口为 `18123`，默认引擎端口为 `8080`。第一方安装、恢复与卸载仅管理工作台服务；Motrix Server 与 qBittorrent Web API 需要可用的外部引擎和相应凭据。
 - **M5 云盘退出登录与账号隔离（115、阿里云盘）**：第一方后端（[`hub/services/cloudsync_service.py`](../hub/services/cloudsync_service.py)）已落地单活跃账号归属隔离、双模式退出（默认暂停保存断点 vs `wipeLocalData: true` 清理当前账号元数据/未完成产物并汇总已完成目录位置）、候选 App ID 内存先验后存、官方开放平台扫码协议与自动 `refreshToken` 续期；真实开放平台双账号并发/暂停续传及真实校验时点仍待获授权真实账号验收。
 
 ### 3. 尚未验证的真机与外部依赖条件
@@ -58,16 +58,13 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #31（`feat/m5d-visual-a11y-perf`）的目标已调整为**彻底收束 M5c 并完成 M5d**，下一位智能体应按以下顺序在本分支推进（勿重开旧前端闪烁修复或跳过 M5c 收束直接合流）：
+PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态验收已全部完成并同步远端；下一位智能体在审阅/合流或获得真机授权后推进以下工作：
 
-1. **完成七个前端 live 工作台**
-   - 将 7 款 M5c 前端工作台（`dockerctl`、`pcbackup`、`webdav`、`qbittorrent`、`motrix`、`115sync`、`aliyundrivesync`）的 `live` 模式请求与 [`hub/services/`](../hub/services/) 第一方后端 API 全链路联调合流，严格遵守单插件独立视图与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) / [零信任安全架构](SECURITY_ARCHITECTURE.md)（仅保留「返回插件市场」入口，严禁跨插件选项卡与令牌共享）。
-   - 扩展根级 [Vite 构建](../vite.config.mts)，将真实工作台输出到对应适配器的 `ui/`，替换临时页面并保留其会话元数据和返回市场入口。把七个静态产物纳入 [构建检查](../tests/test_frontend_build_gate.py)。
-   - 通过 [已安装包双入口测试](../tests/test_m5c_packaged_backends.py) 核对前端改动后的路径和会话契约，随后执行完整的界面走查。
-2. **第二阶段（PR #31 终态验收）：完成 M5d 全面复核与报告定稿**：
-   - 扩展并重跑 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py)（`--strict`），使四端 Chromium CDP 视觉走查与基础无障碍门禁覆盖彻底收束后的 7 款第一方独立构建产物（含真实入口联调态与按能力降级态），复验四类客户端零溢出、零未命名控件、零低对比度与内层几何探针。
-   - 重跑 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py)、前端 `typecheck`/`test:unit`/`build` 与全仓 Python 回归测试（含安全审计与发布门禁），并原地刷新 [M5d 审计报告](M5D_AUDIT_REPORT.md) 至“M5c 彻底收束 + M5d 终态验收”口径。
-3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [upstreams.lock.json](../upstreams.lock.json)，再运行 `scripts/build_catalog.py`、`scripts/verify_release.py` 与全量测试。
+1. **PR #31 审阅合流与发布构建**：
+   - 在 GitHub Checks 确认 Linux CI（含 POSIX Unix Socket 双入口 E2E、`test_frontend_build_gate.py`、`test_m5c_packaged_backends.py` 与 25 幅截图 `m5d_visual_walkthrough.py --strict`）全部通过后按授权合流 PR #31。
+2. **获明确真机授权后的实机验收与外部联调**：
+   - 按 [部署与回退计划](DEPLOYMENT.md) 与 [验证清单](VALIDATION.md) 在目标小米 NAS（RP05 / 固件 `1.0.9.464`）实机复验 `devicemanager` 以外 7 款独立插件的安装/升级/回退、真实 `Docker`/`WebDAV`/`qBittorrent`/`Motrix` 守护进程交互以及 `115sync`/`aliyundrivesync` 真实开放平台扫码与长期刷新流程。
+3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
 
@@ -85,9 +82,11 @@ PR #31（`feat/m5d-visual-a11y-perf`）的目标已调整为**彻底收束 M5c �
 
 ## 四、更新日志
 
-### M5c 彻底收束与 M5d 全端视觉/无障碍/资源加固（PR #31，进行中，2026-11-17 — 2026-11-21）
+### M5c 彻底收束与 M5d 全端视觉/无障碍/资源加固（PR #31，2026-11-17 — 2026-11-21）
 
-- 2026-11-21 02:34:19 提交d42db44 539c1ca 9c987da ：新增 七款工作台后端随签名包独立安装，并通过固件入口或已登录的局域网市场访问各自的服务与会话
+- 2026-11-21 11:56:00 提交056eb65 ：优化 四端无头 Chromium 严格走查门禁（`scripts/m5d_visual_walkthrough.py`），移除临时预览页并接入全部 7 款实建独立 UI 闭环与第一方后端 HTTP 服务，通过含内嵌 `<iframe>` 单顶栏与返回闭环在内的 25 幅截图 `--strict` 验收
+- 2026-11-21 11:39:38 提交5a5c6b8 a8ae931 ：新增 7 款 M5c 前端工作台 `live` 模式全链路 API 联调（含零依赖 ISO-18004 SVG 二维码与按插件会话隔离）、Vite 单插件独立构建闭包（`adapters/<id>/ui/`）、CSP 合规独立入口页及 `hub/web/app.js` 内嵌 `iframe` 单顶栏/返回/主题同步桥接，并补全构建隔离与跨平台双入口门禁测试
+- 2026-11-21 02:34:19 提交d42db44 539c1ca 9c987da c5cda75 ：新增 七款工作台后端随签名包独立安装，并通过固件入口或已登录的局域网市场访问各自的服务与会话
 - 2026-11-21 01:51:38 提交c8fb47a ：新增 四端 Chromium CDP 自动化视觉与无障碍门禁脚本（`scripts/m5d_visual_walkthrough.py`）、CI 严格门禁与 M5d 第一阶段审计报告
 - 2026-11-21 01:33:18 提交b217a14 ：修复 四类客户端视觉及基础无障碍缺陷，去除搜索框双清除按钮、修复 ShadowRoot `.dm-shell` 深浅色切换与窄屏溢出、补齐 `aria-label`/`htmlFor`/`aria-hidden` 双层弹窗隔离及 `--status-system-text` 对比度并重编静态产物
 - 2026-11-21 01:32:24 提交7efab97 ：优化 面向 RP05 硬件约束的后端资源上限，将云盘/PC 备份暂存全量迁至 `/nas/pool0`、合并分片刷盘并保留“先 `fsync` 分片后落盘断点”及 O(1) 同文件系统晋升，新增 HTTP 有界并发槽、有界子进程管道流、`PBKDF2`/镜像拉取并发限流与数据池剩余空间保护

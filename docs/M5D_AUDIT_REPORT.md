@@ -2,8 +2,8 @@
 
 本文档记录 **M5d** 阶段针对社区插件中心（`hub/web/`）、设备管家（`adapters/devicemanager/ui/`）及全部第一方管理工作台与后端服务的全端真实浏览器/WebView 渲染视觉走查、基础无障碍审计，以及面向小米 NAS（型号 `RP05`、固件 `1.0.9.464`）硬件限制的极端场景资源开销审计与加固结论。
 
-> [!NOTE]
-> **2026-11-21 阶段状态**。以下 22 幅截图记录 M5d 第一阶段的预览工作台。PR #31 现已启用七款第一方后端和独立安装入口。最终验收还需替换临时页面，在七个 live 工作台上重跑四端走查。当前进展见[开发交接](HANDOFF.md)。
+> [!IMPORTANT]
+> **2026-11-21 终态验收**：PR #31 已完成 M5c 彻底收束（7 款第一方后端闭环 + 7 份独立 React HyperGlass 静态 UI 构建闭包全链路联调），并通过 `scripts/m5d_visual_walkthrough.py --strict` 四类模拟客户端、**25 幅真实界面截图**零缺陷门禁验证。当前仅余获明确授权后的 RP05 真机实机联调及真实外网账号授权验证，详见[开发交接](HANDOFF.md)。
 
 ---
 
@@ -11,14 +11,14 @@
 
 ### 1.1 真实浏览器/WebView 走查矩阵
 
-通过零第三方依赖的 Chromium CDP 自动化走查门禁脚本 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py)，启动真实的 [`hub/server.py`](../hub/server.py)（含小米 App 反代与局域网直连双监听）、[`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py) 以及按插件严格隔离挂载的独立 M5c 工作台预览入口，在无头 Chromium 内核中渲染并截取 **22 幅真实页面/弹窗状态 PNG 截图**，结合图像识别逐幅核验外层容器与嵌套内层控件视觉表现：
+通过零第三方依赖的 Chromium CDP 自动化走查门禁脚本 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py)，启动真实的 [`hub/server.py`](../hub/server.py)（含小米 App 反代与局域网直连双监听）、[`adapters/devicemanager/runtime/server.py`](../adapters/devicemanager/runtime/server.py) 以及全部 7 款真实第一方 M5c HTTP 服务与其独立打包前端静态闭环 [`adapters/*/ui/`](../adapters/)，在无头 Chromium 内核中渲染并截取 **25 幅真实页面/弹窗状态 PNG 截图**，结合图像识别与 DOM 几何探针逐幅核验外层容器与嵌套内层控件视觉表现：
 
-| 模拟客户端环境 | 视口 / DPR / 交互特征 | 宿主容器模拟条件 | 覆盖主题与关键走查路径（共 22 幅截图） |
+| 模拟客户端环境 | 视口 / DPR / 交互特征 | 宿主容器模拟条件 | 覆盖主题与关键走查路径（共 25 幅截图） |
 | --- | --- | --- | --- |
-| **PC 小米 NAS App 容器** | `1280×800`、`1.25x` DPR、指针悬停 | 网关路径归一化 `/C:/plugin/10001/pluginhub/index.html`、宿主 `<html>` 恶意注入 `font-size: 20px`（检验 `rem` 污染隔离）、`#managedPluginView` Shadow DOM 子插件内嵌挂载 | 浅色/深色插件中心、搜索框聚焦与内层清除按钮、三段式卸载确认弹窗、Shadow DOM 内嵌设备管家常态 `ADAPTER` 与 `UPS` 断电倒计时置顶态、趋势图最右侧边缘锚定读数条 |
+| **PC 小米 NAS App 容器** | `1280×800`、`1.25x` DPR、指针悬停 | 网关路径归一化 `/C:/plugin/10001/pluginhub/index.html`、宿主 `<html>` 恶意注入 `font-size: 20px`（检验 `rem` 污染隔离）、`#managedPluginView` Shadow DOM 与同源 `<iframe>` 挂载 | 浅色/深色插件中心、搜索框聚焦与内层清除按钮、三段式卸载确认弹窗、Shadow DOM 内嵌设备管家常态 `ADAPTER` 与 `UPS` 断电倒计时置顶态、趋势图最右侧边缘锚定读数条、`<iframe>` 内嵌实建 `dockerctl` 单顶栏去重（`.managed-plugin-bar[hidden]`）与「返回插件市场」关窗闭环 |
 | **移动端小米 NAS App WebView** | `360×780`（窄屏下限）与 `390×844`、`3.0x` DPR、5 点触控仿真 | `/plugin/10001/pluginhub/...` 网关会话与受信任客户端头注入 | `360px` 窄屏浅色插件中心卡片流、`390px` 深色设备管家独立页（含 `UPS` 电池倒计时紧急置顶、物理磁盘 `STANDBY` 休眠徽章与容器统计窄屏重排） |
-| **桌面端 Chromium 浏览器（局域网直连）** | `1440×900`、`1.0x` DPR、键盘 `Escape` 栈与鼠标 | 局域网直连独立会话登录、`html.no-backdrop-blur` 降级能力类切换、独立插件工作台单入口渲染（无跨插件选项卡） | 直连管理口令登录卡片、无背景模糊高不透明磨砂回退态、Docker 容器双行说明浮层菜单（Category III Popover）与镜像拉取页、PC 增量备份桌面源目录选择与配对码、WebDAV 新建任务弹窗叠嵌目录选择弹窗（双层模态栈）、下载工作台深色模式限速步进器与新建弹窗、115 云盘深色二维码纯白静区及退出清理高危勾选框 |
-| **移动端 Chromium 浏览器** | `390×844`、`3.0x` DPR、触控抽屉交互 | 窄屏触控手势与底部抽屉（Bottom Sheet）切换 | Category II 移动端五排居中放大镜滚轮选择器（镜像排序）、Category III 深色双行说明底部操作抽屉（容器重启策略）、移动端 PC 备份跨设备防呆引导横幅（自动隐藏桌面本机文件夹按钮） |
+| **桌面端 Chromium 浏览器（局域网直连）** | `1440×900`、`1.0x` DPR、键盘 `Escape` 栈与鼠标 | 局域网直连独立会话登录、`html.no-backdrop-blur` 降级能力类切换、7 款实建独立 UI 闭环通过受信任网关直连实时后端 API（无 `?demo=1`、无跨插件选项卡） | 直连管理口令登录卡片、无背景模糊高不透明磨砂回退态、真实 live `dockerctl` 容器双行说明浮层与镜像排序、live `pcbackup` 桌面端作业与伴侣引导、live `webdav` 连接/任务及嵌套目录弹窗单步 Escape 关闭、live `qbittorrent` 与 live `motrix` 下载队列/限速步进与新建弹窗、live `115sync` App ID 校验 -> ISO-18004 纯白静区深色 SVG 扫码 -> 授权创建任务 -> 双级退出清理弹窗，以及 live `aliyundrivesync` 已连同步视图 |
+| **移动端 Chromium 浏览器** | `390×844`、`3.0x` DPR、触控抽屉交互 | 窄屏触控手势与底部抽屉（Bottom Sheet）切换 | Category II 移动端五排居中放大镜滚轮选择器（live Docker 镜像排序）、Category III 深色双行说明底部操作抽屉（live Docker 容器重启策略）、移动端 live PC 备份跨设备防呆引导横幅（自动隐藏桌面本机文件夹按钮） |
 
 ### 1.2 图像识别与走查修复的视觉及内层控件问题
 
@@ -43,9 +43,9 @@
   - 为 [`PcBackupWorkbench.tsx`](../frontend/src/workbenches/PcBackupWorkbench.tsx)、[`DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 与 [`CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx) 中的只读目录路径 `<input>` 补齐 `id` 与 `<label htmlFor>` 编程式关联。
 - **滚轮选择器空白占位语义修正（[`AdaptivePicker.tsx`](../frontend/src/components/AdaptivePicker.tsx)）**：移动端五排滚轮上下首尾的空白占位槽位原先渲染为无文本 `<button disabled>`，已被无障碍树识别为空白未命名按钮；已改为语义正确的 `<div aria-hidden="true">` 装饰占位。
 - **双层叠嵌弹窗键盘 `Escape` 单层关闭与背景隔离（[`WebdavWorkbench.tsx`](../frontend/src/workbenches/WebdavWorkbench.tsx)、[`CloudSyncWorkbench.tsx`](../frontend/src/workbenches/CloudSyncWorkbench.tsx)、[`DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx)）**：当新建任务弹窗上方叠嵌打开 `FolderBrowserModal` 时，按下一次 `Escape` 仅关闭顶层目录选择弹窗并将焦点归还触发按钮，底层任务弹窗保持打开且表单状态不丢失；同时底层弹窗在子弹窗打开期间标记 `aria-hidden="true"` 并将 `aria-modal` 动态让渡给顶层弹窗，避免屏幕阅读器与审计探针重复暴露被遮挡控件。
-- **浅色/深色文本对比度校准（`0` 低对比度告警）**：校准浅色模式下 `.hg-pill-system`（“系统核心”徽章）前景文字色为 `--status-system-text: #0B4FD4`（深色模式 `#60A5FA`），使全部 22 幅走查画面的正文与徽章对比度均稳定满足 `>= 4.5:1`。
+- **浅色/深色文本对比度校准（`0` 低对比度告警）**：校准浅色模式下 `.hg-pill-system`（“系统核心”徽章）前景文字色为 `--status-system-text: #0B4FD4`（深色模式 `#60A5FA`），使全部 25 幅走查画面的正文与徽章对比度均稳定满足 `>= 4.5:1`。
 
-GitHub Actions 已接入 `scripts/m5d_visual_walkthrough.py --strict` 硬门禁（断言 `overflowScreens == 0`、`unlabeledControlInstances == 0`、`clippedButtonInstances == 0`、`contrastWarningInstances == 0`、`innerCheckFailureCount == 0`、`consoleErrorCount == 0`、`pageErrorCount == 0`），强制校验搜索内层清除按钮、UPS 滑块与趋势图凹陷舱、深色二维码纯白静区及移动端五排滚轮居中放大镜（`deltaY <= 2.0px`）几何探针，并将走查截图与 `summary.json` 作为 `m5d-visual-walkthrough-evidence` 构建产物保留 7 天备查。
+GitHub Actions 已接入 `scripts/m5d_visual_walkthrough.py --strict` 硬门禁（断言 `iframeSingleTopbarVerified`、`iframeM5cReturnClosed`、`nestedEscapeSingleLayerDismissal`、`overflowScreens == 0`、`unlabeledControlInstances == 0`、`clippedButtonInstances == 0`、`contrastWarningInstances == 0`、`innerCheckFailureCount == 0`、`consoleErrorCount == 0`、`pageErrorCount == 0`），强制校验搜索内层清除按钮、UPS 滑块与趋势图凹陷舱、深色二维码纯白静区及移动端五排滚轮居中放大镜（`deltaY <= 2.0px`）几何探针，并将走查截图与 `summary.json` 作为 `m5d-visual-walkthrough-evidence` 构建产物保留 7 天备查。
 
 ---
 
@@ -77,5 +77,5 @@ GitHub Actions 已接入 `scripts/m5d_visual_walkthrough.py --strict` 硬门禁�
 
 ## 4. 真实边界与后续衔接说明
 
-1. **模拟宿主与真机验收边界**：本阶段四端视觉走查基于真实 Chromium 渲染内核配合网关路径重写、宿主 `rem` 字体污染注入、Shadow DOM 挂载与移动触控 DPR 仿真完成；RP05 真机固件升级后的客户端实机渲染与长时运行表现，仍须在获得明确真机部署授权后按批次复核。
-2. **M5c 前端联调及 M5d 终态走查**。待七个独立 UI 构建产物接入已打包的后端，在真实 API 成功及失败状态上复核四端的导航、无障碍和资源门禁。
+1. **模拟宿主与真机验收边界**：本阶段四端视觉走查基于真实 Chromium 渲染内核配合网关路径重写、宿主 `rem` 字体污染注入、Shadow DOM 与同源 `<iframe>` 挂载、7 款实建独立前端构建闭环及受控第一方后端 HTTP 服务完成；RP05（固件 `1.0.9.464`）真机部署后的实机 `systemd`/`Nginx` 重载、客户端实机渲染与外部 Docker/WebDAV/开放平台 OAuth 联调表现，仍须在获得明确真机部署授权后按批次复核。
+2. **M5c 收束与 M5d 终态闭环**：7 款第一方插件的 `adapters/<id>/ui/` 均已接入自研 HyperGlass 独立前端闭包与真实零信任 API 鉴权链路（严格符合 `DEFAULT_CSP` 与单插件隔离约束），并通过 `tests/test_frontend_build_gate.py`、`tests/test_m5c_packaged_backends.py`、`tests/test_m5d_a11y_and_resource_bounds.py` 及 `scripts/m5d_visual_walkthrough.py --strict` 全量门禁。
