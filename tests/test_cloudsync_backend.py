@@ -1244,7 +1244,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 scheduler_poll_sec=0.5,
             )
             try:
-                backend.verify_and_save_app_id("ali-real-appid-01")
+                issued = backend.verify_and_save_app_id("ali-real-appid-01")
+                self.assertEqual(issued["qrUrl"], "https://www.aliyundrive.com/o/oauth/authorize?sid=ali-sid-001")
                 st_conn = backend.poll_qr_session()
                 self.assertEqual(st_conn["activeAccount"]["accountId"], "ali-real-owner")
 

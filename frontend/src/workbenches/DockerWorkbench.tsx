@@ -290,9 +290,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setImages(normalized.images);
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
-        setComposeStackName((prev) =>
-          prev.trim() ? prev : (normalized.composeStacks[0]?.name ?? ''),
-        );
         if (opts?.clearNoticeOnSuccess !== false) {
           setStatusNotice(null);
         }
@@ -386,12 +383,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     if (manual) {
       return manual;
     }
-    const nameMatch = composeYaml.match(/^\s*name\s*:\s*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?/m);
+    const nameMatch = composeYaml.match(/^name[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m);
     if (nameMatch) {
       return nameMatch[1].toLowerCase();
     }
-    return composeStacks[0]?.name ?? '';
-  }, [composeStackName, composeStacks, composeYaml]);
+    return '';
+  }, [composeStackName, composeYaml]);
 
   const pollDockerOperation = useCallback(
     async (
@@ -403,16 +400,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await new Promise((resolve) => window.setTimeout(resolve, 750));
         const res = await workbenchApiGet<{
           ok?: boolean;
-          status?: string;
+          operationStatus?: string;
           error?: string;
         }>(ctx, `/api/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
         if (!res.ok || !res.data) {
           return { ok: false, error: res.error || '查询后台操作状态失败' };
         }
-        if (res.data.status === 'succeeded') {
+        if (res.data.operationStatus === 'succeeded') {
           return { ok: true };
         }
-        if (res.data.status === 'failed') {
+        if (res.data.operationStatus === 'failed') {
           return { ok: false, error: res.data.error || '后台执行失败' };
         }
       }
@@ -1138,8 +1135,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <h4 className="hg-dm-panel-title">
                   {executionMode === 'demo'
                     ? 'media-stack · docker-compose.yml'
-                    : composeStacks[0]?.name
-                      ? `${composeStacks[0].name} · docker-compose.yml`
+                    : composeStackName.trim()
+                      ? `${composeStackName.trim()} · docker-compose.yml`
                       : 'Compose 编排配置 · docker-compose.yml'}
                 </h4>
                 <p className="hg-dm-panel-kicker">

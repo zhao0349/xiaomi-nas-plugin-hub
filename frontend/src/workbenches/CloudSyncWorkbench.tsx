@@ -88,7 +88,7 @@ function buildQrSvgPath(matrix: boolean[][]): string {
     const line = matrix[row];
     for (let col = 0; col < line.length; col += 1) {
       if (line[col]) {
-        parts.push(`M${col + 1} ${row + 1}h1v1h-1z`);
+        parts.push(`M${col} ${row}h1v1h-1z`);
       }
     }
   }
@@ -1007,13 +1007,15 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <svg
                     width="136"
                     height="136"
-                    viewBox={`0 0 ${liveQrMatrix.length + 2} ${liveQrMatrix.length + 2}`}
+                    viewBox={`-4 -4 ${liveQrMatrix.length + 8} ${liveQrMatrix.length + 8}`}
                     fill="none"
                     aria-label={`${providerMeta.providerName}授权二维码`}
                   >
                     <rect
-                      width={liveQrMatrix.length + 2}
-                      height={liveQrMatrix.length + 2}
+                      x={-4}
+                      y={-4}
+                      width={liveQrMatrix.length + 8}
+                      height={liveQrMatrix.length + 8}
                       fill="#FFFFFF"
                     />
                     <path
@@ -1022,7 +1024,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                       shapeRendering="crispEdges"
                     />
                   </svg>
-                ) : (
+                ) : executionMode === 'demo' ? (
                   <svg
                     width="136"
                     height="136"
@@ -1044,6 +1046,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     <rect x="60" y="94" width="14" height="14" fill="#111622" />
                     <rect x="88" y="92" width="28" height="28" stroke="#111622" strokeWidth="5" />
                   </svg>
+                ) : (
+                  <span>{qrUrl ? '授权链接过长，无法显示二维码' : '等待授权二维码'}</span>
                 )}
                 {state.qrExpired ? (
                   <button
@@ -1083,9 +1087,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 style={{ fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', margin: 0 }}
                 data-testid="cloudsync-qr-mobile-hint"
               >
-                {executionMode === 'live' && qrUrl
-                  ? `请使用${providerMeta.providerName}手机客户端扫描上方二维码完成授权`
-                  : '请在另一台设备上显示此码，再用手机扫码'}
+                {executionMode === 'demo' ? '请在另一台设备上显示此码，再用手机扫码'
+                  : liveQrMatrix || qrUrl.startsWith('data:image/')
+                    ? `请使用${providerMeta.providerName}手机客户端扫描上方二维码完成授权`
+                    : '可重新获取授权二维码。'}
               </p>
 
               <p
@@ -1094,9 +1099,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               >
                 {executionMode === 'demo'
                   ? '演示示意图形 · 非真实开放平台授权二维码'
+                  : qrUrl.startsWith('data:image/') ? '等待扫码授权'
                   : qrUrl
                     ? `等待扫码授权 · 授权链接：${qrUrl}`
-                    : '等待 NAS 后端服务签发真实设备授权码（未连接后端时此示意图不可扫码）'}
+                    : '等待 NAS 后端服务签发授权码'}
               </p>
 
               {/* Interactive authorization controls */}

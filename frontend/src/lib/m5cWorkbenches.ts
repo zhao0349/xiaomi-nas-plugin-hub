@@ -281,8 +281,6 @@ export interface WebdavConnection {
   name: string;
   url: string;
   username: string;
-  tlsVerified: boolean;
-  status: 'online' | 'degraded';
   directories: string[];
 }
 
@@ -311,8 +309,6 @@ export const SEED_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
     name: '家庭备份盘',
     url: 'https://dav.home.example.com/dav',
     username: 'xiaomi-family',
-    tlsVerified: true,
-    status: 'online',
     directories: ['/Backup/Photos', '/Backup/FamilyVideo', '/Backup/SystemSnapshots'],
   },
   {
@@ -320,8 +316,6 @@ export const SEED_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
     name: '工作盘',
     url: 'https://dav.work.example.com/dav',
     username: 'studio-archive',
-    tlsVerified: true,
-    status: 'online',
     directories: ['/Projects/2026', '/Projects/DesignAssets', '/Archive/Releases'],
   },
   {
@@ -329,8 +323,6 @@ export const SEED_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
     name: '异地灾备节点',
     url: 'https://vault.offsite.example.net/webdav',
     username: 'nas-replicator',
-    tlsVerified: true,
-    status: 'online',
     directories: ['/ColdVault/Daily', '/ColdVault/Monthly'],
   },
 ] as const;

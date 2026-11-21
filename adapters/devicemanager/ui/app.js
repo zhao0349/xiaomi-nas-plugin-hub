@@ -93,7 +93,7 @@
 
   function resolveApiUrl(subPath) {
     var injected = stripWinDrivePrefix(metaContent('plugin-base-path')).replace(/\/+$/, "");
-    if (injected.indexOf('/plugin/') === 0) return injected + '/api/' + subPath.replace(/^\/+/, '');
+    if (injected.indexOf('/plugin/') === 0 || injected === '/apps/devicemanager') return injected + '/api/' + subPath.replace(/^\/+/, '');
     var pathname = stripWinDrivePrefix(window.location.pathname || "/");
     var appSubMatch = pathname.match(/^(\/plugin\/[^\/]+\/pluginhub\/apps\/[^\/]+)/);
     var match = appSubMatch || pathname.match(/(\/plugin\/[^\/]+\/[^\/]+)/);

@@ -1482,4 +1482,9 @@ test('encodeQrMatrix produces valid square ISO-18004 matrices and rejects invali
   assert.equal(matrix[1][1], false);
   assert.equal(matrix[3][3], true);
   assert.equal(matrix[6][6], true);
+  // EC-M, byte mode, mask 2: independently generated reference for the URL above.
+  const { createHash } = await import('node:crypto');
+  const rows = matrix.map((row) => row.map(Number).join('')).join('\n');
+  assert.equal(createHash('sha256').update(rows).digest('hex'),
+    '41b8151336da64146ec72b1c1c4b2f0fb2199caad3b828f9d1cbcf32a2c365ef');
 });

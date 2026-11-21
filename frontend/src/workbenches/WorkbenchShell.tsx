@@ -31,7 +31,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   children,
 }) => {
   const handleReturnToMarket = () => {
-    if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+    if (typeof window !== 'undefined' && window.frameElement?.classList.contains('managed-plugin-frame')) {
       try {
         window.parent.postMessage(
           { type: 'xiaomi-nas-return-to-market', pluginId: meta.pluginId },

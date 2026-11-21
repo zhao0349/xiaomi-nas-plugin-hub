@@ -138,8 +138,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               name: String(c.name),
               url: String(c.url),
               username: String(c.username ?? ''),
-              tlsVerified: String(c.url).toLowerCase().startsWith('https://'),
-              status: 'online',
               directories: ['/'],
             }))
           : [];
@@ -647,7 +645,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           <label className="hg-ups-switch-label">
             <div className="hg-ups-switch-copy">
               <span className="hg-ups-switch-title">
-                启用 HTTPS 加密访问 (端口 5006)
+                {executionMode === 'live' ? '本地共享 HTTPS 偏好' : '启用 HTTPS 加密访问 (端口 5006)'}
                 {executionMode === 'live' ? (
                   <span
                     className={`hg-dm-status-pill ${settingsLoaded ? 'hg-pill-ok' : 'hg-pill-warn'}`}
@@ -660,9 +658,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               </span>
               <span className="hg-ups-switch-note">
                 {executionMode === 'live'
-                  ? settingsLoaded
-                    ? '已持久化 HTTPS 配置偏好（当前打包版本聚焦远程 WebDAV 双向同步，暂未启用本地 5006 监听）'
-                    : '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 默认挂载地址：https://xiaomi-nas.local:5006/dav'
+                  ? '当前版本支持远程 WebDAV 同步。本设置仅保存偏好，本地 5006 端口未开放。'
                   : '强制 TLS 1.3 传输加密，挂载地址：https://xiaomi-nas.local:5006/dav'}
               </span>
             </div>
@@ -671,7 +667,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={httpsEnabled}
-                disabled={mutationBusy}
+                disabled={mutationBusy || (executionMode === 'live' && !settingsLoaded)}
                 onChange={(e) => void handleToggleHttps(e.target.checked)}
                 data-testid="webdav-https-checkbox"
               />
@@ -695,9 +691,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               </span>
               <span className="hg-ups-switch-note">
                 {executionMode === 'live'
-                  ? settingsLoaded
-                    ? '已持久化家庭访客只读偏好 · 仅作用于 /nas/pool0/<owner>/data 授权作用域'
-                    : '当前状态未从服务端读取（待接入 WebDAV 配置查询接口） · 限制 guest 账号仅可只读访问机主授权的数据目录'
+                  ? '保存本地共享的访客只读偏好。远程同步使用各连接配置的账号权限。'
                   : '限制 guest 账号仅可只读访问机主数据目录（/nas/pool0/<owner>/data），禁止删除与覆写'}
               </span>
             </div>
@@ -706,7 +700,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={readOnlyGuest}
-                disabled={mutationBusy}
+                disabled={mutationBusy || (executionMode === 'live' && !settingsLoaded)}
                 onChange={(e) => void handleToggleReadOnlyGuest(e.target.checked)}
                 data-testid="webdav-readonly-guest-checkbox"
               />
@@ -730,7 +724,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                   <div className="hg-dm-docker-title-row">
                     <span className="hg-dm-docker-name">{conn.name}</span>
                     <span className="hg-dm-status-pill hg-pill-ok">
-                      {conn.tlsVerified ? 'HTTPS' : 'HTTP'}
+                      {conn.url.toLowerCase().startsWith('https://') ? 'HTTPS' : 'HTTP'}
                     </span>
                   </div>
                   <div className="hg-dm-docker-meta hg-tabular-nums">

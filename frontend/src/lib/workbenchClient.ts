@@ -224,12 +224,12 @@ async function requestWorkbenchApi<T>(
         ? parsed.error.trim()
         : null;
 
-    if (!resp.ok || (parsed && parsed.ok === false)) {
+    if (!resp.ok || !parsed || parsed.ok !== true) {
       return {
         ok: false,
         status: resp.status,
         data: (parsed as T | null) ?? null,
-        error: serverError || `服务端请求未成功 (${resp.status})`,
+        error: serverError || (resp.ok ? '服务端未返回有效的操作确认' : `服务端请求未成功 (${resp.status})`),
         errorCode,
         timedOut: false,
         networkError: false,

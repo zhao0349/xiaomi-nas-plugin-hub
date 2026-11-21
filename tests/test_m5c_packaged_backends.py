@@ -123,15 +123,23 @@ class PackagedBackendTest(unittest.TestCase):
                 try:
                     port = market.server_port
                     prefix = "/plugin/u10001/pluginhub"
-                    login = request(port, prefix + "/api/auth/login", {"Content-Type": "application/json"},
+                    login = request(port, "/api/auth/login", {"Content-Type": "application/json"},
                                     json.dumps({"userId": installer.user_id, "token": "test-owner-password"}))
                     self.assertEqual(login[0], 200)
+                    self.assertIn("Path=/;", login[1]["Set-Cookie"])
                     hub_cookie = login[1]["Set-Cookie"].split(";", 1)[0]
                     for pid, read in reads.items():
                         with self.subTest(plugin=pid):
                             installer.install(pid)
                             with installed_service(installer, work, pid):
                                 self.check_routes(installer, access, port, prefix, hub_cookie, pid, read, writes[pid])
+                                root_catalog = request(port, "/api/catalog", {"Cookie": hub_cookie})
+                                self.assertEqual(root_catalog[0], 200)
+                                pkg = next(p for p in json.loads(root_catalog[2])["catalog"]["packages"] if p["id"] == pid)
+                                self.assertEqual(pkg["entryUrl"], f"/apps/{pid}/index.html#/")
+                                status, _, html = request(port, pkg["entryUrl"].split("#")[0], {"Cookie": hub_cookie})
+                                self.assertEqual(status, 200)
+                                self.assertIn(b'name="plugin-market-path" content="/"', html)
                 finally:
                     market.shutdown()
                     thread.join()

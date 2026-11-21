@@ -79,6 +79,10 @@ function isSafeRelativePluginAsset(rawSrc) {
   return cleaned;
 }
 
+function isPluginEntryPath(path) {
+  return path.startsWith('/plugin/') || (!hubPrefix && /^\/apps\/[a-z0-9-]+(?:\/|$)/.test(path));
+}
+
 function resolveSafePluginUrl(rawUrl) {
   const stripped = String(rawUrl || '')
     .trim()
@@ -100,7 +104,7 @@ function resolveSafePluginUrl(rawUrl) {
       const pathOnly = targetParsed.pathname;
       const decodedPath = decodeURIComponent(pathOnly);
       if (
-        !pathOnly.startsWith('/plugin/') ||
+        !isPluginEntryPath(pathOnly) ||
         decodedPath.includes('\\') ||
         /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
         /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
@@ -112,10 +116,8 @@ function resolveSafePluginUrl(rawUrl) {
       return null;
     }
   }
-  if (!stripped.startsWith('/plugin/')) {
-    return null;
-  }
   const pathOnly = stripped.split(/[?#]/)[0];
+  if (!isPluginEntryPath(pathOnly)) return null;
   let decodedPath = pathOnly;
   try {
     decodedPath = decodeURIComponent(pathOnly);
@@ -229,7 +231,7 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
         }
         if (theme && frame.contentWindow && typeof frame.contentWindow.CustomEvent === 'function') {
           frame.contentWindow.dispatchEvent(
-            new frame.contentWindow.CustomEvent('hg-theme-change', { detail: { mode: theme } }),
+            new frame.contentWindow.CustomEvent('hg-theme-change', { detail: { mode: mode || theme } }),
           );
         }
       }
@@ -323,7 +325,7 @@ async function openManagedPlugin(pkg) {
   const pluginUrl = safeEntryUrl.split('#')[0];
   try {
     const fetchOpts = { credentials: 'same-origin', cache: 'no-store' };
-    if (hubPrefix && pluginUrl.startsWith(`${hubPrefix}/`)) {
+    if (pluginUrl.startsWith(`${hubPrefix}/apps/`)) {
       const hubSession = readHubToken('session-token', 'session');
       if (hubSession) {
         fetchOpts.headers = { 'X-Hub-Session': hubSession };

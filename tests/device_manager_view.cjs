@@ -726,6 +726,14 @@ async function verifyContainedOpening() {
   assert.equal(nav.resourceUrl('/C:/plugin/10001/pluginhub/', 'api/catalog'), '/plugin/10001/pluginhub/api/catalog');
   assert.equal(nav.resourceUrl('', 'api/catalog'), './api/catalog');
   assert.equal(nav.resourceUrl('', ''), './');
+  const rootHub = vm.createContext({
+    document: { querySelector() { return null; }, getElementById() { return null; } },
+    window: { location: { pathname: '/', href: 'https://nas.test/' }, addEventListener() {} },
+    HubNavigation: nav, URL,
+  });
+  vm.runInContext(hubAppSource, rootHub);
+  assert.equal(rootHub.resolveSafePluginUrl('/apps/webdav/index.html#/'), '/apps/webdav/index.html#/');
+  assert.equal(rootHub.resolveSafePluginUrl('/api/catalog'), null);
   assert.throws(() => nav.resourceUrl('javascript:alert(1)', 'api/catalog'), /Invalid Hub base prefix/);
   assert.throws(() => nav.resourceUrl('https://evil.example/x', 'api/catalog'), /Invalid Hub base prefix/);
   assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', '../secret'), /Invalid Hub resource path/);

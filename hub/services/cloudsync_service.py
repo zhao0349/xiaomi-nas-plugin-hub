@@ -4825,6 +4825,9 @@ class CloudSyncBackend:
             if isinstance(pending_qr, dict) and pending_qr.get("appId") == saved_app_id:
                 qr_token = str(pending_qr.get("qrCodeToken") or "")
                 qr_url = str(pending_qr.get("qrUrl") or "")
+                if self.provider_id == "aliyundrivesync" and qr_token and qr_url and not qr_url.startswith("data:image/"):
+                    # Aliyun's qrCodeUrl serves an image. A locally rendered QR must encode the authorization page.
+                    qr_url = "https://www.aliyundrive.com/o/oauth/authorize?" + urllib.parse.urlencode({"sid": qr_token})
                 exp_at = int(pending_qr.get("expiresAt") or 0)
                 qr_expired = bool(exp_at and exp_at < now)
 

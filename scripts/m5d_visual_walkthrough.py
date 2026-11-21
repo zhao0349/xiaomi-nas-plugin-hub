@@ -1156,6 +1156,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         # 7 live first-party M5c backends serving real adapters/<id>/ui closures
         def fake_docker_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
             verb = argv[1] if len(argv) > 1 else ""
+            if verb == "pull":
+                time.sleep(0.2)
+                return 0, "", ""
             if verb == "ps":
                 rows = [
                     {
@@ -1222,6 +1225,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             pool_mount=pool_mount,
             owner_id="u10001",
             cmd_runner=fake_docker_runner,
+            http_long_op_wait_sec=0,
         )
         dk_srv = DockerCtlHTTPServer(
             ("127.0.0.1", 0),
@@ -1600,14 +1604,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             def navigate_and_wait(url: str, wait_selector: str = ".hg-topbar") -> None:
                 assert cdp is not None
                 cdp.call("Page.navigate", {"url": url})
-                deadline_nav = time.time() + 12.0
-                while time.time() < deadline_nav:
-                    ready = cdp.eval_js(
-                        f"Boolean(document.readyState === 'complete' && document.querySelector({json.dumps(wait_selector)}))"
-                    )
-                    if ready:
-                        break
-                    time.sleep(0.15)
+                wait_until(
+                    f"document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(wait_selector)}))"
+                )
                 time.sleep(0.25)
 
             def wait_until(predicate_js: str, timeout_sec: float = 12.0) -> bool:
@@ -1616,7 +1615,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     if cdp.eval_js(predicate_js):
                         return True
                     time.sleep(0.15)
-                return False
+                raise TimeoutError(f"Walkthrough did not reach {predicate_js}")
 
             def app_gw_url(plugin_id: str) -> str:
                 return f"http://127.0.0.1:{gw_port}/plugin/10001/pluginhub/apps/{plugin_id}/index.html"
@@ -1809,6 +1808,10 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-images\"]')?.click()")
             time.sleep(0.18)
             snap("11b_desktop_chromium_docker_images_light", "desktop_chromium")
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-images-view\"] input').focus()")
+            cdp.call("Input.insertText", {"text": "example/walkthrough:latest"})
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-images-view\"] .hg-folder-new-row button').click()")
+            wait_until("document.querySelector('[data-testid=\"docker-status-notice\"]')?.textContent.includes('已完成镜像拉取：example/walkthrough:latest')")
 
             # Standalone real live PC Backup workbench (`adapters/pcbackup/ui`)
             navigate_and_wait(app_gw_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card")
@@ -1816,19 +1819,19 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("12_desktop_chromium_pcbackup_light", "desktop_chromium", full_page=True)
 
             # Standalone real live WebDAV workbench (`adapters/webdav/ui`) -> New Task Modal -> nested FolderBrowserModal
-            navigate_and_wait(app_gw_url("webdav"), "[data-testid='webdav-saved-tasks'] .hg-dm-drive-card")
+            navigate_and_wait(app_gw_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']")
             set_theme_in_page("light")
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_until("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
-            wait_until("Boolean(document.querySelector('[data-testid=\"folder-browser-backdrop\"] .hg-folder-row'))", 6.0)
+            wait_until("Boolean(document.querySelector('[data-testid=\"folder-browser-dialog\"] [role=\"option\"]'))", 6.0)
             snap("13_desktop_chromium_webdav_nested_modal_light", "desktop_chromium")
             # Verify single Escape closes ONLY top FolderBrowserModal while keeping WebDAV task modal open!
             cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             time.sleep(0.18)
             nested_escape_ok = cdp.eval_js(
-                "Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-backdrop\"]'))"
+                "Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"
             )
             cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})

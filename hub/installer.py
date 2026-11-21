@@ -2194,7 +2194,7 @@ class HubInstaller:
                     except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
                         bridge_active = False
                 if bridge_active:
-                    prefix = market_prefix or f"/plugin/{self.uid_num}/pluginhub"
+                    prefix = market_prefix if market_prefix is not None else f"/plugin/{self.uid_num}/pluginhub"
                     pkg["entryUrl"] = f"{prefix}/apps/{pkg_id}/index.html#/"
 
             item_inv = inv.get(pkg_id)
