@@ -44,6 +44,11 @@ from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
 from hub.registry import atomic_write_json
 from hub.server import HubWebServer
+from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 
 
@@ -82,168 +87,6 @@ def find_chromium_binary() -> str:
         if cand.is_file():
             return str(cand)
     raise RuntimeError("No Chromium/Chrome/Edge executable found on this machine")
-
-
-def _find_node_binary() -> str:
-    nvmrc_path = REPO_ROOT / ".nvmrc"
-    if nvmrc_path.is_file():
-        ver = nvmrc_path.read_text(encoding="utf-8").strip()
-        toolcache = Path("/opt/hostedtoolcache/node")
-        if toolcache.is_dir():
-            for cand in sorted(toolcache.glob(f"{ver}.*"), reverse=True):
-                node_path = cand / "x64" / "bin" / "node"
-                if node_path.is_file():
-                    return str(node_path)
-    env_bin = shutil.which("node")
-    if env_bin:
-        return env_bin
-    raise RuntimeError("Node.js executable not found for bundling standalone M5c walkthrough harness")
-
-
-def build_standalone_m5c_harness(out_dir: Path) -> None:
-    """Bundle standalone M5cWorkbenchHost into `out_dir` via esbuild without polluting Hub Store."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    node_bin = _find_node_binary()
-    esbuild_entry = REPO_ROOT / "node_modules" / "esbuild"
-    if not esbuild_entry.exists():
-        raise RuntimeError(f"esbuild not found under {esbuild_entry}; run `npm ci` first")
-
-    entry_tsx = """
-import React from 'react';
-import { createRoot } from 'react-dom/client';
-import { ThemeProvider } from './components/ThemeProvider';
-import { M5cWorkbenchHost } from './workbenches/M5cWorkbenchHost';
-import { isM5cPluginId, type ManagedM5cPluginId } from './lib/m5cWorkbenches';
-
-const params = new URLSearchParams(window.location.search);
-const rawPlugin = params.get('plugin');
-const activePluginId: ManagedM5cPluginId = isM5cPluginId(rawPlugin) ? rawPlugin : 'dockerctl';
-const executionMode = params.get('demo') === '1' ? 'demo' : 'live';
-
-const rootEl = document.getElementById('wbRoot');
-if (rootEl) {
-  createRoot(rootEl).render(
-    <React.StrictMode>
-      <ThemeProvider>
-        <M5cWorkbenchHost
-          activePluginId={activePluginId}
-          initialExecutionMode={executionMode}
-          onReturnToMarket={() => {
-            window.location.assign('/');
-          }}
-        />
-      </ThemeProvider>
-    </React.StrictMode>,
-  );
-}
-""".strip()
-
-    bundle_script = """
-const path = require('path');
-const esbuild = require(process.argv[1]);
-const resolveDir = process.argv[2];
-const outFile = process.argv[3];
-const stdinContents = process.argv[4];
-esbuild.buildSync({
-  stdin: {
-    contents: stdinContents,
-    resolveDir,
-    loader: 'tsx',
-    sourcefile: 'm5d-workbench-harness.tsx',
-  },
-  bundle: true,
-  format: 'esm',
-  platform: 'browser',
-  target: ['es2020'],
-  outfile: outFile,
-  define: { 'process.env.NODE_ENV': '"production"' },
-});
-""".strip()
-
-    subprocess.run(
-        [
-            node_bin,
-            "-e",
-            bundle_script,
-            str(esbuild_entry),
-            str(REPO_ROOT / "frontend" / "src"),
-            str(out_dir / "wb-bundle.js"),
-            entry_tsx,
-        ],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    shutil.copyfile(REPO_ROOT / "hub" / "web" / "styles.css", out_dir / "styles.css")
-    shutil.copyfile(REPO_ROOT / "hub" / "web" / "theme-init.js", out_dir / "theme-init.js")
-    (out_dir / "index.html").write_text(
-        """<!doctype html>
-<html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#F2F5F9" />
-    <title>独立第一方插件工作台</title>
-    <script src="/theme-init.js"></script>
-    <link rel="stylesheet" href="/styles.css" />
-  </head>
-  <body>
-    <div id="wbRoot"></div>
-    <script type="module" src="/wb-bundle.js"></script>
-  </body>
-</html>
-""",
-        encoding="utf-8",
-    )
-
-
-class WorkbenchHarnessServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, root_dir: Path) -> None:
-        self.root_dir = root_dir.resolve()
-        super().__init__(("127.0.0.1", 0), WorkbenchHarnessHandler)
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        exc = sys.exc_info()[1]
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
-            return
-        super().handle_error(request, client_address)
-
-
-class WorkbenchHarnessHandler(BaseHTTPRequestHandler):
-    def log_message(self, fmt: str, *args: Any) -> None:
-        return
-
-    def do_GET(self) -> None:
-        parsed = urllib.parse.urlsplit(self.path)
-        rel = parsed.path.lstrip("/") or "index.html"
-        target = (self.server.root_dir / rel).resolve()  # type: ignore[attr-defined]
-        try:
-            target.relative_to(self.server.root_dir)  # type: ignore[attr-defined]
-        except ValueError:
-            self.send_response(403)
-            self.end_headers()
-            return
-        if not target.is_file():
-            self.send_response(404)
-            self.end_headers()
-            return
-        ext = target.suffix.lower()
-        ctype = {
-            ".html": "text/html; charset=utf-8",
-            ".js": "application/javascript; charset=utf-8",
-            ".css": "text/css; charset=utf-8",
-        }.get(ext) or (mimetypes.guess_type(str(target))[0] or "application/octet-stream")
-        body = target.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +321,7 @@ def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, Path, str]:
             "version": ver,
             "pluginId": app_id,
             "port": port,
+            "firstPartySocketBridge": True,
             "paths": {
                 "releaseRoot": f"/data/plugin/xiaomi-{pid}",
                 "uiKey": pid,
@@ -507,6 +351,7 @@ def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, Path, str]:
                 "port": port,
                 "category": cat,
                 "summary": summary,
+                "firstPartySocketBridge": True,
                 "bundle": zip_rel,
                 "signature": f"{zip_rel}.sig",
                 "sha256": sha256_digest(zip_path),
@@ -818,14 +663,72 @@ class MockDeviceMonitorBackend:
         return {"ok": True, "applied": True, "ups": snap["ups"]}
 
 
+class WalkthroughDownloadDriver:
+    def __init__(self) -> None:
+        self._seq = 0
+        self._tasks_by_gid: dict[str, tuple[Path, str]] = {}
+
+    def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+        self._seq += 1
+        gid = f"walk-gid-{self._seq}"
+        self._tasks_by_gid[gid] = (host_save_dir, task_name)
+        return gid
+
+    def apply_action(self, _engine_gid: str, _action: str) -> None:
+        return None
+
+    def apply_speed_limits(self, _download_mib: int, _upload_mib: int) -> None:
+        return None
+
+    def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
+        save_dir, name = self._tasks_by_gid[engine_gid]
+        return {
+            "status": "downloading",
+            "downloadedBytes": 420_000_000,
+            "totalBytes": 1_280_000_000,
+            "downloadSpeedBytes": 28_500_000,
+            "uploadSpeedBytes": 1_800_000,
+            "engineCompleted": False,
+            "files": [{"path": str(save_dir / name), "size": 420_000_000}],
+        }
+
+
+class WalkthroughCloudGateway:
+    def __init__(self, provider_id: str) -> None:
+        self.provider_id = provider_id
+        self.next_poll_result: dict[str, Any] = {"status": "pending"}
+        self._seq = 0
+
+    def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
+        if not app_id or "invalid" in app_id:
+            raise CloudProviderError("invalid_app_id", "此 App ID 不可用")
+        self._seq += 1
+        qr_url = (
+            f"https://qrcode.115.com/scan/{app_id}-{self._seq}"
+            if provider_id == "115sync"
+            else f"https://openapi.alipan.com/qr/{app_id}-{self._seq}"
+        )
+        return {
+            "qrCodeToken": f"{provider_id}-walk-tok-{self._seq}",
+            "qrUrl": qr_url,
+            "expiresInSec": 300,
+        }
+
+    def poll_device_auth(self, _provider_id: str, _app_id: str, _qr_code_token: str) -> dict[str, Any]:
+        return dict(self.next_poll_result)
+
+    def probe_account_health(self, _provider_id: str, _app_id: str, _access_token: str) -> dict[str, Any]:
+        return {"ok": True}
+
+
 class AppGatewayServer(ThreadingHTTPServer):
-    """Simulates Xiaomi NAS Nginx + native_entry.py gateway for App & Windows /C:/plugin routes."""
+    """Simulates Xiaomi NAS Nginx + native_entry.py gateway for Hub Store + all 8 first-party apps."""
 
     daemon_threads = True
 
-    def __init__(self, hub_port: int, dm_port: int, proxy_token: str) -> None:
+    def __init__(self, hub_port: int, plugin_ports: dict[str, int], proxy_token: str) -> None:
         self.hub_port = hub_port
-        self.dm_port = dm_port
+        self.plugin_ports = dict(plugin_ports)
         self.proxy_token = proxy_token
         super().__init__(("127.0.0.1", 0), AppGatewayHandler)
 
@@ -847,16 +750,19 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
         norm_path = re.sub(r"^/[A-Za-z]:(?=/plugin/)", "", raw_path)
         query = f"?{parsed.query}" if parsed.query else ""
 
-        m_dm = re.fullmatch(
-            r"(/plugin/(?:u?10001)/(?:pluginhub/apps/devicemanager|devicemanager))(/.*)?",
+        app_names = "|".join(re.escape(k) for k in self.server.plugin_ports.keys())  # type: ignore[attr-defined]
+        m_app = re.fullmatch(
+            rf"(/plugin/(?:u?10001)/(?:pluginhub/apps/({app_names})|({app_names})))(/.*)?",
             norm_path,
         )
         m_hub = re.fullmatch(r"(/plugin/(?:u?10001)/pluginhub)(/.*)?", norm_path)
-        if m_dm:
-            public_prefix = m_dm.group(1)
-            subpath = m_dm.group(2) or "/"
-            target_port = self.server.dm_port  # type: ignore[attr-defined]
-            backend_prefix = "/plugin/u10001/devicemanager"
+        market_path = "/plugin/10001/pluginhub/"
+        if m_app:
+            public_prefix = m_app.group(1)
+            pid = m_app.group(2) or m_app.group(3)
+            subpath = m_app.group(4) or "/"
+            target_port = self.server.plugin_ports[pid]  # type: ignore[attr-defined]
+            backend_prefix = f"/plugin/u10001/{pid}"
         elif m_hub:
             public_prefix = m_hub.group(1)
             subpath = m_hub.group(2) or "/"
@@ -880,9 +786,17 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
         for hdr in (
             "Cookie",
             "Content-Type",
+            "Accept",
             "X-CSRF-Token",
             "X-Hub-Session",
             "X-DeviceManager-Session",
+            "X-Dockerctl-Session",
+            "X-Pcbackup-Session",
+            "X-Webdav-Session",
+            "X-Qbittorrent-Session",
+            "X-Motrix-Session",
+            "X-115sync-Session",
+            "X-Aliyundrivesync-Session",
             "Origin",
             "Sec-Fetch-Site",
         ):
@@ -897,6 +811,7 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
             ctype = (resp.getheader("Content-Type") or "").lower()
             if ctype.startswith("text/html"):
                 resp_body = resp_body.replace(b"__COMMUNITY_BASE_PATH__", public_prefix.encode("utf-8"))
+                resp_body = resp_body.replace(b"__PLUGIN_MARKET_PATH__", market_path.encode("utf-8"))
             self.send_response(resp.status)
             for k, v in resp.getheaders():
                 kl = k.lower()
@@ -904,6 +819,7 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
                     continue
                 if kl == "set-cookie":
                     v = v.replace(f"Path={backend_prefix}/", f"Path={public_prefix}/")
+                    v = re.sub(r";\s*Secure\b", "", v, flags=re.IGNORECASE)
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(resp_body)))
             self.end_headers()
@@ -961,7 +877,8 @@ AUDIT_PROBE_JS = r"""
       if (bg[3] >= 0.999) break;
       cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
     }
-    const rootBg = parseRgba(getComputedStyle(document.body).backgroundColor);
+    const ownerBody = (el.ownerDocument && el.ownerDocument.body) || document.body;
+    const rootBg = parseRgba(getComputedStyle(ownerBody).backgroundColor);
     let acc = rootBg[3] > 0 ? rootBg : [242, 245, 249, 1];
     for (let i = layers.length - 1; i >= 0; i--) {
       acc = blend(layers[i], acc);
@@ -986,6 +903,12 @@ AUDIT_PROBE_JS = r"""
     const mpv = document.getElementById('managedPluginView');
     if (mpv && mpv.shadowRoot && !mpv.hidden) {
       roots.push(mpv.shadowRoot);
+      const frame = mpv.shadowRoot.querySelector('iframe.managed-plugin-frame');
+      try {
+        if (frame && frame.contentDocument && isBoxRendered(frame)) {
+          roots.push(frame.contentDocument);
+        }
+      } catch (e) {}
     }
     return roots;
   };
@@ -1156,13 +1079,24 @@ AUDIT_PROBE_JS = r"""
     }
   }
 
+  let horizontalOverflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+  const mpvFrame = document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame');
+  try {
+    if (mpvFrame && isBoxRendered(mpvFrame) && mpvFrame.contentDocument && mpvFrame.contentWindow) {
+      horizontalOverflowPx = Math.max(
+        horizontalOverflowPx,
+        Math.max(0, mpvFrame.contentDocument.documentElement.scrollWidth - mpvFrame.contentWindow.innerWidth)
+      );
+    }
+  } catch (e) {}
+
   return {
     htmlLang: document.documentElement.lang,
     title: document.title,
     theme: document.documentElement.getAttribute('data-theme'),
     innerWidth: window.innerWidth,
     scrollWidth: document.documentElement.scrollWidth,
-    horizontalOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+    horizontalOverflowPx,
     unlabeledControls,
     clippedButtons,
     contrastWarnings,
@@ -1180,9 +1114,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="m5d-fixture-") as tmp:
         tmp_root = Path(tmp)
         installer, admin_token_file, admin_token = build_walkthrough_fixture(tmp_root)
-        wb_dist = tmp_root / "wb-dist"
-        build_standalone_m5c_harness(wb_dist)
         proxy_token = "m5d-gateway-proxy-secret"
+
+        pool_mount = tmp_root / "pool"
+        for dname in ("Photos", "FamilyVideo", "MediaLibrary", "WorkArchive", "Documents"):
+            (pool_mount / "u10001" / "data" / dname).mkdir(parents=True, exist_ok=True)
 
         hub_app_srv = HubWebServer(
             ("127.0.0.1", 0),
@@ -1216,14 +1152,292 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             proxy_token=proxy_token,
             require_account_header=True,
         )
+
+        # 7 live first-party M5c backends serving real adapters/<id>/ui closures
+        def fake_docker_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+            verb = argv[1] if len(argv) > 1 else ""
+            if verb == "ps":
+                rows = [
+                    {
+                        "ID": "99aa88bb77cc66dd",
+                        "Names": "miot_central",
+                        "Image": "registry.mi.com/nas/miot-central:2.4.1",
+                        "State": "running",
+                        "Status": "Up 12 days",
+                        "Ports": "host",
+                    },
+                    {
+                        "ID": "1122334455667788",
+                        "Names": "jellyfin-hw",
+                        "Image": "jellyfin/jellyfin:10.9.11",
+                        "State": "running",
+                        "Status": "Up 2 days",
+                        "Ports": "0.0.0.0:8096->8096/tcp",
+                    },
+                    {
+                        "ID": "2233445566778899",
+                        "Names": "immich-server",
+                        "Image": "ghcr.io/immich-app/immich-server:v1.119.0",
+                        "State": "exited",
+                        "Status": "Exited (0) 3 hours ago",
+                        "Ports": "",
+                    },
+                ]
+                return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+            if verb == "stats":
+                rows = [
+                    {"Name": "miot_central", "CPUPerc": "0.85%", "MemUsage": "84MiB / 3.73GiB"},
+                    {"Name": "jellyfin-hw", "CPUPerc": "4.20%", "MemUsage": "412MiB / 3.73GiB"},
+                ]
+                return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+            if verb == "inspect":
+                return (
+                    0,
+                    "99aa88bb77cc66dd|always\n1122334455667788|unless-stopped\n2233445566778899|on-failure\n",
+                    "",
+                )
+            if verb == "images":
+                imgs = [
+                    {
+                        "ID": "sha256:aaaa111122223333",
+                        "Repository": "jellyfin/jellyfin",
+                        "Tag": "10.9.11",
+                        "Size": "1.06GB",
+                        "CreatedAt": "2026-11-05 10:00:00 +0000 UTC",
+                    },
+                    {
+                        "ID": "sha256:bbbb444455556666",
+                        "Repository": "vaultwarden/server",
+                        "Tag": "1.32.0",
+                        "Size": "210MB",
+                        "CreatedAt": "2026-11-01 08:00:00 +0000 UTC",
+                    },
+                ]
+                return 0, "\n".join(json.dumps(i) for i in imgs) + "\n", ""
+            return 0, "", ""
+
+        dk_backend = DockerCtlBackend(
+            state_dir=tmp_root / "dk_state",
+            compose_dir=tmp_root / "dk_compose",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+            cmd_runner=fake_docker_runner,
+        )
+        dk_srv = DockerCtlHTTPServer(
+            ("127.0.0.1", 0),
+            backend=dk_backend,
+            ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
+        pcb_backend = PcBackupBackend(
+            state_dir=tmp_root / "pcb_state",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+        )
+        pcb_backend.create_job(
+            pc_name="Studio-Workstation",
+            source_path=r"D:\Workspace\StudioProjects",
+            nas_target_path="/nas/pool0/u10001/data/WorkArchive",
+            schedule="6h",
+        )
+        pcb_srv = PcBackupHTTPServer(
+            ("127.0.0.1", 0),
+            backend=pcb_backend,
+            ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
+        def fake_rclone_runner(
+            _bin: str,
+            args: list[str],
+            *,
+            dav_url: str,
+            username: str,
+            password: str,
+            timeout_sec: float = 60.0,
+        ) -> tuple[int, str, str]:
+            if args and args[0] == "lsjson":
+                return (
+                    0,
+                    json.dumps([{"Name": "Backup", "IsDir": True}, {"Name": "Archive", "IsDir": True}]),
+                    "",
+                )
+            return 0, "", ""
+
+        wd_backend = WebdavBackend(
+            state_dir=tmp_root / "wd_state",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+            rclone_runner=fake_rclone_runner,
+        )
+        wd_conn = wd_backend.upsert_connection(
+            name="家庭异地备份盘",
+            url="http://192.168.31.200:5005/dav",
+            username="backup_admin",
+            password="walkthrough-dav-password",
+        )
+        wd_backend.create_task(
+            name="家庭相册异地备份",
+            direction="upload",
+            connection_id=wd_conn["id"],
+            nas_path="/nas/pool0/u10001/data/Photos",
+            remote_path="/Backup",
+            schedule="6h",
+        )
+        wd_srv = WebdavHTTPServer(
+            ("127.0.0.1", 0),
+            backend=wd_backend,
+            ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
+        qb_backend = DownloadBackend(
+            provider_id="qbittorrent",
+            state_dir=tmp_root / "qb_state",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+            driver=WalkthroughDownloadDriver(),
+        )
+        qb_backend.create_task(
+            source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.2-live-server-arm64.iso",
+            save_path="/nas/pool0/u10001/data/MediaLibrary",
+        )
+        qb_srv = DownloadHTTPServer(
+            ("127.0.0.1", 0),
+            backend=qb_backend,
+            ui_dir=REPO_ROOT / "adapters" / "qbittorrent" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
+        mx_backend = DownloadBackend(
+            provider_id="motrix",
+            state_dir=tmp_root / "mx_state",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+            driver=WalkthroughDownloadDriver(),
+        )
+        mx_backend.create_task(
+            source_uri="magnet:?xt=urn:btih:9b1e40c21b3e7741a9c0021b88f1e45d9910a2c2&dn=Debian-13-Trixie-arm64-netinst.iso",
+            save_path="/nas/pool0/u10001/data/WorkArchive",
+        )
+        mx_srv = DownloadHTTPServer(
+            ("127.0.0.1", 0),
+            backend=mx_backend,
+            ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
+        gw_115 = WalkthroughCloudGateway("115sync")
+        cs115_backend = CloudSyncBackend(
+            provider_id="115sync",
+            state_dir=tmp_root / "115_state",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+            gateway=gw_115,
+        )
+        cs115_srv = CloudSyncHTTPServer(
+            ("127.0.0.1", 0),
+            backend=cs115_backend,
+            ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
+        gw_ali = WalkthroughCloudGateway("aliyundrivesync")
+        ali_backend = CloudSyncBackend(
+            provider_id="aliyundrivesync",
+            state_dir=tmp_root / "ali_state",
+            pool_mount=pool_mount,
+            owner_id="u10001",
+            gateway=gw_ali,
+        )
+        ali_backend.verify_and_save_app_id("aliyun-open-992031")
+        gw_ali.next_poll_result = {
+            "status": "authorized",
+            "accountId": "ali-acct-main",
+            "accountName": "小米家庭云盘 (186****0921)",
+            "quotaUsedText": "1.46 TB",
+            "quotaTotalText": "8.00 TB",
+            "accessToken": "walkthrough-ali-access",
+            "refreshToken": "walkthrough-ali-refresh",
+        }
+        ali_backend.poll_qr_session()
+        ali_backend.create_task(
+            name="阿里云盘相册增量备份",
+            direction="upload",
+            nas_path="/nas/pool0/u10001/data/Photos",
+            cloud_path="/Backup/MiNAS_Photos",
+        )
+        ali_srv = CloudSyncHTTPServer(
+            ("127.0.0.1", 0),
+            backend=ali_backend,
+            ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui",
+            user_id="u10001",
+            admin_users={"u10001", "10001"},
+            dev=False,
+            trusted_proxy=True,
+            proxy_token=proxy_token,
+            require_account_header=True,
+        )
+
         gateway_srv = AppGatewayServer(
             hub_port=hub_app_srv.server_port,
-            dm_port=dm_srv.server_port,
+            plugin_ports={
+                "devicemanager": dm_srv.server_port,
+                "dockerctl": dk_srv.server_port,
+                "pcbackup": pcb_srv.server_port,
+                "webdav": wd_srv.server_port,
+                "qbittorrent": qb_srv.server_port,
+                "motrix": mx_srv.server_port,
+                "115sync": cs115_srv.server_port,
+                "aliyundrivesync": ali_srv.server_port,
+            },
             proxy_token=proxy_token,
         )
-        wb_srv = WorkbenchHarnessServer(wb_dist)
 
-        servers = [hub_app_srv, hub_lan_srv, dm_srv, gateway_srv, wb_srv]
+        servers = [
+            hub_app_srv,
+            hub_lan_srv,
+            dm_srv,
+            dk_srv,
+            pcb_srv,
+            wd_srv,
+            qb_srv,
+            mx_srv,
+            cs115_srv,
+            ali_srv,
+            gateway_srv,
+        ]
         threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
         for t in threads:
             t.start()
@@ -1311,7 +1525,6 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             gw_port = gateway_srv.server_port
             lan_port = hub_lan_srv.server_port
-            wb_port = wb_srv.server_port
 
             current_target_width = 1280
 
@@ -1397,8 +1610,16 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     time.sleep(0.15)
                 time.sleep(0.25)
 
-            def wb_demo_url(plugin_id: str) -> str:
-                return f"http://127.0.0.1:{wb_port}/?plugin={plugin_id}&demo=1"
+            def wait_until(predicate_js: str, timeout_sec: float = 12.0) -> bool:
+                deadline_w = time.time() + timeout_sec
+                while time.time() < deadline_w:
+                    if cdp.eval_js(predicate_js):
+                        return True
+                    time.sleep(0.15)
+                return False
+
+            def app_gw_url(plugin_id: str) -> str:
+                return f"http://127.0.0.1:{gw_port}/plugin/10001/pluginhub/apps/{plugin_id}/index.html"
 
             # =================================================================
             # ENV 1: PC Xiaomi NAS App Container (/C:/plugin/... + 20px host font + Shadow DOM)
@@ -1483,7 +1704,50 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                   mpv?.shadowRoot?.getElementById('returnToMarket')?.click();
                 })()"""
             )
+            wait_until("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 5.0)
+
+            # Open real built `dockerctl` closure inside `#managedPluginView` iframe, verify single topbar & return bridge
+            set_theme_in_page("light")
+            cdp.eval_js(
+                """(() => {
+                  const btn = document.querySelector('.hg-plugin-card[data-plugin-id="dockerctl"] .hg-btn-open-main');
+                  if (btn) btn.click();
+                })()"""
+            )
+            iframe_docker_ready = wait_until(
+                """(() => {
+                  const mpv = document.getElementById('managedPluginView');
+                  if (!mpv || mpv.hidden || !mpv.shadowRoot) return false;
+                  const f = mpv.shadowRoot.querySelector('iframe.managed-plugin-frame');
+                  try {
+                    const doc = f && f.contentDocument;
+                    return Boolean(doc && doc.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-trigger"]'));
+                  } catch (e) { return false; }
+                })()""",
+                12.0,
+            )
+            iframe_single_topbar = bool(
+                iframe_docker_ready
+                and cdp.eval_js(
+                    """(() => {
+                      const bar = document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.managed-plugin-bar');
+                      return Boolean(bar && bar.hidden && getComputedStyle(bar).display === 'none');
+                    })()"""
+                )
+            )
             time.sleep(0.2)
+            snap("06b_pc_app_iframe_dockerctl_light", "pc_xiaomi_app")
+
+            cdp.eval_js(
+                """(() => {
+                  const f = document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame');
+                  f?.contentDocument?.querySelector('[data-return-to-market]')?.click();
+                })()"""
+            )
+            iframe_return_closed = wait_until(
+                "Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)",
+                6.0,
+            )
 
             # =================================================================
             # ENV 2: Mobile Xiaomi NAS App WebView (390x844 & 360x780 narrow floor)
@@ -1533,8 +1797,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("10_desktop_chromium_no_blur_fallback_light", "desktop_chromium")
             cdp.eval_js("document.documentElement.classList.remove('no-backdrop-blur');")
 
-            # Standalone Docker workbench (`?plugin=dockerctl&demo=1`)
-            navigate_and_wait(wb_demo_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']")
+            # Standalone real live Docker workbench (`adapters/dockerctl/ui`)
+            navigate_and_wait(app_gw_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']")
             set_theme_in_page("light")
             cdp.eval_js("document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]')?.click()")
             time.sleep(0.2)
@@ -1546,18 +1810,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             time.sleep(0.18)
             snap("11b_desktop_chromium_docker_images_light", "desktop_chromium")
 
-            # Standalone PC Backup workbench (`?plugin=pcbackup&demo=1`)
-            navigate_and_wait(wb_demo_url("pcbackup"), "[data-testid='pcbackup-jobs-list']")
+            # Standalone real live PC Backup workbench (`adapters/pcbackup/ui`)
+            navigate_and_wait(app_gw_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card")
             set_theme_in_page("light")
             snap("12_desktop_chromium_pcbackup_light", "desktop_chromium", full_page=True)
 
-            # Standalone WebDAV workbench (`?plugin=webdav&demo=1`) -> New Task Modal -> nested FolderBrowserModal
-            navigate_and_wait(wb_demo_url("webdav"), "#webdav-open-task-modal-btn")
+            # Standalone real live WebDAV workbench (`adapters/webdav/ui`) -> New Task Modal -> nested FolderBrowserModal
+            navigate_and_wait(app_gw_url("webdav"), "[data-testid='webdav-saved-tasks'] .hg-dm-drive-card")
             set_theme_in_page("light")
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
-            time.sleep(0.2)
+            wait_until("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
-            time.sleep(0.2)
+            wait_until("Boolean(document.querySelector('[data-testid=\"folder-browser-backdrop\"] .hg-folder-row'))", 6.0)
             snap("13_desktop_chromium_webdav_nested_modal_light", "desktop_chromium")
             # Verify single Escape closes ONLY top FolderBrowserModal while keeping WebDAV task modal open!
             cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
@@ -1570,35 +1834,54 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             time.sleep(0.15)
 
-            # Standalone qBittorrent Download workbench (`?plugin=qbittorrent&demo=1`) in Dark Mode
-            navigate_and_wait(wb_demo_url("qbittorrent"), "#download-open-new-task-btn")
+            # Standalone real live qBittorrent Download workbench (`adapters/qbittorrent/ui`) in Dark Mode
+            navigate_and_wait(app_gw_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card")
             set_theme_in_page("dark")
             snap("14_desktop_chromium_download_dark", "desktop_chromium", full_page=True)
             cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
-            time.sleep(0.2)
+            wait_until("Boolean(document.querySelector('[data-testid=\"download-new-task-modal\"]'))", 5.0)
             snap("14b_desktop_chromium_download_modal_dark", "desktop_chromium")
             cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             time.sleep(0.15)
 
-            # Standalone 115sync CloudSync workbench (`?plugin=115sync&demo=1`) in Dark Mode
-            navigate_and_wait(wb_demo_url("115sync"), "[data-testid='cloudsync-change-appid-btn']")
+            # Standalone real live Motrix Download workbench (`adapters/motrix/ui`) in Light Mode
+            navigate_and_wait(app_gw_url("motrix"), "[data-testid='download-task-list'] .hg-dm-drive-card")
+            set_theme_in_page("light")
+            snap("14c_desktop_chromium_motrix_live_light", "desktop_chromium", full_page=True)
+
+            # Standalone real live 115sync CloudSync workbench (`adapters/115sync/ui`) in Dark Mode
+            navigate_and_wait(app_gw_url("115sync"), "[data-testid='cloudsync-appid-input']")
             set_theme_in_page("dark")
-            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-change-appid-btn\"]')?.click()")
-            time.sleep(0.18)
+            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-appid-input\"]')?.focus()")
+            cdp.call("Input.insertText", {"text": "115-open-884210"})
+            time.sleep(0.15)
             cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-verify-continue-btn\"]')?.click()")
-            time.sleep(0.25)
+            wait_until("Boolean(document.querySelector('[data-testid=\"cloudsync-qr-quiet-box\"] svg path'))", 6.0)
             snap("15_desktop_chromium_cloudsync_qr_dark", "desktop_chromium", full_page=True)
-            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-connect-account-btn-0\"]')?.click()")
-            time.sleep(0.2)
+
+            # Authorize live 115sync QR session, create live task, then open dual-level wipe logout modal
+            gw_115.next_poll_result = {
+                "status": "authorized",
+                "accountId": "115-acct-main",
+                "accountName": "极客家庭主账号 (138****6620)",
+                "quotaUsedText": "3.82 TB",
+                "quotaTotalText": "15.00 TB",
+                "accessToken": "walkthrough-115-access",
+                "refreshToken": "walkthrough-115-refresh",
+            }
+            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-qr-poll-btn\"]')?.click()")
+            wait_until("Boolean(document.querySelector('[data-testid=\"cloudsync-connected-badge\"]'))", 6.0)
             cdp.eval_js("document.getElementById('cloudsync-open-new-task-btn')?.click()")
-            time.sleep(0.2)
+            wait_until("Boolean(document.querySelector('[data-testid=\"cloudsync-new-task-modal\"]'))", 5.0)
             snap("15b_desktop_chromium_cloudsync_task_modal_dark", "desktop_chromium")
-            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-            time.sleep(0.18)
+            cdp.eval_js("document.getElementById('cloudsync-new-task-cloud-path')?.focus()")
+            cdp.call("Input.insertText", {"text": "/Backup/MiNAS_Photos"})
+            time.sleep(0.15)
+            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-save-task-btn\"]')?.click()")
+            wait_until("Boolean(document.querySelector('[data-testid=\"cloudsync-account-task-list\"] .hg-dm-drive-card'))", 6.0)
             cdp.eval_js("document.getElementById('cloudsync-open-logout-modal-btn')?.click()")
-            time.sleep(0.2)
+            wait_until("Boolean(document.querySelector('[data-testid=\"cloudsync-logout-wipe-checkbox\"]'))", 5.0)
             cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-logout-wipe-checkbox\"]')?.click()")
             time.sleep(0.2)
             snap("16_desktop_chromium_cloudsync_logout_wipe_dark", "desktop_chromium")
@@ -1606,11 +1889,16 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             time.sleep(0.15)
 
+            # Standalone real live AliyundriveSync workbench (`adapters/aliyundrivesync/ui`)
+            navigate_and_wait(app_gw_url("aliyundrivesync"), "[data-testid='cloudsync-account-task-list'] .hg-dm-drive-card")
+            set_theme_in_page("light")
+            snap("16b_desktop_chromium_aliyundrivesync_live_light", "desktop_chromium", full_page=True)
+
             # =================================================================
             # ENV 4: Mobile Chromium Browser (390x844: Wheel Picker, Dual-Line Sheet, Mobile PCBackup)
             # =================================================================
             set_env(390, 844, 3.0, True, "light")
-            navigate_and_wait(wb_demo_url("dockerctl"), "[data-testid='docker-tab-images']")
+            navigate_and_wait(app_gw_url("dockerctl"), "[data-testid='docker-tab-images']")
             set_theme_in_page("light")
 
             # Switch to Images tab & Open Mobile Category II 5-row Wheel Picker (Docker image sort)
@@ -1633,7 +1921,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             time.sleep(0.18)
 
             # Mobile PC Backup workbench (verify cross-device guidance banner instead of desktop folder picker)
-            navigate_and_wait(wb_demo_url("pcbackup"), "[data-testid='pcbackup-jobs-list']")
+            navigate_and_wait(app_gw_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card")
             set_theme_in_page("light")
             snap("19_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full_page=True)
 
@@ -1642,6 +1930,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "chromeBinary": chrome_bin,
                 "captureCount": len(captures),
+                "iframeSingleTopbarVerified": bool(iframe_single_topbar),
+                "iframeM5cReturnClosed": bool(iframe_return_closed),
                 "nestedEscapeSingleLayerDismissal": bool(nested_escape_ok),
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
@@ -1778,6 +2068,8 @@ def main() -> int:
         json.dumps(
             {
                 "captureCount": summary["captureCount"],
+                "iframeSingleTopbarVerified": summary["iframeSingleTopbarVerified"],
+                "iframeM5cReturnClosed": summary["iframeM5cReturnClosed"],
                 "nestedEscapeSingleLayerDismissal": summary["nestedEscapeSingleLayerDismissal"],
                 "consoleErrorCount": len(summary["consoleErrors"]),
                 "pageErrorCount": len(summary["pageErrors"]),
@@ -1796,7 +2088,9 @@ def main() -> int:
 
     if args.strict:
         if (
-            not summary["nestedEscapeSingleLayerDismissal"]
+            not summary["iframeSingleTopbarVerified"]
+            or not summary["iframeM5cReturnClosed"]
+            or not summary["nestedEscapeSingleLayerDismissal"]
             or summary["consoleErrors"]
             or summary["pageErrors"]
             or total_overflows > 0
