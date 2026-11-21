@@ -3,7 +3,7 @@
   "name": "Docker 控制台",
   "version": "1.0.0-hub.2",
   "category": "container",
-  "summary": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
+  "summary": "管理容器与镜像，查看运行日志并部署 Compose 项目",
   "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-dockerctl",
   "pluginId": 97,
@@ -34,7 +34,7 @@
     "upgrade": false,
     "frontend": {
       "title": "Docker 控制台",
-      "desc": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
+      "desc": "管理容器与镜像，查看运行日志并部署 Compose 项目",
       "icon": "/dockerctl.icon",
       "type": "url",
       "dev_type": [1, 2, 3, 4],
@@ -53,7 +53,7 @@
     },
     "info": {
       "tags": ["tool", "docker"],
-      "desc": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
+      "desc": "管理容器与镜像，查看运行日志并部署 Compose 项目",
       "developer": "minas",
       "publisher": "community",
       "forceupgrade": false,

@@ -3,7 +3,7 @@
   "name": "WebDAV 文件桥",
   "version": "0.2.0-rc6",
   "category": "files",
-  "summary": "NAS HTTPS 文件共享，以及远程 WebDAV 上传、下载与定时备份",
+  "summary": "管理远程 WebDAV 连接、文件传输和定时备份",
   "upstreamSource": "plugin_market",
   "upstreamSubdir": "projects/xiaomi-webdav-plugin",
   "pluginId": 11003,

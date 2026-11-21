@@ -3,7 +3,7 @@
 本文档记录 **M5d** 阶段针对社区插件中心（`hub/web/`）、设备管家（`adapters/devicemanager/ui/`）及全部第一方管理工作台与后端服务的全端真实浏览器/WebView 渲染视觉走查、基础无障碍审计，以及面向小米 NAS（型号 `RP05`、固件 `1.0.9.464`）硬件限制的极端场景资源开销审计与加固结论。
 
 > [!NOTE]
-> **阶段状态与 PR #31 目标范围说明（2026-11-21 更新）**：PR #31（`feat/m5d-visual-a11y-perf`）已变基至 `main`（`cce0ae9`），且本 PR 目标已从“仅完成 M5d”调整为**“彻底收束 M5c 并完成 M5d”**。本报告当前对应 **M5d 第一阶段基线**（此时 7 款新第一方后端已在主干合入但暂处于 `staged`、以工作台独立预览入口配合四端 CDP 走查完成验收）；待本分支完成 7 款插件前后端 `live` 联调、[`vite.config.mts`](../vite.config.mts) 独立静态闭包构建与 `adapters/<id>/spec.json` 打包切换后，须重跑并扩展本阶段走查与回归门禁，并将本文档刷新为终态验收结论。
+> **2026-11-21 阶段状态**。以下 22 幅截图记录 M5d 第一阶段的预览工作台。PR #31 现已启用七款第一方后端和独立安装入口。最终验收还需替换临时页面，在七个 live 工作台上重跑四端走查。当前进展见[开发交接](HANDOFF.md)。
 
 ---
 
@@ -78,4 +78,4 @@ GitHub Actions 已接入 `scripts/m5d_visual_walkthrough.py --strict` 硬门禁�
 ## 4. 真实边界与后续衔接说明
 
 1. **模拟宿主与真机验收边界**：本阶段四端视觉走查基于真实 Chromium 渲染内核配合网关路径重写、宿主 `rem` 字体污染注入、Shadow DOM 挂载与移动触控 DPR 仿真完成；RP05 真机固件升级后的客户端实机渲染与长时运行表现，仍须在获得明确真机部署授权后按批次复核。
-2. **与 M5c 彻底收束合流的执行顺序（PR #31 必达范围）**：当前 7 款新第一方后端已在 `main`（`cce0ae9`）合入但暂处于 `staged` 状态；下一阶段将直接在 **PR #31** 内完成 7 款工作台（`dockerctl`、`pcbackup`、`webdav`、`qbittorrent`、`motrix`、`115sync`、`aliyundrivesync`）前端 `live` API 全链路联调、[`vite.config.mts`](../vite.config.mts) 独立静态 UI 构建、`adapters/<id>/spec.json` 自包含闭合切换（`vendorModules` / `_vendor` + `firstPartySocketBridge: true`）与目录构建/签名校验更新（严格保持插件中心与各独立工作台解耦、无跨插件选项卡），随后扩展并重跑 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py)（`--strict`）与 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py)，作为彻底收束 M5c 并完成 M5d 的终态合流门槛。
+2. **M5c 前端联调及 M5d 终态走查**。待七个独立 UI 构建产物接入已打包的后端，在真实 API 成功及失败状态上复核四端的导航、无障碍和资源门禁。
