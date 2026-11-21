@@ -14,7 +14,8 @@ function stripTrailingWhitespace(filePath: string): void {
     .readFileSync(filePath, "utf8")
     .split("\n")
     .map((line) => line.replace(/[ \t\r]+$/, ""))
-    .join("\n");
+    .join("\n")
+    .replace(/\n+$/, "\n");
   fs.writeFileSync(filePath, cleaned, "utf8");
 }
 

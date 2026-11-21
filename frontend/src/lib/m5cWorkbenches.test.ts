@@ -1483,4 +1483,3 @@ test('encodeQrMatrix produces valid square ISO-18004 matrices and rejects invali
   assert.equal(matrix[3][3], true);
   assert.equal(matrix[6][6], true);
 });
-
