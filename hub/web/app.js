@@ -210,10 +210,68 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
   root.appendChild(wrapper);
   const cleanupThemeSync = syncManagedContainerTheme(container);
 
+  const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+  const syncIframeTheme = () => {
+    try {
+      const targetDocEl = frame.contentDocument?.documentElement;
+      if (docEl && targetDocEl) {
+        const theme = docEl.getAttribute('data-theme');
+        const mode = docEl.getAttribute('data-theme-mode');
+        if (theme) {
+          targetDocEl.setAttribute('data-theme', theme);
+        } else {
+          targetDocEl.removeAttribute('data-theme');
+        }
+        if (mode) {
+          targetDocEl.setAttribute('data-theme-mode', mode);
+        } else {
+          targetDocEl.removeAttribute('data-theme-mode');
+        }
+        if (theme && frame.contentWindow && typeof frame.contentWindow.CustomEvent === 'function') {
+          frame.contentWindow.dispatchEvent(
+            new frame.contentWindow.CustomEvent('hg-theme-change', { detail: { mode: theme } }),
+          );
+        }
+      }
+    } catch {
+      // Ignore cross-origin frame access if sandbox restricts contentDocument
+    }
+  };
+
+  let iframeThemeObserver = null;
+  if (docEl && typeof MutationObserver === 'function') {
+    iframeThemeObserver = new MutationObserver(syncIframeTheme);
+    iframeThemeObserver.observe(docEl, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-theme-mode'],
+    });
+  }
+
   let stopped = false;
+  const onPluginMessage = event => {
+    if (!event || !event.data || event.data.type !== 'xiaomi-nas-return-to-market') {
+      return;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      event.origin === window.location.origin &&
+      event.source === frame.contentWindow
+    ) {
+      openPluginSeq++;
+      stop();
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('message', onPluginMessage);
+  }
+
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    iframeThemeObserver?.disconnect();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('message', onPluginMessage);
+    }
     cleanupThemeSync();
     frame.src = 'about:blank';
     root.replaceChildren();
@@ -226,13 +284,30 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
     openPluginSeq++;
     stop();
   });
-  // M5c interim standalone pages also expose a return link. Close the managed
-  // view here so following it cannot nest the market inside its own iframe.
+  // Independent M5c React HyperGlass pages embed their own topbar + return control.
+  // Hide the redundant outer bar once loaded and bridge return clicks / messages cleanly.
   frame.addEventListener('load', () => {
-    frame.contentDocument?.querySelector('[data-return-to-market]')?.addEventListener('click', event => {
-      event.preventDefault();
-      returnBtn.click();
-    });
+    syncIframeTheme();
+    try {
+      const fDoc = frame.contentDocument;
+      if (fDoc?.querySelector('meta[name="m5c-ui-engine"][content="react-hyperglass"]')) {
+        bar.hidden = true;
+        wrapper.classList.add('has-embedded-topbar');
+      }
+      fDoc?.addEventListener('click', event => {
+        const target = event?.target;
+        const returnTrigger =
+          target && typeof target.closest === 'function'
+            ? target.closest('[data-return-to-market]')
+            : null;
+        if (returnTrigger) {
+          event.preventDefault();
+          returnBtn.click();
+        }
+      });
+    } catch {
+      // Fall back to postMessage handler if contentDocument is inaccessible
+    }
   });
   return stop;
 }

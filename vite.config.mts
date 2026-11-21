@@ -69,6 +69,52 @@ export default defineConfig({
           fs.copyFileSync(hubThemeInit, dmThemeInit);
           stripTrailingWhitespace(dmThemeInit);
         }
+
+        // Build strictly independent M5c plugin static closures (1 bundle per plugin)
+        const m5cPlugins = [
+          "dockerctl",
+          "pcbackup",
+          "webdav",
+          "qbittorrent",
+          "motrix",
+          "115sync",
+          "aliyundrivesync",
+        ];
+        for (const pluginId of m5cPlugins) {
+          const uiOutDir = path.resolve(__dirname, "adapters", pluginId, "ui");
+          const assetsDir = path.join(uiOutDir, "assets");
+          fs.mkdirSync(assetsDir, { recursive: true });
+
+          const bundlePath = path.join(assetsDir, `${pluginId}.js`);
+          buildSync({
+            entryPoints: [path.resolve(__dirname, "frontend/src/entries", `${pluginId}-main.tsx`)],
+            outfile: bundlePath,
+            bundle: true,
+            format: "esm",
+            target: ["es2020"],
+            minify: true,
+            jsx: "automatic",
+            define: {
+              "process.env.NODE_ENV": '"production"',
+            },
+            loader: {
+              ".css": "empty",
+            },
+          });
+          stripTrailingWhitespace(bundlePath);
+
+          const pluginCss = path.join(uiOutDir, "styles.css");
+          if (fs.existsSync(hubCss)) {
+            fs.copyFileSync(hubCss, pluginCss);
+            stripTrailingWhitespace(pluginCss);
+          }
+
+          const pluginThemeInit = path.join(uiOutDir, "theme-init.js");
+          if (fs.existsSync(hubThemeInit)) {
+            fs.copyFileSync(hubThemeInit, pluginThemeInit);
+            stripTrailingWhitespace(pluginThemeInit);
+          }
+        }
       },
     },
   ],
