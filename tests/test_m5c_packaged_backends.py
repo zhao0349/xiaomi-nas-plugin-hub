@@ -491,8 +491,8 @@ class PackagedM5cClosuresTest(unittest.TestCase):
             valid_tok = "lan-proxy-secret-token-2026-valid-abcdef"
             srv = DockerCtlHTTPServer(
                 ("127.0.0.1", 0),
-                backend,
-                ui_dir=ROOT / "adapters" / "dockerctl" / "ui",
+                backend=backend,
+                ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui",
                 user_id="u10001",
                 trusted_proxy=True,
                 cgi_proxy_token=valid_tok,
