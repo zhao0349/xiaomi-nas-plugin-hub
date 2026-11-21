@@ -7747,7 +7747,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     parser.add_argument(
         "--ui-dir",
         type=Path,
-        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{default_ui_slug}/current/web"),
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{default_ui_slug}/current/ui"),
     )
     parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")

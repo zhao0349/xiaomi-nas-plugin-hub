@@ -6002,7 +6002,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
-            # 5. run_cloudsync_cli defaults --ui-dir to /data/plugin/115-sync/current/web and handles empty env strings
+            # 5. run_cloudsync_cli defaults --ui-dir to /data/plugin/115-sync/current/ui and handles empty env strings
             captured_ui_dirs: list[Path] = []
 
             class StopLoopServer:
@@ -6026,7 +6026,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     argv=["--dev", "--state-dir", str(root / "cli-st"), "--pool-mount", str(pool_mount)],
                 )
             self.assertEqual(rc, 0)
-            self.assertEqual(captured_ui_dirs[0].as_posix(), "/data/plugin/115-sync/current/web")
+            self.assertEqual(captured_ui_dirs[0].as_posix(), "/data/plugin/115-sync/current/ui")
 
     def test_part_writer_oss_xml_escaping_provider_ints_and_qr_meta_cap(self) -> None:
         import os

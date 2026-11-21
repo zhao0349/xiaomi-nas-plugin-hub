@@ -2169,7 +2169,7 @@ def run_webdav_cli(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ui-dir",
         type=Path,
-        default=Path(os.environ.get("STATIC_DIR", "").strip() or "/data/plugin/webdav/current/web"),
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or "/data/plugin/webdav/current/ui"),
     )
     parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
