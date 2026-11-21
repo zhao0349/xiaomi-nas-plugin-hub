@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 
 export type ThemeMode = 'auto' | 'light' | 'dark';
@@ -99,8 +99,10 @@ export const ThemeProvider: React.FC<{
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(resolveSystemTheme);
 
   const resolvedTheme: ResolvedTheme = mode === 'auto' ? systemTheme : mode;
+  const lastSelfSyncedRef = useRef<{ mode: ThemeMode; resolved: ResolvedTheme } | null>(null);
 
   useEffect(() => {
+    lastSelfSyncedRef.current = { mode, resolved: resolvedTheme };
     syncDomTheme(mode, resolvedTheme, themeTarget);
     if (themeTarget !== undefined && themeTarget !== null) {
       const targetEl = resolveThemeTargetElement(themeTarget);
@@ -161,16 +163,29 @@ export const ThemeProvider: React.FC<{
     const root = document.documentElement;
     const observer = new MutationObserver(() => {
       const attrTheme = root.getAttribute('data-theme');
+      const attrMode = root.getAttribute('data-theme-mode');
+      const lastSelf = lastSelfSyncedRef.current;
+      if (lastSelf && attrTheme === lastSelf.resolved && attrMode === lastSelf.mode) {
+        return;
+      }
+      if (attrMode === 'auto' && attrTheme === resolveSystemTheme()) {
+        if (mode !== 'auto') {
+          setModeState('auto');
+        }
+        return;
+      }
       if (
         (attrTheme === 'light' || attrTheme === 'dark') &&
         attrTheme !== resolvedTheme
       ) {
         setModeState(attrTheme);
+      } else if (isThemeMode(attrMode) && attrMode !== mode) {
+        setModeState(attrMode);
       }
     });
-    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-theme-mode'] });
     return () => observer.disconnect();
-  }, [resolvedTheme, themeTarget]);
+  }, [mode, resolvedTheme, themeTarget]);
 
   const setMode = (next: ThemeMode) => {
     setModeState(next);
@@ -180,6 +195,7 @@ export const ThemeProvider: React.FC<{
       // Ignore storage quota errors
     }
     const nextResolved = next === 'auto' ? resolveSystemTheme() : next;
+    lastSelfSyncedRef.current = { mode: next, resolved: nextResolved };
     syncDomTheme(next, nextResolved, themeTarget);
     if (
       typeof window !== 'undefined' &&
