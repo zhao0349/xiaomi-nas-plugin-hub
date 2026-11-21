@@ -630,6 +630,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
         self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
         self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
         self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
+        self.assertIn("proxy_set_header Host $http_host;", nginx_conf)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
