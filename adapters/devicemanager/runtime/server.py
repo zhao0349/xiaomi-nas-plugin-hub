@@ -2140,7 +2140,11 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
     def _current_channel(self) -> str:
         if getattr(self.dm_server, "dev", False):
             return "dev"
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") and self._has_valid_cgi_proxy_token():
+        if (
+            self.headers.get("X-Xiaomi-Authenticated-User") is not None
+            and self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
+            and self._has_valid_cgi_proxy_token()
+        ):
             return "lan_panel"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
@@ -2172,7 +2176,10 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return False
         if not self.dm_server.proxy_token:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(self.dm_server.proxy_token).encode("utf-8"),
@@ -2184,11 +2191,13 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         expected = self.dm_server.cgi_proxy_token or self.dm_server.proxy_token
         if not expected:
             return False
-        native = self.headers.get("X-Xiaomi-Proxy-Token")
-        lan = self.headers.get("X-Xiaomi-LAN-Proxy-Token")
-        if native is not None and lan is not None:
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        lan_vals = self._header_values("X-Xiaomi-LAN-Proxy-Token")
+        if len(native_vals) > 1 or len(lan_vals) > 1:
             return False
-        provided = (native or lan or "").strip()
+        if native_vals and lan_vals:
+            return False
+        provided = ((native_vals[0] if native_vals else "") or (lan_vals[0] if lan_vals else "")).strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),
@@ -2199,6 +2208,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
             return self._has_valid_cgi_proxy_token()
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
         if self.dm_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
@@ -2276,6 +2287,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
         if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
             return False
         return self._has_valid_mtls_headers()
@@ -2285,7 +2298,10 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return True
         if self.dm_server.dev:
             return False
-        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_proxy_hdr = (
+            self.headers.get("X-Xiaomi-Proxy-Token") is not None
+            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
+        )
         has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
         has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
         has_mtls_hdrs = self._has_mtls_attempt_headers()

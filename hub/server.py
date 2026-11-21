@@ -391,7 +391,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return False
         if not self.hub_server.proxy_token:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(self.hub_server.proxy_token).encode("utf-8"),
@@ -403,7 +406,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         expected = self.hub_server.cgi_proxy_token or self.hub_server.proxy_token
         if not expected:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),
@@ -411,6 +419,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _is_trusted_proxy(self) -> bool:
         if not self.hub_server.trusted_proxy:
+            return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
             return False
         if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
             return self._has_valid_cgi_proxy_token()
@@ -511,6 +521,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
         if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
             return False
         return self._has_valid_mtls_headers()
@@ -520,7 +532,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         if self.hub_server.dev:
             return False
-        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_proxy_hdr = (
+            self.headers.get("X-Xiaomi-Proxy-Token") is not None
+            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
+        )
         has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
         has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
         has_mtls_hdrs = self._has_mtls_attempt_headers()

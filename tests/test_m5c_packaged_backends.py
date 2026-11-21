@@ -458,3 +458,91 @@ class PackagedM5cClosuresTest(unittest.TestCase):
                     srv.server_close()  # type: ignore[attr-defined]
                 for th in threads:
                     th.join(timeout=5)
+
+
+    def test_spoofed_or_duplicate_lan_proxy_token_headers_are_rejected(self) -> None:
+        from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+
+        def raw_request(port: int, path: str, header_lines: list[tuple[str, str]]) -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("GET", path)
+                for k, v in header_lines:
+                    conn.putheader(k, v)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory(prefix="lan-proxy-hdr-test-") as td:
+            tmp = Path(td)
+            pool = tmp / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            backend = DockerCtlBackend(
+                state_dir=tmp / "state",
+                compose_dir=tmp / "compose",
+                pool_mount=pool,
+                owner_id="u10001",
+                cmd_runner=lambda argv, timeout=5.0: (0, "", ""),
+                require_pool_ready=False,
+            )
+            valid_tok = "lan-proxy-secret-token-2026-valid-abcdef"
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend,
+                ui_dir=ROOT / "adapters" / "dockerctl" / "ui",
+                user_id="u10001",
+                trusted_proxy=True,
+                cgi_proxy_token=valid_tok,
+                dev=False,
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                port = srv.server_address[1]
+                base = "/plugin/u10001/dockerctl/index.html"
+                self.assertEqual(
+                    raw_request(port, base, [("X-Xiaomi-LAN-Proxy-Token", valid_tok)]),
+                    403,
+                )
+                self.assertEqual(
+                    raw_request(
+                        port,
+                        base,
+                        [
+                            ("X-Xiaomi-LAN-Proxy-Token", valid_tok),
+                            ("X-Xiaomi-Client-Verify", "SUCCESS"),
+                            ("X-Xiaomi-Client-DN", "CN=u10001"),
+                        ],
+                    ),
+                    403,
+                )
+                self.assertEqual(
+                    raw_request(
+                        port,
+                        base,
+                        [
+                            ("X-Xiaomi-Authenticated-User", "u10001"),
+                            ("X-Xiaomi-LAN-Proxy-Token", valid_tok),
+                            ("X-Xiaomi-LAN-Proxy-Token", "evil-duplicate-token"),
+                        ],
+                    ),
+                    403,
+                )
+                self.assertEqual(
+                    raw_request(
+                        port,
+                        base,
+                        [
+                            ("X-Xiaomi-Authenticated-User", "u10001"),
+                            ("X-Xiaomi-LAN-Proxy-Token", valid_tok),
+                        ],
+                    ),
+                    200,
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
