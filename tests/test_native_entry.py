@@ -2158,5 +2158,100 @@ class NativeEntryTest(unittest.TestCase):
             self.assertFalse(res_fail['ok'])
             self.assertEqual(res_fail['failed'][0]['stateFile'], 'xiaomi-plugin-hub.service')
 
+    def test_step5b_cron_boot_restore_lifecycle_and_opt_in_nat_replay(self) -> None:
+        import os
+        import stat
+        from hub.installer import HubInstaller
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / 'catalog'
+            catalog.mkdir()
+            (catalog / 'catalog.json').write_text('{}', encoding='utf-8')
+            other_cron = root / 'etc/cron.d/firmware-other'
+            other_cron.parent.mkdir(parents=True, exist_ok=True)
+            other_cron.write_bytes(b'@reboot root /bin/true\n')
+
+            install('u10001', root, catalog)
+            cron_file = root / 'etc/cron.d/xiaomi-plugin-hub-restore'
+            boot_sh = root / 'data/plugin/plugin-hub/boot-restore.sh'
+            self.assertTrue(cron_file.is_file())
+            self.assertTrue(boot_sh.is_file())
+            self.assertNotIn('.', cron_file.name)
+            self.assertNotIn(b'\r\n', cron_file.read_bytes())
+            self.assertNotIn(b'\r\n', boot_sh.read_bytes())
+            self.assertIn('@reboot root /data/plugin/plugin-hub/boot-restore.sh', cron_file.read_text(encoding='utf-8'))
+            self.assertIn('systemctl', boot_sh.read_text(encoding='utf-8'))
+            self.assertIn('logger -t xiaomi-plugin-hub-restore', boot_sh.read_text(encoding='utf-8'))
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(os.lstat(cron_file).st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(os.lstat(boot_sh).st_mode), 0o755)
+
+            inst = HubInstaller(
+                catalog_dir=catalog,
+                public_key=catalog / 'repository-public.pem',
+                user_id='u10001',
+                root=root,
+                execute_system=True,
+            )
+
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertFalse(any('/usr/sbin/iptables' in c[0] for c in cmds))
+
+            nat_state = root / 'data/plugin/xiaomi-docker-bridge-nat.json'
+            nat_state.parent.mkdir(parents=True, exist_ok=True)
+            nat_state.write_text(json.dumps({'enabled': False, 'docker0Cidr': '172.17.0.0/16'}), encoding='utf-8')
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertFalse(any('/usr/sbin/iptables' in c[0] for c in cmds))
+
+            nat_state.write_text(json.dumps({'enabled': True, 'docker0Cidr': '172.17.0.0/16'}), encoding='utf-8')
+            def _nat_miss_then_add(cmd, **_kw):
+                if cmd[:4] == ['/usr/sbin/iptables', '-t', 'nat', '-C']:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='No chain/target/match')
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            with patch('hub.installer.subprocess.run', side_effect=_nat_miss_then_add) as mock_run:
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertIn(
+                ['/usr/sbin/iptables', '-t', 'nat', '-C', 'POSTROUTING', '-s', '172.17.0.0/16', '!', '-o', 'docker0', '-j', 'MASQUERADE'],
+                cmds,
+            )
+            self.assertIn(
+                ['/usr/sbin/iptables', '-t', 'nat', '-A', 'POSTROUTING', '-s', '172.17.0.0/16', '!', '-o', 'docker0', '-j', 'MASQUERADE'],
+                cmds,
+            )
+            self.assertFalse(any('FORWARD' in ' '.join(c) for c in cmds))
+
+            nat_state.write_text(json.dumps({'enabled': True, 'docker0Cidr': '8.8.8.0/24'}), encoding='utf-8')
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertFalse(any('/usr/sbin/iptables' in c[0] for c in cmds))
+
+            nat_state.write_text(json.dumps({'enabled': True, 'docker0Cidr': '172.17.0.0/16'}), encoding='utf-8')
+            def _nat_fail(cmd, **_kw):
+                if cmd[0] == '/usr/sbin/iptables':
+                    return SimpleNamespace(returncode=1, stdout='', stderr='module missing')
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            with patch('hub.installer.subprocess.run', side_effect=_nat_fail):
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+
+            withdraw(root)
+            self.assertFalse(cron_file.exists())
+            self.assertFalse(boot_sh.exists())
+            self.assertTrue(other_cron.is_file())
+
 if __name__ == '__main__':
     unittest.main()

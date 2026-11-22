@@ -771,21 +771,23 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     service = (SOURCE / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
     service = service.replace('__NAS_USER_ID__', user_id).replace(
         '--socket-group www-data', '--socket-group www-data --native-access-file /data/plugin/plugin-hub/native-access.json')
+    from .installer import _atomic_write_file_bytes
+
     restore_service = (SOURCE / 'adapters/hub-restore/xiaomi-plugin-hub-restore.service').read_text(
         encoding='utf-8'
     ).replace('__NAS_USER_ID__', user_id)
-    for path, text in (
-        ('/etc/systemd/system/xiaomi-plugin-hub.service', service),
-        ('/etc/systemd/system/xiaomi-plugin-hub-restore.service', restore_service),
-        ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx),
+    boot_cron = (SOURCE / 'adapters/hub-restore/xiaomi-plugin-hub-restore.cron').read_text(encoding='utf-8')
+    boot_script = (SOURCE / 'adapters/hub-restore/boot-restore.sh').read_text(encoding='utf-8')
+    for path, text, mode in (
+        ('/etc/systemd/system/xiaomi-plugin-hub.service', service, 0o644),
+        ('/etc/systemd/system/xiaomi-plugin-hub-restore.service', restore_service, 0o644),
+        ('/etc/cron.d/xiaomi-plugin-hub-restore', boot_cron, 0o644),
+        ('/data/plugin/plugin-hub/boot-restore.sh', boot_script, 0o755),
+        ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx, 0o644),
     ):
         p = target(path)
         _mkdir_traversable(p.parent, 0o755)
-        p.write_text(text, encoding='utf-8', newline='\n')
-        try:
-            os.chmod(p, 0o644)
-        except OSError:
-            pass
+        _atomic_write_file_bytes(p, text.replace('\r\n', '\n').encode('utf-8'), mode=mode)
     icon = target('/data/plugin/www/icon/pluginhub.icon')
     _mkdir_traversable(icon.parent, 0o755)
     shutil.copyfile(SOURCE / 'hub/web/icon.png', icon)
@@ -824,6 +826,8 @@ def withdraw(root: Path) -> None:
     # Stop/disable the service before this step, then reload systemd and Nginx.
     for name in (
         '/etc/systemd/system/xiaomi-plugin-hub.service',
+        '/etc/cron.d/xiaomi-plugin-hub-restore',
+        '/data/plugin/plugin-hub/boot-restore.sh',
         '/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf',
         '/data/plugin/www/icon/pluginhub.svg',
         '/data/plugin/www/icon/pluginhub.icon',
