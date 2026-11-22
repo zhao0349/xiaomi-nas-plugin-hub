@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-22。PR #31 已完成 M5c 彻底收束与 M5d 离线终态验收；基于 PR #31 叠加的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成首轮 RP05（固件 `1.0.9.464`）实机检查记录，并已推送步骤 1（`app_proxy` 应用宿主来源分流 + 403 脱敏日志）修复、桌面端约束核查与按入口 `switch` 分流修复方案，以及 RP05 实机能力边界查证手册（`U1-U8`），待审阅方案与完成前置能力查证后推进步骤 2–7 实现。
+**更新日期**：2026-11-22。PR #31 已完成 M5c 彻底收束与 M5d 离线终态验收；基于 PR #31 叠加的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成首轮 RP05（固件 `1.0.9.464`）实机检查记录，并已推送步骤 1（`app_proxy` 应用宿主来源分流 + 403 脱敏日志）修复、桌面端约束核查与按入口 `switch` 分流修复方案，以及 RP05 实机能力边界查证手册（`U1-U8`），已回填六项只读采证及四项受控检测。步骤 2、3 已有代码，实机覆盖与剩余条件见结果表。
 
 ---
 
@@ -60,10 +60,9 @@
 
 PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建档、步骤 1（`app_proxy` 来源 `switch` 放行与脱敏日志）、桌面端约束与分阶段修复方案文档，以及 RP05 实机能力边界查证手册（`U1-U8`）；待审阅确认后按序推进：
 
-1. **获授权后优先执行 RP05 实机能力边界查证（`U1-U8`）**：
-   - 依据 [RP05 实机能力边界查证手册（U1-U8）](RP05_M5_HARDWARE_ACCEPTANCE.md#3-rp05-实机能力边界查证手册u1-u8授权后执行)，获只读 SSH 授权后先一次性批量执行 A 组零副作用只读采证（`U1`、`U2`、`U3a`、`U4a`、`U5`、`U7`），再按项取得机主明确授权执行 B 组最小受控验证（`U3b`、`U4b`、`U6`、`U8`），并将脱敏观测结论回填至该手册末尾结果表，用以锁定步骤 2–7 实施分支决策。
+1. **按实测边界安排复验**。见 [U1–U8 脱敏结果表](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表)。Windows 与安卓 Wi-Fi 写入和独立 HTTPS 监听已实测。P2P、蜂窝、SMB 点目录可见性及部分移动交互仍待验证。
 2. **按方案推进 PR #32 步骤 2–7 实现**：
-   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的按入口 `switch` 分流原则及 `U1-U8` 回填结论，依次交付：桌面端 M5c Shadow DOM 内联挂载（不降级 LAN 浏览器与手机端）、默认 HTTPS `:18443` LAN 入口、PC 备份 `<target>/.xiaomi-pcbackup-staging/` 消除 `EXDEV`、已确认 systemd 恢复 unit 缺口补齐，以及仓库零捆绑的 Compose / qBittorrent / Motrix 在线按需拉取部署与受管卸载。
+   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的按入口 `switch` 分流原则及 `U1-U8` 回填结论，复验已提交的桌面端 M5c Shadow DOM 内联挂载（不降级 LAN 浏览器与手机端）及默认 HTTPS `:18443` LAN 入口，核实首次登录的 TOTP 要求。后续推进 PC 备份 `<target>/.xiaomi-pcbackup-staging/` 消除 `EXDEV`、overlay 就绪后的持久化恢复入口验证，以及仓库零捆绑的 Compose / qBittorrent / Motrix 在线按需拉取部署与受管卸载。
 3. **PR #31 / PR #32 验证与获授权实机复验**：
    - 完成全部代码修改与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 执行 `HW-01` ~ `HW-09` 全项实机复验并刷新验收记录。
 4. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。

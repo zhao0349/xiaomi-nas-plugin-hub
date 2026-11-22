@@ -27,7 +27,7 @@
 | 资源 | 内核可见内存约 `3.73 GiB`，当前无 swap | NAS 不承担前端构建工具链；后端采样、任务并发与缓存按实际工作量安排，不把用户数据盘容量当作系统内存或 `/data` 可用空间。 |
 | 文件系统 | `/` 是只读 EROFS；`/etc`、`/home` 是可写 overlay（上游记录 `/etc` overlay upper 位于 `/data/etc/upper`）；`/data` 为可写 ext4 | 可写 overlay 不等于任意系统改动能跨固件升级保留，且 `/etc` overlay 挂载与 systemd 初始扫描的先后关系直接影响开机恢复；程序、状态与恢复资源须持久化在项目自有 `/data/plugin/` 目录，并在冷启动只读核查 `/etc` overlay 挂载时序。 |
 | 存储配额与跨目录重命名 | 2026-11-21 RP05 实测：外挂池 `/nas/pool0/.xiaomi-plugin-hub-staging/` 与 `/nas/pool0/<owner>/data/` 虽具有相同 `st_dev`，`os.replace` 仍返回 `EXDEV` | Linux 下不同 ext4 Project Quota ID 或独立子卷/挂载点跨目录 `rename(2)` 会触发 `EXDEV`。需要 O(1) 原子晋升的业务暂存区（如 `pcbackup`）须放在目标目录内的隐藏点目录中（按需创建、用完清理且从目录列表过滤），同时保留流式原子复制兜底。 |
-| Docker | 客户端在 `/data/docker/docker`（默认 PATH 未配置 `docker`），**固件未内置 `docker compose` v2 插件**；上游交叉印证固件 `dockerd` 以 `"iptables": false` 运行 | 通过项目可探测或在线按需拉取部署自管 `/data/plugin/dockerctl/bin/docker-compose`（不改动 `/data/docker`）；bridge 容器入站端口转发正常，但出网访问依赖宿主机 `net.ipv4.ip_forward=1` 与 `POSTROUTING MASQUERADE` 规则，托管部署容器时须做预检并给出明确提示。 |
+| Docker | 客户端在 `/data/docker/docker`（默认 PATH 未配置 `docker`），**固件未内置 `docker compose` v2 插件**；实机配置确认固件 `dockerd` 以 `"iptables": false` 运行 | 通过项目可探测或在线按需拉取部署自管 `/data/plugin/dockerctl/bin/docker-compose`（不改动 `/data/docker`）；实机已开启 IPv4 转发，未见出站 NAT 规则，bridge 容器的实际联网能力待验，托管部署容器时须做预检并给出明确提示。 |
 | Python | `3.12.4`；可找到 `ssl`、`sqlite3`、`venv`、`ensurepip` 模块 | 模块存在不代表安装依赖、TLS 访问或所有子功能已经验证；按实际使用验证，不假定开发机环境可直接复用。 |
 | 工具与安装 | 当前 PATH 有 `bash`、`sh`、`find`、`apt`、`apt-get`、OpenSSL、Nginx、systemd、smartctl；未找到 `pip/pip3`、Node/npm、gcc/make、dnf/opkg | 不能写成“系统没有任何包管理器”；同样不能仅凭 apt 存在就假定源、软件包与系统升级可用。依赖在构建环境准备，不把现场联网安装当作默认部署流程。 |
 | 命令差异 | 已记录 BusyBox `find` 不支持 `-delete`，本轮帮助输出也未列出该选项 | 脚本按设备实际命令选项编写；不要默认 GNU 全套工具、常见 shell 扩展或工具路径。 |
@@ -43,7 +43,7 @@
 | 外挂存储池目录结构 | 机主存储池根目录为 `/nas/pool0/<owner>`，常规用户文件与自建目录位于 `/nas/pool0/<owner>/data`（子文件夹由用户自由增删改名，不存在官方硬编码的 `MiShare` 系统目录，只读状态/列目录严禁自动创建预设目录）；开启动态备份后的双盘 RAID1 副本位于 `/nas/pool0/<owner>/bak`，由小米 NAS 固件自行维护，本项目插件不得枚举、写入或干预 `bak` 目录。 |
 | 固件生成的目录 | `/home/<user>/plugin/...`、原生列表和 UI 软链有固件生命周期，不能当作唯一持久来源。已有恢复代码不等于本项目已完成真实重启/OTA 验收；数据池挂载和网络就绪也需与启动流程协调。 |
 | 官方目录对账 | 实机官方刷新曾把额外原生条目判为下架并卸载。本项目现用认证读取扩展组合唯一 `pluginhub` 入口，子插件按项目托管状态管理。不能恢复为逐插件写入官方列表，也不修改共享 `server.list`、签名公钥或官方更新渠道来保活。 |
-| systemd 能力 | 有 systemd 不代表编译了通用发行版的全部能力（既有记录 `systemd-creds` 不可用）；**上游交叉印证 RP05 无独立 `data.mount` 单元**（写 `After=data.mount` 会因未知依赖失败），且 2026-11-21 实机整机重启后恢复与市场服务均未自动拉起并无恢复单元日志 | 单元依赖必须使用 `RequiresMountsFor=/data` 与 `After=local-fs.target network-online.target`（禁止写 `After=data.mount`），常驻服务建议采用 `Restart=always` 避免启动窗口端口竞态退出；下轮实机须执行冷启动只读诊断命令核清 `/etc` overlay 挂载时机后再定最终触发方案。 |
+| systemd 能力 | 本机首次 unit 加载完成于 2.57 s，固件预初始化随后挂载 `/etc` overlay，约 6.87 s 登记 active。`data.mount` 为动态挂载记录，无静态 unit 文件。默认 graphical.target 依赖 multi-user.target。 | 优先验证 overlay 就绪后的持久化触发入口，再使用挂载依赖排列启动顺序。观测与限制见 [U1](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表)。 |
 | 代理与 Unix socket | 市场和设备管家目前通过独立 Unix socket 接入现有 Nginx。root 服务、`www-data` 代理、父目录与 socket 权限要配套；服务 active、root 能访问 socket，均不能代替经真实代理访问成功。见 [服务模板](../adapters/hub-store/xiaomi-plugin-hub.service)。 |
 | 认证与写操作 | 固件先认证账号，项目桥接再查白名单；入口不可见不等于禁止访问。每个业务服务继续验证自己的会话与 CSRF，不能以 UI 隐藏、客户端账号头或跨插件共用令牌代替。见 [认证桥接](../hub/native_entry.py)。 |
 | 安装与扩展 | 社区目录和包继续验签；本项目签名不等于固件原生 MPK 信任。保留声明式安装与单一生命周期管理者，不为了适配任意插件开放任意安装 shell。 |
