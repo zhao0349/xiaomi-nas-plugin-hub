@@ -86,15 +86,117 @@
 | **步骤 7** | `HW-06`（下载引擎） | 仓库不打包镜像。[下载服务](../hub/services/download_service.py) 与 [下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增受管引擎控制器，内置推荐官方源（qBittorrent `lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474` / `latest`、Motrix `ghcr.io/agalwood/motrix-server:2.0.0-beta.40`）并支持自定义镜像/加速源；异步 `docker pull` + 非特权回环容器运行（仅挂载 `data_root` + 独立配置目录，禁止碰 `bak/`），附带 `dockerd` 出网 NAT 预检与提示；仅对带本项目所有权标签与元数据的容器开放卸载，保留所有已下载文件与配置。 | **方案待实施** |
 | **步骤 8** | 离线与复验收口 | 完成上述开发与全量离线门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`），更新实机验收清单并待明确授权后开展下轮 RP05 复验。 | **待步骤 2–7 完成后执行** |
 
-### 3. 下轮 RP05 实机复验前置只读采证清单（授权后执行）
+### 3. RP05 实机能力边界查证手册（U1-U8，授权后执行）
 
-1. **冷启动 `/etc` overlay 与自启时序核查（对应 `HW-09`）**：
-   ```sh
-   findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS / /etc /data
-   systemctl get-default && systemctl list-units --type=mount --all
-   journalctl -b --no-pager -u '*overlay*' -u '*etc*' -u '*data*' -u 'xiaomi-*'
-   ```
-2. **三端实际请求头对照核实（对应 `HW-01` / `HW-02`）**：
-   - 在 Windows 桌面客户端、手机 App、HTTPS LAN 浏览器三端分别触发一次正常与跨源请求，对照网关脱敏诊断日志 `[native_entry] CROSS_ORIGIN_DENIED channel=... origin_state=... origin_host_match=... sec_fetch_site=...`（严禁导出真实令牌、IP 或账号），核实 PC 端除 `file://`/`null` 外是否还会通过 P2P/云端中继带出异常 `http(s)://` 源头。
-3. **Docker bridge 容器出网 NAT 规则核查（对应 `HW-06`）**：
-   - 若固件 `dockerd` 关闭了 `iptables`，核查本机是否已启用 `net.ipv4.ip_forward=1` 与 `POSTROUTING MASQUERADE`，确保托管拉起或外部下载引擎容器能正常联网解析 BT/Tracker。
+> [!IMPORTANT]
+> **采证授权边界与脱敏红线**
+> - 本文档仅作为实机能力边界查证清单，**不构成**连接 NAS、重启、修改配置或拉取镜像的授权。执行智能体须严格按机主当次明确授权，区分 **A 组（纯只读 SSH）** 与 **B 组（按项授权最小受控验证）**。
+> - **存储与系统红线**：严禁枚举、挂载、写入或干预 `/nas/pool0/<owner>/bak`；严禁修改 `/data/docker` 固件自带二进制、只读系统分区或官方注册表条目；禁止在无业务写入需求时于数据池创建任何目录。
+> - **零敏感脱敏要求**：回填结果与日志严禁包含真实账号 ID（统一脱敏为 `<owner>`）、设备 IP、主机名、令牌、Cookie、证书私钥或机主私人目录/文件名。
+> - **决策闭环原则**：采证结束后必须将脱敏结论写入本节末尾「标准化脱敏回填结果表」，并严格依据各条「对后续步骤的分支决策」修正步骤 2–7 方案，严禁脱离实测证据假设宿主机行为。
+
+#### A 组：零副作用纯只读 SSH 采证（获只读 SSH 授权后可一次性批量执行）
+
+1. **`U1` · 冷启动 `/etc` Overlay 挂载时序、`systemd` 默认目标与固件清理机制**（对应**步骤 5 / `HW-09`**）
+   - **核心未知**：确认 `/etc` overlay 是在 PID 1 `systemd` 读取 `/etc/systemd/system` 之前还是之后挂载、默认 target 是否为 `multi-user.target`、官方 `nginx`/`docker` 的挂载与启动依赖写法，以及是否存在固件定时任务或守护脚本清理第三方 unit 或 `/etc/nginx/conf.d/luci/`。
+   - **只读命令**：
+     ```sh
+     findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS / /etc /data /nas/pool0
+     systemctl get-default
+     systemctl list-units --type=mount --all --no-pager
+     systemctl cat nginx docker 2>/dev/null | grep -E '^(#|\[|After=|Requires|Wants=|WantedBy=|RequiresMountsFor=)'
+     journalctl -b --no-pager -u '*overlay*' -u '*etc*' -u '*data*' -u 'xiaomi-*' | head -n 120
+     ls -la /etc/systemd/system/multi-user.target.wants/ /data/etc/upper/etc/systemd/system/ 2>/dev/null
+     systemctl list-timers --all --no-pager
+     ```
+   - **对后续步骤的分支决策**：若 `/etc` overlay 晚于 PID 1 扫描挂载或默认 target 非 `multi-user.target`，需基于固件实际持久化拉起机制设计恢复接入（不改写只读系统分区）；若早于扫描且目标一致，则聚焦 unit 依赖排序与故障日志定位。
+
+2. **`U2` · 防火墙入站策略、端口占用与 OpenSSL 版本**（对应**步骤 3 / `HW-01`**）
+   - **核心未知**：确认固件防火墙是否放行局域网入站 `:18443`、相关端口（`80/443/5006/8080/18088/18119/1812x/18443`）当前监听占用情况，以及 `openssl` 版本是否 >= `1.1.1`（是否原生支持 `-addext subjectAltName=...`）。
+   - **只读命令**：
+     ```sh
+     openssl version
+     (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep -E ':(80|443|5006|8080|18088|18119|1812[0-9]|18443)\b'
+     iptables -S INPUT 2>/dev/null || true
+     nft list ruleset 2>/dev/null | head -n 80 || true
+     ```
+   - **对后续步骤的分支决策**：若 `INPUT` 链默认拦截 `18443`，需评估仅放行私有局域网段访问 `18443` 或复用固件 Nginx 端口并提请机主决策；若 `openssl < 1.1.1`，ECDSA P-256 证书生成改为通过临时 OpenSSL config 文件写入 SAN。
+
+3. **`U3a` · `/nas/pool0` 文件系统、Project Quota 与 Btrfs 子卷边界（只读探查）**（对应**步骤 4 / `HW-04`**）
+   - **核心未知**：确认同设备号跨目录 `rename` 返回 `EXDEV` 的真实根因（ext4 Project Quota ID 隔离或 Btrfs subvolume 边界），以及 `<owner>/data` 与其下业务目录是否共享同一 Project ID 或子卷。
+   - **只读命令**（执行时将 `<owner>` 替换为实际单一机主目录，回填结果必须脱敏为 `<owner>`；**绝不**查询 `/nas/pool0/<owner>/bak`）：
+     ```sh
+     findmnt -T /nas/pool0 -o TARGET,SOURCE,FSTYPE,OPTIONS
+     stat -c '%d %i %F' /nas/pool0 /nas/pool0/<owner> /nas/pool0/<owner>/data
+     lsattr -pd /nas/pool0 /nas/pool0/<owner> /nas/pool0/<owner>/data 2>/dev/null || true
+     btrfs subvolume list /nas/pool0 2>/dev/null | head -n 30 || true
+     ```
+   - **对后续步骤的分支决策**：若每个业务目录或用户根拥有独立 Project ID 或子卷，则必须将活跃分片暂存置于 `<host_target_root>/.xiaomi-pcbackup-staging/<session_id>/`（备份目标根目录内部），才能稳定恢复 O(1) `os.replace`。
+
+4. **`U4a` · `dockerd` 启动参数、bridge NAT 出网、磁盘富余与 Python CA 信任库**（对应**步骤 6 & 7 / `HW-03` & `HW-06`**）
+   - **核心未知**：确认固件 `dockerd` 实际参数（是否配置 `"iptables": false`）、`net.ipv4.ip_forward` 与 `POSTROUTING MASQUERADE` 现状、`Docker Root Dir` 位置及可用空间，以及 NAS 内置 Python 3 是否具备完整 CA 信任包。
+   - **只读命令**：
+     ```sh
+     cat /etc/docker/daemon.json 2>/dev/null || true
+     ps -ef | grep -E '[d]ockerd'
+     docker info --format 'Server={{.ServerVersion}} Arch={{.Architecture}} RootDir={{.DockerRootDir}} Cgroup={{.CgroupDriver}}/{{.CgroupVersion}} Storage={{.Driver}}'
+     sysctl net.ipv4.ip_forward 2>/dev/null || cat /proc/sys/net/ipv4/ip_forward
+     iptables -t nat -S POSTROUTING 2>/dev/null || true
+     df -hT / /data /nas/pool0
+     python3 -c "import ssl, os; p=ssl.get_default_verify_paths(); print({k: (getattr(p,k), os.path.exists(getattr(p,k)) if getattr(p,k) else False) for k in ('cafile','capath','openssl_cafile','openssl_capath')})"
+     ```
+   - **对后续步骤的分支决策**：若 `Docker Root Dir` 位于 `/data` 且剩余容量偏紧（如 `< 1.5 GiB`），拉取镜像前须增加显式容量门槛与前端拦截提示；若 bridge 容器无 NAT 出网，步骤 7 须在拉起下载引擎前给出预检提示与受控指引；若 Python 默认 CA 路径缺失，步骤 6 须显式指定固件实际存在的 CA bundle（严禁关闭 TLS 校验）。
+
+5. **`U5` · 固件 Nginx / `fcgi-cgi` 上传与超时上限及 `tmpfs` 容量**（对应**步骤 4 / 6 / 7**）
+   - **核心未知**：确认固件 Nginx 的 `client_max_body_size`、`proxy_read_timeout` / `fastcgi_read_timeout` 上限，以及 `/tmp`、`/var`、`/run` 是否为小容量 `tmpfs`。
+   - **只读命令**：
+     ```sh
+     grep -rnE 'client_max_body_size|proxy_read_timeout|fastcgi_read_timeout|keepalive_timeout' /etc/nginx/ 2>/dev/null
+     df -hT /tmp /var /run /var/log 2>/dev/null
+     ```
+   - **对后续步骤的分支决策**：若 Nginx 上限低于当前分片大小或同步调用超时预期，须相应下调前端分片上限或坚持全异步轮询；同时实锤任何解压、镜像与下载暂存均严禁落入 `/tmp`。
+
+6. **`U7` · `systemd` 非交互式 `PATH` 与 MAC（AppArmor / SELinux）约束**（对应**步骤 3 / 5 / 6 / 7**）
+   - **核心未知**：确认 `openssl`、`ip`、`iptables`、`nft`、`ss`、`smartctl`、`docker`、`rclone`、`systemctl` 绝对路径及内核 LSM（AppArmor/SELinux）状态，防止 systemd 默认非交互式 `PATH` 缺少 `/usr/sbin:/sbin` 导致运行期找不到命令。
+   - **只读命令**：
+     ```sh
+     for cmd in openssl ip iptables nft ss smartctl docker rclone systemctl; do printf '%-10s -> %s\n' "$cmd" "$(command -v "$cmd" 2>/dev/null || echo MISSING)"; done
+     cat /sys/kernel/security/lsm 2>/dev/null || true
+     systemd-analyze --version 2>/dev/null | head -n 2 || true
+     ```
+   - **对后续步骤的分支决策**：若关键工具位于 `/usr/sbin`、`/sbin` 或固件专用目录，后端代码与 systemd unit `Environment="PATH=..."` 须使用显式可信路径查找，不依赖交互式 shell `PATH`。
+
+#### B 组：最小受控验证（须按项取得机主明确授权，验证后零残留）
+
+1. **`U3b` · `<owner>/data/<temp_probe_dir>/` 同目标目录 `os.replace` 与点目录可见性验证**（对应**步骤 4 / `HW-04`**）
+   - **验证内容**：在机主指定的单一测试目录内，以 0 字节临时文件实测同目录内 `.xiaomi-pcbackup-staging-probe` 到目标路径的 `os.replace`（确认不触发 `EXDEV` 且目标 `inode` 保持不变），并核查小米文件管理 / SMB 客户端是否隐藏点前缀临时目录。
+   - **清理与红线**：验证完成后立即删除测试产生的临时文件与探针目录，保持零残留；不得在机主真实业务目录残留任何测试文件。
+2. **`U4b` · 外网下载源 HTTPS `HEAD` 连通性与只读容器安全参数干跑**（对应**步骤 6 & 7 / `HW-03` & `HW-06`**）
+   - **验证内容**：
+     - ① 仅对 `https://github.com`、`https://ghcr.io`、`https://lscr.io` 发起轻量 `HEAD`（`--max-time 10`）探活，确认 NAS 宿主网络出口连通性与默认 CA 校验是否通过。
+     - ② 在获授权且本机已有可用轻量镜像时，以 `docker run --rm` 干跑验证 RP05 内核与 cgroup 对 `--read-only`、`--tmpfs`、`--security-opt no-new-privileges:true`、`--memory`、`--pids-limit` 的支持情况。
+   - **分支决策**：按实测支持情况确定可选容器限制项（如 cgroup memory/pids）的降级提示策略，同时严格保留非特权运行与 `127.0.0.1` 回环绑定安全底线。
+3. **`U6` · 三端真实请求头脱敏日志核对**（对应**步骤 1 / `HW-01` & `HW-02`**）
+   - **验证内容**：在获授权部署包含提交 `158915c` 的版本后，由机主在 **Windows 桌面端（局域网直连 + P2P 远程模式）**、**手机端小米 App（Wi-Fi + 蜂窝网络）** 及 **局域网浏览器** 各触发一次写操作，对照网关单行脱敏 `stderr` 日志 `[native_entry] CROSS_ORIGIN_DENIED channel=... method=... origin_state=... origin_host_match=... has_host=... sec_fetch_site=...`。
+   - **分支决策**：核实桌面端通过 P2P 转发或手机端不同网络接入时，是否带出除 `file://` / `null` 以外的非预期 `http(s)://` 源头或 Host 不一致现象。
+4. **`U8` · 手机端小米 App WebView 实际渲染与交互能力走查**（对应**步骤 2 / `HW-08`**）
+   - **验证内容**：无需 SSH，由机主在 Android / iOS 小米 App 内实测全部 7 款工作台与插件中心：毛玻璃（`backdrop-filter`）渲染表现、约 `390px` 窄屏横向溢出、深浅色联动、「返回插件市场」闭环、目录选择与剪贴板 / 导出交互。
+   - **分支决策**：遵循「未测能力不得提前判定不支持」原则，仅对实测不可用或异常的行为在 `mobile_app_webview` 分支做定向兜底适配，不拖累其他正常通道。
+
+#### 标准化脱敏回填结果表
+
+> [!CAUTION]
+> 下表仅允许填写脱敏后的事实结论与决策记录；**严禁**回填真实 UID、局域网/公网 IP、域名、端口号以外的凭据、Token、Cookie、MAC 地址或机主个人目录与文件名。
+
+| 编号 | 分组 | 状态 | 脱敏观测结论 | 对步骤 2–7 的分支决策 | 查证日期 |
+| --- | --- | --- | --- | --- | --- |
+| `U1` | A 组 | `待查证` | — | — | — |
+| `U2` | A 组 | `待查证` | — | — | — |
+| `U3a` | A 组 | `待查证` | — | — | — |
+| `U4a` | A 组 | `待查证` | — | — | — |
+| `U5` | A 组 | `待查证` | — | — | — |
+| `U7` | A 组 | `待查证` | — | — | — |
+| `U3b` | B 组 | `待授权` | — | — | — |
+| `U4b` | B 组 | `待授权` | — | — | — |
+| `U6` | B 组 | `待授权` | — | — | — |
+| `U8` | B 组 | `待授权` | — | — | — |

@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-22。PR #31 已完成 M5c 彻底收束与 M5d 离线终态验收；基于 PR #31 叠加的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成首轮 RP05（固件 `1.0.9.464`）实机检查记录，并已推送步骤 1（`app_proxy` 应用宿主来源分流 + 403 脱敏日志）修复及面向后续分批实施的桌面端约束核查与按入口 `switch` 分流修复方案，待审阅方案后推进步骤 2–7 实现。
+**更新日期**：2026-11-22。PR #31 已完成 M5c 彻底收束与 M5d 离线终态验收；基于 PR #31 叠加的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成首轮 RP05（固件 `1.0.9.464`）实机检查记录，并已推送步骤 1（`app_proxy` 应用宿主来源分流 + 403 脱敏日志）修复、桌面端约束核查与按入口 `switch` 分流修复方案，以及 RP05 实机能力边界查证手册（`U1-U8`），待审阅方案与完成前置能力查证后推进步骤 2–7 实现。
 
 ---
 
@@ -58,13 +58,15 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建档、步骤 1（`app_proxy` 来源 `switch` 放行与脱敏日志）及桌面端约束与分阶段修复方案文档；待审阅确认后按序推进：
+PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建档、步骤 1（`app_proxy` 来源 `switch` 放行与脱敏日志）、桌面端约束与分阶段修复方案文档，以及 RP05 实机能力边界查证手册（`U1-U8`）；待审阅确认后按序推进：
 
-1. **按方案推进 PR #32 步骤 2–7 实现**：
-   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的按入口 `switch` 分流原则，依次交付：桌面端 M5c Shadow DOM 内联挂载（不降级 LAN 浏览器与手机端）、默认 HTTPS `:18443` LAN 入口、PC 备份 `<target>/.xiaomi-pcbackup-staging/` 消除 `EXDEV`、已确认 systemd 恢复 unit 缺口补齐，以及仓库零捆绑的 Compose / qBittorrent / Motrix 在线按需拉取部署与受管卸载。
-2. **PR #31 / PR #32 验证与获授权实机复验**：
-   - 完成全部代码修改与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 执行冷启动只读诊断采证、三端请求头核实及 `HW-01` ~ `HW-09` 全项复验。
-3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
+1. **获授权后优先执行 RP05 实机能力边界查证（`U1-U8`）**：
+   - 依据 [RP05 实机能力边界查证手册（U1-U8）](RP05_M5_HARDWARE_ACCEPTANCE.md#3-rp05-实机能力边界查证手册u1-u8授权后执行)，获只读 SSH 授权后先一次性批量执行 A 组零副作用只读采证（`U1`、`U2`、`U3a`、`U4a`、`U5`、`U7`），再按项取得机主明确授权执行 B 组最小受控验证（`U3b`、`U4b`、`U6`、`U8`），并将脱敏观测结论回填至该手册末尾结果表，用以锁定步骤 2–7 实施分支决策。
+2. **按方案推进 PR #32 步骤 2–7 实现**：
+   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的按入口 `switch` 分流原则及 `U1-U8` 回填结论，依次交付：桌面端 M5c Shadow DOM 内联挂载（不降级 LAN 浏览器与手机端）、默认 HTTPS `:18443` LAN 入口、PC 备份 `<target>/.xiaomi-pcbackup-staging/` 消除 `EXDEV`、已确认 systemd 恢复 unit 缺口补齐，以及仓库零捆绑的 Compose / qBittorrent / Motrix 在线按需拉取部署与受管卸载。
+3. **PR #31 / PR #32 验证与获授权实机复验**：
+   - 完成全部代码修改与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 执行 `HW-01` ~ `HW-09` 全项实机复验并刷新验收记录。
+4. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
 
@@ -73,7 +75,7 @@ PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建�
 | 架构与路线 | [架构与决策](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [上游记录](UPSTREAMS.md) | 目录结构、注册表锁、重启恢复与上游许可审计 |
 | 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略、RP05 宿主机限制与桌面端实证约束 |
 | 前端与设计 | [UI/UX 设计规范](UI_UX_DESIGN.md) · [前端技术栈约定](FRONTEND_STACK.md) · [`frontend/`](../frontend/) | HyperGlass 规范、React/Vite 工程与构建门禁 |
-| 验收与部署 | [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md) · [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 实机阻断定位、分阶段修复路线、冷启动采证、发布校验与 M5d 审计 |
+| 验收与部署 | [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md) · [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 实机阻断定位、分阶段修复路线、U1-U8 实机能力边界查证手册、发布校验与 M5d 审计 |
 | 历史实机记录 | [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) · [单入口验收](NATIVE_ENTRY.md) · [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md) | RP05 实机联调与旧客户端兼容验收档案 |
 | 核心后端代码 | [`hub/`](../hub/) · [`hub/services/`](../hub/services/) · [`adapters/`](../adapters/) | 安装器、网关、安全原语、7 款业务服务与插件模板 |
 | 构建与测试 | [`scripts/build_catalog.py`](../scripts/build_catalog.py) · [`scripts/verify_release.py`](../scripts/verify_release.py) · [`tests/`](../tests/) | 离线目录构建、发布完整性校验与全量回归测试 |
@@ -84,6 +86,7 @@ PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建�
 
 ### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-22）
 
+- 2026-11-22 09:06:57 提交10f79f6 ：新增 Windows 小米智能存储桌面端（1.0.9 / extVersion 503）运行限制实证、三端入口 switch 分流策略及 PR #32 八步修复执行方案文档
 - 2026-11-22 09:04:15 提交158915c ：修复 Windows 小米 App 经 `app_proxy` 发起写操作触发 `Cross-origin request denied` 的问题，改为按网关/服务验证通道 `switch` 放行应用宿主非网页来源（保持 `lan_direct`/`lan_panel` 严格同源及外部 `http(s)://` 拦截）并补充零敏感 403 脱敏日志
 - 2026-11-21 20:45:54 提交cef572e 24ba9ea ：新增 RP05 固件 `1.0.9.464` M5 首轮全量实机检查矩阵，记录 `HW-01`~`HW-09` 实测证据与开机恢复、桌面 App 空白、跨源拒绝、默认 LAN 入口、PC 备份 `EXDEV` 及外置引擎等阻断项
 
