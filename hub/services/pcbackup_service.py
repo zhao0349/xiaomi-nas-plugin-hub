@@ -105,7 +105,7 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
     if (
         not raw_parts
         or any(seg in (".", "..") for seg in raw_parts)
-        or raw_parts[0] == ".pcbackup-staging"
+        or any(seg in RESERVED_PCBACKUP_STAGING_NAMES for seg in raw_parts)
     ):
         raise SecurityBoundaryError("REL_PATH_TRAVERSAL_DENIED", "备份文件相对路径禁止包含 .. 或保留暂存目录")
     if any(seg == "" or seg.endswith(".del") or len(seg.encode("utf-8")) > 255 for seg in raw_parts):
@@ -117,6 +117,8 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
     return "/".join(raw_parts)
 
 
+PCBACKUP_STAGING_DIRNAME = ".xiaomi-pcbackup-staging"
+RESERVED_PCBACKUP_STAGING_NAMES = frozenset({".pcbackup-staging", PCBACKUP_STAGING_DIRNAME, ".xiaomi-plugin-hub-staging"})
 SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
@@ -183,9 +185,113 @@ class PcBackupBackend:
     def _pool_staging_root(self) -> Path:
         return self.sandbox.ensure_pool_staging_dir("pcbackup", mode=0o700)
 
+    @staticmethod
+    def _verify_existing_target_staging_root(host_target_root: Path) -> Path | None:
+        staging_root = host_target_root / PCBACKUP_STAGING_DIRNAME
+        try:
+            lst = os.lstat(staging_root)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise SecurityBoundaryError("STAGING_DIR_UNACCESSIBLE", "无法访问备份目标暂存目录") from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            raise SecurityBoundaryError("SYMLINK_ESCAPE_DENIED", "备份目标暂存路径不允许为符号链接或非常规目录")
+        return staging_root
+
+    @staticmethod
+    def _ensure_target_staging_root(host_target_root: Path) -> Path:
+        try:
+            target_lst = os.lstat(host_target_root)
+        except OSError as exc:
+            raise SecurityBoundaryError("TARGET_DIR_UNAVAILABLE", "备份目标目录不可访问") from exc
+        if stat.S_ISLNK(target_lst.st_mode) or not stat.S_ISDIR(target_lst.st_mode):
+            raise SecurityBoundaryError("SYMLINK_ESCAPE_DENIED", "备份目标根目录不允许为符号链接或非常规目录")
+        return ensure_private_dir(host_target_root / PCBACKUP_STAGING_DIRNAME, mode=0o700)
+
+    def _target_session_staging_dir(
+        self,
+        host_target_root: Path,
+        session_id: str,
+        *,
+        create: bool = True,
+    ) -> Path | None:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        if create:
+            root = self._ensure_target_staging_root(host_target_root)
+            return ensure_private_dir(root / session_id, mode=0o700)
+        root = self._verify_existing_target_staging_root(host_target_root)
+        if root is None:
+            return None
+        cand = root / session_id
+        try:
+            lst = os.lstat(cand)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise SecurityBoundaryError("STAGING_DIR_UNACCESSIBLE", "无法访问会话暂存目录") from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            raise SecurityBoundaryError("SYMLINK_ESCAPE_DENIED", "会话暂存目录不允许为符号链接或非常规目录")
+        return cand
+
+    def _locate_existing_session_staging_dir(
+        self,
+        host_target_root: Path | None,
+        session_id: str,
+    ) -> Path | None:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            return None
+        if host_target_root is not None:
+            local_dir = self._target_session_staging_dir(host_target_root, session_id, create=False)
+            if local_dir is not None:
+                return local_dir
+        try:
+            pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
+        except SecurityBoundaryError:
+            pool_staging = None
+        if pool_staging is not None:
+            cand = pool_staging / session_id
+            try:
+                lst = os.lstat(cand)
+            except OSError:
+                return None
+            if not stat.S_ISLNK(lst.st_mode) and stat.S_ISDIR(lst.st_mode):
+                return cand
+        return None
+
+    def _resolve_session_target_logical_locked(
+        self,
+        session_id: str,
+        explicit_target: str | None = None,
+    ) -> str | None:
+        if isinstance(explicit_target, str) and explicit_target.strip():
+            return explicit_target.strip()
+        sess = self._sessions.get(session_id)
+        if isinstance(sess, dict):
+            nas_tp = sess.get("nasTargetPath")
+            if isinstance(nas_tp, str) and nas_tp.strip():
+                return nas_tp.strip()
+            jid = sess.get("jobId")
+            if isinstance(jid, str):
+                for j in self._state.get("jobs") or []:
+                    if j.get("id") == jid and isinstance(j.get("nasTargetPath"), str):
+                        return str(j["nasTargetPath"])
+        pending_targets = self._state.get("pendingStagingTargets")
+        if isinstance(pending_targets, dict):
+            mapped = pending_targets.get(session_id)
+            if isinstance(mapped, str) and mapped.strip():
+                return mapped.strip()
+        return None
+
     def _session_staging_dir(self, session_id: str) -> Path:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        target_logical = self._resolve_session_target_logical_locked(session_id)
+        if target_logical:
+            _, host_target_root = self.sandbox.ensure_host_dir(target_logical)
+            res = self._target_session_staging_dir(host_target_root, session_id, create=True)
+            assert res is not None
+            return res
         return ensure_private_dir(self._pool_staging_root() / session_id, mode=0o700)
 
     @classmethod
@@ -309,6 +415,7 @@ class PcBackupBackend:
         # Load active split sessions from `sessions/`
         jobs_by_id = {str(j["id"]): j for j in jobs_out}
         commit_keys_set = set(self._COMMIT_JOURNAL_KEYS)
+        orphan_staging_targets: dict[str, str] = {}
         for plan_path in sorted(self.sessions_dir.glob("*-plan.json")):
             sid = plan_path.name[: -len("-plan.json")]
             if not SAFE_STATE_ID_RE.fullmatch(sid):
@@ -328,6 +435,11 @@ class PcBackupBackend:
                 or job_gen > plan_gen
             )
             if is_orphan_session:
+                orphan_target = plan_doc.get("nasTargetPath")
+                if isinstance(orphan_target, str) and orphan_target.strip():
+                    orphan_staging_targets[sid] = orphan_target.strip()
+                elif p_job is not None and isinstance(p_job.get("nasTargetPath"), str):
+                    orphan_staging_targets[sid] = str(p_job["nasTargetPath"])
                 for p_clean in (
                     plan_path,
                     self._session_offsets_file(sid),
@@ -379,8 +491,26 @@ class PcBackupBackend:
             for raw_sid in loaded["pendingStagingCleanup"]:
                 if isinstance(raw_sid, str) and SAFE_STATE_ID_RE.fullmatch(raw_sid) and raw_sid not in pending_cleanup:
                     pending_cleanup.append(raw_sid)
+        pending_targets: dict[str, str] = {}
+        if isinstance(loaded, dict) and isinstance(loaded.get("pendingStagingTargets"), dict):
+            for raw_sid, raw_tp in loaded["pendingStagingTargets"].items():
+                if (
+                    isinstance(raw_sid, str)
+                    and SAFE_STATE_ID_RE.fullmatch(raw_sid)
+                    and isinstance(raw_tp, str)
+                    and raw_tp.strip()
+                ):
+                    pending_targets[raw_sid] = raw_tp.strip()
+        for orphan_sid, orphan_tp in orphan_staging_targets.items():
+            if orphan_sid not in pending_cleanup:
+                pending_cleanup.append(orphan_sid)
+            pending_targets.setdefault(orphan_sid, orphan_tp)
 
-        state_obj: dict[str, Any] = {"jobs": jobs_out, "pendingStagingCleanup": pending_cleanup}
+        state_obj: dict[str, Any] = {
+            "jobs": jobs_out,
+            "pendingStagingCleanup": pending_cleanup,
+            "pendingStagingTargets": pending_targets,
+        }
         if migrated_legacy:
             self._write_bounded_json(self.state_file, state_obj)
         return state_obj
@@ -509,11 +639,13 @@ class PcBackupBackend:
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             prev_pending = list(self._state.get("pendingStagingCleanup") or [])
+            prev_pending_targets = dict(self._state.get("pendingStagingTargets") or {})
             if self._reclaim_orphan_staging_locked():
                 try:
                     self._persist_locked()
                 except Exception:
                     self._state["pendingStagingCleanup"] = prev_pending
+                    self._state["pendingStagingTargets"] = prev_pending_targets
                     raise
             return [self._public_job_view(j) for j in self._state["jobs"]]
 
@@ -763,13 +895,24 @@ class PcBackupBackend:
             )
         return job
 
-    def _purge_staging_dir_if_exists(self, pool_staging: Path, session_id: str) -> bool:
+    def _purge_staging_dir_if_exists(
+        self,
+        staging_parent: Path,
+        session_id: str,
+        *,
+        remove_empty_parent: bool = False,
+    ) -> bool:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             return True
-        staging_dir = pool_staging / session_id
+        staging_dir = staging_parent / session_id
         try:
             lst = os.lstat(staging_dir)
         except FileNotFoundError:
+            if remove_empty_parent:
+                try:
+                    staging_parent.rmdir()
+                except OSError:
+                    pass
             return True
         except OSError:
             return False
@@ -781,9 +924,38 @@ class PcBackupBackend:
                 if not stat.S_ISLNK(clst.st_mode) and stat.S_ISREG(clst.st_mode) and child.suffix == ".part":
                     child.unlink(missing_ok=True)
             staging_dir.rmdir()
+            if remove_empty_parent:
+                try:
+                    staging_parent.rmdir()
+                except OSError:
+                    pass
             return True
         except OSError:
             return False
+
+    def _purge_target_staging_if_exists(self, target_logical: str | None, session_id: str) -> bool:
+        if not target_logical:
+            return True
+        try:
+            self.sandbox.ensure_pool_ready()
+            _, host_target_root = self.sandbox.normalize_logical_and_host_path(target_logical)
+        except SecurityBoundaryError:
+            return False
+        try:
+            t_lst = os.lstat(host_target_root)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(t_lst.st_mode) or not stat.S_ISDIR(t_lst.st_mode):
+            return False
+        try:
+            target_staging = self._verify_existing_target_staging_root(host_target_root)
+        except SecurityBoundaryError:
+            return False
+        if target_staging is None:
+            return True
+        return self._purge_staging_dir_if_exists(target_staging, session_id, remove_empty_parent=True)
 
     def _reclaim_orphan_staging_locked(self) -> bool:
         try:
@@ -791,31 +963,74 @@ class PcBackupBackend:
         except SecurityBoundaryError:
             return False
         pending = list(self._state.get("pendingStagingCleanup") or [])
+        pending_targets = dict(self._state.get("pendingStagingTargets") or {})
         still_pending: list[str] = []
+        still_targets: dict[str, str] = {}
         dirty = False
-        if pool_staging is None:
-            if pending:
-                self._state["pendingStagingCleanup"] = []
-                return True
-            return False
+
         for sid in pending:
             if sid in self._sessions:
                 dirty = True
                 continue
-            if self._purge_staging_dir_if_exists(pool_staging, sid):
+            target_logical = pending_targets.get(sid)
+            target_ok = self._purge_target_staging_if_exists(target_logical, sid)
+            pool_ok = (
+                True
+                if pool_staging is None
+                else self._purge_staging_dir_if_exists(pool_staging, sid)
+            )
+            if target_ok and pool_ok:
                 dirty = True
             else:
                 still_pending.append(sid)
-        try:
-            children = list(pool_staging.iterdir())
-        except OSError:
-            children = []
-        for child in children:
-            cname = child.name
-            if SAFE_STATE_ID_RE.fullmatch(cname) and cname not in self._sessions and cname not in still_pending:
-                self._purge_staging_dir_if_exists(pool_staging, cname)
-        if still_pending != pending:
+                if isinstance(target_logical, str) and target_logical:
+                    still_targets[sid] = target_logical
+
+        if pool_staging is not None:
+            try:
+                children = list(pool_staging.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                cname = child.name
+                if SAFE_STATE_ID_RE.fullmatch(cname) and cname not in self._sessions and cname not in still_pending:
+                    self._purge_staging_dir_if_exists(pool_staging, cname)
+
+        if not self.sandbox.is_pool_ready():
+            if still_pending != pending or still_targets != pending_targets:
+                self._state["pendingStagingCleanup"] = still_pending
+                self._state["pendingStagingTargets"] = still_targets
+                dirty = True
+            return dirty
+        seen_targets: set[str] = set()
+        for job in self._state.get("jobs") or []:
+            tp = job.get("nasTargetPath")
+            if not isinstance(tp, str) or not tp or tp in seen_targets:
+                continue
+            seen_targets.add(tp)
+            try:
+                _, host_target_root = self.sandbox.normalize_logical_and_host_path(tp)
+                target_staging = self._verify_existing_target_staging_root(host_target_root)
+            except (SecurityBoundaryError, OSError):
+                continue
+            if target_staging is None:
+                continue
+            try:
+                t_children = list(target_staging.iterdir())
+            except OSError:
+                t_children = []
+            for child in t_children:
+                cname = child.name
+                if SAFE_STATE_ID_RE.fullmatch(cname) and cname not in self._sessions and cname not in still_pending:
+                    self._purge_staging_dir_if_exists(target_staging, cname, remove_empty_parent=True)
+            try:
+                target_staging.rmdir()
+            except OSError:
+                pass
+
+        if still_pending != pending or still_targets != pending_targets:
             self._state["pendingStagingCleanup"] = still_pending
+            self._state["pendingStagingTargets"] = still_targets
             dirty = True
         return dirty
 
@@ -846,11 +1061,18 @@ class PcBackupBackend:
             dirty.discard(part_path)
         self._session_dirty_parts.pop(session_id, None)
 
-    def _remove_session_artifacts_locked(self, session_id: str) -> None:
+    def _remove_session_artifacts_locked(
+        self,
+        session_id: str,
+        *,
+        nas_target_path: str | None = None,
+    ) -> None:
+        target_logical = self._resolve_session_target_logical_locked(session_id, nas_target_path)
         self._sessions.pop(session_id, None)
         self._session_flush_meta.pop(session_id, None)
         self._session_dirty_parts.pop(session_id, None)
         if SAFE_STATE_ID_RE.fullmatch(session_id):
+            cleaned_target = self._purge_target_staging_if_exists(target_logical, session_id)
             cleaned_on_pool = False
             try:
                 pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
@@ -863,13 +1085,20 @@ class PcBackupBackend:
                     else self._purge_staging_dir_if_exists(pool_staging, session_id)
                 )
             pending = list(self._state.get("pendingStagingCleanup") or [])
-            if cleaned_on_pool:
+            pending_targets = dict(self._state.get("pendingStagingTargets") or {})
+            if cleaned_target and cleaned_on_pool:
                 if session_id in pending:
                     self._state["pendingStagingCleanup"] = [s for s in pending if s != session_id]
+                if session_id in pending_targets:
+                    pending_targets.pop(session_id, None)
+                    self._state["pendingStagingTargets"] = pending_targets
             else:
                 if session_id not in pending:
                     pending.append(session_id)
                     self._state["pendingStagingCleanup"] = pending
+                if target_logical:
+                    pending_targets[session_id] = target_logical
+                    self._state["pendingStagingTargets"] = pending_targets
             self._session_plan_file(session_id).unlink(missing_ok=True)
             self._session_offsets_file(session_id).unlink(missing_ok=True)
             self._session_commit_file(session_id).unlink(missing_ok=True)
@@ -904,21 +1133,10 @@ class PcBackupBackend:
         ):
             return
         try:
-            pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
+            sess_staging_dir = self._locate_existing_session_staging_dir(host_target_root, active_sid)
         except SecurityBoundaryError:
-            pool_staging = None
-        sess_staging_dir = (
-            pool_staging / active_sid
-            if pool_staging is not None and SAFE_STATE_ID_RE.fullmatch(active_sid)
-            else None
-        )
-        staging_accessible = False
-        if sess_staging_dir is not None:
-            try:
-                st_dir = os.lstat(sess_staging_dir)
-                staging_accessible = not stat.S_ISLNK(st_dir.st_mode) and stat.S_ISDIR(st_dir.st_mode)
-            except OSError:
-                staging_accessible = False
+            sess_staging_dir = None
+        staging_accessible = sess_staging_dir is not None
 
         target_manifest = active_sess.get("targetManifest") or {}
         delete_plan = active_sess.get("deletePlan") if isinstance(active_sess.get("deletePlan"), dict) else {}
@@ -1215,11 +1433,12 @@ class PcBackupBackend:
             self.sandbox.assert_pool_space_available(total_upload_bytes)
 
             session_id = f"sync-{secrets.token_hex(8)}"
-            session_dir_path = self._pool_staging_root() / session_id
+            session_dir_path = host_target_root / PCBACKUP_STAGING_DIRNAME / session_id
 
             stale_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
             prev_job = copy.deepcopy(job)
             prev_pending = list(self._state.get("pendingStagingCleanup") or [])
+            prev_pending_targets = dict(self._state.get("pendingStagingTargets") or {})
             superseded_ids = list(job.get("supersededSessionIds") or [])
             for stale_sid in stale_sids:
                 if stale_sid not in superseded_ids:
@@ -1229,6 +1448,7 @@ class PcBackupBackend:
             plan_doc = {
                 "sessionId": session_id,
                 "jobId": job_id,
+                "nasTargetPath": norm_nas_target,
                 "baseGeneration": base_generation,
                 "stagingDir": str(session_dir_path),
                 "targetManifest": normalized_manifest,
@@ -1239,13 +1459,10 @@ class PcBackupBackend:
             }
             plan_file = self._session_plan_file(session_id)
             offsets_file = self._session_offsets_file(session_id)
-            staging_created = False
             popped_stale: dict[str, dict[str, Any]] = {}
             try:
                 self._write_bounded_json(plan_file, plan_doc)
                 self._write_bounded_json(offsets_file, initial_offsets)
-                ensure_private_dir(session_dir_path, mode=0o700)
-                staging_created = True
                 for stale_sid in stale_sids:
                     popped = self._sessions.pop(stale_sid, None)
                     if popped is not None:
@@ -1279,13 +1496,9 @@ class PcBackupBackend:
                 self._session_dirty_parts.pop(session_id, None)
                 self._sessions.update(popped_stale)
                 self._state["pendingStagingCleanup"] = prev_pending
+                self._state["pendingStagingTargets"] = prev_pending_targets
                 plan_file.unlink(missing_ok=True)
                 offsets_file.unlink(missing_ok=True)
-                if staging_created:
-                    try:
-                        self._purge_staging_dir_if_exists(self._pool_staging_root(), session_id)
-                    except SecurityBoundaryError:
-                        pass
                 raise
 
             for stale_sid in stale_sids:
@@ -1404,7 +1617,9 @@ class PcBackupBackend:
                 or (now_ts - last_flushed_at) >= self.CHECKPOINT_FLUSH_SEC
             )
 
-            staging_dir = self._session_staging_dir(session_id)
+            _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            staging_dir = self._target_session_staging_dir(host_target_root, session_id, create=True)
+            assert staging_dir is not None
             part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
             part_file = staging_dir / f"{part_key}.part"
             if part_file.is_symlink():
@@ -1505,6 +1720,8 @@ class PcBackupBackend:
             if idx == len(parts) - 1 and stat.S_ISDIR(lst.st_mode):
                 for walk_root, dirnames, filenames in os.walk(curr, followlinks=False):
                     wpath = Path(walk_root)
+                    if wpath == root_dir and PCBACKUP_STAGING_DIRNAME in dirnames:
+                        dirnames.remove(PCBACKUP_STAGING_DIRNAME)
                     for name in (*dirnames, *filenames):
                         entry_st = os.lstat(wpath / name)
                         if stat.S_ISLNK(entry_st.st_mode):
@@ -1647,6 +1864,8 @@ class PcBackupBackend:
                 wpath = Path(walk_root)
                 pruned_dirs: list[str] = []
                 for dname in dirnames:
+                    if wpath == root_dir and dname == PCBACKUP_STAGING_DIRNAME:
+                        continue
                     d_full = wpath / dname
                     d_st = os.lstat(d_full)
                     if stat.S_ISLNK(d_st.st_mode):
@@ -2036,7 +2255,7 @@ class PcBackupBackend:
                 norm_nas_target, host_target_root, exclude_job_id=job_id
             )
             self._reconcile_interrupted_commit_locked(job, host_target_root)
-            staging_dir = self._session_staging_dir(session_id)
+            staging_dir = self._locate_existing_session_staging_dir(host_target_root, session_id)
             self._fsync_dirty_session_parts_locked(session_id)
 
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
@@ -2179,9 +2398,10 @@ class PcBackupBackend:
                 expected_size = int(expected["size"])
                 expected_sha = str(expected["sha256"])
                 part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
-                part_cand = staging_dir / f"{part_key}.part"
+                part_cand = (staging_dir / f"{part_key}.part") if staging_dir is not None else None
                 was_published = bool(
-                    sess.get("commitStarted") and ((rel in published_files) or not part_cand.exists())
+                    sess.get("commitStarted")
+                    and ((rel in published_files) or part_cand is None or not part_cand.exists())
                 )
                 if was_published:
                     already_stat = self._verify_target_regular_file(
@@ -2204,10 +2424,19 @@ class PcBackupBackend:
                     )
                 self._preflight_verify_no_symlinks(host_target_root, rel)
                 if expected_size == 0:
-                    self._write_zero_byte_part_file(part_cand)
-                    part_file: Path | None = part_cand
+                    if part_cand is not None:
+                        self._write_zero_byte_part_file(part_cand)
+                        part_file: Path | None = part_cand
+                    else:
+                        part_file = None
                     actual_sha = hashlib.sha256(b"").hexdigest()
                 else:
+                    if part_cand is None:
+                        raise SecurityBoundaryError(
+                            "INCOMPLETE_UPLOAD",
+                            f"文件 {rel} 分片暂存文件缺失，无法提交",
+                            int(HTTPStatus.CONFLICT),
+                        )
                     part_file = part_cand
                     actual_sha = self._stream_verify_part_file(part_file, expected_size)
                 if actual_sha != expected_sha:
@@ -2356,13 +2585,11 @@ class PcBackupBackend:
                             and expected_size > 0
                         ):
                             part_st = os.lstat(part_file)
-                            parent_st = os.lstat(dest_file.parent)
                             if (
                                 stat.S_ISREG(part_st.st_mode)
                                 and not stat.S_ISLNK(part_st.st_mode)
                                 and int(part_st.st_size) == expected_size
                                 and (os.name == "nt" or part_st.st_nlink == 1)
-                                and part_st.st_dev == parent_st.st_dev
                             ):
                                 if dest_file.is_symlink():
                                     raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
@@ -2502,8 +2729,9 @@ class PcBackupBackend:
                 except Exception:
                     self._state["jobs"] = prev_jobs
                     raise
+                deleted_target = str(job.get("nasTargetPath") or "")
                 for sid in job_sids:
-                    self._remove_session_artifacts_locked(sid)
+                    self._remove_session_artifacts_locked(sid, nas_target_path=deleted_target)
                 self._manifests.pop(job_id, None)
                 self._tombstones.pop(job_id, None)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):

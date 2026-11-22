@@ -48,6 +48,8 @@ DEFAULT_CSP = (
     "script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'"
 )
 NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+RESERVED_INTERNAL_DIR_NAMES = frozenset({".xiaomi-pcbackup-staging", ".xiaomi-plugin-hub-staging"})
+
 FORBIDDEN_SYSTEM_PREFIXES = (
     "/etc",
     "/usr",
@@ -776,6 +778,12 @@ class DataPoolSandbox:
             raise SecurityBoundaryError("PATH_TRAVERSAL_DENIED", "禁止包含路径穿越段 (..)")
         if any(not seg.strip() for seg in raw_parts):
             raise SecurityBoundaryError("INVALID_PATH", "目录路径禁止包含纯空白目录段", int(HTTPStatus.BAD_REQUEST))
+        if any(seg in RESERVED_INTERNAL_DIR_NAMES for seg in raw_parts):
+            raise SecurityBoundaryError(
+                "RESERVED_INTERNAL_DIR_DENIED",
+                "禁止访问受保护的插件内部暂存目录",
+                int(HTTPStatus.FORBIDDEN),
+            )
 
         canonical_input = "/" + "/".join(raw_parts)
         lowered = canonical_input.lower()
@@ -944,6 +952,12 @@ class DataPoolSandbox:
             raise SecurityBoundaryError(
                 "INVALID_SUBFOLDER_NAME",
                 "新建子目录名称必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if name in RESERVED_INTERNAL_DIR_NAMES:
+            raise SecurityBoundaryError(
+                "RESERVED_INTERNAL_DIR_DENIED",
+                "禁止创建受保护的插件内部暂存目录",
                 int(HTTPStatus.BAD_REQUEST),
             )
         if (

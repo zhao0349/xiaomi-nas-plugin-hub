@@ -681,11 +681,13 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertFalse(sf.endswith(".part"), f"Unexpected .part in state_dir: {sf}")
                 self.assertNotIn(b"important-work-payload-", (state_dir / sf).read_bytes())
 
-            # Meanwhile `.part` file lives in `<real_pool>/.xiaomi-plugin-hub-staging/u10001/pcbackup/<sid>`,
-            # completely outside `<real_pool>/u10001/data` so CloudSync enumerating owner data sees zero `.part` files!
+            # Meanwhile `.part` file lives in `<target>/.xiaomi-pcbackup-staging/<sid>`,
+            # on the same filesystem/mount as target AND hidden from CloudSync dot-dir scans!
             from hub.services.cloudsync_service import _collect_local_regular_files
 
-            staging_session_dir = real_pool / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup" / sid
+            staging_session_dir = (
+                real_pool / "u10001" / "data" / "OfficeBackup" / ".xiaomi-pcbackup-staging" / sid
+            )
             pool_staging_files = list(staging_session_dir.glob("*.part"))
             self.assertEqual(len(pool_staging_files), 1)
             self.assertEqual(_collect_local_regular_files(real_pool / "u10001" / "data"), [])
@@ -1179,7 +1181,9 @@ class PcBackupBackendTest(unittest.TestCase):
             )
             sid = plan["sessionId"]
             backend.upload_chunk(job_id=job_id, session_id=sid, rel_path="video.mp4", offset=0, chunk_bytes=blob)
-            staging_session_dir = pool_mount / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup" / sid
+            staging_session_dir = (
+                pool_mount / "u10001" / "data" / "TravelSync" / ".xiaomi-pcbackup-staging" / sid
+            )
             self.assertEqual(len(list(staging_session_dir.glob("*.part"))), 1)
 
             # Simulate unmounting data pool, then deleting the job while pool is offline
@@ -1221,8 +1225,8 @@ class PcBackupBackendTest(unittest.TestCase):
             decoy_part = decoy_root / sid2 / "important.part"
             decoy_part.write_bytes(b"user-owned-part-file")
 
-            ns_dir = pool_mount / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup"
-            real_saved = pool_mount / ".xiaomi-plugin-hub-staging" / "u10001" / "pcbackup_saved"
+            ns_dir = pool_mount / "u10001" / "data" / "TravelSync2" / ".xiaomi-pcbackup-staging"
+            real_saved = pool_mount / "u10001" / "data" / "TravelSync2" / "staging_saved"
             ns_dir.rename(real_saved)
             can_symlink = True
             try:
@@ -3267,6 +3271,82 @@ class PcBackupBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+
+    def test_hw04_target_local_staging_on_demand_cleanup_and_reserved_dir_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state" / "pcbackup"
+            backend = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+
+            job = backend.create_job(
+                pc_name="ThinkPad",
+                source_path=r"D:\Docs",
+                nas_target_path="/nas/pool0/u10001/data/WorkDocs",
+                schedule="manual",
+            )
+            target_root = pool_mount / "u10001" / "data" / "WorkDocs"
+            target_staging_root = target_root / ".xiaomi-pcbackup-staging"
+
+            # 1. Idle startup & list_jobs MUST NOT create `.xiaomi-pcbackup-staging`
+            backend.list_jobs()
+            self.assertFalse(target_staging_root.exists())
+
+            # 2. plan_incremental_sync MUST NOT create `.xiaomi-pcbackup-staging` eagerly
+            payload = b"same-fs-target-local-staging-payload" * 128
+            sha = hashlib.sha256(payload).hexdigest()
+            plan = backend.plan_incremental_sync(
+                job_id=job["id"],
+                files=[{"relPath": "notes/readme.md", "size": len(payload), "sha256": sha}],
+            )
+            sid = plan["sessionId"]
+            self.assertFalse(target_staging_root.exists())
+
+            # 3. First chunk write creates `<target>/.xiaomi-pcbackup-staging/<sid>` on demand
+            backend.upload_chunk(
+                job_id=job["id"],
+                session_id=sid,
+                rel_path="notes/readme.md",
+                offset=0,
+                chunk_bytes=payload,
+            )
+            self.assertTrue((target_staging_root / sid).is_dir())
+            self.assertEqual(len(list((target_staging_root / sid).glob("*.part"))), 1)
+
+            # 4. DataPoolSandbox.list_directories hides `.xiaomi-pcbackup-staging`, and path APIs reject it
+            listed = backend.sandbox.list_directories("/nas/pool0/u10001/data/WorkDocs")
+            self.assertFalse(any(".xiaomi-pcbackup-staging" in d for d in listed))
+            with self.assertRaises(SecurityBoundaryError):
+                backend.sandbox.normalize_logical_and_host_path(
+                    "/nas/pool0/u10001/data/WorkDocs/.xiaomi-pcbackup-staging"
+                )
+            with self.assertRaises(SecurityBoundaryError):
+                backend.sandbox.create_subdirectory("/nas/pool0/u10001/data/WorkDocs", ".xiaomi-pcbackup-staging")
+            with self.assertRaises(SecurityBoundaryError):
+                validate_backup_rel_path(".xiaomi-pcbackup-staging/evil.txt")
+            with self.assertRaises(SecurityBoundaryError):
+                validate_backup_rel_path("sub/.xiaomi-pcbackup-staging/evil.txt")
+
+            # 5. Commit promotes `.part` via same-FS os.replace and auto-removes empty `.xiaomi-pcbackup-staging`
+            cm = backend.commit_incremental_sync(job_id=job["id"], session_id=sid)
+            self.assertTrue(cm["job"]["serverConfirmedCompleted"])
+            self.assertEqual((target_root / "notes" / "readme.md").read_bytes(), payload)
+            self.assertFalse(target_staging_root.exists())
+
+            # 6. Zero-upload / zero-byte incremental commit NEVER creates `.xiaomi-pcbackup-staging`
+            plan_empty = backend.plan_incremental_sync(
+                job_id=job["id"],
+                files=[
+                    {"relPath": "notes/readme.md", "size": len(payload), "sha256": sha},
+                    {"relPath": "notes/empty.txt", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+                ],
+            )
+            self.assertFalse(target_staging_root.exists())
+            cm_empty = backend.commit_incremental_sync(job_id=job["id"], session_id=plan_empty["sessionId"])
+            self.assertTrue(cm_empty["job"]["serverConfirmedCompleted"])
+            self.assertTrue((target_root / "notes" / "empty.txt").is_file())
+            self.assertFalse(target_staging_root.exists())
 
 if __name__ == "__main__":
     unittest.main()

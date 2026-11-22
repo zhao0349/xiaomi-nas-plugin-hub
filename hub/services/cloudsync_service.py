@@ -821,7 +821,7 @@ class CloudProviderGateway(Protocol):
 
 INTERNAL_STAGING_DIR_NAMES = frozenset(
     {
-        ".xiaomi-plugin-hub-staging",
+        ".xiaomi-plugin-hub-staging", ".xiaomi-pcbackup-staging",
         ".pcbackup-staging",
         ".webdav-history",
     }
