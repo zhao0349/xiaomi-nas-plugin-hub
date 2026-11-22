@@ -1882,3 +1882,142 @@ export function mergeDirectoryOptions(
   );
   return Array.from(new Set([...cleanExisting, ...cleanIncoming, ...cleanPreserved]));
 }
+
+export interface DownloadManagedEngineInfo {
+  providerId: 'qbittorrent' | 'motrix';
+  containerName: string;
+  defaultImage: string;
+  recommendedImages: string[];
+  loopbackBind: string;
+  port: number;
+  memoryLimit: string;
+  pidsLimit: string;
+  readOnlyRootFs: boolean;
+  configDir: string;
+  dataMountLogical: string;
+  exists: boolean;
+  running: boolean;
+  status: string;
+  image: string;
+  ownershipVerified: boolean;
+  canStart: boolean;
+  canStop: boolean;
+  canUninstall: boolean;
+  metadataPresent: boolean;
+}
+
+export interface DownloadDiskSpaceStatus {
+  probePath: string;
+  freeBytes: number;
+  totalBytes: number;
+  freeMiB: number;
+  minRequiredMiB: number;
+  sufficient: boolean;
+  available: boolean;
+  error?: string;
+}
+
+export interface DownloadBridgeNatPreflight {
+  daemonIptablesFalse: boolean | null;
+  ipForwardEnabled: boolean | null;
+  docker0Cidr: string;
+  masqueradeRuleActive: boolean;
+  forwardPolicy: string;
+  persistedEnabled: boolean;
+  natNeeded: boolean;
+  stateFilePath: string;
+}
+
+export interface DownloadManagedEngineSnapshot {
+  providerId: 'qbittorrent' | 'motrix';
+  dockerReady: boolean;
+  dockerVersion: string;
+  managedEngine: DownloadManagedEngineInfo;
+  diskSpace: DownloadDiskSpaceStatus;
+  bridgeNat: DownloadBridgeNatPreflight;
+}
+
+export function normalizeDownloadEngineStatusPayload(
+  raw: unknown,
+  fallbackProvider: 'qbittorrent' | 'motrix',
+): DownloadManagedEngineSnapshot | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const eng =
+    obj.managedEngine && typeof obj.managedEngine === 'object'
+      ? (obj.managedEngine as Record<string, unknown>)
+      : null;
+  if (!eng) {
+    return null;
+  }
+  const disk =
+    obj.diskSpace && typeof obj.diskSpace === 'object'
+      ? (obj.diskSpace as Record<string, unknown>)
+      : {};
+  const nat =
+    obj.bridgeNat && typeof obj.bridgeNat === 'object'
+      ? (obj.bridgeNat as Record<string, unknown>)
+      : {};
+  const pid: 'qbittorrent' | 'motrix' =
+    obj.providerId === 'motrix' || fallbackProvider === 'motrix' ? 'motrix' : 'qbittorrent';
+  const defaultImage =
+    pid === 'qbittorrent'
+      ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474'
+      : 'ghcr.io/agalwood/motrix-server:2.0.0-beta.40';
+  const recImages = Array.isArray(eng.recommendedImages)
+    ? eng.recommendedImages.map((x) => String(x)).filter(Boolean)
+    : [defaultImage];
+  return {
+    providerId: pid,
+    dockerReady: Boolean(obj.dockerReady),
+    dockerVersion: String(obj.dockerVersion ?? ''),
+    managedEngine: {
+      providerId: pid,
+      containerName: String(eng.containerName ?? `xiaomi-hub-${pid}`),
+      defaultImage: String(eng.defaultImage ?? defaultImage),
+      recommendedImages: recImages.length > 0 ? recImages : [defaultImage],
+      loopbackBind: String(
+        eng.loopbackBind ?? (pid === 'qbittorrent' ? '127.0.0.1:18088:18088' : '127.0.0.1:8080:8080'),
+      ),
+      port: Number(eng.port ?? (pid === 'qbittorrent' ? 18088 : 8080)),
+      memoryLimit: String(eng.memoryLimit ?? (pid === 'qbittorrent' ? '512m' : '384m')),
+      pidsLimit: String(eng.pidsLimit ?? (pid === 'qbittorrent' ? '256' : '192')),
+      readOnlyRootFs: Boolean(eng.readOnlyRootFs),
+      configDir: String(eng.configDir ?? `/data/plugin/${pid}/engine-config`),
+      dataMountLogical: String(eng.dataMountLogical ?? '/nas/pool0/u10001/data'),
+      exists: Boolean(eng.exists),
+      running: Boolean(eng.running),
+      status: String(eng.status ?? 'not_installed'),
+      image: String(eng.image ?? ''),
+      ownershipVerified: Boolean(eng.ownershipVerified),
+      canStart: Boolean(eng.canStart),
+      canStop: Boolean(eng.canStop),
+      canUninstall: Boolean(eng.canUninstall),
+      metadataPresent: Boolean(eng.metadataPresent),
+    },
+    diskSpace: {
+      probePath: String(disk.probePath ?? '/data'),
+      freeBytes: Number(disk.freeBytes ?? 0),
+      totalBytes: Number(disk.totalBytes ?? 0),
+      freeMiB: Number(disk.freeMiB ?? 0),
+      minRequiredMiB: Number(disk.minRequiredMiB ?? 768),
+      sufficient: Boolean(disk.sufficient),
+      available: Boolean(disk.available),
+      error: disk.error ? String(disk.error) : undefined,
+    },
+    bridgeNat: {
+      daemonIptablesFalse:
+        typeof nat.daemonIptablesFalse === 'boolean' ? nat.daemonIptablesFalse : null,
+      ipForwardEnabled:
+        typeof nat.ipForwardEnabled === 'boolean' ? nat.ipForwardEnabled : null,
+      docker0Cidr: String(nat.docker0Cidr ?? ''),
+      masqueradeRuleActive: Boolean(nat.masqueradeRuleActive),
+      forwardPolicy: String(nat.forwardPolicy ?? 'unknown'),
+      persistedEnabled: Boolean(nat.persistedEnabled),
+      natNeeded: Boolean(nat.natNeeded),
+      stateFilePath: String(nat.stateFilePath ?? '/data/plugin/xiaomi-docker-bridge-nat.json'),
+    },
+  };
+}

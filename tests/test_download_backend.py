@@ -3662,5 +3662,332 @@ class DownloadBackendTest(unittest.TestCase):
                 backend.close()
 
 
+
+    def test_hw06_managed_download_engine_lifecycle_least_privilege_and_uac_bridge_nat(self) -> None:
+        from collections import namedtuple
+        from http import HTTPStatus
+        from hub.services.download_service import (
+            MANAGED_CONTAINER_LABEL_KEY,
+            MANAGED_PROVIDER_LABEL_KEY,
+            validate_engine_image_ref,
+            validate_rfc1918_bridge_cidr,
+        )
+
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+
+        # 1. Image ref & RFC1918 CIDR validation
+        for bad_img in ("", "-bad:latest", "alpine;id", "repo/../evil:1", "foo bar:1"):
+            with self.assertRaises(SecurityBoundaryError):
+                validate_engine_image_ref(bad_img)
+        self.assertEqual(
+            validate_engine_image_ref("ghcr.io/agalwood/motrix-server:2.0.0-beta.40"),
+            "ghcr.io/agalwood/motrix-server:2.0.0-beta.40",
+        )
+        self.assertEqual(validate_rfc1918_bridge_cidr("172.17.0.1/16"), "172.17.0.0/16")
+        for bad_cidr in ("8.8.8.0/24", "100.64.0.0/10", "172.17.0.1/32", "not-a-cidr"):
+            with self.assertRaises(SecurityBoundaryError):
+                validate_rfc1918_bridge_cidr(bad_cidr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u10001" / "data"
+            data_dir.mkdir(parents=True)
+            downloaded_file = data_dir / "Ubuntu-24.04.iso"
+            downloaded_file.write_bytes(b"precious-user-download")
+
+            daemon_json = root / "daemon.json"
+            daemon_json.write_text(json.dumps({"iptables": False}), encoding="utf-8")
+            ip_fwd = root / "ip_forward"
+            ip_fwd.write_text("1\n", encoding="utf-8")
+            nat_state = root / "xiaomi-docker-bridge-nat.json"
+
+            containers: dict[str, dict[str, Any]] = {}
+            nat_rules: list[tuple[str, ...]] = []
+            cmd_log: list[list[str]] = []
+            free_bytes_box = [512 * 1024 * 1024]
+
+            def fake_cmd(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                cmd_log.append(list(argv))
+                exe = argv[0]
+                if exe == "/data/docker/docker":
+                    sub = argv[1] if len(argv) > 1 else ""
+                    if sub == "version":
+                        return 0, "20.10.17\n", ""
+                    if sub == "inspect":
+                        cname = argv[2]
+                        if cname not in containers:
+                            return 1, "", f"Error: No such object: {cname}"
+                        return 0, json.dumps([containers[cname]]), ""
+                    if sub == "pull":
+                        return 0, "Downloaded newer image\n", ""
+                    if sub == "run":
+                        cname = argv[argv.index("--name") + 1]
+                        img = argv[-1]
+                        labels: dict[str, str] = {}
+                        for idx, tok in enumerate(argv):
+                            if tok == "--label" and idx + 1 < len(argv) and "=" in argv[idx + 1]:
+                                k, v = argv[idx + 1].split("=", 1)
+                                labels[k] = v
+                        containers[cname] = {
+                            "State": {"Running": True, "Status": "running"},
+                            "Config": {"Image": img, "Labels": labels},
+                        }
+                        return 0, "container-id-123\n", ""
+                    if sub == "stop":
+                        cname = argv[2]
+                        containers[cname]["State"] = {"Running": False, "Status": "exited"}
+                        return 0, cname + "\n", ""
+                    if sub == "start":
+                        cname = argv[2]
+                        containers[cname]["State"] = {"Running": True, "Status": "running"}
+                        return 0, cname + "\n", ""
+                    if sub == "rm":
+                        cname = argv[-1]
+                        containers.pop(cname, None)
+                        return 0, cname + "\n", ""
+                    if sub == "network":
+                        return 0, "172.17.0.0/16\n", ""
+                if exe == "/usr/sbin/ip":
+                    return 0, "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n", ""
+                if exe == "/usr/sbin/iptables":
+                    if argv[1:4] == ["-t", "nat", "-S"]:
+                        lines = ["-P POSTROUTING ACCEPT"]
+                        for r in nat_rules:
+                            lines.append("-A POSTROUTING " + " ".join(r))
+                        return 0, "\n".join(lines) + "\n", ""
+                    if argv[1:3] == ["-S", "FORWARD"]:
+                        return 0, "-P FORWARD ACCEPT\n", ""
+                    if argv[1:4] == ["-t", "nat", "-C"]:
+                        rule = tuple(argv[5:])
+                        return (0, "", "") if rule in nat_rules else (1, "", "No chain/target/match")
+                    if argv[1:4] == ["-t", "nat", "-A"]:
+                        rule = tuple(argv[5:])
+                        nat_rules.append(rule)
+                        return 0, "", ""
+                    if argv[1:4] == ["-t", "nat", "-D"]:
+                        rule = tuple(argv[5:])
+                        if rule in nat_rules:
+                            nat_rules.remove(rule)
+                            return 0, "", ""
+                        return 1, "", "Bad rule"
+                return 1, "", f"unexpected cmd: {argv}"
+
+            def fake_disk(_p: Path) -> Any:
+                return DiskUsage(total=4 * 1024 * 1024 * 1024, used=0, free=free_bytes_box[0])
+
+            mx_cfg = root / "plugin-motrix-config"
+            mx = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "mx-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=StubDownloadDriver(),
+                engine_config_dir=mx_cfg,
+                data_partition_probe_path=root,
+                nat_state_file=nat_state,
+                docker_daemon_json=daemon_json,
+                ip_forward_file=ip_fwd,
+                cmd_runner=fake_cmd,
+                disk_usage_fn=fake_disk,
+            )
+
+            # 2. Disk < 768 MiB blocks pull before docker pull is invoked
+            cmd_log.clear()
+            with self.assertRaises(SecurityBoundaryError) as ctx_sp:
+                mx.deploy_managed_engine()
+            self.assertEqual(ctx_sp.exception.code, "INSUFFICIENT_DATA_SPACE")
+            self.assertEqual(ctx_sp.exception.status, int(HTTPStatus.INSUFFICIENT_STORAGE))
+            self.assertFalse(any(len(c) > 1 and c[1] == "pull" for c in cmd_log))
+
+            free_bytes_box[0] = 2 * 1024 * 1024 * 1024
+
+            # 3. Deploy Motrix: verify exact U4b least-privilege flags, loopback bind, ownership labels, no bak/
+            cmd_log.clear()
+            res_mx = mx.deploy_managed_engine()
+            self.assertTrue(res_mx["ok"])
+            run_cmds = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]]
+            self.assertEqual(len(run_cmds), 1)
+            mx_run = run_cmds[0]
+            self.assertIn("--read-only", mx_run)
+            self.assertIn("--tmpfs", mx_run)
+            self.assertIn("/tmp:rw,noexec,nosuid,size=64m", mx_run)
+            self.assertIn("127.0.0.1:8080:8080", mx_run)
+            self.assertIn("no-new-privileges:true", mx_run)
+            self.assertIn("--cap-drop", mx_run)
+            self.assertIn("ALL", mx_run)
+            self.assertNotIn("--cap-add", mx_run)
+            self.assertNotIn("--privileged", mx_run)
+            self.assertIn(f"{MANAGED_CONTAINER_LABEL_KEY}=true", mx_run)
+            self.assertIn(f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", mx_run)
+            self.assertIn("384m", mx_run)
+            self.assertIn("192", mx_run)
+            self.assertFalse(any("/bak" in tok for tok in mx_run))
+
+            mx_cfg_file = mx_cfg / "motrix.conf"
+            mx_cfg_file.write_text("rpc-secret=keepme\n", encoding="utf-8")
+
+            stop_res = mx.managed_engine_action(action="stop")
+            self.assertFalse(stop_res["engineStatus"]["managedEngine"]["running"])
+            start_res = mx.managed_engine_action(action="start")
+            self.assertTrue(start_res["engineStatus"]["managedEngine"]["running"])
+            un_res = mx.uninstall_managed_engine()
+            self.assertTrue(un_res["removed"])
+            self.assertNotIn("xiaomi-hub-motrix", containers)
+            self.assertTrue(downloaded_file.is_file())
+            self.assertTrue(mx_cfg_file.is_file())
+
+            # 4. External unmanaged container with same name MUST be protected
+            containers["xiaomi-hub-motrix"] = {
+                "State": {"Running": True, "Status": "running"},
+                "Config": {"Image": "user/custom-motrix:1", "Labels": {}},
+            }
+            with self.assertRaises(SecurityBoundaryError) as ctx_unm_dep:
+                mx.deploy_managed_engine()
+            self.assertEqual(ctx_unm_dep.exception.code, "UNMANAGED_CONTAINER_CONFLICT")
+            with self.assertRaises(SecurityBoundaryError) as ctx_unm_act:
+                mx.managed_engine_action(action="stop")
+            self.assertEqual(ctx_unm_act.exception.code, "CONTAINER_NOT_MANAGED")
+            with self.assertRaises(SecurityBoundaryError) as ctx_unm_un:
+                mx.uninstall_managed_engine()
+            self.assertEqual(ctx_unm_un.exception.code, "CONTAINER_NOT_MANAGED")
+            self.assertIn("xiaomi-hub-motrix", containers)
+
+            # 5. Deploy qBittorrent with mirror prefix: verify s6-overlay minimal caps & loopback 18088
+            qb_cfg = root / "plugin-qb-config"
+            qb = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=StubDownloadDriver(),
+                engine_config_dir=qb_cfg,
+                data_partition_probe_path=root,
+                nat_state_file=nat_state,
+                docker_daemon_json=daemon_json,
+                ip_forward_file=ip_fwd,
+                cmd_runner=fake_cmd,
+                disk_usage_fn=fake_disk,
+            )
+            cmd_log.clear()
+            res_qb = qb.deploy_managed_engine(mirror_prefix="docker.m.daocloud.io")
+            self.assertTrue(res_qb["ok"])
+            self.assertTrue(res_qb["image"].startswith("docker.m.daocloud.io/lscr.io/linuxserver/qbittorrent:"))
+            qb_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
+            self.assertNotIn("--read-only", qb_run)
+            self.assertNotIn("--privileged", qb_run)
+            self.assertIn("127.0.0.1:18088:18088", qb_run)
+            self.assertIn("WEBUI_PORT=18088", qb_run)
+            self.assertIn("512m", qb_run)
+            self.assertIn("256", qb_run)
+            for cap in ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"):
+                self.assertIn(cap, qb_run)
+            self.assertIn(f"{MANAGED_PROVIDER_LABEL_KEY}=qbittorrent", qb_run)
+
+            # 6. Bridge NAT preflight + UAC opt-in enable/disable (NEVER touches FORWARD, no xt_comment)
+            pf0 = qb.probe_bridge_nat_preflight()
+            self.assertTrue(pf0["daemonIptablesFalse"])
+            self.assertTrue(pf0["ipForwardEnabled"])
+            self.assertEqual(pf0["docker0Cidr"], "172.17.0.0/16")
+            self.assertFalse(pf0["masqueradeRuleActive"])
+            self.assertTrue(pf0["natNeeded"])
+            self.assertEqual(pf0["forwardPolicy"], "ACCEPT")
+
+            cmd_log.clear()
+            with self.assertRaises(SecurityBoundaryError) as ctx_no_conf:
+                qb.set_bridge_nat_enabled(enabled=True, confirm_nat_mutation=False)
+            self.assertEqual(ctx_no_conf.exception.code, "NAT_CONFIRMATION_REQUIRED")
+            self.assertEqual(cmd_log, [])
+
+            cmd_log.clear()
+            nat_on = qb.set_bridge_nat_enabled(enabled=True, confirm_nat_mutation=True)
+            self.assertTrue(nat_on["ok"])
+            self.assertTrue(nat_on["bridgeNat"]["masqueradeRuleActive"])
+            self.assertTrue(nat_on["bridgeNat"]["persistedEnabled"])
+            self.assertEqual(nat_state.stat().st_mode & 0o777, 0o600)
+            persisted_doc = json.loads(nat_state.read_text(encoding="utf-8"))
+            self.assertTrue(persisted_doc["enabled"])
+            self.assertEqual(persisted_doc["docker0Cidr"], "172.17.0.0/16")
+            ipt_writes = [c for c in cmd_log if c[0] == "/usr/sbin/iptables" and any(f in c for f in ("-A", "-I", "-D", "-P"))]
+            self.assertTrue(len(ipt_writes) >= 1)
+            for c in ipt_writes:
+                self.assertNotIn("FORWARD", c)
+                self.assertNotIn("comment", c)
+
+            nat_off = qb.set_bridge_nat_enabled(enabled=False, confirm_nat_mutation=True)
+            self.assertTrue(nat_off["ok"])
+            self.assertFalse(nat_off["bridgeNat"]["masqueradeRuleActive"])
+            self.assertFalse(nat_off["bridgeNat"]["persistedEnabled"])
+            self.assertEqual(nat_rules, [])
+
+            # 7. HTTP routes integration via DownloadHTTPServer
+            ui_dir = root / "qb-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DownloadHTTPServer(
+                ("127.0.0.1", 0),
+                backend=qb,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/qbittorrent"
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc"},
+                )
+                with urllib.request.urlopen(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess_tok = html.split('name="sess" content="')[1].split('"')[0]
+                hdrs = {
+                    "X-CSRF-Token": csrf,
+                    "X-Qbittorrent-Session": sess_tok,
+                    "Content-Type": "application/json",
+                }
+                req_st = urllib.request.Request(
+                    f"{base}/api/engine/status",
+                    headers={"X-Qbittorrent-Session": sess_tok},
+                )
+                with urllib.request.urlopen(req_st, timeout=5) as resp:
+                    st_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st_body["ok"])
+                self.assertTrue(st_body["managedEngine"]["running"])
+
+                req_bad_nat = urllib.request.Request(
+                    f"{base}/api/engine/bridge-nat",
+                    data=json.dumps({"enabled": True, "confirmNatMutation": False}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    urllib.request.urlopen(req_bad_nat, timeout=5)
+                self.assertEqual(ctx_400.exception.code, 400)
+                ctx_400.exception.close()
+
+                req_ok_nat = urllib.request.Request(
+                    f"{base}/api/engine/bridge-nat",
+                    data=json.dumps({"enabled": True, "confirmNatMutation": True}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok_nat, timeout=5) as resp:
+                    ok_nat_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(ok_nat_body["ok"])
+                self.assertTrue(ok_nat_body["bridgeNat"]["masqueradeRuleActive"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+                qb.close()
+                mx.close()
+
+
 if __name__ == "__main__":
     unittest.main()

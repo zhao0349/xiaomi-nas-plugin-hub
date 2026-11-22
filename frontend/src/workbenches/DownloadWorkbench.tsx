@@ -9,11 +9,13 @@ import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
   EMPTY_NAS_DIRECTORIES,
+  type DownloadManagedEngineSnapshot,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
   formatWorkbenchMutationFeedback,
   inferDownloadTaskName,
+  normalizeDownloadEngineStatusPayload,
   resolveTaskProgressPresentation,
   stepSpeedLimitValue,
   type WorkbenchExecutionMode,
@@ -210,8 +212,19 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const [engineSnapshot, setEngineSnapshot] = useState<DownloadManagedEngineSnapshot | null>(null);
+  const [engineImageInput, setEngineImageInput] = useState<string>(() =>
+    isQb
+      ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474'
+      : 'ghcr.io/agalwood/motrix-server:2.0.0-beta.40',
+  );
+  const [engineMirrorPrefix, setEngineMirrorPrefix] = useState<string>('');
+  const [engineConfigExpanded, setEngineConfigExpanded] = useState<boolean>(false);
+  const [natModalAction, setNatModalAction] = useState<'enable' | 'disable' | null>(null);
+  const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
 
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
+  const natDialogRef = useRef<HTMLDivElement | null>(null);
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
     if (executionMode !== 'live') {
@@ -245,6 +258,20 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNasDirectories(dirs);
     setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
     setLiveLoaded(true);
+    const engRes = await workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
+      timeoutMs: 8000,
+    });
+    if (engRes.ok && engRes.data) {
+      const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
+      if (normalizedEng) {
+        setEngineSnapshot(normalizedEng);
+        setEngineImageInput((prev) =>
+          prev.trim()
+            ? prev
+            : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+        );
+      }
+    }
     return true;
   }, [executionMode, isQb, providerId]);
 
@@ -268,6 +295,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setPoolReady(false);
     setNasDirectories(executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
+    setEngineSnapshot(null);
+    setEngineImageInput(
+      isQb
+        ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474'
+        : 'ghcr.io/agalwood/motrix-server:2.0.0-beta.40',
+    );
+    setEngineMirrorPrefix('');
+    setEngineConfigExpanded(false);
+    setNatModalAction(null);
+    setNatAckChecked(false);
     if (executionMode === 'live') {
       void fetchLiveStatus();
     }
@@ -292,6 +329,226 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
     setNewTaskModalOpen(false);
     restoreNewTaskTriggerFocus();
+  };
+
+  const { restoreTriggerFocus: restoreNatTriggerFocus } = useModalKeyboardFocus({
+    layerId: `download-nat-uac-modal-${providerId}`,
+    isOpen: natModalAction !== null,
+    dialogRef: natDialogRef,
+    triggerElementId: 'download-nat-open-modal-btn',
+    onCancel: () => {
+      setNatModalAction(null);
+      setNatAckChecked(false);
+    },
+  });
+
+  const handleCloseNatModal = () => {
+    setNatModalAction(null);
+    setNatAckChecked(false);
+    restoreNatTriggerFocus();
+  };
+
+  const pollEngineOperation = useCallback(
+    async (
+      ctx: NonNullable<ReturnType<typeof resolveWorkbenchRuntimeContext>>,
+      opId: string,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        const pollRes = await workbenchApiGet<{
+          ok?: boolean;
+          operationStatus?: string;
+          error?: string;
+        }>(ctx, `/api/engine/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
+        if (!pollRes.ok || !pollRes.data) {
+          continue;
+        }
+        if (pollRes.data.operationStatus === 'succeeded') {
+          return { ok: true };
+        }
+        if (pollRes.data.operationStatus === 'failed') {
+          return { ok: false, error: pollRes.data.error || '受管下载引擎部署任务失败' };
+        }
+      }
+      return { ok: false, error: '受管下载引擎部署耗时较长，请稍后刷新查看最终状态' };
+    },
+    [],
+  );
+
+  const handleDeployManagedEngine = async () => {
+    const actionLabel = `部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器`;
+    if (executionMode === 'demo') {
+      setNotice(
+        formatWorkbenchMutationFeedback(
+          'demo',
+          actionLabel,
+          '演示模式下不拉取真实容器；真实设备将校验 /data >= 768 MiB 可用空间，按最小权限配置启动回环绑定容器。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    setNotice(`正在后台拉取并部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器镜像，请稍候…`);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        operationId?: string;
+        operationStatus?: string;
+        engineStatus?: unknown;
+      }>(ctx, '/api/engine/deploy', {
+        image: engineImageInput.trim(),
+        mirrorPrefix: engineMirrorPrefix.trim(),
+        waitTimeoutSec: 3,
+      });
+      if (!res.ok || !res.data) {
+        setNotice(res.error || '受管下载引擎部署失败');
+        return;
+      }
+      if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
+        const opRes = await pollEngineOperation(ctx, res.data.operationId);
+        if (!opRes.ok) {
+          setNotice(opRes.error || '受管下载引擎部署未完成');
+          return;
+        }
+      } else if (res.data.engineStatus) {
+        const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
+        if (nextSnap) {
+          setEngineSnapshot(nextSnap);
+        }
+      }
+      await fetchLiveStatus();
+      setEngineConfigExpanded(false);
+      setNotice(`受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器已部署并启动`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleManagedEngineAction = async (action: 'start' | 'stop') => {
+    const actionLabel = `${action === 'start' ? '启动' : '停止'}受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
+    if (executionMode === 'demo') {
+      setNotice(formatWorkbenchMutationFeedback('demo', actionLabel, '演示模式预览。').message);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; engineStatus?: unknown }>(
+        ctx,
+        '/api/engine/action',
+        { action },
+      );
+      if (!res.ok || !res.data) {
+        setNotice(res.error || `${actionLabel}失败`);
+        return;
+      }
+      if (res.data.engineStatus) {
+        const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
+        if (nextSnap) {
+          setEngineSnapshot(nextSnap);
+        }
+      }
+      await fetchLiveStatus();
+      setNotice(`已完成${actionLabel}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleUninstallManagedEngine = async () => {
+    const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
+    if (executionMode === 'demo') {
+      setNotice(
+        formatWorkbenchMutationFeedback(
+          'demo',
+          actionLabel,
+          '真实设备仅移除带所有权标签的受管容器，完整保留已下载文件与配置目录。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    setNotice('正在卸载受管下载引擎容器（已下载文件与配置目录将完整保留）…');
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; engineStatus?: unknown }>(
+        ctx,
+        '/api/engine/uninstall',
+        {},
+      );
+      if (!res.ok || !res.data) {
+        setNotice(res.error || '卸载受管下载引擎失败');
+        return;
+      }
+      if (res.data.engineStatus) {
+        const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
+        if (nextSnap) {
+          setEngineSnapshot(nextSnap);
+        }
+      }
+      await fetchLiveStatus();
+      setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleConfirmBridgeNatMutation = async () => {
+    if (!natModalAction || !natAckChecked) {
+      return;
+    }
+    const targetEnabled = natModalAction === 'enable';
+    const actionLabel = targetEnabled ? '开启宿主机 docker0 出网 NAT' : '撤销宿主机 docker0 出网 NAT';
+    if (executionMode === 'demo') {
+      handleCloseNatModal();
+      setNotice(
+        formatWorkbenchMutationFeedback(
+          'demo',
+          actionLabel,
+          '演示模式下不会修改宿主机 iptables；真实设备仅操作单条 POSTROUTING MASQUERADE 规则且绝不改动 FORWARD 链。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      handleCloseNatModal();
+      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/engine/bridge-nat', {
+        enabled: targetEnabled,
+        confirmNatMutation: true,
+      });
+      if (!res.ok || !res.data) {
+        setNotice(res.error || `${actionLabel}失败`);
+        return;
+      }
+      handleCloseNatModal();
+      await fetchLiveStatus();
+      setNotice(
+        targetEnabled
+          ? '已写入 docker0 POSTROUTING MASQUERADE 出网规则并持久化（未改动 FORWARD 链）'
+          : '已撤销 docker0 POSTROUTING MASQUERADE 出网规则并清除开机重放标记',
+      );
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const handleBrowseNasDirectory = async (dirPath: string) => {
@@ -674,6 +931,159 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         ) : null}
 
+        {/* Managed Download Engine Controller & Read-Only Bridge NAT Preflight */}
+        <div
+          className="hg-modal-info-box"
+          style={{ marginBottom: 14 }}
+          data-testid="download-managed-engine-panel"
+        >
+          <div className="hg-wb-toolbar">
+            <div>
+              <h4 className="hg-dm-panel-title">
+                {executionMode === 'demo'
+                  ? `受管下载引擎 · 演示预览（${isQb ? 'qBittorrent ARM64' : 'Motrix Server ARM64'}）`
+                  : !engineSnapshot
+                    ? '受管下载引擎 · 正在探测本地容器与网络环境'
+                    : engineSnapshot.managedEngine.status === 'external_conflict'
+                      ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
+                      : engineSnapshot.managedEngine.running
+                        ? `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`
+                        : engineSnapshot.managedEngine.exists
+                          ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
+                          : '受管下载引擎 · 尚未部署受管容器'}
+              </h4>
+              <p className="hg-dm-panel-kicker">
+                {executionMode === 'demo'
+                  ? `仓库零捆绑镜像；默认官方 ARM64 镜像 ${isQb ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474' : 'ghcr.io/agalwood/motrix-server:2.0.0-beta.40'}，严格最小权限、回环绑定且绝不挂载 bak/。`
+                  : engineSnapshot
+                    ? [
+                        `/data 可用空间 ${engineSnapshot.diskSpace.freeMiB} MiB（门槛 ≥ ${engineSnapshot.diskSpace.minRequiredMiB} MiB）`,
+                        engineSnapshot.bridgeNat.docker0Cidr
+                          ? `docker0 网段 ${engineSnapshot.bridgeNat.docker0Cidr}`
+                          : 'docker0 网段未探测',
+                        engineSnapshot.bridgeNat.masqueradeRuleActive
+                          ? '出网 NAT 已生效'
+                          : engineSnapshot.bridgeNat.natNeeded
+                            ? '出网 NAT 未开启（daemon iptables=false，需显式授权）'
+                            : '出网 NAT 未配置',
+                        `FORWARD=${engineSnapshot.bridgeNat.forwardPolicy}`,
+                      ].join(' · ')
+                    : '将在后台异步拉取镜像，严禁特权容器与 bak 目录挂载，卸载时完整保留已下载文件与配置目录。'}
+              </p>
+            </div>
+            <div className="hg-wb-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                disabled={
+                  mutationBusy ||
+                  (executionMode === 'live' &&
+                    engineSnapshot !== null &&
+                    !engineSnapshot.diskSpace.sufficient)
+                }
+                onClick={() => void handleDeployManagedEngine()}
+                data-testid="download-engine-deploy-btn"
+              >
+                <span>
+                  {engineSnapshot?.managedEngine.exists ? '重新部署受管容器' : '部署受管引擎'}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-ghost"
+                disabled={mutationBusy}
+                onClick={() => setEngineConfigExpanded((prev) => !prev)}
+                data-testid="download-engine-config-toggle"
+              >
+                <span>{engineConfigExpanded ? '收起镜像选项' : '镜像与加速源'}</span>
+              </button>
+              {engineSnapshot?.managedEngine.canStart ? (
+                <button
+                  type="button"
+                  className="hg-btn"
+                  disabled={mutationBusy}
+                  onClick={() => void handleManagedEngineAction('start')}
+                  data-testid="download-engine-start-btn"
+                >
+                  <span>启动容器</span>
+                </button>
+              ) : null}
+              {engineSnapshot?.managedEngine.canStop ? (
+                <button
+                  type="button"
+                  className="hg-btn"
+                  disabled={mutationBusy}
+                  onClick={() => void handleManagedEngineAction('stop')}
+                  data-testid="download-engine-stop-btn"
+                >
+                  <span>停止容器</span>
+                </button>
+              ) : null}
+              {engineSnapshot?.managedEngine.canUninstall ? (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-danger"
+                  disabled={mutationBusy}
+                  onClick={() => void handleUninstallManagedEngine()}
+                  data-testid="download-engine-uninstall-btn"
+                >
+                  <span>卸载受管容器</span>
+                </button>
+              ) : null}
+              <button
+                id="download-nat-open-modal-btn"
+                type="button"
+                className="hg-btn hg-btn-ghost"
+                disabled={mutationBusy}
+                onClick={() => {
+                  setNatAckChecked(false);
+                  setNatModalAction(
+                    engineSnapshot?.bridgeNat.masqueradeRuleActive ? 'disable' : 'enable',
+                  );
+                }}
+                data-testid="download-nat-open-modal-btn"
+              >
+                <span>
+                  {engineSnapshot?.bridgeNat.masqueradeRuleActive
+                    ? '撤销 docker0 出网 NAT'
+                    : '配置 docker0 出网 NAT'}
+                </span>
+              </button>
+            </div>
+          </div>
+          {engineConfigExpanded ? (
+            <div className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
+              <div>
+                <label className="hg-field-label" htmlFor={`download-engine-image-${providerId}`}>
+                  容器镜像引用（支持官方推荐 ARM64 镜像或自定义镜像名）
+                </label>
+                <input
+                  id={`download-engine-image-${providerId}`}
+                  type="text"
+                  className="hg-input hg-tabular-nums"
+                  value={engineImageInput}
+                  onChange={(e) => setEngineImageInput(e.target.value)}
+                  data-testid="download-engine-image-input"
+                />
+              </div>
+              <div>
+                <label className="hg-field-label" htmlFor={`download-engine-mirror-${providerId}`}>
+                  镜像加速前缀（可选，例如 docker.m.daocloud.io，不含 https://）
+                </label>
+                <input
+                  id={`download-engine-mirror-${providerId}`}
+                  type="text"
+                  className="hg-input hg-tabular-nums"
+                  placeholder="可选：留空则直接拉取上方镜像引用"
+                  value={engineMirrorPrefix}
+                  onChange={(e) => setEngineMirrorPrefix(e.target.value)}
+                  data-testid="download-engine-mirror-input"
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
+
         {/* Category I Inline SegmentedControl + Custom Stepper Speed Limits */}
         <div className="hg-wb-toolbar" style={{ marginBottom: 14 }}>
           <div
@@ -989,6 +1399,82 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             setFolderModalOpen(false);
           }}
         />
+      ) : null}
+
+      {/* UAC Double-Confirmation Modal for Opt-In docker0 Bridge NAT */}
+      {natModalAction !== null ? (
+        <div
+          className="hg-modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              handleCloseNatModal();
+            }
+          }}
+          data-testid="download-nat-uac-modal"
+        >
+          <div
+            ref={natDialogRef}
+            className="hg-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="download-nat-uac-title"
+          >
+            <div className="hg-modal-header">
+              <h3 id="download-nat-uac-title" className="hg-modal-title">
+                {natModalAction === 'enable'
+                  ? '系统网络变更授权 · 开启 docker0 出网 NAT'
+                  : '系统网络变更授权 · 撤销 docker0 出网 NAT'}
+              </h3>
+              <button
+                type="button"
+                className="hg-modal-close-btn"
+                aria-label="关闭网络变更授权弹窗"
+                onClick={handleCloseNatModal}
+              >
+                <HyperGlassIcon name="close" size={16} />
+              </button>
+            </div>
+            <div className="hg-modal-body">
+              <div className="hg-modal-info-box">
+                {natModalAction === 'enable'
+                  ? `本操作将仅在宿主机 iptables nat 表追加单条规则：POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE，并写入 /data/plugin/xiaomi-docker-bridge-nat.json（enabled=true）供重启后恢复重放。绝不修改 FORWARD 链。`
+                  : `本操作将从宿主机 iptables nat 表移除 POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE 规则，并将 /data/plugin/xiaomi-docker-bridge-nat.json 置为 enabled=false，停止开机自动重放。绝不修改 FORWARD 链。`}
+              </div>
+              <label
+                style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, cursor: 'pointer' }}
+              >
+                <input
+                  type="checkbox"
+                  checked={natAckChecked}
+                  onChange={(e) => setNatAckChecked(e.target.checked)}
+                  data-testid="download-nat-uac-checkbox"
+                />
+                <span>
+                  我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作
+                </span>
+              </label>
+            </div>
+            <div className="hg-modal-footer">
+              <button
+                type="button"
+                className="hg-btn"
+                onClick={handleCloseNatModal}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className={natModalAction === 'enable' ? 'hg-btn hg-btn-primary' : 'hg-btn hg-btn-danger'}
+                disabled={!natAckChecked || mutationBusy}
+                onClick={() => void handleConfirmBridgeNatMutation()}
+                data-testid="download-nat-uac-confirm-btn"
+              >
+                {natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则'}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   );
