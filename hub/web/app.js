@@ -34,11 +34,73 @@ function inferPluginId(pkg, basePath, pluginUrl) {
 }
 
 function resolvePluginUiAdapter(pluginId) {
-  const registry = globalThis.XiaomiNasPluginUI;
-  if (registry && pluginId && registry[pluginId] && typeof registry[pluginId].mount === 'function') {
-    return registry[pluginId];
+  if (!pluginId) return null;
+  const realms = [globalThis];
+  if (typeof window !== 'undefined') {
+    realms.push(window);
+    try {
+      if (window.rawWindow) realms.push(window.rawWindow);
+      if (window.proxyWindow) realms.push(window.proxyWindow);
+    } catch {
+      // Ignore sandbox bridge getter errors
+    }
+  }
+  try {
+    if (globalThis.rawWindow) realms.push(globalThis.rawWindow);
+    if (globalThis.proxyWindow) realms.push(globalThis.proxyWindow);
+  } catch {
+    // Ignore sandbox bridge getter errors
+  }
+  for (const realm of realms) {
+    if (!realm) continue;
+    try {
+      const registry = realm.XiaomiNasPluginUI;
+      if (registry && registry[pluginId] && typeof registry[pluginId].mount === 'function') {
+        return registry[pluginId];
+      }
+    } catch {
+      // Ignore cross-realm access errors
+    }
   }
   return null;
+}
+
+function resolveAssetBase() {
+  const microBase =
+    (typeof globalThis !== 'undefined' && globalThis.__MICRO_APP_PUBLIC_PATH__) ||
+    (typeof window !== 'undefined' && window.__MICRO_APP_PUBLIC_PATH__) ||
+    '';
+  const candidate = String(microBase || (typeof window !== 'undefined' && window.location?.href) || '').trim();
+  if (!candidate || typeof URL !== 'function') {
+    return '';
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    // Ignore non-HTTP(S) location href (e.g. file:// in desktop Electron shell)
+  }
+  return '';
+}
+
+function resolveAssetHref(pathOrUrl, assetBase) {
+  if (assetBase && typeof URL === 'function') {
+    try {
+      return new URL(pathOrUrl, assetBase).href;
+    } catch {
+      return pathOrUrl;
+    }
+  }
+  return pathOrUrl;
+}
+
+function resolveHostChannel() {
+  if (typeof HubNavigation !== 'undefined' && typeof HubNavigation.hostChannel === 'function') {
+    return HubNavigation.hostChannel(typeof window !== 'undefined' ? window : null, hubPrefix);
+  }
+  return hubPrefix ? 'mobile_app_webview' : 'lan_browser';
 }
 
 function loadExternalScript(src, isModule, errorLabel) {
@@ -48,7 +110,11 @@ function loadExternalScript(src, isModule, errorLabel) {
     script.src = src;
     script.onload = resolve;
     script.onerror = () => reject(new Error(errorLabel));
-    document.body.append(script);
+    if (typeof document.body.appendChild === 'function') {
+      document.body.appendChild(script);
+    } else {
+      document.body.append(script);
+    }
   });
 }
 
@@ -176,12 +242,11 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
   if (!safeEntryUrl) {
     throw new Error('插件入口地址不合法');
   }
-  const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location?.href || '';
+  const assetBase = resolveAssetBase();
   const styles = document.createElement('link');
   styles.rel = 'stylesheet';
   styles.setAttribute('ignore', 'true');
-  styles.href =
-    assetBase && typeof URL === 'function' ? new URL(hubUrl('/styles.css'), assetBase).href : hubUrl('/styles.css');
+  styles.href = resolveAssetHref(hubUrl('/styles.css'), assetBase);
 
   const wrapper = document.createElement('div');
   wrapper.className = 'managed-plugin-host';
@@ -199,15 +264,25 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
   titleEl.className = 'managed-plugin-title';
   titleEl.textContent = (pkg && (pkg.name || pkg.id)) || '已安装插件';
 
-  bar.append(returnBtn, titleEl);
+  if (typeof bar.appendChild === 'function') {
+    bar.appendChild(returnBtn);
+    bar.appendChild(titleEl);
+  } else {
+    bar.append(returnBtn, titleEl);
+  }
 
   const frame = document.createElement('iframe');
   frame.className = 'managed-plugin-frame';
   frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
   frame.setAttribute('title', titleEl.textContent);
-  frame.src = safeEntryUrl;
+  frame.src = resolveAssetHref(safeEntryUrl, assetBase);
 
-  wrapper.append(bar, frame);
+  if (typeof wrapper.appendChild === 'function') {
+    wrapper.appendChild(bar);
+    wrapper.appendChild(frame);
+  } else {
+    wrapper.append(bar, frame);
+  }
   root.appendChild(styles);
   root.appendChild(wrapper);
   const cleanupThemeSync = syncManagedContainerTheme(container);
@@ -321,6 +396,15 @@ async function openManagedPlugin(pkg) {
     showToast('插件入口地址不合法');
     return;
   }
+  const hostChannel = resolveHostChannel();
+  const assetBase = resolveAssetBase();
+  if (hostChannel === 'lan_browser') {
+    const directHref = resolveAssetHref(safeEntryUrl, assetBase);
+    if (typeof window !== 'undefined' && window.location && typeof window.location.assign === 'function') {
+      window.location.assign(directHref);
+      return;
+    }
+  }
   const seq = ++openPluginSeq;
   const pluginUrl = safeEntryUrl.split('#')[0];
   try {
@@ -331,7 +415,7 @@ async function openManagedPlugin(pkg) {
         fetchOpts.headers = { 'X-Hub-Session': hubSession };
       }
     }
-    const response = await fetch(pluginUrl, fetchOpts);
+    const response = await fetch(resolveAssetHref(pluginUrl, assetBase), fetchOpts);
     if (seq !== openPluginSeq) return;
     if (!response.ok) {
       let errMsg = '无法打开插件';
@@ -355,7 +439,21 @@ async function openManagedPlugin(pkg) {
     const basePathMeta = safeBasePath ? safeBasePath.split(/[?#]/)[0].replace(/\/+$/, '') : '';
     const session = page.querySelector('meta[name="session-token"]')?.content || '';
     const csrf = page.querySelector('meta[name="csrf-token"]')?.content || '';
-    const shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '';
+    const rawMarketMeta = page.querySelector('meta[name="plugin-market-path"]')?.content?.trim() || '';
+    const safeMarketMeta = rawMarketMeta && rawMarketMeta.startsWith('/') ? rawMarketMeta : (hubPrefix ? `${hubPrefix}/` : '/');
+    let shellSelector = '';
+    switch (hostChannel) {
+      case 'desktop_micro_app':
+        shellSelector =
+          page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() ||
+          page.querySelector('meta[name="plugin-inline-selector"]')?.content?.trim() ||
+          '';
+        break;
+      case 'mobile_app_webview':
+      default:
+        shellSelector = page.querySelector('meta[name="plugin-shell-selector"]')?.content?.trim() || '';
+        break;
+    }
     const hasInlineBase = Boolean(basePathMeta && shellSelector);
     const inlineShell = hasInlineBase ? page.querySelector(shellSelector) : null;
 
@@ -375,7 +473,6 @@ async function openManagedPlugin(pkg) {
     }
 
     const pluginId = inferPluginId(pkg, basePathMeta, pluginUrl);
-    const assetBase = globalThis.__MICRO_APP_PUBLIC_PATH__ || window.location?.href || '';
     const versionKey = String(pkg.installedVersion || 'latest');
     const assetVersion = encodeURIComponent(versionKey);
     const cacheKey = `${pluginId || basePathMeta}@${versionKey}`;
@@ -450,6 +547,8 @@ async function openManagedPlugin(pkg) {
     try {
       unmountAdapter = uiAdapter.mount(root, {
         basePath: basePathMeta,
+        marketPath: safeMarketMeta,
+        assetBase,
         session,
         csrf,
         onReturn: () => {

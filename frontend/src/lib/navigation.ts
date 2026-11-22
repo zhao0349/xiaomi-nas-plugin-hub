@@ -1,4 +1,5 @@
 export type HostEntryMode = 'app-embedded' | 'lan-direct';
+export type FrontendHostChannel = 'desktop_micro_app' | 'mobile_app_webview' | 'lan_browser';
 
 export type CapabilityState = 'supported' | 'unsupported' | 'insecure_context' | 'unknown';
 
@@ -89,23 +90,62 @@ export function buildHubResourceUrl(prefix: string, relativePath: string): strin
  * Note: Used strictly for navigation/container mounting and entry display, NEVER as authentication
  * and NEVER to preemptively disable CSS/Web capabilities.
  */
+/**
+ * Classifies the active frontend entry channel into three mutually exclusive modes:
+ * - `desktop_micro_app`: Windows Xiaomi NAS desktop Electron/micro-app shell
+ * - `mobile_app_webview`: Mobile Xiaomi App WebView proxied via `/plugin/<uid>/pluginhub/`
+ * - `lan_browser`: Direct LAN browser access (e.g. `https://<nas>:18443/`)
+ */
+export function detectFrontendHostChannel(
+  win?: {
+    location?: { pathname?: string; protocol?: string };
+    __MICRO_APP_ENVIRONMENT__?: unknown;
+    __MICRO_APP_PUBLIC_PATH__?: unknown;
+  },
+  injectedBasePath?: string | null,
+): FrontendHostChannel {
+  const target = win ?? (typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : undefined);
+  if (!target) {
+    const trimmedInjected = (injectedBasePath ?? '').trim();
+    if (/^\/[A-Za-z]:\/plugin\//.test(trimmedInjected)) {
+      return 'desktop_micro_app';
+    }
+    if (HUB_PATH_REGEX.test(trimmedInjected) || trimmedInjected.startsWith('/plugin/')) {
+      return 'mobile_app_webview';
+    }
+    return 'lan_browser';
+  }
+  const loc = target.location as { pathname?: string; protocol?: string } | undefined;
+  const pathname = loc?.pathname ?? '';
+  const protocol = (loc?.protocol ?? '').toLowerCase();
+  if (
+    Boolean(target.__MICRO_APP_ENVIRONMENT__) ||
+    Boolean(target.__MICRO_APP_PUBLIC_PATH__) ||
+    protocol === 'file:' ||
+    /^\/[A-Za-z]:\/plugin\//.test(pathname)
+  ) {
+    return 'desktop_micro_app';
+  }
+  const trimmedInjected = (injectedBasePath ?? '').trim();
+  if (
+    HUB_PATH_REGEX.test(pathname) ||
+    /^\/[A-Za-z]:\/plugin\//.test(trimmedInjected) ||
+    HUB_PATH_REGEX.test(trimmedInjected) ||
+    trimmedInjected.startsWith('/plugin/')
+  ) {
+    return /^\/[A-Za-z]:\/plugin\//.test(trimmedInjected)
+      ? 'desktop_micro_app'
+      : 'mobile_app_webview';
+  }
+  return 'lan_browser';
+}
+
 export function detectHostEnvironment(win?: {
-  location?: { pathname?: string };
+  location?: { pathname?: string; protocol?: string };
   __MICRO_APP_ENVIRONMENT__?: unknown;
   __MICRO_APP_PUBLIC_PATH__?: unknown;
 }): HostEntryMode {
-  const target = win ?? (typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : undefined);
-  if (!target) {
-    return 'lan-direct';
-  }
-  if (Boolean(target.__MICRO_APP_ENVIRONMENT__) || Boolean(target.__MICRO_APP_PUBLIC_PATH__)) {
-    return 'app-embedded';
-  }
-  const pathname = (target.location as { pathname?: string } | undefined)?.pathname ?? '';
-  if (/^\/[A-Za-z]:\/plugin\//.test(pathname) || HUB_PATH_REGEX.test(pathname)) {
-    return 'app-embedded';
-  }
-  return 'lan-direct';
+  return detectFrontendHostChannel(win) === 'lan_browser' ? 'lan-direct' : 'app-embedded';
 }
 
 /**

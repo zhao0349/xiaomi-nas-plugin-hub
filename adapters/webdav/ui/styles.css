@@ -2825,6 +2825,19 @@ html {
   color: var(--text-primary, #0F172A);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+:host :focus-visible {
+  outline: 2px solid var(--accent-primary, #1664FF);
+  outline-offset: 2px;
+}
+
+.m5c-workbench-mount {
+  display: block;
+  width: 100%;
+  min-height: 100vh;
 }
 
 .managed-plugin-host {

@@ -140,6 +140,7 @@ export interface DeviceManagerMountContext {
   basePath?: string;
   session?: string;
   csrf?: string;
+  assetBase?: string;
   onReturn?: (() => void) | null;
   shadowHost?: HTMLElement | ShadowRoot | null;
   initialLive?: LiveSnapshotPayload | null;
@@ -151,6 +152,7 @@ export interface DeviceManagerRuntimeEnv {
   basePath: string;
   sessionToken: string;
   csrfToken: string;
+  assetBase?: string;
   clientId?: string;
   fetchImpl?: typeof fetch;
   setIntervalImpl?: (handler: () => void, timeoutMs: number) => unknown;
@@ -261,12 +263,23 @@ export function resolveMetaToken(
   return '';
 }
 
-export function buildApiUrl(basePath: string, relPath: string): string {
+export function buildApiUrl(basePath: string, relPath: string, assetBase?: string): string {
   const cleanRel = relPath.replace(/^\/+/, '');
-  if (!basePath) {
-    return `./${cleanRel}`;
+  const resolvedPath = !basePath
+    ? `./${cleanRel}`
+    : `${basePath.replace(/\/+$/, '')}/${cleanRel}`;
+  const trimmedAssetBase = (assetBase ?? '').trim();
+  if (trimmedAssetBase && typeof URL === 'function') {
+    try {
+      const parsed = new URL(trimmedAssetBase);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return new URL(resolvedPath, parsed.href).href;
+      }
+    } catch {
+      // Ignore malformed assetBase and fall back to relative path
+    }
   }
-  return `${basePath.replace(/\/+$/, '')}/${cleanRel}`;
+  return resolvedPath;
 }
 
 interface InFlightRequestControl {
@@ -446,7 +459,7 @@ export function createDeviceManagerRuntimeController(
             reject(new Error(`${defaultErrorPrefix}超时`));
           }, timeoutMs);
 
-          fetchFn(buildApiUrl(env.basePath, relPath), {
+          fetchFn(buildApiUrl(env.basePath, relPath, env.assetBase), {
             method: 'GET',
             credentials: 'same-origin',
             cache: 'no-store',
@@ -575,7 +588,7 @@ export function createDeviceManagerRuntimeController(
           reject(new Error('UPS 策略提交结果待确认，正在同步服务端状态…'));
         }, policyTimeoutMs);
 
-        fetchFn(buildApiUrl(env.basePath, 'api/ups/policy'), {
+        fetchFn(buildApiUrl(env.basePath, 'api/ups/policy', env.assetBase), {
           method: 'POST',
           credentials: 'same-origin',
           cache: 'no-store',
@@ -819,6 +832,7 @@ export const DeviceManagerWorkbench: React.FC<{
       basePath,
       sessionToken,
       csrfToken,
+      assetBase: context?.assetBase,
       onLiveUpdate: (updater) => setLive(updater),
       onDetailsUpdate: (nextDetails) => setDetails(nextDetails),
       onToast: showToast,
@@ -835,7 +849,7 @@ export const DeviceManagerWorkbench: React.FC<{
         controllerRef.current = null;
       }
     };
-  }, [basePath, csrfToken, sessionToken, showToast]);
+  }, [basePath, context?.assetBase, csrfToken, sessionToken, showToast]);
 
   const handleManualRefresh = useCallback(async () => {
     if (!controllerRef.current) {
@@ -1677,14 +1691,37 @@ export function mountHyperGlassDeviceManager(
 }
 
 export function registerGlobalDeviceManagerMount(): void {
+  type DmRegistryGlobal = {
+    __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
+    XiaomiNasPluginUI?: Record<string, { mount: typeof mountHyperGlassDeviceManager }>;
+    rawWindow?: DmRegistryGlobal;
+    proxyWindow?: DmRegistryGlobal;
+  };
+  const targets: Array<DmRegistryGlobal | undefined> = [];
   if (typeof globalThis !== 'undefined') {
-    const g = globalThis as unknown as {
-      __HyperGlassDeviceManagerMount?: typeof mountHyperGlassDeviceManager;
-      XiaomiNasPluginUI?: Record<string, { mount: typeof mountHyperGlassDeviceManager }>;
-    };
-    g.__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
-    g.XiaomiNasPluginUI = g.XiaomiNasPluginUI ?? {};
-    g.XiaomiNasPluginUI.devicemanager = { mount: mountHyperGlassDeviceManager };
+    targets.push(globalThis as unknown as DmRegistryGlobal);
+  }
+  if (typeof window !== 'undefined') {
+    const winObj = window as unknown as DmRegistryGlobal;
+    targets.push(winObj);
+    try {
+      if (winObj.rawWindow) targets.push(winObj.rawWindow);
+      if (winObj.proxyWindow) targets.push(winObj.proxyWindow);
+    } catch {
+      // Ignore sandbox bridge getter errors
+    }
+  }
+  const seen = new Set<DmRegistryGlobal>();
+  for (const g of targets) {
+    if (!g || seen.has(g)) continue;
+    seen.add(g);
+    try {
+      g.__HyperGlassDeviceManagerMount = mountHyperGlassDeviceManager;
+      g.XiaomiNasPluginUI = g.XiaomiNasPluginUI ?? {};
+      g.XiaomiNasPluginUI.devicemanager = { mount: mountHyperGlassDeviceManager };
+    } catch {
+      // Ignore read-only global realm errors
+    }
   }
 }
 

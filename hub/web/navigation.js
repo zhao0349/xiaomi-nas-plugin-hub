@@ -49,7 +49,43 @@
     }
     return `${cleanPrefix}/${safeRel}`;
   }
-  const api = { basePrefix, resourceUrl };
+  const HUB_PATH_REGEX = /(\/plugin\/[^/]+\/pluginhub)(?:\/|$)/;
+
+  function hostChannel(win, injectedBasePath) {
+    const target = win || (typeof window !== 'undefined' ? window : null);
+    const trimmedInjected = String(injectedBasePath || '').trim();
+    if (!target) {
+      if (/^\/[A-Za-z]:\/plugin\//.test(trimmedInjected)) return 'desktop_micro_app';
+      if (HUB_PATH_REGEX.test(trimmedInjected) || trimmedInjected.startsWith('/plugin/')) {
+        return 'mobile_app_webview';
+      }
+      return 'lan_browser';
+    }
+    const loc = target.location || {};
+    const pathname = String(loc.pathname || '');
+    const protocol = String(loc.protocol || '').toLowerCase();
+    if (
+      Boolean(target.__MICRO_APP_ENVIRONMENT__) ||
+      Boolean(target.__MICRO_APP_PUBLIC_PATH__) ||
+      Boolean(globalThis.__MICRO_APP_ENVIRONMENT__) ||
+      Boolean(globalThis.__MICRO_APP_PUBLIC_PATH__) ||
+      protocol === 'file:' ||
+      /^\/[A-Za-z]:\/plugin\//.test(pathname) ||
+      /^\/[A-Za-z]:\/plugin\//.test(trimmedInjected)
+    ) {
+      return 'desktop_micro_app';
+    }
+    if (
+      HUB_PATH_REGEX.test(pathname) ||
+      HUB_PATH_REGEX.test(trimmedInjected) ||
+      trimmedInjected.startsWith('/plugin/')
+    ) {
+      return 'mobile_app_webview';
+    }
+    return 'lan_browser';
+  }
+
+  const api = { basePrefix, resourceUrl, hostChannel };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.HubNavigation = api;
 })(globalThis);
