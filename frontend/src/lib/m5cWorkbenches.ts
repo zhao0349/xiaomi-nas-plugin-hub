@@ -518,11 +518,76 @@ export interface DockerUnconfirmedComposeDeploymentItem {
   updatedAt: number;
 }
 
+export type DockerComposeEngineSource =
+  | 'native_plugin'
+  | 'managed_binary'
+  | 'external_binary'
+  | 'missing';
+
+export interface DockerComposeEngineStatus {
+  available: boolean;
+  source: DockerComposeEngineSource;
+  version: string;
+  managedInstalled: boolean;
+  canUninstallManaged: boolean;
+  binaryPath: string;
+  managedBinaryPath: string;
+  defaultRelease: {
+    version: string;
+    url: string;
+    sha256: string;
+  };
+}
+
 export interface DockerOverviewSnapshot {
   containers: DockerContainerItem[];
   images: DockerImageItem[];
   composeStacks: DockerComposeStackItem[];
   unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[];
+  composeEngine: DockerComposeEngineStatus | null;
+}
+
+export function normalizeDockerComposeEnginePayload(
+  raw: unknown,
+): DockerComposeEngineStatus | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawSource = String(obj.source ?? 'missing');
+  const source: DockerComposeEngineSource =
+    rawSource === 'native_plugin' ||
+    rawSource === 'managed_binary' ||
+    rawSource === 'external_binary'
+      ? rawSource
+      : 'missing';
+  const rawDefault =
+    obj.defaultRelease && typeof obj.defaultRelease === 'object'
+      ? (obj.defaultRelease as Record<string, unknown>)
+      : {};
+  return {
+    available: Boolean(obj.available),
+    source,
+    version: String(obj.version ?? ''),
+    managedInstalled: Boolean(obj.managedInstalled),
+    canUninstallManaged:
+      obj.canUninstallManaged !== undefined
+        ? Boolean(obj.canUninstallManaged)
+        : Boolean(obj.managedInstalled),
+    binaryPath: String(obj.binaryPath ?? ''),
+    managedBinaryPath: String(obj.managedBinaryPath ?? '/data/plugin/dockerctl/bin/docker-compose'),
+    defaultRelease: {
+      version: String(rawDefault.version ?? 'v2.40.3'),
+      url: String(
+        rawDefault.url ??
+          'https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64',
+      ),
+      sha256: String(
+        rawDefault.sha256 ??
+          'd26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137',
+      ),
+    },
+  };
 }
 
 export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSnapshot | null {
@@ -610,7 +675,8 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
         })
         .filter((u) => Boolean(u.name))
     : [];
-  return { containers, images, composeStacks, unconfirmedComposeDeployments };
+  const composeEngine = normalizeDockerComposeEnginePayload(obj.composeEngine);
+  return { containers, images, composeStacks, unconfirmedComposeDeployments, composeEngine };
 }
 
 export function isProtectedDockerContainer(containerName: string): boolean {

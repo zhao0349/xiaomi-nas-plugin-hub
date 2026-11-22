@@ -18,12 +18,17 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime
+import hashlib
+import http.client
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -54,6 +59,19 @@ IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,255}$")
 STACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 OPERATION_ID_RE = re.compile(r"^dk-op-[0-9a-f]{12}$")
 MAX_RETAINED_OPERATIONS = 64
+DEFAULT_COMPOSE_VERSION = "v2.40.3"
+DEFAULT_COMPOSE_ARM64_URL = (
+    "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64"
+)
+DEFAULT_COMPOSE_ARM64_SHA256 = "d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137"
+MAX_COMPOSE_DOWNLOAD_BYTES = 128 * 1024 * 1024
+MAX_COMPOSE_REDIRECTS = 5
+EXTERNAL_COMPOSE_SEARCH_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+COMPOSE_VERSION_TOKEN_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:[-+._A-Za-z0-9]+)?\b")
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
+_IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 CAP_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -1669,6 +1687,407 @@ def _parse_iso_timestamp_ms(raw_ts: str) -> int:
         return 0
 
 
+
+def _unwrap_compose_ips(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            out.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            out.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            out.extend(ip_obj.teredo)
+        ip_int = int(ip_obj)
+        if (ip_int >> 32) == 0xFFFF_0000:
+            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+        if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
+            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+    return out
+
+
+def _is_forbidden_compose_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        not ip_obj.is_global
+        or ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or getattr(ip_obj, "is_site_local", False)
+        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
+        or (
+            isinstance(ip_obj, ipaddress.IPv6Address)
+            and (ip_obj in _IPV6_COMPAT_NETWORK or ip_obj in _IPV6_LOCAL_NAT64_NETWORK)
+        )
+    )
+
+
+def normalize_optional_sha256(raw: str | None) -> str | None:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.lower().startswith("sha256:"):
+        cleaned = cleaned[7:].strip()
+    cleaned = cleaned.lower()
+    if not SHA256_HEX_RE.fullmatch(cleaned):
+        raise SecurityBoundaryError(
+            "INVALID_SHA256",
+            "SHA-256 校验摘要格式无效（必须为 64 位十六进制字符，可带 sha256: 前缀）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return cleaned
+
+
+def validate_compose_download_url(
+    raw_url: str,
+    *,
+    resolve_dns: bool = True,
+    dns_resolver: Callable[..., Any] = socket.getaddrinfo,
+) -> tuple[str, str, int, str, list[tuple[int, int, int, str, tuple[Any, ...]]]]:
+    cleaned = str(raw_url or "").strip()
+    if not cleaned or len(cleaned) > 2048 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址为空、过长或包含非法控制字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址格式无效",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址仅允许 https:// 协议且必须包含有效主机名",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址端口超出合法范围",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if "\\" in parsed.netloc or "\\" in parsed.hostname:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址主机名包含非法反斜杠",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if parsed.username or parsed.password:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址不允许内嵌认证凭据",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    raw_host = parsed.hostname
+    try:
+        host = raw_host.strip("[]").encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址主机名编码无效",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if not host or "%" in raw_host or "%" in host:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_URL",
+            "Compose 下载地址主机名包含非法字符或作用域标识",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if (
+        host in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback")
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".lan")
+    ):
+        raise SecurityBoundaryError(
+            "SSRF_DOWNLOAD_DENIED",
+            "禁止从本机或局域网内部域名下载 Compose 二进制文件",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    def _assert_public_ip(ip_str: str) -> None:
+        clean_ip = ip_str.split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(clean_ip)
+        if any(_is_forbidden_compose_ip(cand) for cand in _unwrap_compose_ips(ip_obj)):
+            raise SecurityBoundaryError(
+                "SSRF_DOWNLOAD_DENIED",
+                "禁止向回环、私网、链路本地或非公网地址发起 Compose 下载请求",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+    port = int(raw_port) if raw_port is not None else 443
+    request_target = parsed.path or "/"
+    if parsed.query:
+        request_target = f"{request_target}?{parsed.query}"
+
+    is_ip_literal = False
+    try:
+        _assert_public_ip(host)
+        is_ip_literal = True
+    except ValueError:
+        pass
+
+    pinned_addrs: list[tuple[int, int, int, str, tuple[Any, ...]]] = []
+    if resolve_dns:
+        try:
+            infos = list(dns_resolver(host, port, 0, socket.SOCK_STREAM))
+        except OSError as exc:
+            raise SecurityBoundaryError(
+                "COMPOSE_DOWNLOAD_FAILED",
+                f"无法解析 Compose 下载源域名 {host}: {exc}",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+        if not infos:
+            raise SecurityBoundaryError(
+                "COMPOSE_DOWNLOAD_FAILED",
+                f"Compose 下载源域名 {host} 未返回可用 IP 地址",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        for family, socktype, proto, canonname, sockaddr in infos:
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0])
+            _assert_public_ip(raw_ip)
+            pinned_addrs.append((family, socktype, proto, canonname, sockaddr))
+        if not pinned_addrs:
+            raise SecurityBoundaryError(
+                "COMPOSE_DOWNLOAD_FAILED",
+                f"Compose 下载源域名 {host} 未解析到可连接地址",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+    elif is_ip_literal:
+        ip_obj = ipaddress.ip_address(host)
+        fam = socket.AF_INET6 if isinstance(ip_obj, ipaddress.IPv6Address) else socket.AF_INET
+        sockaddr = (host, port, 0, 0) if fam == socket.AF_INET6 else (host, port)
+        pinned_addrs.append((fam, socket.SOCK_STREAM, 0, "", sockaddr))
+
+    return cleaned, host, port, request_target, pinned_addrs
+
+
+def _connect_pinned_compose_socket(
+    pinned_addrs: list[tuple[int, int, int, str, tuple[Any, ...]]],
+    timeout: float | None,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in pinned_addrs:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+                sock.settimeout(timeout)
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError("未找到可连接的已校验地址")
+
+
+def verify_elf64_aarch64_binary(binary_path: Path) -> None:
+    if binary_path.is_symlink() or not binary_path.is_file():
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            "下载的 Compose 文件缺失或为非法符号链接",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    try:
+        with binary_path.open("rb") as fp:
+            header = fp.read(20)
+    except OSError as exc:
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            f"无法读取已下载的 Compose 二进制头: {exc}",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if len(header) < 20 or header[:4] != b"\x7fELF":
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            "下载的文件不是有效的 ELF 可执行文件（魔数校验失败）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    ei_class = header[4]
+    ei_data = header[5]
+    if ei_class != 2 or ei_data not in (1, 2):
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            "下载的文件不是 64 位 ELF 可执行文件（EI_CLASS 必须为 ELFCLASS64）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    endian = "little" if ei_data == 1 else "big"
+    e_machine = int.from_bytes(header[18:20], endian)
+    if e_machine != 183:
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            f"下载的 ELF 二进制架构不匹配（期望 AArch64/e_machine=183，实际 {e_machine}）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+
+def download_compose_binary_to_file(
+    url: str,
+    dest_tmp: Path,
+    max_bytes: int = MAX_COMPOSE_DOWNLOAD_BYTES,
+    *,
+    timeout_sec: float = 30.0,
+    dns_resolver: Callable[..., Any] = socket.getaddrinfo,
+) -> tuple[str, int, str]:
+    current_url = url
+    ssl_ctx = ssl.create_default_context()
+    for hop in range(MAX_COMPOSE_REDIRECTS + 1):
+        clean_url, host, port, req_target, pinned_addrs = validate_compose_download_url(
+            current_url,
+            resolve_dns=True,
+            dns_resolver=dns_resolver,
+        )
+
+        class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                raw_sock = _connect_pinned_compose_socket(
+                    pinned_addrs,
+                    self.timeout,
+                    self.source_address,
+                )
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+        conn = _PinnedHTTPSConnection(host, port, timeout=timeout_sec, context=ssl_ctx)
+        try:
+            conn.request(
+                "GET",
+                req_target,
+                headers={
+                    "User-Agent": "xiaomi-nas-plugin-hub-dockerctl/1.0",
+                    "Accept": "application/octet-stream, */*",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                location = (resp.getheader("Location") or "").strip()
+                resp.read()
+                if not location or hop >= MAX_COMPOSE_REDIRECTS:
+                    raise SecurityBoundaryError(
+                        "COMPOSE_DOWNLOAD_FAILED",
+                        "Compose 下载重定向次数过多或缺少目标地址",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                current_url = urllib.parse.urljoin(clean_url, location)
+                continue
+            if resp.status != 200:
+                raise SecurityBoundaryError(
+                    "COMPOSE_DOWNLOAD_FAILED",
+                    f"下载 Compose 二进制失败（上游 HTTP {resp.status}）",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+            raw_cl = (resp.getheader("Content-Length") or "").strip()
+            if raw_cl:
+                try:
+                    if int(raw_cl) > max_bytes:
+                        raise SecurityBoundaryError(
+                            "COMPOSE_DOWNLOAD_TOO_LARGE",
+                            f"Compose 二进制体积超过上限（最大允许 {max_bytes // (1024 * 1024)} MiB）",
+                            int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+                        )
+                except ValueError:
+                    pass
+            hasher = hashlib.sha256()
+            total_bytes = 0
+            open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_BINARY"):
+                open_flags |= os.O_BINARY
+            fd = os.open(dest_tmp, open_flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as out_fp:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            raise SecurityBoundaryError(
+                                "COMPOSE_DOWNLOAD_TOO_LARGE",
+                                f"Compose 二进制体积超过上限（最大允许 {max_bytes // (1024 * 1024)} MiB）",
+                                int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+                            )
+                        hasher.update(chunk)
+                        out_fp.write(chunk)
+                    out_fp.flush()
+                    os.fsync(out_fp.fileno())
+            except Exception:
+                try:
+                    dest_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            if total_bytes <= 0:
+                try:
+                    dest_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise SecurityBoundaryError(
+                    "COMPOSE_DOWNLOAD_FAILED",
+                    "下载的 Compose 文件内容为空",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+            return hasher.hexdigest(), total_bytes, clean_url
+        except SecurityBoundaryError:
+            raise
+        except ssl.SSLError as exc:
+            raise SecurityBoundaryError(
+                "COMPOSE_TLS_VERIFY_FAILED",
+                f"Compose 下载源 TLS 证书校验失败: {exc}",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise SecurityBoundaryError(
+                "COMPOSE_DOWNLOAD_FAILED",
+                f"下载 Compose 二进制网络异常: {exc}",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    raise SecurityBoundaryError(
+        "COMPOSE_DOWNLOAD_FAILED",
+        "Compose 下载未能完成",
+        int(HTTPStatus.BAD_GATEWAY),
+    )
+
+
+def _parse_compose_version_output(stdout: str) -> str:
+    for line in (stdout or "").splitlines():
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        match = COMPOSE_VERSION_TOKEN_RE.search(cleaned)
+        if match:
+            tok = match.group(0)
+            return tok if tok.startswith("v") else f"v{tok}"
+        return cleaned[:80]
+    return ""
+
+
 class DockerCtlBackend:
     """Zero-trust Docker management backend enforcing miot_central protection and data-pool mount sandboxing."""
 
@@ -1680,16 +2099,22 @@ class DockerCtlBackend:
         pool_mount: Path,
         owner_id: str = "u10001",
         docker_bin: str = "/data/docker/docker",
+        compose_bin_dir: Path | None = None,
         cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
         wall_clock: Callable[[], float] = time.time,
         require_pool_ready: bool = True,
         require_pool_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
         http_long_op_wait_sec: float = 45.0,
+        external_compose_which: Callable[[], str | None] | None = None,
+        compose_downloader: Callable[[str, Path, int], tuple[str, int, str]] | None = None,
+        compose_dns_resolver: Callable[..., Any] = socket.getaddrinfo,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
+        self.compose_bin_dir = compose_bin_dir if compose_bin_dir is not None else (self.state_dir / "bin")
         self.image_meta_file = self.state_dir / "image-metadata.json"
+        self.compose_meta_file = self.state_dir / "compose-engine-meta.json"
         self.sandbox = DataPoolSandbox(
             pool_mount=pool_mount,
             owner_id=owner_id,
@@ -1701,8 +2126,16 @@ class DockerCtlBackend:
         self.cmd_runner = cmd_runner
         self.wall_clock = wall_clock
         self.http_long_op_wait_sec = max(0.0, float(http_long_op_wait_sec))
+        self._external_compose_which = (
+            external_compose_which
+            if external_compose_which is not None
+            else (lambda: shutil.which("docker-compose", path=EXTERNAL_COMPOSE_SEARCH_PATH))
+        )
+        self._compose_downloader = compose_downloader
+        self._compose_dns_resolver = compose_dns_resolver
         self._lock = threading.RLock()
         self._pull_semaphore = threading.BoundedSemaphore(1)
+        self._compose_engine_lock = threading.Lock()
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
@@ -2237,6 +2670,300 @@ class DockerCtlBackend:
     def list_presets(self) -> list[dict[str, Any]]:
         return list(build_curated_app_presets(self.sandbox.default_logical_root))
 
+    def _managed_compose_bin_path(self) -> Path:
+        return self.compose_bin_dir / "docker-compose"
+
+    def _is_managed_compose_regular_file(self) -> bool:
+        try:
+            if self.compose_bin_dir.is_symlink():
+                return False
+            managed_bin = self._managed_compose_bin_path()
+            if managed_bin.is_symlink():
+                return False
+            return managed_bin.is_file()
+        except OSError:
+            return False
+
+    def _load_compose_engine_meta(self) -> dict[str, Any] | None:
+        raw = read_private_json(self.compose_meta_file)
+        return raw if isinstance(raw, dict) else None
+
+    def _probe_compose_engine(self) -> tuple[dict[str, Any], list[str] | None, str]:
+        managed_bin = self._managed_compose_bin_path()
+        managed_installed = self._is_managed_compose_regular_file()
+        meta = self._load_compose_engine_meta() if managed_installed else None
+        base_payload: dict[str, Any] = {
+            "available": False,
+            "source": "missing",
+            "version": "",
+            "managedInstalled": managed_installed,
+            "canUninstallManaged": managed_installed,
+            "binaryPath": "",
+            "managedBinaryPath": str(managed_bin),
+            "defaultRelease": {
+                "version": DEFAULT_COMPOSE_VERSION,
+                "url": DEFAULT_COMPOSE_ARM64_URL,
+                "sha256": DEFAULT_COMPOSE_ARM64_SHA256,
+            },
+        }
+        if meta:
+            base_payload["managedSourceMode"] = str(meta.get("sourceMode") or "official")
+            base_payload["managedSha256"] = str(meta.get("sha256") or "")
+
+        rc, out, native_err = self.cmd_runner([self.docker_bin, "compose", "version"], 10.0)
+        if rc == 0:
+            payload = dict(base_payload)
+            payload["available"] = True
+            payload["source"] = "native_plugin"
+            payload["version"] = _parse_compose_version_output(out)
+            payload["binaryPath"] = f"{self.docker_bin} compose"
+            return payload, [self.docker_bin, "compose"], ""
+
+        if managed_installed and os.access(managed_bin, os.X_OK):
+            m_rc, m_out, _ = self.cmd_runner([str(managed_bin), "version"], 10.0)
+            if m_rc == 0:
+                payload = dict(base_payload)
+                payload["available"] = True
+                payload["source"] = "managed_binary"
+                payload["version"] = _parse_compose_version_output(m_out) or str(
+                    (meta or {}).get("version") or ""
+                )
+                payload["binaryPath"] = str(managed_bin)
+                return payload, [str(managed_bin)], ""
+
+        ext_bin = (self._external_compose_which() or "").strip()
+        if ext_bin:
+            same_as_managed = False
+            try:
+                same_as_managed = Path(ext_bin).resolve() == managed_bin.resolve()
+            except OSError:
+                same_as_managed = ext_bin == str(managed_bin)
+            if not same_as_managed:
+                e_rc, e_out, _ = self.cmd_runner([ext_bin, "version"], 10.0)
+                if e_rc == 0:
+                    payload = dict(base_payload)
+                    payload["available"] = True
+                    payload["source"] = "external_binary"
+                    payload["version"] = _parse_compose_version_output(e_out)
+                    payload["binaryPath"] = ext_bin
+                    return payload, [ext_bin], ""
+
+        return base_payload, None, native_err
+
+    def detect_compose_engine(self) -> dict[str, Any]:
+        payload, _, _ = self._probe_compose_engine()
+        return payload
+
+    def install_compose_engine(
+        self,
+        *,
+        source_mode: str = "official",
+        custom_url: str = "",
+        expected_sha256: str = "",
+        _operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        mode = (source_mode or "official").strip().lower()
+        if mode not in ("official", "custom"):
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_SOURCE_MODE",
+                "安装源模式仅支持 official 或 custom",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if mode == "official":
+            target_url = DEFAULT_COMPOSE_ARM64_URL
+            required_sha256: str | None = DEFAULT_COMPOSE_ARM64_SHA256
+        else:
+            target_url = (custom_url or "").strip()
+            validate_compose_download_url(target_url, resolve_dns=False)
+            required_sha256 = normalize_optional_sha256(expected_sha256)
+
+        owns_op = _operation_id is None
+        if owns_op:
+            op_id, _ = self._create_operation(kind="compose_engine_install", target=mode)
+        else:
+            op_id = _operation_id
+
+        acquired = self._compose_engine_lock.acquire(blocking=False)
+        if not acquired:
+            exc = SecurityBoundaryError(
+                "COMPOSE_ENGINE_BUSY",
+                "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+            if owns_op:
+                self._finish_operation_error(op_id, exc)
+            raise exc
+
+        tmp_bin: Path | None = None
+        try:
+            if self.compose_bin_dir.is_symlink():
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "受管 Compose 目录不能为符号链接",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            bin_dir = ensure_private_dir(self.compose_bin_dir, mode=0o755)
+            managed_bin = bin_dir / "docker-compose"
+            if managed_bin.is_symlink():
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "受管 Compose 目标文件不能为符号链接",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            tmp_bin = bin_dir / f".docker-compose.download.{secrets.token_hex(6)}.tmp"
+            if self._compose_downloader is not None:
+                actual_sha256, downloaded_bytes, final_url = self._compose_downloader(
+                    target_url,
+                    tmp_bin,
+                    MAX_COMPOSE_DOWNLOAD_BYTES,
+                )
+            else:
+                actual_sha256, downloaded_bytes, final_url = download_compose_binary_to_file(
+                    target_url,
+                    tmp_bin,
+                    MAX_COMPOSE_DOWNLOAD_BYTES,
+                    dns_resolver=self._compose_dns_resolver,
+                )
+
+            if required_sha256 and actual_sha256.lower() != required_sha256.lower():
+                raise SecurityBoundaryError(
+                    "COMPOSE_SHA256_MISMATCH",
+                    "下载的 Compose 二进制 SHA-256 校验不匹配，已中止安装并清理临时文件",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+
+            verify_elf64_aarch64_binary(tmp_bin)
+            os.chmod(tmp_bin, 0o755)
+
+            smoke_rc, smoke_out, smoke_err = self.cmd_runner([str(tmp_bin), "version"], 15.0)
+            if smoke_rc != 0:
+                detail = (smoke_err or smoke_out or "").strip()[:200]
+                raise SecurityBoundaryError(
+                    "COMPOSE_ENGINE_SMOKE_FAILED",
+                    f"受管 Compose 二进制冒烟检查失败（version 退出码 {smoke_rc}）{f': {detail}' if detail else ''}",
+                    int(HTTPStatus.UNPROCESSABLE_ENTITY),
+                )
+
+            if managed_bin.is_symlink():
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "受管 Compose 目标文件不能为符号链接",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            os.replace(tmp_bin, managed_bin)
+            tmp_bin = None
+            installed_ver = _parse_compose_version_output(smoke_out) or (
+                DEFAULT_COMPOSE_VERSION if mode == "official" else ""
+            )
+            atomic_write_private_json(
+                self.compose_meta_file,
+                {
+                    "sourceMode": mode,
+                    "url": target_url,
+                    "finalUrl": final_url,
+                    "sha256": actual_sha256.lower(),
+                    "bytes": int(downloaded_bytes),
+                    "version": installed_ver,
+                    "binaryPath": str(managed_bin),
+                    "installedAtMs": int(self.wall_clock() * 1000),
+                },
+                mode=0o600,
+            )
+            engine_status = self.detect_compose_engine()
+            res = {
+                "ok": True,
+                "composeEngine": engine_status,
+                "installedVersion": installed_ver,
+                "sha256": actual_sha256.lower(),
+                "bytes": int(downloaded_bytes),
+                "operationId": op_id,
+                "operationStatus": "succeeded",
+            }
+            if owns_op:
+                self._finish_operation_success(op_id, res)
+            return res
+        except Exception as exc:
+            if owns_op:
+                self._finish_operation_error(op_id, exc)
+            raise
+        finally:
+            if tmp_bin is not None:
+                try:
+                    if not tmp_bin.is_symlink():
+                        tmp_bin.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._compose_engine_lock.release()
+
+    def start_compose_engine_install_operation(
+        self,
+        *,
+        source_mode: str = "official",
+        custom_url: str = "",
+        expected_sha256: str = "",
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        mode = (source_mode or "official").strip().lower()
+        if mode not in ("official", "custom"):
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_SOURCE_MODE",
+                "安装源模式仅支持 official 或 custom",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if mode == "custom":
+            validate_compose_download_url((custom_url or "").strip(), resolve_dns=False)
+            normalize_optional_sha256(expected_sha256)
+        return self._run_tracked_operation(
+            kind="compose_engine_install",
+            target=mode,
+            wait_timeout_sec=wait_timeout_sec,
+            runner_fn=lambda op_id: self.install_compose_engine(
+                source_mode=mode,
+                custom_url=custom_url,
+                expected_sha256=expected_sha256,
+                _operation_id=op_id,
+            ),
+        )
+
+    def uninstall_compose_engine(self) -> dict[str, Any]:
+        acquired = self._compose_engine_lock.acquire(blocking=False)
+        if not acquired:
+            raise SecurityBoundaryError(
+                "COMPOSE_ENGINE_BUSY",
+                "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+        try:
+            if self.compose_bin_dir.is_symlink():
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "受管 Compose 目录不能为符号链接",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            managed_bin = self._managed_compose_bin_path()
+            if managed_bin.is_symlink():
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "受管 Compose 目标文件为符号链接，已拒绝卸载",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if not managed_bin.is_file():
+                raise SecurityBoundaryError(
+                    "COMPOSE_ENGINE_NOT_MANAGED",
+                    "当前不存在由本面板受管的 Compose 二进制文件（系统/原生引擎不可通过此处卸载）",
+                    int(HTTPStatus.CONFLICT),
+                )
+            managed_bin.unlink()
+            if not self.compose_meta_file.is_symlink():
+                self.compose_meta_file.unlink(missing_ok=True)
+            return {
+                "ok": True,
+                "removed": True,
+                "composeEngine": self.detect_compose_engine(),
+            }
+        finally:
+            self._compose_engine_lock.release()
+
     def get_overview(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
         containers = self.list_containers()
         images = self.list_images(sort_order=image_sort, containers_snapshot=containers)
@@ -2247,6 +2974,7 @@ class DockerCtlBackend:
             "images": images,
             "composeStacks": stacks,
             "unconfirmedComposeDeployments": self.list_unconfirmed_compose_deployments(),
+            "composeEngine": self.detect_compose_engine(),
             "presets": self.list_presets(),
             "operations": self.list_operations(),
         }
@@ -2682,8 +3410,18 @@ class DockerCtlBackend:
 
                             atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
 
+                        _, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
+                        if compose_cmd_prefix is None:
+                            classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
+                            if classified.code != "__UNCLASSIFIED__":
+                                raise classified
+                            raise SecurityBoundaryError(
+                                "COMPOSE_ENGINE_MISSING",
+                                "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
+                                int(HTTPStatus.CONFLICT),
+                            )
                         rc, _, err = self.cmd_runner(
-                            [self.docker_bin, "compose", "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
+                            [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
                             180.0,
                         )
                         if rc != 0:
@@ -2853,6 +3591,14 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "presets": self.dk_server.backend.list_presets()})
             return
+        if sub_path == "/api/compose/engine":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "composeEngine": self.dk_server.backend.detect_compose_engine()},
+            )
+            return
         if sub_path == "/api/operations":
             if not self._require_auth(mutate=False):
                 return
@@ -2964,6 +3710,31 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(status_code, res)
             return
 
+        if sub_path == "/api/compose/engine/install":
+            if not self._require_auth(mutate=True, risk_weight=5):
+                return
+            body = self._read_json_object(
+                max_bytes=8192,
+                allowed_keys={"sourceMode", "url", "sha256", "waitTimeoutSec"},
+            )
+            wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
+            status_code, res = self.dk_server.backend.start_compose_engine_install_operation(
+                source_mode=self._req_str(body, "sourceMode", default="official"),
+                custom_url=self._req_str(body, "url", default=""),
+                expected_sha256=self._req_str(body, "sha256", default=""),
+                wait_timeout_sec=wait_sec,
+            )
+            self._send_json(status_code, res)
+            return
+
+        if sub_path == "/api/compose/engine/uninstall":
+            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+                return
+            self._read_json_object(max_bytes=1024, allowed_keys=set())
+            res = self.dk_server.backend.uninstall_compose_engine()
+            self._send_json(HTTPStatus.OK, res)
+            return
+
         super().handle_api_post(base_prefix, sub_path)
 
 
@@ -2982,6 +3753,11 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
         "--compose-dir",
         type=Path,
         default=Path(os.environ.get("COMPOSE_DIR", "").strip() or "/data/backup/plugins/dockerctl/compose"),
+    )
+    parser.add_argument(
+        "--compose-bin-dir",
+        type=Path,
+        default=Path(os.environ.get("COMPOSE_BIN_DIR", "").strip() or "/data/plugin/dockerctl/bin"),
     )
     parser.add_argument(
         "--ui-dir",
@@ -3028,6 +3804,7 @@ def run_dockerctl_cli(argv: list[str] | None = None) -> int:
     backend = DockerCtlBackend(
         state_dir=args.state_dir,
         compose_dir=args.compose_dir,
+        compose_bin_dir=args.compose_bin_dir,
         pool_mount=args.pool_mount,
         owner_id=owner_uid,
         docker_bin=args.docker_bin,

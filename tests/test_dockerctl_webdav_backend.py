@@ -4934,5 +4934,298 @@ services:
                 self.assertNotIn(forbidden, scrubbed)
 
 
+
+    def test_hw03_compose_engine_detection_managed_install_ssrf_elf_and_uninstall(self) -> None:
+        from http import HTTPStatus
+        import hashlib
+        import socket
+        from hub.services.dockerctl_service import (
+            DEFAULT_COMPOSE_ARM64_SHA256,
+            DEFAULT_COMPOSE_ARM64_URL,
+            DEFAULT_COMPOSE_VERSION,
+            normalize_optional_sha256,
+            validate_compose_download_url,
+            verify_elf64_aarch64_binary,
+        )
+
+        def make_elf(ei_class: int = 2, ei_data: int = 1, e_machine: int = 183) -> bytes:
+            hdr = bytearray(64)
+            hdr[0:4] = b"\x7fELF"
+            hdr[4] = ei_class
+            hdr[5] = ei_data
+            hdr[18:20] = int(e_machine).to_bytes(2, "little" if ei_data == 1 else "big")
+            return bytes(hdr)
+
+        valid_arm64_elf = make_elf(2, 1, 183)
+        valid_arm64_sha = hashlib.sha256(valid_arm64_elf).hexdigest()
+        x86_64_elf = make_elf(2, 1, 62)
+
+        for bad_url in (
+            "",
+            "http://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64",
+            "file:///etc/passwd",
+            "https://user:pass@github.com/file",
+            "https://localhost/docker-compose",
+            "https://127.0.0.1/docker-compose",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/docker-compose",
+            "https://[::ffff:127.0.0.1]/docker-compose",
+            "https://nas.local/docker-compose",
+        ):
+            with self.assertRaises(SecurityBoundaryError):
+                validate_compose_download_url(bad_url, resolve_dns=False)
+
+        def fake_private_dns(host: str, port: int, *_args: Any) -> list[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", port))]
+
+        with self.assertRaises(SecurityBoundaryError) as ctx_dns:
+            validate_compose_download_url(
+                "https://mirror.example.com/docker-compose",
+                resolve_dns=True,
+                dns_resolver=fake_private_dns,
+            )
+        self.assertEqual(ctx_dns.exception.code, "SSRF_DOWNLOAD_DENIED")
+
+        def fake_public_dns(host: str, port: int, *_args: Any) -> list[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("140.82.112.4", port))]
+
+        clean_u, host, port, req_path, pinned = validate_compose_download_url(
+            DEFAULT_COMPOSE_ARM64_URL,
+            resolve_dns=True,
+            dns_resolver=fake_public_dns,
+        )
+        self.assertEqual(clean_u, DEFAULT_COMPOSE_ARM64_URL)
+        self.assertEqual(host, "github.com")
+        self.assertEqual(port, 443)
+        self.assertTrue(req_path.startswith("/docker/compose/releases/download/v2.40.3/"))
+        self.assertEqual(len(pinned), 1)
+
+        self.assertEqual(
+            normalize_optional_sha256(f"sha256:{DEFAULT_COMPOSE_ARM64_SHA256.upper()}"),
+            DEFAULT_COMPOSE_ARM64_SHA256,
+        )
+        self.assertIsNone(normalize_optional_sha256("   "))
+        with self.assertRaises(SecurityBoundaryError) as ctx_sha:
+            normalize_optional_sha256("not-a-valid-sha256")
+        self.assertEqual(ctx_sha.exception.code, "INVALID_SHA256")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "app").mkdir(parents=True)
+            compose_bin_dir = root / "plugin-dockerctl-bin"
+            compose_dir = root / "dk-compose"
+
+            native_available = [False]
+            external_bin_path: list[str | None] = [None]
+            smoke_rc = [0]
+            recorded_cmds: list[list[str]] = []
+            download_payload: list[tuple[bytes, str | None]] = [(valid_arm64_elf, None)]
+
+            def fake_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(argv))
+                if argv[:3] == ["/data/docker/docker", "compose", "version"]:
+                    if native_available[0]:
+                        return 0, "Docker Compose version v2.29.7\n", ""
+                    return 125, "", "docker: 'compose' is not a docker command.\n"
+                if len(argv) == 2 and argv[1] == "version":
+                    if smoke_rc[0] != 0:
+                        return smoke_rc[0], "", "exec format error"
+                    return 0, f"Docker Compose version {DEFAULT_COMPOSE_VERSION}\n", ""
+                if argv[1:2] == ["ps"] or argv[1:2] == ["stats"] or argv[1:2] == ["images"]:
+                    return 0, "", ""
+                if len(argv) >= 2 and argv[1] == "volume":
+                    return 1, "", "no such volume"
+                return 0, "ok\n", ""
+
+            def fake_downloader(url: str, dest_tmp: Path, max_bytes: int) -> tuple[str, int, str]:
+                self.assertEqual(dest_tmp.parent.resolve(), compose_bin_dir.resolve())
+                payload, override_sha = download_payload[0]
+                self.assertLessEqual(len(payload), max_bytes)
+                dest_tmp.write_bytes(payload)
+                actual_sha = override_sha or hashlib.sha256(payload).hexdigest()
+                return actual_sha, len(payload), url
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=compose_dir,
+                compose_bin_dir=compose_bin_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=fake_runner,
+                external_compose_which=lambda: external_bin_path[0],
+                compose_downloader=fake_downloader,
+                http_long_op_wait_sec=5.0,
+            )
+
+            eng = dk.detect_compose_engine()
+            self.assertFalse(eng["available"])
+            self.assertEqual(eng["source"], "missing")
+            self.assertFalse(eng["managedInstalled"])
+            self.assertEqual(eng["defaultRelease"]["version"], DEFAULT_COMPOSE_VERSION)
+            self.assertEqual(eng["defaultRelease"]["sha256"], DEFAULT_COMPOSE_ARM64_SHA256)
+
+            valid_yaml = (
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:3.20\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/app:/app:ro\n"
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_miss:
+                dk.deploy_compose_stack(stack_name="demo-stack", yaml_text=valid_yaml)
+            self.assertEqual(ctx_miss.exception.code, "COMPOSE_ENGINE_MISSING")
+            self.assertEqual(ctx_miss.exception.status, int(HTTPStatus.CONFLICT))
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_uninst:
+                dk.uninstall_compose_engine()
+            self.assertEqual(ctx_uninst.exception.code, "COMPOSE_ENGINE_NOT_MANAGED")
+
+            download_payload[0] = (valid_arm64_elf, valid_arm64_sha)
+            with self.assertRaises(SecurityBoundaryError) as ctx_bad_sha:
+                dk.install_compose_engine(source_mode="official")
+            self.assertEqual(ctx_bad_sha.exception.code, "COMPOSE_SHA256_MISMATCH")
+            self.assertEqual(list(compose_bin_dir.glob(".docker-compose.download.*")), [])
+            self.assertFalse((compose_bin_dir / "docker-compose").exists())
+
+            download_payload[0] = (x86_64_elf, None)
+            with self.assertRaises(SecurityBoundaryError) as ctx_arch:
+                dk.install_compose_engine(
+                    source_mode="custom",
+                    custom_url="https://releases.example.com/compose-x86_64",
+                )
+            self.assertEqual(ctx_arch.exception.code, "COMPOSE_BINARY_INVALID_ARCH")
+            self.assertEqual(list(compose_bin_dir.glob(".docker-compose.download.*")), [])
+
+            bad_file = root / "not-elf.bin"
+            bad_file.write_bytes(b"#!/bin/sh\necho hi\n")
+            with self.assertRaises(SecurityBoundaryError) as ctx_non_elf:
+                verify_elf64_aarch64_binary(bad_file)
+            self.assertEqual(ctx_non_elf.exception.code, "COMPOSE_BINARY_INVALID_ARCH")
+
+            download_payload[0] = (valid_arm64_elf, DEFAULT_COMPOSE_ARM64_SHA256)
+            smoke_rc[0] = 126
+            with self.assertRaises(SecurityBoundaryError) as ctx_smoke:
+                dk.install_compose_engine(source_mode="official")
+            self.assertEqual(ctx_smoke.exception.code, "COMPOSE_ENGINE_SMOKE_FAILED")
+            self.assertFalse((compose_bin_dir / "docker-compose").exists())
+            self.assertEqual(list(compose_bin_dir.glob(".docker-compose.download.*")), [])
+
+            smoke_rc[0] = 0
+            install_res = dk.install_compose_engine(source_mode="official")
+            self.assertTrue(install_res["ok"])
+            self.assertEqual(install_res["composeEngine"]["source"], "managed_binary")
+            self.assertTrue(install_res["composeEngine"]["available"])
+            self.assertTrue(install_res["composeEngine"]["managedInstalled"])
+            self.assertEqual(install_res["composeEngine"]["version"], DEFAULT_COMPOSE_VERSION)
+            managed_bin = compose_bin_dir / "docker-compose"
+            self.assertTrue(managed_bin.is_file() and not managed_bin.is_symlink())
+            self.assertEqual(managed_bin.stat().st_mode & 0o777, 0o755)
+            self.assertTrue(dk.compose_meta_file.is_file())
+
+            recorded_cmds.clear()
+            dep_res = dk.deploy_compose_stack(stack_name="demo-stack", yaml_text=valid_yaml)
+            self.assertTrue(dep_res["ok"])
+            compose_up_cmds = [c for c in recorded_cmds if "-p" in c and "up" in c]
+            self.assertEqual(len(compose_up_cmds), 1)
+            self.assertEqual(compose_up_cmds[0][0], str(managed_bin))
+            self.assertEqual(compose_up_cmds[0][1], "-f")
+            stack_yaml_file = compose_dir / "demo-stack" / "compose.yaml"
+            self.assertTrue(stack_yaml_file.is_file())
+
+            native_available[0] = True
+            eng_native = dk.detect_compose_engine()
+            self.assertEqual(eng_native["source"], "native_plugin")
+            self.assertTrue(eng_native["managedInstalled"])
+            native_available[0] = False
+
+            uninst_res = dk.uninstall_compose_engine()
+            self.assertTrue(uninst_res["ok"])
+            self.assertTrue(uninst_res["removed"])
+            self.assertFalse(managed_bin.exists())
+            self.assertFalse(dk.compose_meta_file.exists())
+            self.assertTrue(stack_yaml_file.is_file())
+
+            external_bin_path[0] = "/usr/bin/docker-compose"
+            eng_ext = dk.detect_compose_engine()
+            self.assertTrue(eng_ext["available"])
+            self.assertEqual(eng_ext["source"], "external_binary")
+            self.assertEqual(eng_ext["binaryPath"], "/usr/bin/docker-compose")
+            self.assertFalse(eng_ext["managedInstalled"])
+            with self.assertRaises(SecurityBoundaryError) as ctx_ext_uninst:
+                dk.uninstall_compose_engine()
+            self.assertEqual(ctx_ext_uninst.exception.code, "COMPOSE_ENGINE_NOT_MANAGED")
+            external_bin_path[0] = None
+
+            evil_target = root / "evil-target"
+            evil_target.write_bytes(valid_arm64_elf)
+            managed_bin.symlink_to(evil_target)
+            with self.assertRaises(SecurityBoundaryError) as ctx_sym_i:
+                dk.install_compose_engine(source_mode="official")
+            self.assertEqual(ctx_sym_i.exception.code, "SYMLINK_FORBIDDEN")
+            with self.assertRaises(SecurityBoundaryError) as ctx_sym_u:
+                dk.uninstall_compose_engine()
+            self.assertEqual(ctx_sym_u.exception.code, "SYMLINK_FORBIDDEN")
+            managed_bin.unlink()
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                dev=True,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_port}"
+                hdrs = {
+                    "X-CSRF-Token": srv.csrf_token,
+                    "X-Dockerctl-Session": srv.session_token,
+                    "Origin": base,
+                    "Content-Type": "application/json",
+                }
+                req = urllib.request.Request(f"{base}/api/compose/engine", headers={"X-Dockerctl-Session": srv.session_token})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    eng_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(eng_body["ok"])
+                self.assertEqual(eng_body["composeEngine"]["source"], "missing")
+
+                download_payload[0] = (valid_arm64_elf, valid_arm64_sha)
+                req_inst = urllib.request.Request(
+                    f"{base}/api/compose/engine/install",
+                    data=json.dumps({
+                        "sourceMode": "custom",
+                        "url": "https://mirror.example.com/docker-compose-aarch64",
+                        "sha256": valid_arm64_sha,
+                        "waitTimeoutSec": 5,
+                    }).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_inst, timeout=5) as resp:
+                    inst_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(inst_body["ok"])
+                self.assertEqual(inst_body["composeEngine"]["source"], "managed_binary")
+
+                req_un = urllib.request.Request(
+                    f"{base}/api/compose/engine/uninstall",
+                    data=b"{}",
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_un, timeout=5) as resp:
+                    un_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(un_body["ok"])
+                self.assertEqual(un_body["composeEngine"]["source"], "missing")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+
+
 if __name__ == "__main__":
     unittest.main()

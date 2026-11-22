@@ -16,9 +16,11 @@ import {
   type DockerRestartPolicy,
   formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
+  normalizeDockerComposeEnginePayload,
   normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
   sortDockerImages,
+  type DockerComposeEngineStatus,
   type DockerComposeStackItem,
   type DockerUnconfirmedComposeDeploymentItem,
   type WorkbenchExecutionMode,
@@ -29,6 +31,7 @@ export interface DockerLiveSnapshotSeed {
   images?: DockerImageItem[];
   composeStacks?: DockerComposeStackItem[];
   unconfirmedComposeDeployments?: DockerUnconfirmedComposeDeploymentItem[];
+  composeEngine?: DockerComposeEngineStatus | null;
 }
 
 export interface DockerWorkbenchProps {
@@ -168,6 +171,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   >(() =>
     executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
   );
+  const [composeEngine, setComposeEngine] = useState<DockerComposeEngineStatus | null>(() =>
+    executionMode === 'demo' ? null : (initialLiveSnapshot?.composeEngine ?? null),
+  );
+  const [composeCustomOpen, setComposeCustomOpen] = useState(false);
+  const [composeCustomUrl, setComposeCustomUrl] = useState('');
+  const [composeCustomSha256, setComposeCustomSha256] = useState('');
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(() =>
     executionMode === 'live' && initialLiveSnapshot !== null,
   );
@@ -239,6 +248,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setUnconfirmedComposeDeployments(
       executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
     );
+    setComposeEngine(
+      executionMode === 'demo' ? null : (initialLiveSnapshot?.composeEngine ?? null),
+    );
+    setComposeCustomOpen(false);
+    setComposeCustomUrl('');
+    setComposeCustomSha256('');
     setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
     setSelectedIds([]);
     setPullInput('');
@@ -290,6 +305,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setImages(normalized.images);
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
+        setComposeEngine(normalized.composeEngine);
         if (opts?.clearNoticeOnSuccess !== false) {
           setStatusNotice(null);
         }
@@ -714,6 +730,118 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const handleInstallComposeEngine = async (sourceMode: 'official' | 'custom') => {
+    const defaultVer = composeEngine?.defaultRelease.version || 'v2.40.3';
+    const actionLabel =
+      sourceMode === 'official'
+        ? `安装官方受管 Compose 引擎 (${defaultVer})`
+        : '从自定义 HTTPS 源安装受管 Compose 引擎';
+    if (executionMode === 'demo') {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          'demo',
+          actionLabel,
+          '演示模式下不执行真实网络下载；真实设备将在后台异步拉取、校验 SHA-256 与 ELF64 ARM64 头并原子落盘至受管目录。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      return;
+    }
+    const trimmedUrl = composeCustomUrl.trim();
+    const trimmedSha = composeCustomSha256.trim();
+    if (sourceMode === 'custom' && !trimmedUrl.toLowerCase().startsWith('https://')) {
+      setStatusNotice('自定义下载源必须以 https:// 开头');
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(
+      sourceMode === 'official'
+        ? `正在后台下载并校验官方 Compose ${defaultVer}（ELF64 AArch64 + SHA-256）…`
+        : '正在后台从自定义 HTTPS 源下载并校验 Compose 二进制…',
+    );
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        operationId?: string;
+        operationStatus?: string;
+        composeEngine?: unknown;
+      }>(ctx, '/api/compose/engine/install', {
+        sourceMode,
+        url: sourceMode === 'custom' ? trimmedUrl : '',
+        sha256: sourceMode === 'custom' ? trimmedSha : '',
+        waitTimeoutSec: 3,
+      });
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || '受管 Compose 引擎安装失败');
+        return;
+      }
+      if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
+        const opRes = await pollDockerOperation(ctx, res.data.operationId);
+        if (!opRes.ok) {
+          setStatusNotice(opRes.error || '受管 Compose 引擎安装未完成');
+          return;
+        }
+      } else if (res.data.composeEngine) {
+        const nextEng = normalizeDockerComposeEnginePayload(res.data.composeEngine);
+        if (nextEng) {
+          setComposeEngine(nextEng);
+        }
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setComposeCustomOpen(false);
+      setStatusNotice(
+        sourceMode === 'official'
+          ? `已完成受管 Compose 引擎 (${defaultVer}) 在线安装与校验`
+          : '已从自定义 HTTPS 源完成受管 Compose 引擎安装与校验',
+      );
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleUninstallComposeEngine = async () => {
+    const actionLabel = '卸载受管 Compose 引擎';
+    if (executionMode === 'demo') {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          'demo',
+          actionLabel,
+          '演示模式下未安装真实二进制；真实设备仅移除受管二进制并保留全部 Compose 栈与 YAML。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice('正在卸载受管 Compose 引擎二进制（既有编排栈与 YAML 将完整保留）…');
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; composeEngine?: unknown }>(
+        ctx,
+        '/api/compose/engine/uninstall',
+        {},
+      );
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || '卸载受管 Compose 引擎失败');
+        return;
+      }
+      if (res.data.composeEngine) {
+        setComposeEngine(normalizeDockerComposeEnginePayload(res.data.composeEngine));
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice('已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）');
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
   return (
     <div className="hg-workbench-stack" data-testid="docker-workbench">
       {/* Top Summary Bento */}
@@ -1130,6 +1258,113 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {/* Tab 3: Compose */}
         {activeTab === 'compose' ? (
           <div className="hg-workbench-stack" data-testid="docker-compose-view">
+            {/* Compose Engine Status & On-Demand Managed Installer */}
+            <div className="hg-modal-info-box" data-testid="docker-compose-engine-panel">
+              <div className="hg-wb-toolbar">
+                <div>
+                  <h4 className="hg-dm-panel-title">
+                    {executionMode === 'demo'
+                      ? 'Compose 引擎 · 演示预览（v2.40.3）'
+                      : !liveSnapshotLoaded || !composeEngine
+                        ? 'Compose 引擎 · 正在探测本地运行环境'
+                        : composeEngine.source === 'native_plugin'
+                          ? `Compose 引擎 · 原生插件已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
+                          : composeEngine.source === 'managed_binary'
+                            ? `Compose 引擎 · 受管引擎已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
+                            : composeEngine.source === 'external_binary'
+                              ? `Compose 引擎 · 外部二进制已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
+                              : `Compose 引擎 · 未安装（推荐在线安装官方 ARM64 ${composeEngine.defaultRelease.version}）`}
+                  </h4>
+                  <p className="hg-dm-panel-kicker">
+                    {executionMode === 'demo'
+                      ? '仓库零捆绑二进制；真实设备将按「原生插件 → 受管路径 → 外部二进制」顺序探测并支持按需在线安装。'
+                      : composeEngine?.available
+                        ? `当前生效路径：${composeEngine.binaryPath} · 卸载受管引擎时将完整保留既有编排栈与 YAML 配置。`
+                        : `默认官方源锁定 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}（适配 Docker 20.10.17 / Engine API 1.41），后台异步拉取并校验 SHA-256 与 ELF64 ARM64 头，绝不修改 /data/docker。`}
+                  </p>
+                </div>
+                <div className="hg-wb-actions">
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-primary"
+                    disabled={mutationBusy}
+                    onClick={() => void handleInstallComposeEngine('official')}
+                    data-testid="docker-compose-engine-install-official"
+                  >
+                    <HyperGlassIcon name="download-install" size={14} />
+                    <span>
+                      {composeEngine?.managedInstalled
+                        ? `重新安装官方 ${composeEngine.defaultRelease.version}`
+                        : `安装官方 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-ghost"
+                    disabled={mutationBusy}
+                    onClick={() => setComposeCustomOpen((prev) => !prev)}
+                    data-testid="docker-compose-engine-custom-toggle"
+                  >
+                    <span>{composeCustomOpen ? '收起自定义源' : '自定义 HTTPS 源'}</span>
+                  </button>
+                  {composeEngine?.canUninstallManaged ? (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-danger"
+                      disabled={mutationBusy}
+                      onClick={() => void handleUninstallComposeEngine()}
+                      data-testid="docker-compose-engine-uninstall"
+                    >
+                      <HyperGlassIcon name="close" size={14} />
+                      <span>卸载受管引擎</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              {composeCustomOpen ? (
+                <div className="hg-workbench-stack" data-testid="docker-compose-engine-custom-form">
+                  <div>
+                    <label className="hg-field-label" htmlFor="docker-compose-custom-url">
+                      自定义 HTTPS 下载地址（仅允许公网 https://，严禁 HTTP 或内网地址）
+                    </label>
+                    <input
+                      id="docker-compose-custom-url"
+                      type="url"
+                      className="hg-input hg-tabular-nums"
+                      placeholder="https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64"
+                      value={composeCustomUrl}
+                      onChange={(e) => setComposeCustomUrl(e.target.value)}
+                      data-testid="docker-compose-custom-url-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="hg-field-label" htmlFor="docker-compose-custom-sha256">
+                      预期 SHA-256 校验摘要（可选，64 位十六进制字符）
+                    </label>
+                    <input
+                      id="docker-compose-custom-sha256"
+                      type="text"
+                      className="hg-input hg-tabular-nums"
+                      placeholder="可选：留空则跳过自定义摘要比对，仍强制校验 ELF64 ARM64 与冒烟执行"
+                      value={composeCustomSha256}
+                      onChange={(e) => setComposeCustomSha256(e.target.value)}
+                      data-testid="docker-compose-custom-sha256-input"
+                    />
+                  </div>
+                  <div className="hg-wb-actions">
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-primary"
+                      disabled={mutationBusy || !composeCustomUrl.trim()}
+                      onClick={() => void handleInstallComposeEngine('custom')}
+                      data-testid="docker-compose-engine-install-custom"
+                    >
+                      <span>从自定义源安装受管引擎</span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
             <div className="hg-wb-toolbar">
               <div>
                 <h4 className="hg-dm-panel-title">
