@@ -1710,7 +1710,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             )
             wait_until("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 5.0)
 
-            # Open real built `dockerctl` closure inside `#managedPluginView` iframe, verify single topbar & return bridge
+            # Open real built `dockerctl` closure inside `#managedPluginView` Shadow DOM (desktop_micro_app inline switch)
             set_theme_in_page("light")
             cdp.eval_js(
                 """(() => {
@@ -1718,34 +1718,31 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                   if (btn) btn.click();
                 })()"""
             )
-            iframe_docker_ready = wait_until(
+            desktop_inline_docker_ready = wait_until(
                 """(() => {
                   const mpv = document.getElementById('managedPluginView');
                   if (!mpv || mpv.hidden || !mpv.shadowRoot) return false;
-                  const f = mpv.shadowRoot.querySelector('iframe.managed-plugin-frame');
-                  try {
-                    const doc = f && f.contentDocument;
-                    return Boolean(doc && doc.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-trigger"]'));
-                  } catch (e) { return false; }
+                  if (mpv.shadowRoot.querySelector('iframe.managed-plugin-frame')) return false;
+                  return Boolean(mpv.shadowRoot.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-trigger"]'));
                 })()""",
                 12.0,
             )
             iframe_single_topbar = bool(
-                iframe_docker_ready
+                desktop_inline_docker_ready
                 and cdp.eval_js(
                     """(() => {
-                      const bar = document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.managed-plugin-bar');
-                      return Boolean(bar && bar.hidden && getComputedStyle(bar).display === 'none');
+                      const sr = document.getElementById('managedPluginView')?.shadowRoot;
+                      return Boolean(sr && !sr.querySelector('.managed-plugin-bar') && sr.querySelector('[data-return-to-market]'));
                     })()"""
                 )
             )
             time.sleep(0.2)
-            snap("06b_pc_app_iframe_dockerctl_light", "pc_xiaomi_app")
+            snap("06b_pc_app_inline_dockerctl_light", "pc_xiaomi_app")
 
             cdp.eval_js(
                 """(() => {
-                  const f = document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame');
-                  f?.contentDocument?.querySelector('[data-return-to-market]')?.click();
+                  const sr = document.getElementById('managedPluginView')?.shadowRoot;
+                  sr?.querySelector('[data-return-to-market]')?.click();
                 })()"""
             )
             iframe_return_closed = wait_until(
