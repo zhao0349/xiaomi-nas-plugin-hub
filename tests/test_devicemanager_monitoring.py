@@ -819,6 +819,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     set_cookie = resp.headers.get("Set-Cookie", "")
                 self.assertIn("xiaomi_devicemanager_session=", set_cookie)
                 self.assertIn("Path=/plugin/u10001/devicemanager/", set_cookie)
+                self.assertIn('name="plugin-market-path" content="/plugin/10001/pluginhub/"', html)
 
                 csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
                 sess_match = re.search(r'<meta name="session-token" content="([^"]+)"', html)

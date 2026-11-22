@@ -12,6 +12,11 @@ if (typeof document !== 'undefined') {
     ?.content?.trim();
   const shell = document.querySelector<HTMLElement>('.dm-shell');
   if (engine === 'react-hyperglass' && shell) {
-    mountHyperGlassDeviceManager(document, {});
+    const marketPath = document.querySelector<HTMLMetaElement>('meta[name="plugin-market-path"]')?.content;
+    mountHyperGlassDeviceManager(document, {
+      onReturn: marketPath && /^\/(?:plugin\/u?\d+\/pluginhub\/)?$/.test(marketPath)
+        ? () => window.location.assign(marketPath)
+        : undefined,
+    });
   }
 }
