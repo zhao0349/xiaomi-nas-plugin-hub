@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-22。PR #31 已合流至 `main`（`113f37c`），基于 `main` 完成 rebase 的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已实现步骤 1–3（`app_proxy` 跨源分流、前端三端 `switch`、HTTPS `:18443` LAN 监听），并完成 `U1-U8` 六项只读采证与四项受控检测回填、步骤 3 UAC 口径校准、步骤 7 可选 NAT 定案及 `U1b`/`U4c` 补测清单落盘；当前暂停于步骤 4–7 代码实施前，待机主审阅或先行查证 `U1b`/`U4c`。
+**更新日期**：2026-11-22。PR #31 已合流至 `main`（`113f37c`），基于 `main` 完成 rebase 的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已实现步骤 1–3（`app_proxy` 跨源分流、前端三端 `switch`、HTTPS `:18443` LAN 监听），并完成 `U1-U8` 六项只读采证与四项受控检测回填、步骤 3 UAC 口径校准、步骤 7 可选 NAT 定案及 `U1b`/`U4c` 补测清单落盘；步骤 4 与 5a 已提交，U1b 已通过两次重启对照，U4c 已完成规则添加前后及撤销对照。
 
 ---
 
@@ -58,12 +58,10 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，代码侧已落地步骤 1–3，实机侧已回填 `U1-U8` 六项只读采证与四项受控检测；当前暂停于步骤 4–7 代码实施前，待审阅或补测后按序推进：
+PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，已提交步骤 4（`881ed40`）与步骤 5a（`752210c`）。
 
-1. **获授权后优先补测 `U1b` 与 `U4c`（连同前轮剩余实测边界）**：
-   - 依据 [U1-U8 / U1b / U4c 脱敏结果表](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表) 与手册，执行 `U1b` 只读排查以确认开机 `6.87 s` `/etc` overlay 就绪后的持久化开机触发入口；执行 `U4c` 核验 `docker0` 网段、`FORWARD` 链策略、`ipt_MASQUERADE` 模块与 bridge 容器真实出网（同步覆盖 P2P/蜂窝、已启用 TOTP `aal2` 与 SMB 点目录隐藏）。
-2. **按已定案路线逐批实施 PR #32 步骤 4–7**：
-   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的类 UAC 原则与分流策略：先交付已解锁的 **步骤 4**（`pcbackup` `<target>/.xiaomi-pcbackup-staging/` 同目录 O(1) `os.replace`）、**步骤 5a**（已知恢复单元 `RequiresMountsFor=/data` / 市场拉起 / 显式工具路径等缺口修补，步骤 5b 触发落点待 `U1b` 定案）、**步骤 6**（`dockerctl` ARM64 Compose 在线按需拉取部署与受管卸载）、以及 **步骤 7**（`qbittorrent`/`motrix` 受管引擎 `bridge` 隔离 + 只读 NAT 预检 + 需机主界面显式二次确认的类 UAC 可选 `docker0` MASQUERADE 写/删接口，默认绝不自动触发）。
+1. 按 [HW-09 启动故障的因果链与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#hw-09-启动故障的因果链与修复方案) 实施步骤 5b。固件 cron.d 的 @reboot 入口已实测，应将入口纳入项目安装、卸载生命周期，并用正式包复验。
+2. 步骤 6、7 按 [实机检测结果表](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表) 推进。默认 bridge 的实际 HTTP 出口已验证，当前固件无需修改 FORWARD。NAT 由用户显式启用。P2P、蜂窝、正式客户端点目录隐藏及剪贴板和导出的端到端行为仍待验证。
 3. **PR #32 离线全量门禁与获授权实机复验**：
    - 完成步骤 4–7 开发与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 复验桌面端 `b8b6f9a`、已启用 TOTP `aal2`、P2P/蜂窝、SMB 点目录隐藏及 `HW-01` ~ `HW-09` 全项验收并刷新记录。
 4. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
