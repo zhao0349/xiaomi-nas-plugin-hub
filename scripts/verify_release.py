@@ -41,6 +41,7 @@ FORBIDDEN_NAMES = {
     "admin-token",
     "session.key",
     "session-signing.key",
+    "lan-key.pem",
     "signing.pem",
     "signing-key.pem",
     "nas-root-key",

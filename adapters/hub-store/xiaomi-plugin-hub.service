@@ -9,8 +9,13 @@ WorkingDirectory=/data/plugin/plugin-hub/current
 RuntimeDirectory=xiaomi-plugin-hub
 RuntimeDirectoryMode=0750
 UMask=0077
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=HOST=127.0.0.1
 Environment=PORT=18119
+Environment=LAN_TLS_HOST=0.0.0.0
+Environment=LAN_TLS_PORT=18443
+Environment=LAN_TLS_CERT=/data/plugin/plugin-hub/tls/lan-cert.pem
+Environment=LAN_TLS_KEY=/data/plugin/plugin-hub/tls/lan-key.pem
 Environment=UNIX_SOCKET=/run/xiaomi-plugin-hub/http.sock
 Environment=SOCKET_GROUP=www-data
 Environment=NAS_USER_ID=__NAS_USER_ID__

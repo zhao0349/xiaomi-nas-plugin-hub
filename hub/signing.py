@@ -27,6 +27,10 @@ def find_openssl() -> str:
     if found:
         return found
     candidates = [
+        Path("/usr/bin/openssl"),
+        Path("/usr/local/bin/openssl"),
+        Path("/bin/openssl"),
+        Path("/usr/sbin/openssl"),
         Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
         Path(r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe"),
     ]

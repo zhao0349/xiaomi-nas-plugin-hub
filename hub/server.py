@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import mimetypes
 import os
@@ -13,7 +14,10 @@ import re
 import secrets
 import socket
 import socketserver
+import ssl
 import stat
+import subprocess
+import sys
 import threading
 import time
 from http import HTTPStatus
@@ -23,6 +27,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .installer import HubError, HubInstaller
+from .signing import find_openssl
 from .native_entry import MANAGED_APP_BRIDGES, page_request
 from .security import (
     BoundedRevocationStore,
@@ -59,6 +64,13 @@ HUB_ROUTE_RE = re.compile(
 )
 
 
+DEFAULT_LAN_TLS_HOST = "0.0.0.0"
+DEFAULT_LAN_TLS_PORT = 18443
+_SAFE_DNS_LABEL_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
 def prepare_unix_socket_path(
     socket_path: str | Path,
     socket_group: str | int | None = None,
@@ -68,6 +80,221 @@ def prepare_unix_socket_path(
         socket_group=socket_group,
         default_dedicated_socket=DEFAULT_UNIX_SOCKET,
     )
+
+
+def collect_lan_tls_san_entries(extra_sans: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """Collect safe DNS and IP SAN entries for the self-signed LAN HTTPS certificate."""
+    dns_names: list[str] = ["localhost", "xiaomi-nas.local"]
+    ip_addrs: list[str] = ["127.0.0.1", "::1"]
+
+    def _add_dns(val: str) -> None:
+        cleaned = val.strip().rstrip(".")
+        if cleaned and len(cleaned) <= 253 and _SAFE_DNS_LABEL_RE.match(cleaned) and cleaned not in dns_names:
+            dns_names.append(cleaned)
+
+    def _add_ip(val: str) -> None:
+        cleaned = val.strip()
+        if not cleaned:
+            return
+        try:
+            parsed = ipaddress.ip_address(cleaned)
+        except ValueError:
+            return
+        text = str(parsed)
+        if text not in ip_addrs:
+            ip_addrs.append(text)
+
+    try:
+        hostname = socket.gethostname()
+        if hostname:
+            _add_dns(hostname)
+            if "." not in hostname:
+                _add_dns(f"{hostname}.local")
+    except OSError:
+        pass
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 80))
+            local_ip = probe.getsockname()[0]
+            _add_ip(local_ip)
+    except OSError:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            addr = info[4][0] if info and len(info) > 4 and info[4] else ""
+            if isinstance(addr, str):
+                _add_ip(addr.split("%", 1)[0])
+    except OSError:
+        pass
+
+    for entry in extra_sans or []:
+        raw = str(entry or "").strip()
+        if not raw:
+            continue
+        if raw.upper().startswith("IP:"):
+            _add_ip(raw[3:])
+        elif raw.upper().startswith("DNS:"):
+            _add_dns(raw[4:])
+        else:
+            try:
+                ipaddress.ip_address(raw)
+                _add_ip(raw)
+            except ValueError:
+                _add_dns(raw)
+
+    return dns_names, ip_addrs
+
+
+def _assert_not_symlink_or_parent_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise SecurityBoundaryError("TLS_SYMLINK_FORBIDDEN", f"Refusing symlink TLS file: {path}")
+    parent = path.parent
+    if parent.is_symlink():
+        raise SecurityBoundaryError("TLS_SYMLINK_FORBIDDEN", f"Refusing symlink TLS directory: {parent}")
+
+
+def create_lan_ssl_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
+    """Create a hardened TLS 1.2+ server SSLContext for the LAN HTTPS listener."""
+    _assert_not_symlink_or_parent_symlink(cert_path)
+    _assert_not_symlink_or_parent_symlink(key_path)
+    if not cert_path.is_file() or not key_path.is_file():
+        raise RuntimeError(f"LAN TLS certificate or key missing: {cert_path} / {key_path}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if hasattr(ssl, "OP_NO_COMPRESSION"):
+        ctx.options |= ssl.OP_NO_COMPRESSION
+    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    return ctx
+
+
+def ensure_lan_tls_certificate(
+    cert_path: Path,
+    key_path: Path,
+    *,
+    extra_sans: list[str] | None = None,
+) -> tuple[Path, Path]:
+    """Ensure a persistent ECDSA P-256 LAN TLS cert/key pair exists without overwriting custom certs.
+
+    Uses a temporary OpenSSL config file inside ``cert_path.parent`` (never ``/tmp``) so SAN
+    generation works identically on both OpenSSL < 1.1.1 and OpenSSL 1.1.1+/3.x.
+    """
+    cert_path = Path(cert_path)
+    key_path = Path(key_path)
+    _assert_not_symlink_or_parent_symlink(cert_path)
+    _assert_not_symlink_or_parent_symlink(key_path)
+
+    cert_exists = cert_path.exists()
+    key_exists = key_path.exists()
+    if cert_exists and key_exists:
+        create_lan_ssl_context(cert_path, key_path)
+        return cert_path, key_path
+    if cert_exists != key_exists:
+        raise RuntimeError(
+            f"Incomplete LAN TLS configuration: both cert ({cert_path}) and key ({key_path}) must exist together"
+        )
+
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cert_path.parent, 0o700)
+        os.chmod(key_path.parent, 0o700)
+    except OSError:
+        pass
+
+    openssl_bin = find_openssl()
+    dns_names, ip_addrs = collect_lan_tls_san_entries(extra_sans=extra_sans)
+    san_lines = [f"DNS.{idx} = {name}" for idx, name in enumerate(dns_names, start=1)]
+    san_lines.extend(f"IP.{idx} = {addr}" for idx, addr in enumerate(ip_addrs, start=1))
+
+    nonce = secrets.token_hex(8)
+    tmp_cfg = cert_path.parent / f".lan-tls-{nonce}.cnf"
+    tmp_key = key_path.parent / f".lan-key-{nonce}.pem"
+    tmp_cert = cert_path.parent / f".lan-cert-{nonce}.pem"
+    cfg_lines = [
+        "[req]",
+        "distinguished_name = req_distinguished_name",
+        "x509_extensions = v3_req",
+        "prompt = no",
+        "",
+        "[req_distinguished_name]",
+        "CN = xiaomi-nas-plugin-hub",
+        "",
+        "[v3_req]",
+        "basicConstraints = CA:FALSE",
+        "keyUsage = critical, digitalSignature, keyEncipherment",
+        "extendedKeyUsage = serverAuth",
+        "subjectAltName = @alt_names",
+        "",
+        "[alt_names]",
+        *san_lines,
+        "",
+    ]
+    cfg_text = "\n".join(cfg_lines)
+    old_umask = os.umask(0o077)
+    try:
+        tmp_cfg.write_text(cfg_text, encoding="utf-8")
+        res_key = subprocess.run(
+            [openssl_bin, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(tmp_key)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res_key.returncode != 0:
+            raise RuntimeError(f"Failed to generate LAN TLS ECDSA key: {(res_key.stderr or '').strip()}")
+        try:
+            os.chmod(tmp_key, 0o600)
+        except OSError:
+            pass
+        res_cert = subprocess.run(
+            [
+                openssl_bin,
+                "req",
+                "-new",
+                "-x509",
+                "-sha256",
+                "-days",
+                "3650",
+                "-key",
+                str(tmp_key),
+                "-out",
+                str(tmp_cert),
+                "-config",
+                str(tmp_cfg),
+                "-extensions",
+                "v3_req",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res_cert.returncode != 0:
+            raise RuntimeError(f"Failed to generate LAN TLS certificate: {(res_cert.stderr or '').strip()}")
+        try:
+            os.chmod(tmp_cert, 0o644)
+        except OSError:
+            pass
+        create_lan_ssl_context(tmp_cert, tmp_key)
+        os.replace(tmp_key, key_path)
+        os.replace(tmp_cert, cert_path)
+    except Exception:
+        for leftover in (tmp_key, tmp_cert):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        os.umask(old_umask)
+        try:
+            if tmp_cfg.exists():
+                tmp_cfg.unlink()
+        except OSError:
+            pass
+
+    return cert_path, key_path
 
 
 def normalize_hub_route(raw_path: str) -> tuple[str, str, str | None]:
@@ -109,6 +336,8 @@ class HubWebServer(ThreadingHTTPServer):
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         slot_acquire_timeout_sec: float = 2.0,
+        ssl_context: ssl.SSLContext | None = None,
+        shared_security_from: HubWebServer | None = None,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -133,8 +362,19 @@ class HubWebServer(ThreadingHTTPServer):
                 installer, "hub_state_root", None
             )
         self.state_dir = effective_state_dir
-        self.login_concurrency_guard = threading.BoundedSemaphore(2)
-        if health_only:
+        self.ssl_context = ssl_context
+        if shared_security_from is not None and not health_only:
+            self.login_concurrency_guard = shared_security_from.login_concurrency_guard
+            self.login_limiter = shared_security_from.login_limiter
+            self.secret_key = shared_security_from.secret_key
+            self.lan_auth = shared_security_from.lan_auth
+            self.revocation_store = shared_security_from.revocation_store
+            self.risk_controller = shared_security_from.risk_controller
+        else:
+            self.login_concurrency_guard = threading.BoundedSemaphore(2)
+        if shared_security_from is not None and not health_only:
+            pass
+        elif health_only:
             self.login_limiter = LoginRateLimiter(trusted_sources_file=None)
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
@@ -244,12 +484,21 @@ class HubWebServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
+        wrapped_request = request
         try:
             try:
                 request.settimeout(self.request_timeout_sec)
             except OSError:
                 pass
-            super().process_request_thread(request, client_address)
+            if self.ssl_context is not None and not self.is_unix_socket:
+                try:
+                    request.settimeout(min(10.0, self.request_timeout_sec))
+                    wrapped_request = self.ssl_context.wrap_socket(request, server_side=True)
+                    wrapped_request.settimeout(self.request_timeout_sec)
+                except (ssl.SSLError, OSError):
+                    self.shutdown_request(request)
+                    return
+            super().process_request_thread(wrapped_request, client_address)
         finally:
             self._request_slots.release()
 
@@ -1463,6 +1712,36 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(_raw_proxy_token_file) if _raw_proxy_token_file else None,
         help="Shared gateway proxy token file for native CGI bridge",
     )
+    parser.add_argument(
+        "--lan-tls-host",
+        default=os.environ.get("LAN_TLS_HOST", "").strip() or DEFAULT_LAN_TLS_HOST,
+        help="Bind host for standalone HTTPS LAN business listener (default: 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--lan-tls-port",
+        type=int,
+        default=None,
+        help="Port for standalone HTTPS LAN business listener (default: 18443, 0 disables)",
+    )
+    _raw_lan_tls_cert = os.environ.get("LAN_TLS_CERT", "").strip()
+    parser.add_argument(
+        "--lan-tls-cert",
+        type=Path,
+        default=Path(_raw_lan_tls_cert) if _raw_lan_tls_cert else None,
+        help="PEM certificate path for standalone HTTPS LAN listener (auto-generated if absent)",
+    )
+    _raw_lan_tls_key = os.environ.get("LAN_TLS_KEY", "").strip()
+    parser.add_argument(
+        "--lan-tls-key",
+        type=Path,
+        default=Path(_raw_lan_tls_key) if _raw_lan_tls_key else None,
+        help="PEM private key path for standalone HTTPS LAN listener (auto-generated if absent)",
+    )
+    parser.add_argument(
+        "--disable-lan-tls",
+        action="store_true",
+        help="Disable standalone HTTPS LAN business listener",
+    )
     args = parser.parse_args(argv)
     if args.port is None:
         raw_port = os.environ.get("PORT", "").strip()
@@ -1475,6 +1754,17 @@ def main(argv: list[str] | None = None) -> int:
             args.port = 18119
     if not (0 <= int(args.port) <= 65535):
         parser.error(f"Port out of range (0..65535): {args.port}")
+    if args.lan_tls_port is None:
+        raw_lan_port = os.environ.get("LAN_TLS_PORT", "").strip()
+        if raw_lan_port:
+            try:
+                args.lan_tls_port = int(raw_lan_port)
+            except ValueError:
+                parser.error(f"Invalid LAN_TLS_PORT environment value: {raw_lan_port!r}")
+        else:
+            args.lan_tls_port = DEFAULT_LAN_TLS_PORT
+    if not (0 <= int(args.lan_tls_port) <= 65535):
+        parser.error(f"LAN TLS port out of range (0..65535): {args.lan_tls_port}")
     args.unix_socket = str(args.unix_socket or "").strip()
     os.umask(0o077)
     raw_uid = (args.user_id or "").strip() or "u10001"
@@ -1515,6 +1805,9 @@ def main(argv: list[str] | None = None) -> int:
             health_srv: HubWebServer | None = None
             health_thread: threading.Thread | None = None
             health_started = False
+            lan_tls_srv: HubWebServer | None = None
+            lan_tls_thread: threading.Thread | None = None
+            lan_tls_started = False
             try:
                 unix_srv = HubUnixWebServer(
                     args.unix_socket,
@@ -1544,6 +1837,45 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 health_thread.start()
                 health_started = True
+
+                if not args.disable_lan_tls and int(args.lan_tls_port) > 0:
+                    tls_dir = args.admin_token_file.parent / "tls"
+                    cert_path = args.lan_tls_cert if args.lan_tls_cert is not None else (tls_dir / "lan-cert.pem")
+                    key_path = args.lan_tls_key if args.lan_tls_key is not None else (tls_dir / "lan-key.pem")
+                    try:
+                        ensure_lan_tls_certificate(cert_path, key_path)
+                        lan_ssl_ctx = create_lan_ssl_context(cert_path, key_path)
+                        lan_tls_srv = HubWebServer(
+                            (args.lan_tls_host, int(args.lan_tls_port)),
+                            installer=installer,
+                            admin_secret=secret,
+                            dev=False,
+                            admin_users=admin_users,
+                            trusted_proxy=False,
+                            proxy_token=None,
+                            cgi_proxy_token=None,
+                            health_only=False,
+                            session_signing_key=session_signing_key,
+                            ssl_context=lan_ssl_ctx,
+                            shared_security_from=unix_srv,
+                        )
+                        lan_tls_thread = threading.Thread(
+                            target=lan_tls_srv.serve_forever,
+                            name="hub-lan-https",
+                            daemon=True,
+                        )
+                        lan_tls_thread.start()
+                        lan_tls_started = True
+                    except Exception as exc:
+                        print(
+                            f"[hub.server] LAN HTTPS listener failed to bind on port {args.lan_tls_port}: {type(exc).__name__}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        if lan_tls_srv is not None:
+                            lan_tls_srv.server_close()
+                            lan_tls_srv = None
+
                 register_active_server(unix_srv)
                 if not stop_requested.is_set() or dispatched_box[0]:
                     try:
@@ -1557,15 +1889,27 @@ def main(argv: list[str] | None = None) -> int:
                         unix_srv.server_close()
                 finally:
                     try:
-                        if health_started and health_srv is not None:
-                            health_srv.shutdown()
+                        if lan_tls_started and lan_tls_srv is not None:
+                            lan_tls_srv.shutdown()
                     finally:
                         try:
-                            if health_started and health_thread is not None:
-                                health_thread.join(timeout=2.0)
+                            if lan_tls_started and lan_tls_thread is not None:
+                                lan_tls_thread.join(timeout=2.0)
                         finally:
-                            if health_srv is not None:
-                                health_srv.server_close()
+                            try:
+                                if lan_tls_srv is not None:
+                                    lan_tls_srv.server_close()
+                            finally:
+                                try:
+                                    if health_started and health_srv is not None:
+                                        health_srv.shutdown()
+                                finally:
+                                    try:
+                                        if health_started and health_thread is not None:
+                                            health_thread.join(timeout=2.0)
+                                    finally:
+                                        if health_srv is not None:
+                                            health_srv.server_close()
             return 0
 
         srv: HubWebServer | None = None
