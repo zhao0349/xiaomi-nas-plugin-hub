@@ -1272,6 +1272,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             timeout_sec: float = 60.0,
         ) -> tuple[int, str, str]:
             if args and args[0] == "lsjson":
+                if dav_url.rstrip("/").endswith("/second"):
+                    return 0, json.dumps([{"Name": "SecondHome", "IsDir": True}]), ""
                 return (
                     0,
                     json.dumps([{"Name": "Backup", "IsDir": True}, {"Name": "Archive", "IsDir": True}]),
@@ -1290,6 +1292,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             url="http://192.168.31.200:5005/dav",
             username="backup_admin",
             password="walkthrough-dav-password",
+        )
+        second_dav = wd_backend.upsert_connection(
+            name="Second DAV", url=wd_conn["url"] + "/second", username="backup_admin", password="test",
         )
         wd_backend.create_task(
             name="家庭相册异地备份",
@@ -1764,6 +1769,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             time.sleep(0.35)
             set_theme_in_page("dark")
             snap("08_mobile_app_390_dm_ups_dark", "mobile_xiaomi_app", full_page=True)
+            cdp.eval_js("document.getElementById('returnToMarket').click()")
+            wait_until("location.pathname === '/plugin/10001/pluginhub/' && Boolean(document.getElementById('pluginGrid'))")
 
             # =================================================================
             # ENV 3: Desktop Chromium LAN Direct (1440x900: Login + Fallback + Independent Workbenches)
@@ -1833,6 +1840,35 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nested_escape_ok = cdp.eval_js(
                 "Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"
             )
+            # Deliver a completed mkdir response only after the user switches remote connections.
+            cdp.eval_js("""(() => {
+                const fetch = window.fetch.bind(window);
+                window.fetch = async (...args) => {
+                    const response = await fetch(...args);
+                    if (String(args[0]).endsWith('/api/directories/mkdir') && response.ok) {
+                        await new Promise(resolve => { window.finishOldMkdir = resolve; });
+                    }
+                    return response;
+                };
+            })()""")
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-connection-picker-trigger\"]').click()")
+            cdp.eval_js(f"""document.querySelector('[data-testid="webdav-connection-picker-option-{wd_conn["id"]}"]').click()""")
+            cdp.eval_js("document.getElementById('webdav-select-remote-dir-btn').click()")
+            wait_until("Boolean(document.querySelector('[data-testid=\"folder-item-/Backup\"]'))")
+            cdp.eval_js("document.querySelector('[data-testid=\"folder-item-/Backup\"]').click()")
+            cdp.eval_js("document.querySelector('.hg-folder-new-input').focus()")
+            cdp.call("Input.insertText", {"text": "only-on-first"})
+            cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-dialog\"] .hg-folder-new-row button').click()")
+            wait_until("typeof window.finishOldMkdir === 'function'")
+            cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-cancel\"]').click()")
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-connection-picker-trigger\"]').click()")
+            cdp.eval_js(f"""document.querySelector('[data-testid="webdav-connection-picker-option-{second_dav["id"]}"]').click()""")
+            cdp.eval_js("document.getElementById('webdav-select-remote-dir-btn').click()")
+            wait_until("Boolean(document.querySelector('[data-testid=\"folder-item-/SecondHome\"]'))")
+            cdp.eval_js("window.finishOldMkdir(); new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))", await_promise=True)
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-item-/Backup/only-on-first\"]'))"):
+                raise AssertionError("The previous WebDAV connection populated the current directory picker")
+            cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-cancel\"]').click()")
             cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
             time.sleep(0.15)

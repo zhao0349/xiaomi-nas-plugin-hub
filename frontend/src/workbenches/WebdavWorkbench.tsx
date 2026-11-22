@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -85,6 +85,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
+  const remoteConnectionId = useRef<string | undefined>(undefined);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
@@ -324,7 +325,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     [availableConnections, formState.connectionId],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    remoteConnectionId.current = activeConnection?.id;
     dirBrowseSeqRef.current += 1;
     setRemoteDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
@@ -591,6 +593,9 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       '/api/directories/mkdir',
       payload,
     );
+    if (target === 'remote' && targetConnId !== remoteConnectionId.current) {
+      return { ok: false, error: '远程连接已切换，请查看当前连接的目录。' };
+    }
     if (!res.ok || !res.data?.path) {
       return { ok: false, error: res.error || '新建子目录失败' };
     }
@@ -611,7 +616,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     setRemoteDirectories((prev) =>
       mergeDirectoryOptions(prev, dirs, { preservePaths: [createdPath] }),
     );
-    void handleBrowseDirectories('remote', parentPath);
     return { ok: true, path: createdPath, directories: mergedRemote };
   };
 
@@ -1222,6 +1226,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       folderPickerTarget !== null &&
       (folderPickerTarget === 'nas' || activeConnection !== null) ? (
         <FolderBrowserModal
+          key={folderPickerTarget === 'remote' ? activeConnection?.id : 'nas'}
           modalId="webdav-nested-folder-browser"
           title={
             folderPickerTarget === 'nas'
