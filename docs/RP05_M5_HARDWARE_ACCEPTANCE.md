@@ -1,6 +1,6 @@
 # 小米 NAS（RP05）M5 全量实机测试与验收清单
 
-本文档记录基于 PR #31（`feat/m5d-visual-a11y-perf`，基线提交 `da16bae`）叠加推进的 **RP05 实机验收清单与结果**。
+本文档记录紧接 PR #31（`feat/m5d-visual-a11y-perf` 已合流至 `main` `113f37c`，本分支已 rebase 至最新 `main`）推进的 **RP05 实机验收清单与结果**（下文「本轮实测记录」保持首轮实测时的基线 `da16bae` 原貌）。
 
 > [!IMPORTANT]
 > 本轮采用全新安装，直接替换开发期测试版本，沿用基线提交中的版本号。移动端和真实云账号本轮跳过。重新启动、卸载与外部账号操作仍须按批次取得授权。
@@ -10,7 +10,7 @@
 ## 一、目标设备、前提条件与安全边界
 
 - **目标硬件与固件基线**：小米 NAS `RP05`（4 核 ARM Cortex-A55、约 `3.73 GiB` 物理内存、零 Swap、内置 `/data` eMMC、外挂 `/nas/pool0` 数据池），固件基线 `1.0.9.464`。
-- **上游假设**：假设 PR #31 上的离线修复与静态闭合稳定并在合流后生效，若 PR #31 新增修复，需先将本分支 rebase 至最新基准再展开对应实机回归。
+- **上游基线**：PR #31 已通过 `113f37c` 合流至 `main`，当前分支 `feat/rp05-hardware-acceptance` 已完成 rebase 同步至最新 `main`。
 - **核心约束文档**：
   - [部署与回退计划](DEPLOYMENT.md)
   - [验证计划](VALIDATION.md)
@@ -77,14 +77,14 @@
 
 | 批次 | 对应问题 | 核心方案与实施范围 | 当前状态 |
 | --- | --- | --- | --- |
-| **步骤 1** | `HW-02`（App 写 403） | 后端按验证通道 `switch`：仅 `app_proxy` 放行空/`null`/`file://` 等非 `http(s)` 应用宿主来源及配套 `cross-site`，严格保持第三方 `http(s)://` 拦截及每插件独立会话 + `X-CSRF-Token`；`lan_direct`/`lan_panel` 保持 100% 严格同源；并在 [原生入口网关](../hub/native_entry.py) 403 拒绝路径补充零敏感脱敏 `stderr` 诊断日志。 | **代码与单测已提交推送**（Windows App 与安卓 Wi-Fi 写入已复验，见 U6） |
-| **步骤 2** | `HW-03` / `HW-08`（桌面工作台空白） | 前端按宿主环境 3 路 `switch`：① `desktop_micro_app` 专属走 7 款 M5c Shadow DOM 内联适配器挂载（显式透传 `assetBase`、跨全局域解析 `XiaomiNasPluginUI`、防劫持市场根 DOM、`appendChild`/`ignore="true"`、恢复 `user-select`/`focus-visible`、`onReturn()` 回调返回）；② `lan_browser` 保留独立页面直开（保留原生多标签/历史/安全上下文特性）；③ `mobile_app_webview` 保留已实测通过的同源 `<iframe>` 并补齐 `frame.src` 基址解析。 | 代码已提交 `b8b6f9a`，新版桌面路径待实机复验 |
-| **步骤 3** | `HW-01`（缺默认 LAN 入口） | [市场服务](../hub/server.py) 与 [市场 unit](../adapters/hub-store/xiaomi-plugin-hub.service) 默认新增独立 HTTPS LAN 业务监听（`0.0.0.0:18443`，首次启动自动生成持久化自签 ECDSA P-256 证书并支持自定义证书），强制口令 + TOTP 登录并经 `lan_panel` 令牌透传子插件，原 `127.0.0.1:18119` 保持纯 `health_only=True`。 | 代码已提交 `f3ed514`，隔离实例直连成功；新配置仅口令可获 aal1，强制 TOTP 条件待落实 |
-| **步骤 4** | `HW-04`（PC 备份 `EXDEV`） | 将 [PC 备份后端](../hub/services/pcbackup_service.py) 活跃分片暂存迁至 `<host_target_root>/.xiaomi-pcbackup-staging/<session_id>/`（仅上传写入时按需创建、提交/清理自动移除空父目录、`DataPoolSandbox.list_directories` 过滤隐藏点目录并禁止路径声明碰撞），依据 U3b 的实测结果恢复同目标目录内的 O(1) `os.replace`，保留流式原子复制兜底。 | **方案待实施** |
-| **步骤 5** | `HW-09`（重启未自启） | 验证固件在 overlay 就绪后可发现并启动的持久化入口。确认恢复任务进入启动事务后，再用 `RequiresMountsFor=/data` 排序，核对独立插件、市场与外挂池的启动结果。恢复服务为 oneshot，不使用 `Restart=always`。 | **入口待验证** |
-| **步骤 6** | `HW-03`（缺 Compose） | 仓库不打包二进制。[Docker 服务](../hub/services/dockerctl_service.py) 与 [Docker 工作台](../frontend/src/workbenches/DockerWorkbench.tsx) 新增 Compose 引擎探测（原生插件 / 受管二进制 / 外部二进制），内置官方 ARM64 `docker-compose` v2 发布源并支持自定义 HTTPS 源，提供 NAS 联网异步一键拉取安装至 `/data/plugin/dockerctl/bin/docker-compose`（HTTPS-only、SSRF 拦截、大小上限、ELF/可选 SHA-256 与 `version` 校验，不改 `/data/docker`）；仅对受管引擎提供卸载且保留 YAML。宿主默认 CA 已验证，实际二进制拉取待验。 | **方案待实施** |
-| **步骤 7** | `HW-06`（下载引擎） | 仓库不打包镜像。[下载服务](../hub/services/download_service.py) 与 [下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增受管引擎控制器，内置推荐官方源（qBittorrent `lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474` / `latest`、Motrix `ghcr.io/agalwood/motrix-server:2.0.0-beta.40`）并支持自定义镜像/加速源；异步 `docker pull` + 非特权回环容器运行（仅挂载 `data_root` + 独立配置目录，禁止碰 `bak/`），附带 `dockerd` 出网 NAT 预检与提示；仅对带本项目所有权标签与元数据的容器开放卸载，保留所有已下载文件与配置。受限容器可运行，bridge 出口待单独复验。 | **方案待实施** |
-| **步骤 8** | 离线与复验收口 | 完成上述开发与全量离线门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`），更新实机验收清单并待明确授权后开展下轮 RP05 复验。 | **待步骤 2–7 完成后执行** |
+| **步骤 1** | `HW-02`（App 写 403） | 后端按验证通道 `switch`：仅 `app_proxy` 放行空/`null`/`file://` 等非 `http(s)` 应用宿主来源及配套 `cross-site`，严格保持第三方 `http(s)://` 拦截及每插件独立会话 + `X-CSRF-Token`；`lan_direct`/`lan_panel` 保持 100% 严格同源；并在 [原生入口网关](../hub/native_entry.py) 403 拒绝路径补充零敏感脱敏 `stderr` 诊断日志。 | **代码已提交 `386f290`**（Windows App 与安卓 Wi-Fi 写入已复验，见 U6） |
+| **步骤 2** | `HW-03` / `HW-08`（桌面工作台空白） | 前端按宿主环境 3 路 `switch`：① `desktop_micro_app` 专属走 7 款 M5c Shadow DOM 内联适配器挂载（显式透传 `assetBase`、跨全局域解析 `XiaomiNasPluginUI`、防劫持市场根 DOM、`appendChild`/`ignore="true"`、恢复 `user-select`/`focus-visible`、`onReturn()` 回调返回）；② `lan_browser` 保留独立页面直开（保留原生多标签/历史/安全上下文特性）；③ `mobile_app_webview` 保留已实测通过的同源 `<iframe>` 并补齐 `frame.src` 基址解析。 | **代码已提交 `b8b6f9a` / `ef64407`**（新版桌面路径待实机复验） |
+| **步骤 3** | `HW-01`（缺默认 LAN 入口） | [市场服务](../hub/server.py) 与 [市场 unit](../adapters/hub-store/xiaomi-plugin-hub.service) 默认新增独立 HTTPS LAN 业务监听（`0.0.0.0:18443`，首次启动自动生成持久化自签 ECDSA P-256 证书并支持自定义证书），强制口令 + 可选 TOTP 登录（遵循 [零信任安全架构规范](SECURITY_ARCHITECTURE.md) 公理三类 UAC 原则：未启用 TOTP 时凭口令获 `aal1` 知情放行，已启用 TOTP 时严验 `aal2` 防静默降级）并经 `lan_panel` 令牌透传子插件，原 `127.0.0.1:18119` 保持纯 `health_only=True`。 | **代码已提交 `f3ed514`**，隔离实例直连登录/登出成功（`aal1` 符合 UAC 基线）；已启用 TOTP 账号（`aal2`）待下轮实机复验 |
+| **步骤 4** | `HW-04`（PC 备份 `EXDEV`） | 将 [PC 备份后端](../hub/services/pcbackup_service.py) 活跃分片暂存迁至 `<host_target_root>/.xiaomi-pcbackup-staging/<session_id>/`（仅上传写入时按需创建、提交/清理自动移除空父目录、`DataPoolSandbox.list_directories` 过滤隐藏点目录并禁止路径声明碰撞），依据 `U3b` 实测结果恢复同目标目录内的 O(1) `os.replace`，保留流式原子复制兜底。 | **`U3b` / `U5` 已解锁，待实施** |
+| **步骤 5** | `HW-09`（重启未自启） | 拆分为两步推进：**步骤 5a**（代码侧已知恢复缺口修补：补充 `RequiresMountsFor=/data`、`ConditionPathExists=/data/plugin/plugin-hub/current`、`restore_managed()` 拉起市场服务、原位部署恢复 unit 与按 `U7` 使用显式工具路径，保持 `Type=oneshot` 不使用 `Restart=always`）；**步骤 5b**（验证固件在 `6.87 s` `/etc` overlay 就绪后可发现并拉起的持久化启动触发入口，待 `U1b` 查证定案后落地，核对独立插件、市场与外挂池恢复结果）。 | **5a 待实施；5b 入口待 `U1b` 查证** |
+| **步骤 6** | `HW-03`（缺 Compose） | 仓库不打包二进制。[Docker 服务](../hub/services/dockerctl_service.py) 与 [Docker 工作台](../frontend/src/workbenches/DockerWorkbench.tsx) 新增 Compose 引擎探测（原生插件 / 受管二进制 / 外部二进制），内置官方 ARM64 `docker-compose` v2 发布源并支持自定义 HTTPS 源，提供 NAS 联网异步一键拉取安装至 `/data/plugin/dockerctl/bin/docker-compose`（HTTPS-only、SSRF 拦截、大小上限、ELF/可选 SHA-256 与 `version` 校验，不改 `/data/docker`）；仅对受管引擎提供卸载且保留 YAML。宿主默认 CA 已验证，实际二进制拉取待验。 | **`U4a` / `U4b` / `U7` 已解锁，待实施** |
+| **步骤 7** | `HW-06`（下载引擎） | 仓库不打包镜像。[下载服务](../hub/services/download_service.py) 与 [下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增受管引擎控制器，内置推荐官方源（qBittorrent `lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474` / `latest`、Motrix `ghcr.io/agalwood/motrix-server:2.0.0-beta.40`）并支持自定义镜像/加速源；坚持 `bridge` 隔离 + `127.0.0.1` 回环绑定 + `U4b` 已验容器安全限制（非特权、`--cap-drop ALL`、`no-new-privileges`、`--memory`、`--pids-limit`、适用时 `--read-only`/`--tmpfs`，仅挂载 `data_root` + 独立配置目录，禁止碰 `bak/`）；后端提供只读 NAT 预检，并额外提供需机主界面显式二次确认（类 UAC）的受控后端接口，按需仅针对经校验的 RFC1918 `docker0` 网段精确写入或撤销 `POSTROUTING MASQUERADE`（使用 `/usr/sbin/iptables`、`shell=False`、不假定 `xt_comment` 模块存在，默认绝不自动触发）；仅对带本项目所有权标签与元数据的容器开放卸载并保留已下载文件与配置。 | **`U4a` / `U4b` / `U7` 已解锁；`bridge` 出网与 `ipt_MASQUERADE` 待 `U4c` 核实后实施** |
+| **步骤 8** | 离线与复验收口 | 完成上述开发与全量离线门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`），更新实机验收清单并待明确授权后开展下轮 RP05 复验（含桌面端 `b8b6f9a`、已启用 TOTP `aal2`、P2P/蜂窝与 SMB 点目录隐藏）。 | **待步骤 4–7 完成后执行** |
 
 ### 3. RP05 实机能力边界查证手册（U1-U8，授权后执行）
 
@@ -166,6 +166,23 @@
      ```
    - **对后续步骤的分支决策**：若关键工具位于 `/usr/sbin`、`/sbin` 或固件专用目录，后端代码与 systemd unit `Environment="PATH=..."` 须使用显式可信路径查找，不依赖交互式 shell `PATH`。
 
+7. **`U1b` · `6.87 s` `/etc` Overlay 就绪后的固件启动链与持久化触发入口排查**（对应**步骤 5b / `HW-09`**）
+   - **核心未知**：`U1` 已证实 PID 1 首次加载 unit 于开机 `2.57 s` 结束，而固件预初始化直至 `6.87 s` 才挂载 `/etc` overlay，致使 `/etc/systemd/system/` 启用软链未进入初始启动事务。需查明 `6.87 s` 之后由只读根分区或固件自带服务必然触发、且**不修改只读系统分区**的持久化接入机制（涵盖预初始化脚本、`cron` / `rc.local` / `udev` 规则与官方服务拉起链）。
+   - **只读命令**：
+     ```sh
+     systemd-analyze blame 2>/dev/null | head -n 40
+     systemd-analyze critical-chain graphical.target 2>/dev/null || true
+     systemctl list-units --type=service --all --no-pager | grep -iE 'init|overlay|mount|data|etc|nas|xiaomi|mi|plugin|docker|nginx|cron|local|udev'
+     ls -la /lib/systemd/system/ /usr/lib/systemd/system/ 2>/dev/null | grep -iE 'init|overlay|mount|data|etc|nas|xiaomi|mi|plugin|rc-local|cron|docker|nginx'
+     journalctl -b --no-pager | grep -iE 'overlay|etc\.mount|data\.mount|daemon-reload|rc\.local|cron|pre-init|init' | head -n 80
+     ls -la /etc/rc.local /etc/cron.d/ /var/spool/cron/ /etc/udev/rules.d/ 2>/dev/null || true
+     systemctl status cron crond rc-local systemd-udevd 2>/dev/null | grep -E '(Loaded:|Active:|Drop-In:)' || true
+     ```
+   - **对后续步骤的分支决策**：
+     - **路径 A**：若存在 `/etc` overlay 挂载后必然触发的持久化服务或可写 hook（如 `rc.local`、`cron`、`@reboot`/定时或固件后期服务的 drop-in），由该入口幂等拉起 `xiaomi-plugin-hub-restore.service`；
+     - **路径 B**：若存在可持久化 `/etc/udev/rules.d/` 且事件触发晚于 `6.87 s`，结合 `SYSTEMD_WANTS` 或幂等拉起机制衔接；
+     - **路径 C**：若固件刻意屏蔽 `/etc` overlay 就绪后的一切第三方重启触发，则如实记录边界并提请机主决策（绝不修改只读 `/` 系统分区）。
+
 #### B 组：最小受控验证（须按项取得机主明确授权，验证后零残留）
 
 1. **`U3b` · `<owner>/data/<temp_probe_dir>/` 同目标目录 `os.replace` 与点目录可见性验证**（对应**步骤 4 / `HW-04`**）
@@ -177,11 +194,27 @@
      - ② 在获授权且本机已有可用轻量镜像时，以 `docker run --rm` 干跑验证 RP05 内核与 cgroup 对 `--read-only`、`--tmpfs`、`--security-opt no-new-privileges:true`、`--memory`、`--pids-limit` 的支持情况。
    - **分支决策**：按实测支持情况确定可选容器限制项（如 cgroup memory/pids）的降级提示策略，同时严格保留非特权运行与 `127.0.0.1` 回环绑定安全底线。
 3. **`U6` · 三端真实请求头脱敏日志核对**（对应**步骤 1 / `HW-01` & `HW-02`**）
-   - **验证内容**：在获授权部署包含提交 `158915c` 的版本后，由机主在 **Windows 桌面端（局域网直连 + P2P 远程模式）**、**手机端小米 App（Wi-Fi + 蜂窝网络）** 及 **局域网浏览器** 各触发一次写操作，对照网关单行脱敏 `stderr` 日志 `[native_entry] CROSS_ORIGIN_DENIED channel=... method=... origin_state=... origin_host_match=... has_host=... sec_fetch_site=...`。
+   - **验证内容**：在获授权部署包含提交 `386f290` 的版本后，由机主在 **Windows 桌面端（局域网直连 + P2P 远程模式）**、**手机端小米 App（Wi-Fi + 蜂窝网络）** 及 **局域网浏览器** 各触发一次写操作，对照网关单行脱敏 `stderr` 日志 `[native_entry] CROSS_ORIGIN_DENIED channel=... method=... origin_state=... origin_host_match=... has_host=... sec_fetch_site=...`。
    - **分支决策**：核实桌面端通过 P2P 转发或手机端不同网络接入时，是否带出除 `file://` / `null` 以外的非预期 `http(s)://` 源头或 Host 不一致现象。
 4. **`U8` · 手机端小米 App WebView 实际渲染与交互能力走查**（对应**步骤 2 / `HW-08`**）
    - **验证内容**：无需 SSH，由机主在 Android / iOS 小米 App 内实测全部 7 款工作台与插件中心：毛玻璃（`backdrop-filter`）渲染表现、约 `390px` 窄屏横向溢出、深浅色联动、「返回插件市场」闭环、目录选择与剪贴板 / 导出交互。
    - **分支决策**：遵循「未测能力不得提前判定不支持」原则，仅对实测不可用或异常的行为在 `mobile_app_webview` 分支做定向兜底适配，不拖累其他正常通道。
+5. **`U4c` · Bridge 容器实际出网能力、`FORWARD` 策略与 `ipt_MASQUERADE` 模块验证**（对应**步骤 7 / `HW-06`**）
+   - **只读前置检查**（可并入纯只读 SSH 批次先行采集）：
+     ```sh
+     /usr/sbin/iptables --version
+     /usr/sbin/iptables -S FORWARD 2>/dev/null || true
+     /usr/sbin/ip -4 -o addr show dev docker0 2>/dev/null || true
+     /data/docker/docker network inspect bridge --format '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}' 2>/dev/null || true
+     ```
+   - **按项授权零残留步骤**：
+     - ① 使用已有轻量镜像，以非特权 `docker run --rm` 在默认 `bridge` 网络测试出网（例如探测默认网关/公网解析是否阻塞）；
+     - ② 获单独授权后，临时执行 `/usr/sbin/iptables -t nat -A POSTROUTING -s <docker0_subnet> ! -o docker0 -j MASQUERADE`（若 `FORWARD` 链默认 `DROP` 且无 Docker 放行规则则同步记录），复测 `--rm` bridge 出网是否恢复；
+     - ③ 立即以 `-D` 删除临时规则并核对 `/usr/sbin/iptables -t nat -S POSTROUTING` 恢复测试前状态（零残留）。
+   - **对步骤 7 UAC NAT 辅助接口的分支决策**：
+     - 若单条 `POSTROUTING MASQUERADE` 即可通，步骤 7 的 UAC 二次确认接口仅围绕经校验 RFC1918 `docker0` 子网精确写入/撤销该条规则；
+     - 若仍被 `FORWARD` 规则阻断，界面预检与 UAC 规则方案同步考虑精准放行 `docker0` 转发或降级提示；
+     - 若内核缺少 `ipt_MASQUERADE` 模块导致报错，则将受控 NAT 接口标为不可用并仅保留预检与手动排障提示。
 
 #### 标准化脱敏回填结果表
 
@@ -191,6 +224,7 @@
 | 编号 | 分组 | 状态 | 脱敏观测结论 | 对步骤 2–7 的分支决策 | 查证日期 |
 | --- | --- | --- | --- | --- | --- |
 | `U1` | A 组 | 已采证 | 首次 unit 加载在开机 2.57 s 结束。固件预初始化随后挂载 `/etc` overlay；`data.mount`、`etc.mount` 分别约在 6.84、6.87 s 登记为 active，均无静态单元文件。外挂池约 30 s 就绪，默认 `graphical.target` 约 33 s 到达并依赖 `multi-user.target`。项目启用链接保留。本次定时器和日志未见清理证据。 | 步骤 5 优先验证 overlay 可见后触发恢复的持久化入口，再处理挂载排序。 | 2026-11-22 |
+| `U1b` | A 组 | `待查证` | — | — | — |
 | `U2` | A 组 | 已采证 | 固件占用 80/443。18443 探测前空闲；IPv4 INPUT 默认 ACCEPT，未见针对该端口的拦截。OpenSSL 3.2.2 支持 `-addext`。U6 临时监听期间，局域网真实 HTTPS 连接成功。 | 步骤 3 可直接生成带 SAN 的证书，实测局域网路径无需改防火墙。 | 2026-11-22 |
 | `U3a` | A 组 | 部分查明 | 池根、机主根和业务数据目录均呈现为 `fuse.cfs` 且设备号相同。该接口未返回 project ID，无法判定底层配额或子卷是否造成历史 `EXDEV`。 | 步骤 4 依据 U3b 的实际 rename 结果选择暂存位置。 | 2026-11-22 |
 | `U4a` | A 组 | 已采证 | Docker 20.10.17 使用 overlay2、systemd cgroup v2，镜像根在 `/data`，可用空间高于 1.5 GiB。固件设置 `iptables=false`，IPv4 转发开启，未见出站 SNAT/MASQUERADE。Python 默认 CA 目录可用。 | 步骤 6 沿用系统证书校验。步骤 7 在部署时检查空间及 bridge 出口，容器联网仍待实测。 | 2026-11-22 |
@@ -198,6 +232,7 @@
 | `U7` | A 组 | 已采证 | systemd 255.4 的默认二进制搜索包含 `/usr/sbin`。`openssl`、`systemctl` 位于 `/usr/bin`，`ip`、`iptables`、`ss`、`smartctl` 位于 `/usr/sbin`；Docker 与受管 rclone 不在默认 PATH。未发现 nft。本内核未启用 `CONFIG_SECURITY` 与 `CONFIG_SECURITYFS`。 | 步骤 3、5–7 使用已核实的系统及受管工具路径。 | 2026-11-22 |
 | `U3b` | B 组 | 重命名通过；客户端隐藏待验 | 目标目录内从点前缀暂存子目录提交零字节文件，首次提交和覆盖已有目标均成功，目标继承源 inode，原暂存文件消失，测试目录已清理。SMB 配置启用 `hide dot files`。 | 步骤 4 使用目标内暂存并保留复制兜底。小米文件管理及 SMB 客户端的实际可见性仍待核对。 | 2026-11-22 |
 | `U4b` | B 组 | 通过 | 宿主机以 Python 默认 CA 向 GitHub、GHCR、LSCR 发起 HTTPS HEAD，分别返回 200、405、404。已有轻量镜像在无网络的非 root 临时容器中运行；只读根、可写 tmpfs、NoNewPrivs、零有效 capabilities、32 MiB 内存及 16 进程上限均生效。临时容器已删除。 | 步骤 6、7 可用系统 CA 和已验证的容器限制。镜像拉取、真实下载及 bridge 出网需分别验证。 | 2026-11-22 |
+| `U4c` | B 组 | `待授权` | — | — | — |
 | `U6` | B 组 | 三类客户端有实测；远程路径待验 | 步骤 1 实码临时运行期间，Windows App 两次保存 UPS 策略均返回 200，Origin 缺失、Host 存在、Sec-Fetch-Site 为 cross-site。安卓 Wi-Fi 两次保存 WebDAV 偏好均返回 200，HTTPS Origin 与 Host 匹配、same-origin。两项设置均已还原。局域网 Chromium 在步骤 3 隔离实例登录、读状态、登出分别为 200，登出后读状态为 401。 | 保留按通道的校验。Windows 实际传输模式未独立判定，平板没有已验证的蜂窝链路；P2P 与蜂窝样本暂缺。LAN 登录与登出由市场直接处理，不经过原生 CGI。 | 2026-11-22 |
 | `U8` | B 组 | 安卓部分通过 | 安卓小米智能存储 1.0.9.481 在约 390dp 视口显示市场和七款工作台正文，逐页返回市场成功。Docker 工作台与市场随系统转为深色，恢复后市场显示浅色。WebDAV 的 NAS 目录选择器可打开并确认返回，取消建任务。 | 步骤 2 保留移动端现有路径。未取得逐页 DOM 溢出像素值、毛玻璃独立渲染对照、剪贴板或导出端到端证据；不据此降级。 | 2026-11-22 |
 

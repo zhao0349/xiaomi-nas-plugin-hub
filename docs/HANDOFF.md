@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-22。PR #31 已完成 M5c 彻底收束与 M5d 离线终态验收；基于 PR #31 叠加的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成首轮 RP05（固件 `1.0.9.464`）实机检查记录，并已推送步骤 1（`app_proxy` 应用宿主来源分流 + 403 脱敏日志）修复、桌面端约束核查与按入口 `switch` 分流修复方案，以及 RP05 实机能力边界查证手册（`U1-U8`），已回填六项只读采证及四项受控检测。步骤 2、3 已有代码，实机覆盖与剩余条件见结果表。
+**更新日期**：2026-11-22。PR #31 已合流至 `main`（`113f37c`），基于 `main` 完成 rebase 的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已实现步骤 1–3（`app_proxy` 跨源分流、前端三端 `switch`、HTTPS `:18443` LAN 监听），并完成 `U1-U8` 六项只读采证与四项受控检测回填、步骤 3 UAC 口径校准、步骤 7 可选 NAT 定案及 `U1b`/`U4c` 补测清单落盘；当前暂停于步骤 4–7 代码实施前，待机主审阅或先行查证 `U1b`/`U4c`。
 
 ---
 
@@ -35,7 +35,7 @@
   - 交付 [`hub/security.py`](../hub/security.py) 及 7 款第一方后端服务（`115sync`、`aliyundrivesync`、`pcbackup` 与零依赖单文件 PC 伴侣、`dockerctl`、`webdav`、`qbittorrent`、`motrix`），全链路补齐 SSRF/DNS Pinning、Compose 严格 AST 校验、数据池沙箱、分片增量账本、崩溃自愈与多轮独立复审加固。
   - `devicemanager` 升级至 `1.0.0-hub.5`，默认启用 `firstPartySocketBridge: true` 与每插件独立网关令牌，并兼容 PR #30 前存量状态与历史桥接单元的平滑无损迁移。
   - 目录构建器（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）与发布校验器（[`scripts/verify_release.py`](../scripts/verify_release.py)）共用只读完整性校验 `verify_catalog_integrity()`，禁止构建空插件列表，崩溃恢复在所有预检前运行且绝不误删可发布备份。
-- **PR #31 · M5c 彻底收束与 M5d 全端收口（已完成开发与门禁验证；待 PR 审阅合流）**：
+- **PR #31 · M5c 彻底收束与 M5d 全端收口（已完成开发与门禁验证，已合流至 `main` `113f37c`）**：
   - **M5c 彻底收束**：完成 [`frontend/src/lib/workbenchClient.ts`](../frontend/src/lib/workbenchClient.ts)、[`frontend/src/lib/qrSvg.ts`](../frontend/src/lib/qrSvg.ts)（零依赖 ISO-18004 SVG 二维码）及全部 7 款工作台（`dockerctl`、`pcbackup`、`webdav`、`qbittorrent`、`motrix`、`115sync`、`aliyundrivesync`）`live` 模式与第一方后端零信任 API 全链路联调；扩展 [Vite 构建](../vite.config.mts) 在 7 个 `adapters/<id>/ui/` 输出严格单插件隔离的生产闭环（含 `assets/<id>.js`、`styles.css`、`theme-init.js` 与零内联脚本 CSP 入口页），并升级 [`hub/web/app.js`](../hub/web/app.js) 隐藏内嵌重复顶栏及打通同源 `postMessage`/主题同步。
   - **M5d 终态收口**：[M5d 审计报告](M5D_AUDIT_REPORT.md) 与 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py) 已移除临时预览页并基于 7 款实建 UI 闭包及实时后端 HTTP 服务跑通四端 `--strict`（25 幅截图，含同源 `<iframe>` 内嵌返回闭环，`0` 溢出/`0` 未命名/`0` 低对比度/`0` JS 及 CSP 报错）；保留 RP05 五维硬件资源上限加固 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py) 与完整门禁 [`tests/test_frontend_build_gate.py`](../tests/test_frontend_build_gate.py)、[`tests/test_m5c_packaged_backends.py`](../tests/test_m5c_packaged_backends.py)。
 
@@ -58,13 +58,14 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建档、步骤 1（`app_proxy` 来源 `switch` 放行与脱敏日志）、桌面端约束与分阶段修复方案文档，以及 RP05 实机能力边界查证手册（`U1-U8`）；待审阅确认后按序推进：
+PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，代码侧已落地步骤 1–3，实机侧已回填 `U1-U8` 六项只读采证与四项受控检测；当前暂停于步骤 4–7 代码实施前，待审阅或补测后按序推进：
 
-1. **按实测边界安排复验**。见 [U1–U8 脱敏结果表](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表)。Windows 与安卓 Wi-Fi 写入和独立 HTTPS 监听已实测。P2P、蜂窝、SMB 点目录可见性及部分移动交互仍待验证。
-2. **按方案推进 PR #32 步骤 2–7 实现**：
-   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的按入口 `switch` 分流原则及 `U1-U8` 回填结论，复验已提交的桌面端 M5c Shadow DOM 内联挂载（不降级 LAN 浏览器与手机端）及默认 HTTPS `:18443` LAN 入口，核实首次登录的 TOTP 要求。后续推进 PC 备份 `<target>/.xiaomi-pcbackup-staging/` 消除 `EXDEV`、overlay 就绪后的持久化恢复入口验证，以及仓库零捆绑的 Compose / qBittorrent / Motrix 在线按需拉取部署与受管卸载。
-3. **PR #31 / PR #32 验证与获授权实机复验**：
-   - 完成全部代码修改与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 执行 `HW-01` ~ `HW-09` 全项实机复验并刷新验收记录。
+1. **获授权后优先补测 `U1b` 与 `U4c`（连同前轮剩余实测边界）**：
+   - 依据 [U1-U8 / U1b / U4c 脱敏结果表](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表) 与手册，执行 `U1b` 只读排查以确认开机 `6.87 s` `/etc` overlay 就绪后的持久化开机触发入口；执行 `U4c` 核验 `docker0` 网段、`FORWARD` 链策略、`ipt_MASQUERADE` 模块与 bridge 容器真实出网（同步覆盖 P2P/蜂窝、已启用 TOTP `aal2` 与 SMB 点目录隐藏）。
+2. **按已定案路线逐批实施 PR #32 步骤 4–7**：
+   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的类 UAC 原则与分流策略：先交付已解锁的 **步骤 4**（`pcbackup` `<target>/.xiaomi-pcbackup-staging/` 同目录 O(1) `os.replace`）、**步骤 5a**（已知恢复单元 `RequiresMountsFor=/data` / 市场拉起 / 显式工具路径等缺口修补，步骤 5b 触发落点待 `U1b` 定案）、**步骤 6**（`dockerctl` ARM64 Compose 在线按需拉取部署与受管卸载）、以及 **步骤 7**（`qbittorrent`/`motrix` 受管引擎 `bridge` 隔离 + 只读 NAT 预检 + 需机主界面显式二次确认的类 UAC 可选 `docker0` MASQUERADE 写/删接口，默认绝不自动触发）。
+3. **PR #32 离线全量门禁与获授权实机复验**：
+   - 完成步骤 4–7 开发与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 复验桌面端 `b8b6f9a`、已启用 TOTP `aal2`、P2P/蜂窝、SMB 点目录隐藏及 `HW-01` ~ `HW-09` 全项验收并刷新记录。
 4. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
@@ -85,9 +86,12 @@ PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建�
 
 ### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-22）
 
-- 2026-11-22 09:06:57 提交10f79f6 ：新增 Windows 小米智能存储桌面端（1.0.9 / extVersion 503）运行限制实证、三端入口 switch 分流策略及 PR #32 八步修复执行方案文档
-- 2026-11-22 09:04:15 提交158915c ：修复 Windows 小米 App 经 `app_proxy` 发起写操作触发 `Cross-origin request denied` 的问题，改为按网关/服务验证通道 `switch` 放行应用宿主非网页来源（保持 `lan_direct`/`lan_panel` 严格同源及外部 `http(s)://` 拦截）并补充零敏感 403 脱敏日志
-- 2026-11-21 20:45:54 提交cef572e 24ba9ea ：新增 RP05 固件 `1.0.9.464` M5 首轮全量实机检查矩阵，记录 `HW-01`~`HW-09` 实测证据与开机恢复、桌面 App 空白、跨源拒绝、默认 LAN 入口、PC 备份 `EXDEV` 及外置引擎等阻断项
+- 2026-11-22 14:16:44 提交86fbb3e ：新增 RP05 实机 `U1-U8` 六项只读采证、四项受控检测及三端写操作请求核实结果脱敏回填
+- 2026-11-22 14:00:27 提交b8b6f9a ef64407 ：新增 前端三端宿主 `switch` 分流（`desktop_micro_app` Shadow DOM 内联挂载、`lan_browser` 直开、`mobile_app_webview` 保持同源 `iframe`）并补全 `dockerctl` 桌面内联走查门禁
+- 2026-11-22 13:55:01 提交f3ed514 ：新增 插件中心默认独立 HTTPS LAN 监听（`0.0.0.0:18443`）与持久化自签 ECDSA P-256 证书接入
+- 2026-11-22 09:28:15 提交501c542 05ba89b ：新增 Windows 小米智能存储桌面端（1.0.9 / extVersion 503）运行限制实证、三端入口 `switch` 分流方案及 `U1-U8` 实机能力边界查证手册
+- 2026-11-22 09:28:15 提交386f290 ：修复 Windows 小米 App 经 `app_proxy` 发起写操作触发 `Cross-origin request denied` 的问题，改为按通道 `switch` 放行应用宿主非网页来源（保持 `lan_direct`/`lan_panel` 严格同源及外部 `http(s)://` 拦截）并补充零敏感 403 脱敏日志
+- 2026-11-22 09:28:15 提交7536aad 9ac1b93 ：新增 RP05 固件 `1.0.9.464` M5 首轮全量实机检查矩阵，记录 `HW-01`~`HW-09` 实测证据与开机恢复、桌面 App 空白、跨源拒绝、默认 LAN 入口、PC 备份 `EXDEV` 及外置引擎等阻断项
 
 ### M5c 彻底收束与 M5d 全端视觉/无障碍/资源加固（PR #31，2026-11-17 — 2026-11-21）
 
