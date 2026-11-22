@@ -1,9 +1,9 @@
 {
   "id": "webdav",
   "name": "WebDAV 文件桥",
-  "version": "0.2.0-rc5",
+  "version": "0.2.0-rc6",
   "category": "files",
-  "summary": "NAS HTTPS 文件共享，以及远程 WebDAV 上传、下载与定时备份",
+  "summary": "管理远程 WebDAV 连接、文件传输和定时备份",
   "upstreamSource": "plugin_market",
   "upstreamSubdir": "projects/xiaomi-webdav-plugin",
   "pluginId": 11003,
@@ -16,29 +16,28 @@
     "path": "bin/rclone",
     "sha256": "a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a"
   },
+  "payloadSource": "adapter",
   "runtime": {
-    "server.py": "server.py",
-    "engine.py": "engine.py",
-    "access.py": "access.py",
-    "multi_dav.py": "multi_dav.py",
-    "compatibility.py": "compatibility.py",
-    "vendor": "vendor",
-    "vendor-integrity.json": "vendor-integrity.json",
-    "scripts/check_after_upgrade.py": "scripts/check_after_upgrade.py",
-    "requirements-dav.txt": "requirements-dav.txt",
-    "bin": "bin",
-    "web": "web",
-    "licenses": "licenses",
-    "README.md": "README.md"
+    "runtime/server.py": "server.py",
+    "ui": "ui"
   },
-  "ui": "web",
-  "serviceSource": "deploy/xiaomi-webdav.service",
+  "upstreamRuntime": {
+    "licenses": "licenses",
+    "bin/rclone": "bin/rclone"
+  },
+  "vendorModules": [
+    "hub/security.py",
+    "hub/services/webdav_service.py"
+  ],
+  "ui": "ui",
+  "serviceTemplate": "xiaomi-webdav.service",
   "service": "xiaomi-webdav.service",
-  "nginxSource": "deploy/xiaomi-webdav.nginx.conf",
+  "nginxTemplate": "xiaomi-webdav.conf",
   "nginx": "xiaomi-webdav.conf",
   "healthPath": "/healthz",
+  "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/webdav-file-bridge.icon?v=0.1.0",
+    "icon": "/icon/webdav-file-bridge.icon?v=0.2.0-rc6",
     "frontend": {
       "title": "WebDAV 文件桥",
       "desc": "文件共享与备份",

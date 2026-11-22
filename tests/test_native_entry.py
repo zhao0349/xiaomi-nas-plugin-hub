@@ -189,10 +189,10 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(body, b'')
             connection.assert_not_called()
 
-    def test_staged_plugins_require_first_party_socket_bridge_manifest_flag_before_routing(self):
+    def test_legacy_installation_requires_first_party_socket_bridge_flag_before_routing(self):
         with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
             state_dir = Path(tmp)
-            # Currently packaged upstream/staged `pcbackup` bundle without `firstPartySocketBridge: true` MUST return 404
+            # A previously installed upstream `pcbackup` bundle without `firstPartySocketBridge: true` MUST return 404
             # rather than connecting to an unstarted `/run/xiaomi-pcbackup/http.sock`!
             (state_dir / 'pcbackup.json').write_text(json.dumps({
                 'managed': True, 'userId': 'u10001', 'manifest': {'id': 'pcbackup'},
@@ -1214,8 +1214,8 @@ class NativeEntryTest(unittest.TestCase):
             spec = json.loads((adapter_copy / 'spec.json').read_text(encoding='utf-8'))
             spec['upstreamSource'] = 'local'
             spec['upstreamSubdir'] = 'dockerctl'
-            spec['runtime'] = {'runtime/server.py': 'server.py'}
-            spec['ui'] = 'runtime'
+            spec['runtime'] = {'runtime/server.py': 'server.py', 'ui': 'ui'}
+            spec['ui'] = 'ui'
             spec['iconSource'] = 'xiaomi-dockerctl.conf'
             spec['vendorModules'] = ['hub/security.py', 'hub/services/dockerctl_service.py']
             (adapter_copy / 'spec.json').write_text(json.dumps(spec), encoding='utf-8')
@@ -1268,7 +1268,7 @@ class NativeEntryTest(unittest.TestCase):
                 adapters_root=adapters_inc,
                 plugin_ids=['dockerctl'],
             )
-            with self.assertRaisesRegex(VerificationError, 'Vendored runtime smoke import failed'):
+            with self.assertRaisesRegex(VerificationError, 'missing runtime/_vendor/hub/security.py'):
                 verify_release_catalog(inc_cat, repo_root=None)
 
             # verify_release smoke test blocks concatenated Path('/data/plugin') / 'plugin-hub' bypassing raw literal scan
@@ -1385,7 +1385,7 @@ class NativeEntryTest(unittest.TestCase):
                 allow_unverified_source=True,
                 plugin_ids=['devicemanager'],
             )
-            self.assertEqual(build_info['catalog']['packages'][0]['version'], '1.0.0-hub.5')
+            self.assertEqual(build_info['catalog']['packages'][0]['version'], '1.0.0-hub.6')
 
             nas_root = work / 'nas-root'
             (nas_root / 'data' / 'plugin').mkdir(parents=True)

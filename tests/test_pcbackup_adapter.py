@@ -109,7 +109,7 @@ class PcbackupAdapterTest(unittest.TestCase):
             installer.install("dockerctl")
             res = installer.install("pcbackup")
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.6.4-hub.1")
+            self.assertEqual(res["version"], "1.6.4-hub.2")
             self.assertTrue(res["legacyMigration"]["disarmed"])
             self.assertIn("migratedState", res["legacyMigration"])
 
@@ -127,12 +127,12 @@ class PcbackupAdapterTest(unittest.TestCase):
 
             # Verify systemd and nginx configuration
             systemd_unit = (nas_root / "etc/systemd/system/xiaomi-pcbackup.service").read_text(encoding="utf-8")
-            self.assertIn("Environment=PCBACKUP_DATA=/data/backup/plugins/pcbackup/state", systemd_unit)
-            self.assertIn("Environment=PLUG_USER=u10001", systemd_unit)
+            self.assertIn("/data/plugin/pcbackup/current/server.py", systemd_unit)
+            self.assertIn("Environment=NAS_USER_ID=u10001", systemd_unit)
             nginx_conf = (nas_root / "etc/nginx/conf.d/luci/xiaomi-pcbackup.conf").read_text(encoding="utf-8")
-            self.assertIn("^/plugin/u?10001/pcbackup/api/", nginx_conf)
-            self.assertIn("client_max_body_size 256m;", nginx_conf)
-            self.assertIn("proxy_request_buffering off;", nginx_conf)
+            self.assertIn("^/plugin/u?10001/pcbackup(?:/|$)", nginx_conf)
+            self.assertIn("client_max_body_size 12m;", nginx_conf)
+            self.assertIn("proxy_pass http://unix:/run/xiaomi-pcbackup/http.sock;", nginx_conf)
 
             # Mutate /data/backup/plugins/pcbackup/state to simulate newer backup progress, then reinstall/upgrade
             (state_dir / "jobs.json").write_text(
@@ -341,7 +341,7 @@ class PcbackupAdapterTest(unittest.TestCase):
             self.assertIn("rollback was aborted", str(ctx.exception))
             self.assertEqual(restored_legacy_units, [])
             self.assertTrue(service_unit_path.is_file())
-            self.assertTrue((nas_root / "data/plugin/pcbackup/current/httpd.py").is_file())
+            self.assertTrue((nas_root / "data/plugin/pcbackup/current/server.py").is_file())
             self.assertFalse(legacy_service_unit.exists())
             self.assertTrue(checkpoint_file.is_file())
 

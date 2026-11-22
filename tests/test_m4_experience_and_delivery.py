@@ -25,7 +25,7 @@ from hub.server import HubRequestHandler, HubUnixWebServer, HubWebServer, prepar
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests.test_market_plugins import _create_fake_market_checkout
-from tests.test_motrix_adapter import _create_fake_minas_checkout
+from tests.test_motrix_adapter import _create_fake_minas_checkout, _legacy_adapters
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -594,6 +594,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 key_file = work / "keys" / "signing.pem"
                 build_catalog(
                     minas_dir=minas,
+                    adapters_root=_legacy_adapters(work),
                     output_dir=catalog_dir,
                     signing_key=key_file,
                     create_key=True,

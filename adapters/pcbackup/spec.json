@@ -1,7 +1,7 @@
 {
   "id": "pcbackup",
   "name": "PC 备份",
-  "version": "1.6.4-hub.1",
+  "version": "1.6.4-hub.2",
   "category": "backup",
   "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，电脑上已删除的文件在 NAS 端标记为 .del",
   "upstreamSource": "minas_plugin",
@@ -12,16 +12,23 @@
   "uiKey": "pcbackup",
   "iconSource": "src/ui/icon.png",
   "iconName": "pcbackup.icon",
+  "payloadSource": "adapter",
   "runtime": {
-    "src/files/httpd.py": "httpd.py",
-    "src/files/server.sh": "server.sh"
+    "runtime/server.py": "server.py",
+    "ui": "ui"
   },
-  "ui": "src/ui",
+  "vendorModules": [
+    "hub/security.py",
+    "hub/services/pcbackup_service.py",
+    "hub/services/pcbackup_companion.py"
+  ],
+  "ui": "ui",
   "serviceTemplate": "xiaomi-pcbackup.service",
   "service": "xiaomi-pcbackup.service",
   "nginxTemplate": "xiaomi-pcbackup.conf",
   "nginx": "xiaomi-pcbackup.conf",
-  "healthPath": "/api/health",
+  "healthPath": "/healthz",
+  "firstPartySocketBridge": true,
   "registry": {
     "icon": "/icon/pcbackup.icon",
     "progress": "100",

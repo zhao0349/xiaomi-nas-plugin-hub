@@ -127,6 +127,8 @@ class PcBackupBackend:
     STREAM_BUFFER_BYTES = 65536
     MAX_STATE_JSON_BYTES = 16 * 1024 * 1024
     MAX_COMMIT_JOURNAL_BYTES = 32 * 1024 * 1024
+    CHECKPOINT_FLUSH_BYTES = 16 * 1024 * 1024
+    CHECKPOINT_FLUSH_SEC = 5.0
     _COMMIT_JOURNAL_KEYS = (
         "commitStarted",
         "commitGeneration",
@@ -147,6 +149,8 @@ class PcBackupBackend:
         require_pool_ready: bool = True,
         require_pool_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
+        free_space_reader: Callable[[Path], tuple[int, int] | None] | None = None,
+        min_free_reserve_bytes: int | None = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.manifests_dir = ensure_private_dir(self.state_dir / "manifests", mode=0o700)
@@ -158,15 +162,23 @@ class PcBackupBackend:
             require_ready=require_pool_ready,
             require_mount=require_pool_mount,
             mount_checker=mount_checker,
+            free_space_reader=free_space_reader,
+            min_free_reserve_bytes=min_free_reserve_bytes,
         )
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
         self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
         self._tombstones: dict[str, dict[str, Any]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._session_flush_meta: dict[str, tuple[int, float]] = {}
+        self._session_dirty_parts: dict[str, set[Path]] = {}
         self._state = self._load_state()
         if self._reclaim_orphan_staging_locked():
             self._persist_locked()
+
+    @property
+    def staging_root(self) -> Path:
+        return self.sandbox.pool_staging_dir("pcbackup")
 
     def _pool_staging_root(self) -> Path:
         return self.sandbox.ensure_pool_staging_dir("pcbackup", mode=0o700)
@@ -325,7 +337,8 @@ class PcBackupBackend:
                         p_clean.unlink(missing_ok=True)
                 continue
             offsets_doc = self._read_bounded_json(self._session_offsets_file(sid), default={})
-            plan_doc["uploadedOffsets"] = offsets_doc if isinstance(offsets_doc, dict) else {}
+            offsets_clean = offsets_doc if isinstance(offsets_doc, dict) else {}
+            plan_doc["uploadedOffsets"] = offsets_clean
             commit_path = self._session_commit_file(sid)
             commit_doc = self._read_commit_journal_json(commit_path, default=None)
             if isinstance(commit_doc, dict):
@@ -339,6 +352,8 @@ class PcBackupBackend:
                 }
                 self._write_bounded_json(plan_path, stripped_plan)
             self._sessions[sid] = plan_doc
+            flushed_sum = sum(int(v) for v in offsets_clean.values() if isinstance(v, int))
+            self._session_flush_meta[sid] = (flushed_sum, float(self.wall_clock()))
 
         if isinstance(loaded, dict):
             for m_path in sorted(self.manifests_dir.glob("*.json")):
@@ -804,8 +819,37 @@ class PcBackupBackend:
             dirty = True
         return dirty
 
+    def _fsync_dirty_session_parts_locked(self, session_id: str) -> None:
+        """Ensure all buffered `.part` bytes for `session_id` hit stable media BEFORE persisting checkpoint offsets."""
+        dirty = self._session_dirty_parts.get(session_id)
+        if not dirty:
+            return
+        sync_flags = (
+            os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_BINARY"):
+            sync_flags |= getattr(os, "O_BINARY")
+        for part_path in sorted(list(dirty), key=str):
+            if not part_path.exists() and not part_path.is_symlink():
+                dirty.discard(part_path)
+                continue
+            fd = os.open(part_path, sync_flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise SecurityBoundaryError("NON_REGULAR_STAGING_FILE", "分片暂存目标不是常规文件")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            dirty.discard(part_path)
+        self._session_dirty_parts.pop(session_id, None)
+
     def _remove_session_artifacts_locked(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
+        self._session_flush_meta.pop(session_id, None)
+        self._session_dirty_parts.pop(session_id, None)
         if SAFE_STATE_ID_RE.fullmatch(session_id):
             cleaned_on_pool = False
             try:
@@ -1168,6 +1212,7 @@ class PcBackupBackend:
                 dir_tombstones=tombs_doc["dirs"],
             )
             total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
+            self.sandbox.assert_pool_space_available(total_upload_bytes)
 
             session_id = f"sync-{secrets.token_hex(8)}"
             session_dir_path = self._pool_staging_root() / session_id
@@ -1206,6 +1251,7 @@ class PcBackupBackend:
                     if popped is not None:
                         popped_stale[stale_sid] = popped
                 self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
+                self._session_flush_meta[session_id] = (0, float(self.wall_clock()))
                 job["supersededSessionIds"] = superseded_ids[-16:]
                 job["activeSessionId"] = session_id
 
@@ -1229,6 +1275,8 @@ class PcBackupBackend:
                 job.clear()
                 job.update(prev_job)
                 self._sessions.pop(session_id, None)
+                self._session_flush_meta.pop(session_id, None)
+                self._session_dirty_parts.pop(session_id, None)
                 self._sessions.update(popped_stale)
                 self._state["pendingStagingCleanup"] = prev_pending
                 plan_file.unlink(missing_ok=True)
@@ -1332,12 +1380,29 @@ class PcBackupBackend:
                     int(HTTPStatus.CONFLICT),
                 )
             new_offset = current_offset + len(chunk_bytes)
-            if new_offset > int(expected_meta["size"]):
+            expected_size_int = int(expected_meta["size"])
+            if new_offset > expected_size_int:
                 raise SecurityBoundaryError(
                     "FILE_SIZE_OVERFLOW",
                     "分片累计字节数超出清单声明大小",
                     int(HTTPStatus.BAD_REQUEST),
                 )
+            self.sandbox.assert_pool_space_available(len(chunk_bytes))
+
+            next_transferred = (
+                sum(int(v) for k, v in sess["uploadedOffsets"].items() if k != norm_rel) + new_offset
+            )
+            total = int(sess["totalBytes"])
+            now_ts = float(self.wall_clock())
+            last_flushed_bytes, last_flushed_at = self._session_flush_meta.get(session_id, (0, 0.0))
+            should_flush_flash = (
+                total < 65536
+                or last_flushed_bytes == 0
+                or new_offset >= expected_size_int
+                or next_transferred >= total
+                or (next_transferred - last_flushed_bytes) >= self.CHECKPOINT_FLUSH_BYTES
+                or (now_ts - last_flushed_at) >= self.CHECKPOINT_FLUSH_SEC
+            )
 
             staging_dir = self._session_staging_dir(session_id)
             part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
@@ -1369,19 +1434,19 @@ class PcBackupBackend:
                     if n <= 0:
                         raise OSError("short chunk write")
                     written += n
-                os.fsync(fd)
+                if should_flush_flash:
+                    os.fsync(fd)
+                    dirty_set = self._session_dirty_parts.get(session_id)
+                    if dirty_set is not None:
+                        dirty_set.discard(part_file)
+                else:
+                    self._session_dirty_parts.setdefault(session_id, set()).add(part_file)
             finally:
                 os.close(fd)
 
             prev_job = copy.deepcopy(job)
             sess["uploadedOffsets"][norm_rel] = new_offset
-            try:
-                self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
-            except Exception:
-                sess["uploadedOffsets"][norm_rel] = current_offset
-                raise
-            transferred = sum(int(v) for v in sess["uploadedOffsets"].values())
-            total = int(sess["totalBytes"])
+            transferred = next_transferred
             pct = 100 if total == 0 else min(100, int((transferred * 100) // total))
             job["percent"] = pct
             job["serverConfirmedCompleted"] = False
@@ -1393,17 +1458,29 @@ class PcBackupBackend:
             else:
                 job["status"] = "transferring"
                 job["lastSyncAt"] = f"正在传输增量分块 ({pct}%)…"
-            try:
-                self._persist_locked()
-            except Exception:
-                job.clear()
-                job.update(prev_job)
-                sess["uploadedOffsets"][norm_rel] = current_offset
+
+            if should_flush_flash:
+                # Sync any other dirty `.part` files in this session FIRST before persisting offsets JSON!
                 try:
+                    self._fsync_dirty_session_parts_locked(session_id)
                     self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
-                except (OSError, SecurityBoundaryError):
-                    pass
-                raise
+                except Exception:
+                    job.clear()
+                    job.update(prev_job)
+                    sess["uploadedOffsets"][norm_rel] = current_offset
+                    raise
+                try:
+                    self._persist_locked()
+                except Exception:
+                    job.clear()
+                    job.update(prev_job)
+                    sess["uploadedOffsets"][norm_rel] = current_offset
+                    try:
+                        self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
+                    except (OSError, SecurityBoundaryError):
+                        pass
+                    raise
+                self._session_flush_meta[session_id] = (transferred, now_ts)
             return {
                 "ok": True,
                 "relPath": norm_rel,
@@ -1960,6 +2037,7 @@ class PcBackupBackend:
             )
             self._reconcile_interrupted_commit_locked(job, host_target_root)
             staging_dir = self._session_staging_dir(session_id)
+            self._fsync_dirty_session_parts_locked(session_id)
 
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
             committed_prev = dict(self._manifests.get(job_id) or {})
@@ -2271,7 +2349,36 @@ class PcBackupBackend:
                             dir_tombs[dir_tomb_rel] = dir_tomb_stat
                             archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
                         dest_file = self._verify_safe_subpath(host_target_root, rel)
-                        self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
+                        promoted_same_fs = False
+                        if (
+                            "_stream_atomic_replace" not in self.__dict__
+                            and part_file is not None
+                            and expected_size > 0
+                        ):
+                            part_st = os.lstat(part_file)
+                            parent_st = os.lstat(dest_file.parent)
+                            if (
+                                stat.S_ISREG(part_st.st_mode)
+                                and not stat.S_ISLNK(part_st.st_mode)
+                                and int(part_st.st_size) == expected_size
+                                and (os.name == "nt" or part_st.st_nlink == 1)
+                                and part_st.st_dev == parent_st.st_dev
+                            ):
+                                if dest_file.is_symlink():
+                                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+                                try:
+                                    os.chmod(part_file, 0o644)
+                                except OSError:
+                                    pass
+                                try:
+                                    os.replace(part_file, dest_file)
+                                    promoted_same_fs = True
+                                except OSError as exc:
+                                    if exc.errno != errno.EXDEV:
+                                        raise
+                                    promoted_same_fs = False
+                        if not promoted_same_fs:
+                            self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
                         mutated_on_nas = True
                         dest_st = os.lstat(dest_file)
                         stat_vec = [
@@ -2410,6 +2517,12 @@ class PcBackupBackend:
                 return {"ok": True, "deletedJobId": job_id}
             prev_job = dict(job)
             if action == "pause":
+                for sid, sdoc in self._sessions.items():
+                    if sdoc.get("jobId") == job_id:
+                        self._fsync_dirty_session_parts_locked(sid)
+                        self._write_bounded_json(self._session_offsets_file(sid), sdoc["uploadedOffsets"])
+                        transferred = sum(int(v) for v in sdoc["uploadedOffsets"].values())
+                        self._session_flush_meta[sid] = (transferred, float(self.wall_clock()))
                 job["status"] = "paused"
                 job["lastSyncAt"] = "已暂停 · 保留分片断点"
             else:
@@ -2442,6 +2555,8 @@ class PcBackupBackend:
 class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
     """Zero-trust HTTP/Unix-socket server for NAS-side pcbackup."""
 
+    MAX_CONCURRENT_CHUNK_DECODES = 2
+
     def __init__(
         self,
         address: tuple[str, int] | str | Path,
@@ -2458,8 +2573,11 @@ class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
         require_account_header: bool = False,
         health_only: bool = False,
         default_dedicated_socket: str | Path | None = "/run/xiaomi-pcbackup/http.sock",
+        max_concurrent_requests: int = ZeroTrustPluginHTTPServer.DEFAULT_MAX_CONCURRENT_REQUESTS,
+        request_timeout_sec: float = ZeroTrustPluginHTTPServer.DEFAULT_REQUEST_TIMEOUT_SEC,
     ) -> None:
         self.backend = backend
+        self._chunk_decode_slots = threading.BoundedSemaphore(self.MAX_CONCURRENT_CHUNK_DECODES)
         super().__init__(
             address,
             PcBackupRequestHandler,
@@ -2480,6 +2598,8 @@ class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
             health_only=health_only,
             health_paths=("/healthz", "/api/health"),
             default_dedicated_socket=default_dedicated_socket,
+            max_concurrent_requests=max_concurrent_requests,
+            request_timeout_sec=request_timeout_sec,
         )
 
 
@@ -2620,29 +2740,40 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/jobs/chunk":
             if not self._require_auth(mutate=True, risk_weight=0):
                 return
-            body = self._read_json_object(
-                allowed_keys={"jobId", "sessionId", "relPath", "offset", "dataBase64"}
-            )
-            offset = body.get("offset")
-            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-                raise SecurityBoundaryError("INVALID_OFFSET", "offset 必须为非负整数", int(HTTPStatus.BAD_REQUEST))
-            try:
-                raw_chunk = base64.b64decode(self._opt_str(body, "dataBase64"), validate=True)
-            except SecurityBoundaryError:
-                raise
-            except Exception as exc:
+            if not self.pb_server._chunk_decode_slots.acquire(timeout=10.0):
+                self._drain_small_request_body()
                 raise SecurityBoundaryError(
-                    "INVALID_BASE64",
-                    "dataBase64 不是有效的 Base64 编码",
-                    int(HTTPStatus.BAD_REQUEST),
-                ) from exc
-            res = self.pb_server.backend.upload_chunk(
-                job_id=self._opt_str(body, "jobId"),
-                session_id=self._opt_str(body, "sessionId"),
-                rel_path=body.get("relPath"),
-                offset=offset,
-                chunk_bytes=raw_chunk,
-            )
+                    "UPLOAD_QUEUE_BUSY",
+                    "大文件分片上传并发已达内存保护上限，请稍后重试",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+            try:
+                body = self._read_json_object(
+                    allowed_keys={"jobId", "sessionId", "relPath", "offset", "dataBase64"}
+                )
+                offset = body.get("offset")
+                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                    raise SecurityBoundaryError("INVALID_OFFSET", "offset 必须为非负整数", int(HTTPStatus.BAD_REQUEST))
+                try:
+                    raw_chunk = base64.b64decode(self._opt_str(body, "dataBase64"), validate=True)
+                except SecurityBoundaryError:
+                    raise
+                except Exception as exc:
+                    raise SecurityBoundaryError(
+                        "INVALID_BASE64",
+                        "dataBase64 不是有效的 Base64 编码",
+                        int(HTTPStatus.BAD_REQUEST),
+                    ) from exc
+                del body["dataBase64"]
+                res = self.pb_server.backend.upload_chunk(
+                    job_id=self._opt_str(body, "jobId"),
+                    session_id=self._opt_str(body, "sessionId"),
+                    rel_path=body.get("relPath"),
+                    offset=offset,
+                    chunk_bytes=raw_chunk,
+                )
+            finally:
+                self.pb_server._chunk_decode_slots.release()
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/commit":

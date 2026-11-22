@@ -3346,7 +3346,7 @@ def run_download_cli(
     parser.add_argument(
         "--ui-dir",
         type=Path,
-        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{provider_id}/current/web"),
+        default=Path(os.environ.get("STATIC_DIR", "").strip() or f"/data/plugin/{provider_id}/current/ui"),
     )
     parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")

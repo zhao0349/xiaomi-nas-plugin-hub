@@ -27,6 +27,7 @@ import {
   executeCloudLogoutSuccess,
   filterDownloadTasks,
   formatWorkbenchMutationFeedback,
+  mergeDirectoryOptions,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
@@ -1356,4 +1357,153 @@ test('PCBackup companion bridge distinguishes cancel, 429 rate-limit, 503 picker
   );
   assert.ok(pcbSrc.includes('ok: res.ok && payloadOk === true'));
   assert.ok(pcbSrc.includes('if (outcome.cancelled)'));
+});
+
+test('resolveWorkbenchRuntimeContext handles native, proxy, LAN, Windows paths, and rejects unsafe targets', async () => {
+  const { PLUGIN_SESSION_HEADER_MAP, resolveWorkbenchRuntimeContext } = await import(
+    './workbenchClient'
+  );
+
+  const makeDoc = (tags: Record<string, string>) =>
+    ({
+      querySelector(selector: string) {
+        const m = selector.match(/meta\[name="([^"]+)"\]/);
+        if (!m || !(m[1] in tags)) {
+          return null;
+        }
+        return { content: tags[m[1]] };
+      },
+    }) as unknown as Document;
+
+  const metaCtx = resolveWorkbenchRuntimeContext(
+    'dockerctl',
+    makeDoc({
+      'plugin-base-path': '/plugin/10001/pluginhub/apps/dockerctl/',
+      'plugin-market-path': '/plugin/10001/pluginhub',
+      'csrf-token': 'csrf-abc',
+      'session-token': 'sess-xyz',
+    }),
+    { pathname: '/index.html' },
+  );
+  assert.deepEqual(metaCtx, {
+    pluginId: 'dockerctl',
+    basePath: '/plugin/10001/pluginhub/apps/dockerctl',
+    marketPath: '/plugin/10001/pluginhub/',
+    sessionToken: 'sess-xyz',
+    csrfToken: 'csrf-abc',
+    sessionHeaderName: 'X-Dockerctl-Session',
+  });
+
+  const placeholderDoc = makeDoc({
+    'plugin-base-path': '__COMMUNITY_BASE_PATH__',
+    'plugin-market-path': '__PLUGIN_MARKET_PATH__',
+    'csrf-token': 'c1',
+    'session-token': 's1',
+  });
+  const winCtx = resolveWorkbenchRuntimeContext('115sync', placeholderDoc, {
+    pathname: '/C:/plugin/u10001/115sync/index.html',
+  });
+  assert.deepEqual(winCtx, {
+    pluginId: '115sync',
+    basePath: '/plugin/u10001/115sync',
+    marketPath: '/plugin/u10001/pluginhub/',
+    sessionToken: 's1',
+    csrfToken: 'c1',
+    sessionHeaderName: 'X-115sync-Session',
+  });
+
+  const lanCtx = resolveWorkbenchRuntimeContext('motrix', placeholderDoc, {
+    pathname: '/apps/motrix/index.html',
+  });
+  assert.equal(lanCtx?.basePath, '/apps/motrix');
+  assert.equal(lanCtx?.marketPath, '/');
+  assert.equal(lanCtx?.sessionHeaderName, 'X-Motrix-Session');
+
+  const nativeWebdav = resolveWorkbenchRuntimeContext('webdav', placeholderDoc, {
+    pathname: '/plugin/10001/webdav/',
+  });
+  assert.equal(nativeWebdav?.basePath, '/plugin/10001/webdav');
+  assert.equal(nativeWebdav?.marketPath, '/plugin/10001/pluginhub/');
+
+  // Reject traversal, protocol-relative, and cross-origin paths
+  assert.equal(
+    resolveWorkbenchRuntimeContext(
+      'pcbackup',
+      makeDoc({ 'plugin-base-path': '/apps/pcbackup/../etc' }),
+      { pathname: '/' },
+    ),
+    null,
+  );
+  assert.equal(
+    resolveWorkbenchRuntimeContext(
+      'pcbackup',
+      makeDoc({ 'plugin-base-path': '//evil.example/apps/pcbackup' }),
+      { pathname: '/' },
+    ),
+    null,
+  );
+  assert.equal(
+    resolveWorkbenchRuntimeContext(
+      'pcbackup',
+      makeDoc({ 'plugin-base-path': 'https://evil.example/apps/pcbackup' }),
+      { pathname: '/' },
+    ),
+    null,
+  );
+
+  // Verify all 7 M5c plugins have distinct session headers
+  const expectedHeaders: Record<string, string> = {
+    dockerctl: 'X-Dockerctl-Session',
+    pcbackup: 'X-Pcbackup-Session',
+    webdav: 'X-Webdav-Session',
+    qbittorrent: 'X-Qbittorrent-Session',
+    motrix: 'X-Motrix-Session',
+    '115sync': 'X-115sync-Session',
+    aliyundrivesync: 'X-Aliyundrivesync-Session',
+  };
+  assert.deepEqual(PLUGIN_SESSION_HEADER_MAP, expectedHeaders);
+});
+
+test('encodeQrMatrix produces valid square ISO-18004 matrices and rejects invalid payloads', async () => {
+  const { encodeQrMatrix } = await import('./qrSvg');
+
+  assert.equal(encodeQrMatrix(''), null);
+  assert.equal(encodeQrMatrix('https://example.invalid/' + 'a'.repeat(400)), null);
+
+  const matrix = encodeQrMatrix('https://qrcodeapi.115.com/api/1.0/web/1.0/token?uid=demo-2026');
+  assert.ok(matrix !== null);
+  assert.ok(matrix.length >= 21);
+  assert.equal((matrix.length - 17) % 4, 0);
+  for (const row of matrix) {
+    assert.equal(row.length, matrix.length);
+  }
+  // Top-left 7x7 finder pattern invariants
+  assert.equal(matrix[0][0], true);
+  assert.equal(matrix[0][6], true);
+  assert.equal(matrix[1][1], false);
+  assert.equal(matrix[3][3], true);
+  assert.equal(matrix[6][6], true);
+  // EC-M, byte mode, mask 2: independently generated reference for the URL above.
+  const { createHash } = await import('node:crypto');
+  const rows = matrix.map((row) => row.map(Number).join('')).join('\n');
+  assert.equal(createHash('sha256').update(rows).digest('hex'),
+    '41b8151336da64146ec72b1c1c4b2f0fb2199caad3b828f9d1cbcf32a2c365ef');
+});
+
+test('mergeDirectoryOptions preserves parent/sibling paths during drilldown and keeps newly created paths', () => {
+  const initial = ['/data/share', '/data/share/Backups', '/data/share/Photos'];
+  const drilled = mergeDirectoryOptions(initial, ['/data/share/Backups', '/data/share/Backups/2026']);
+  assert.deepEqual(drilled, [
+    '/data/share',
+    '/data/share/Backups',
+    '/data/share/Photos',
+    '/data/share/Backups/2026',
+  ]);
+
+  // Even if server directories response is capped and omits the created subfolder, preservePaths keeps it.
+  const afterMkdir = mergeDirectoryOptions(drilled, ['/data/share/Backups'], {
+    preservePaths: ['/data/share/Backups/z_new_archive'],
+  });
+  assert.equal(afterMkdir.includes('/data/share'), true);
+  assert.equal(afterMkdir.includes('/data/share/Backups/z_new_archive'), true);
 });

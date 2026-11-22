@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import http.client
 import json
 import mimetypes
 import os
@@ -22,6 +23,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .installer import HubError, HubInstaller
+from .native_entry import MANAGED_APP_BRIDGES, page_request
 from .security import (
     BoundedRevocationStore,
     GraduatedRiskController,
@@ -38,6 +40,7 @@ from .security import (
     prepare_unix_socket_path as _prepare_unix_socket_path,
     read_regular_file_bytes,
     read_stream_with_deadline,
+    reject_overloaded_http_request,
     resolve_socket_gid,
     sigterm_shutdown_context,
 )
@@ -83,6 +86,8 @@ class HubWebServer(ThreadingHTTPServer):
     daemon_threads = True
     # Avoid Linux listen(5) accept-queue overflows under concurrent HTTP/Unix-socket bursts.
     request_queue_size = 64
+    DEFAULT_MAX_CONCURRENT_REQUESTS = 16
+    DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
     def __init__(
         self,
@@ -100,6 +105,9 @@ class HubWebServer(ThreadingHTTPServer):
         health_only: bool = False,
         session_signing_key: bytes | None = None,
         state_dir: Path | None = None,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        slot_acquire_timeout_sec: float = 2.0,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -112,6 +120,10 @@ class HubWebServer(ThreadingHTTPServer):
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
+        self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
+        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         effective_state_dir = state_dir
@@ -218,6 +230,27 @@ class HubWebServer(ThreadingHTTPServer):
         if not isinstance(addr, tuple) or len(addr) < 2:
             addr = ("unix", 0)
         return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
+            reject_overloaded_http_request(self, request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            try:
+                request.settimeout(self.request_timeout_sec)
+            except OSError:
+                pass
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_close(self) -> None:
         super().server_close()
@@ -358,7 +391,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return False
         if not self.hub_server.proxy_token:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(self.hub_server.proxy_token).encode("utf-8"),
@@ -370,7 +406,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         expected = self.hub_server.cgi_proxy_token or self.hub_server.proxy_token
         if not expected:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),
@@ -378,6 +419,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _is_trusted_proxy(self) -> bool:
         if not self.hub_server.trusted_proxy:
+            return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
             return False
         if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
             return self._has_valid_cgi_proxy_token()
@@ -478,6 +521,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
         if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
             return False
         return self._has_valid_mtls_headers()
@@ -487,7 +532,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         if self.hub_server.dev:
             return False
-        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_proxy_hdr = (
+            self.headers.get("X-Xiaomi-Proxy-Token") is not None
+            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
+        )
         has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
         has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
         has_mtls_hdrs = self._has_mtls_attempt_headers()
@@ -741,6 +789,58 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             raise HubError(f"Field {field!r} must be a string")
         return val
 
+    def _serve_lan_plugin(self, base_prefix: str, req_path: str) -> None:
+        # The market authenticates every hop, including static files and POSTs.
+        # The child authenticates its own session and CSRF on each mutation.
+        self.close_connection = True
+        session = self._require_auth()
+        if session is None:
+            return
+        if session["channel"] != "lan_direct":
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
+            return
+        app_id = req_path.split("/", 3)[2]
+        bridge = MANAGED_APP_BRIDGES.get(app_id)
+        if bridge is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "PLUGIN_NOT_FOUND"})
+            return
+        if self.command == "POST" and not self._check_same_origin_headers():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
+            return
+        owner = self.hub_server.user_id
+        env = {
+            "USER": owner,
+            "REQUEST_URI": f"/plugin/{owner}/pluginhub" + self.path[len(base_prefix):],
+            "REQUEST_METHOD": self.command,
+            "REMOTE_ADDR": self._effective_client_ip(),
+        }
+        for name in ("Host", "Origin", "Sec-Fetch-Site", "User-Agent", "Cookie", "Content-Type",
+                     "Content-Length", "Transfer-Encoding", "X-CSRF-Token", bridge[2][1]):
+            values = self.headers.get_all(name, [])
+            if len(values) > 1:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
+                return
+            if values:
+                key = name.upper().replace("-", "_")
+                env[key if name in ("Content-Type", "Content-Length") else "HTTP_" + key] = values[0]
+        installer = self.hub_server.installer
+        try:
+            status, headers, body = page_request(
+                env, self.rfile, {"user_id": owner, "allowed_users": [owner]},
+                state_dir=installer.state_dir, nas_root=installer.root,
+                proxy_token=self.hub_server.cgi_proxy_token, lan_market_prefix=base_prefix,
+            )
+        except (OSError, http.client.HTTPException, SecurityBoundaryError):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"})
+            return
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
@@ -766,6 +866,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
                 )
+                return
+            if req_path.startswith("/apps/"):
+                self._serve_lan_plugin(base_prefix, req_path)
                 return
             if base_prefix and parsed_raw.path == base_prefix:
                 if self._has_conflicting_client_identity():
@@ -811,10 +914,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             if req_path == "/api/catalog":
-                if not self._require_auth(mutate=False):
+                session = self._require_auth(mutate=False)
+                if not session:
                     return
                 try:
-                    status_data = self.hub_server.installer.catalog_status()
+                    if session["channel"] == "lan_direct":
+                        status_data = self.hub_server.installer.catalog_status(market_prefix=base_prefix)
+                    else:
+                        status_data = self.hub_server.installer.catalog_status()
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -927,6 +1034,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
         base_prefix, req_path, _ = normalize_hub_route(self.path)
+        if req_path.startswith("/apps/"):
+            self._serve_lan_plugin(base_prefix, req_path)
+            return
         if req_path == "/api/auth/login":
             if not self._check_same_origin_headers():
                 self._drain_small_request_body()

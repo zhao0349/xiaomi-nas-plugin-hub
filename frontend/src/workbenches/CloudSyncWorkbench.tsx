@@ -1,16 +1,21 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
-import { FolderBrowserModal } from '../components/FolderBrowserModal';
+import {
+  FolderBrowserModal,
+  type FolderCreateSubfolderResponse,
+} from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
 import {
   CLOUD_SYNC_PROVIDERS,
   type CloudLogoutRecoveryActionType,
+  type CloudSyncAccountProfile,
   type CloudSyncExceptionType,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
   type CloudSyncState,
   type CloudSyncTask,
+  type CloudSyncViewPhase,
   closeCloudLogoutModal,
   connectCloudSyncAccount,
   createInitialCloudSyncState,
@@ -34,6 +39,71 @@ import {
   type WebdavSchedule,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
+import { encodeQrMatrix } from '../lib/qrSvg';
+import {
+  resolveWorkbenchRuntimeContext,
+  type WorkbenchRuntimeContext,
+  workbenchApiGet,
+  workbenchApiPost,
+} from '../lib/workbenchClient';
+
+interface LiveCloudSyncStatusPayload {
+  ok?: boolean;
+  providerId?: string;
+  poolReady?: boolean;
+  phase?: CloudSyncViewPhase;
+  savedAppId?: string;
+  sessionEpoch?: number;
+  qrCodeToken?: string | null;
+  qrUrl?: string | null;
+  qrExpired?: boolean;
+  activeAccount?: Partial<CloudSyncAccountProfile> | null;
+  tasks?: CloudSyncTask[];
+  exceptionType?: CloudSyncExceptionType | null;
+  reconciliationStatus?: 'confirmed_logged_out' | 'confirmed_connected' | 'unavailable';
+  cleanupIncomplete?: boolean;
+  pollStatus?: 'pending' | 'expired' | 'authorized' | 'stale';
+  logoutFailure?: CloudSyncLogoutFailureType | string;
+  error?: string;
+  errorCode?: string;
+}
+
+interface LiveCloudDirectoriesPayload {
+  ok?: boolean;
+  path?: string;
+  directories?: string[];
+  error?: string;
+}
+
+interface LiveCloudTaskActionPayload {
+  ok?: boolean;
+  task?: CloudSyncTask;
+  sessionEpoch?: number;
+  error?: string;
+}
+
+function buildQrSvgPath(matrix: boolean[][]): string {
+  const parts: string[] = [];
+  for (let row = 0; row < matrix.length; row += 1) {
+    const line = matrix[row];
+    for (let col = 0; col < line.length; col += 1) {
+      if (line[col]) {
+        parts.push(`M${col} ${row}h1v1h-1z`);
+      }
+    }
+  }
+  return parts.join('');
+}
+
+function isValidCloudPhase(val: unknown): val is CloudSyncViewPhase {
+  return (
+    val === 'unconfigured' ||
+    val === 'changing_app_id' ||
+    val === 'qr_connecting' ||
+    val === 'connected' ||
+    val === 'exception'
+  );
+}
 
 export interface CloudSyncWorkbenchProps {
   providerId: CloudSyncProviderId;
@@ -71,6 +141,115 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'cloud' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [sessionEpoch, setSessionEpoch] = useState<number>(1);
+  const [qrUrl, setQrUrl] = useState<string>('');
+  const [cleanupIncomplete, setCleanupIncomplete] = useState<boolean>(false);
+  const [poolReady, setPoolReady] = useState<boolean>(false);
+  const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(() =>
+    executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES,
+  );
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
+  const [dirLoadError, setDirLoadError] = useState<string | null>(null);
+  const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+
+  const pollInFlightRef = useRef<boolean>(false);
+
+  const applyServerStatus = useCallback(
+    (payload: LiveCloudSyncStatusPayload, opts?: { preserveAppIdInput?: boolean }) => {
+      const nextPhase: CloudSyncViewPhase = isValidCloudPhase(payload.phase)
+        ? payload.phase
+        : 'unconfigured';
+      const nextSavedAppId = typeof payload.savedAppId === 'string' ? payload.savedAppId : '';
+      const rawAccount = payload.activeAccount;
+      const nextAccount: CloudSyncAccountProfile | null =
+        rawAccount && typeof rawAccount.accountId === 'string' && rawAccount.accountId
+          ? {
+              accountId: rawAccount.accountId,
+              accountName: typeof rawAccount.accountName === 'string' ? rawAccount.accountName : rawAccount.accountId,
+              quotaUsedText: typeof rawAccount.quotaUsedText === 'string' ? rawAccount.quotaUsedText : '—',
+              quotaTotalText: typeof rawAccount.quotaTotalText === 'string' ? rawAccount.quotaTotalText : '—',
+              completedPaths: Array.isArray(rawAccount.completedPaths) ? rawAccount.completedPaths : [],
+            }
+          : null;
+      const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+
+      if (typeof payload.sessionEpoch === 'number' && payload.sessionEpoch >= 1) {
+        setSessionEpoch(payload.sessionEpoch);
+      }
+      setQrUrl(typeof payload.qrUrl === 'string' ? payload.qrUrl : '');
+      setCleanupIncomplete(Boolean(payload.cleanupIncomplete));
+      if (typeof payload.poolReady === 'boolean') {
+        setPoolReady(payload.poolReady);
+      }
+      setLiveLoaded(true);
+      setHadPreviousConnection(Boolean(nextAccount || nextSavedAppId));
+
+      setState((prev) => {
+        const nextKnown = nextAccount
+          ? { ...prev.knownAccounts, [nextAccount.accountId]: nextAccount }
+          : prev.knownAccounts;
+        const nextTasksByAcct = nextAccount
+          ? { ...prev.tasksByAccountId, [nextAccount.accountId]: nextTasks }
+          : prev.tasksByAccountId;
+        const keepModalOpen = nextPhase === 'connected' && prev.logoutModalOpen;
+        return {
+          ...prev,
+          phase: nextPhase,
+          savedAppId: nextSavedAppId,
+          appIdInput:
+            opts?.preserveAppIdInput && prev.phase === 'changing_app_id'
+              ? prev.appIdInput
+              : nextSavedAppId || prev.appIdInput,
+          appIdVerifyError: null,
+          isVerifyingAppId: false,
+          qrCodeToken: typeof payload.qrCodeToken === 'string' ? payload.qrCodeToken : '',
+          qrExpired: Boolean(payload.qrExpired),
+          activeAccount: nextAccount,
+          knownAccounts: nextKnown,
+          tasksByAccountId: nextTasksByAcct,
+          exceptionType: payload.exceptionType ?? null,
+          logoutModalOpen: keepModalOpen ? prev.logoutModalOpen : false,
+          logoutBusy: false,
+          logoutFailure: keepModalOpen ? prev.logoutFailure : null,
+        };
+      });
+    },
+    [],
+  );
+
+  const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
+    if (executionMode !== 'live') {
+      return false;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return false;
+    }
+    setLoadingStatus(true);
+    const [statusRes, dirRes] = await Promise.all([
+      workbenchApiGet<LiveCloudSyncStatusPayload>(ctx, '/api/status'),
+      workbenchApiGet<LiveCloudDirectoriesPayload>(ctx, '/api/directories'),
+    ]);
+    setLoadingStatus(false);
+
+    if (dirRes.ok && dirRes.data && dirRes.data.ok === true && Array.isArray(dirRes.data.directories)) {
+      const dirs = dirRes.data.directories.filter(
+        (d): d is string => typeof d === 'string' && d.trim().length > 0,
+      );
+      setNasDirectories(dirs);
+      setNewTaskNasPath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+    }
+
+    if (!statusRes.ok || !statusRes.data || statusRes.data.ok !== true) {
+      setNotice(statusRes.error ?? `读取${providerMeta.providerName}状态失败。`);
+      return false;
+    }
+
+    applyServerStatus(statusRes.data, { preserveAppIdInput: true });
+    return true;
+  }, [applyServerStatus, executionMode, providerId, providerMeta.providerName]);
 
   useEffect(() => {
     setState(createInitialCloudSyncState(providerId, executionMode));
@@ -84,7 +263,17 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskModalOpen(false);
     setFolderPickerTarget(null);
     setNotice(null);
-  }, [providerId, executionMode, providerMeta.providerName]);
+    setSessionEpoch(1);
+    setQrUrl('');
+    setCleanupIncomplete(false);
+    setPoolReady(false);
+    setLiveLoaded(false);
+    setNasDirectories(executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES);
+    setDirLoadError(null);
+    if (executionMode === 'live') {
+      void fetchLiveStatus();
+    }
+  }, [providerId, executionMode, providerMeta.providerName, fetchLiveStatus]);
 
   const logoutDialogRef = useRef<HTMLDivElement | null>(null);
   const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
@@ -117,12 +306,79 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const logoutModalPresentation = getCloudLogoutModalPresentation(state);
   const knownAccountIds = Object.keys(state.knownAccounts);
 
+  const liveQrMatrix = useMemo(() => {
+    if (executionMode !== 'live' || !qrUrl || qrUrl.startsWith('data:image/')) {
+      return null;
+    }
+    return encodeQrMatrix(qrUrl);
+  }, [executionMode, qrUrl]);
+
+  const handlePollQrSession = useCallback(
+    async (ctxOverride?: WorkbenchRuntimeContext) => {
+      if (executionMode !== 'live' || pollInFlightRef.current) {
+        return;
+      }
+      const ctx = ctxOverride ?? resolveWorkbenchRuntimeContext(providerId);
+      if (!ctx) {
+        return;
+      }
+      pollInFlightRef.current = true;
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/qr/poll', {});
+      pollInFlightRef.current = false;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        return;
+      }
+      applyServerStatus(res.data);
+      if (res.data.pollStatus === 'authorized' && res.data.activeAccount) {
+        setNotice(`已完成扫码授权：${res.data.activeAccount.accountName}`);
+      } else if (res.data.pollStatus === 'expired') {
+        setNotice(`${providerMeta.providerName}授权二维码已过期，请点击重新获取。`);
+      }
+    },
+    [applyServerStatus, executionMode, providerId, providerMeta.providerName],
+  );
+
+  useEffect(() => {
+    if (
+      executionMode !== 'live' ||
+      state.phase !== 'qr_connecting' ||
+      state.qrExpired ||
+      !state.qrCodeToken
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void handlePollQrSession();
+    }, 3000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    executionMode,
+    handlePollQrSession,
+    state.phase,
+    state.qrCodeToken,
+    state.qrExpired,
+  ]);
+
+  const handleStartLiveQrSession = async (ctx: WorkbenchRuntimeContext) => {
+    setMutationBusy(true);
+    const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/qr/start', {});
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? `刷新${providerMeta.providerName}扫码授权码失败。`);
+      return;
+    }
+    applyServerStatus(res.data);
+    setNotice(`已刷新${providerMeta.providerName}授权二维码，请使用手机客户端扫码登录。`);
+  };
+
   const handleOpenChangeAppId = () => {
     setHadPreviousConnection(state.phase === 'connected' || Boolean(state.activeAccount));
     setState((prev) => openChangeAppIdFlow(prev));
   };
 
-  const handleVerifyAndContinue = () => {
+  const handleVerifyAndContinue = async () => {
     const raw = state.appIdInput.trim();
     setState((prev) => startVerifyAppId(prev, raw));
 
@@ -131,14 +387,36 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     if (executionMode === 'live') {
-      setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'live',
-          `${providerMeta.providerName} App ID 服务端预校验`,
-          '',
-        ).message,
-      );
+      const ctx = resolveWorkbenchRuntimeContext(providerId);
+      if (!ctx) {
+        setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
+        setNotice(
+          formatWorkbenchMutationFeedback(
+            'live',
+            `${providerMeta.providerName} App ID 服务端预校验`,
+            '',
+          ).message,
+        );
+        return;
+      }
+      setMutationBusy(true);
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/appid/verify', {
+        appId: raw,
+      });
+      setMutationBusy(false);
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        const isInvalid =
+          res.status === 400 ||
+          res.errorCode === 'INVALID_APP_ID' ||
+          res.errorCode === 'invalid_app_id';
+        setState((prev) =>
+          resolveVerifyAppIdFailure(prev, isInvalid ? 'invalid_app_id' : 'network_error'),
+        );
+        setNotice(res.error ?? `${providerMeta.providerName} App ID 校验失败。`);
+        return;
+      }
+      applyServerStatus(res.data);
+      setNotice(`App ID「${raw}」已通过服务端校验并保存，请扫描下方二维码登录。`);
       return;
     }
     if (raw.toLowerCase().includes('invalid') || raw.length < 4) {
@@ -167,7 +445,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }));
   };
 
-  const handleExceptionPrimaryAction = (
+  const handleExceptionPrimaryAction = async (
     action: 'change_app_id' | 'rescan_qr' | 'retry_connect',
   ) => {
     if (action === 'change_app_id') {
@@ -176,13 +454,18 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }
     if (action === 'rescan_qr') {
       if (executionMode === 'live') {
-        setNotice(
-          formatWorkbenchMutationFeedback(
-            'live',
-            `重新获取${providerMeta.providerName}扫码授权码`,
-            '',
-          ).message,
-        );
+        const ctx = resolveWorkbenchRuntimeContext(providerId);
+        if (!ctx) {
+          setNotice(
+            formatWorkbenchMutationFeedback(
+              'live',
+              `重新获取${providerMeta.providerName}扫码授权码`,
+              '',
+            ).message,
+          );
+          return;
+        }
+        await handleStartLiveQrSession(ctx);
         return;
       }
       setState((prev) => ({
@@ -195,13 +478,30 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }
     // retry_connect
     if (executionMode === 'live') {
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'live',
-          `${providerMeta.providerName}连接重连`,
-          '',
-        ).message,
+      const ctx = resolveWorkbenchRuntimeContext(providerId);
+      if (!ctx) {
+        setNotice(
+          formatWorkbenchMutationFeedback(
+            'live',
+            `${providerMeta.providerName}连接重连`,
+            '',
+          ).message,
+        );
+        return;
+      }
+      setMutationBusy(true);
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(
+        ctx,
+        '/api/auth/health-check',
+        {},
       );
+      setMutationBusy(false);
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNotice(res.error ?? `重试连接${providerMeta.providerName}失败。`);
+        return;
+      }
+      applyServerStatus(res.data);
+      setNotice(`已重新检查${providerMeta.providerName}连接状态。`);
       return;
     }
     const fallbackAccountId =
@@ -210,20 +510,59 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNotice(`[演示模拟] 已恢复与${providerMeta.providerName}的连接（非真实设备状态）。`);
   };
 
-  const handleConfirmLogout = () => {
-    if (executionMode === 'live') {
+  const runLiveLogout = async (
+    actionType: 'logout' | 'continue_cleanup',
+    wipeLocalData: boolean,
+  ) => {
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx || !state.activeAccount) {
       setState((prev) => ({
         ...prev,
         logoutBusy: false,
         logoutFailure: 'timeout_unknown',
       }));
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'live',
-          state.logoutWipeLocalData ? '清理并退出云盘账号' : '保存断点并退出云盘账号',
-          '',
-        ).message,
-      );
+      setNotice('当前缺少云盘后端会话上下文，无法确认退出状态。');
+      return;
+    }
+    setState((prev) => ({ ...prev, logoutBusy: true, logoutFailure: null }));
+    const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/logout', {
+      wipeLocalData,
+      actionType,
+      expectedAccountId: state.activeAccount.accountId,
+      expectedSessionEpoch: sessionEpoch,
+    });
+    if (res.data && typeof res.data.sessionEpoch === 'number' && res.data.sessionEpoch >= 1) {
+      setSessionEpoch(res.data.sessionEpoch);
+    }
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      const rawFail = res.data?.logoutFailure;
+      const mappedFailure: CloudSyncLogoutFailureType =
+        rawFail === 'cleanup_incomplete' || rawFail === 'pause_failed'
+          ? rawFail
+          : 'timeout_unknown';
+      setState((prev) => ({
+        ...prev,
+        logoutBusy: false,
+        logoutFailure: mappedFailure,
+      }));
+      if (res.data?.error) {
+        setNotice(res.data.error);
+      } else if (res.error) {
+        setNotice(res.error);
+      }
+      return;
+    }
+    applyServerStatus(res.data);
+    setNotice(
+      wipeLocalData
+        ? `已清理本地同步任务、断点与缓存，并安全退出${providerMeta.providerName}账号。`
+        : `已暂停同步任务并保留断点进度，已退出${providerMeta.providerName}账号。`,
+    );
+  };
+
+  const handleConfirmLogout = async () => {
+    if (executionMode === 'live') {
+      await runLiveLogout('logout', state.logoutWipeLocalData);
       return;
     }
 
@@ -235,7 +574,39 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     );
   };
 
-  const handleLogoutRecoveryAction = (actionType: CloudLogoutRecoveryActionType) => {
+  const handleLogoutRecoveryAction = async (actionType: CloudLogoutRecoveryActionType) => {
+    if (executionMode === 'live') {
+      const ctx = resolveWorkbenchRuntimeContext(providerId);
+      if (!ctx) {
+        setNotice('缺少云盘后端会话上下文，请刷新页面后重试。');
+        return;
+      }
+      if (actionType === 'refresh_status') {
+        const res = await workbenchApiGet<LiveCloudSyncStatusPayload>(ctx, '/api/auth/reconcile');
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setNotice(res.error ?? '对账查询失败，请稍后重试。');
+          return;
+        }
+        const recStatus = res.data.reconciliationStatus ?? 'unavailable';
+        setState((prev) => {
+          const result = executeCloudLogoutRecoveryAction(prev, 'refresh_status', {
+            executionMode: 'live',
+            reconciliationStatus: recStatus,
+          });
+          setNotice(result.notice);
+          return result.state;
+        });
+        await fetchLiveStatus();
+        return;
+      }
+      if (actionType === 'continue_cleanup') {
+        await runLiveLogout('continue_cleanup', true);
+        return;
+      }
+      await runLiveLogout('logout', state.logoutWipeLocalData);
+      return;
+    }
+
     setState((prev) => {
       const result = executeCloudLogoutRecoveryAction(prev, actionType, {
         executionMode,
@@ -257,18 +628,45 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }));
   };
 
-  const handleCreateSyncTask = () => {
+  const handleCreateSyncTask = async () => {
     if (!state.activeAccount || !newTaskName.trim()) {
       return;
     }
     if (executionMode === 'live') {
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'live',
-          `创建${providerMeta.providerName}同步任务`,
-          '',
-        ).message,
-      );
+      if (!newTaskNasPath.trim() || !newTaskCloudPath.trim()) {
+        setNotice('请完整填写 NAS 目录与网盘远端目录。');
+        return;
+      }
+      const ctx = resolveWorkbenchRuntimeContext(providerId);
+      if (!ctx) {
+        setNotice(
+          formatWorkbenchMutationFeedback(
+            'live',
+            `创建${providerMeta.providerName}同步任务`,
+            '',
+          ).message,
+        );
+        return;
+      }
+      setMutationBusy(true);
+      const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks', {
+        name: newTaskName.trim(),
+        direction: newTaskDirection,
+        nasPath: newTaskNasPath.trim(),
+        cloudPath: newTaskCloudPath.trim(),
+        schedule: newTaskSchedule,
+        expectedAccountId: state.activeAccount.accountId,
+        expectedSessionEpoch: sessionEpoch,
+      });
+      setMutationBusy(false);
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNotice(res.error ?? `创建${providerMeta.providerName}同步任务失败。`);
+        return;
+      }
+      setNewTaskModalOpen(false);
+      restoreNewTaskTriggerFocus();
+      await fetchLiveStatus();
+      setNotice(`已创建同步任务「${newTaskName.trim()}」`);
       return;
     }
     const acctId = state.activeAccount.accountId;
@@ -300,6 +698,92 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     );
   };
 
+  const handleTaskAction = async (
+    taskId: string,
+    action: 'pause' | 'resume' | 'run_now' | 'delete',
+  ) => {
+    if (executionMode !== 'live' || !state.activeAccount) {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return;
+    }
+    setMutationBusy(true);
+    const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks/action', {
+      taskId,
+      action,
+      expectedAccountId: state.activeAccount.accountId,
+      expectedSessionEpoch: sessionEpoch,
+    });
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? '更新同步任务失败。');
+      return;
+    }
+    await fetchLiveStatus();
+    const labelMap: Record<typeof action, string> = {
+      pause: '已暂停同步任务',
+      resume: '已恢复同步任务',
+      run_now: '已触发立即同步',
+      delete: '已删除同步任务',
+    };
+    setNotice(labelMap[action]);
+  };
+
+  const handleBrowseNasDirectory = async (dirPath: string) => {
+    if (executionMode !== 'live') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return;
+    }
+    setLoadingDirectories(true);
+    setDirLoadError(null);
+    const qs = dirPath ? `?parent=${encodeURIComponent(dirPath)}` : '';
+    const res = await workbenchApiGet<LiveCloudDirectoriesPayload>(ctx, `/api/directories${qs}`);
+    setLoadingDirectories(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setDirLoadError(res.error ?? '读取 NAS 目录失败');
+      return;
+    }
+    const fetched = Array.isArray(res.data.directories)
+      ? res.data.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+      : [];
+    setNasDirectories((prev) => Array.from(new Set([...prev, ...fetched])));
+  };
+
+  const handleCreateNasSubfolder = async (
+    parentPath: string,
+    name: string,
+  ): Promise<FolderCreateSubfolderResponse> => {
+    if (executionMode !== 'live') {
+      return { ok: false, error: '当前非真实环境模式。' };
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return { ok: false, error: '缺少真实云同步后端会话上下文。' };
+    }
+    const res = await workbenchApiPost<LiveCloudDirectoriesPayload>(
+      ctx,
+      '/api/directories/mkdir',
+      { parentPath, name },
+    );
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      return { ok: false, error: res.error ?? '创建子目录失败。' };
+    }
+    const createdPath = typeof res.data.path === 'string' ? res.data.path : undefined;
+    const updatedDirs = Array.isArray(res.data.directories)
+      ? res.data.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+      : [];
+    const merged = Array.from(
+      new Set([...nasDirectories, ...updatedDirs, ...(createdPath ? [createdPath] : [])]),
+    );
+    setNasDirectories(merged);
+    return { ok: true, path: createdPath, directories: merged };
+  };
+
   return (
     <div className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
       {notice ? (
@@ -326,14 +810,27 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </div>
               </div>
 
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm"
-                onClick={() => setGuideExpanded((v) => !v)}
-                data-testid="cloudsync-toggle-guide-btn"
-              >
-                查看申请说明
-              </button>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                {executionMode === 'live' ? (
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    disabled={loadingStatus || mutationBusy}
+                    onClick={() => void fetchLiveStatus()}
+                    data-testid="cloudsync-refresh-btn"
+                  >
+                    {loadingStatus ? '刷新中…' : '刷新状态'}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  onClick={() => setGuideExpanded((v) => !v)}
+                  data-testid="cloudsync-toggle-guide-btn"
+                >
+                  查看申请说明
+                </button>
+              </div>
             </div>
 
             {hadPreviousConnection ? (
@@ -400,8 +897,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary"
-                    disabled={state.isVerifyingAppId}
-                    onClick={handleVerifyAndContinue}
+                    disabled={state.isVerifyingAppId || mutationBusy}
+                    onClick={() => void handleVerifyAndContinue()}
                     data-testid="cloudsync-verify-continue-btn"
                   >
                     {state.isVerifyingAppId ? '正在验证…' : '验证并继续'}
@@ -499,40 +996,78 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             >
               {/* Pure-white #FFFFFF quiet-zone QR box */}
               <div className="hg-qr-quiet-box" data-testid="cloudsync-qr-quiet-box">
-                <svg
-                  width="136"
-                  height="136"
-                  viewBox="0 0 136 136"
-                  fill="none"
-                  aria-label={`${providerMeta.providerName}授权二维码`}
-                >
-                  <rect width="136" height="136" fill="#FFFFFF" />
-                  <rect x="8" y="8" width="36" height="36" stroke="#111622" strokeWidth="6" />
-                  <rect x="20" y="20" width="12" height="12" fill="#111622" />
-                  <rect x="92" y="8" width="36" height="36" stroke="#111622" strokeWidth="6" />
-                  <rect x="104" y="20" width="12" height="12" fill="#111622" />
-                  <rect x="8" y="92" width="36" height="36" stroke="#111622" strokeWidth="6" />
-                  <rect x="20" y="104" width="12" height="12" fill="#111622" />
-                  <rect x="56" y="20" width="10" height="10" fill="#111622" />
-                  <rect x="70" y="34" width="10" height="10" fill="#111622" />
-                  <rect x="56" y="56" width="24" height="24" rx="4" fill="#0D6CF2" />
-                  <rect x="92" y="60" width="12" height="12" fill="#111622" />
-                  <rect x="60" y="94" width="14" height="14" fill="#111622" />
-                  <rect x="88" y="92" width="28" height="28" stroke="#111622" strokeWidth="5" />
-                </svg>
+                {executionMode === 'live' && qrUrl.startsWith('data:image/') ? (
+                  <img
+                    src={qrUrl}
+                    width={136}
+                    height={136}
+                    alt={`${providerMeta.providerName}授权二维码`}
+                  />
+                ) : executionMode === 'live' && liveQrMatrix ? (
+                  <svg
+                    width="136"
+                    height="136"
+                    viewBox={`-4 -4 ${liveQrMatrix.length + 8} ${liveQrMatrix.length + 8}`}
+                    fill="none"
+                    aria-label={`${providerMeta.providerName}授权二维码`}
+                  >
+                    <rect
+                      x={-4}
+                      y={-4}
+                      width={liveQrMatrix.length + 8}
+                      height={liveQrMatrix.length + 8}
+                      fill="#FFFFFF"
+                    />
+                    <path
+                      d={buildQrSvgPath(liveQrMatrix)}
+                      fill="#111622"
+                      shapeRendering="crispEdges"
+                    />
+                  </svg>
+                ) : executionMode === 'demo' ? (
+                  <svg
+                    width="136"
+                    height="136"
+                    viewBox="0 0 136 136"
+                    fill="none"
+                    aria-label={`${providerMeta.providerName}授权二维码`}
+                  >
+                    <rect width="136" height="136" fill="#FFFFFF" />
+                    <rect x="8" y="8" width="36" height="36" stroke="#111622" strokeWidth="6" />
+                    <rect x="20" y="20" width="12" height="12" fill="#111622" />
+                    <rect x="92" y="8" width="36" height="36" stroke="#111622" strokeWidth="6" />
+                    <rect x="104" y="20" width="12" height="12" fill="#111622" />
+                    <rect x="8" y="92" width="36" height="36" stroke="#111622" strokeWidth="6" />
+                    <rect x="20" y="104" width="12" height="12" fill="#111622" />
+                    <rect x="56" y="20" width="10" height="10" fill="#111622" />
+                    <rect x="70" y="34" width="10" height="10" fill="#111622" />
+                    <rect x="56" y="56" width="24" height="24" rx="4" fill="#0D6CF2" />
+                    <rect x="92" y="60" width="12" height="12" fill="#111622" />
+                    <rect x="60" y="94" width="14" height="14" fill="#111622" />
+                    <rect x="88" y="92" width="28" height="28" stroke="#111622" strokeWidth="5" />
+                  </svg>
+                ) : (
+                  <span>{qrUrl ? '授权链接过长，无法显示二维码' : '等待授权二维码'}</span>
+                )}
                 {state.qrExpired ? (
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary hg-btn-sm"
+                    disabled={mutationBusy}
                     onClick={() => {
                       if (executionMode === 'live') {
-                        setNotice(
-                          formatWorkbenchMutationFeedback(
-                            'live',
-                            `刷新${providerMeta.providerName}扫码授权码`,
-                            '',
-                          ).message,
-                        );
+                        const ctx = resolveWorkbenchRuntimeContext(providerId);
+                        if (!ctx) {
+                          setNotice(
+                            formatWorkbenchMutationFeedback(
+                              'live',
+                              `刷新${providerMeta.providerName}扫码授权码`,
+                              '',
+                            ).message,
+                          );
+                          return;
+                        }
+                        void handleStartLiveQrSession(ctx);
                         return;
                       }
                       setState((prev) => ({
@@ -552,7 +1087,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 style={{ fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', margin: 0 }}
                 data-testid="cloudsync-qr-mobile-hint"
               >
-                请在另一台设备上显示此码，再用手机扫码
+                {executionMode === 'demo' ? '请在另一台设备上显示此码，再用手机扫码'
+                  : liveQrMatrix || qrUrl.startsWith('data:image/')
+                    ? `请使用${providerMeta.providerName}手机客户端扫描上方二维码完成授权`
+                    : '可重新获取授权二维码。'}
               </p>
 
               <p
@@ -561,42 +1099,64 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               >
                 {executionMode === 'demo'
                   ? '演示示意图形 · 非真实开放平台授权二维码'
-                  : '等待 NAS 后端服务签发真实设备授权码（未连接后端时此示意图不可扫码）'}
+                  : qrUrl.startsWith('data:image/') ? '等待扫码授权'
+                  : qrUrl
+                    ? `等待扫码授权 · 授权链接：${qrUrl}`
+                    : '等待 NAS 后端服务签发授权码'}
               </p>
 
-              {/* Interactive authorization controls for multi-account isolation verification */}
+              {/* Interactive authorization controls */}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
-                {knownAccountIds.map((acctId, idx) => {
-                  const acct = state.knownAccounts[acctId];
-                  return (
+                {executionMode === 'live' ? (
+                  <>
                     <button
-                      key={acctId}
                       type="button"
-                      className={idx === 0 ? 'hg-btn hg-btn-primary hg-btn-sm' : 'hg-btn hg-btn-sm'}
+                      className="hg-btn hg-btn-primary hg-btn-sm"
+                      disabled={mutationBusy}
+                      onClick={() => void handlePollQrSession()}
+                      data-testid="cloudsync-qr-poll-btn"
+                    >
+                      检查扫码状态
+                    </button>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      disabled={mutationBusy}
                       onClick={() => {
-                        if (executionMode === 'live') {
-                          setNotice(
-                            formatWorkbenchMutationFeedback(
-                              'live',
-                              `扫码登录 ${acct.accountName}`,
-                              '',
-                            ).message,
-                          );
+                        const ctx = resolveWorkbenchRuntimeContext(providerId);
+                        if (!ctx) {
+                          setNotice(`当前尚未连接后端会话，无法刷新${providerMeta.providerName}扫码授权码。`);
                           return;
                         }
-                        setState((prev) => connectCloudSyncAccount(prev, acctId));
-                        setNotice(
-                          `[演示模拟] 已模拟扫码连接账号：${acct.accountName}（非真实设备状态）`,
-                        );
+                        void handleStartLiveQrSession(ctx);
                       }}
-                      data-testid={`cloudsync-connect-account-btn-${idx}`}
+                      data-testid="cloudsync-qr-refresh-live-btn"
                     >
-                      {executionMode === 'demo'
-                        ? `模拟扫码登录：${acct.accountName}`
-                        : `扫码登录：${acct.accountName}`}
+                      刷新二维码
                     </button>
-                  );
-                })}
+                  </>
+                ) : null}
+                {executionMode === 'demo'
+                  ? knownAccountIds.map((acctId, idx) => {
+                      const acct = state.knownAccounts[acctId];
+                      return (
+                        <button
+                          key={acctId}
+                          type="button"
+                          className={idx === 0 ? 'hg-btn hg-btn-primary hg-btn-sm' : 'hg-btn hg-btn-sm'}
+                          onClick={() => {
+                            setState((prev) => connectCloudSyncAccount(prev, acctId));
+                            setNotice(
+                              `[演示模拟] 已模拟扫码连接账号：${acct.accountName}（非真实设备状态）`,
+                            );
+                          }}
+                          data-testid={`cloudsync-connect-account-btn-${idx}`}
+                        >
+                          {`模拟扫码登录：${acct.accountName}`}
+                        </button>
+                      );
+                    })
+                  : null}
                 {executionMode === 'demo' ? (
                   <button
                     type="button"
@@ -636,6 +1196,17 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 >
                   ● 已连接
                 </span>
+                {executionMode === 'live' ? (
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    disabled={loadingStatus || mutationBusy}
+                    onClick={() => void fetchLiveStatus()}
+                    data-testid="cloudsync-refresh-btn"
+                  >
+                    {loadingStatus ? '刷新中…' : '刷新状态'}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
@@ -655,6 +1226,26 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </button>
               </div>
             </div>
+
+            {cleanupIncomplete ? (
+              <div
+                className="hg-modal-danger-box"
+                style={{ marginTop: 10, marginBottom: 10 }}
+                data-testid="cloudsync-cleanup-incomplete-banner"
+              >
+                上次退出时本地缓存尚未清理完毕，请点击「退出账号」重新勾选彻底清理并完成收尾。
+              </div>
+            ) : null}
+
+            {executionMode === 'live' && liveLoaded && !poolReady ? (
+              <div
+                className="hg-modal-info-box"
+                style={{ marginTop: 10, marginBottom: 10 }}
+                data-testid="cloudsync-pool-warning"
+              >
+                数据池 `/nas/pool0/&lt;owner&gt;/data` 当前未就绪，本地目录选择和任务执行将受限。
+              </div>
+            ) : null}
 
             {/* Diagnostic / Exception Routing Bar */}
             <div
@@ -751,15 +1342,27 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', gap: 10 }}>
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary"
-                    onClick={() => handleExceptionPrimaryAction(exc.primaryAction)}
+                    disabled={mutationBusy}
+                    onClick={() => void handleExceptionPrimaryAction(exc.primaryAction)}
                     data-testid="cloudsync-exception-primary-btn"
                   >
                     {exc.primaryButtonLabel}
                   </button>
+                  {executionMode === 'live' ? (
+                    <button
+                      type="button"
+                      className="hg-btn"
+                      disabled={loadingStatus || mutationBusy}
+                      onClick={() => void fetchLiveStatus()}
+                      data-testid="cloudsync-refresh-btn"
+                    >
+                      {loadingStatus ? '刷新中…' : '刷新状态'}
+                    </button>
+                  ) : null}
                 </div>
               </div>
             );
@@ -822,18 +1425,56 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                           : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath})`}
                       </span>
                     </div>
-                    <span
-                      className={`hg-dm-status-pill ${
-                        progress.tone === 'success'
-                          ? 'hg-pill-ok'
-                          : progress.tone === 'warning'
-                            ? 'hg-pill-warn'
-                            : 'hg-pill-system'
-                      }`}
-                      data-testid={`cloudsync-task-status-${task.id}`}
-                    >
-                      {progress.statusText}
-                    </span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                      <span
+                        className={`hg-dm-status-pill ${
+                          progress.tone === 'success'
+                            ? 'hg-pill-ok'
+                            : progress.tone === 'warning'
+                              ? 'hg-pill-warn'
+                              : 'hg-pill-system'
+                        }`}
+                        data-testid={`cloudsync-task-status-${task.id}`}
+                      >
+                        {progress.statusText}
+                      </span>
+                      {executionMode === 'live' ? (
+                        <>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={mutationBusy}
+                            onClick={() => void handleTaskAction(task.id, 'run_now')}
+                            data-testid={`cloudsync-task-run-${task.id}`}
+                          >
+                            立即同步
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={mutationBusy}
+                            onClick={() =>
+                              void handleTaskAction(
+                                task.id,
+                                task.status === 'paused' ? 'resume' : 'pause',
+                              )
+                            }
+                            data-testid={`cloudsync-task-toggle-${task.id}`}
+                          >
+                            {task.status === 'paused' ? '继续' : '暂停'}
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm hg-btn-ghost"
+                            disabled={mutationBusy}
+                            onClick={() => void handleTaskAction(task.id, 'delete')}
+                            data-testid={`cloudsync-task-delete-${task.id}`}
+                          >
+                            删除
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
 
                   <div className="hg-progress-wrap">
@@ -911,6 +1552,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 type="button"
                 role="checkbox"
                 aria-checked={state.logoutWipeLocalData}
+                disabled={state.logoutBusy}
                 className="hg-checkbox-row"
                 onClick={() =>
                   setState((prev) => setCloudLogoutWipeOption(prev, !prev.logoutWipeLocalData))
@@ -972,8 +1614,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm hg-btn-primary"
+                    disabled={state.logoutBusy}
                     onClick={() =>
-                      handleLogoutRecoveryAction(logoutModalPresentation.recovery!.actionType)
+                      void handleLogoutRecoveryAction(logoutModalPresentation.recovery!.actionType)
                     }
                     data-testid="cloudsync-logout-recovery-action-btn"
                   >
@@ -1024,7 +1667,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     ? 'hg-btn-danger'
                     : 'hg-btn-primary'
                 }`}
-                onClick={handleConfirmLogout}
+                onClick={() => void handleConfirmLogout()}
                 data-testid="cloudsync-logout-primary-btn"
               >
                 {logoutModalPresentation.primaryButtonLabel}
@@ -1052,6 +1695,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             className="hg-modal-dialog"
             role="dialog"
             aria-modal={folderPickerTarget === null ? 'true' : undefined}
+            aria-hidden={folderPickerTarget !== null ? 'true' : undefined}
             aria-labelledby="cloudsync-new-task-modal-title"
           >
             <div className="hg-modal-header">
@@ -1110,9 +1754,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               </div>
 
               <div>
-                <label className="hg-field-label">NAS 目录</label>
+                <label className="hg-field-label" htmlFor="cloudsync-new-task-nas-path">
+                  NAS 目录
+                </label>
                 <div className="hg-folder-new-row">
                   <input
+                    id="cloudsync-new-task-nas-path"
                     type="text"
                     readOnly
                     className="hg-input hg-tabular-nums"
@@ -1131,23 +1778,30 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               </div>
 
               <div>
-                <label className="hg-field-label">{providerMeta.providerName}目录</label>
+                <label className="hg-field-label" htmlFor="cloudsync-new-task-cloud-path">
+                  {providerMeta.providerName}目录
+                </label>
                 <div className="hg-folder-new-row">
                   <input
+                    id="cloudsync-new-task-cloud-path"
                     type="text"
-                    readOnly
+                    readOnly={executionMode === 'demo'}
+                    placeholder="/Backup/MiNAS_Photos"
                     className="hg-input hg-tabular-nums"
                     value={newTaskCloudPath}
+                    onChange={(e) => setNewTaskCloudPath(e.target.value)}
                   />
-                  <button
-                    id="cloudsync-choose-cloud-btn"
-                    type="button"
-                    className="hg-btn"
-                    onClick={() => setFolderPickerTarget('cloud')}
-                    data-testid="cloudsync-choose-cloud-btn"
-                  >
-                    选择目录…
-                  </button>
+                  {executionMode === 'demo' ? (
+                    <button
+                      id="cloudsync-choose-cloud-btn"
+                      type="button"
+                      className="hg-btn"
+                      onClick={() => setFolderPickerTarget('cloud')}
+                      data-testid="cloudsync-choose-cloud-btn"
+                    >
+                      选择目录…
+                    </button>
+                  ) : null}
                 </div>
               </div>
 
@@ -1176,10 +1830,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                onClick={handleCreateSyncTask}
+                disabled={mutationBusy}
+                onClick={() => void handleCreateSyncTask()}
                 data-testid="cloudsync-save-task-btn"
               >
-                保存任务
+                {mutationBusy ? '正在保存…' : '保存任务'}
               </button>
             </div>
           </div>
@@ -1199,7 +1854,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           }
           directories={
             folderPickerTarget === 'nas'
-              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
+              ? (executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : nasDirectories)
               : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
           }
           initialPath={folderPickerTarget === 'nas' ? newTaskNasPath : newTaskCloudPath}
@@ -1209,6 +1864,22 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               : 'cloudsync-choose-cloud-btn'
           }
           executionMode={executionMode}
+          loadingDirectories={
+            executionMode === 'live' && folderPickerTarget === 'nas' ? loadingDirectories : false
+          }
+          loadError={
+            executionMode === 'live' && folderPickerTarget === 'nas' ? dirLoadError : null
+          }
+          onBrowseDirectory={
+            executionMode === 'live' && folderPickerTarget === 'nas'
+              ? handleBrowseNasDirectory
+              : undefined
+          }
+          onCreateSubfolder={
+            executionMode === 'live' && folderPickerTarget === 'nas'
+              ? handleCreateNasSubfolder
+              : undefined
+          }
           onCancel={() => setFolderPickerTarget(null)}
           onConfirm={(selected) => {
             if (folderPickerTarget === 'nas') {

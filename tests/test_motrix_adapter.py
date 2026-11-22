@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import hub.installer as installer_mod
 from hub.installer import HubError, HubInstaller
-from scripts.build_catalog import build_catalog
+from scripts.build_catalog import REPO_ROOT, build_catalog
 
 
 def _create_fake_minas_checkout(base: Path) -> Path:
@@ -82,6 +82,15 @@ def _create_fake_minas_checkout(base: Path) -> Path:
     return minas
 
 
+def _legacy_adapters(work: Path) -> Path:
+    """Exercise still-installable legacy bundles with their original proxy contract."""
+    adapters = work / "adapters"
+    for pid in ("devicemanager", "pcbackup", "dockerctl"):
+        shutil.copytree(REPO_ROOT / "adapters" / pid, adapters / pid)
+    shutil.copytree(Path(__file__).parent / "fixtures" / "legacy-motrix", adapters / "motrix")
+    return adapters
+
+
 class MotrixAdapterTest(unittest.TestCase):
     def test_motrix_patches_ui_renders_proxy_unit_and_coexists_with_all_plugins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,6 +100,7 @@ class MotrixAdapterTest(unittest.TestCase):
             key_file = work / "keys" / "signing.pem"
             build_info = build_catalog(
                 minas_dir=minas,
+                adapters_root=_legacy_adapters(work),
                 output_dir=catalog_dir,
                 signing_key=key_file,
                 create_key=True,
@@ -240,6 +250,7 @@ class MotrixAdapterTest(unittest.TestCase):
             key_file = work / "keys" / "signing.pem"
             build_catalog(
                 minas_dir=minas,
+                adapters_root=_legacy_adapters(work),
                 output_dir=catalog_dir,
                 signing_key=key_file,
                 create_key=True,
@@ -304,6 +315,7 @@ class MotrixAdapterTest(unittest.TestCase):
             key_file = work / "keys" / "signing.pem"
             build_catalog(
                 minas_dir=minas,
+                adapters_root=_legacy_adapters(work),
                 output_dir=catalog_dir,
                 signing_key=key_file,
                 create_key=True,
@@ -373,6 +385,7 @@ class MotrixAdapterTest(unittest.TestCase):
             key_file = work / "keys" / "signing.pem"
             build_catalog(
                 minas_dir=minas,
+                adapters_root=_legacy_adapters(work),
                 output_dir=catalog_dir,
                 signing_key=key_file,
                 create_key=True,
@@ -571,6 +584,7 @@ class MotrixAdapterTest(unittest.TestCase):
             key_file = work / "keys" / "signing.pem"
             build_catalog(
                 minas_dir=minas,
+                adapters_root=_legacy_adapters(work),
                 output_dir=catalog_dir,
                 signing_key=key_file,
                 create_key=True,

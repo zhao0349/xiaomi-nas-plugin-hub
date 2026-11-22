@@ -79,6 +79,10 @@ function isSafeRelativePluginAsset(rawSrc) {
   return cleaned;
 }
 
+function isPluginEntryPath(path) {
+  return path.startsWith('/plugin/') || (!hubPrefix && /^\/apps\/[a-z0-9-]+(?:\/|$)/.test(path));
+}
+
 function resolveSafePluginUrl(rawUrl) {
   const stripped = String(rawUrl || '')
     .trim()
@@ -100,7 +104,7 @@ function resolveSafePluginUrl(rawUrl) {
       const pathOnly = targetParsed.pathname;
       const decodedPath = decodeURIComponent(pathOnly);
       if (
-        !pathOnly.startsWith('/plugin/') ||
+        !isPluginEntryPath(pathOnly) ||
         decodedPath.includes('\\') ||
         /(?:^|\/)\.\.(?:\/|$)/.test(pathOnly) ||
         /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
@@ -112,10 +116,8 @@ function resolveSafePluginUrl(rawUrl) {
       return null;
     }
   }
-  if (!stripped.startsWith('/plugin/')) {
-    return null;
-  }
   const pathOnly = stripped.split(/[?#]/)[0];
+  if (!isPluginEntryPath(pathOnly)) return null;
   let decodedPath = pathOnly;
   try {
     decodedPath = decodeURIComponent(pathOnly);
@@ -210,10 +212,68 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
   root.appendChild(wrapper);
   const cleanupThemeSync = syncManagedContainerTheme(container);
 
+  const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+  const syncIframeTheme = () => {
+    try {
+      const targetDocEl = frame.contentDocument?.documentElement;
+      if (docEl && targetDocEl) {
+        const theme = docEl.getAttribute('data-theme');
+        const mode = docEl.getAttribute('data-theme-mode');
+        if (theme) {
+          targetDocEl.setAttribute('data-theme', theme);
+        } else {
+          targetDocEl.removeAttribute('data-theme');
+        }
+        if (mode) {
+          targetDocEl.setAttribute('data-theme-mode', mode);
+        } else {
+          targetDocEl.removeAttribute('data-theme-mode');
+        }
+        if (theme && frame.contentWindow && typeof frame.contentWindow.CustomEvent === 'function') {
+          frame.contentWindow.dispatchEvent(
+            new frame.contentWindow.CustomEvent('hg-theme-change', { detail: { mode: mode || theme } }),
+          );
+        }
+      }
+    } catch {
+      // Ignore cross-origin frame access if sandbox restricts contentDocument
+    }
+  };
+
+  let iframeThemeObserver = null;
+  if (docEl && typeof MutationObserver === 'function') {
+    iframeThemeObserver = new MutationObserver(syncIframeTheme);
+    iframeThemeObserver.observe(docEl, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-theme-mode'],
+    });
+  }
+
   let stopped = false;
+  const onPluginMessage = event => {
+    if (!event || !event.data || event.data.type !== 'xiaomi-nas-return-to-market') {
+      return;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      event.origin === window.location.origin &&
+      event.source === frame.contentWindow
+    ) {
+      openPluginSeq++;
+      stop();
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('message', onPluginMessage);
+  }
+
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    iframeThemeObserver?.disconnect();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('message', onPluginMessage);
+    }
     cleanupThemeSync();
     frame.src = 'about:blank';
     root.replaceChildren();
@@ -225,6 +285,31 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
     if (event && typeof event.preventDefault === 'function') event.preventDefault();
     openPluginSeq++;
     stop();
+  });
+  // Independent M5c React HyperGlass pages embed their own topbar + return control.
+  // Hide the redundant outer bar once loaded and bridge return clicks / messages cleanly.
+  frame.addEventListener('load', () => {
+    syncIframeTheme();
+    try {
+      const fDoc = frame.contentDocument;
+      if (fDoc?.querySelector('meta[name="m5c-ui-engine"][content="react-hyperglass"]')) {
+        bar.hidden = true;
+        wrapper.classList.add('has-embedded-topbar');
+      }
+      fDoc?.addEventListener('click', event => {
+        const target = event?.target;
+        const returnTrigger =
+          target && typeof target.closest === 'function'
+            ? target.closest('[data-return-to-market]')
+            : null;
+        if (returnTrigger) {
+          event.preventDefault();
+          returnBtn.click();
+        }
+      });
+    } catch {
+      // Fall back to postMessage handler if contentDocument is inaccessible
+    }
   });
   return stop;
 }
@@ -240,7 +325,7 @@ async function openManagedPlugin(pkg) {
   const pluginUrl = safeEntryUrl.split('#')[0];
   try {
     const fetchOpts = { credentials: 'same-origin', cache: 'no-store' };
-    if (hubPrefix && pluginUrl.startsWith(`${hubPrefix}/`)) {
+    if (pluginUrl.startsWith(`${hubPrefix}/apps/`)) {
       const hubSession = readHubToken('session-token', 'session');
       if (hubSession) {
         fetchOpts.headers = { 'X-Hub-Session': hubSession };

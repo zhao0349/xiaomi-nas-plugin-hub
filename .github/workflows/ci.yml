@@ -55,6 +55,27 @@ jobs:
       - name: Run unit tests
         run: python3 -X utf8 -m unittest discover -s tests -v
 
+      - name: Run M5d 4-environment visual walkthrough & basic accessibility gate
+        run: |
+          if ! fc-list :lang=zh | grep -q .; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+          fi
+          if [ ! -d node_modules ]; then
+            npm ci --no-audit --no-fund
+          fi
+          python3 -X utf8 scripts/m5d_visual_walkthrough.py \
+            --output-dir "${RUNNER_TEMP}/m5d-visual-evidence" \
+            --strict
+
+      - name: Upload M5d visual walkthrough & accessibility evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m5d-visual-walkthrough-evidence
+          path: ${{ runner.temp }}/m5d-visual-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Verify root-to-www-data Unix socket proxy group isolation
         run: sudo "$(which python3)" -X utf8 -m unittest discover -s tests -k unix_socket -v
 
@@ -106,14 +127,13 @@ jobs:
               install "${plugin}"
           done
 
-          test -f "${NAS_ROOT}/data/plugin/xiaomi-device-manager/current/server.py"
-          test -x "${NAS_ROOT}/data/plugin/dockerctl/current/skopeo-container"
-          test -x "${NAS_ROOT}/home/u10001/plugin/dockerctl/src/ui/dockerctl.cgi"
-          test -x "${NAS_ROOT}/home/u10001/plugin/pcbackup/src/ui/pcbackup.cgi"
-          test -x "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/motrix.cgi"
-          test -d "${NAS_ROOT}/data/backup/plugins/pcbackup/state"
-          test -s "${NAS_ROOT}/data/backup/plugins/motrix/ws-ticket"
-          ls "${NAS_ROOT}/home/u10001/plugin/motrix/src/ui/assets"/window-chrome-motrix-*.js
+          for release in xiaomi-device-manager dockerctl pcbackup motrix webdav qbittorrent 115-sync aliyundrive-sync; do
+            plugin_root="${NAS_ROOT}/data/plugin/${release}"
+            test -s "${plugin_root}/current/server.py"
+            test -s "${plugin_root}/current/ui/index.html"
+            test -s "${plugin_root}/gateway-proxy-token"
+            test -s "${plugin_root}/native-access.json"
+          done
 
           # Simulate reboot wipe of volatile paths and run deployed hub.cli restore
           rm -rf "${NAS_ROOT}/home/u10001/plugin" "${NAS_ROOT}/data/plugin/www/u10001"

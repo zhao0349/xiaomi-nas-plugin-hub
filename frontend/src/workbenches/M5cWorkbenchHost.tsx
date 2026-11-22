@@ -54,7 +54,7 @@ export const M5C_PLUGIN_METADATA: readonly M5cPluginWorkbenchMeta[] = [
     label: 'Motrix 下载',
     subtitle: 'Aria2 多线程 RPC · HyperGlass 双主题桥接 · 分片校验',
     icon: 'plugin-download',
-    port: 8080,
+    port: 18123,
   },
   {
     id: '115sync',
@@ -111,15 +111,19 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
       {/* Sticky Topbar matching HyperGlass 3-Zone Contract */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
-          <div className="hg-brand-zone" style={{ gap: 10 }}>
+          <div className="hg-brand-zone">
             <button
               type="button"
-              className="hg-btn hg-btn-glass hg-btn-sm"
+              className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
+              aria-label="返回插件市场"
               onClick={onReturnToMarket}
+              data-return-to-market="true"
               data-testid="m5c-return-market-btn"
             >
               <HyperGlassIcon name="arrow-left" size={15} />
-              <span>返回插件市场</span>
+              <span>
+                返回<span className="hg-topbar-btn-label">插件市场</span>
+              </span>
             </button>
             <span className="hg-brand-logo" aria-hidden="true">
               <HyperGlassIcon name={currentMeta.icon} size={18} />

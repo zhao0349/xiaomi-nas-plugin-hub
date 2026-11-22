@@ -1,9 +1,9 @@
 {
   "id": "dockerctl",
   "name": "Docker 控制台",
-  "version": "1.0.0-hub.1",
+  "version": "1.0.0-hub.2",
   "category": "container",
-  "summary": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
+  "summary": "管理容器与镜像，查看运行日志并部署 Compose 项目",
   "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-dockerctl",
   "pluginId": 97,
@@ -12,24 +12,29 @@
   "uiKey": "dockerctl",
   "iconSource": "src/ui/icon.png",
   "iconName": "dockerctl.icon",
+  "payloadSource": "adapter",
   "runtime": {
-    "src/files/httpd.py": "httpd.py",
-    "src/files/server.sh": "server.sh",
-    "scripts/skopeo-container": "skopeo-container"
+    "runtime/server.py": "server.py",
+    "ui": "ui"
   },
-  "ui": "src/ui",
+  "vendorModules": [
+    "hub/security.py",
+    "hub/services/dockerctl_service.py"
+  ],
+  "ui": "ui",
   "serviceTemplate": "xiaomi-dockerctl.service",
   "service": "xiaomi-dockerctl.service",
   "nginxTemplate": "xiaomi-dockerctl.conf",
   "nginx": "xiaomi-dockerctl.conf",
-  "healthPath": "/api/health",
+  "healthPath": "/healthz",
+  "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/dockerctl.icon?v=1.0.0-hub.1",
+    "icon": "/icon/dockerctl.icon?v=1.0.0-hub.2",
     "progress": "100",
     "upgrade": false,
     "frontend": {
       "title": "Docker 控制台",
-      "desc": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
+      "desc": "管理容器与镜像，查看运行日志并部署 Compose 项目",
       "icon": "/dockerctl.icon",
       "type": "url",
       "dev_type": [1, 2, 3, 4],
@@ -48,7 +53,7 @@
     },
     "info": {
       "tags": ["tool", "docker"],
-      "desc": "Docker 控制台：容器管理、镜像仓库、一键部署、存储卷与网络管理",
+      "desc": "管理容器与镜像，查看运行日志并部署 Compose 项目",
       "developer": "minas",
       "publisher": "community",
       "forceupgrade": false,

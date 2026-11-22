@@ -250,6 +250,8 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param NAS_AUTH_METHOD "3";
     fastcgi_param NAS_SET_USER "0";
     fastcgi_read_timeout 90s;
+    fastcgi_request_buffering off;
+    client_max_body_size 12m;
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
     return '\n\n'.join(blocks) + '\n'
@@ -310,8 +312,11 @@ def page_request(
     state_dir: Path = Path(BASE / 'state'),
     proxy_token: str | None = None,
     nas_root: Path | None = None,
+    *,
+    lan_market_prefix: str | None = None,
 ) -> tuple[int, list, bytes]:
-    # USER is set by fcgi-cgi after NAS_AUTH_METHOD=3, never from an HTTP header.
+    # The native CGI supplies USER after firmware authentication. The LAN handler
+    # supplies its verified session owner and can proxy only installed child apps.
     account = (env.get('USER') or '').strip()
     allowed_set = {_norm_uid(str(u)) for u in (access.get('allowed_users') or []) if str(u).strip()}
     if not account or _norm_uid(account) not in allowed_set:
@@ -335,6 +340,11 @@ def page_request(
         return 404, [], b'Not found'
     subpath = match[1] or '/'
     public_prefix = path[:len(path) - len(match[1])] if match[1] else path
+    if lan_market_prefix is not None:
+        if not subpath.startswith('/apps/'):
+            return 404, [], b'Not found'
+        public_prefix = lan_market_prefix
+    market_prefix = public_prefix
     backend_prefix = f'/plugin/{owner_u}/pluginhub'
     socket_path = SOCKET
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
@@ -438,7 +448,7 @@ def page_request(
                     ).encode('utf-8'),
                 )
             app_proxy_token = plugin_tok
-        elif hub_proxy_tok:
+        elif hub_proxy_tok or lan_market_prefix is not None:
             return (
                 503,
                 [('Content-Type', 'application/json; charset=utf-8')],
@@ -459,7 +469,7 @@ def page_request(
         cookie_name = app_cookie
     if subpath == '/' and not path.endswith('/'):
         safe_query = _sanitize_forwarded_query(query)
-        loc = path + '/' + (f'?{safe_query}' if safe_query else '')
+        loc = public_prefix + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
@@ -499,7 +509,8 @@ def page_request(
     if effective_proxy_token:
         if not _is_valid_gateway_token(effective_proxy_token):
             return 503, [], b'Community market unavailable'
-        headers['X-Xiaomi-Proxy-Token'] = effective_proxy_token
+        token_header = 'X-Xiaomi-LAN-Proxy-Token' if lan_market_prefix is not None else 'X-Xiaomi-Proxy-Token'
+        headers[token_header] = effective_proxy_token
     cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
     if cookie_val is not None:
         headers['Cookie'] = cookie_name + '=' + cookie_val
@@ -557,6 +568,7 @@ def page_request(
             not ct_media and body.lstrip().startswith(b'<')
         ):
             body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
+            body = body.replace(b'__PLUGIN_MARKET_PATH__', (market_prefix + '/').encode())
         return response.status, response_headers, body
     finally:
         connection.close()

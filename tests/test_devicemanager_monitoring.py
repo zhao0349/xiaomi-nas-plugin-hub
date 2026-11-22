@@ -630,6 +630,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
         self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
         self.assertIn("location ~ ^/plugin/u?__NAS_UID__/devicemanager/", nginx_conf)
         self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
+        self.assertIn("proxy_set_header Host $http_host;", nginx_conf)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -818,6 +819,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     set_cookie = resp.headers.get("Set-Cookie", "")
                 self.assertIn("xiaomi_devicemanager_session=", set_cookie)
                 self.assertIn("Path=/plugin/u10001/devicemanager/", set_cookie)
+                self.assertIn('name="plugin-market-path" content="/plugin/10001/pluginhub/"', html)
 
                 csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html)
                 sess_match = re.search(r'<meta name="session-token" content="([^"]+)"', html)
@@ -1150,7 +1152,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
             )
             pkg = build_info["catalog"]["packages"][0]
             self.assertEqual(pkg["id"], "devicemanager")
-            self.assertEqual(pkg["version"], "1.0.0-hub.5")
+            self.assertEqual(pkg["version"], "1.0.0-hub.6")
             self.assertEqual(pkg["pluginId"], 11001)
             self.assertEqual(pkg["port"], 18080)
 
@@ -1178,7 +1180,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
             res = installer.install("devicemanager")
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.0.0-hub.5")
+            self.assertEqual(res["version"], "1.0.0-hub.6")
 
             systemd_unit = (nas_root / "etc/systemd/system/xiaomi-device-manager.service").read_text(
                 encoding="utf-8"
@@ -2423,7 +2425,7 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                     rh = conn.getresponse()
                     hdoc = json.loads(rh.read().decode("utf-8"))
                     self.assertEqual(rh.status, 200)
-                    self.assertEqual(hdoc["version"], "1.0.0-hub.5")
+                    self.assertEqual(hdoc["version"], "1.0.0-hub.6")
 
                     conn.request(
                         "GET",

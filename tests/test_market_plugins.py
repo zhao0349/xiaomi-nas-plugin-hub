@@ -267,7 +267,7 @@ class MarketPluginsTest(unittest.TestCase):
             for pfile in persisted_files:
                 self.assertTrue(pfile.is_file(), f"Expected persistent file preserved: {pfile}")
 
-    def test_115sync_requirements_installation_and_missing_requirements_rejection(self) -> None:
+    def test_115sync_installs_offline_without_pip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -301,15 +301,14 @@ class MarketPluginsTest(unittest.TestCase):
                 patch.object(installer, "_run_cmd", side_effect=lambda cmd: recorded_cmds.append(cmd)),
                 patch.object(installer, "_unit_query", return_value=False),
                 patch.object(installer, "_wait_health", return_value=None),
+                patch.object(installer, "_wait_unix_socket_health") as probe,
             ):
                 res = installer.install("115sync")
                 self.assertTrue(res["ok"])
 
             pip_cmds = [cmd for cmd in recorded_cmds if len(cmd) >= 4 and cmd[:4] == ["/usr/bin/python3", "-m", "pip", "install"]]
-            self.assertEqual(len(pip_cmds), 1)
-            self.assertIn("--target", pip_cmds[0])
-            target_idx = pip_cmds[0].index("--target") + 1
-            self.assertTrue(pip_cmds[0][target_idx].endswith("lib"))
+            self.assertEqual(pip_cmds, [])
+            probe.assert_called_once_with(nas_root / "run/xiaomi-115-sync/http.sock", "/healthz")
 
     def test_webdav_rclone_binary_verification_and_executable_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

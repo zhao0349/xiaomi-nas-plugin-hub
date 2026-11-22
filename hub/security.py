@@ -22,6 +22,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import socketserver
@@ -465,6 +466,9 @@ class DataPoolSandbox:
     cross-owner pool directories, and any host system or plugin partition paths.
     """
 
+    DEFAULT_MAX_POOL_RESERVE_BYTES = 256 * 1024 * 1024
+    STAGING_NAMESPACE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}(?:/[A-Za-z0-9._-]{1,64})*$")
+
     def __init__(
         self,
         pool_mount: Path,
@@ -473,6 +477,8 @@ class DataPoolSandbox:
         require_ready: bool = False,
         require_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
+        free_space_reader: Callable[[Path], tuple[int, int] | None] | None = None,
+        min_free_reserve_bytes: int | None = None,
     ) -> None:
         cleaned_owner = owner_id.strip()
         if not cleaned_owner or not re.fullmatch(r"u?[0-9A-Za-z_-]+", cleaned_owner):
@@ -483,6 +489,8 @@ class DataPoolSandbox:
         self.require_ready = bool(require_ready)
         self.require_mount = bool(require_mount)
         self.mount_checker = mount_checker
+        self._free_space_reader = free_space_reader
+        self.min_free_reserve_bytes = min_free_reserve_bytes
         self.pool_mount = self._raw_pool_mount.resolve()
         self.owner_root = self.pool_mount / self.owner_id
         self.data_root = self.owner_root / "data"
@@ -655,19 +663,61 @@ class DataPoolSandbox:
         return logical, resolved
 
     def pool_staging_dir(self, namespace: str) -> Path:
-        cleaned_ns = namespace.strip()
-        if not cleaned_ns or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cleaned_ns):
+        cleaned_ns = (namespace or "").strip().strip("/")
+        if (
+            not cleaned_ns
+            or not self.STAGING_NAMESPACE_RE.fullmatch(cleaned_ns)
+            or any(seg in (".", "..") for seg in cleaned_ns.split("/"))
+        ):
             raise ValueError(f"Invalid pool staging namespace: {namespace!r}")
-        return self.pool_mount / ".xiaomi-plugin-hub-staging" / self.owner_id / cleaned_ns
+        return self.pool_mount / ".xiaomi-plugin-hub-staging" / self.owner_id / Path(*cleaned_ns.split("/"))
 
     def ensure_pool_staging_dir(self, namespace: str, mode: int = 0o700) -> Path:
-        target = self.pool_staging_dir(namespace)
+        self.pool_staging_dir(namespace)
         self.ensure_pool_ready()
         target = self.pool_staging_dir(namespace)
         self._verify_no_symlink_escape(target)
         staging_top = ensure_private_dir(self.pool_mount / ".xiaomi-plugin-hub-staging", mode=mode)
-        staging_owner = ensure_private_dir(staging_top / self.owner_id, mode=mode)
-        return ensure_private_dir(staging_owner / target.name, mode=mode)
+        curr = ensure_private_dir(staging_top / self.owner_id, mode=mode)
+        cleaned_ns = namespace.strip().strip("/")
+        for seg in cleaned_ns.split("/"):
+            curr = ensure_private_dir(curr / seg, mode=mode)
+        return curr
+
+    def ensure_staging_dir(self, namespace: str, mode: int = 0o700) -> Path:
+        """Create and return an owner-private staging directory on the external data pool (never /data eMMC)."""
+        return self.ensure_pool_staging_dir(namespace, mode=mode)
+
+    def _query_pool_space(self) -> tuple[int, int] | None:
+        probe = self.owner_root
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        if self._free_space_reader is not None:
+            return self._free_space_reader(probe)
+        try:
+            usage = shutil.disk_usage(probe)
+            return int(usage.total), int(usage.free)
+        except OSError:
+            return None
+
+    def assert_pool_space_available(self, needed_bytes: int = 0) -> None:
+        """Guard against exhausting the external pool during large uploads/downloads."""
+        space = self._query_pool_space()
+        if space is None:
+            return
+        total_bytes, free_bytes = space
+        reserve = (
+            max(0, int(self.min_free_reserve_bytes))
+            if self.min_free_reserve_bytes is not None
+            else min(self.DEFAULT_MAX_POOL_RESERVE_BYTES, max(0, int(total_bytes) // 20))
+        )
+        required = max(0, int(needed_bytes)) + reserve
+        if int(free_bytes) < required:
+            raise SecurityBoundaryError(
+                "INSUFFICIENT_POOL_STORAGE",
+                "外挂数据池剩余可用空间不足（已保留安全余量），已拒绝继续写入",
+                int(HTTPStatus.INSUFFICIENT_STORAGE),
+            )
 
     def verify_existing_pool_staging_dir(self, namespace: str) -> Path | None:
         """Read-only component-by-component check of `<pool_mount>/.xiaomi-plugin-hub-staging/<owner>/<namespace>`.
@@ -837,7 +887,8 @@ class DataPoolSandbox:
                     "机主业务数据目录组件必须为常规目录",
                 )
 
-    def list_directories(self, parent_logical: str | None = None) -> list[str]:
+    def list_directories(self, parent_logical: str | None = None, *, max_entries: int = 500) -> list[str]:
+        """List non-hidden subdirectories without mutating disk state or allocating unbounded entries."""
         target_logical = (
             self.default_logical_root
             if (parent_logical is None or parent_logical == "")
@@ -852,14 +903,28 @@ class DataPoolSandbox:
             return []
         if stat.S_ISLNK(parent_lst.st_mode) or not stat.S_ISDIR(parent_lst.st_mode):
             return []
+        bounded_limit = max(1, min(2000, int(max_entries)))
+        max_scan_entries = max(2048, bounded_limit * 8)
         discovered: set[str] = {norm_parent}
+        child_names: list[str] = []
         try:
-            entries = sorted(parent_host.iterdir(), key=lambda p: p.name)
+            with os.scandir(parent_host) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= max_scan_entries:
+                        break
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    child_names.append(entry.name)
         except OSError:
             return []
-        for child in entries:
-            if child.name.startswith("."):
-                continue
+        child_names.sort()
+        for name in child_names[:bounded_limit]:
+            child = parent_host / name
             try:
                 lst = os.lstat(child)
                 if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
@@ -1663,16 +1728,20 @@ class LanAuthManager:
     """
 
     PBKDF2_ITERATIONS = 200_000
+    MAX_CONCURRENT_PBKDF2 = 2
+    _PBKDF2_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_PBKDF2)
 
     def __init__(
         self,
         auth_file: Path | None,
         bootstrap_secret: str,
         wall_clock: Callable[[], float] = time.time,
+        pbkdf2_acquire_timeout_sec: float = 3.0,
     ) -> None:
         self.auth_file = auth_file
         self._bootstrap_verifier = derive_domain_key(bootstrap_secret, "lan-bootstrap-login")
         self.wall_clock = wall_clock
+        self.pbkdf2_acquire_timeout_sec = pbkdf2_acquire_timeout_sec
         self._lock = threading.Lock()
         self._corrupted_reason: str | None = None
         self._state = self._load_initial_state()
@@ -1780,6 +1849,24 @@ class LanAuthManager:
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             ) from exc
 
+    def _derive_pbkdf2_bounded(self, password_text: str, salt_bytes: bytes) -> str:
+        """Bound concurrent PBKDF2 hashing to <= 2 threads so 4-core Cortex-A55 keeps headroom for NAS services."""
+        if not self._PBKDF2_SEMAPHORE.acquire(timeout=self.pbkdf2_acquire_timeout_sec):
+            raise SecurityBoundaryError(
+                "AUTH_BUSY",
+                "口令安全校验队列繁忙，请稍后重试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+        try:
+            return hashlib.pbkdf2_hmac(
+                "sha256",
+                password_text.encode("utf-8"),
+                salt_bytes,
+                self.PBKDF2_ITERATIONS,
+            ).hex()
+        finally:
+            self._PBKDF2_SEMAPHORE.release()
+
     def _verify_password_material(
         self,
         candidate: str,
@@ -1790,12 +1877,7 @@ class LanAuthManager:
             return False
         if isinstance(pw_hash, str) and isinstance(pw_salt, str) and pw_hash and pw_salt:
             salt_bytes = bytes.fromhex(pw_salt)
-            derived = hashlib.pbkdf2_hmac(
-                "sha256",
-                candidate.encode("utf-8"),
-                salt_bytes,
-                self.PBKDF2_ITERATIONS,
-            ).hex()
+            derived = self._derive_pbkdf2_bounded(candidate, salt_bytes)
             return secrets.compare_digest(derived, pw_hash)
         cand_verifier = derive_domain_key(candidate, "lan-bootstrap-login")
         return secrets.compare_digest(cand_verifier, self._bootstrap_verifier)
@@ -1991,12 +2073,7 @@ class LanAuthManager:
                         int(HTTPStatus.FORBIDDEN),
                     )
             salt = secrets.token_bytes(16)
-            digest = hashlib.pbkdf2_hmac(
-                "sha256",
-                new_password.encode("utf-8"),
-                salt,
-                self.PBKDF2_ITERATIONS,
-            ).hex()
+            digest = self._derive_pbkdf2_bounded(new_password, salt)
             prev_state = dict(self._state)
             self._state["passwordSaltHex"] = salt.hex()
             self._state["passwordHashHex"] = digest
@@ -2310,12 +2387,38 @@ def sigterm_shutdown_context() -> Iterator[tuple[threading.Event, Callable[[Any 
             signal.signal(signal.SIGTERM, prev_handler)
 
 
+def reject_overloaded_http_request(server: socketserver.BaseServer, request: Any) -> None:
+    """Reject excess concurrent HTTP connections with 503 without spawning a new thread (0-swap RAM guard)."""
+    body = (
+        b'{"ok":false,"errorCode":"SERVER_BUSY",'
+        b'"error":"\xe5\xb9\xb6\xe5\x8f\x91\xe8\xaf\xb7\xe6\xb1\x82\xe6\x95\xb0\xe5\xb7\xb2\xe8\xbe\xbe\xe7\xa1\xac\xe4\xbb\xb6\xe4\xbf\x9d\xe6\x8a\xa4\xe4\xb8\x8a\xe9\x99\x90\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe9\x87\x8d\xe8\xaf\x95"}\n'
+    )
+    resp = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Content-Type: application/json; charset=utf-8\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Cache-Control: no-store\r\n"
+        b"Retry-After: 2\r\n"
+        b"Connection: close\r\n\r\n"
+        + body
+    )
+    try:
+        request.settimeout(2.0)
+        request.sendall(resp)
+    except OSError:
+        pass
+    finally:
+        server.shutdown_request(request)
+
+
 class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
     """Reusable HTTP/Unix-socket server with per-plugin isolated sessions, CSRF, and health_only gate."""
 
     daemon_threads = True
     # Avoid Linux listen(5) accept-queue overflows under concurrent HTTP/Unix-socket bursts.
     request_queue_size = 64
+    DEFAULT_MAX_CONCURRENT_REQUESTS = 16
+    DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
     def __init__(
         self,
@@ -2340,6 +2443,9 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         health_paths: tuple[str, ...] = ("/healthz",),
         default_dedicated_socket: str | Path | None = None,
         session_ttl_sec: int = 30 * 24 * 60 * 60,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        slot_acquire_timeout_sec: float = 2.0,
     ) -> None:
         self.plugin_id = plugin_id
         self.ui_key = ui_key
@@ -2360,6 +2466,10 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.health_paths = health_paths
         self.default_dedicated_socket = default_dedicated_socket
         self.session_ttl_sec = session_ttl_sec
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self.request_timeout_sec = max(1.0, float(request_timeout_sec))
+        self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
+        self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         self._route_re = re.compile(
@@ -2437,6 +2547,27 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         if not isinstance(addr, tuple) or len(addr) < 2:
             addr = ("unix", 0)
         return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
+            reject_overloaded_http_request(self, request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            try:
+                request.settimeout(self.request_timeout_sec)
+            except OSError:
+                pass
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_close(self) -> None:
         super().server_close()
@@ -2567,6 +2698,12 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     def _current_entrypoint_channel(self) -> str:
         if self.zt_server.dev:
             return "dev"
+        if (
+            self.headers.get("X-Xiaomi-Authenticated-User") is not None
+            and self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
+            and self._has_valid_cgi_proxy_token()
+        ):
+            return "lan_panel"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
     def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
@@ -2598,7 +2735,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return False
         if not self.zt_server.proxy_token:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(self.zt_server.proxy_token).encode("utf-8"),
@@ -2610,7 +2750,13 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         expected = self.zt_server.cgi_proxy_token or self.zt_server.proxy_token
         if not expected:
             return False
-        provided = (self.headers.get("X-Xiaomi-Proxy-Token") or "").strip()
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        lan_vals = self._header_values("X-Xiaomi-LAN-Proxy-Token")
+        if len(native_vals) > 1 or len(lan_vals) > 1:
+            return False
+        if native_vals and lan_vals:
+            return False
+        provided = ((native_vals[0] if native_vals else "") or (lan_vals[0] if lan_vals else "")).strip()
         return bool(provided) and secrets.compare_digest(
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),
@@ -2621,6 +2767,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return False
         if self.headers.get("X-Xiaomi-Authenticated-User") is not None:
             return self._has_valid_cgi_proxy_token()
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
         if self.zt_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
@@ -2661,6 +2809,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return True
         if not self._is_trusted_proxy():
             return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
+            return False
         if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
             return False
         return self._has_valid_mtls_headers()
@@ -2670,7 +2820,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return True
         if self.zt_server.dev:
             return False
-        has_proxy_hdr = self.headers.get("X-Xiaomi-Proxy-Token") is not None
+        has_proxy_hdr = (
+            self.headers.get("X-Xiaomi-Proxy-Token") is not None
+            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
+        )
         has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
         has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
         has_mtls_hdrs = self._has_mtls_attempt_headers()
@@ -2950,6 +3103,9 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             html = html.replace("__CSRF_TOKEN__", str(sess["csrf"])).replace(
                 "__SESSION_TOKEN__", str(sess["token"])
             )
+            if not self._has_valid_cgi_proxy_token():
+                html = html.replace("__COMMUNITY_BASE_PATH__", base_prefix)
+                html = html.replace("__PLUGIN_MARKET_PATH__", f"/plugin/{self.zt_server.uid_num}/pluginhub/")
             headers: dict[str, str] = {}
             if new_token:
                 cookie_path = (base_prefix + "/") if base_prefix else "/"
