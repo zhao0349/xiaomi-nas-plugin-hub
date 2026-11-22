@@ -4175,7 +4175,7 @@ class SecurityBaselineTest(unittest.TestCase):
                     if sub_path == "/api/ping":
                         if not self._require_auth(mutate=False):
                             return
-                        self._send_json(HTTPStatus.OK, {"ok": True})
+                        self._send_json(200, {"ok": True})
                         return
                     super().handle_api_get(base_prefix, sub_path, query)
 
@@ -4184,7 +4184,7 @@ class SecurityBaselineTest(unittest.TestCase):
                         if not self._require_auth(mutate=True):
                             return
                         self._drain_small_request_body()
-                        self._send_json(HTTPStatus.OK, {"ok": True})
+                        self._send_json(200, {"ok": True})
                         return
                     super().handle_api_post(base_prefix, sub_path)
 
@@ -4486,6 +4486,241 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertEqual((stage_ok / "manifest.json").read_bytes(), b'{"id":"demo"}\n')
             if os.name != "nt":
                 self.assertEqual(os.stat(stage_ok / "runtime" / "run.sh").st_mode & 0o777, 0o755)
+
+    def test_app_proxy_allows_native_app_host_origin_while_lan_channels_stay_strict(self) -> None:
+        from hub.installer import HubInstaller
+        from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
+        from hub.server import HubWebServer
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zt_ui = root / "zt-ui"
+            zt_ui.mkdir()
+            (zt_ui / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+
+            class _OriginProbeHandler(ZeroTrustPluginRequestHandler):
+                def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+                    if sub_path == "/api/ok":
+                        if not self._require_auth(mutate=True):
+                            return
+                        self._drain_small_request_body()
+                        self._send_json(200, {"ok": True})
+                        return
+                    super().handle_api_post(base_prefix, sub_path)
+
+            zt_srv = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                _OriginProbeHandler,
+                plugin_id="probe",
+                ui_key="probe",
+                cookie_name="probe_session",
+                session_header_name="X-Probe-Session",
+                user_id="u10001",
+                state_dir=root / "zt-state",
+                ui_dir=zt_ui,
+                dev=False,
+                trusted_proxy=True,
+                cgi_proxy_token="zt-origin-cgi-token-2026",
+                admin_users={"u10001"},
+            )
+            threading.Thread(target=zt_srv.serve_forever, daemon=True).start()
+            try:
+                zport = zt_srv.server_address[1]
+                app_hdrs = {
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                    "X-Xiaomi-Proxy-Token": "zt-origin-cgi-token-2026",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{zport}/plugin/10001/probe/index.html", headers=app_hdrs),
+                    timeout=5,
+                ) as r_idx:
+                    app_csrf, app_sess = r_idx.read().decode("utf-8").split(" ", 1)
+
+                conn = http.client.HTTPConnection("127.0.0.1", zport, timeout=5)
+                try:
+                    for origin_val in ("file://", "null"):
+                        conn.request(
+                            "POST",
+                            "/plugin/10001/probe/api/ok",
+                            body=b"{}",
+                            headers={
+                                **app_hdrs,
+                                "Host": f"127.0.0.1:{zport}",
+                                "Origin": origin_val,
+                                "Sec-Fetch-Site": "cross-site",
+                                "Content-Type": "application/json",
+                                "X-Probe-Session": app_sess,
+                                "X-CSRF-Token": app_csrf,
+                            },
+                        )
+                        r_ok = conn.getresponse()
+                        r_ok.read()
+                        self.assertEqual(r_ok.status, 200)
+
+                        conn.request(
+                            "POST",
+                            "/plugin/10001/probe/api/ok",
+                            body=b"{}",
+                            headers={
+                                **app_hdrs,
+                                "Host": f"127.0.0.1:{zport}",
+                                "Origin": origin_val,
+                                "Sec-Fetch-Site": "cross-site",
+                                "Content-Type": "application/json",
+                                "X-Probe-Session": app_sess,
+                                "X-CSRF-Token": "bad-csrf",
+                            },
+                        )
+                        r_bad_csrf = conn.getresponse()
+                        r_bad_csrf.read()
+                        self.assertEqual(r_bad_csrf.status, 403)
+
+                    conn.request(
+                        "POST",
+                        "/plugin/10001/probe/api/ok",
+                        body=b"{}",
+                        headers={
+                            **app_hdrs,
+                            "Host": f"127.0.0.1:{zport}",
+                            "Origin": "https://evil.example",
+                            "Sec-Fetch-Site": "cross-site",
+                            "Content-Type": "application/json",
+                            "X-Probe-Session": app_sess,
+                            "X-CSRF-Token": app_csrf,
+                        },
+                    )
+                    r_evil = conn.getresponse()
+                    self.assertEqual(r_evil.status, 403)
+                    self.assertEqual(json.loads(r_evil.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+
+                    lan_hdrs = {
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                        "X-Xiaomi-LAN-Proxy-Token": "zt-origin-cgi-token-2026",
+                    }
+                    conn.request("GET", "/plugin/10001/probe/index.html", headers=lan_hdrs)
+                    r_lidx = conn.getresponse()
+                    lan_csrf, lan_sess = r_lidx.read().decode("utf-8").split(" ", 1)
+                    for bad_origin, bad_sec in (("file://", "cross-site"), ("null", ""), (f"http://127.0.0.1:{zport}", "cross-site")):
+                        conn.request(
+                            "POST",
+                            "/plugin/10001/probe/api/ok",
+                            body=b"{}",
+                            headers={
+                                **lan_hdrs,
+                                "Host": f"127.0.0.1:{zport}",
+                                "Origin": bad_origin,
+                                **({"Sec-Fetch-Site": bad_sec} if bad_sec else {}),
+                                "Content-Type": "application/json",
+                                "X-Probe-Session": lan_sess,
+                                "X-CSRF-Token": lan_csrf,
+                            },
+                        )
+                        r_lbad = conn.getresponse()
+                        self.assertEqual(r_lbad.status, 403)
+                        self.assertEqual(json.loads(r_lbad.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+                finally:
+                    conn.close()
+            finally:
+                zt_srv.shutdown()
+                zt_srv.server_close()
+
+            # Verify HubRequestHandler: app_proxy allows file:// + cross-site while lan_direct rejects file:// / null
+            minas = _create_fake_minas_checkout(root)
+            cat_dir = root / "hub-cat-origin"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=root / "keys" / "hub-orig.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager"],
+            )
+            nas_root = root / "hub-nas-origin"
+            (nas_root / "data" / "plugin").mkdir(parents=True, exist_ok=True)
+            hub_inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=cat_dir / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            secret = "unit-test-secret-token-with-sufficient-length"
+            app_hub = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret=secret,
+                dev=False,
+                trusted_proxy=True,
+                cgi_proxy_token="hub-orig-cgi-secret-2026",
+                admin_users={"u10001"},
+            )
+            lan_hub = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=hub_inst,
+                admin_secret=secret,
+                dev=False,
+                trusted_proxy=False,
+            )
+            threading.Thread(target=app_hub.serve_forever, daemon=True).start()
+            threading.Thread(target=lan_hub.serve_forever, daemon=True).start()
+            try:
+                ahport = app_hub.server_address[1]
+                lhport = lan_hub.server_address[1]
+                conn_a = http.client.HTTPConnection("127.0.0.1", ahport, timeout=5)
+                conn_l = http.client.HTTPConnection("127.0.0.1", lhport, timeout=5)
+                try:
+                    hub_proxy_hdrs = {
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                        "X-Xiaomi-Proxy-Token": "hub-orig-cgi-secret-2026",
+                    }
+                    conn_a.request("GET", "/plugin/10001/pluginhub/index.html", headers=hub_proxy_hdrs)
+                    r_ah = conn_a.getresponse()
+                    ah_html = r_ah.read().decode("utf-8")
+                    ah_csrf = ah_html.split('name="csrf-token" content="')[1].split('"')[0]
+                    ah_sess = ah_html.split('name="session-token" content="')[1].split('"')[0]
+                    conn_a.request(
+                        "POST",
+                        "/plugin/10001/pluginhub/api/auth/logout",
+                        body=b"{}",
+                        headers={
+                            **hub_proxy_hdrs,
+                            "Host": f"127.0.0.1:{ahport}",
+                            "Origin": "file://",
+                            "Sec-Fetch-Site": "cross-site",
+                            "Content-Type": "application/json",
+                            "X-Hub-Session": ah_sess,
+                            "X-CSRF-Token": ah_csrf,
+                        },
+                    )
+                    r_aok = conn_a.getresponse()
+                    r_aok.read()
+                    self.assertEqual(r_aok.status, 200)
+
+                    for bad_org in ("file://", "null"):
+                        conn_l.request(
+                            "POST",
+                            "/api/auth/login",
+                            body=json.dumps({"userId": "u10001", "token": secret}).encode("utf-8"),
+                            headers={
+                                "Host": f"127.0.0.1:{lhport}",
+                                "Origin": bad_org,
+                                "Sec-Fetch-Site": "cross-site",
+                                "Content-Type": "application/json",
+                            },
+                        )
+                        r_lforb = conn_l.getresponse()
+                        self.assertEqual(r_lforb.status, 403)
+                        self.assertEqual(json.loads(r_lforb.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+                finally:
+                    conn_a.close()
+                    conn_l.close()
+            finally:
+                app_hub.shutdown()
+                app_hub.server_close()
+                lan_hub.shutdown()
+                lan_hub.server_close()
 
 
 if __name__ == "__main__":

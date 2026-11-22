@@ -31,6 +31,7 @@ from .security import (
     LoginRateLimiter,
     SecurityBoundaryError,
     account_in_admin_users,
+    check_mutation_origin_headers,
     derive_domain_key,
     extract_cookie_value,
     is_authorized_admin_dn,
@@ -559,27 +560,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return [str(val)]
 
     def _check_same_origin_headers(self) -> bool:
-        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-        if sec_site and sec_site not in ("same-origin", "none"):
-            return False
-        origin_vals = self._header_values("Origin")
-        host_vals = self._header_values("Host")
-        if len(origin_vals) > 1 or len(host_vals) > 1:
-            return False
-        origin = origin_vals[0].strip() if origin_vals else ""
-        host = host_vals[0].strip() if host_vals else ""
-        if origin:
-            if origin.lower() == "null":
-                return False
-            try:
-                parsed_origin = urlparse(origin)
-            except ValueError:
-                return False
-            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
-                return False
-            if not host or parsed_origin.netloc.lower() != host.lower():
-                return False
-        return True
+        srv = getattr(self, "server", None)
+        return check_mutation_origin_headers(
+            self._header_values("Origin"),
+            self._header_values("Host"),
+            self.headers.get("Sec-Fetch-Site", ""),
+            allow_app_host_origin=(
+                srv is not None and self._current_entrypoint_channel() == "app_proxy"
+            ),
+        )
 
     def _effective_client_ip(self) -> str:
         srv = getattr(self, "server", None)

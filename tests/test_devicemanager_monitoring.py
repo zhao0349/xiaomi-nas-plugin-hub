@@ -1620,17 +1620,20 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
 
                 # POST Origin mismatch / malformed Origin / empty Host -> 403 CROSS_ORIGIN_DENIED
                 payload = json.dumps({"enabled": False}).encode("utf-8")
-                for bad_origin, hdr_host in (
-                    ("https://evil.example", f"127.0.0.1:{port}"),
-                    ("null", f"127.0.0.1:{port}"),
-                    ("http://[::1", f"127.0.0.1:{port}"),
-                    (f"http://127.0.0.1:{port}", ""),
+                for bad_origin, hdr_host, sec_site in (
+                    ("https://evil.example", f"127.0.0.1:{port}", ""),
+                    ("javascript:alert(1)", f"127.0.0.1:{port}", ""),
+                    (f"http://127.0.0.1:{port}", f"127.0.0.1:{port}", "cross-site"),
+                    ("http://[::1", f"127.0.0.1:{port}", ""),
+                    (f"http://127.0.0.1:{port}", "", ""),
                 ):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     try:
                         conn.putrequest("POST", "/plugin/10001/devicemanager/api/ups/policy", skip_host=True)
                         conn.putheader("Host", hdr_host)
                         conn.putheader("Origin", bad_origin)
+                        if sec_site:
+                            conn.putheader("Sec-Fetch-Site", sec_site)
                         conn.putheader("Content-Type", "application/json")
                         conn.putheader("Content-Length", str(len(payload)))
                         conn.putheader("X-DeviceManager-Session", sess_tok)
@@ -1643,9 +1646,107 @@ class DeviceManagerMonitoringTest(unittest.TestCase):
                         self.assertEqual(json.loads(r_orig.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
                     finally:
                         conn.close()
+
+                # app_proxy allows Electron file:// and null + Sec-Fetch-Site: cross-site when CSRF is valid,
+                # and still blocks invalid CSRF!
+                for app_origin in ("file://", "null"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/plugin/10001/devicemanager/api/ups/policy",
+                            body=payload,
+                            headers={
+                                **mtls_hdrs,
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": app_origin,
+                                "Sec-Fetch-Site": "cross-site",
+                                "Content-Type": "application/json",
+                                "X-DeviceManager-Session": sess_tok,
+                                "X-CSRF-Token": csrf_tok,
+                            },
+                        )
+                        r_ok = conn.getresponse()
+                        self.assertEqual(r_ok.status, 200)
+                        self.assertTrue(json.loads(r_ok.read().decode("utf-8"))["ok"])
+
+                        conn.request(
+                            "POST",
+                            "/plugin/10001/devicemanager/api/ups/policy",
+                            body=payload,
+                            headers={
+                                **mtls_hdrs,
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": app_origin,
+                                "Sec-Fetch-Site": "cross-site",
+                                "Content-Type": "application/json",
+                                "X-DeviceManager-Session": sess_tok,
+                                "X-CSRF-Token": "wrong-csrf",
+                            },
+                        )
+                        r_csrf = conn.getresponse()
+                        r_csrf.read()
+                        self.assertEqual(r_csrf.status, 403)
+                    finally:
+                        conn.close()
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+            # lan_panel channel MUST reject file://, null, and Sec-Fetch-Site: cross-site
+            lan_srv = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dm_backend,
+                ui_dir=ui_dir,
+                dev=False,
+                user_id="u10001",
+                trusted_proxy=True,
+                cgi_proxy_token="dm-lan-panel-proxy-secret-2026",
+            )
+            t_lan = threading.Thread(target=lan_srv.serve_forever, daemon=True)
+            t_lan.start()
+            try:
+                lport = lan_srv.server_address[1]
+                lan_hdrs = {
+                    "X-Xiaomi-Authenticated-User": "u10001",
+                    "X-Xiaomi-LAN-Proxy-Token": "dm-lan-panel-proxy-secret-2026",
+                }
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{lport}/plugin/10001/devicemanager/index.html",
+                        headers=lan_hdrs,
+                    ),
+                    timeout=5,
+                ) as r_lidx:
+                    lhtml = r_lidx.read().decode("utf-8")
+                l_csrf = lhtml.split('name="csrf-token" content="')[1].split('"')[0]
+                l_sess = lhtml.split('name="session-token" content="')[1].split('"')[0]
+                payload = json.dumps({"enabled": False}).encode("utf-8")
+                for lan_origin, lan_sec in (("file://", "cross-site"), ("null", ""), (f"http://127.0.0.1:{lport}", "cross-site")):
+                    conn_l = http.client.HTTPConnection("127.0.0.1", lport, timeout=5)
+                    try:
+                        conn_l.request(
+                            "POST",
+                            "/plugin/10001/devicemanager/api/ups/policy",
+                            body=payload,
+                            headers={
+                                **lan_hdrs,
+                                "Host": f"127.0.0.1:{lport}",
+                                "Origin": lan_origin,
+                                **({"Sec-Fetch-Site": lan_sec} if lan_sec else {}),
+                                "Content-Type": "application/json",
+                                "X-DeviceManager-Session": l_sess,
+                                "X-CSRF-Token": l_csrf,
+                            },
+                        )
+                        r_lbad = conn_l.getresponse()
+                        self.assertEqual(r_lbad.status, 403)
+                        self.assertEqual(json.loads(r_lbad.read().decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+                    finally:
+                        conn_l.close()
+            finally:
+                lan_srv.shutdown()
+                lan_srv.server_close()
 
     def test_round3_collect_docker_comma_separated_names_and_stats_lookup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

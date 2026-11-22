@@ -338,7 +338,12 @@ class NativeEntryTest(unittest.TestCase):
                 },
                 {
                     'HTTP_HOST': '192.168.31.10:8443',
-                    'HTTP_ORIGIN': 'null',
+                    'HTTP_ORIGIN': 'https://192.168.31.10:8443',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'javascript:alert(1)',
                 },
                 {
                     'HTTP_HOST': '192.168.31.10:8443\r\nX-Injected: pwned',
@@ -379,6 +384,123 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(forwarded_headers['Sec-Fetch-Site'], 'same-origin')
             self.assertEqual(forwarded_headers['X-Real-IP'], '192.168.31.55')
             self.assertEqual(forwarded_headers['User-Agent'], 'XiaomiNasApp/1.0.9')
+
+            # app_proxy gateway permits non-web app host origins (file://, null) with cross-site fetch metadata,
+            # while lan_direct gateway mode rejects them fail-closed with 403 CROSS_ORIGIN_DENIED.
+            for app_origin_env in (
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'file://',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'null',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+            ):
+                status_app, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/install',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': '2',
+                    **app_origin_env,
+                }, io.BytesIO(b'{}'), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+                self.assertEqual(status_app, 200)
+
+            dm_tok_file = Path(tmp) / 'data' / 'plugin' / 'xiaomi-device-manager' / 'gateway-proxy-token'
+            dm_tok_file.parent.mkdir(parents=True, exist_ok=True)
+            dm_tok_file.write_text('dm-plugin-proxy-token-secret-2026\n', encoding='utf-8')
+            (state_dir / 'devicemanager.json').write_text(
+                json.dumps({
+                    'managed': True,
+                    'userId': 'u10001',
+                    'manifest': {'id': 'devicemanager', 'firstPartySocketBridge': True},
+                }),
+                encoding='utf-8',
+            )
+            connection.reset_mock()
+            for lan_bad_env in (
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'file://',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'null',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+            ):
+                status_lan_bad, _, body_lan_bad = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/ups/policy',
+                        'REQUEST_METHOD': 'POST',
+                        'CONTENT_LENGTH': '2',
+                        **lan_bad_env,
+                    },
+                    io.BytesIO(b'{}'),
+                    {'user_id': 'u10001', 'allowed_users': ['u10001']},
+                    state_dir,
+                    nas_root=Path(tmp),
+                    lan_market_prefix='/plugin/10001/pluginhub',
+                    proxy_token='hub-proxy-token-different-from-plugin',
+                )
+                self.assertEqual(status_lan_bad, 403)
+                self.assertEqual(json.loads(body_lan_bad.decode('utf-8'))['errorCode'], 'CROSS_ORIGIN_DENIED')
+            connection.assert_not_called()
+
+    def test_cross_origin_denial_emits_redacted_zero_secret_stderr_log(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            err_buf = io.StringIO()
+            with patch('sys.stderr', err_buf):
+                status, _, body = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/api/install?v=1',
+                        'REQUEST_METHOD': 'POST',
+                        'CONTENT_LENGTH': '2',
+                        'REMOTE_ADDR': '192.168.31.77',
+                        'HTTP_HOST': '192.168.31.10:8443',
+                        'HTTP_ORIGIN': 'https://secret-evil.example:8443',
+                        'HTTP_SEC_FETCH_SITE': 'cross-site',
+                        'HTTP_COOKIE': 'xiaomi_plugin_hub_session=tok-secret-123',
+                        'HTTP_X_HUB_SESSION': 'tok-secret-123',
+                        'HTTP_X_CSRF_TOKEN': 'csrf-secret-456',
+                    },
+                    io.BytesIO(b'{}'),
+                    {'user_id': 'u10001', 'allowed_users': ['u10001']},
+                    state_dir,
+                )
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(body.decode('utf-8'))['errorCode'], 'CROSS_ORIGIN_DENIED')
+            connection.assert_not_called()
+            logged = err_buf.getvalue()
+            lines = [ln for ln in logged.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            line = lines[0]
+            self.assertIn('CROSS_ORIGIN_DENIED', line)
+            self.assertIn('channel=app_proxy', line)
+            self.assertIn('method=POST', line)
+            self.assertIn('origin_state=scheme=https', line)
+            self.assertIn('origin_host_match=false', line)
+            self.assertIn('has_host=true', line)
+            self.assertIn('sec_fetch_site=cross-site', line)
+            for forbidden_secret in (
+                'secret-evil.example',
+                '192.168.31.10',
+                '192.168.31.77',
+                'tok-secret-123',
+                'csrf-secret-456',
+                'u10001',
+                '/plugin/10001',
+            ):
+                self.assertNotIn(forbidden_secret, line)
 
     def test_build_catalog_rejects_non_boolean_first_party_socket_bridge_in_spec(self):
         from scripts.build_catalog import build_plugin_bundle

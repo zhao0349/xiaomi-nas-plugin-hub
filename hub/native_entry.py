@@ -18,7 +18,7 @@ from typing import BinaryIO, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .registry import atomic_write_json
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
@@ -158,7 +158,12 @@ def _clean_single_line(value: str | None, max_len: int = 256) -> str:
     return raw[:max_len]
 
 
-def _verify_gateway_origin_headers(env: Mapping[str, str], method: str) -> tuple[bool, dict[str, str]]:
+def _verify_gateway_origin_headers(
+    env: Mapping[str, str],
+    method: str,
+    *,
+    is_app_proxy: bool = False,
+) -> tuple[bool, dict[str, str]]:
     raw_host = env.get('HTTP_HOST', '')
     raw_origin = env.get('HTTP_ORIGIN', '')
     raw_sec_site = env.get('HTTP_SEC_FETCH_SITE', '')
@@ -179,19 +184,14 @@ def _verify_gateway_origin_headers(env: Mapping[str, str], method: str) -> tuple
     origin = _clean_single_line(raw_origin, 512)
     sec_site = _clean_single_line(raw_sec_site, 64)
     if method == 'POST':
-        if sec_site and sec_site.lower() not in ('same-origin', 'none'):
+        origin_ok = check_mutation_origin_headers(
+            [origin] if origin else [],
+            [effective_host] if effective_host else [],
+            sec_site,
+            allow_app_host_origin=is_app_proxy,
+        )
+        if not origin_ok:
             return False, {}
-        if origin:
-            if origin.lower() == 'null':
-                return False, {}
-            try:
-                parsed_origin = urlsplit(origin)
-            except ValueError:
-                return False, {}
-            if parsed_origin.scheme not in ('http', 'https') or not parsed_origin.netloc:
-                return False, {}
-            if not effective_host or parsed_origin.netloc.lower() != effective_host.lower():
-                return False, {}
 
     verified_headers: dict[str, str] = {}
     if effective_host:
@@ -207,6 +207,76 @@ def _verify_gateway_origin_headers(env: Mapping[str, str], method: str) -> tuple
     if user_agent:
         verified_headers['User-Agent'] = user_agent
     return True, verified_headers
+
+
+def _log_redacted_origin_denial(
+    env: Mapping[str, str],
+    method: str,
+    *,
+    is_app_proxy: bool,
+) -> None:
+    """Emit a single-line, zero-secret stderr diagnostic when gateway rejects a mutating origin."""
+    channel = 'app_proxy' if is_app_proxy else 'lan_direct'
+    raw_host = env.get('HTTP_HOST', '')
+    raw_origin = env.get('HTTP_ORIGIN', '')
+    raw_sec = env.get('HTTP_SEC_FETCH_SITE', '')
+
+    if _has_control_chars(raw_host):
+        effective_host = ''
+        has_host = 'control_chars'
+    else:
+        effective_host = _clean_single_line(raw_host, 255)
+        if not effective_host:
+            srv_name = _clean_single_line(env.get('SERVER_NAME'), 255)
+            srv_port = _clean_single_line(env.get('SERVER_PORT'), 16)
+            if srv_name:
+                effective_host = (
+                    f'{srv_name}:{srv_port}'
+                    if srv_port and srv_port not in ('80', '443')
+                    else srv_name
+                )
+        has_host = 'true' if effective_host else 'false'
+
+    origin_host_match = 'na'
+    if _has_control_chars(raw_origin):
+        origin_state = 'control_chars'
+    else:
+        stripped_origin = raw_origin.strip()
+        if not stripped_origin:
+            origin_state = 'absent'
+        elif stripped_origin.lower() == 'null':
+            origin_state = 'null'
+        else:
+            try:
+                parsed = urlsplit(stripped_origin)
+            except ValueError:
+                origin_state = 'malformed'
+            else:
+                scheme = re.sub(r'[^a-z0-9+.-]', '?', (parsed.scheme or '').lower())[:24]
+                if scheme:
+                    origin_state = f'scheme={scheme}'
+                    if scheme in ('http', 'https') and effective_host and parsed.netloc:
+                        origin_host_match = (
+                            'true' if parsed.netloc.lower() == effective_host.lower() else 'false'
+                        )
+                else:
+                    origin_state = 'no_scheme'
+
+    if _has_control_chars(raw_sec):
+        sec_state = 'control_chars'
+    else:
+        stripped_sec = raw_sec.strip().lower()
+        sec_state = re.sub(r'[^a-z0-9_-]', '?', stripped_sec)[:32] if stripped_sec else 'absent'
+
+    safe_method = re.sub(r'[^A-Z0-9_-]', '?', (method or '').upper())[:16] or 'UNKNOWN'
+    try:
+        sys.stderr.write(
+            f"[native_entry] CROSS_ORIGIN_DENIED channel={channel} method={safe_method} "
+            f"origin_state={origin_state} origin_host_match={origin_host_match} "
+            f"has_host={has_host} sec_fetch_site={sec_state}\n"
+        )
+    except OSError:
+        pass
 
 
 def entry_descriptor() -> dict:
@@ -490,8 +560,11 @@ def page_request(
         return 400, [], b'GET requests must not include a body'
     if length > max_body:
         return 413, [], b'Request too large'
-    origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(env, method)
+    origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(
+        env, method, is_app_proxy=(lan_market_prefix is None)
+    )
     if not origin_ok:
+        _log_redacted_origin_denial(env, method, is_app_proxy=(lan_market_prefix is None))
         return (
             403,
             [('Content-Type', 'application/json; charset=utf-8')],
