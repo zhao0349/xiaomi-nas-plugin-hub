@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-21。PR #31 已完成 M5c 彻底收束（7 款第一方后端随签名包启用 + 7 份独立 React HyperGlass 前端工作台 live 全链路联调与构建闭环）及 M5d 终态验收（四端实时 Chromium 走查 25 幅截图 `--strict` 全绿与五维硬件资源边界验证），待 PR 审阅合流及后续获授权真机实机验收。
+**更新日期**：2026-11-22。PR #31 已完成 M5c 彻底收束与 M5d 离线终态验收；基于 PR #31 叠加的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成首轮 RP05（固件 `1.0.9.464`）实机检查记录，并已推送步骤 1（`app_proxy` 应用宿主来源分流 + 403 脱敏日志）修复及面向后续分批实施的桌面端约束核查与按入口 `switch` 分流修复方案，待审阅方案后推进步骤 2–7 实现。
 
 ---
 
@@ -58,12 +58,12 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态验收已全部完成并同步远端；下一位智能体在审阅/合流或获得真机授权后推进以下工作：
+PR #32（`feat/rp05-hardware-acceptance`）当前已完成首轮 RP05 问题建档、步骤 1（`app_proxy` 来源 `switch` 放行与脱敏日志）及桌面端约束与分阶段修复方案文档；待审阅确认后按序推进：
 
-1. **PR #31 审阅合流与发布构建**：
-   - 在 GitHub Checks 确认 Linux CI（含 POSIX Unix Socket 双入口 E2E、`test_frontend_build_gate.py`、`test_m5c_packaged_backends.py` 与 25 幅截图 `m5d_visual_walkthrough.py --strict`）全部通过后按授权合流 PR #31。
-2. **获明确真机授权后的实机验收与外部联调**：
-   - 按 [部署与回退计划](DEPLOYMENT.md) 与 [验证清单](VALIDATION.md) 在目标小米 NAS（RP05 / 固件 `1.0.9.464`）实机复验 `devicemanager` 以外 7 款独立插件的安装/升级/回退、真实 `Docker`/`WebDAV`/`qBittorrent`/`Motrix` 守护进程交互以及 `115sync`/`aliyundrivesync` 真实开放平台扫码与长期刷新流程。
+1. **按方案推进 PR #32 步骤 2–7 实现**：
+   - 严格遵循 [RP05 M5 实机验收清单与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#四补充实证桌面限制核查与分阶段修复执行方案) 与 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md) 的按入口 `switch` 分流原则，依次交付：桌面端 M5c Shadow DOM 内联挂载（不降级 LAN 浏览器与手机端）、默认 HTTPS `:18443` LAN 入口、PC 备份 `<target>/.xiaomi-pcbackup-staging/` 消除 `EXDEV`、已确认 systemd 恢复 unit 缺口补齐，以及仓库零捆绑的 Compose / qBittorrent / Motrix 在线按需拉取部署与受管卸载。
+2. **PR #31 / PR #32 验证与获授权实机复验**：
+   - 完成全部代码修改与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 执行冷启动只读诊断采证、三端请求头核实及 `HW-01` ~ `HW-09` 全项复验。
 3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
@@ -71,9 +71,9 @@ PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态�
 | 类别 | 入口 | 说明 |
 | --- | --- | --- |
 | 架构与路线 | [架构与决策](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [上游记录](UPSTREAMS.md) | 目录结构、注册表锁、重启恢复与上游许可审计 |
-| 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略与 RP05 宿主机限制 |
+| 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略、RP05 宿主机限制与桌面端实证约束 |
 | 前端与设计 | [UI/UX 设计规范](UI_UX_DESIGN.md) · [前端技术栈约定](FRONTEND_STACK.md) · [`frontend/`](../frontend/) | HyperGlass 规范、React/Vite 工程与构建门禁 |
-| 验收与部署 | [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 发布校验、升级回退、监控采样、UPS 策略与 M5d 四端视觉/无障碍/资源审计 |
+| 验收与部署 | [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md) · [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 实机阻断定位、分阶段修复路线、冷启动采证、发布校验与 M5d 审计 |
 | 历史实机记录 | [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) · [单入口验收](NATIVE_ENTRY.md) · [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md) | RP05 实机联调与旧客户端兼容验收档案 |
 | 核心后端代码 | [`hub/`](../hub/) · [`hub/services/`](../hub/services/) · [`adapters/`](../adapters/) | 安装器、网关、安全原语、7 款业务服务与插件模板 |
 | 构建与测试 | [`scripts/build_catalog.py`](../scripts/build_catalog.py) · [`scripts/verify_release.py`](../scripts/verify_release.py) · [`tests/`](../tests/) | 离线目录构建、发布完整性校验与全量回归测试 |
@@ -81,6 +81,11 @@ PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态�
 ---
 
 ## 四、更新日志
+
+### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-22）
+
+- 2026-11-22 09:04:15 提交158915c ：修复 Windows 小米 App 经 `app_proxy` 发起写操作触发 `Cross-origin request denied` 的问题，改为按网关/服务验证通道 `switch` 放行应用宿主非网页来源（保持 `lan_direct`/`lan_panel` 严格同源及外部 `http(s)://` 拦截）并补充零敏感 403 脱敏日志
+- 2026-11-21 20:45:54 提交cef572e 24ba9ea ：新增 RP05 固件 `1.0.9.464` M5 首轮全量实机检查矩阵，记录 `HW-01`~`HW-09` 实测证据与开机恢复、桌面 App 空白、跨源拒绝、默认 LAN 入口、PC 备份 `EXDEV` 及外置引擎等阻断项
 
 ### M5c 彻底收束与 M5d 全端视觉/无障碍/资源加固（PR #31，2026-11-17 — 2026-11-21）
 
