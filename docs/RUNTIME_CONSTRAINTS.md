@@ -13,7 +13,7 @@
 - **本机与真机实测**：RP05 固件基线 `1.0.9.464`（含 2026-11-21 M5 首轮实机测试记录，见 [RP05 M5 全量实机验收](RP05_M5_HARDWARE_ACCEPTANCE.md)）；Windows 客户端实装包为 `1.0.9 / extVersion 503`；手机端小米 App WebView 已实测 7 款 M5c 工作台正常渲染且设备管家 UPS 策略可成功保存（与 PC 端报错形成对照组）。
 - **静态运行包核查**：对 Windows 客户端公共应用打包产物（Electron + Vue + `micro-app`）的只读结构分析，未接触任何账号凭据、私密数据或进行进程注入；所有实测限制见下文专属章节。
 - **上游交叉印证**：参考 `lvmaple/minas_plugin`、`nijez/xiaomi-nas-plugin-market` 与 `mizuka-wu/minas-appstore` 公开文档中关于 RP05 `dockerd` 出网规则与 `systemd` 单元行为的实踩经验（仅作技术机理对照，未复制或分发 `minas-appstore` 代码；真机行为仍以本项目 RP05 复验为准）。
-- **待验证**：`U1` 已证实 `/etc` overlay 晚于首次 unit 加载（`2.57 s` vs `6.87 s`）挂载，`6.87 s` 后持久化开机触发入口（`U1b`）、bridge 容器真实出网与 `ipt_MASQUERADE` 模块验证（`U4c`）、已启用 TOTP 账号（`aal2`）实测，以及未在实机完整复验的功能与端到端链路保持待验证，不标成“支持”或“不支持”。客户端、固件或入口协议改变后，重新检查实际受影响的项目。
+- **待验证**：`U1`、`U1b`、`U4c` 与已启用 TOTP 账号（`aal2`）已完成实机对照验证；当前剩余待验项为「步骤 5b 正式包整机重启恢复、Compose `v2.40.3` 与下载引擎实际拉取/下载、Windows 新版桌面内联路径（`b8b6f9a`）、P2P/蜂窝链路、SMB 点目录隐藏以及剪贴板/导出端到端行为」，未实测项继续按待验证处理。客户端、固件或入口协议改变后，重新检查实际受影响的项目。
 
 历史现场与故障链见 [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md)、[单入口验收](NATIVE_ENTRY.md) 和 [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md)。上游测试、普通 Chrome 测试和本项目实机验收分别记录。
 
@@ -27,7 +27,7 @@
 | 资源 | 内核可见内存约 `3.73 GiB`，当前无 swap | NAS 不承担前端构建工具链；后端采样、任务并发与缓存按实际工作量安排，不把用户数据盘容量当作系统内存或 `/data` 可用空间。 |
 | 文件系统 | `/` 是只读 EROFS；`/etc`、`/home` 是可写 overlay（上游记录 `/etc` overlay upper 位于 `/data/etc/upper`）；`/data` 为可写 ext4 | 可写 overlay 不等于任意系统改动能跨固件升级保留，且 `/etc` overlay 挂载与 systemd 初始扫描的先后关系直接影响开机恢复；程序、状态与恢复资源须持久化在项目自有 `/data/plugin/` 目录，并在冷启动只读核查 `/etc` overlay 挂载时序。 |
 | 存储配额与跨目录重命名 | 2026-11-21 RP05 实测：外挂池 `/nas/pool0/.xiaomi-plugin-hub-staging/` 与 `/nas/pool0/<owner>/data/` 虽具有相同 `st_dev`，`os.replace` 仍返回 `EXDEV` | Linux 下不同 ext4 Project Quota ID 或独立子卷/挂载点跨目录 `rename(2)` 会触发 `EXDEV`。需要 O(1) 原子晋升的业务暂存区（如 `pcbackup`）须放在目标目录内的隐藏点目录中（按需创建、用完清理且从目录列表过滤），同时保留流式原子复制兜底。 |
-| Docker | 客户端在 `/data/docker/docker`（默认 PATH 未配置 `docker`），**固件未内置 `docker compose` v2 插件**；实机配置确认固件 `dockerd` 以 `"iptables": false` 运行 | 通过项目可探测或在线按需拉取部署自管 `/data/plugin/dockerctl/bin/docker-compose`（不改动 `/data/docker`）；受管下载引擎坚持 `bridge` 隔离 + `127.0.0.1` 回环绑定 + `U4b` 已验安全限制，实机已开启 IPv4 转发但未见出站 NAT 规则，后端提供只读 NAT 预检及需机主界面显式二次确认（类 UAC）的可选 `docker0` `POSTROUTING MASQUERADE` 写入/撤销接口（默认不自动触发，待 `U4c` 核实 `FORWARD` 与 `ipt_MASQUERADE`）。 |
+| Docker | 客户端在 `/data/docker/docker`（默认 PATH 未配置 `docker`），**固件未内置 `docker compose` v2 插件**；实机配置确认固件 `dockerd` 以 `"iptables": false` 运行 | 通过项目可探测或在线按需拉取部署自管 `/data/plugin/dockerctl/bin/docker-compose`（面向 RP05 `Docker 20.10.17` 默认锁定官方 ARM64 `v2.40.3` + SHA-256，支持自定义 HTTPS 源，不改动 `/data/docker`）；受管下载引擎坚持 `bridge` 隔离 + `127.0.0.1` 回环绑定 + 按引擎最小权限配置（Motrix `--read-only --tmpfs --cap-drop ALL`，qBittorrent `s6` 最小 4 项 init 能力）+ `/data >= 768 MiB` 门槛；`U4c` 已实证 `FORWARD=ACCEPT` 下仅单条 `POSTROUTING MASQUERADE` 即可通网，后端提供只读预检与需机主界面显式二次确认（类 UAC）的可选 `docker0` MASQUERADE 写/删开关（**绝不修改 `FORWARD`**，开启后持久化供开机恢复幂等重放，撤销即停，默认关闭）。 |
 | Python | `3.12.4`；可找到 `ssl`、`sqlite3`、`venv`、`ensurepip` 模块 | 模块存在不代表安装依赖、TLS 访问或所有子功能已经验证；按实际使用验证，不假定开发机环境可直接复用。 |
 | 工具与安装 | 当前 PATH 有 `bash`、`sh`、`find`、`apt`、`apt-get`、OpenSSL、Nginx、systemd、smartctl；未找到 `pip/pip3`、Node/npm、gcc/make、dnf/opkg | 不能写成“系统没有任何包管理器”；同样不能仅凭 apt 存在就假定源、软件包与系统升级可用。依赖在构建环境准备，不把现场联网安装当作默认部署流程。 |
 | 命令差异 | 已记录 BusyBox `find` 不支持 `-delete`，本轮帮助输出也未列出该选项 | 脚本按设备实际命令选项编写；不要默认 GNU 全套工具、常见 shell 扩展或工具路径。 |
@@ -43,7 +43,7 @@
 | 外挂存储池目录结构 | 机主存储池根目录为 `/nas/pool0/<owner>`，常规用户文件与自建目录位于 `/nas/pool0/<owner>/data`（子文件夹由用户自由增删改名，不存在官方硬编码的 `MiShare` 系统目录，只读状态/列目录严禁自动创建预设目录）；开启动态备份后的双盘 RAID1 副本位于 `/nas/pool0/<owner>/bak`，由小米 NAS 固件自行维护，本项目插件不得枚举、写入或干预 `bak` 目录。 |
 | 固件生成的目录 | `/home/<user>/plugin/...`、原生列表和 UI 软链有固件生命周期，不能当作唯一持久来源。已有恢复代码不等于本项目已完成真实重启/OTA 验收；数据池挂载和网络就绪也需与启动流程协调。 |
 | 官方目录对账 | 实机官方刷新曾把额外原生条目判为下架并卸载。本项目现用认证读取扩展组合唯一 `pluginhub` 入口，子插件按项目托管状态管理。不能恢复为逐插件写入官方列表，也不修改共享 `server.list`、签名公钥或官方更新渠道来保活。 |
-| systemd 能力 | 本机首次 unit 加载完成于 2.57 s，固件预初始化随后挂载 `/etc` overlay，约 6.87 s 登记 active。`data.mount` 为动态挂载记录，无静态 unit 文件。默认 graphical.target 依赖 multi-user.target。 | 优先验证 overlay 就绪后的持久化触发入口，再使用挂载依赖排列启动顺序。观测与限制见 [U1](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表) 与后续 [U1b](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表)。 |
+| systemd 能力 | 本机首次 unit 加载完成于 2.57 s，固件预初始化随后挂载 `/etc` overlay，约 6.87 s 登记 active。`data.mount` 为动态挂载记录，无静态 unit 文件。默认 graphical.target 依赖 multi-user.target；`U1b` 两次重启对照已证实固件 `crond.service` 在 overlay 就绪后读取独立 `/etc/cron.d/` `@reboot` 条目并成功拉起恢复服务与市场。 | 采用独立 `/etc/cron.d/xiaomi-plugin-hub-restore`（`@reboot` + 有界等待、systemd 重载、拉起恢复与市场），详细因果链、权限与卸载边界见 [HW-09 启动故障的因果链与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#hw-09-启动故障的因果链与修复方案) 及 [步骤 5b 实施方案](RP05_M5_HARDWARE_ACCEPTANCE.md#4-步骤-5b-至-7-细化实施方案)。 |
 | 代理与 Unix socket | 市场和设备管家目前通过独立 Unix socket 接入现有 Nginx。root 服务、`www-data` 代理、父目录与 socket 权限要配套；服务 active、root 能访问 socket，均不能代替经真实代理访问成功。见 [服务模板](../adapters/hub-store/xiaomi-plugin-hub.service)。 |
 | 认证与写操作 | 固件先认证账号，项目桥接再查白名单；入口不可见不等于禁止访问。每个业务服务继续验证自己的会话与 CSRF，不能以 UI 隐藏、客户端账号头或跨插件共用令牌代替。见 [认证桥接](../hub/native_entry.py)。 |
 | 安装与扩展 | 社区目录和包继续验签；本项目签名不等于固件原生 MPK 信任。保留声明式安装与单一生命周期管理者，不为了适配任意插件开放任意安装 shell。 |

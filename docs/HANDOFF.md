@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-22。PR #31 已合流至 `main`（`113f37c`），基于 `main` 完成 rebase 的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已实现步骤 1–3（`app_proxy` 跨源分流、前端三端 `switch`、HTTPS `:18443` LAN 监听），并完成 `U1-U8` 六项只读采证与四项受控检测回填、步骤 3 UAC 口径校准、步骤 7 可选 NAT 定案及 `U1b`/`U4c` 补测清单落盘；步骤 4 与 5a 已提交，U1b 已通过两次重启对照，U4c 已完成规则添加前后及撤销对照。
+**更新日期**：2026-11-22。PR #31 已合流至 `main`（`113f37c`），基于 `main` 完成 rebase 的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已实现步骤 1–5a，`U1-U8`、`U1b`（两次重启对照）、`U4c`（bridge NAT 三阶段对照）及已启用 TOTP `aal2` 核查均已闭环；步骤 5b、6、7 细化实施方案已定案落盘（`cron.d` `@reboot` + 可选 NAT 重放、ARM64 Compose `v2.40.3`、受管下载引擎最小权限与 UAC 可选 `docker0` MASQUERADE），当前暂停于步骤 5b / 6 / 7 代码实施前。
 
 ---
 
@@ -58,13 +58,13 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，已提交步骤 4（`881ed40`）与步骤 5a（`752210c`）。
+PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，步骤 1–5a 已编码实现（含 `386f290`、`b8b6f9a`、`f3ed514`、`ef64407`、`881ed40`、`752210c`），且 `U1-U8`、`U1b`、`U4c` 与 `aal2` TOTP 核查均已闭环。当前暂停于步骤 5b / 6 / 7 编码前，待审阅或下发编码指令后按 [步骤 5b 至 7 细化实施方案](RP05_M5_HARDWARE_ACCEPTANCE.md#4-步骤-5b-至-7-细化实施方案) 依次交付：
 
-1. 按 [HW-09 启动故障的因果链与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#hw-09-启动故障的因果链与修复方案) 实施步骤 5b。固件 cron.d 的 @reboot 入口已实测，应将入口纳入项目安装、卸载生命周期，并用正式包复验。
-2. 步骤 6、7 按 [实机检测结果表](RP05_M5_HARDWARE_ACCEPTANCE.md#标准化脱敏回填结果表) 推进。默认 bridge 的实际 HTTP 出口已验证，当前固件无需修改 FORWARD。NAT 由用户显式启用。P2P、蜂窝、正式客户端点目录隐藏及剪贴板和导出的端到端行为仍待验证。
-3. **PR #32 离线全量门禁与获授权实机复验**：
-   - 完成步骤 4–7 开发与本地全量门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`）后，按明确授权在 RP05 复验桌面端 `b8b6f9a`、已启用 TOTP `aal2`、P2P/蜂窝、SMB 点目录隐藏及 `HW-01` ~ `HW-09` 全项验收并刷新记录。
-4. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
+1. **实施步骤 5b（`HW-09` 开机恢复闭环）**：在 [`hub/native_entry.py`](../hub/native_entry.py) `install()`/`withdraw()` 与 [`hub/installer.py`](../hub/installer.py) 中接入 `/etc/cron.d/xiaomi-plugin-hub-restore` + `/data/plugin/plugin-hub/boot-restore.sh`（持非阻塞锁、有界等待并重载拉起恢复服务，卸载仅清理自有文件），并在 `restore_managed()` 末尾按 `/data/plugin/xiaomi-docker-bridge-nat.json` 持久化开关幂等重放受权开启的 `docker0` MASQUERADE 规则。
+2. **实施步骤 6（`HW-03` Compose 在线管理）**：为 [`hub/services/dockerctl_service.py`](../hub/services/dockerctl_service.py) 与 [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx) 新增 Compose 引擎探测与官方 ARM64 `docker/compose v2.40.3`（兼容 `Docker 20.10.17`）+ SHA-256 校验在线异步拉取（支持自定义 HTTPS 源与受管卸载保留 YAML，不改 `/data/docker`），并重编 `adapters/dockerctl/ui/`。
+3. **实施步骤 7（`HW-06` 下载引擎与 UAC 可选 NAT）**：为 [`hub/services/download_service.py`](../hub/services/download_service.py) 与 [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增 `qbittorrent` / `motrix` 独立托管容器控制（校验 `/data >= 768 MiB` 余量、按引擎最小权限运行、仅挂载 `data` 与独立配置目录绝不碰 `bak/`、带所有权标签受管卸载保留数据），配合只读 NAT 预检与需机主界面显式二次确认（类 UAC）的可选 `docker0` MASQUERADE 写/删接口（不改 `FORWARD`，持久化供 5b 重放），并重编 `adapters/qbittorrent/ui/` 与 `adapters/motrix/ui/`。
+4. **PR #32 离线全量门禁与获授权正式包 RP05 复验**：完成步骤 5b–7 开发与本地全量门禁后，按明确授权在 RP05 用正式签名包复验整机开机恢复、`b8b6f9a` 桌面新路径、Compose `v2.40.3` 与下载引擎实测、P2P/蜂窝、SMB 点目录隐藏以及剪贴板/导出端到端交互。
+5. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
 
@@ -73,7 +73,7 @@ PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）
 | 架构与路线 | [架构与决策](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [上游记录](UPSTREAMS.md) | 目录结构、注册表锁、重启恢复与上游许可审计 |
 | 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略、RP05 宿主机限制与桌面端实证约束 |
 | 前端与设计 | [UI/UX 设计规范](UI_UX_DESIGN.md) · [前端技术栈约定](FRONTEND_STACK.md) · [`frontend/`](../frontend/) | HyperGlass 规范、React/Vite 工程与构建门禁 |
-| 验收与部署 | [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md) · [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 实机阻断定位、分阶段修复路线、U1-U8 实机能力边界查证手册、发布校验与 M5d 审计 |
+| 验收与部署 | [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md) · [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 实机阻断定位、U1-U8/U1b/U4c 实机结果表、步骤 5b–7 细化方案、发布校验与 M5d 审计 |
 | 历史实机记录 | [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) · [单入口验收](NATIVE_ENTRY.md) · [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md) | RP05 实机联调与旧客户端兼容验收档案 |
 | 核心后端代码 | [`hub/`](../hub/) · [`hub/services/`](../hub/services/) · [`adapters/`](../adapters/) | 安装器、网关、安全原语、7 款业务服务与插件模板 |
 | 构建与测试 | [`scripts/build_catalog.py`](../scripts/build_catalog.py) · [`scripts/verify_release.py`](../scripts/verify_release.py) · [`tests/`](../tests/) | 离线目录构建、发布完整性校验与全量回归测试 |
@@ -84,6 +84,10 @@ PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）
 
 ### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-22）
 
+- 2026-11-22 20:56:01 提交fabd6cb ：新增 RP05 两次重启对照（`U1b` `crond` `@reboot` 恢复全链路）、三阶段 bridge NAT 对照（`U4c`）、真实浏览器 TOTP `aal2` 与安卓 `391px` 溢出复验回填
+- 2026-11-22 20:22:38 提交752210c ：修复 市场与恢复 systemd 单元缺少 `RequiresMountsFor=/data`、默认 `PATH` 与恢复后拉起市场服务的问题（步骤 5a）
+- 2026-11-22 19:05:37 提交881ed40 ：修复 PC 备份跨目录暂存触发 `EXDEV` 退化复制的问题，改为备份目标目录内按需点目录暂存以恢复 O(1) `os.replace`（步骤 4）
+- 2026-11-22 15:21:12 提交a9910eb ：优化 PR #32 规划口径，校准步骤 3 类 UAC 可选 TOTP 原则、明确步骤 7 可选 NAT 策略并补充 `U1b`/`U4c` 实机探测清单
 - 2026-11-22 14:16:44 提交86fbb3e ：新增 RP05 实机 `U1-U8` 六项只读采证、四项受控检测及三端写操作请求核实结果脱敏回填
 - 2026-11-22 14:00:27 提交b8b6f9a ef64407 ：新增 前端三端宿主 `switch` 分流（`desktop_micro_app` Shadow DOM 内联挂载、`lan_browser` 直开、`mobile_app_webview` 保持同源 `iframe`）并补全 `dockerctl` 桌面内联走查门禁
 - 2026-11-22 13:55:01 提交f3ed514 ：新增 插件中心默认独立 HTTPS LAN 监听（`0.0.0.0:18443`）与持久化自签 ECDSA P-256 证书接入
