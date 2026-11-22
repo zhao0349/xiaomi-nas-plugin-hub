@@ -5170,25 +5170,35 @@ services:
 
             ui_dir = root / "dk-ui"
             ui_dir.mkdir(parents=True)
-            (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
             srv = DockerCtlHTTPServer(
                 ("127.0.0.1", 0),
                 backend=dk,
                 ui_dir=ui_dir,
                 user_id="u10001",
-                dev=True,
+                trusted_proxy=True,
             )
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                base = f"http://127.0.0.1:{srv.server_port}"
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/dockerctl"
+                idx_req = urllib.request.Request(
+                    f"{base}/index.html",
+                    headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc"},
+                )
+                with urllib.request.urlopen(idx_req, timeout=5) as r_idx:
+                    html = r_idx.read().decode("utf-8")
+                csrf = html.split('name="csrf" content="')[1].split('"')[0]
+                sess_tok = html.split('name="sess" content="')[1].split('"')[0]
                 hdrs = {
-                    "X-CSRF-Token": srv.csrf_token,
-                    "X-Dockerctl-Session": srv.session_token,
-                    "Origin": base,
+                    "X-CSRF-Token": csrf,
+                    "X-Dockerctl-Session": sess_tok,
                     "Content-Type": "application/json",
                 }
-                req = urllib.request.Request(f"{base}/api/compose/engine", headers={"X-Dockerctl-Session": srv.session_token})
+                req = urllib.request.Request(f"{base}/api/compose/engine", headers={"X-Dockerctl-Session": sess_tok})
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     eng_body = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(eng_body["ok"])
