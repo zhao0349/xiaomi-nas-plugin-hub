@@ -771,8 +771,12 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     service = (SOURCE / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
     service = service.replace('__NAS_USER_ID__', user_id).replace(
         '--socket-group www-data', '--socket-group www-data --native-access-file /data/plugin/plugin-hub/native-access.json')
+    restore_service = (SOURCE / 'adapters/hub-restore/xiaomi-plugin-hub-restore.service').read_text(
+        encoding='utf-8'
+    ).replace('__NAS_USER_ID__', user_id)
     for path, text in (
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service),
+        ('/etc/systemd/system/xiaomi-plugin-hub-restore.service', restore_service),
         ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx),
     ):
         p = target(path)
@@ -826,6 +830,9 @@ def withdraw(root: Path) -> None:
         str(BASE / 'native-access.json'), str(BASE / 'native-entry.json'),
     ):
         (root / name.lstrip('/')).unlink(missing_ok=True)
+    state_dir = root / str(BASE / 'state').lstrip('/')
+    if not state_dir.is_dir() or not any(state_dir.glob('*.json')):
+        (root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service').unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

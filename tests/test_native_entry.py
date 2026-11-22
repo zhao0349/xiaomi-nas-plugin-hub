@@ -2109,5 +2109,54 @@ class NativeEntryTest(unittest.TestCase):
             self.assertNotEqual(observed_flags[0] & fake_binary_bit, 0)
             self.assertEqual(target.read_bytes(), payload)
 
+    def test_step5a_reboot_units_hardening_native_restore_sync_and_market_start(self) -> None:
+        from hub.installer import HubInstaller
+
+        repo_root = Path(__file__).resolve().parent.parent
+        hub_unit_tpl = (repo_root / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
+        restore_unit_tpl = (repo_root / 'adapters/hub-restore/xiaomi-plugin-hub-restore.service').read_text(
+            encoding='utf-8'
+        )
+        for text in (hub_unit_tpl, restore_unit_tpl):
+            self.assertIn('RequiresMountsFor=/data', text)
+            self.assertIn('After=local-fs.target network-online.target', text)
+            self.assertIn('Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', text)
+            self.assertNotIn('data.mount', text)
+            self.assertNotIn('Group=www-data', text)
+        self.assertIn('Restart=always', hub_unit_tpl)
+        self.assertIn('ConditionPathExists=/data/plugin/plugin-hub/current', restore_unit_tpl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / 'catalog'
+            catalog.mkdir()
+            (catalog / 'catalog.json').write_text('{}', encoding='utf-8')
+            install('u10001', root, catalog)
+            installed_restore = root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service'
+            self.assertTrue(installed_restore.is_file())
+            restore_bytes = installed_restore.read_bytes()
+            self.assertNotIn(b'\r\n', restore_bytes)
+            self.assertIn('--user-id u10001 restore', restore_bytes.decode('utf-8'))
+
+            inst = HubInstaller(
+                catalog_dir=catalog,
+                public_key=catalog / 'repository-public.pem',
+                user_id='u10001',
+                root=root,
+                execute_system=True,
+            )
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertEqual(res, {'ok': True, 'restored': []})
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertIn(['systemctl', '--no-block', 'start', 'xiaomi-plugin-hub.service'], cmds)
+
+            with patch('hub.installer.subprocess.run') as mock_run_fail:
+                mock_run_fail.return_value = SimpleNamespace(returncode=1, stdout='', stderr='unit failed')
+                res_fail = inst.restore_managed()
+            self.assertFalse(res_fail['ok'])
+            self.assertEqual(res_fail['failed'][0]['stateFile'], 'xiaomi-plugin-hub.service')
+
 if __name__ == '__main__':
     unittest.main()

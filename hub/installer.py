@@ -44,6 +44,7 @@ MOTRIX_TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
 MOTRIX_DOCKER_BIN = "/data/docker/docker"
 MOTRIX_CONTAINER_NAME = "motrix-server"
 MOTRIX_PROXY_SOCK_PATH = "/run/motrix-web-proxy/proxy.sock"
+HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
 HUB_PACKAGE_DIR = Path(__file__).resolve().parent
 HUB_RESTORE_TEMPLATE_PATH = (
@@ -51,14 +52,16 @@ HUB_RESTORE_TEMPLATE_PATH = (
 )
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
-After=network.target
+RequiresMountsFor=/data
+After=local-fs.target network-online.target
 Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
-ConditionPathExists=/data/plugin/plugin-hub/state
+ConditionPathExists=/data/plugin/plugin-hub/current
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/data/plugin/plugin-hub/current
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
 
 [Install]
@@ -1995,7 +1998,8 @@ class HubInstaller:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
         restored: list[str] = []
         failed: list[dict[str, str]] = []
-        for state_file in sorted(self.state_dir.glob("*.json")):
+        state_files = sorted(self.state_dir.glob("*.json")) if self.state_dir.is_dir() else []
+        for state_file in state_files:
             try:
                 state = self._read_state_file(state_file)
                 if state.get("managed") is not True:
@@ -2129,6 +2133,23 @@ class HubInstaller:
                 restored.append(plugin_id)
             except Exception as exc:
                 failed.append({"stateFile": state_file.name, "error": str(exc)})
+        hub_unit = self._host(f"/etc/systemd/system/{HUB_STORE_UNIT_NAME}")
+        if self.execute_system and hub_unit.is_file():
+            hub_start_proc = subprocess.run(
+                ["systemctl", "--no-block", "start", HUB_STORE_UNIT_NAME],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if hub_start_proc.returncode != 0:
+                err_detail = (hub_start_proc.stderr or hub_start_proc.stdout or "").strip()
+                failed.append(
+                    {
+                        "stateFile": HUB_STORE_UNIT_NAME,
+                        "error": f"systemctl start {HUB_STORE_UNIT_NAME} failed ({hub_start_proc.returncode})"
+                        + (f": {err_detail}" if err_detail else ""),
+                    }
+                )
         res: dict[str, Any] = {"ok": not failed, "restored": restored}
         if failed:
             res["failed"] = failed
