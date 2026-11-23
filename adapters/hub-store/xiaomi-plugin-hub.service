@@ -1,6 +1,7 @@
 [Unit]
 Description=Xiaomi NAS Plugin Hub Web Service
-After=network.target nginx.service xiaomi-plugin-hub-restore.service
+RequiresMountsFor=/data
+After=local-fs.target network-online.target nginx.service xiaomi-plugin-hub-restore.service
 
 [Service]
 Type=simple
@@ -9,8 +10,13 @@ WorkingDirectory=/data/plugin/plugin-hub/current
 RuntimeDirectory=xiaomi-plugin-hub
 RuntimeDirectoryMode=0750
 UMask=0077
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=HOST=127.0.0.1
 Environment=PORT=18119
+Environment=LAN_TLS_HOST=0.0.0.0
+Environment=LAN_TLS_PORT=18443
+Environment=LAN_TLS_CERT=/data/plugin/plugin-hub/tls/lan-cert.pem
+Environment=LAN_TLS_KEY=/data/plugin/plugin-hub/tls/lan-key.pem
 Environment=UNIX_SOCKET=/run/xiaomi-plugin-hub/http.sock
 Environment=SOCKET_GROUP=www-data
 Environment=NAS_USER_ID=__NAS_USER_ID__
@@ -19,7 +25,7 @@ Environment=PUBLIC_KEY=/data/plugin/plugin-hub/catalog/repository-public.pem
 Environment=ADMIN_TOKEN_FILE=/data/plugin/plugin-hub/admin-token
 Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json
 ExecStart=/usr/bin/python3 -m hub.server --unix-socket /run/xiaomi-plugin-hub/http.sock --socket-group www-data
-Restart=on-failure
+Restart=always
 RestartSec=3
 
 [Install]

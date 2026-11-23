@@ -705,7 +705,7 @@ async function verifyContainedOpening() {
   const frameEl = hostWrapper.children[1];
   assert.equal(frameEl.tagName, 'IFRAME');
   assert.equal(frameEl.attributes.sandbox, 'allow-scripts allow-same-origin allow-forms allow-downloads');
-  assert.equal(frameEl.src, '/plugin/10001/pcbackup/index.html#/');
+  assert.equal(frameEl.src, 'https://127.0.0.1:12345/plugin/10001/pcbackup/index.html#/');
   const standaloneReturnBtn = headerBar.children[0];
   assert.equal(standaloneReturnBtn.id, 'returnToMarket');
   assert.equal(standaloneReturnBtn.textContent, '返回插件市场');
@@ -1073,6 +1073,218 @@ async function verifyContainedOpening() {
   assert.equal(market.hidden, false);
   assert.equal(inlineThemeContainer.hidden, true);
   assert.equal(inlineThemeContainer.attrs['data-theme'], undefined);
+
+  // Verify 3-way hostChannel switch: desktop_micro_app (inline Shadow DOM + cross-realm rawWindow + assetBase),
+  // mobile_app_webview (iframe with resolved frame.src), and lan_browser (direct top-level navigation)
+  assert.equal(
+    nav.hostChannel({ location: { pathname: '/plugin/10001/pluginhub/' }, __MICRO_APP_ENVIRONMENT__: true }),
+    'desktop_micro_app',
+  );
+  assert.equal(
+    nav.hostChannel({ location: { pathname: '/plugin/10001/pluginhub/' } }),
+    'mobile_app_webview',
+  );
+  assert.equal(
+    nav.hostChannel({ location: { pathname: '/' } }),
+    'lan_browser',
+  );
+
+  // 1) desktop_micro_app mounts M5c plugin-inline-selector inline in Shadow DOM and resolves adapter from rawWindow
+  const desktopMountCalls = [];
+  let desktopUnmounted = false;
+  const desktopShadow = {
+    children: [],
+    appendChild(node) { this.children.push(node); return node; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector() { return null; },
+  };
+  const desktopContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    attachShadow() { this.shadowRoot = desktopShadow; return desktopShadow; },
+  };
+  const desktopMarket = { hidden: false };
+  const rawWinRealm = {
+    XiaomiNasPluginUI: {
+      dockerctl: {
+        mount(_root, ctx) {
+          desktopMountCalls.push(ctx);
+          return () => { desktopUnmounted = true; };
+        },
+      },
+    },
+  };
+  const desktopHubCtx = vm.createContext({
+    URL,
+    HubNavigation: nav,
+    __MICRO_APP_ENVIRONMENT__: true,
+    __MICRO_APP_PUBLIC_PATH__: 'https://127.0.0.1:24443/plugin/10001/pluginhub/',
+    document: {
+      documentElement: { getAttribute() { return 'light'; } },
+      body: {
+        appendChild(el) { if (el.onload) el.onload(); return el; },
+        append(el) { if (el.onload) el.onload(); },
+      },
+      createElement: element,
+      importNode: node => node,
+      querySelector(sel) {
+        if (String(sel).includes('plugin-base-path')) return { content: '/plugin/10001/pluginhub' };
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return null;
+      },
+      getElementById(id) {
+        if (id === 'marketView') return desktopMarket;
+        if (id === 'managedPluginView') return desktopContainer;
+        return element('div');
+      },
+    },
+    window: {
+      location: Object.freeze({ pathname: '/C:/plugin/10001/pluginhub/index.html', protocol: 'file:', href: 'file:///C:/index.html' }),
+      rawWindow: rawWinRealm,
+      addEventListener() {},
+    },
+    DOMParser: class {
+      parseFromString() {
+        return {
+          querySelector(sel) {
+            if (sel === 'meta[name="plugin-base-path"]') return { content: '/plugin/10001/pluginhub/apps/dockerctl' };
+            if (sel === 'meta[name="plugin-market-path"]') return { content: '/plugin/10001/pluginhub/' };
+            if (sel === 'meta[name="plugin-inline-selector"]') return { content: '[data-m5c-workbench-root]' };
+            if (sel === 'meta[name="session-token"]') return { content: 'docker-sess' };
+            if (sel === 'meta[name="csrf-token"]') return { content: 'docker-csrf' };
+            if (sel === '[data-m5c-workbench-root]') return element('div');
+            return null;
+          },
+          querySelectorAll() {
+            return [{ getAttribute: () => './assets/dockerctl.js' }];
+          },
+        };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  });
+  vm.runInContext(hubAppSource, desktopHubCtx);
+  await desktopHubCtx.openManagedPlugin({
+    id: 'dockerctl',
+    name: 'Docker',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/dockerctl/index.html#/',
+  });
+  assert.equal(desktopMountCalls.length, 1, 'desktop_micro_app must mount M5c plugin inline via Shadow DOM adapter');
+  assert.equal(desktopMountCalls[0].assetBase, 'https://127.0.0.1:24443/plugin/10001/pluginhub/');
+  assert.equal(desktopMountCalls[0].basePath, '/plugin/10001/pluginhub/apps/dockerctl');
+  assert.equal(desktopMountCalls[0].session, 'docker-sess');
+  assert.equal(desktopMountCalls[0].csrf, 'docker-csrf');
+  assert.equal(desktopShadow.children[0].attributes.ignore, 'true');
+  assert.equal(desktopMarket.hidden, true);
+  assert.equal(desktopContainer.hidden, false);
+  desktopMountCalls[0].onReturn();
+  assert.equal(desktopUnmounted, true);
+  assert.equal(desktopMarket.hidden, false);
+  assert.equal(desktopContainer.hidden, true);
+
+  // 2) mobile_app_webview keeps same-origin iframe for plugin-inline-selector with base-resolved frame.src
+  const mobileShadow = {
+    children: [],
+    appendChild(node) { this.children.push(node); return node; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector() { return null; },
+  };
+  const mobileContainer = {
+    hidden: true,
+    shadowRoot: null,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    attachShadow() { this.shadowRoot = mobileShadow; return mobileShadow; },
+  };
+  const mobileMarket = { hidden: false };
+  const mobileHubCtx = vm.createContext({
+    URL,
+    HubNavigation: nav,
+    document: {
+      documentElement: { getAttribute() { return 'light'; } },
+      createElement: element,
+      querySelector(sel) {
+        if (String(sel).includes('plugin-base-path')) return { content: '/plugin/10001/pluginhub' };
+        if (String(sel).includes('hub-ui-engine')) return { content: 'react-hyperglass' };
+        return null;
+      },
+      getElementById(id) {
+        if (id === 'marketView') return mobileMarket;
+        if (id === 'managedPluginView') return mobileContainer;
+        return element('div');
+      },
+    },
+    window: {
+      location: Object.freeze({
+        pathname: '/plugin/10001/pluginhub/index.html',
+        protocol: 'https:',
+        origin: 'https://nas.local',
+        href: 'https://nas.local/plugin/10001/pluginhub/index.html',
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    DOMParser: class {
+      parseFromString() {
+        return {
+          querySelector(sel) {
+            if (sel === 'meta[name="plugin-base-path"]') return { content: '/plugin/10001/pluginhub/apps/dockerctl' };
+            if (sel === 'meta[name="plugin-inline-selector"]') return { content: '[data-m5c-workbench-root]' };
+            if (sel === '[data-m5c-workbench-root]') return element('div');
+            return null;
+          },
+          querySelectorAll() { return []; },
+        };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  });
+  vm.runInContext(hubAppSource, mobileHubCtx);
+  await mobileHubCtx.openManagedPlugin({
+    id: 'dockerctl',
+    name: 'Docker',
+    installedVersion: '1.0.0',
+    entryUrl: '/plugin/10001/pluginhub/apps/dockerctl/index.html#/',
+  });
+  assert.equal(mobileShadow.children.length, 2);
+  assert.equal(mobileShadow.children[1].children[1].tagName, 'IFRAME');
+  assert.equal(
+    mobileShadow.children[1].children[1].src,
+    'https://nas.local/plugin/10001/pluginhub/apps/dockerctl/index.html#/',
+  );
+
+  // 3) lan_browser opens plugin via direct top-level window.location.assign without Shadow DOM
+  const lanAssigned = [];
+  const lanHubCtx = vm.createContext({
+    URL,
+    HubNavigation: nav,
+    document: {
+      querySelector() { return null; },
+      getElementById() { return null; },
+    },
+    window: {
+      location: Object.freeze({
+        pathname: '/',
+        protocol: 'https:',
+        href: 'https://nas.local:18443/',
+        assign(u) { lanAssigned.push(u); },
+      }),
+      addEventListener() {},
+    },
+  });
+  vm.runInContext(hubAppSource, lanHubCtx);
+  await lanHubCtx.openManagedPlugin({
+    id: 'dockerctl',
+    name: 'Docker',
+    installedVersion: '1.0.0',
+    entryUrl: '/apps/dockerctl/index.html#/',
+  });
+  assert.deepEqual(lanAssigned, ['https://nas.local:18443/apps/dockerctl/index.html#/']);
 
   console.log('Slow-poll backpressure, timeout auto-recovery, GET<->POST UPS interleaving, policy timeout reconciliation lock, same-session remount clientId isolation, standalone plugin opening, timer.active=false, partial UCI, and segmented chart checks passed');
 }

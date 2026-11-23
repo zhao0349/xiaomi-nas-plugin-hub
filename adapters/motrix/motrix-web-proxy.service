@@ -11,6 +11,7 @@ RuntimeDirectoryMode=0750
 UMask=0077
 Environment=NAS_USER_ID=__NAS_USER_ID__
 Environment=STATIC_DIR=/data/plugin/motrix/current/ui
+Environment=MOTRIX_OPERATOR_TOKEN_FILE=/data/plugin/motrix/engine-config/operator-token
 ExecStart=/usr/bin/python3 /data/plugin/motrix/current/server.py --host 127.0.0.1 --port 18123 --unix-socket /run/xiaomi-motrix/http.sock --socket-group www-data --native-access-file /data/plugin/motrix/native-access.json --proxy-token-file /data/plugin/motrix/gateway-proxy-token
 Restart=on-failure
 RestartSec=3

@@ -17,6 +17,61 @@ export interface WorkbenchRuntimeContext {
   sessionToken: string;
   csrfToken: string;
   sessionHeaderName: string;
+  assetBase?: string;
+}
+
+const inlineRuntimeContextMap = new Map<ManagedM5cPluginId, WorkbenchRuntimeContext>();
+
+export function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
+  const trimmed = (rawAssetBase ?? '').trim();
+  if (!trimmed || /^__[A-Z0-9_]+__$/.test(trimmed)) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+export function setInlineWorkbenchRuntimeContext(
+  pluginId: ManagedM5cPluginId,
+  ctx: WorkbenchRuntimeContext | null,
+): void {
+  if (!ctx) {
+    inlineRuntimeContextMap.delete(pluginId);
+    return;
+  }
+  const cleanBase = cleanSafeSameOriginPath(ctx.basePath).replace(/\/+$/, '');
+  if (!cleanBase) {
+    inlineRuntimeContextMap.delete(pluginId);
+    return;
+  }
+  const cleanMarket = cleanSafeSameOriginPath(ctx.marketPath);
+  const marketPath = cleanMarket
+    ? cleanMarket.endsWith('/')
+      ? cleanMarket
+      : `${cleanMarket}/`
+    : '/';
+  inlineRuntimeContextMap.set(pluginId, {
+    pluginId,
+    basePath: cleanBase,
+    marketPath,
+    sessionToken: String(ctx.sessionToken ?? '').trim(),
+    csrfToken: String(ctx.csrfToken ?? '').trim(),
+    sessionHeaderName: PLUGIN_SESSION_HEADER_MAP[pluginId],
+    assetBase: normalizeSafeAssetBase(ctx.assetBase),
+  });
+}
+
+export function getInlineWorkbenchRuntimeContext(
+  pluginId: ManagedM5cPluginId,
+): WorkbenchRuntimeContext | null {
+  return inlineRuntimeContextMap.get(pluginId) ?? null;
 }
 
 export interface WorkbenchApiResult<T> {
@@ -79,6 +134,12 @@ export function resolveWorkbenchRuntimeContext(
   doc?: Document | null,
   loc?: { pathname?: string } | null,
 ): WorkbenchRuntimeContext | null {
+  if (doc === undefined && loc === undefined) {
+    const inlineCtx = inlineRuntimeContextMap.get(pluginId);
+    if (inlineCtx) {
+      return inlineCtx;
+    }
+  }
   const targetDoc =
     doc === undefined ? (typeof document !== 'undefined' ? document : undefined) : (doc ?? undefined);
   const targetLoc =
@@ -135,9 +196,22 @@ export function resolveWorkbenchRuntimeContext(
   };
 }
 
-function buildEndpointUrl(basePath: string, apiPath: string): string {
+export function buildEndpointUrl(
+  basePath: string,
+  apiPath: string,
+  assetBase?: string,
+): string {
   const cleanApi = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
-  return `${basePath.replace(/\/+$/, '')}${cleanApi}`;
+  const relPath = `${basePath.replace(/\/+$/, '')}${cleanApi}`;
+  const safeBase = normalizeSafeAssetBase(assetBase);
+  if (safeBase && typeof URL === 'function') {
+    try {
+      return new URL(relPath, safeBase).href;
+    } catch {
+      return relPath;
+    }
+  }
+  return relPath;
 }
 
 async function requestWorkbenchApi<T>(
@@ -203,7 +277,7 @@ async function requestWorkbenchApi<T>(
       : null;
 
   try {
-    const resp = await fetchFn(buildEndpointUrl(ctx.basePath, apiPath), {
+    const resp = await fetchFn(buildEndpointUrl(ctx.basePath, apiPath, ctx.assetBase), {
       method,
       credentials: 'same-origin',
       cache: 'no-store',

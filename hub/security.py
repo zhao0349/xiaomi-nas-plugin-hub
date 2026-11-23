@@ -48,6 +48,8 @@ DEFAULT_CSP = (
     "script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'"
 )
 NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
+RESERVED_INTERNAL_DIR_NAMES = frozenset({".xiaomi-pcbackup-staging", ".xiaomi-plugin-hub-staging"})
+
 FORBIDDEN_SYSTEM_PREFIXES = (
     "/etc",
     "/usr",
@@ -595,8 +597,28 @@ class DataPoolSandbox:
                         "数据池子目录包含符号链接或非常规目录节点",
                     )
                 if created_here:
+                    target_mode = 0o755
+                    if (
+                        curr not in (self.pool_mount, self.owner_root, self.data_root)
+                        and os.name != "nt"
+                        and hasattr(os, "geteuid")
+                        and hasattr(os, "chown")
+                        and os.geteuid() == 0
+                    ):
+                        try:
+                            dr_lst = os.lstat(self.data_root)
+                            if (
+                                not stat.S_ISLNK(dr_lst.st_mode)
+                                and stat.S_ISDIR(dr_lst.st_mode)
+                                and (dr_lst.st_uid > 0 or dr_lst.st_gid > 0)
+                            ):
+                                os.chown(curr, dr_lst.st_uid, dr_lst.st_gid)
+                                if dr_lst.st_mode & 0o020:
+                                    target_mode = 0o770 if (dr_lst.st_mode & 0o007) == 0 else 0o775
+                        except OSError:
+                            pass
                     try:
-                        os.chmod(curr, 0o755)
+                        os.chmod(curr, target_mode)
                     except OSError:
                         pass
             except OSError as exc:
@@ -776,6 +798,12 @@ class DataPoolSandbox:
             raise SecurityBoundaryError("PATH_TRAVERSAL_DENIED", "禁止包含路径穿越段 (..)")
         if any(not seg.strip() for seg in raw_parts):
             raise SecurityBoundaryError("INVALID_PATH", "目录路径禁止包含纯空白目录段", int(HTTPStatus.BAD_REQUEST))
+        if any(seg in RESERVED_INTERNAL_DIR_NAMES for seg in raw_parts):
+            raise SecurityBoundaryError(
+                "RESERVED_INTERNAL_DIR_DENIED",
+                "禁止访问受保护的插件内部暂存目录",
+                int(HTTPStatus.FORBIDDEN),
+            )
 
         canonical_input = "/" + "/".join(raw_parts)
         lowered = canonical_input.lower()
@@ -944,6 +972,12 @@ class DataPoolSandbox:
             raise SecurityBoundaryError(
                 "INVALID_SUBFOLDER_NAME",
                 "新建子目录名称必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if name in RESERVED_INTERNAL_DIR_NAMES:
+            raise SecurityBoundaryError(
+                "RESERVED_INTERNAL_DIR_DENIED",
+                "禁止创建受保护的插件内部暂存目录",
                 int(HTTPStatus.BAD_REQUEST),
             )
         if (
@@ -2583,6 +2617,73 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
                 pass
 
 
+ORIGIN_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+
+
+def check_mutation_origin_headers(
+    origin_vals: list[str],
+    host_vals: list[str],
+    sec_site: str,
+    *,
+    allow_app_host_origin: bool = False,
+) -> bool:
+    """Validate Origin/Host/Sec-Fetch-Site headers on mutating HTTP requests.
+
+    On `lan_direct` / `lan_panel` (`allow_app_host_origin=False`), enforces strict
+    same-origin web browser semantics. On `app_proxy` (`allow_app_host_origin=True`),
+    additionally permits native desktop/mobile container host origins (empty, `null`,
+    or non-http(s) scheme such as `file://`) while still rejecting third-party
+    `http://` or `https://` web origins.
+    """
+    if len(origin_vals) > 1 or len(host_vals) > 1:
+        return False
+    raw_origin = origin_vals[0] if origin_vals else ""
+    raw_host = host_vals[0] if host_vals else ""
+    if any(
+        ord(ch) < 32 or ord(ch) == 127
+        for val in (raw_origin, raw_host, sec_site)
+        for ch in val
+    ):
+        return False
+    origin = raw_origin.strip()
+    host = raw_host.strip()
+    sec = sec_site.strip().lower()
+
+    if not allow_app_host_origin:
+        if sec and sec not in ("same-origin", "none"):
+            return False
+        if origin:
+            if origin.lower() == "null":
+                return False
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return False
+            if parsed_origin.scheme.lower() not in ("http", "https") or not parsed_origin.netloc:
+                return False
+            if not host or parsed_origin.netloc.lower() != host.lower():
+                return False
+        return True
+
+    if origin and origin.lower() != "null":
+        try:
+            parsed_origin = urlparse(origin)
+        except ValueError:
+            return False
+        scheme = (parsed_origin.scheme or "").lower()
+        if scheme in ("http", "https"):
+            if sec and sec not in ("same-origin", "none"):
+                return False
+            if not parsed_origin.netloc or not host or parsed_origin.netloc.lower() != host.lower():
+                return False
+            return True
+        if not ORIGIN_SCHEME_RE.fullmatch(scheme) or not origin.lower().startswith(f"{scheme}://"):
+            return False
+        return (not sec) or (sec in ("same-origin", "none", "cross-site"))
+
+    return (not sec) or (sec in ("same-origin", "none", "cross-site"))
+
+
 class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
     """Base HTTP handler enforcing single-owner auth, CSRF, schema checks, and error sanitization."""
 
@@ -2870,27 +2971,15 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         }
 
     def _check_same_origin_mutation_headers(self) -> bool:
-        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-        if sec_site and sec_site not in ("same-origin", "none"):
-            return False
-        origin_vals = self._header_values("Origin")
-        host_vals = self._header_values("Host")
-        if len(origin_vals) > 1 or len(host_vals) > 1:
-            return False
-        origin = origin_vals[0].strip() if origin_vals else ""
-        host = host_vals[0].strip() if host_vals else ""
-        if origin:
-            if origin.lower() == "null":
-                return False
-            try:
-                parsed_origin = urlparse(origin)
-            except ValueError:
-                return False
-            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
-                return False
-            if not host or parsed_origin.netloc.lower() != host.lower():
-                return False
-        return True
+        srv = getattr(self, "server", None)
+        return check_mutation_origin_headers(
+            self._header_values("Origin"),
+            self._header_values("Host"),
+            self.headers.get("Sec-Fetch-Site", ""),
+            allow_app_host_origin=(
+                srv is not None and self._current_entrypoint_channel() == "app_proxy"
+            ),
+        )
 
     def _effective_client_ip(self) -> str:
         srv = getattr(self, "server", None)

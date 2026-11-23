@@ -1,19 +1,19 @@
 # 开发与运行环境限制
 
-记录日期：2026-11-08。适用于本项目后端、后续前端重写和两种访问入口的设计。
+记录日期：2026-11-23（基线建档 2026-11-08，补充 M5 第一轮与第二轮洁净签名包实机验收、Windows 桌面客户端打包分析及上游交叉印证）。适用于本项目后端、前端以及三类访问入口的设计与维护。
 
 旧前端已证明市场与设备管家可以在真机运行，Windows 和手机端主要流程均已通过验收；旧前端修复到此停止。未合并的首屏闪烁补丁 PR #22 已关闭并保留分支，不再推进部署或验收。已知闪烁属于实现缺陷，不能据此判定客户端天生不能正常显示页面。
 
-后续前端以**完整体验为设计目标，共用业务实现，按实际能力逐项降级**。局域网浏览器直连与小米智能存储 App 内嵌是两种宿主环境，不能用 App 中某项受限能力压低整个前端的能力上限。局域网面板目前是开发目标，尚未实现或开放监听。
+当前前端架构以**完整体验为设计目标，按实际请求来源或宿主能力做精确分流（`switch`）适配**：局域网浏览器直连、Windows 桌面小米智能存储客户端内嵌、手机端小米智能存储 App WebView 内嵌各自走独立适配通道，**不得为了兼容桌面端微前端包装限制而削弱局域网浏览器或手机端已有能力**。
 
 `192.168.x.x` 只是直连方式的示意，不是硬性地址或协议要求；实际可按需求选择局域网 IP、可解析主机名、端口和可信 HTTPS，不把明文 HTTP 作为完整体验必须兼容的最高边界。
 
 ## 证据范围与使用方式
 
-- **实机观测**：RP05 最近插件验收固件为 `1.0.9.464`；Windows 客户端为 `1.0.9 / extVersion 503`。本轮另做了后端系统、挂载和依赖存在性的只读核对，没有修改设备。
-- **已有实现**：仓库中的路由、认证、服务和构建契约；这类证据不自动证明未来前端框架、所有插件或其他固件可用。
-- **设计约定**：下面的双入口、能力适配和开发边界，是后续实现依据，不是已交付功能。
-- **待验证**：未测能力保持待验证，不标成“支持”或“不支持”。客户端、固件或入口协议改变后，重新检查实际受影响的项目。
+- **本机与真机实测**：RP05 固件基线 `1.0.9.464`（含 2026-11-21 M5 首轮实机测试记录，见 [RP05 M5 全量实机验收](RP05_M5_HARDWARE_ACCEPTANCE.md)）；Windows 客户端实装包为 `1.0.9 / extVersion 503`；手机端小米 App WebView 已实测 7 款 M5c 工作台正常渲染且设备管家 UPS 策略可成功保存（与 PC 端报错形成对照组）。
+- **静态运行包核查**：对 Windows 客户端公共应用打包产物（Electron + Vue + `micro-app`）的只读结构分析，未接触任何账号凭据、私密数据或进行进程注入；所有实测限制见下文专属章节。
+- **上游交叉印证**：参考 `lvmaple/minas_plugin`、`nijez/xiaomi-nas-plugin-market` 与 `mizuka-wu/minas-appstore` 公开文档中关于 RP05 `dockerd` 出网规则与 `systemd` 单元行为的实踩经验（仅作技术机理对照，未复制或分发 `minas-appstore` 代码；真机行为仍以本项目 RP05 复验为准）。
+- **待验证**：`HW-01`~`HW-07` 与 `HW-09`（含正式签名包 `cron.d @reboot` 恢复、NAT 跨重启重放、Compose `v2.40.3` 安装与 `compose up`、Motrix/qBittorrent 受管容器部署与属主不变性、目标目录内 `os.replace` 同 inode 晋升及 TOTP `aal2`）已完成自动化实机验收；当前剩余待验项为「Windows 新版桌面内联路径（`b8b6f9a`）与手机端/P2P/蜂窝链路实机手工走查、外部 WebDAV 服务端与 115/阿里云盘真实开放平台账号联调、以及 SMB 客户端视角的 `.xiaomi-pcbackup-staging` 默认隐藏可见性」，未实测项继续按待验证处理。客户端、固件或入口协议改变后，重新检查实际受影响的项目。
 
 历史现场与故障链见 [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md)、[单入口验收](NATIVE_ENTRY.md) 和 [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md)。上游测试、普通 Chrome 测试和本项目实机验收分别记录。
 
@@ -25,8 +25,9 @@
 | --- | --- | --- |
 | 系统与 ABI | Poky / Yocto `5.0.3`，Linux `6.6.35-yocto-standard`，`aarch64`，glibc `2.39`；历史硬件记录为四核 Cortex-A55 | 本机 Windows 或普通 x86 Linux 上能运行的二进制不能直接部署；外部程序需核对 ARM64、动态依赖与许可。 |
 | 资源 | 内核可见内存约 `3.73 GiB`，当前无 swap | NAS 不承担前端构建工具链；后端采样、任务并发与缓存按实际工作量安排，不把用户数据盘容量当作系统内存或 `/data` 可用空间。 |
-| 文件系统 | `/` 是只读 EROFS；`/etc`、`/home` 是可写 overlay；`/data` 为可写 ext4 | 可写 overlay 不等于任意系统改动能跨固件升级保留。程序、状态与恢复资源使用本项目拥有的持久目录。 |
-| Docker | 客户端在 `/data/docker/docker`，默认 PATH 中未找到 `docker`；该挂载当前显示为可写 ext4 | 用已配置路径调用；“可写”不代表允许修改厂商校验的文件，见下节。 |
+| 文件系统 | `/` 是只读 EROFS；`/etc`、`/home` 是可写 overlay（上游记录 `/etc` overlay upper 位于 `/data/etc/upper`）；`/data` 为可写 ext4 | 可写 overlay 不等于任意系统改动能跨固件升级保留，且 `/etc` overlay 挂载与 systemd 初始扫描的先后关系直接影响开机恢复；程序、状态与恢复资源须持久化在项目自有 `/data/plugin/` 目录，并在冷启动只读核查 `/etc` overlay 挂载时序。 |
+| 存储配额与跨目录重命名 | 2026-11-21 RP05 实测：外挂池 `/nas/pool0/.xiaomi-plugin-hub-staging/` 与 `/nas/pool0/<owner>/data/` 虽具有相同 `st_dev`，`os.replace` 仍返回 `EXDEV` | Linux 下不同 ext4 Project Quota ID 或独立子卷/挂载点跨目录 `rename(2)` 会触发 `EXDEV`。需要 O(1) 原子晋升的业务暂存区（如 `pcbackup`）须放在目标目录内的隐藏点目录中（按需创建、用完清理且从目录列表过滤），同时保留流式原子复制兜底。 |
+| Docker | 客户端在 `/data/docker/docker`（默认 PATH 未配置 `docker`），**固件未内置 `docker compose` v2 插件**；实机配置确认固件 `dockerd` 以 `"iptables": false` 运行 | 通过项目可探测或在线按需拉取部署自管 `/data/plugin/dockerctl/bin/docker-compose`（面向 RP05 `Docker 20.10.17` 默认锁定官方 ARM64 `v2.40.3` + SHA-256，支持自定义 HTTPS 源，不改动 `/data/docker`）；受管下载引擎坚持 `bridge` 隔离 + `127.0.0.1` 回环绑定 + 按引擎最小权限配置（Motrix `--read-only --tmpfs --cap-drop ALL --user <uid>:<gid>` 且配置挂载 `/data`；qBittorrent `s6` 最小 4 项 init 能力，**数据目录挂载于隔离路径 `/nas-data`、严禁挂入 `/downloads` 以规避 LinuxServer init `chown`**，强制注入 `PUID`/`PGID`/`UMASK=007`；双方在 POSIX root 未探测到有效宿主机 `data_root` 非零 UID/GID 时 `DATA_POOL_OWNER_UNKNOWN` 拒绝启动）+ `/data >= 768 MiB` 门槛；`U4c` 与第二轮实机均已实证 `FORWARD=ACCEPT` 下单条 `POSTROUTING MASQUERADE` 即可通网且重启可重放（**绝不修改 `FORWARD`**，默认关闭）。 |
 | Python | `3.12.4`；可找到 `ssl`、`sqlite3`、`venv`、`ensurepip` 模块 | 模块存在不代表安装依赖、TLS 访问或所有子功能已经验证；按实际使用验证，不假定开发机环境可直接复用。 |
 | 工具与安装 | 当前 PATH 有 `bash`、`sh`、`find`、`apt`、`apt-get`、OpenSSL、Nginx、systemd、smartctl；未找到 `pip/pip3`、Node/npm、gcc/make、dnf/opkg | 不能写成“系统没有任何包管理器”；同样不能仅凭 apt 存在就假定源、软件包与系统升级可用。依赖在构建环境准备，不把现场联网安装当作默认部署流程。 |
 | 命令差异 | 已记录 BusyBox `find` 不支持 `-delete`，本轮帮助输出也未列出该选项 | 脚本按设备实际命令选项编写；不要默认 GNU 全套工具、常见 shell 扩展或工具路径。 |
@@ -39,10 +40,10 @@
 | --- | --- |
 | 厂商 Docker 分区校验 | 既有设备维护中，直接替换 `/data/docker` 内的 runc 曾导致重启时整分区校验失败并被卸载。不能因为当前挂载可写就覆盖其中的程序；需要适配时使用项目目录及独立服务配置。本插件阶段没有再次复测该破坏性行为。 |
 | 程序与数据归属 | 程序版本放在受管 `releases/`，`current` 指向当前版本；会话材料、配置、任务、历史与断点独立持久化。回退程序不覆盖新数据，卸载按各插件契约保留数据。`/run`、临时目录不承担长期状态。 |
-| 外挂存储池目录结构 | 机主存储池根目录为 `/nas/pool0/<owner>`，常规用户文件与自建目录位于 `/nas/pool0/<owner>/data`（子文件夹由用户自由增删改名，不存在官方硬编码的 `MiShare` 系统目录，只读状态/列目录严禁自动创建预设目录）；开启动态备份后的双盘 RAID1 副本位于 `/nas/pool0/<owner>/bak`，由小米 NAS 固件自行维护，本项目插件不得枚举、写入或干预 `bak` 目录。 |
+| 外挂存储池目录结构 | 机主存储池根目录为 `/nas/pool0/<owner>`，常规用户文件与自建目录位于 `/nas/pool0/<owner>/data`（RP05 实机为 `1770 nassys:<owner>`，无 world 权限；Samba 侧采用 `force user = <owner>`、`directory mask = 0770`；子文件夹由用户自由增删改名，不存在官方硬编码的 `MiShare` 系统目录，只读状态/列目录严禁自动创建预设目录，root 服务代建业务子目录须继承 `data_root` 的 `(uid, gid)` 与组写权限且绝不允许容器擅改顶层 `data` 属主）；开启动态备份后的双盘 RAID1 副本位于 `/nas/pool0/<owner>/bak`，由小米 NAS 固件自行维护，本项目插件不得枚举、写入或干预 `bak` 目录。 |
 | 固件生成的目录 | `/home/<user>/plugin/...`、原生列表和 UI 软链有固件生命周期，不能当作唯一持久来源。已有恢复代码不等于本项目已完成真实重启/OTA 验收；数据池挂载和网络就绪也需与启动流程协调。 |
 | 官方目录对账 | 实机官方刷新曾把额外原生条目判为下架并卸载。本项目现用认证读取扩展组合唯一 `pluginhub` 入口，子插件按项目托管状态管理。不能恢复为逐插件写入官方列表，也不修改共享 `server.list`、签名公钥或官方更新渠道来保活。 |
-| systemd 能力 | 有 systemd 不代表编译了通用发行版的全部能力。既有维护记录中 `systemd-creds` 报告不支持加密凭据；新功能若依赖某一子能力须单独确认，不能把开发机表现视为设备保证。 |
+| systemd 能力 | 本机首次 unit 加载完成于 2.57 s，固件预初始化随后挂载 `/etc` overlay，约 6.87 s 登记 active。`data.mount` 为动态挂载记录，无静态 unit 文件。默认 graphical.target 依赖 multi-user.target；`U1b` 两次重启对照已证实固件 `crond.service` 在 overlay 就绪后读取独立 `/etc/cron.d/` `@reboot` 条目并成功拉起恢复服务与市场。 | 采用独立 `/etc/cron.d/xiaomi-plugin-hub-restore`（`@reboot` + 有界等待、systemd 重载、拉起恢复与市场），详细因果链、权限与卸载边界见 [HW-09 启动故障的因果链与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md#hw-09-启动故障的因果链与修复方案) 及 [步骤 5b 实施方案](RP05_M5_HARDWARE_ACCEPTANCE.md#4-步骤-5b-至-7-细化实施方案)。 |
 | 代理与 Unix socket | 市场和设备管家目前通过独立 Unix socket 接入现有 Nginx。root 服务、`www-data` 代理、父目录与 socket 权限要配套；服务 active、root 能访问 socket，均不能代替经真实代理访问成功。见 [服务模板](../adapters/hub-store/xiaomi-plugin-hub.service)。 |
 | 认证与写操作 | 固件先认证账号，项目桥接再查白名单；入口不可见不等于禁止访问。每个业务服务继续验证自己的会话与 CSRF，不能以 UI 隐藏、客户端账号头或跨插件共用令牌代替。见 [认证桥接](../hub/native_entry.py)。 |
 | 安装与扩展 | 社区目录和包继续验签；本项目签名不等于固件原生 MPK 信任。保留声明式安装与单一生命周期管理者，不为了适配任意插件开放任意安装 shell。 |
@@ -68,24 +69,46 @@
 
 当前 [市场服务](../hub/server.py) 和 [设备管家服务](../adapters/devicemanager/runtime/server.py) 发送同源 CSP（脚本、样式、连接默认限制在自身来源，`base-uri 'none'`）及 `X-Frame-Options: SAMEORIGIN`。这是现有服务策略，不是“App 不支持所有 iframe / 动态脚本”的证据。重写时核对 Vite 模块、动态导入、运行时注入样式、worker 和独立插件页是否符合最终响应头；不要为省事全局添加 `unsafe-inline`、`unsafe-eval` 或取消认证/框架限制。
 
-React / Vite 已有技术选型不等于产物已通过该 micro-app。桌面 Electron 也不代表插件拥有 Node.js、任意本地文件或 Electron 原生桥接权限；手机 WebView 具体内核和版本不在现有证据中。
+React / Vite 已有技术选型已落地全量 8 款独立闭包并在手机端及无头 Chromium 四端通过验证。下文进一步整理对 Windows 桌面端正式包（`1.0.9 / extVersion 503`）公共框架层只读分析得出的专属宿主约束；桌面 Electron 仍不代表插件拥有 Node.js、任意本地文件或 Electron 原生桥接权限，手机端 WebView 具体版本号亦仍待真机采集。
 
-## 双入口：完整体验与宿主适配
+### Windows 桌面端（`1.0.9 / extVersion 503`）内核与 `micro-app` 专属限制
 
-### 同一产品，两种入口
+桌面端运行基座为 **`Electron 35.7.2` + `Chromium 134.0.6998.205` + `Vue 3.5.18` + `ee-core 4.0.0` + `@micro-zoe/micro-app 1.0.0-rc.24`**。因此桌面端浏览器内核本身完全具备现代特性（`backdrop-filter` 毛玻璃、Shadow DOM、ES Module、Web Crypto 均原生可用），实机异常全部来源于 `ee-core` + `micro-app` 宿主壳叠加引入的专属包装行为，而非浏览器内核过旧：
 
-| 入口 | 目标与边界 |
+| 类别 | 桌面端已证实机制（静态包只读分析） | 针对桌面入口的专属处理原则（不影响其他端） |
+| --- | --- | --- |
+| 主窗口 `file://` 与跨源请求头 | 生产态通过 `ee-core` `loadFile(...)` 以 `file://` 协议载入桌面壳（`webSecurity: false`），`micro-app` 的 `fetch` 包装最终委托 `rawWindow.fetch` 发出请求，导致 `POST` 携带 `Origin: file://`（或 `null`）+ `Sec-Fetch-Site: cross-site`；手机端 WebView 直接载入 `https://<nas>` 为同源。 | 仅在服务端已验签认证的 `app_proxy` 通道按来源 `switch` 放行非网页应用宿主来源（空/`null`/`file://` 等）与配套 `cross-site`，继续拦截外部 `http(s)://`；`lan_direct`/`lan_panel` 保持 100% 严格同源。 |
+| 非迅雷插件统一跑在 `micro-app` 沙箱中 | 宿主通过 `<micro-app iframe="" disable-sandbox="false" router-mode="state" destroy="true">` 嵌入外部插件；在此壳内再嵌 `<iframe>` 会触发盘符相对路径错误、`X-Frame-Options: SAMEORIGIN` 与跨源 `contentDocument` 阻塞。 | 仅对桌面宿主入口将 7 款 M5c 工作台全部切至 Shadow DOM 内联适配器挂载（与 `devicemanager` 一致）；手机端与 LAN 浏览器仍保留各自原有渲染路径。 |
+| 动态 ES Module 全局域隔离 | 动态插入 `<script type="module">` 时，脚本可能在 `rawWindow`（`file://`）而非 `microAppWindow` 执行，读取不到 `__MICRO_APP_PUBLIC_PATH__`；且 `import` 模块绑定所在全局对象可能不同。 | 由市场内联挂载逻辑在 `uiAdapter.mount(root, ctx)` 显式透传 `assetBase` 与运行上下文，并兼容跨全局域解析 `XiaomiNasPluginUI`。 |
+| `ShadowRoot.append()` 与 CSS 重写 | `micro-app` 补丁把 `DocumentFragment.prototype.append` 错误转调 `Element.prototype.append` 导致 `Illegal invocation`；CSS 作用域器会重写未带标记的样式规则选择器。 | Shadow DOM 容器插入坚持使用 `appendChild()`，内部 `<link rel="stylesheet">` 保留 `ignore="true"`。 |
+| 路由与返回键拦截 | 宿主 `pluginHistoryGuard` 在多窗口下拦截 `history.back()`/`go(-1)`，`micro-app` 在 `router-mode="state"` 下接管 `proxyLocation` 并要求将首屏 hash 拆分到 `default-page`。 | 桌面内联模式下，「返回插件市场」按钮优先执行宿主注入的 `onReturn()` 回调切回市场视图，不触发宿主导航或历史栈回退。 |
+| 全局 CSS 与深浅色锁泄漏 | 宿主全局样式含 `html, body { user-select: none }`、`*:focus-visible { outline: none }`、`body { font-family: MiSans }`，并固定写入 `localStorage.currentColor = 1`。 | 在 Shadow DOM 容器内主动恢复交互区文本可选中、`focus-visible` 焦点环与字体声明，并将主题属性绑定至宿主容器节点而非强写宿主 `document`。 |
+| 窗口关闭即销毁 | `destroy: true` 导致用户关闭插件窗口后沙箱与内存状态立即释放。 | 保持耗时任务、断点、队列与定时调度完全驻留 NAS 后端，前端不承担持久化责任。 |
+| LAN / P2P 动态地址切换 | 客户端通过 `getBaseURL()` 在 `https://<lan-ip>:443` 与本地 P2P 回环代理端口 `https://127.0.0.1:<port>` 之间切换。 | 前端 API 与资源请求绝不硬编码主机名或 `:443`，始终基于 `assetBase` 与网关重写前缀构造。 |
+
+## 多入口适配：按请求来源 `switch` 分流原则
+
+### 三类前端入口与按来源 `switch` 策略
+
+| 入口类型（识别依据） | 目标架构与能力边界 |
 | --- | --- |
-| 局域网直连管理面板（规划） | 在 NAS 局域网地址对应的 Web 入口中，以普通 Chrome 能力实现完整设计；不经过 micro-app 的 DOM/样式/导航封装。协议、路径或独立端口、可信 HTTPS 和登录接入在实现批次确定，不假定能直接占用固件的 80/443 端口。 |
-| 小米智能存储 App 内嵌（已验证旧前端） | 保留同一业务流程，处理宿主资源基址、导航与挂载生命周期；只有实际不可用或不可接受的能力才降级。不能把“App 模式”直接等同低配页面。 |
+| **局域网浏览器直连（`lan_browser`）**<br>独立 HTTPS 监听（如 `https://<nas>:18443/`） | 完整浏览器体验基准：独立顶层页面与真实 URL 直开各插件，保留完整 DOM/History/多标签/安全上下文高级 Web API，**完全不引入任何微前端或桌面壳兼容性降级分支**。 |
+| **Windows 桌面 App 内嵌（`desktop_micro_app`）**<br>检测到 `__MICRO_APP_ENVIRONMENT__` / `__MICRO_APP_PUBLIC_PATH__` | **针对性 `switch` 兼容分支**：在不改业务核心代码的前提下，专属启用全部 8 款插件 Shadow DOM 内联挂载、显式 `assetBase` 透传、跨全局适配器查找、`appendChild()`、`ignore="true"` 样式与 `onReturn()` 回调返回。 |
+| **手机小米 App WebView（`mobile_app_webview`）**<br>经固件代理网关打开且无桌面微前端壳标识 | 保留已在实机验证通过的同源嵌入流程（支持同源 `<iframe>` 与无冲突 CSS/ESM）；仅复用显式基址与返回消息清理，无需强行套用桌面 `micro-app` 特殊兜底。 |
 
-共享业务状态、API 客户端和组件源码，宿主接入集中处理环境差异；构建可以按入口需要形成不同壳或资源包，不维护两套业务逻辑。前端静态产物仍在开发机/CI 构建，NAS 运行时不新增 Node.js 依赖。
+### 后端通道 `switch` 与安全边界
+
+- **两条严格解耦的服务端请求通道**：
+  - `app_proxy` 通道（固件 Nginx + `NAS_AUTH_METHOD=3` CGI 认证 + 白名单 + `0600` 每插件独立 `gateway-proxy-token` + 独立插件会话 + `X-CSRF-Token`）：在此高信任前置链路之上，仅放行空、`null` 及 `file://`/`app://` 等非网页宿主 `Origin` 与配套 `cross-site` 元数据，继续严厉拒绝任意外部 `http(s)://` 跨源站点，并在网关拒绝 403 时输出不含任何令牌/域名/账号/IP 的单行脱敏诊断日志以便现场核查三端差异。
+  - `lan_direct` / `lan_panel` 通道（HTTPS 局域网直连登录及其转发子插件链路）：保持 100% 严格 Web 同源策略（`Origin == Host` 且 `Sec-Fetch-Site` 仅限 `same-origin` / `none`），强制口令 + 可选 TOTP 登录与独立通道绑定令牌；原 `127.0.0.1:18119` 保持纯探活 `health_only=True`。
+
+共享业务状态、API 客户端和组件源码，环境差异全部收敛在入口分发与运行时上下文层，不维护两套业务逻辑。前端静态产物仍在开发机/CI 构建，NAS 运行时不新增 Node.js 依赖。
 
 局域网直连只是去掉宿主封装，仍受浏览器权限、同源策略、服务端 CSP、设备性能和用户偏好约束。浏览器高级 API 面向的是运行浏览器的电脑/手机；选择本机目录不等于选择 NAS 服务端目录，更不等于能在关掉浏览器后持续扫描电脑文件。NAS 目录操作由已授权后端提供。
 
 ### HTTP 局域网地址不等于完整的安全上下文
 
-`http://192.168.x.x[:port]/` 不是 `http://localhost` 或回环地址的特例，默认不能按安全上下文承诺功能。若完整面板需要受此条件约束的 API，应提供浏览器信任的 HTTPS，且证书匹配实际访问的主机名或 IP；部署方式另行设计，不以要求用户关闭浏览器安全保护作为方案。运行时检查 `window.isSecureContext`。依据：[MDN 安全上下文](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)。
+`http://192.168.x.x[:port]/` 不是 `http://localhost` 或回环地址的特例，默认不能按安全上下文承诺功能。为保证 `Secure` 会话 Cookie、现代剪贴板与 `window.isSecureContext` 正常生效，局域网直连服务应提供独立 HTTPS 监听（自动生成持久化自签证书并支持替换自定义证书，或按可信证书接入），不以要求用户降低浏览器安全策略或明文 HTTP 裸跑作为方案。依据：[MDN 安全上下文](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)。
 
 | 能力类别 | 普通 Chrome 直连的条件 | App 内嵌的当前结论与适配方向 |
 | --- | --- | --- |

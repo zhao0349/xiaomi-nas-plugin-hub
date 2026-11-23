@@ -5,6 +5,7 @@ import {
   buildHubResourceUrl,
   buildLanLoginPayload,
   resolveLanLogoutOutcome,
+  detectFrontendHostChannel,
   detectHostEnvironment,
   detectRuntimeCapabilities,
 } from './navigation';
@@ -143,4 +144,32 @@ test('resolveLanLogoutOutcome only confirms logout on server 2xx ok=true or 401 
   const malformed200 = resolveLanLogoutOutcome({ httpStatus: 200, payloadOk: null });
   assert.equal(malformed200.confirmed, false);
   assert.equal(malformed200.clearLocalSession, false);
+});
+
+test('detectFrontendHostChannel distinguishes desktop_micro_app, mobile_app_webview, and lan_browser', () => {
+  assert.equal(
+    detectFrontendHostChannel({
+      location: { pathname: '/plugin/10001/pluginhub/index.html', protocol: 'file:' },
+      __MICRO_APP_ENVIRONMENT__: true,
+    }),
+    'desktop_micro_app',
+  );
+  assert.equal(
+    detectFrontendHostChannel({
+      location: { pathname: '/C:/plugin/10001/pluginhub/index.html' },
+    }),
+    'desktop_micro_app',
+  );
+  assert.equal(
+    detectFrontendHostChannel({
+      location: { pathname: '/plugin/10001/pluginhub/index.html', protocol: 'https:' },
+    }),
+    'mobile_app_webview',
+  );
+  assert.equal(
+    detectFrontendHostChannel({
+      location: { pathname: '/', protocol: 'https:' },
+    }),
+    'lan_browser',
+  );
 });

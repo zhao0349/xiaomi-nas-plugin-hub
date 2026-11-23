@@ -44,21 +44,157 @@ MOTRIX_TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
 MOTRIX_DOCKER_BIN = "/data/docker/docker"
 MOTRIX_CONTAINER_NAME = "motrix-server"
 MOTRIX_PROXY_SOCK_PATH = "/run/motrix-web-proxy/proxy.sock"
+HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
+HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
+HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
+HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
+BRIDGE_NAT_STATE_TARGET = "/data/plugin/xiaomi-docker-bridge-nat.json"
+IPTABLES_BIN = "/usr/sbin/iptables"
 HUB_PACKAGE_DIR = Path(__file__).resolve().parent
 HUB_RESTORE_TEMPLATE_PATH = (
     HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
 )
+HUB_BOOT_CRON_TEMPLATE_PATH = (
+    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / "xiaomi-plugin-hub-restore.cron"
+)
+HUB_BOOT_SCRIPT_TEMPLATE_PATH = (
+    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / "boot-restore.sh"
+)
+DEFAULT_HUB_BOOT_CRON_TEMPLATE = """SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+@reboot root /data/plugin/plugin-hub/boot-restore.sh
+"""
+DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE = """#!/bin/sh
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+LOCK_DIR=/run/lock/xiaomi-plugin-hub-boot-restore.lock
+PID_FILE="$LOCK_DIR/pid"
+SYSTEMCTL=/usr/bin/systemctl
+[ -x "$SYSTEMCTL" ] || SYSTEMCTL=systemctl
+
+log_msg() {
+  if command -v logger >/dev/null 2>&1; then
+    logger -t xiaomi-plugin-hub-restore -- "$1" 2>/dev/null || printf 'xiaomi-plugin-hub-restore: %s
+' "$1" >&2
+  else
+    printf 'xiaomi-plugin-hub-restore: %s
+' "$1" >&2
+  fi
+}
+
+mkdir -p /run/lock 2>/dev/null || true
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      log_msg "boot-restore already running; skipping duplicate invocation"
+      exit 0
+    fi
+  fi
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    log_msg "unable to acquire boot-restore lock; exiting"
+    exit 0
+  fi
+fi
+
+cleanup_lock() {
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup_lock EXIT INT TERM HUP
+printf '%s
+' "$$" > "$PID_FILE" 2>/dev/null || true
+
+log_msg "boot-restore started; waiting for system readiness"
+
+# 1. Bounded wait for /data/plugin/plugin-hub/current and multi-user.target (up to 120s)
+waited=0
+while [ "$waited" -lt 120 ]; do
+  if [ -d /data/plugin/plugin-hub/current ] && "$SYSTEMCTL" is-active --quiet multi-user.target 2>/dev/null; then
+    break
+  fi
+  sleep 2
+  waited=$((waited + 2))
+done
+
+if [ ! -d /data/plugin/plugin-hub/current ]; then
+  log_msg "plugin-hub current runtime directory not present after bounded wait; aborting"
+  exit 1
+fi
+
+# 2. Bounded wait for /nas/pool0 mountpoint (up to 60s; non-fatal so hub market still boots)
+pool_wait=0
+while [ "$pool_wait" -lt 60 ]; do
+  if command -v mountpoint >/dev/null 2>&1; then
+    if mountpoint -q /nas/pool0 2>/dev/null; then
+      break
+    fi
+  elif [ -d /nas/pool0 ]; then
+    break
+  fi
+  sleep 2
+  pool_wait=$((pool_wait + 2))
+done
+
+# 3. Bounded wait for nginx.service and (if installed) docker.service (up to 60s)
+svc_wait=0
+has_docker_unit=0
+if "$SYSTEMCTL" cat docker.service >/dev/null 2>&1; then
+  has_docker_unit=1
+fi
+while [ "$svc_wait" -lt 60 ]; do
+  nginx_ok=0
+  docker_ok=1
+  if "$SYSTEMCTL" is-active --quiet nginx.service 2>/dev/null; then
+    nginx_ok=1
+  fi
+  if [ "$has_docker_unit" -eq 1 ]; then
+    if ! "$SYSTEMCTL" is-active --quiet docker.service 2>/dev/null; then
+      docker_ok=0
+    fi
+  fi
+  if [ "$nginx_ok" -eq 1 ] && [ "$docker_ok" -eq 1 ]; then
+    break
+  fi
+  sleep 2
+  svc_wait=$((svc_wait + 2))
+done
+
+# 4. Reload systemd after /etc overlay mount and start restore unit
+if ! "$SYSTEMCTL" daemon-reload 2>/dev/null; then
+  log_msg "systemctl daemon-reload failed"
+  exit 1
+fi
+
+if ! "$SYSTEMCTL" start xiaomi-plugin-hub-restore.service 2>/dev/null; then
+  log_msg "systemctl start xiaomi-plugin-hub-restore.service failed"
+  exit 1
+fi
+
+log_msg "boot-restore completed successfully"
+exit 0
+"""
+_RFC1918_NETWORKS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
 DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
-After=network.target
+RequiresMountsFor=/data
+After=local-fs.target network-online.target
 Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
-ConditionPathExists=/data/plugin/plugin-hub/state
+ConditionPathExists=/data/plugin/plugin-hub/current
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/data/plugin/plugin-hub/current
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
 
 [Install]
@@ -149,6 +285,24 @@ def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
             os.chmod(new_dir, mode)
         except OSError:
             pass
+
+
+def validate_rfc1918_ipv4_cidr(raw_cidr: Any) -> str | None:
+    """Validate and canonicalize an RFC1918 IPv4 subnet CIDR (prefix /8../30)."""
+    if not isinstance(raw_cidr, str):
+        return None
+    cleaned = raw_cidr.strip()
+    if not cleaned or "/" not in cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    try:
+        net = ipaddress.IPv4Network(cleaned, strict=False)
+    except ValueError:
+        return None
+    if net.prefixlen < 8 or net.prefixlen > 30:
+        return None
+    if not any(net.subnet_of(priv) for priv in _RFC1918_NETWORKS):
+        return None
+    return str(net)
 
 
 def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
@@ -1086,9 +1240,28 @@ class HubInstaller:
             if prev_web_config.is_file() and not prev_web_config.is_symlink() and not dst_web_config.exists():
                 _mkdir_traversable(dst_web_config.parent, 0o755)
                 shutil.copy2(prev_web_config, dst_web_config)
+            raw_cron = (
+                HUB_BOOT_CRON_TEMPLATE_PATH.read_text(encoding="utf-8")
+                if HUB_BOOT_CRON_TEMPLATE_PATH.is_file()
+                else DEFAULT_HUB_BOOT_CRON_TEMPLATE
+            )
+            raw_boot_sh = (
+                HUB_BOOT_SCRIPT_TEMPLATE_PATH.read_text(encoding="utf-8")
+                if HUB_BOOT_SCRIPT_TEMPLATE_PATH.is_file()
+                else DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
+            )
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
             _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
+            (deployed_tpl.parent / "xiaomi-plugin-hub-restore.cron").write_bytes(
+                raw_cron.replace("\r\n", "\n").encode("utf-8")
+            )
+            deployed_boot_sh = deployed_tpl.parent / "boot-restore.sh"
+            deployed_boot_sh.write_bytes(raw_boot_sh.replace("\r\n", "\n").encode("utf-8"))
+            try:
+                os.chmod(deployed_boot_sh, 0o755)
+            except OSError:
+                pass
             native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
             if native_adapter.is_dir():
                 native_dst = hub_release / 'adapters' / 'hub-store'
@@ -1119,6 +1292,18 @@ class HubInstaller:
         rendered_unit = self._render_template(raw_unit).replace("\r\n", "\n")
         restore_unit_target = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
         _atomic_write_file_bytes(restore_unit_target, rendered_unit.encode("utf-8"), mode=0o644)
+        raw_cron_tpl = (
+            HUB_BOOT_CRON_TEMPLATE_PATH.read_text(encoding="utf-8")
+            if HUB_BOOT_CRON_TEMPLATE_PATH.is_file()
+            else DEFAULT_HUB_BOOT_CRON_TEMPLATE
+        ).replace("\r\n", "\n")
+        raw_boot_sh_tpl = (
+            HUB_BOOT_SCRIPT_TEMPLATE_PATH.read_text(encoding="utf-8")
+            if HUB_BOOT_SCRIPT_TEMPLATE_PATH.is_file()
+            else DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
+        ).replace("\r\n", "\n")
+        _atomic_write_file_bytes(self._host(HUB_BOOT_CRON_TARGET), raw_cron_tpl.encode("utf-8"), mode=0o644)
+        _atomic_write_file_bytes(self._host(HUB_BOOT_SCRIPT_TARGET), raw_boot_sh_tpl.encode("utf-8"), mode=0o755)
         native_access_path = self.hub_root / "native-access.json"
         proxy_token_path = self.hub_root / "gateway-proxy-token"
         if not native_access_path.is_symlink() and native_access_path.is_file():
@@ -1995,7 +2180,8 @@ class HubInstaller:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
         restored: list[str] = []
         failed: list[dict[str, str]] = []
-        for state_file in sorted(self.state_dir.glob("*.json")):
+        state_files = sorted(self.state_dir.glob("*.json")) if self.state_dir.is_dir() else []
+        for state_file in state_files:
             try:
                 state = self._read_state_file(state_file)
                 if state.get("managed") is not True:
@@ -2129,10 +2315,84 @@ class HubInstaller:
                 restored.append(plugin_id)
             except Exception as exc:
                 failed.append({"stateFile": state_file.name, "error": str(exc)})
+        hub_unit = self._host(f"/etc/systemd/system/{HUB_STORE_UNIT_NAME}")
+        if self.execute_system and hub_unit.is_file():
+            hub_start_proc = subprocess.run(
+                ["systemctl", "--no-block", "start", HUB_STORE_UNIT_NAME],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if hub_start_proc.returncode != 0:
+                err_detail = (hub_start_proc.stderr or hub_start_proc.stdout or "").strip()
+                failed.append(
+                    {
+                        "stateFile": HUB_STORE_UNIT_NAME,
+                        "error": f"systemctl start {HUB_STORE_UNIT_NAME} failed ({hub_start_proc.returncode})"
+                        + (f": {err_detail}" if err_detail else ""),
+                    }
+                )
+        if self.execute_system:
+            self._replay_persisted_bridge_nat()
         res: dict[str, Any] = {"ok": not failed, "restored": restored}
         if failed:
             res["failed"] = failed
         return res
+
+    def _replay_persisted_bridge_nat(self) -> None:
+        """Idempotently replay persisted opt-in docker0 POSTROUTING MASQUERADE rule on reboot."""
+        nat_state_path = self._host(BRIDGE_NAT_STATE_TARGET)
+        try:
+            st = os.lstat(nat_state_path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            print(f"[plugin-hub] bridge NAT state unreadable ({type(exc).__name__}); skipping replay", file=sys.stderr)
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            print("[plugin-hub] refusing non-regular or symlink bridge NAT state file", file=sys.stderr)
+            return
+        if os.name != "nt" and self.root == Path("/") and st.st_uid != 0:
+            print("[plugin-hub] refusing non-root bridge NAT state file", file=sys.stderr)
+            return
+        if st.st_size > 16384:
+            print("[plugin-hub] bridge NAT state file exceeds size limit; skipping replay", file=sys.stderr)
+            return
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            if hasattr(os, "O_BINARY"):
+                flags |= getattr(os, "O_BINARY")
+            fd = os.open(nat_state_path, flags)
+            try:
+                raw_bytes = os.read(fd, 16385)
+            finally:
+                os.close(fd)
+            if len(raw_bytes) > 16384:
+                return
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            print(f"[plugin-hub] bridge NAT state parse failed ({type(exc).__name__}); skipping replay", file=sys.stderr)
+            return
+        if not isinstance(doc, dict) or doc.get("enabled") is not True:
+            return
+        cidr = validate_rfc1918_ipv4_cidr(doc.get("docker0Cidr") or doc.get("subnet"))
+        if not cidr:
+            print("[plugin-hub] bridge NAT state has invalid RFC1918 CIDR; skipping replay", file=sys.stderr)
+            return
+        check_cmd = [IPTABLES_BIN, "-t", "nat", "-C", "POSTROUTING", "-s", cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
+        add_cmd = [IPTABLES_BIN, "-t", "nat", "-A", "POSTROUTING", "-s", cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
+        try:
+            chk = subprocess.run(check_cmd, capture_output=True, text=True, check=False)
+            if chk.returncode == 0:
+                return
+            add_proc = subprocess.run(add_cmd, capture_output=True, text=True, check=False)
+            if add_proc.returncode != 0:
+                print(
+                    f"[plugin-hub] bridge NAT replay failed (rc={add_proc.returncode}); continuing restore",
+                    file=sys.stderr,
+                )
+        except OSError as exc:
+            print(f"[plugin-hub] bridge NAT replay error ({type(exc).__name__}); continuing restore", file=sys.stderr)
 
     def installed(self) -> dict[str, str]:
         out: dict[str, str] = {}

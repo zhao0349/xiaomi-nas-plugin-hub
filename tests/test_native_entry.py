@@ -338,7 +338,12 @@ class NativeEntryTest(unittest.TestCase):
                 },
                 {
                     'HTTP_HOST': '192.168.31.10:8443',
-                    'HTTP_ORIGIN': 'null',
+                    'HTTP_ORIGIN': 'https://192.168.31.10:8443',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'javascript:alert(1)',
                 },
                 {
                     'HTTP_HOST': '192.168.31.10:8443\r\nX-Injected: pwned',
@@ -379,6 +384,123 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(forwarded_headers['Sec-Fetch-Site'], 'same-origin')
             self.assertEqual(forwarded_headers['X-Real-IP'], '192.168.31.55')
             self.assertEqual(forwarded_headers['User-Agent'], 'XiaomiNasApp/1.0.9')
+
+            # app_proxy gateway permits non-web app host origins (file://, null) with cross-site fetch metadata,
+            # while lan_direct gateway mode rejects them fail-closed with 403 CROSS_ORIGIN_DENIED.
+            for app_origin_env in (
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'file://',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'null',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+            ):
+                status_app, _, _ = page_request({
+                    'USER': 'u10001',
+                    'REQUEST_URI': '/plugin/10001/pluginhub/api/install',
+                    'REQUEST_METHOD': 'POST',
+                    'CONTENT_LENGTH': '2',
+                    **app_origin_env,
+                }, io.BytesIO(b'{}'), {'user_id': 'u10001', 'allowed_users': ['u10001']}, state_dir)
+                self.assertEqual(status_app, 200)
+
+            dm_tok_file = Path(tmp) / 'data' / 'plugin' / 'xiaomi-device-manager' / 'gateway-proxy-token'
+            dm_tok_file.parent.mkdir(parents=True, exist_ok=True)
+            dm_tok_file.write_text('dm-plugin-proxy-token-secret-2026\n', encoding='utf-8')
+            (state_dir / 'devicemanager.json').write_text(
+                json.dumps({
+                    'managed': True,
+                    'userId': 'u10001',
+                    'manifest': {'id': 'devicemanager', 'firstPartySocketBridge': True},
+                }),
+                encoding='utf-8',
+            )
+            connection.reset_mock()
+            for lan_bad_env in (
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'file://',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_ORIGIN': 'null',
+                },
+                {
+                    'HTTP_HOST': '192.168.31.10:8443',
+                    'HTTP_SEC_FETCH_SITE': 'cross-site',
+                },
+            ):
+                status_lan_bad, _, body_lan_bad = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/ups/policy',
+                        'REQUEST_METHOD': 'POST',
+                        'CONTENT_LENGTH': '2',
+                        **lan_bad_env,
+                    },
+                    io.BytesIO(b'{}'),
+                    {'user_id': 'u10001', 'allowed_users': ['u10001']},
+                    state_dir,
+                    nas_root=Path(tmp),
+                    lan_market_prefix='/plugin/10001/pluginhub',
+                    proxy_token='hub-proxy-token-different-from-plugin',
+                )
+                self.assertEqual(status_lan_bad, 403)
+                self.assertEqual(json.loads(body_lan_bad.decode('utf-8'))['errorCode'], 'CROSS_ORIGIN_DENIED')
+            connection.assert_not_called()
+
+    def test_cross_origin_denial_emits_redacted_zero_secret_stderr_log(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
+            state_dir = Path(tmp)
+            err_buf = io.StringIO()
+            with patch('sys.stderr', err_buf):
+                status, _, body = page_request(
+                    {
+                        'USER': 'u10001',
+                        'REQUEST_URI': '/plugin/10001/pluginhub/api/install?v=1',
+                        'REQUEST_METHOD': 'POST',
+                        'CONTENT_LENGTH': '2',
+                        'REMOTE_ADDR': '192.168.31.77',
+                        'HTTP_HOST': '192.168.31.10:8443',
+                        'HTTP_ORIGIN': 'https://secret-evil.example:8443',
+                        'HTTP_SEC_FETCH_SITE': 'cross-site',
+                        'HTTP_COOKIE': 'xiaomi_plugin_hub_session=tok-secret-123',
+                        'HTTP_X_HUB_SESSION': 'tok-secret-123',
+                        'HTTP_X_CSRF_TOKEN': 'csrf-secret-456',
+                    },
+                    io.BytesIO(b'{}'),
+                    {'user_id': 'u10001', 'allowed_users': ['u10001']},
+                    state_dir,
+                )
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(body.decode('utf-8'))['errorCode'], 'CROSS_ORIGIN_DENIED')
+            connection.assert_not_called()
+            logged = err_buf.getvalue()
+            lines = [ln for ln in logged.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            line = lines[0]
+            self.assertIn('CROSS_ORIGIN_DENIED', line)
+            self.assertIn('channel=app_proxy', line)
+            self.assertIn('method=POST', line)
+            self.assertIn('origin_state=scheme=https', line)
+            self.assertIn('origin_host_match=false', line)
+            self.assertIn('has_host=true', line)
+            self.assertIn('sec_fetch_site=cross-site', line)
+            for forbidden_secret in (
+                'secret-evil.example',
+                '192.168.31.10',
+                '192.168.31.77',
+                'tok-secret-123',
+                'csrf-secret-456',
+                'u10001',
+                '/plugin/10001',
+            ):
+                self.assertNotIn(forbidden_secret, line)
 
     def test_build_catalog_rejects_non_boolean_first_party_socket_bridge_in_spec(self):
         from scripts.build_catalog import build_plugin_bundle
@@ -1986,6 +2108,150 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(len(observed_flags), 1)
             self.assertNotEqual(observed_flags[0] & fake_binary_bit, 0)
             self.assertEqual(target.read_bytes(), payload)
+
+    def test_step5a_reboot_units_hardening_native_restore_sync_and_market_start(self) -> None:
+        from hub.installer import HubInstaller
+
+        repo_root = Path(__file__).resolve().parent.parent
+        hub_unit_tpl = (repo_root / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
+        restore_unit_tpl = (repo_root / 'adapters/hub-restore/xiaomi-plugin-hub-restore.service').read_text(
+            encoding='utf-8'
+        )
+        for text in (hub_unit_tpl, restore_unit_tpl):
+            self.assertIn('RequiresMountsFor=/data', text)
+            self.assertIn('After=local-fs.target network-online.target', text)
+            self.assertIn('Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', text)
+            self.assertNotIn('data.mount', text)
+            self.assertNotIn('Group=www-data', text)
+        self.assertIn('Restart=always', hub_unit_tpl)
+        self.assertIn('ConditionPathExists=/data/plugin/plugin-hub/current', restore_unit_tpl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / 'catalog'
+            catalog.mkdir()
+            (catalog / 'catalog.json').write_text('{}', encoding='utf-8')
+            install('u10001', root, catalog)
+            installed_restore = root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service'
+            self.assertTrue(installed_restore.is_file())
+            restore_bytes = installed_restore.read_bytes()
+            self.assertNotIn(b'\r\n', restore_bytes)
+            self.assertIn('--user-id u10001 restore', restore_bytes.decode('utf-8'))
+
+            inst = HubInstaller(
+                catalog_dir=catalog,
+                public_key=catalog / 'repository-public.pem',
+                user_id='u10001',
+                root=root,
+                execute_system=True,
+            )
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertEqual(res, {'ok': True, 'restored': []})
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertIn(['systemctl', '--no-block', 'start', 'xiaomi-plugin-hub.service'], cmds)
+
+            with patch('hub.installer.subprocess.run') as mock_run_fail:
+                mock_run_fail.return_value = SimpleNamespace(returncode=1, stdout='', stderr='unit failed')
+                res_fail = inst.restore_managed()
+            self.assertFalse(res_fail['ok'])
+            self.assertEqual(res_fail['failed'][0]['stateFile'], 'xiaomi-plugin-hub.service')
+
+    def test_step5b_cron_boot_restore_lifecycle_and_opt_in_nat_replay(self) -> None:
+        import os
+        import stat
+        from hub.installer import HubInstaller
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / 'catalog'
+            catalog.mkdir()
+            (catalog / 'catalog.json').write_text('{}', encoding='utf-8')
+            other_cron = root / 'etc/cron.d/firmware-other'
+            other_cron.parent.mkdir(parents=True, exist_ok=True)
+            other_cron.write_bytes(b'@reboot root /bin/true\n')
+
+            install('u10001', root, catalog)
+            cron_file = root / 'etc/cron.d/xiaomi-plugin-hub-restore'
+            boot_sh = root / 'data/plugin/plugin-hub/boot-restore.sh'
+            self.assertTrue(cron_file.is_file())
+            self.assertTrue(boot_sh.is_file())
+            self.assertNotIn('.', cron_file.name)
+            self.assertNotIn(b'\r\n', cron_file.read_bytes())
+            self.assertNotIn(b'\r\n', boot_sh.read_bytes())
+            self.assertIn('@reboot root /data/plugin/plugin-hub/boot-restore.sh', cron_file.read_text(encoding='utf-8'))
+            self.assertIn('systemctl', boot_sh.read_text(encoding='utf-8'))
+            self.assertIn('logger -t xiaomi-plugin-hub-restore', boot_sh.read_text(encoding='utf-8'))
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(os.lstat(cron_file).st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(os.lstat(boot_sh).st_mode), 0o755)
+
+            inst = HubInstaller(
+                catalog_dir=catalog,
+                public_key=catalog / 'repository-public.pem',
+                user_id='u10001',
+                root=root,
+                execute_system=True,
+            )
+
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertFalse(any('/usr/sbin/iptables' in c[0] for c in cmds))
+
+            nat_state = root / 'data/plugin/xiaomi-docker-bridge-nat.json'
+            nat_state.parent.mkdir(parents=True, exist_ok=True)
+            nat_state.write_text(json.dumps({'enabled': False, 'docker0Cidr': '172.17.0.0/16'}), encoding='utf-8')
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertFalse(any('/usr/sbin/iptables' in c[0] for c in cmds))
+
+            nat_state.write_text(json.dumps({'enabled': True, 'docker0Cidr': '172.17.0.0/16'}), encoding='utf-8')
+            def _nat_miss_then_add(cmd, **_kw):
+                if cmd[:4] == ['/usr/sbin/iptables', '-t', 'nat', '-C']:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='No chain/target/match')
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            with patch('hub.installer.subprocess.run', side_effect=_nat_miss_then_add) as mock_run:
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertIn(
+                ['/usr/sbin/iptables', '-t', 'nat', '-C', 'POSTROUTING', '-s', '172.17.0.0/16', '!', '-o', 'docker0', '-j', 'MASQUERADE'],
+                cmds,
+            )
+            self.assertIn(
+                ['/usr/sbin/iptables', '-t', 'nat', '-A', 'POSTROUTING', '-s', '172.17.0.0/16', '!', '-o', 'docker0', '-j', 'MASQUERADE'],
+                cmds,
+            )
+            self.assertFalse(any('FORWARD' in ' '.join(c) for c in cmds))
+
+            nat_state.write_text(json.dumps({'enabled': True, 'docker0Cidr': '8.8.8.0/24'}), encoding='utf-8')
+            with patch('hub.installer.subprocess.run') as mock_run:
+                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertFalse(any('/usr/sbin/iptables' in c[0] for c in cmds))
+
+            nat_state.write_text(json.dumps({'enabled': True, 'docker0Cidr': '172.17.0.0/16'}), encoding='utf-8')
+            def _nat_fail(cmd, **_kw):
+                if cmd[0] == '/usr/sbin/iptables':
+                    return SimpleNamespace(returncode=1, stdout='', stderr='module missing')
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            with patch('hub.installer.subprocess.run', side_effect=_nat_fail):
+                res = inst.restore_managed()
+            self.assertTrue(res['ok'])
+
+            withdraw(root)
+            self.assertFalse(cron_file.exists())
+            self.assertFalse(boot_sh.exists())
+            self.assertTrue(other_cron.is_file())
 
 if __name__ == '__main__':
     unittest.main()

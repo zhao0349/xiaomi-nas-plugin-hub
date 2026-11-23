@@ -1,3 +1,8 @@
+import {
+  buildEndpointUrl,
+  resolveWorkbenchRuntimeContext,
+  setInlineWorkbenchRuntimeContext,
+} from './workbenchClient';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ThemeProvider } from '../components/ThemeProvider.tsx';
@@ -1506,4 +1511,35 @@ test('mergeDirectoryOptions preserves parent/sibling paths during drilldown and 
   });
   assert.equal(afterMkdir.includes('/data/share'), true);
   assert.equal(afterMkdir.includes('/data/share/Backups/z_new_archive'), true);
+});
+
+test('Step 2: inline Shadow DOM runtime context overrides meta tags, resolves assetBase, and cleans up cleanly', () => {
+  try {
+    setInlineWorkbenchRuntimeContext('dockerctl', {
+      pluginId: 'dockerctl',
+      basePath: '/plugin/10001/pluginhub/apps/dockerctl/',
+      marketPath: '/plugin/10001/pluginhub/',
+      sessionToken: 'inline-docker-session',
+      csrfToken: 'inline-docker-csrf',
+      sessionHeaderName: 'X-Dockerctl-Session',
+      assetBase: 'https://127.0.0.1:24443/plugin/10001/pluginhub/',
+    });
+    const resolved = resolveWorkbenchRuntimeContext('dockerctl');
+    assert.ok(resolved);
+    assert.equal(resolved.basePath, '/plugin/10001/pluginhub/apps/dockerctl');
+    assert.equal(resolved.sessionToken, 'inline-docker-session');
+    assert.equal(resolved.csrfToken, 'inline-docker-csrf');
+    assert.equal(resolved.assetBase, 'https://127.0.0.1:24443/plugin/10001/pluginhub/');
+    assert.equal(
+      buildEndpointUrl(resolved.basePath, '/api/overview', resolved.assetBase),
+      'https://127.0.0.1:24443/plugin/10001/pluginhub/apps/dockerctl/api/overview',
+    );
+    assert.equal(
+      buildEndpointUrl('/plugin/10001/pluginhub/apps/dockerctl', '/api/overview', 'file:///C:/index.html'),
+      '/plugin/10001/pluginhub/apps/dockerctl/api/overview',
+    );
+  } finally {
+    setInlineWorkbenchRuntimeContext('dockerctl', null);
+  }
+  assert.equal(resolveWorkbenchRuntimeContext('dockerctl'), null);
 });

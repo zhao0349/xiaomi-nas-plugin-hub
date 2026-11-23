@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import hashlib
 import http.cookiejar
 import ipaddress
 import json
@@ -23,8 +24,10 @@ import math
 import os
 import re
 import secrets
+import shutil
 import socket
 import stat
+import subprocess
 import threading
 import time
 import urllib.error
@@ -58,6 +61,60 @@ MAX_VERIFIED_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_CLEANUP_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_ENGINE_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_CANCELLED_PENDING_ENTRIES = 1024
+MANAGED_CONTAINER_LABEL_KEY = "com.xiaomi-nas-plugin-hub.managed"
+MANAGED_PROVIDER_LABEL_KEY = "com.xiaomi-nas-plugin-hub.provider"
+MIN_DATA_PARTITION_FREE_BYTES = 768 * 1024 * 1024
+ENGINE_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,255}$")
+ENGINE_OP_ID_RE = re.compile(r"^dl-op-[0-9a-f]{12}$")
+MAX_RETAINED_ENGINE_OPERATIONS = 32
+DEFAULT_BRIDGE_NAT_STATE_FILE = Path("/data/plugin/xiaomi-docker-bridge-nat.json")
+DEFAULT_DOCKER_DAEMON_JSON = Path("/etc/docker/daemon.json")
+DEFAULT_IP_FORWARD_PROC = Path("/proc/sys/net/ipv4/ip_forward")
+_RFC1918_IPV4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+MANAGED_ENGINE_SPECS: dict[str, dict[str, Any]] = {
+    "qbittorrent": {
+        "containerName": "xiaomi-hub-qbittorrent",
+        "defaultImage": "lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474",
+        "recommendedImages": [
+            "lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474",
+            "lscr.io/linuxserver/qbittorrent:latest",
+        ],
+        "loopbackBind": "127.0.0.1:18088:18088",
+        "port": 18088,
+        "memoryLimit": "512m",
+        "pidsLimit": "256",
+        "readOnly": False,
+        "tmpfs": "",
+        "capAdd": ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"),
+        "extraEnv": ("WEBUI_PORT=18088", "TZ=Asia/Shanghai"),
+        "configMountTarget": "/config",
+        "downloadMountTarget": "/nas-data",
+        "matchHostDataOwner": False,
+    },
+    "motrix": {
+        "containerName": "xiaomi-hub-motrix",
+        "defaultImage": "ghcr.io/agalwood/motrix-server:2.0.0-beta.40",
+        "recommendedImages": [
+            "ghcr.io/agalwood/motrix-server:2.0.0-beta.40",
+            "ghcr.io/agalwood/motrix-server:latest",
+        ],
+        "loopbackBind": "127.0.0.1:8080:8080",
+        "port": 8080,
+        "memoryLimit": "384m",
+        "pidsLimit": "192",
+        "readOnly": True,
+        "tmpfs": "/tmp:rw,noexec,nosuid,size=64m",
+        "capAdd": (),
+        "extraEnv": ("TZ=Asia/Shanghai",),
+        "configMountTarget": "/data",
+        "downloadMountTarget": "/downloads",
+        "matchHostDataOwner": True,
+    },
+}
 
 
 def _is_engine_unreachable_exc(exc: BaseException) -> bool:
@@ -426,6 +483,136 @@ def _path_present(path: Path | None) -> bool:
         return True
 
 
+def _host_dir_to_container_path(
+    host_dir: Path,
+    host_data_root: Path | None,
+    container_root: str = "/downloads",
+) -> str:
+    """Translate a host data-pool directory to its in-container mount path when configured."""
+    if host_data_root is None:
+        return str(host_dir)
+    clean_root = "/" + (container_root or "/downloads").strip().strip("/")
+    try:
+        rel = host_dir.resolve(strict=False).relative_to(host_data_root.resolve(strict=False))
+    except ValueError:
+        return str(host_dir)
+    if not rel.parts:
+        return clean_root
+    return f"{clean_root}/{rel.as_posix()}"
+
+
+def _container_path_to_host_path(
+    raw_path: str,
+    host_data_root: Path | None,
+    container_root: str = "/downloads",
+) -> str:
+    """Translate an in-container download path back to the host data pool when configured."""
+    raw_clean = (raw_path or "").strip()
+    if not raw_clean or host_data_root is None:
+        return raw_path
+    posix_raw = raw_clean.replace("\\", "/")
+    clean_root = "/" + (container_root or "/downloads").strip().strip("/")
+    if posix_raw == clean_root:
+        return str(host_data_root)
+    prefix = clean_root + "/"
+    if not posix_raw.startswith(prefix):
+        return raw_path
+    rel_part = posix_raw[len(prefix) :].strip("/")
+    if not rel_part:
+        return str(host_data_root)
+    segs = [seg for seg in rel_part.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in segs):
+        return raw_path
+    return str(host_data_root.joinpath(*segs)) if segs else str(host_data_root)
+
+
+def _hash_qbittorrent_pbkdf2(password: str) -> str:
+    """Hash a qBittorrent v4.2+/v5 WebUI password in Qt `@ByteArray(salt:digest)` PBKDF2-SHA512 format."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000, dklen=64)
+    b64_salt = base64.b64encode(salt).decode("ascii")
+    b64_dk = base64.b64encode(dk).decode("ascii")
+    return f"@ByteArray({b64_salt}:{b64_dk})"
+
+
+def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) -> str:
+    """Idempotently ensure LegalNotice and WebUI preferences inside `qBittorrent.conf`."""
+    lines = existing_text.splitlines() if existing_text else []
+    required_by_section: dict[str, list[tuple[str, str, bool]]] = {
+        "LegalNotice": [("Accepted", "true", True)],
+        "Preferences": [
+            ("Downloads\\SavePath", "/nas-data/", True),
+            ("WebUI\\Address", "*", True),
+            ("WebUI\\Port", "18088", True),
+            ("WebUI\\ServerDomains", "*", True),
+            ("WebUI\\Username", "admin", True),
+        ],
+    }
+    if password_hash is not None:
+        required_by_section["Preferences"].append(
+            ("WebUI\\Password_PBKDF2", f'"{password_hash}"', True)
+        )
+
+    out_lines: list[str] = []
+    cur_section: str | None = None
+    seen_sections: set[str] = set()
+    seen_keys: dict[str, set[str]] = {sec: set() for sec in required_by_section}
+
+    def _flush_missing(sec: str | None) -> None:
+        if sec not in required_by_section:
+            return
+        for k, val, _force in required_by_section[sec]:
+            if k not in seen_keys[sec]:
+                out_lines.append(f"{k}={val}")
+                seen_keys[sec].add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            _flush_missing(cur_section)
+            cur_section = stripped[1:-1].strip()
+            seen_sections.add(cur_section)
+            out_lines.append(line)
+            continue
+        if cur_section in required_by_section and "=" in line and not stripped.startswith(("#", ";")):
+            key_part, _, _ = line.partition("=")
+            key_clean = key_part.strip()
+            matched_rule = next(
+                (r for r in required_by_section[cur_section] if r[0] == key_clean),
+                None,
+            )
+            if matched_rule is not None:
+                seen_keys[cur_section].add(key_clean)
+                if matched_rule[2]:
+                    out_lines.append(f"{key_clean}={matched_rule[1]}")
+                    continue
+        out_lines.append(line)
+
+    _flush_missing(cur_section)
+    for sec in ("LegalNotice", "Preferences"):
+        if sec not in seen_sections:
+            if out_lines and out_lines[-1].strip():
+                out_lines.append("")
+            out_lines.append(f"[{sec}]")
+            for k, val, _force in required_by_section[sec]:
+                out_lines.append(f"{k}={val}")
+    return "\n".join(out_lines) + "\n"
+
+
+def _has_qbittorrent_password_hash(ini_text: str) -> bool:
+    cur_section: str | None = None
+    for line in (ini_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            cur_section = stripped[1:-1].strip()
+            continue
+        if cur_section == "Preferences" and "=" in line and not stripped.startswith(("#", ";")):
+            k, _, v = line.partition("=")
+            if k.strip() == "WebUI\\Password_PBKDF2" and v.strip().strip('"'):
+                return True
+    return False
+
+
 class MotrixServerRpcDriver:
     """Loopback driver for `motrix-server:2.0.0-beta.40` operator HTTP RPC (`/rpc/command/:channel`, `/rpc/query/:channel`).
 
@@ -439,10 +626,14 @@ class MotrixServerRpcDriver:
         api_url: str = "http://127.0.0.1:8080",
         operator_token_file: Path | None = None,
         timeout_sec: float = 8.0,
+        host_data_root: Path | None = None,
+        container_download_root: str = "/downloads",
     ) -> None:
         self.api_url = (api_url or "").strip().rstrip("/")
         self.operator_token_file = operator_token_file
         self.timeout_sec = timeout_sec
+        self.host_data_root = host_data_root
+        self.container_download_root = container_download_root
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _read_operator_token(self) -> str | None:
@@ -545,19 +736,24 @@ class MotrixServerRpcDriver:
         return self._post_rpc("query", channel, args)
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+        effective_save_dir = _host_dir_to_container_path(
+            host_save_dir,
+            self.host_data_root,
+            self.container_download_root,
+        )
         if uri.lower().startswith("magnet:?"):
             req_payload: dict[str, Any] = {
                 "type": "bt",
                 "payload": {"kind": "magnet", "uri": uri},
                 "selectedFiles": [],
-                "saveDir": str(host_save_dir),
+                "saveDir": effective_save_dir,
                 "displayName": task_name,
             }
         else:
             req_payload = {
                 "type": "http",
                 "uris": [uri],
-                "saveDir": str(host_save_dir),
+                "saveDir": effective_save_dir,
                 "filename": task_name,
                 "headers": [],
             }
@@ -634,9 +830,19 @@ class MotrixServerRpcDriver:
         total_bytes = max(0, _safe_int(detail.get("totalBytes"), 0))
         downloaded_bytes = max(0, _safe_int(detail.get("downloadedBytes"), 0))
         raw_save_dir = detail.get("saveDir")
-        save_dir = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
+        save_dir_raw = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
+        save_dir = (
+            _container_path_to_host_path(save_dir_raw, self.host_data_root, self.container_download_root)
+            if save_dir_raw
+            else ""
+        )
         raw_final_path = detail.get("finalPath")
-        final_path = raw_final_path if isinstance(raw_final_path, str) and raw_final_path.strip() else ""
+        final_path_raw = raw_final_path if isinstance(raw_final_path, str) and raw_final_path.strip() else ""
+        final_path = (
+            _container_path_to_host_path(final_path_raw, self.host_data_root, self.container_download_root)
+            if final_path_raw
+            else ""
+        )
         raw_final_name = detail.get("finalName")
         final_name = raw_final_name if isinstance(raw_final_name, str) and raw_final_name.strip() else ""
 
@@ -652,11 +858,16 @@ class MotrixServerRpcDriver:
                 rel_or_abs = str(raw_rel_or_abs) if raw_rel_or_abs is not None else ""
                 if not rel_or_abs or not rel_or_abs.strip():
                     continue
-                f_path_obj = Path(rel_or_abs)
+                mapped_path = _container_path_to_host_path(
+                    rel_or_abs,
+                    self.host_data_root,
+                    self.container_download_root,
+                )
+                f_path_obj = Path(mapped_path)
                 resolved_str = (
-                    str(Path(save_dir) / rel_or_abs)
+                    str(Path(save_dir) / mapped_path)
                     if (save_dir and not f_path_obj.is_absolute())
-                    else rel_or_abs
+                    else mapped_path
                 )
                 raw_sz = f_entry.get("size")
                 parsed_sz = _safe_int(raw_sz, -1)
@@ -730,12 +941,16 @@ class QbittorrentWebApiDriver:
         timeout_sec: float = 8.0,
         poll_attempts: int = 16,
         poll_interval_sec: float = 0.15,
+        host_data_root: Path | None = None,
+        container_download_root: str = "/nas-data",
     ) -> None:
         self.api_url = (api_url or "").strip().rstrip("/")
         self.credentials_file = credentials_file
         self.timeout_sec = timeout_sec
         self.poll_attempts = max(1, int(poll_attempts))
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
+        self.host_data_root = host_data_root
+        self.container_download_root = container_download_root
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -774,6 +989,7 @@ class QbittorrentWebApiDriver:
             )
             try:
                 with self._opener.open(req, timeout=self.timeout_sec) as resp:
+                    resp_status = int(getattr(resp, "status", 200) or 200)
                     txt = resp.read(1024).decode("utf-8", errors="replace").strip()
             except Exception as exc:
                 if isinstance(exc, urllib.error.HTTPError):
@@ -783,7 +999,9 @@ class QbittorrentWebApiDriver:
                     "无法登录本机 qBittorrent Web API，请确认容器已启动",
                     int(HTTPStatus.SERVICE_UNAVAILABLE),
                 ) from exc
-            if txt.lower() != "ok.":
+            # qBittorrent v5.2+ returns HTTP 204 No Content with Set-Cookie on valid login;
+            # older versions return HTTP 200 "Ok." while invalid credentials return HTTP 200 "Fails.".
+            if not (resp_status == 204 or txt.lower() == "ok."):
                 raise SecurityBoundaryError(
                     "ENGINE_RPC_ERROR",
                     "本机 qBittorrent Web API 凭据校验未通过",
@@ -951,12 +1169,17 @@ class QbittorrentWebApiDriver:
         btih = _extract_btih_hex(uri)
         corr_tag = (correlation_tag or "").strip() or f"xmhub-{secrets.token_hex(8)}"
 
+        effective_save_path = _host_dir_to_container_path(
+            host_save_dir,
+            self.host_data_root,
+            self.container_download_root,
+        )
         _, body = self._request(
             "POST",
             "/api/v2/torrents/add",
             {
                 "urls": uri,
-                "savepath": str(host_save_dir),
+                "savepath": effective_save_path,
                 "rename": task_name,
                 "tags": corr_tag,
             },
@@ -1049,7 +1272,12 @@ class QbittorrentWebApiDriver:
         amount_left = _safe_int(t_info.get("amount_left"), -1)
         total_size = max(0, _safe_int(t_info.get("size") or t_info.get("total_size"), 0))
         raw_save_root = t_info.get("save_path")
-        save_root = raw_save_root if isinstance(raw_save_root, str) and raw_save_root.strip() else ""
+        save_root_raw = raw_save_root if isinstance(raw_save_root, str) and raw_save_root.strip() else ""
+        save_root = (
+            _container_path_to_host_path(save_root_raw, self.host_data_root, self.container_download_root)
+            if save_root_raw
+            else ""
+        )
 
         _, raw_files = self._request(
             "GET",
@@ -1100,20 +1328,40 @@ class QbittorrentWebApiDriver:
         }
 
 
-def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
+def build_default_download_driver(
+    provider_id: str,
+    *,
+    engine_config_dir: Path | None = None,
+    state_dir: Path | None = None,
+    host_data_root: Path | None = None,
+) -> DownloadEngineDriver:
     if provider_id == "motrix":
-        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "/data/motrix-server/data/operator-token").strip()
-        tok_path = Path(op_tok_env) if op_tok_env else None
+        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "").strip()
+        if op_tok_env:
+            tok_path: Path | None = Path(op_tok_env)
+        elif engine_config_dir is not None:
+            tok_path = engine_config_dir / "operator-token"
+        else:
+            tok_path = Path("/data/plugin/motrix/engine-config/operator-token")
         return MotrixServerRpcDriver(
             api_url=os.environ.get("MOTRIX_API_URL", "").strip() or "http://127.0.0.1:8080",
             operator_token_file=tok_path,
+            host_data_root=host_data_root,
+            container_download_root=str(MANAGED_ENGINE_SPECS["motrix"]["downloadMountTarget"]),
         )
     if provider_id == "qbittorrent":
         cred_env = os.environ.get("QBITTORRENT_CREDENTIALS_FILE", "").strip()
-        cred_path = Path(cred_env) if cred_env else None
+        if cred_env:
+            cred_path: Path | None = Path(cred_env)
+        elif state_dir is not None:
+            cred_path = state_dir / "qbittorrent-webui-credentials.json"
+        else:
+            cred_path = None
         return QbittorrentWebApiDriver(
             api_url=os.environ.get("QBITTORRENT_API_URL", "").strip() or "http://127.0.0.1:18088",
             credentials_file=cred_path,
+            host_data_root=host_data_root,
+            container_download_root=str(MANAGED_ENGINE_SPECS["qbittorrent"]["downloadMountTarget"]),
         )
     raise ValueError(f"Unsupported download provider: {provider_id!r}")
 
@@ -1385,6 +1633,129 @@ def _verify_engine_manifest_on_disk(
     return total_verified_bytes, verified_rel_paths
 
 
+
+def _default_sys_cmd_runner(argv: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"命令执行超时（>{int(timeout)}s）"
+    except OSError as exc:
+        return 126, "", str(exc)
+
+
+def validate_engine_image_ref(raw_ref: str) -> str:
+    cleaned = str(raw_ref or "").strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or ".." in cleaned
+        or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned)
+        or not ENGINE_IMAGE_REF_RE.fullmatch(cleaned)
+    ):
+        raise SecurityBoundaryError(
+            "INVALID_IMAGE_REF",
+            "容器镜像名称格式非法（仅允许字母、数字及 . _ / : @ -，且不能以 - 开头）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return cleaned
+
+
+def validate_rfc1918_bridge_cidr(raw_cidr: str) -> str:
+    cleaned = str(raw_cidr or "").strip()
+    try:
+        net = ipaddress.IPv4Network(cleaned, strict=False)
+    except ValueError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_BRIDGE_CIDR",
+            f"docker0 网段格式非法: {cleaned!r}",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if not (8 <= net.prefixlen <= 30) or not any(net.subnet_of(priv) for priv in _RFC1918_IPV4_NETS):
+        raise SecurityBoundaryError(
+            "INVALID_BRIDGE_CIDR",
+            f"docker0 网段 {net} 不在合法 RFC1918 私有地址范围内，已拒绝写入 NAT 规则",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return str(net)
+
+
+def _atomic_write_json_0600_fsync(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"目标状态文件为符号链接: {path}")
+    parent = path.parent
+    if parent.is_symlink():
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"目标状态目录为符号链接: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp_path = parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_masquerade_rule_active(iptables_s_out: str, cidr: str) -> bool:
+    for line in (iptables_s_out or "").splitlines():
+        parts = line.strip().split()
+        if not parts or parts[0] != "-A" or len(parts) < 2 or parts[1] != "POSTROUTING":
+            continue
+        has_cidr = False
+        has_not_docker0 = False
+        has_masq = False
+        for idx, tok in enumerate(parts):
+            if tok == "-s" and idx + 1 < len(parts):
+                try:
+                    if str(ipaddress.IPv4Network(parts[idx + 1], strict=False)) == cidr:
+                        has_cidr = True
+                except ValueError:
+                    pass
+            if tok == "!" and idx + 2 < len(parts) and parts[idx + 1] == "-o" and parts[idx + 2] == "docker0":
+                has_not_docker0 = True
+            if tok == "-j" and idx + 1 < len(parts) and parts[idx + 1] == "MASQUERADE":
+                has_masq = True
+        if has_cidr and has_not_docker0 and has_masq:
+            return True
+    return False
+
+
+def _parse_forward_policy(iptables_forward_out: str) -> str:
+    for line in (iptables_forward_out or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 3 and parts[0] == "-P" and parts[1] == "FORWARD":
+            return parts[2]
+    return "unknown"
+
+
 class DownloadBackend:
     """Zero-trust download task & speed limit backend for `qbittorrent` or `motrix`."""
 
@@ -1402,6 +1773,17 @@ class DownloadBackend:
         mount_checker: Callable[[Path], bool] = os.path.ismount,
         start_reconciler: bool = False,
         reconcile_poll_sec: float = 2.0,
+        docker_bin: str = "/data/docker/docker",
+        iptables_bin: str = "/usr/sbin/iptables",
+        ip_bin: str = "/usr/sbin/ip",
+        engine_config_dir: Path | None = None,
+        data_partition_probe_path: Path | None = None,
+        nat_state_file: Path | None = None,
+        docker_daemon_json: Path = DEFAULT_DOCKER_DAEMON_JSON,
+        ip_forward_file: Path = DEFAULT_IP_FORWARD_PROC,
+        cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_sys_cmd_runner,
+        disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+        http_long_op_wait_sec: float = 3.0,
     ) -> None:
         if provider_id not in VALID_DOWNLOAD_PROVIDERS:
             raise ValueError(f"Unsupported download provider: {provider_id!r}")
@@ -1411,6 +1793,32 @@ class DownloadBackend:
         self.verified_dir = ensure_private_dir(self.state_dir / "verified", mode=0o700)
         self.cleanup_manifests_dir = ensure_private_dir(self.state_dir / "cleanup_manifests", mode=0o700)
         self.state_file = self.state_dir / f"{provider_id}-state.json"
+        self.managed_engine_meta_file = self.state_dir / "managed-engine.json"
+        self.engine_config_dir = (
+            engine_config_dir if engine_config_dir is not None else (self.state_dir / "engine-config")
+        )
+        self.data_partition_probe_path = (
+            data_partition_probe_path if data_partition_probe_path is not None else self.state_dir
+        )
+        self.nat_state_file = (
+            nat_state_file
+            if nat_state_file is not None
+            else (self.state_dir / "xiaomi-docker-bridge-nat.json")
+        )
+        self.docker_bin = docker_bin
+        self.iptables_bin = iptables_bin
+        self.ip_bin = ip_bin
+        self.docker_daemon_json = docker_daemon_json
+        self.ip_forward_file = ip_forward_file
+        self.cmd_runner = cmd_runner
+        self.disk_usage_fn = disk_usage_fn
+        self.http_long_op_wait_sec = max(0.0, float(http_long_op_wait_sec))
+        self._engine_mutation_lock = threading.Lock()
+        self._engine_ops_lock = threading.Lock()
+        self._engine_operations: dict[str, dict[str, Any]] = {}
+        self._engine_op_order: list[str] = []
+        self._engine_op_events: dict[str, threading.Event] = {}
+        self._engine_op_threads: set[threading.Thread] = set()
         self.sandbox = DataPoolSandbox(
             pool_mount=pool_mount,
             owner_id=owner_id,
@@ -1462,6 +1870,18 @@ class DownloadBackend:
         self._wake_reconciler.set()
         if self._reconciler_thread is not None and self._reconciler_thread.is_alive():
             self._reconciler_thread.join(timeout=2.0)
+        with self._engine_ops_lock:
+            threads = list(self._engine_op_threads)
+        cur = threading.current_thread()
+        deadline = time.monotonic() + 2.0
+        for t in threads:
+            if t is cur:
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if t.is_alive():
+                t.join(timeout=rem)
 
     def _reconciler_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -3174,6 +3594,834 @@ class DownloadBackend:
             return {"ok": True, "deletedTaskId": task_id, "deferredFileCleanup": True}
 
 
+
+    # ------------------------------------------------------------------
+    # Managed Download Engine Controller & Opt-In docker0 Bridge NAT
+    # ------------------------------------------------------------------
+
+    def _engine_spec(self) -> dict[str, Any]:
+        return MANAGED_ENGINE_SPECS[self.provider_id]
+
+    def _public_engine_op_view(self, op: dict[str, Any]) -> dict[str, Any]:
+        view: dict[str, Any] = {
+            "ok": True,
+            "operationId": op["operationId"],
+            "kind": op["kind"],
+            "target": op["target"],
+            "operationStatus": op["status"],
+            "createdAtMs": op["createdAtMs"],
+            "updatedAtMs": op["updatedAtMs"],
+        }
+        if op.get("result") is not None:
+            view["result"] = copy.deepcopy(op["result"])
+        if op.get("error"):
+            view["error"] = op["error"]
+            view["errorCode"] = op.get("errorCode", "ENGINE_OPERATION_FAILED")
+        return view
+
+    def _create_engine_operation(self, *, kind: str, target: str) -> tuple[str, threading.Event]:
+        op_id = f"dl-op-{secrets.token_hex(6)}"
+        now_ms = int(self.wall_clock() * 1000)
+        ev = threading.Event()
+        with self._engine_ops_lock:
+            self._engine_operations[op_id] = {
+                "operationId": op_id,
+                "kind": kind,
+                "target": target,
+                "status": "running",
+                "createdAtMs": now_ms,
+                "updatedAtMs": now_ms,
+                "result": None,
+                "error": "",
+                "errorCode": "",
+            }
+            self._engine_op_order.append(op_id)
+            self._engine_op_events[op_id] = ev
+            while len(self._engine_op_order) > MAX_RETAINED_ENGINE_OPERATIONS:
+                oldest = self._engine_op_order.pop(0)
+                self._engine_operations.pop(oldest, None)
+                self._engine_op_events.pop(oldest, None)
+        return op_id, ev
+
+    def _finish_engine_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
+        with self._engine_ops_lock:
+            op = self._engine_operations.get(op_id)
+            if op is not None:
+                op["status"] = "succeeded"
+                op["updatedAtMs"] = int(self.wall_clock() * 1000)
+                op["result"] = copy.deepcopy(result)
+            ev = self._engine_op_events.get(op_id)
+        if ev is not None:
+            ev.set()
+
+    def _finish_engine_operation_error(self, op_id: str, exc: Exception) -> None:
+        code = exc.code if isinstance(exc, SecurityBoundaryError) else "ENGINE_OPERATION_FAILED"
+        msg = exc.message if isinstance(exc, SecurityBoundaryError) else str(exc)
+        status = exc.status if isinstance(exc, SecurityBoundaryError) else int(HTTPStatus.INTERNAL_SERVER_ERROR)
+        with self._engine_ops_lock:
+            op = self._engine_operations.get(op_id)
+            if op is not None:
+                op["status"] = "failed"
+                op["updatedAtMs"] = int(self.wall_clock() * 1000)
+                op["error"] = msg
+                op["errorCode"] = code
+                op["httpStatus"] = status
+            ev = self._engine_op_events.get(op_id)
+        if ev is not None:
+            ev.set()
+
+    def get_engine_operation(self, operation_id: str) -> dict[str, Any]:
+        cleaned = (operation_id or "").strip()
+        if not ENGINE_OP_ID_RE.fullmatch(cleaned):
+            raise SecurityBoundaryError(
+                "INVALID_OPERATION_ID",
+                "下载引擎操作 ID 格式非法",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        with self._engine_ops_lock:
+            op = self._engine_operations.get(cleaned)
+            if op is None:
+                raise SecurityBoundaryError(
+                    "OPERATION_NOT_FOUND",
+                    f"未找到下载引擎操作记录: {cleaned}",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            return self._public_engine_op_view(op)
+
+    def list_engine_operations(self) -> list[dict[str, Any]]:
+        with self._engine_ops_lock:
+            return [
+                self._public_engine_op_view(self._engine_operations[oid])
+                for oid in reversed(self._engine_op_order)
+                if oid in self._engine_operations
+            ]
+
+    def _run_tracked_engine_operation(
+        self,
+        *,
+        kind: str,
+        target: str,
+        runner_fn: Callable[[str], dict[str, Any]],
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        op_id, done_event = self._create_engine_operation(kind=kind, target=target)
+        err_box: list[Exception] = []
+        res_box: list[dict[str, Any]] = []
+
+        def _worker() -> None:
+            try:
+                res = runner_fn(op_id)
+                res_box.append(res)
+                self._finish_engine_operation_success(op_id, res)
+            except Exception as exc:
+                err_box.append(exc)
+                self._finish_engine_operation_error(op_id, exc)
+            finally:
+                with self._engine_ops_lock:
+                    self._engine_op_threads.discard(threading.current_thread())
+
+        worker = threading.Thread(
+            target=_worker,
+            name=f"{self.provider_id}-{kind}-{op_id[-6:]}",
+            daemon=True,
+        )
+        with self._engine_ops_lock:
+            self._engine_op_threads.add(worker)
+        try:
+            worker.start()
+        except Exception as exc:
+            with self._engine_ops_lock:
+                self._engine_op_threads.discard(worker)
+            self._finish_engine_operation_error(op_id, exc)
+            raise
+
+        effective_wait = (
+            self.http_long_op_wait_sec
+            if wait_timeout_sec is None
+            else min(30.0, max(0.0, float(wait_timeout_sec)))
+        )
+        if effective_wait > 0:
+            done_event.wait(timeout=effective_wait)
+        if done_event.is_set():
+            if err_box:
+                raise err_box[0]
+            if res_box:
+                return int(HTTPStatus.OK), res_box[0]
+        return int(HTTPStatus.ACCEPTED), {
+            "ok": True,
+            "accepted": True,
+            "operationId": op_id,
+            "operationStatus": "running",
+            "kind": kind,
+            "target": target,
+        }
+
+    def _probe_data_partition_space(self) -> dict[str, Any]:
+        probe_path = self.data_partition_probe_path
+        try:
+            usage = self.disk_usage_fn(probe_path)
+            free_bytes = max(0, int(usage.free))
+            total_bytes = max(0, int(usage.total))
+            return {
+                "probePath": str(probe_path),
+                "freeBytes": free_bytes,
+                "totalBytes": total_bytes,
+                "freeMiB": free_bytes // (1024 * 1024),
+                "minRequiredMiB": MIN_DATA_PARTITION_FREE_BYTES // (1024 * 1024),
+                "sufficient": free_bytes >= MIN_DATA_PARTITION_FREE_BYTES,
+                "available": True,
+            }
+        except OSError as exc:
+            return {
+                "probePath": str(probe_path),
+                "freeBytes": 0,
+                "totalBytes": 0,
+                "freeMiB": 0,
+                "minRequiredMiB": MIN_DATA_PARTITION_FREE_BYTES // (1024 * 1024),
+                "sufficient": False,
+                "available": False,
+                "error": str(exc),
+            }
+
+    def _inspect_managed_container(self) -> dict[str, Any]:
+        spec = self._engine_spec()
+        cname = str(spec["containerName"])
+        rc, out, err = self.cmd_runner([self.docker_bin, "inspect", cname], 10.0)
+        if rc != 0:
+            return {
+                "exists": False,
+                "running": False,
+                "status": "not_installed",
+                "image": "",
+                "ownershipVerified": False,
+                "labels": {},
+                "inspectError": (err or "").strip()[:200],
+            }
+        try:
+            parsed = json.loads(out)
+            entry = parsed[0] if isinstance(parsed, list) and parsed else (parsed if isinstance(parsed, dict) else {})
+        except ValueError:
+            entry = {}
+        state_obj = entry.get("State") if isinstance(entry.get("State"), dict) else {}
+        cfg_obj = entry.get("Config") if isinstance(entry.get("Config"), dict) else {}
+        labels = cfg_obj.get("Labels") if isinstance(cfg_obj.get("Labels"), dict) else {}
+        owned = (
+            str(labels.get(MANAGED_CONTAINER_LABEL_KEY, "")).strip().lower() == "true"
+            and str(labels.get(MANAGED_PROVIDER_LABEL_KEY, "")).strip() == self.provider_id
+        )
+        running = bool(state_obj.get("Running", False))
+        raw_status = str(state_obj.get("Status") or ("running" if running else "exited")).strip().lower()
+        return {
+            "exists": True,
+            "running": running,
+            "status": raw_status if owned else "external_conflict",
+            "image": str(cfg_obj.get("Image") or ""),
+            "ownershipVerified": owned,
+            "labels": {str(k): str(v) for k, v in labels.items()},
+            "inspectError": "",
+        }
+
+    def _detect_docker0_cidr(self) -> str | None:
+        # Primary: /usr/sbin/ip -4 -o addr show dev docker0
+        rc, out, _ = self.cmd_runner([self.ip_bin, "-4", "-o", "addr", "show", "dev", "docker0"], 8.0)
+        if rc == 0 and out:
+            match = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+/\d+)", out)
+            if match:
+                try:
+                    return validate_rfc1918_bridge_cidr(match.group(1))
+                except SecurityBoundaryError:
+                    pass
+        # Fallback: /data/docker/docker network inspect bridge
+        rc2, out2, _ = self.cmd_runner(
+            [self.docker_bin, "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Subnet}}"],
+            8.0,
+        )
+        if rc2 == 0 and out2.strip():
+            first_line = out2.strip().splitlines()[0].strip()
+            try:
+                return validate_rfc1918_bridge_cidr(first_line)
+            except SecurityBoundaryError:
+                pass
+        return None
+
+    def _read_nat_persisted_state(self) -> dict[str, Any] | None:
+        try:
+            if self.nat_state_file.is_symlink() or not self.nat_state_file.is_file():
+                return None
+            raw = read_private_json(self.nat_state_file)
+            return raw if isinstance(raw, dict) else None
+        except (OSError, SecurityBoundaryError):
+            return None
+
+    def probe_bridge_nat_preflight(self) -> dict[str, Any]:
+        daemon_iptables_false: bool | None = None
+        try:
+            if self.docker_daemon_json.is_file() and not self.docker_daemon_json.is_symlink():
+                daemon_doc = json.loads(self.docker_daemon_json.read_text(encoding="utf-8"))
+                if isinstance(daemon_doc, dict) and "iptables" in daemon_doc:
+                    daemon_iptables_false = daemon_doc.get("iptables") is False
+        except (OSError, ValueError):
+            daemon_iptables_false = None
+
+        ip_forward_enabled: bool | None = None
+        try:
+            if self.ip_forward_file.is_file() and not self.ip_forward_file.is_symlink():
+                ip_forward_enabled = self.ip_forward_file.read_text(encoding="utf-8").strip() == "1"
+        except OSError:
+            ip_forward_enabled = None
+
+        docker0_cidr = self._detect_docker0_cidr()
+        nat_rc, nat_out, _ = self.cmd_runner([self.iptables_bin, "-t", "nat", "-S", "POSTROUTING"], 8.0)
+        masquerade_active = (
+            _parse_masquerade_rule_active(nat_out, docker0_cidr)
+            if (nat_rc == 0 and docker0_cidr)
+            else False
+        )
+        fwd_rc, fwd_out, _ = self.cmd_runner([self.iptables_bin, "-S", "FORWARD"], 8.0)
+        forward_policy = _parse_forward_policy(fwd_out) if fwd_rc == 0 else "unknown"
+        persisted = self._read_nat_persisted_state()
+        persisted_enabled = bool(persisted and persisted.get("enabled") is True)
+        nat_needed = bool(daemon_iptables_false is True and not masquerade_active)
+        return {
+            "daemonIptablesFalse": daemon_iptables_false,
+            "ipForwardEnabled": ip_forward_enabled,
+            "docker0Cidr": docker0_cidr or "",
+            "masqueradeRuleActive": masquerade_active,
+            "forwardPolicy": forward_policy,
+            "persistedEnabled": persisted_enabled,
+            "natNeeded": nat_needed,
+            "stateFilePath": str(self.nat_state_file),
+        }
+
+    def get_managed_engine_status(self) -> dict[str, Any]:
+        spec = self._engine_spec()
+        d_rc, d_out, _ = self.cmd_runner([self.docker_bin, "version", "--format", "{{.Server.Version}}"], 8.0)
+        docker_ready = d_rc == 0
+        docker_ver = (d_out or "").strip().splitlines()[0].strip() if (docker_ready and d_out.strip()) else ""
+        container = self._inspect_managed_container()
+        meta = read_private_json(self.managed_engine_meta_file)
+        if not isinstance(meta, dict):
+            meta = None
+        disk = self._probe_data_partition_space()
+        bridge_nat = self.probe_bridge_nat_preflight()
+        can_manage = bool(container["exists"] and container["ownershipVerified"])
+        return {
+            "ok": True,
+            "providerId": self.provider_id,
+            "dockerReady": docker_ready,
+            "dockerVersion": docker_ver,
+            "managedEngine": {
+                "providerId": self.provider_id,
+                "containerName": spec["containerName"],
+                "defaultImage": spec["defaultImage"],
+                "recommendedImages": list(spec["recommendedImages"]),
+                "loopbackBind": spec["loopbackBind"],
+                "port": int(spec["port"]),
+                "memoryLimit": spec["memoryLimit"],
+                "pidsLimit": spec["pidsLimit"],
+                "readOnlyRootFs": bool(spec["readOnly"]),
+                "configDir": str(self.engine_config_dir),
+                "dataMountLogical": self.sandbox.default_logical_root,
+                "exists": bool(container["exists"]),
+                "running": bool(container["running"]),
+                "status": str(container["status"]),
+                "image": str(container["image"] or (meta or {}).get("image") or ""),
+                "ownershipVerified": bool(container["ownershipVerified"]),
+                "canStart": bool(can_manage and not container["running"]),
+                "canStop": bool(can_manage and container["running"]),
+                "canUninstall": bool(can_manage or (not container["exists"] and meta is not None)),
+                "metadataPresent": meta is not None,
+            },
+            "diskSpace": disk,
+            "bridgeNat": bridge_nat,
+            "operations": self.list_engine_operations(),
+        }
+
+    @staticmethod
+    def _detect_host_data_owner_ids(host_data_root: Path) -> tuple[int, int] | None:
+        if os.name == "nt":
+            return None
+        try:
+            st = os.lstat(host_data_root)
+        except OSError:
+            return None
+        if st.st_uid > 0 or st.st_gid > 0:
+            return int(st.st_uid), int(st.st_gid)
+        return None
+
+    def _sync_qbittorrent_managed_credentials(
+        self,
+        cfg_dir: Path,
+        owner_ids: tuple[int, int] | None,
+    ) -> None:
+        creds_path = (
+            self.driver.credentials_file
+            if isinstance(self.driver, QbittorrentWebApiDriver) and self.driver.credentials_file is not None
+            else (self.state_dir / "qbittorrent-webui-credentials.json")
+        )
+        qb_dir = cfg_dir / "qBittorrent"
+        qb_conf = qb_dir / "qBittorrent.conf"
+        for p in (creds_path, cfg_dir, qb_dir, qb_conf):
+            if p.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"qBittorrent 配置路径不允许为符号链接: {p}")
+        qb_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(qb_dir, 0o755)
+        except OSError:
+            pass
+
+        existing_creds = read_private_json(creds_path, default=None) if _path_present(creds_path) else None
+        creds_created = False
+        if (
+            isinstance(existing_creds, dict)
+            and isinstance(existing_creds.get("password"), str)
+            and existing_creds["password"].strip()
+        ):
+            username = str(existing_creds.get("username") or "admin").strip() or "admin"
+            password = str(existing_creds["password"])
+        else:
+            username = "admin"
+            password = secrets.token_urlsafe(24)
+            _atomic_write_json_0600_fsync(
+                creds_path,
+                {"username": username, "password": password},
+            )
+            creds_created = True
+
+        existing_ini = qb_conf.read_text(encoding="utf-8") if _path_present(qb_conf) else ""
+        pw_hash = (
+            _hash_qbittorrent_pbkdf2(password)
+            if (creds_created or not _has_qbittorrent_password_hash(existing_ini))
+            else None
+        )
+        updated_ini = _upsert_qbittorrent_ini(existing_ini, password_hash=pw_hash)
+        atomic_write_private_bytes(qb_conf, updated_ini.encode("utf-8"), mode=0o600)
+        if owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                os.chown(cfg_dir, owner_ids[0], owner_ids[1])
+                os.chown(qb_dir, owner_ids[0], owner_ids[1])
+                os.chown(qb_conf, owner_ids[0], owner_ids[1])
+            except OSError:
+                pass
+
+    def _build_managed_run_argv(
+        self,
+        *,
+        image_ref: str,
+        host_data_root: Path,
+        config_dir: Path,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> list[str]:
+        spec = self._engine_spec()
+        data_posix = host_data_root.as_posix()
+        cfg_posix = config_dir.as_posix()
+        if "/bak" in f"{data_posix}/" or "/bak" in f"{cfg_posix}/":
+            raise SecurityBoundaryError(
+                "FORBIDDEN_BAK_MOUNT",
+                "严禁挂载或访问 /nas/pool0/<owner>/bak 目录",
+                int(HTTPStatus.FORBIDDEN),
+            )
+        argv: list[str] = [
+            self.docker_bin,
+            "run",
+            "-d",
+            "--name",
+            str(spec["containerName"]),
+            "--restart",
+            "unless-stopped",
+            "--network",
+            "bridge",
+            "-p",
+            str(spec["loopbackBind"]),
+            "--security-opt",
+            "no-new-privileges:true",
+            "--cap-drop",
+            "ALL",
+            "--memory",
+            str(spec["memoryLimit"]),
+            "--pids-limit",
+            str(spec["pidsLimit"]),
+            "--label",
+            f"{MANAGED_CONTAINER_LABEL_KEY}=true",
+            "--label",
+            f"{MANAGED_PROVIDER_LABEL_KEY}={self.provider_id}",
+        ]
+        if owner_ids is not None and spec.get("matchHostDataOwner"):
+            argv.extend(["--user", f"{owner_ids[0]}:{owner_ids[1]}"])
+        if spec["readOnly"]:
+            argv.append("--read-only")
+            if spec["tmpfs"]:
+                argv.extend(["--tmpfs", str(spec["tmpfs"])])
+        for cap in spec["capAdd"]:
+            argv.extend(["--cap-add", str(cap)])
+        for env_kv in spec["extraEnv"]:
+            argv.extend(["-e", str(env_kv)])
+        if owner_ids is not None and self.provider_id == "qbittorrent":
+            argv.extend(["-e", f"PUID={owner_ids[0]}", "-e", f"PGID={owner_ids[1]}", "-e", "UMASK=007"])
+        mount_target = str(spec.get("configMountTarget") or "/config")
+        download_target = str(spec.get("downloadMountTarget") or "/downloads")
+        argv.extend(
+            [
+                "-v",
+                f"{data_posix}:{download_target}",
+                "-v",
+                f"{cfg_posix}:{mount_target}",
+                image_ref,
+            ]
+        )
+        return argv
+
+    def _resolve_deploy_image(self, *, image_ref: str = "", mirror_prefix: str = "") -> str:
+        spec = self._engine_spec()
+        base_image = (image_ref or "").strip() or str(spec["defaultImage"])
+        prefix = (mirror_prefix or "").strip().strip("/")
+        if prefix:
+            if "://" in prefix or any(ord(c) <= 32 for c in prefix) or prefix.startswith("-"):
+                raise SecurityBoundaryError(
+                    "INVALID_IMAGE_REF",
+                    "镜像加速前缀格式非法（仅允许域名与路径前缀，不含协议头与空格）",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            combined = f"{prefix}/{base_image.lstrip('/')}"
+        else:
+            combined = base_image
+        return validate_engine_image_ref(combined)
+
+    def deploy_managed_engine(
+        self,
+        *,
+        image_ref: str = "",
+        mirror_prefix: str = "",
+        _operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        final_image = self._resolve_deploy_image(image_ref=image_ref, mirror_prefix=mirror_prefix)
+        spec = self._engine_spec()
+        cname = str(spec["containerName"])
+        owns_op = _operation_id is None
+        if owns_op:
+            op_id, _ = self._create_engine_operation(kind="engine_deploy", target=final_image)
+        else:
+            op_id = _operation_id
+
+        acquired = self._engine_mutation_lock.acquire(blocking=False)
+        if not acquired:
+            exc = SecurityBoundaryError(
+                "ENGINE_OP_BUSY",
+                "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+            if owns_op:
+                self._finish_engine_operation_error(op_id, exc)
+            raise exc
+
+        try:
+            # 1. Enforce /data >= 768 MiB free space threshold BEFORE pulling image
+            disk = self._probe_data_partition_space()
+            if not disk["available"] or not disk["sufficient"]:
+                raise SecurityBoundaryError(
+                    "INSUFFICIENT_DATA_SPACE",
+                    f"/data 分区可用空间不足（当前 {disk['freeMiB']} MiB，低于最低门槛 {disk['minRequiredMiB']} MiB），已阻断镜像拉取以保护内置 eMMC。",
+                    int(HTTPStatus.INSUFFICIENT_STORAGE),
+                )
+
+            # 2. Enforce data pool readiness and strictly scoped mounts (never bak/)
+            self.sandbox.ensure_pool_ready()
+            host_data_root = self.sandbox.data_root
+            if self.engine_config_dir.is_symlink():
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "受管下载引擎配置目录不能为符号链接",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            owner_ids = self._detect_host_data_owner_ids(host_data_root)
+            if (
+                self.provider_id in ("qbittorrent", "motrix")
+                and os.name != "nt"
+                and hasattr(os, "geteuid")
+                and os.geteuid() == 0
+                and (owner_ids is None or owner_ids[0] <= 0 or owner_ids[1] <= 0)
+            ):
+                raise SecurityBoundaryError(
+                    "DATA_POOL_OWNER_UNKNOWN",
+                    "无法安全探测宿主机数据目录属主 UID/GID，已拒绝启动下载引擎容器以防止覆盖数据目录权限",
+                    int(HTTPStatus.CONFLICT),
+                )
+            cfg_mode = 0o750 if self.provider_id == "motrix" else 0o755
+            cfg_dir = ensure_private_dir(self.engine_config_dir, mode=cfg_mode)
+            if self.provider_id == "motrix" and owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    os.chown(cfg_dir, owner_ids[0], owner_ids[1])
+                except OSError:
+                    pass
+            elif self.provider_id == "qbittorrent":
+                self._sync_qbittorrent_managed_credentials(cfg_dir, owner_ids)
+
+            # 3. Refuse touching any pre-existing container lacking ownership labels
+            existing = self._inspect_managed_container()
+            if existing["exists"] and not existing["ownershipVerified"]:
+                raise SecurityBoundaryError(
+                    "UNMANAGED_CONTAINER_CONFLICT",
+                    f"检测到同名外部容器 {cname} 缺少受管所有权标签，已拒绝覆盖或接管外部自建容器。",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+            # 4. Pull target image (shell=False, fixed argv)
+            p_rc, _, p_err = self.cmd_runner([self.docker_bin, "pull", final_image], 600.0)
+            if p_rc != 0:
+                detail = (p_err or "").strip()[:220]
+                raise SecurityBoundaryError(
+                    "ENGINE_IMAGE_PULL_FAILED",
+                    f"拉取镜像 {final_image} 失败{f': {detail}' if detail else ''}",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+
+            # 5. Replace prior owned container cleanly (preserving /downloads and /config)
+            if existing["exists"] and existing["ownershipVerified"]:
+                rm_rc, _, rm_err = self.cmd_runner([self.docker_bin, "rm", "-f", cname], 30.0)
+                if rm_rc != 0:
+                    raise SecurityBoundaryError(
+                        "ENGINE_DEPLOY_FAILED",
+                        f"清理旧受管容器失败: {(rm_err or '').strip()[:200]}",
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    )
+
+            # 6. Start container with least-privilege flags & ownership labels
+            run_argv = self._build_managed_run_argv(
+                image_ref=final_image,
+                host_data_root=host_data_root,
+                config_dir=cfg_dir,
+                owner_ids=owner_ids,
+            )
+            r_rc, _, r_err = self.cmd_runner(run_argv, 60.0)
+            if r_rc != 0:
+                raise SecurityBoundaryError(
+                    "ENGINE_DEPLOY_FAILED",
+                    f"启动受管下载引擎容器失败: {(r_err or '').strip()[:220]}",
+                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                )
+
+            _atomic_write_json_0600_fsync(
+                self.managed_engine_meta_file,
+                {
+                    "providerId": self.provider_id,
+                    "containerName": cname,
+                    "image": final_image,
+                    "loopbackBind": spec["loopbackBind"],
+                    "configDir": str(cfg_dir),
+                    "dataRoot": str(host_data_root),
+                    "deployedAtMs": int(self.wall_clock() * 1000),
+                },
+            )
+            status_payload = self.get_managed_engine_status()
+            res = {
+                "ok": True,
+                "operationId": op_id,
+                "operationStatus": "succeeded",
+                "image": final_image,
+                "engineStatus": status_payload,
+            }
+            if owns_op:
+                self._finish_engine_operation_success(op_id, res)
+            return res
+        except Exception as exc:
+            if owns_op:
+                self._finish_engine_operation_error(op_id, exc)
+            raise
+        finally:
+            self._engine_mutation_lock.release()
+
+    def start_engine_deploy_operation(
+        self,
+        *,
+        image_ref: str = "",
+        mirror_prefix: str = "",
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        final_image = self._resolve_deploy_image(image_ref=image_ref, mirror_prefix=mirror_prefix)
+        return self._run_tracked_engine_operation(
+            kind="engine_deploy",
+            target=final_image,
+            wait_timeout_sec=wait_timeout_sec,
+            runner_fn=lambda op_id: self.deploy_managed_engine(
+                image_ref=final_image,
+                _operation_id=op_id,
+            ),
+        )
+
+    def managed_engine_action(self, *, action: str) -> dict[str, Any]:
+        cleaned = (action or "").strip().lower()
+        if cleaned not in ("start", "stop"):
+            raise SecurityBoundaryError(
+                "INVALID_ENGINE_ACTION",
+                "仅支持 start 或 stop 操作",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        spec = self._engine_spec()
+        cname = str(spec["containerName"])
+        acquired = self._engine_mutation_lock.acquire(blocking=False)
+        if not acquired:
+            raise SecurityBoundaryError(
+                "ENGINE_OP_BUSY",
+                "当前已有下载引擎操作正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+        try:
+            existing = self._inspect_managed_container()
+            if not existing["exists"]:
+                raise SecurityBoundaryError(
+                    "ENGINE_NOT_INSTALLED",
+                    "当前尚未部署受管下载引擎容器",
+                    int(HTTPStatus.CONFLICT),
+                )
+            if not existing["ownershipVerified"]:
+                raise SecurityBoundaryError(
+                    "CONTAINER_NOT_MANAGED",
+                    f"容器 {cname} 缺少受管所有权标签，已拒绝执行 {cleaned} 以防误操作外部自建容器",
+                    int(HTTPStatus.FORBIDDEN),
+                )
+            rc, _, err = self.cmd_runner([self.docker_bin, cleaned, cname], 30.0)
+            if rc != 0:
+                raise SecurityBoundaryError(
+                    "ENGINE_ACTION_FAILED",
+                    f"执行容器 {cleaned} 失败: {(err or '').strip()[:200]}",
+                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                )
+            return {
+                "ok": True,
+                "action": cleaned,
+                "engineStatus": self.get_managed_engine_status(),
+            }
+        finally:
+            self._engine_mutation_lock.release()
+
+    def uninstall_managed_engine(self) -> dict[str, Any]:
+        spec = self._engine_spec()
+        cname = str(spec["containerName"])
+        acquired = self._engine_mutation_lock.acquire(blocking=False)
+        if not acquired:
+            raise SecurityBoundaryError(
+                "ENGINE_OP_BUSY",
+                "当前已有下载引擎操作正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+        try:
+            existing = self._inspect_managed_container()
+            has_meta = self.managed_engine_meta_file.is_file() and not self.managed_engine_meta_file.is_symlink()
+            if existing["exists"] and not existing["ownershipVerified"]:
+                raise SecurityBoundaryError(
+                    "CONTAINER_NOT_MANAGED",
+                    f"检测到外部同名容器 {cname} 缺少受管所有权标签，已拒绝卸载以防误删用户自建容器",
+                    int(HTTPStatus.FORBIDDEN),
+                )
+            if not existing["exists"] and not has_meta:
+                raise SecurityBoundaryError(
+                    "ENGINE_NOT_INSTALLED",
+                    "当前未安装由本插件受管的下载引擎容器",
+                    int(HTTPStatus.CONFLICT),
+                )
+            if existing["exists"]:
+                rc, _, err = self.cmd_runner([self.docker_bin, "rm", "-f", cname], 30.0)
+                if rc != 0:
+                    raise SecurityBoundaryError(
+                        "ENGINE_UNINSTALL_FAILED",
+                        f"卸载受管容器失败: {(err or '').strip()[:200]}",
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    )
+            if has_meta:
+                self.managed_engine_meta_file.unlink(missing_ok=True)
+            return {
+                "ok": True,
+                "removed": True,
+                "preservedDataRoot": self.sandbox.default_logical_root,
+                "preservedConfigDir": str(self.engine_config_dir),
+                "engineStatus": self.get_managed_engine_status(),
+            }
+        finally:
+            self._engine_mutation_lock.release()
+
+    def set_bridge_nat_enabled(self, *, enabled: bool, confirm_nat_mutation: bool) -> dict[str, Any]:
+        if not isinstance(enabled, bool):
+            raise SecurityBoundaryError(
+                "INVALID_BOOLEAN",
+                "字段 enabled 必须为布尔值",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if confirm_nat_mutation is not True:
+            raise SecurityBoundaryError(
+                "NAT_CONFIRMATION_REQUIRED",
+                "修改宿主机 docker0 出网 NAT 规则必须经过机主显式二次确认（confirmNatMutation=true）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        acquired = self._engine_mutation_lock.acquire(blocking=False)
+        if not acquired:
+            raise SecurityBoundaryError(
+                "ENGINE_OP_BUSY",
+                "当前已有引擎或网络配置任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+            )
+        try:
+            cidr = self._detect_docker0_cidr()
+            if not cidr:
+                raise SecurityBoundaryError(
+                    "BRIDGE_CIDR_UNAVAILABLE",
+                    "未能探测到合法的 RFC1918 docker0 网段，已中止 NAT 规则变更",
+                    int(HTTPStatus.CONFLICT),
+                )
+            validated_cidr = validate_rfc1918_bridge_cidr(cidr)
+            rule_spec = ["-s", validated_cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
+            if enabled:
+                chk_rc, _, _ = self.cmd_runner(
+                    [self.iptables_bin, "-t", "nat", "-C", "POSTROUTING", *rule_spec],
+                    10.0,
+                )
+                if chk_rc != 0:
+                    add_rc, _, add_err = self.cmd_runner(
+                        [self.iptables_bin, "-t", "nat", "-A", "POSTROUTING", *rule_spec],
+                        10.0,
+                    )
+                    if add_rc != 0:
+                        raise SecurityBoundaryError(
+                            "BRIDGE_NAT_APPLY_FAILED",
+                            f"写入 docker0 POSTROUTING MASQUERADE 规则失败: {(add_err or '').strip()[:200]}",
+                            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                        )
+            else:
+                for _ in range(8):
+                    chk_rc, _, _ = self.cmd_runner(
+                        [self.iptables_bin, "-t", "nat", "-C", "POSTROUTING", *rule_spec],
+                        10.0,
+                    )
+                    if chk_rc != 0:
+                        break
+                    del_rc, _, del_err = self.cmd_runner(
+                        [self.iptables_bin, "-t", "nat", "-D", "POSTROUTING", *rule_spec],
+                        10.0,
+                    )
+                    if del_rc != 0:
+                        raise SecurityBoundaryError(
+                            "BRIDGE_NAT_REVOKE_FAILED",
+                            f"撤销 docker0 POSTROUTING MASQUERADE 规则失败: {(del_err or '').strip()[:200]}",
+                            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                        )
+            _atomic_write_json_0600_fsync(
+                self.nat_state_file,
+                {
+                    "enabled": bool(enabled),
+                    "docker0Cidr": validated_cidr,
+                    "updatedBy": self.provider_id,
+                    "updatedAtMs": int(self.wall_clock() * 1000),
+                },
+            )
+            return {
+                "ok": True,
+                "enabled": bool(enabled),
+                "docker0Cidr": validated_cidr,
+                "bridgeNat": self.probe_bridge_nat_preflight(),
+            }
+        finally:
+            self._engine_mutation_lock.release()
+
+
 class DownloadHTTPServer(ZeroTrustPluginHTTPServer):
     def __init__(
         self,
@@ -3248,6 +4496,23 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
                 HTTPStatus.OK,
                 {"ok": True, "directories": self.dl_server.backend.sandbox.list_directories(parent)},
             )
+            return
+        if sub_path == "/api/engine/status":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(HTTPStatus.OK, self.dl_server.backend.get_managed_engine_status())
+            return
+        if sub_path == "/api/engine/operations":
+            if not self._require_auth(mutate=False):
+                return
+            op_id = (params.get("id", [""])[0] or "").strip()
+            if op_id:
+                self._send_json(HTTPStatus.OK, self.dl_server.backend.get_engine_operation(op_id))
+            else:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "operations": self.dl_server.backend.list_engine_operations()},
+                )
             return
         super().handle_api_get(base_prefix, sub_path, query)
 
@@ -3324,6 +4589,61 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
 
+        if sub_path == "/api/engine/deploy":
+            if not self._require_auth(mutate=True, risk_weight=5):
+                return
+            body = self._read_json_object(
+                max_bytes=4096,
+                allowed_keys={"image", "mirrorPrefix", "waitTimeoutSec"},
+            )
+            raw_wait = body.get("waitTimeoutSec")
+            wait_sec: float | None = None
+            if raw_wait is not None:
+                if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(raw_wait) or raw_wait < 0:
+                    raise SecurityBoundaryError("INVALID_FIELD_TYPE", "字段 waitTimeoutSec 必须为非负数字", int(HTTPStatus.BAD_REQUEST))
+                wait_sec = float(raw_wait)
+            status_code, res = self.dl_server.backend.start_engine_deploy_operation(
+                image_ref=self._opt_str(body, "image"),
+                mirror_prefix=self._opt_str(body, "mirrorPrefix"),
+                wait_timeout_sec=wait_sec,
+            )
+            self._send_json(status_code, res)
+            return
+
+        if sub_path == "/api/engine/action":
+            if not self._require_auth(mutate=True, risk_weight=4):
+                return
+            body = self._read_json_object(max_bytes=2048, allowed_keys={"action"})
+            res = self.dl_server.backend.managed_engine_action(action=self._opt_str(body, "action"))
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/engine/uninstall":
+            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+                return
+            self._read_json_object(max_bytes=1024, allowed_keys=set())
+            res = self.dl_server.backend.uninstall_managed_engine()
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/engine/bridge-nat":
+            if not self._require_auth(mutate=True, risk_weight=6, destructive=True):
+                return
+            body = self._read_json_object(
+                max_bytes=2048,
+                allowed_keys={"enabled", "confirmNatMutation"},
+            )
+            enabled_val = body.get("enabled")
+            confirm_val = body.get("confirmNatMutation")
+            if not isinstance(enabled_val, bool):
+                raise SecurityBoundaryError("INVALID_BOOLEAN", "字段 enabled 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
+            res = self.dl_server.backend.set_bridge_nat_enabled(
+                enabled=enabled_val,
+                confirm_nat_mutation=(confirm_val is True),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
         super().handle_api_post(base_prefix, sub_path)
 
 
@@ -3350,6 +4670,22 @@ def run_download_cli(
     )
     parser.add_argument("--pool-mount", type=Path, default=Path(os.environ.get("POOL_MOUNT", "").strip() or "/nas/pool0"))
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
+    parser.add_argument("--docker-bin", default=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker")
+    parser.add_argument(
+        "--engine-config-dir",
+        type=Path,
+        default=Path(os.environ.get("ENGINE_CONFIG_DIR", "").strip() or f"/data/plugin/{provider_id}/engine-config"),
+    )
+    parser.add_argument(
+        "--nat-state-file",
+        type=Path,
+        default=Path(os.environ.get("BRIDGE_NAT_STATE_FILE", "").strip() or str(DEFAULT_BRIDGE_NAT_STATE_FILE)),
+    )
+    parser.add_argument(
+        "--data-partition-probe",
+        type=Path,
+        default=Path(os.environ.get("DATA_PARTITION_PROBE", "").strip() or "/data"),
+    )
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
     parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
@@ -3380,7 +4716,12 @@ def run_download_cli(
         optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
-    driver = build_default_download_driver(provider_id)
+    driver = build_default_download_driver(
+        provider_id,
+        engine_config_dir=args.engine_config_dir,
+        state_dir=args.state_dir,
+        host_data_root=args.pool_mount / owner_uid / "data",
+    )
     engine_api_url = str(getattr(driver, "api_url", "") or "")
     if engine_api_url:
         try:
@@ -3414,6 +4755,10 @@ def run_download_cli(
         require_pool_ready=True,
         require_pool_mount=not args.dev,
         start_reconciler=True,
+        docker_bin=args.docker_bin,
+        engine_config_dir=args.engine_config_dir,
+        nat_state_file=args.nat_state_file,
+        data_partition_probe_path=args.data_partition_probe,
     )
 
     try:

@@ -1,13 +1,15 @@
 [Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
-After=network.target
+RequiresMountsFor=/data
+After=local-fs.target network-online.target
 Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
-ConditionPathExists=/data/plugin/plugin-hub/state
+ConditionPathExists=/data/plugin/plugin-hub/current
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/data/plugin/plugin-hub/current
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
 
 [Install]

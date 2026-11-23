@@ -1,5 +1,5 @@
 import React, { StrictMode, useState } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider';
 import {
@@ -7,7 +7,11 @@ import {
   resolveInitialWorkbenchExecutionMode,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
-import { resolveWorkbenchRuntimeContext } from '../lib/workbenchClient';
+import {
+  PLUGIN_SESSION_HEADER_MAP,
+  resolveWorkbenchRuntimeContext,
+  setInlineWorkbenchRuntimeContext,
+} from '../lib/workbenchClient';
 
 export interface StandaloneWorkbenchMeta {
   pluginId: ManagedM5cPluginId;
@@ -17,10 +21,22 @@ export interface StandaloneWorkbenchMeta {
   port: number;
 }
 
+export interface M5cInlineMountContext {
+  basePath?: string;
+  marketPath?: string;
+  session?: string;
+  csrf?: string;
+  assetBase?: string;
+  shadowHost?: ShadowRoot | null;
+  onReturn?: (() => void) | null;
+}
+
 export interface WorkbenchShellProps {
   meta: StandaloneWorkbenchMeta;
   executionMode: WorkbenchExecutionMode;
   onExecutionModeChange?: (nextMode: WorkbenchExecutionMode) => void;
+  onReturn?: (() => void) | null;
+  themeTarget?: HTMLElement | ShadowRoot | null;
   children: React.ReactNode;
 }
 
@@ -28,9 +44,15 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   meta,
   executionMode,
   onExecutionModeChange,
+  onReturn,
+  themeTarget,
   children,
 }) => {
   const handleReturnToMarket = () => {
+    if (typeof onReturn === 'function') {
+      onReturn();
+      return;
+    }
     if (typeof window !== 'undefined' && window.frameElement?.classList.contains('managed-plugin-frame')) {
       try {
         window.parent.postMessage(
@@ -50,7 +72,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   };
 
   return (
-    <ThemeProvider>
+    <ThemeProvider themeTarget={themeTarget}>
       <div
         className="hg-app-shell"
         data-testid={`standalone-workbench-${meta.pluginId}`}
@@ -151,9 +173,16 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 interface StandaloneEntryRootProps {
   meta: StandaloneWorkbenchMeta;
   renderWorkbench: (executionMode: WorkbenchExecutionMode) => React.ReactNode;
+  onReturn?: (() => void) | null;
+  themeTarget?: HTMLElement | ShadowRoot | null;
 }
 
-const StandaloneEntryRoot: React.FC<StandaloneEntryRootProps> = ({ meta, renderWorkbench }) => {
+const StandaloneEntryRoot: React.FC<StandaloneEntryRootProps> = ({
+  meta,
+  renderWorkbench,
+  onReturn,
+  themeTarget,
+}) => {
   const [executionMode, setExecutionMode] = useState<WorkbenchExecutionMode>(() =>
     resolveInitialWorkbenchExecutionMode({
       isHubPreview: false,
@@ -166,20 +195,148 @@ const StandaloneEntryRoot: React.FC<StandaloneEntryRootProps> = ({ meta, renderW
       meta={meta}
       executionMode={executionMode}
       onExecutionModeChange={setExecutionMode}
+      onReturn={onReturn}
+      themeTarget={themeTarget}
     >
       {renderWorkbench(executionMode)}
     </WorkbenchShell>
   );
 };
 
+type PluginUiMountFn = (
+  root: Document | ShadowRoot | HTMLElement,
+  context?: M5cInlineMountContext,
+) => () => void;
+
+type GlobalWithRegistry = {
+  XiaomiNasPluginUI?: Record<string, { mount: PluginUiMountFn }>;
+  rawWindow?: GlobalWithRegistry;
+  proxyWindow?: GlobalWithRegistry;
+};
+
+export function registerGlobalWorkbenchMount(
+  pluginId: ManagedM5cPluginId,
+  mountFn: PluginUiMountFn,
+): void {
+  const targets: Array<GlobalWithRegistry | undefined> = [];
+  if (typeof globalThis !== 'undefined') {
+    targets.push(globalThis as unknown as GlobalWithRegistry);
+  }
+  if (typeof window !== 'undefined') {
+    const winObj = window as unknown as GlobalWithRegistry;
+    targets.push(winObj);
+    try {
+      if (winObj.rawWindow) {
+        targets.push(winObj.rawWindow);
+      }
+      if (winObj.proxyWindow) {
+        targets.push(winObj.proxyWindow);
+      }
+    } catch {
+      // Ignore sandbox getter errors when probing micro-app window bridges
+    }
+  }
+  const seen = new Set<GlobalWithRegistry>();
+  for (const target of targets) {
+    if (!target || seen.has(target)) {
+      continue;
+    }
+    seen.add(target);
+    try {
+      target.XiaomiNasPluginUI = target.XiaomiNasPluginUI ?? {};
+      target.XiaomiNasPluginUI[pluginId] = { mount: mountFn };
+    } catch {
+      // Ignore read-only global realm errors
+    }
+  }
+}
+
+export function isStandaloneM5cDocument(doc?: Document | null): boolean {
+  if (!doc || typeof doc.querySelector !== 'function') {
+    return false;
+  }
+  if (doc.querySelector('meta[name="hub-ui-engine"]')) {
+    return false;
+  }
+  const engine = doc
+    .querySelector<HTMLMetaElement>('meta[name="m5c-ui-engine"]')
+    ?.content?.trim();
+  if (engine !== 'react-hyperglass') {
+    return false;
+  }
+  return Boolean(
+    doc.querySelector('[data-m5c-workbench-root]') || doc.getElementById?.('root'),
+  );
+}
+
+export function createInlineWorkbenchMount(
+  meta: StandaloneWorkbenchMeta,
+  renderWorkbench: (executionMode: WorkbenchExecutionMode) => React.ReactNode,
+): PluginUiMountFn {
+  return (
+    root: Document | ShadowRoot | HTMLElement,
+    context: M5cInlineMountContext = {},
+  ): (() => void) => {
+    const container =
+      root instanceof HTMLElement
+        ? root
+        : ((root.querySelector('[data-m5c-workbench-root]') ??
+            root.querySelector('#root')) as HTMLElement | null);
+
+    if (!container) {
+      return () => {};
+    }
+
+    const shadowHost =
+      typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot
+        ? root
+        : (context.shadowHost ?? null);
+
+    const basePath = String(context.basePath ?? '').trim();
+    if (basePath) {
+      setInlineWorkbenchRuntimeContext(meta.pluginId, {
+        pluginId: meta.pluginId,
+        basePath,
+        marketPath: String(context.marketPath ?? '').trim() || '/',
+        sessionToken: String(context.session ?? '').trim(),
+        csrfToken: String(context.csrf ?? '').trim(),
+        sessionHeaderName: PLUGIN_SESSION_HEADER_MAP[meta.pluginId],
+        assetBase: context.assetBase,
+      });
+    }
+
+    const reactRoot: Root = createRoot(container);
+    reactRoot.render(
+      <StrictMode>
+        <StandaloneEntryRoot
+          meta={meta}
+          renderWorkbench={renderWorkbench}
+          onReturn={context.onReturn}
+          themeTarget={shadowHost}
+        />
+      </StrictMode>,
+    );
+
+    return () => {
+      setInlineWorkbenchRuntimeContext(meta.pluginId, null);
+      reactRoot.unmount();
+    };
+  };
+}
+
 export function mountStandaloneWorkbench(
   meta: StandaloneWorkbenchMeta,
   renderWorkbench: (executionMode: WorkbenchExecutionMode) => React.ReactNode,
 ): void {
-  if (typeof document === 'undefined') {
+  const inlineMount = createInlineWorkbenchMount(meta, renderWorkbench);
+  registerGlobalWorkbenchMount(meta.pluginId, inlineMount);
+
+  if (typeof document === 'undefined' || !isStandaloneM5cDocument(document)) {
     return;
   }
-  const container = document.getElementById('root');
+  const container =
+    (document.querySelector('[data-m5c-workbench-root]') as HTMLElement | null) ??
+    document.getElementById('root');
   if (!container) {
     return;
   }

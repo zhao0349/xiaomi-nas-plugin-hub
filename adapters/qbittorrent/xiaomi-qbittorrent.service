@@ -11,6 +11,7 @@ RuntimeDirectoryMode=0750
 UMask=0077
 Environment=NAS_USER_ID=__NAS_USER_ID__
 Environment=STATIC_DIR=/data/plugin/qbittorrent/current/ui
+Environment=QBITTORRENT_CREDENTIALS_FILE=/data/backup/plugins/qbittorrent/state/qbittorrent-webui-credentials.json
 ExecStart=/usr/bin/python3 /data/plugin/qbittorrent/current/server.py --host 127.0.0.1 --port 18122 --unix-socket /run/xiaomi-qbittorrent/http.sock --socket-group www-data --native-access-file /data/plugin/qbittorrent/native-access.json --proxy-token-file /data/plugin/qbittorrent/gateway-proxy-token
 Restart=on-failure
 RestartSec=3

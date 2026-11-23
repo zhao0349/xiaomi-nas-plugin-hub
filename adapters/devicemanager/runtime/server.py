@@ -2373,27 +2373,59 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return raw
 
     def _check_same_origin_headers(self) -> bool:
-        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-        if sec_site and sec_site not in ("same-origin", "none"):
-            return False
         origin_vals = self._header_values("Origin")
         host_vals = self._header_values("Host")
+        sec_site = self.headers.get("Sec-Fetch-Site", "")
         if len(origin_vals) > 1 or len(host_vals) > 1:
             return False
-        origin = origin_vals[0].strip() if origin_vals else ""
-        host = host_vals[0].strip() if host_vals else ""
-        if origin:
-            if origin.lower() == "null":
+        raw_origin = origin_vals[0] if origin_vals else ""
+        raw_host = host_vals[0] if host_vals else ""
+        if any(
+            ord(ch) < 32 or ord(ch) == 127
+            for val in (raw_origin, raw_host, sec_site)
+            for ch in val
+        ):
+            return False
+        origin = raw_origin.strip()
+        host = raw_host.strip()
+        sec = sec_site.strip().lower()
+        allow_app_host_origin = (
+            getattr(self, "server", None) is not None and self._current_channel() == "app_proxy"
+        )
+
+        if not allow_app_host_origin:
+            if sec and sec not in ("same-origin", "none"):
                 return False
+            if origin:
+                if origin.lower() == "null":
+                    return False
+                try:
+                    parsed_origin = urlparse(origin)
+                except ValueError:
+                    return False
+                if parsed_origin.scheme.lower() not in ("http", "https") or not parsed_origin.netloc:
+                    return False
+                if not host or parsed_origin.netloc.lower() != host.lower():
+                    return False
+            return True
+
+        if origin and origin.lower() != "null":
             try:
                 parsed_origin = urlparse(origin)
             except ValueError:
                 return False
-            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
+            scheme = (parsed_origin.scheme or "").lower()
+            if scheme in ("http", "https"):
+                if sec and sec not in ("same-origin", "none"):
+                    return False
+                if not parsed_origin.netloc or not host or parsed_origin.netloc.lower() != host.lower():
+                    return False
+                return True
+            if not re.fullmatch(r"^[A-Za-z][A-Za-z0-9+.-]*$", scheme) or not origin.lower().startswith(f"{scheme}://"):
                 return False
-            if not host or parsed_origin.netloc.lower() != host.lower():
-                return False
-        return True
+            return (not sec) or (sec in ("same-origin", "none", "cross-site"))
+
+        return (not sec) or (sec in ("same-origin", "none", "cross-site"))
 
     def _require_auth(self, mutate: bool = False) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):

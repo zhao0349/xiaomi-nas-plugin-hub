@@ -1,6 +1,6 @@
 # 开发交接
 
-**更新日期**：2026-11-21。PR #31 已完成 M5c 彻底收束（7 款第一方后端随签名包启用 + 7 份独立 React HyperGlass 前端工作台 live 全链路联调与构建闭环）及 M5d 终态验收（四端实时 Chromium 走查 25 幅截图 `--strict` 全绿与五维硬件资源边界验证），待 PR 审阅合流及后续获授权真机实机验收。
+**更新日期**：2026-11-23。PR #31 已合流至 `main`（`113f37c`），基于 `main` 完成 rebase 的实机验收分支 PR #32（`feat/rp05-hardware-acceptance`）已完成步骤 1–8 及第二轮洁净签名包 RP05 实机全链路自动化验收（`HW-01`~`HW-07` 与真实重启 `HW-09` 全数通过），并已在实机验证并合入下载引擎容器权限隔离修复（`2f0430b`）；当前等待机主完成客户端手工复核及 PR #32 CI/合流审阅。
 
 ---
 
@@ -35,7 +35,7 @@
   - 交付 [`hub/security.py`](../hub/security.py) 及 7 款第一方后端服务（`115sync`、`aliyundrivesync`、`pcbackup` 与零依赖单文件 PC 伴侣、`dockerctl`、`webdav`、`qbittorrent`、`motrix`），全链路补齐 SSRF/DNS Pinning、Compose 严格 AST 校验、数据池沙箱、分片增量账本、崩溃自愈与多轮独立复审加固。
   - `devicemanager` 升级至 `1.0.0-hub.5`，默认启用 `firstPartySocketBridge: true` 与每插件独立网关令牌，并兼容 PR #30 前存量状态与历史桥接单元的平滑无损迁移。
   - 目录构建器（[`scripts/build_catalog.py`](../scripts/build_catalog.py)）与发布校验器（[`scripts/verify_release.py`](../scripts/verify_release.py)）共用只读完整性校验 `verify_catalog_integrity()`，禁止构建空插件列表，崩溃恢复在所有预检前运行且绝不误删可发布备份。
-- **PR #31 · M5c 彻底收束与 M5d 全端收口（已完成开发与门禁验证；待 PR 审阅合流）**：
+- **PR #31 · M5c 彻底收束与 M5d 全端收口（已完成开发与门禁验证，已合流至 `main` `113f37c`）**：
   - **M5c 彻底收束**：完成 [`frontend/src/lib/workbenchClient.ts`](../frontend/src/lib/workbenchClient.ts)、[`frontend/src/lib/qrSvg.ts`](../frontend/src/lib/qrSvg.ts)（零依赖 ISO-18004 SVG 二维码）及全部 7 款工作台（`dockerctl`、`pcbackup`、`webdav`、`qbittorrent`、`motrix`、`115sync`、`aliyundrivesync`）`live` 模式与第一方后端零信任 API 全链路联调；扩展 [Vite 构建](../vite.config.mts) 在 7 个 `adapters/<id>/ui/` 输出严格单插件隔离的生产闭环（含 `assets/<id>.js`、`styles.css`、`theme-init.js` 与零内联脚本 CSP 入口页），并升级 [`hub/web/app.js`](../hub/web/app.js) 隐藏内嵌重复顶栏及打通同源 `postMessage`/主题同步。
   - **M5d 终态收口**：[M5d 审计报告](M5D_AUDIT_REPORT.md) 与 [`scripts/m5d_visual_walkthrough.py`](../scripts/m5d_visual_walkthrough.py) 已移除临时预览页并基于 7 款实建 UI 闭包及实时后端 HTTP 服务跑通四端 `--strict`（25 幅截图，含同源 `<iframe>` 内嵌返回闭环，`0` 溢出/`0` 未命名/`0` 低对比度/`0` JS 及 CSP 报错）；保留 RP05 五维硬件资源上限加固 [`tests/test_m5d_a11y_and_resource_bounds.py`](../tests/test_m5d_a11y_and_resource_bounds.py) 与完整门禁 [`tests/test_frontend_build_gate.py`](../tests/test_frontend_build_gate.py)、[`tests/test_m5c_packaged_backends.py`](../tests/test_m5c_packaged_backends.py)。
 
@@ -44,13 +44,14 @@
 - **七款第一方后端已打包启用**：每个包自带 `server.py`、所需的 `_vendor/hub` 模块和独立 React HyperGlass `ui/` 闭环。安装器按包启用专用 Unix socket，同时检查 socket 与回环 TCP 健康端口。生产 WebDAV 包仍需要经摘要校验的 ARM64 rclone，离线合约测试可省略它。
 - **前端接入闭环**：7 个 `adapters/<id>/ui/index.html` 均已接入各自独立打包的 `./assets/<id>.js`、`./styles.css`、`./theme-init.js`，保留 `plugin-base-path`、`plugin-market-path`、`csrf-token`、`session-token` 及 `m5c-ui-engine="react-hyperglass"` 元数据契约。固件网关与已登录 LAN 市场均提供 `/apps/<id>/`；Hub 内嵌 `<iframe>` 自动隐藏重复外层顶栏并通过同源 `postMessage` 与 `[data-return-to-market]` 返回插件市场。
 - **WebDAV 本地共享**：工作台 API 保存 HTTPS 和访客只读偏好；这些字段只描述配置。当前安装包提供远程 WebDAV 传输，未提供本地 5006 共享监听器。
-- **下载引擎**：Motrix 工作台回环探活端口为 `18123`，默认引擎端口为 `8080`。第一方安装、恢复与卸载仅管理工作台服务；Motrix Server 与 qBittorrent Web API 需要可用的外部引擎和相应凭据。
+- **Docker Compose 引擎**：仓库零捆绑二进制；[`hub/services/dockerctl_service.py`](../hub/services/dockerctl_service.py) 按序探测原生插件、受管二进制（`/data/plugin/dockerctl/bin/docker-compose`）与外部二进制，提供面向 RP05 `Docker 20.10.17` 默认锁定官方 ARM64 `v2.40.3`（SHA-256、SSRF/DNS Pinning、ELF64 AArch64 与 `version` 校验）及自定义 HTTPS 源的异步按需安装与受管卸载（保留 Compose YAML，不改 `/data/docker`）。
+- **下载引擎**：Motrix 工作台回环探活端口为 `18123`（默认引擎端口 `8080`），qBittorrent 工作台默认引擎端口为 `18088`。两款插件保持严格独立封装，[`hub/services/download_service.py`](../hub/services/download_service.py) 提供按需受管容器引擎控制器（仓库零捆绑镜像、`/data >= 768 MiB` 余量门禁、`bridge` 回环绑定、按引擎最小权限配置、绝不碰 `bak/`、所有权标签校验卸载保留数据），并通过 **`/nas-data` 挂载隔离（qBittorrent）**、宿主机非零 `(uid, gid)` 探测与 fail-closed `DATA_POOL_OWNER_UNKNOWN` 保护、`PUID`/`PGID`/`UMASK=007`（qBittorrent）与 `--user <uid>:<gid>`（Motrix）、qBittorrent PBKDF2/`HTTP 204` 登录、`DataPoolSandbox` 业务子目录属主继承以及双向 `/nas/pool0/<owner>/data` ↔ 容器路径映射彻底避免覆盖 NAS 数据目录权限；配套只读 NAT 预检与需显式二次确认（类 UAC）的可选 `docker0` MASQUERADE 写/删接口，同时继续兼容外部引擎连接。
 - **M5 云盘退出登录与账号隔离（115、阿里云盘）**：第一方后端（[`hub/services/cloudsync_service.py`](../hub/services/cloudsync_service.py)）已落地单活跃账号归属隔离、双模式退出（默认暂停保存断点 vs `wipeLocalData: true` 清理当前账号元数据/未完成产物并汇总已完成目录位置）、候选 App ID 内存先验后存、官方开放平台扫码协议与自动 `refreshToken` 续期；真实开放平台双账号并发/暂停续传及真实校验时点仍待获授权真实账号验收。
 
 ### 3. 尚未验证的真机与外部依赖条件
 
-- RP05（固件 `1.0.9.464`）真机部署、真机 `systemd`/`Nginx` 重载、设备管家以外子插件的实机部署与真实重启/OTA 验证。
-- 真实 Docker Daemon 容器拉取/Compose 启停、外部 WebDAV 服务端联调，以及 `115sync` / `aliyundrivesync` 真实开发者 App ID 与真实账号扫码授权与外网令牌刷新（离线与未授权环境下严格返回真实状态，绝不伪造成功）。
+- Windows 桌面客户端新版 Shadow DOM 内联路径（`b8b6f9a`）、手机端及 P2P/蜂窝远端链路的客户端人工走查（`HW-08`），以及 SMB 客户端视角的 `.xiaomi-pcbackup-staging` 默认隐藏可见性。
+- 外部真实 WebDAV 服务端双向同步，以及 `115sync` / `aliyundrivesync` 真实开发者 App ID 与真实账号扫码授权及外网令牌刷新（离线与未授权环境下严格返回真实状态，绝不伪造成功）。
 
 ---
 
@@ -58,12 +59,10 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态验收已全部完成并同步远端；下一位智能体在审阅/合流或获得真机授权后推进以下工作：
+PR #32（`feat/rp05-hardware-acceptance`）已完成步骤 1–8、第二轮洁净签名包实机全链路自动化验收（`HW-01`~`HW-07` 与真实重启 `HW-09` 全部通过，数据池 `1770 nassys:<owner>` 属主不变性闭环完成），详细脱敏实测见 [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md)。后续重点如下：
 
-1. **PR #31 审阅合流与发布构建**：
-   - 在 GitHub Checks 确认 Linux CI（含 POSIX Unix Socket 双入口 E2E、`test_frontend_build_gate.py`、`test_m5c_packaged_backends.py` 与 25 幅截图 `m5d_visual_walkthrough.py --strict`）全部通过后按授权合流 PR #31。
-2. **获明确真机授权后的实机验收与外部联调**：
-   - 按 [部署与回退计划](DEPLOYMENT.md) 与 [验证清单](VALIDATION.md) 在目标小米 NAS（RP05 / 固件 `1.0.9.464`）实机复验 `devicemanager` 以外 7 款独立插件的安装/升级/回退、真实 `Docker`/`WebDAV`/`qBittorrent`/`Motrix` 守护进程交互以及 `115sync`/`aliyundrivesync` 真实开放平台扫码与长期刷新流程。
+1. **客户端人工复核与外部条件收口（按需授权）**：跟进机主对 Windows 桌面端（`b8b6f9a`）、手机端、P2P/蜂窝与 SMB 隐藏目录的人工复核反馈；若有外部 WebDAV 与真实云盘账号授权，再补测 `HW-05`/`HW-07` 外部联调。
+2. **PR #32 CI 校验与合流准备**：确认 PR #32 在 GitHub Actions 全量门禁与独立复审通过后，待机主明确确认合流至 `main`。
 3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
@@ -71,9 +70,9 @@ PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态�
 | 类别 | 入口 | 说明 |
 | --- | --- | --- |
 | 架构与路线 | [架构与决策](ARCHITECTURE.md) · [路线图](ROADMAP.md) · [上游记录](UPSTREAMS.md) | 目录结构、注册表锁、重启恢复与上游许可审计 |
-| 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略与 RP05 宿主机限制 |
+| 安全与约束 | [零信任安全架构](SECURITY_ARCHITECTURE.md) · [安全缺口清单](SECURITY_AUDIT_GAP_LIST.md) · [运行环境限制](RUNTIME_CONSTRAINTS.md) | 认证边界、SSRF/沙箱策略、RP05 宿主机限制与桌面端实证约束 |
 | 前端与设计 | [UI/UX 设计规范](UI_UX_DESIGN.md) · [前端技术栈约定](FRONTEND_STACK.md) · [`frontend/`](../frontend/) | HyperGlass 规范、React/Vite 工程与构建门禁 |
-| 验收与部署 | [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 发布校验、升级回退、监控采样、UPS 策略与 M5d 四端视觉/无障碍/资源审计 |
+| 验收与部署 | [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md) · [部署与回退计划](DEPLOYMENT.md) · [验证清单](VALIDATION.md) · [设备管家整合](MONITORING_MERGE.md) · [M5d 审计报告](M5D_AUDIT_REPORT.md) | 实机阻断定位、U1-U8/U1b/U4c 实机结果表、步骤 5b–7 细化方案、发布校验与 M5d 审计 |
 | 历史实机记录 | [RP05 验收交接](RP05-ACCEPTANCE-HANDOFF.md) · [单入口验收](NATIVE_ENTRY.md) · [旧前端验收](LEGACY_CLIENT_ACCEPTANCE.md) | RP05 实机联调与旧客户端兼容验收档案 |
 | 核心后端代码 | [`hub/`](../hub/) · [`hub/services/`](../hub/services/) · [`adapters/`](../adapters/) | 安装器、网关、安全原语、7 款业务服务与插件模板 |
 | 构建与测试 | [`scripts/build_catalog.py`](../scripts/build_catalog.py) · [`scripts/verify_release.py`](../scripts/verify_release.py) · [`tests/`](../tests/) | 离线目录构建、发布完整性校验与全量回归测试 |
@@ -81,6 +80,24 @@ PR #31（`feat/m5d-visual-a11y-perf`）规定的 M5c 彻底收束与 M5d 终态�
 ---
 
 ## 四、更新日志
+
+### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-23）
+
+- 2026-11-23 18:45:41 提交2f0430b ：修复 受管下载引擎在实机运行中出现的宿主机数据目录属主覆盖、Motrix 写入权限/配置挂载与 qBittorrent v5.2 登录兼容问题，改将 qBittorrent 数据卷隔离挂载至 `/nas-data` 并对双引擎启用 fail-closed 属主校验与 `PUID`/`PGID`/`UMASK=007`，支持 Motrix `--user`、`/data` 挂载及业务子目录属主继承并兼容 `HTTP 204` 登录响应，同时完成第二轮洁净签名包 `HW-01`~`HW-07` 与 `HW-09` 实机验收
+- 2026-11-23 00:59:20 提交b7faee2 ：新增 qbittorrent 与 motrix 独立受管容器引擎控制器（/data 余量校验、按引擎最小权限、所有权标签卸载保留数据）及只读预检 + 类 UAC 二次确认可选 docker0 NAT 接口并重编双插件 UI（步骤 7）
+- 2026-11-23 00:38:37 提交5bb2d93 0d5650e ：新增 dockerctl Compose 引擎探测与官方 ARM64 v2.40.3（SHA-256、SSRF/DNS Pinning、ELF64 与 version 校验）及自定义 HTTPS 源异步按需安装、受管卸载与前端交互并重编 UI（步骤 6）
+- 2026-11-22 23:04:58 提交cf92a05 ：新增 /etc/cron.d/xiaomi-plugin-hub-restore 与 boot-restore.sh @reboot 开机恢复闭环、卸载清理及 restore_managed 持久化可选 docker0 Bridge NAT 幂等重放（步骤 5b）
+- 2026-11-22 21:17:54 提交4a50bdd ：新增 步骤 5b、6、7 细化实施方案定稿并同步交接任务清单
+- 2026-11-22 20:56:01 提交fabd6cb ：新增 RP05 两次重启对照（`U1b` `crond` `@reboot` 恢复全链路）、三阶段 bridge NAT 对照（`U4c`）、真实浏览器 TOTP `aal2` 与安卓 `391px` 溢出复验回填
+- 2026-11-22 20:22:38 提交752210c ：修复 市场与恢复 systemd 单元缺少 `RequiresMountsFor=/data`、默认 `PATH` 与恢复后拉起市场服务的问题（步骤 5a）
+- 2026-11-22 19:05:37 提交881ed40 ：修复 PC 备份跨目录暂存触发 `EXDEV` 退化复制的问题，改为备份目标目录内按需点目录暂存以恢复 O(1) `os.replace`（步骤 4）
+- 2026-11-22 15:21:12 提交a9910eb ：优化 PR #32 规划口径，校准步骤 3 类 UAC 可选 TOTP 原则、明确步骤 7 可选 NAT 策略并补充 `U1b`/`U4c` 实机探测清单
+- 2026-11-22 14:16:44 提交86fbb3e ：新增 RP05 实机 `U1-U8` 六项只读采证、四项受控检测及三端写操作请求核实结果脱敏回填
+- 2026-11-22 14:00:27 提交b8b6f9a ef64407 ：新增 前端三端宿主 `switch` 分流（`desktop_micro_app` Shadow DOM 内联挂载、`lan_browser` 直开、`mobile_app_webview` 保持同源 `iframe`）并补全 `dockerctl` 桌面内联走查门禁
+- 2026-11-22 13:55:01 提交f3ed514 ：新增 插件中心默认独立 HTTPS LAN 监听（`0.0.0.0:18443`）与持久化自签 ECDSA P-256 证书接入
+- 2026-11-22 09:28:15 提交501c542 05ba89b ：新增 Windows 小米智能存储桌面端（1.0.9 / extVersion 503）运行限制实证、三端入口 `switch` 分流方案及 `U1-U8` 实机能力边界查证手册
+- 2026-11-22 09:28:15 提交386f290 ：修复 Windows 小米 App 经 `app_proxy` 发起写操作触发 `Cross-origin request denied` 的问题，改为按通道 `switch` 放行应用宿主非网页来源（保持 `lan_direct`/`lan_panel` 严格同源及外部 `http(s)://` 拦截）并补充零敏感 403 脱敏日志
+- 2026-11-22 09:28:15 提交7536aad 9ac1b93 ：新增 RP05 固件 `1.0.9.464` M5 首轮全量实机检查矩阵，记录 `HW-01`~`HW-09` 实测证据与开机恢复、桌面 App 空白、跨源拒绝、默认 LAN 入口、PC 备份 `EXDEV` 及外置引擎等阻断项
 
 ### M5c 彻底收束与 M5d 全端视觉/无障碍/资源加固（PR #31，2026-11-17 — 2026-11-21）
 
