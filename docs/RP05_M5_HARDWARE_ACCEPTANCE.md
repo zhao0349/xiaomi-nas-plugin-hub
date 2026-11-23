@@ -29,15 +29,15 @@
 
 | 编号 | 验收域 | 核心验证点 | 当前状态 |
 | --- | --- | --- | --- |
-| `HW-01` | 官方应用共存与 Hub 双入口 | 官方应用市场、`xunlei`/`baidunetdisk` 等官方条目正常，社区插件中心经固件网关与局域网直连（口令/TOTP 登录、登出）双通道可用，认证与 CSRF 边界有效 | 部分通过，默认 LAN 入口缺失 |
-| `HW-02` | 设备管家（`devicemanager`） | 全新安装基线签名包 `1.0.0-hub.6`，CPU/内存/存储/网络/IO/温度与 24h 曲线实机采样正常，`SMART` 轮询尊重 `standby` 不唤醒休眠机械盘，UPS 策略开关响应与状态同步正常 | 部分通过，App 写操作失败 |
-| `HW-03` | `dockerctl` 容器管理 | 受管 Unix Socket 与健康端口探活，总览、日志、镜像排序、安全允许列表内 Compose 部署与操作正常，对 `miot_central`（别名/短长 ID/批量操作/重启策略降级）严格阻断 | 部分通过，Compose 不可用 |
-| `HW-04` | `pcbackup` PC 增量备份 | 单文件本机伴侣配对、桌面文件夹选择、`/nas/pool0/.xiaomi-plugin-hub-staging/` 外挂池暂存与 O(1) 提交晋升、断点续传、Type B 完成确认与 `.del` 删源保护 | 部分通过，O(1) 晋升失败 |
-| `HW-05` | `webdav` 文件同步 | 合法远程 WebDAV 连接保存与凭据源绑定、目录浏览、双向定时同步与 `rclone` 并发/容量阈值护栏（注：当前仅提供远程同步，不含本地 5006 共享监听） | 基础检查通过，远端同步未测 |
-| `HW-06` | `qbittorrent` & `motrix` 下载 | 外接下载引擎/凭据配置下，真实任务添加、限速步进、暂停/恢复、落盘完整性校验（Type B 未校验前保持进行中确认态）与安全删除不误删兄弟目录 | 基础检查通过，真实下载未测 |
-| `HW-07` | `115sync` & `aliyundrivesync` 云盘同步 | 真实开放平台 App ID 先验后存、SVG 二维码扫码授权、按 `account_id` 严格隔离、断点续传、令牌自动刷新以及双模式安全退出（暂停保断点 vs 勾选清理本地状态） | 基础检查通过，账号流程跳过 |
-| `HW-08` | 四类真实客户端 UI 与导航 | PC 小米 NAS App、移动端 小米 NAS App WebView、桌面端 Chromium、移动端 Chromium 下：无双顶栏（`m5c-ui-engine` 内嵌去重）、深浅色联动、「返回插件市场」闭环、窄屏 `0px` 横向溢出、独立单插件无串栏 | 部分通过，Windows App 工作台空白 |
-| `HW-09` | 生命周期、重启恢复与硬件开销 | 本轮验证全新安装与卸载，卸载不误删用户数据池、清理自身凭据并阻止旧恢复服务复活，授权重启后按需自启，`top`/`free`/`iostat` 观测 `/data` 零负载暂存且内存安全富余 | 未通过，整机重启后未自启 |
+| `HW-01` | 官方应用共存与 Hub 双入口 | 官方应用市场、`xunlei`/`baidunetdisk` 等官方条目正常，社区插件中心经固件网关与局域网直连（口令/TOTP 登录、登出）双通道可用，认证与 CSRF 边界有效 | **第二轮实机通过**（默认 LAN HTTPS `:18443`、8 路由、`aal1`/`aal2` TOTP、CSRF 403、CGI/`native-read.lua` 闭环） |
+| `HW-02` | 设备管家（`devicemanager`） | 全新安装基线签名包 `1.0.0-hub.6`，CPU/内存/存储/网络/IO/温度与 24h 曲线实机采样正常，`SMART` 轮询尊重 `standby` 不唤醒休眠机械盘，UPS 策略开关响应与状态同步正常 | **第二轮实机通过**（实机采样 + `standbyProtected: true` + `app_proxy` UPS 写往返 `200` 与 `lan_panel` 跨源 `403`） |
+| `HW-03` | `dockerctl` 容器管理 | 受管 Unix Socket 与健康端口探活，总览、日志、镜像排序、安全允许列表内 Compose 部署与操作正常，对 `miot_central`（别名/短长 ID/批量操作/重启策略降级）严格阻断 | **第二轮实机通过**（官方容器 `403` 阻断；镜像源+官方摘要安装 Compose `v2.40.3` 并在 `Docker 20.10.17` 实测 `up`/卸载） |
+| `HW-04` | `pcbackup` PC 增量备份 | 单文件本机伴侣配对、桌面文件夹选择、目标目录内隐藏点目录暂存与 O(1) 提交晋升、断点续传、Type B 完成确认与 `.del` 删源保护 | **第二轮实机通过**（`/api/select-folder` `403`、`.xiaomi-pcbackup-staging` 列表隐藏、同盘 O(1) `os.replace` 同 inode、二次增量跳过 + `.del`） |
+| `HW-05` | `webdav` 文件同步 | 合法远程 WebDAV 连接保存与凭据源绑定、目录浏览、双向定时同步与 `rclone` 并发/容量阈值护栏（注：当前仅提供远程同步，不含本地 5006 共享监听） | **基础检查通过**（`poolReady` + `rclone v1.75.0`；外部远端服务端联调待测） |
+| `HW-06` | `qbittorrent` & `motrix` 下载 | 受管容器引擎/外接引擎下，真实任务添加、限速步进、暂停/恢复、落盘完整性校验（Type B 未校验前保持进行中确认态）、安全删除与宿主机目录属主不变性 | **第二轮实机通过**（UAC NAT + 双容器最小权限部署 + `/nas-data` 隔离 + 真实 HTTPS Type B 下载 + `1770 nassys:<owner>` 属主不变性闭环） |
+| `HW-07` | `115sync` & `aliyundrivesync` 云盘同步 | 真实开放平台 App ID 先验后存、SVG 二维码扫码授权、按 `account_id` 严格隔离、断点续传、令牌自动刷新以及双模式安全退出（暂停保断点 vs 勾选清理本地状态） | **基础检查通过**（状态接口与 `poolReady` `200`；真实账号授权与传输流程跳过） |
+| `HW-08` | 四类真实客户端 UI 与导航 | PC 小米 NAS App、移动端 小米 NAS App WebView、桌面端 Chromium、移动端 Chromium 下：无双顶栏（`m5c-ui-engine` 内嵌去重）、深浅色联动、「返回插件市场」闭环、窄屏 `0px` 横向溢出、独立单插件无串栏 | **部分通过**（安卓客户端已测，Windows 桌面内联 `b8b6f9a` / P2P / 蜂窝 / SMB 可见性待手工复核） |
+| `HW-09` | 生命周期、重启恢复与硬件开销 | 全新安装与卸载（卸载不误删用户数据池、清理自身凭据并阻止旧恢复服务复活），真实重启后 `cron @reboot` 零干预自启与可选 NAT 重放，资源占用观测 | **第二轮实机通过**（真实 `systemctl reboot` 后 9 服务 + `:18443` + NAT 自动恢复，`nginx -t` 与官方 `.list` 零漂移） |
 
 ---
 
@@ -81,10 +81,10 @@
 | **步骤 2** | `HW-03` / `HW-08`（桌面工作台空白） | 前端按宿主环境 3 路 `switch`：① `desktop_micro_app` 专属走 7 款 M5c Shadow DOM 内联适配器挂载（显式透传 `assetBase`、跨全局域解析 `XiaomiNasPluginUI`、防劫持市场根 DOM、`appendChild`/`ignore="true"`、恢复 `user-select`/`focus-visible`、`onReturn()` 回调返回）；② `lan_browser` 保留独立页面直开（保留原生多标签/历史/安全上下文特性）；③ `mobile_app_webview` 保留已实测通过的同源 `<iframe>` 并补齐 `frame.src` 基址解析。 | **代码已提交 `b8b6f9a` / `ef64407`**（新版桌面路径待实机复验） |
 | **步骤 3** | `HW-01`（缺默认 LAN 入口） | [市场服务](../hub/server.py) 与 [市场 unit](../adapters/hub-store/xiaomi-plugin-hub.service) 默认新增独立 HTTPS LAN 业务监听（`0.0.0.0:18443`，首次启动自动生成持久化自签 ECDSA P-256 证书并支持自定义证书），强制口令 + 可选 TOTP 登录（遵循 [零信任安全架构规范](SECURITY_ARCHITECTURE.md) 公理三类 UAC 原则：未启用 TOTP 时凭口令获 `aal1` 知情放行，已启用 TOTP 时严验 `aal2` 防静默降级）并经 `lan_panel` 令牌透传子插件，原 `127.0.0.1:18119` 保持纯 `health_only=True`。 | **代码已提交 `f3ed514`**，隔离实例直连登录/登出成功（`aal1` 符合 UAC 基线）；临时账号启用 TOTP 后通过真实浏览器复验（`aal2`） |
 | **步骤 4** | `HW-04`（PC 备份 `EXDEV`） | 将 [PC 备份后端](../hub/services/pcbackup_service.py) 活跃分片暂存迁至 `<host_target_root>/.xiaomi-pcbackup-staging/<session_id>/`（仅上传写入时按需创建、提交/清理自动移除空父目录、`DataPoolSandbox.list_directories` 过滤隐藏点目录并禁止路径声明碰撞），依据 `U3b` 实测结果恢复同目标目录内的 O(1) `os.replace`，保留流式原子复制兜底。 | 代码已提交 `881ed40`，完整备份链待正式包复验 |
-| **步骤 5** | `HW-09`（重启未自启） | 拆分为两步推进：**步骤 5a**（代码侧已知恢复缺口修补：补充 `RequiresMountsFor=/data`、`ConditionPathExists=/data/plugin/plugin-hub/current`、`restore_managed()` 拉起市场服务、原位部署恢复 unit 与按 `U7` 使用显式工具路径，保持 `Type=oneshot` 不使用 `Restart=always`）；**步骤 5b**（安装 `/etc/cron.d/xiaomi-plugin-hub-restore` + `boot-restore.sh` `@reboot` 恢复与卸载清理闭环，并结合 `restore_managed()` 幂等重放持久化开启的可选 `docker0` NAT 规则）。 | **代码已提交（5a `752210c`、5b `cf92a05`）**，离线单测与 GitHub Actions CI 全绿；待获明确授权后以正式签名包执行整机重启复验 |
-| **步骤 6** | `HW-03`（缺 Compose） | 仓库不打包二进制。[Docker 服务](../hub/services/dockerctl_service.py) 与 [Docker 工作台](../frontend/src/workbenches/DockerWorkbench.tsx) 新增 Compose 引擎探测（原生插件 / 受管二进制 / 外部二进制），面向 RP05 `Docker 20.10.17`（API `1.41`）默认锁定官方 ARM64 `docker/compose v2.40.3`（附默认 SHA-256 校验，不默认使用 `v5.x`）并支持自定义 HTTPS 源与可选用户摘要，提供 NAS 联网异步一键拉取安装至 `/data/plugin/dockerctl/bin/docker-compose`（HTTPS-only、SSRF/DNS Pinning、系统 CA、`128 MiB` 上限、ELF64 AArch64 与 `version` 校验，不改 `/data/docker`）；仅对受管引擎提供卸载且保留 YAML。 | **代码已提交（`5bb2d93` / `0d5650e`）**，`adapters/dockerctl/ui/` 已同步重编，离线单测与 GitHub Actions CI 全绿；与 RP05 `Docker 20.10.17` 真实 `compose up` 兼容性待获明确授权后实机复验 |
-| **步骤 7** | `HW-06`（下载引擎） | 仓库不打包镜像。[下载服务](../hub/services/download_service.py) 与 [下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增受管引擎控制器，内置推荐官方源（qBittorrent `lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474` / `latest`、Motrix `ghcr.io/agalwood/motrix-server:2.0.0-beta.40`）并支持自定义镜像/加速源；拉取前校验 `/data >= 768 MiB` 余量，坚持 `bridge` 隔离 + `127.0.0.1` 回环绑定 + 按引擎最小权限配置（Motrix 启用 `--read-only --tmpfs --cap-drop ALL`，qBittorrent 保留 `s6` 所需最小 4 项 init 能力，均保持非特权、`no-new-privileges`、内存/进程上限且绝不碰 `bak/`）；后端提供只读 NAT 预检，并额外提供需机主界面显式二次确认（类 UAC）的受控接口，仅针对经校验 RFC1918 `docker0` 网段写/删单条 `POSTROUTING MASQUERADE`（**绝不修改 `FORWARD`**），并持久化授权开关（默认 `false`，开启后由步骤 5b 开机重放，撤销即停）；仅对带所有权标签的容器开放卸载并保留数据与配置。 | **代码已提交 `b7faee2`**（`U4c` 已确认单条 NAT 生效），`adapters/qbittorrent/ui/` 与 `adapters/motrix/ui/` 已同步重编，离线单测与 GitHub Actions CI 全绿；真实 BT/HTTP/磁力下载与 UAC NAT 开关待获明确授权后实机复验 |
-| **步骤 8** | 离线与复验收口 | 完成上述开发与全量离线门禁（`npm run lint`、`npm run test:unit`、`npm run build`、`python -X utf8 -m unittest discover -s tests -v`），更新实机验收清单并待明确授权后开展下轮 RP05 复验（含桌面端 `b8b6f9a`、正式包重启恢复、Compose `v2.40.3` 与下载引擎实测、P2P/蜂窝、SMB 点目录隐藏与剪贴板/导出端到端）。 | **离线门禁与文档收口已完成**（前端 `lint`/`test:unit`/`build`、后端全量单测、M5d 四端视觉/无障碍走查、离线目录构建与恢复 E2E 均已通过）；下轮 RP05 正式签名包实机复验待机主明确授权后执行 |
+| **步骤 5** | `HW-09`（重启未自启） | 拆分为两步推进：**步骤 5a**（代码侧已知恢复缺口修补：补充 `RequiresMountsFor=/data`、`ConditionPathExists=/data/plugin/plugin-hub/current`、`restore_managed()` 拉起市场服务、原位部署恢复 unit 与按 `U7` 使用显式工具路径，保持 `Type=oneshot` 不使用 `Restart=always`）；**步骤 5b**（安装 `/etc/cron.d/xiaomi-plugin-hub-restore` + `boot-restore.sh` `@reboot` 恢复与卸载清理闭环，并结合 `restore_managed()` 幂等重放持久化开启的可选 `docker0` NAT 规则）。 | **代码已提交（5a `752210c`、5b `cf92a05`）并完成第二轮实机重启验收**（详见第五节 `HW-09`） |
+| **步骤 6** | `HW-03`（缺 Compose） | 仓库不打包二进制。[Docker 服务](../hub/services/dockerctl_service.py) 与 [Docker 工作台](../frontend/src/workbenches/DockerWorkbench.tsx) 新增 Compose 引擎探测（原生插件 / 受管二进制 / 外部二进制），面向 RP05 `Docker 20.10.17`（API `1.41`）默认锁定官方 ARM64 `docker/compose v2.40.3`（附默认 SHA-256 校验，不默认使用 `v5.x`）并支持自定义 HTTPS 源与可选用户摘要，提供 NAS 联网异步一键拉取安装至 `/data/plugin/dockerctl/bin/docker-compose`（HTTPS-only、SSRF/DNS Pinning、系统 CA、`128 MiB` 上限、ELF64 AArch64 与 `version` 校验，不改 `/data/docker`）；仅对受管引擎提供卸载且保留 YAML。 | **代码已提交（`5bb2d93` / `0d5650e`）并完成第二轮实机 Compose 安装与 `compose up` 验收**（详见第五节 `HW-03`） |
+| **步骤 7** | `HW-06`（下载引擎） | 仓库不打包镜像。[下载服务](../hub/services/download_service.py) 与 [下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增受管引擎控制器，内置推荐官方源（qBittorrent `lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474` / `latest`、Motrix `ghcr.io/agalwood/motrix-server:2.0.0-beta.40`）并支持自定义镜像/加速源；拉取前校验 `/data >= 768 MiB` 余量，坚持 `bridge` 隔离 + `127.0.0.1` 回环绑定 + 按引擎最小权限与挂载隔离配置（Motrix `--read-only --tmpfs --cap-drop ALL --user <uid>:<gid>` 并挂载 `/data`；qBittorrent 保留 `s6` 所需最小 4 项 init 能力、将数据目录挂载于隔离路径 `/nas-data` 且禁止挂载 `/downloads`、并注入 `PUID`/`PGID`/`UMASK=007`；双方在 POSIX root 下未探测到有效属主时 `DATA_POOL_OWNER_UNKNOWN` 拒绝启动），均绝不碰 `bak/`；配套只读 NAT 预检与类 UAC 二次确认可选 `docker0` MASQUERADE 写/删接口，以及所有权标签门禁卸载。 | **第二轮实机已完成全部真实容器集成修复（`2f0430b`）并通过 `HW-06` 与属主不变性验收**（详见第五节） |
+| **步骤 8** | 离线与复验收口 | 完成上述开发、全量离线门禁与第二轮洁净签名包 RP05 实机自动化验收（`HW-01`~`HW-07`、`HW-09` 及下载容器属主不变性全绿）。 | **自动化实机验收已完成**；待人工核对桌面客户端 `b8b6f9a` / P2P / SMB 可见性后按授权推进 PR #32 合流 |
 
 ### 3. RP05 实机能力边界查证手册（U1-U8，授权后执行）
 
@@ -307,4 +307,38 @@
    - **显式二次确认写/删接口（默认 `false`、绝不自动触发）**：后端写/删接口强制要求已认证会话、`X-CSRF-Token` 及显式确认参数 `confirmNatMutation: true`；校验证实 `docker0` 子网为合法 RFC1918 私有网段后，使用 `/usr/sbin/iptables`（`shell=False`）精确检查、添加或删除单条 `-t nat POSTROUTING -s <docker0_cidr> ! -o docker0 -j MASQUERADE`（**遵循 `U4c` 实测结论，绝不修改 `FORWARD` 链**，也不假设存在 `xt_comment` 内核模块），随后以 `os.open(O_BINARY)` + `fsync` + `os.replace` 原子更新 `/data/plugin/xiaomi-docker-bridge-nat.json`（开启时置 `enabled: true` 供步骤 5b 开机恢复重放，撤销即删除规则并置 `false`）。
 4. **所有权门禁卸载与前端交互**：
    - 卸载容器前必须通过 `docker inspect` 验证同时具备上述 `managed=true` 与匹配 `provider=<providerId>` 标签，**仅移除受管容器与受管元数据，完整保留全部已下载文件与引擎配置目录**；严禁删除或停止外部用户自建容器。
-   - [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增引擎托管控制面板（状态、镜像选择、启动/停止/受管卸载）及 UAC 二次确认 `docker0` Bridge NAT 弹窗，完成后重编 `adapters/qbittorrent/ui/` 与 `adapters/motrix/ui/`。真实 BT / HTTP / 磁力联网下载仍须下轮实机复验。
+   - [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增引擎托管控制面板（状态、镜像选择、启动/停止/受管卸载）及 UAC 二次确认 `docker0` Bridge NAT 弹窗，完成后重编 `adapters/qbittorrent/ui/` 与 `adapters/motrix/ui/`。
+
+---
+
+## 五、第二轮洁净签名包实机验收记录（2026-11-23）
+
+2026-11-23，在清除首轮测试残留后，于 RP05 固件 `1.0.9.464` 上对锁定上游构建的完整签名目录（市场 + 8 款插件）执行洁净部署与实机全链路验收，并在实机定位修复 `HW-06` 与数据池属主继承问题（提交 `2f0430b`）后重新打包升级验证通过，最终将设备清理至洁净基线状态。
+
+### 1. 实机自动化验收项结论
+
+| 编号 | 实测结论 | 脱敏实机观测与证据摘要 |
+| --- | --- | --- |
+| `HW-01` | **PASS** | `:18443` TLS 证书可用；未登录 `/api/catalog` 与 `/api/auth/security` 均 `401`；`aal1` 登录 Cookie 含 `HttpOnly; Secure; SameSite=Strict`；全 8 个 `/apps/<id>/` 路由及资源 `200`；缺 Hub CSRF 拒绝 `403`；TOTP 绑定/旧 `aal1` 失效/仅密码拦截/`aal2` 登录/解绑/登出失效全通过；固件 Nginx 未认证拦截（`400`），`native-page.cgi` 返回 `200`，`native-api.cgi` 原生列表不含第三方注入，`native-read.lua` 动态注入 `pluginhub` 正常 |
+| `HW-02` | **PASS** | 实机采集 CPU `30.0%`、内存 `35.4%`、2 块硬盘（`standbyProtected: true`）、传感器（`available`/`fans`/`summary`/`temperatures`）及 `300` 条历史序列；`lan_panel` 伪造 `file://` Origin 拒绝 `403`；`app_proxy` 下 UPS 开关往返（`true -> false`）均为 `200` |
+| `HW-03` | **PASS** | 官方容器防篡改拦截 `403`；经中国大陆可用镜像源 + 固定官方 SHA-256（`d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137`）在线安装 `Docker Compose version v2.40.3`；在 `Docker 20.10.17` 真实执行 `compose up` 与清理并干净卸载，不修改 `/data/docker` |
+| `HW-04` | **PASS** | `/api/select-folder` 返回 `403`；`.xiaomi-pcbackup-staging` 在目录列表中隐藏；`alpha/hello.txt` 提交前后同 inode（ext4 同盘 `os.replace` O(1) 原子晋升）；二次增量跳过未变文件并原地保留 `1` 个 `.del` 墓碑 |
+| `HW-05` / `HW-07` | **PASS** | `webdav`（实机 `rclone v1.75.0`）、`115sync`、`aliyundrivesync` 状态接口均为 `200` 且 `poolReady: true` |
+| `HW-06` | **PASS** | UAC NAT 未确认拒绝 `400`，开启/关闭 `docker0` `MASQUERADE` 与状态文件持久化正常（`FORWARD` 始终 `ACCEPT`）；按引擎最小权限运行 Motrix（只读根、`capDrop=ALL`、`--user <uid>:<gid>`）与 qBittorrent（`capAdd` 最小 4 项、`/nas-data` 挂载、`PUID`/`PGID`/`UMASK=007`），不挂载 `bak/`；通过目录 API 建目录验证 `nassys:<owner>` `0o770` 继承，Motrix 完成真实公网 HTTPS 小文件下载与 **Type B `completed`** 校验并保留对照文件；qBittorrent 状态、限速、启停均 `200`；部署前/运行中/卸载后全程复核 `/nas/pool0/<owner>/data` 属主权限严格保持 `1770 nassys:<owner>`、`0` 个 `uid/gid=911` 残留、机主账号列目录与读文件正常 |
+| `HW-09` | **PASS** | 真实执行 `systemctl reboot`，重启后内核 `boot_id` 变更；`cron @reboot` 与 `boot-restore.sh` 零干预恢复全部 9 个服务（含 `:18443`）且 `/healthz` 返回 `200`、`nginx -t` 通过、官方 5 应用 `.list` SHA-256 零漂移、`docker0` NAT 幂等重放；重启空载可用内存约 `2.72 GiB`，`/data` 占用 `797M / 9.7G (9%)` |
+
+### 2. 实机暴露并闭环修复的 `HW-06` 与权限问题（提交 `2f0430b`）
+
+1. **qBittorrent `/downloads` 初始化覆盖宿主机目录属主与结构隔离**：实机首测发现 `linuxserver/qbittorrent` 初始化脚本会对固定 `/downloads` 执行属主变更，曾将顶层 `/nas/pool0/<owner>/data`（原本 `1770 nassys:<owner>`）改写为 `911:911`（虽未触及内部文件，但会阻断 SMB 与固件文件服务访问）。修复方案：① 将 qBittorrent 数据卷挂载路径由 `/downloads` 改为隔离路径 **`/nas-data`** 并在 `qBittorrent.conf` 强制写入 `Downloads\SavePath=/nas-data/`（兼容旧配置覆盖）；② 自动探测 `host_data_root` 非零 `(uid, gid)` 传透 `PUID`/`PGID`/`UMASK=007`；③ 对 `qbittorrent` 与 `motrix` 在 POSIX `root` 下未探测到有效属主时以 `DATA_POOL_OWNER_UNKNOWN` fail-closed 拒启。实机复验确认部署前、容器初始化后及卸载清理后 `/nas/pool0/<owner>/data` 均稳定保持 `1770 nassys:<owner>`。
+2. **Motrix 非 root 目录写入、配置挂载与 Token 对齐**：Motrix 容器默认以非 root 身份运行而无法写入 `1770` 数据目录，且内部配置目录约定为 `/data` 而非 `/config`；改为探测 `data_root` 属主传入 `--user <uid>:<gid>`、挂载配置至 `/data` 并在驱动与 `motrix-web-proxy.service` 默认对齐 `/data/plugin/motrix/engine-config/operator-token`。
+3. **qBittorrent v5.2.3 凭据与 `HTTP 204` 登录兼容**：自动生成 `0600` 凭据并写入 PBKDF2-SHA512 哈希，通过 `QBITTORRENT_CREDENTIALS_FILE` 注入，同时兼容 v5.2+ `/api/v2/auth/login` 返回 `HTTP 204` 空体与旧版 `HTTP 200 "Ok."`。
+4. **宿主机与容器双向下载路径映射与数据池新建子目录继承**：双驱动统一 `<data_root>` 与容器内下载根路径双向转换以兼顾任务下发与 Type B 落盘核验；`DataPoolSandbox._mkdir_segments_below_pool` 在 POSIX root 下创建业务子目录时自动继承 `data_root` 的非 root `(uid, gid)` 与组写权限（`0o770`/`0o775`）。
+5. **国内网络环境实测备注**：实机直连 Docker Hub / `ghcr.io` 与 `github.com` 存在超时或极慢现象，上述 `HW-03` 与 `HW-06` 实机验收通过已有自定义 HTTPS 源与 `ghcr.nju.edu.cn` / `docker.m.daocloud.io` 镜像验证功能完整可用。
+
+### 3. 最终洁净收尾与剩余待人工/外部条件项
+
+- **最终设备态**：9 项服务全部健康在线；`totpEnabled: false`；Compose 二进制、受管下载容器及测试镜像、临时 `engine-config`/凭据与数据池测试文件已全部清理；`POSTROUTING` 清空（`enabled: false`），仅保留官方系统容器与 1 个官方镜像。
+- **仍待人工或外部环境条件验收项**：
+  1. `HW-08` Windows 桌面客户端（`b8b6f9a` Shadow DOM 内联新路径）、手机端及 P2P/蜂窝远端访问人工走查；
+  2. SMB 客户端直观视角确认 `.xiaomi-pcbackup-staging` 默认不可见；
+  3. `HW-05` 外部真实 WebDAV 服务端双向同步与 `HW-07` 真实开放平台账号扫码授权/长稳传输。
