@@ -44,7 +44,8 @@
 - **七款第一方后端已打包启用**：每个包自带 `server.py`、所需的 `_vendor/hub` 模块和独立 React HyperGlass `ui/` 闭环。安装器按包启用专用 Unix socket，同时检查 socket 与回环 TCP 健康端口。生产 WebDAV 包仍需要经摘要校验的 ARM64 rclone，离线合约测试可省略它。
 - **前端接入闭环**：7 个 `adapters/<id>/ui/index.html` 均已接入各自独立打包的 `./assets/<id>.js`、`./styles.css`、`./theme-init.js`，保留 `plugin-base-path`、`plugin-market-path`、`csrf-token`、`session-token` 及 `m5c-ui-engine="react-hyperglass"` 元数据契约。固件网关与已登录 LAN 市场均提供 `/apps/<id>/`；Hub 内嵌 `<iframe>` 自动隐藏重复外层顶栏并通过同源 `postMessage` 与 `[data-return-to-market]` 返回插件市场。
 - **WebDAV 本地共享**：工作台 API 保存 HTTPS 和访客只读偏好；这些字段只描述配置。当前安装包提供远程 WebDAV 传输，未提供本地 5006 共享监听器。
-- **下载引擎**：Motrix 工作台回环探活端口为 `18123`，默认引擎端口为 `8080`。第一方安装、恢复与卸载仅管理工作台服务；Motrix Server 与 qBittorrent Web API 需要可用的外部引擎和相应凭据。
+- **Docker Compose 引擎**：仓库零捆绑二进制；[`hub/services/dockerctl_service.py`](../hub/services/dockerctl_service.py) 按序探测原生插件、受管二进制（`/data/plugin/dockerctl/bin/docker-compose`）与外部二进制，提供面向 RP05 `Docker 20.10.17` 默认锁定官方 ARM64 `v2.40.3`（SHA-256、SSRF/DNS Pinning、ELF64 AArch64 与 `version` 校验）及自定义 HTTPS 源的异步按需安装与受管卸载（保留 Compose YAML，不改 `/data/docker`）。
+- **下载引擎**：Motrix 工作台回环探活端口为 `18123`（默认引擎端口 `8080`），qBittorrent 工作台默认引擎端口为 `18088`。两款插件保持严格独立封装，[`hub/services/download_service.py`](../hub/services/download_service.py) 现提供按需受管容器引擎控制器（仓库零捆绑镜像、`/data >= 768 MiB` 余量门禁、`bridge` 回环绑定、按引擎最小权限、仅挂载 `data` 与独立配置目录绝不碰 `bak/`、所有权标签校验卸载保留数据），并配套只读 NAT 预检与需界面显式二次确认（类 UAC）的可选 `docker0` MASQUERADE 写/删接口（默认关闭、不改 `FORWARD`、持久化供开机恢复重放），同时继续兼容外部引擎连接。
 - **M5 云盘退出登录与账号隔离（115、阿里云盘）**：第一方后端（[`hub/services/cloudsync_service.py`](../hub/services/cloudsync_service.py)）已落地单活跃账号归属隔离、双模式退出（默认暂停保存断点 vs `wipeLocalData: true` 清理当前账号元数据/未完成产物并汇总已完成目录位置）、候选 App ID 内存先验后存、官方开放平台扫码协议与自动 `refreshToken` 续期；真实开放平台双账号并发/暂停续传及真实校验时点仍待获授权真实账号验收。
 
 ### 3. 尚未验证的真机与外部依赖条件
@@ -58,13 +59,11 @@
 
 ### 1. 下一位智能体的核心任务
 
-PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，步骤 1–5a 已编码实现（含 `386f290`、`b8b6f9a`、`f3ed514`、`ef64407`、`881ed40`、`752210c`），且 `U1-U8`、`U1b`、`U4c` 与 `aal2` TOTP 核查均已闭环。当前暂停于步骤 5b / 6 / 7 编码前，待审阅或下发编码指令后按 [步骤 5b 至 7 细化实施方案](RP05_M5_HARDWARE_ACCEPTANCE.md#4-步骤-5b-至-7-细化实施方案) 依次交付：
+PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）完成 rebase，步骤 1–7 全部编码实现（`386f290`、`b8b6f9a`、`ef64407`、`f3ed514`、`881ed40`、`752210c`、`cf92a05`、`5bb2d93`、`0d5650e`、`b7faee2`）及步骤 8 离线全量门禁均已闭环通过，且 `U1-U8`、`U1b`、`U4c` 与 `aal2` TOTP 核查均已记录完毕。后续重点如下：
 
-1. **实施步骤 5b（`HW-09` 开机恢复闭环）**：在 [`hub/native_entry.py`](../hub/native_entry.py) `install()`/`withdraw()` 与 [`hub/installer.py`](../hub/installer.py) 中接入 `/etc/cron.d/xiaomi-plugin-hub-restore` + `/data/plugin/plugin-hub/boot-restore.sh`（持非阻塞锁、有界等待并重载拉起恢复服务，卸载仅清理自有文件），并在 `restore_managed()` 末尾按 `/data/plugin/xiaomi-docker-bridge-nat.json` 持久化开关幂等重放受权开启的 `docker0` MASQUERADE 规则。
-2. **实施步骤 6（`HW-03` Compose 在线管理）**：为 [`hub/services/dockerctl_service.py`](../hub/services/dockerctl_service.py) 与 [`frontend/src/workbenches/DockerWorkbench.tsx`](../frontend/src/workbenches/DockerWorkbench.tsx) 新增 Compose 引擎探测与官方 ARM64 `docker/compose v2.40.3`（兼容 `Docker 20.10.17`）+ SHA-256 校验在线异步拉取（支持自定义 HTTPS 源与受管卸载保留 YAML，不改 `/data/docker`），并重编 `adapters/dockerctl/ui/`。
-3. **实施步骤 7（`HW-06` 下载引擎与 UAC 可选 NAT）**：为 [`hub/services/download_service.py`](../hub/services/download_service.py) 与 [`frontend/src/workbenches/DownloadWorkbench.tsx`](../frontend/src/workbenches/DownloadWorkbench.tsx) 新增 `qbittorrent` / `motrix` 独立托管容器控制（校验 `/data >= 768 MiB` 余量、按引擎最小权限运行、仅挂载 `data` 与独立配置目录绝不碰 `bak/`、带所有权标签受管卸载保留数据），配合只读 NAT 预检与需机主界面显式二次确认（类 UAC）的可选 `docker0` MASQUERADE 写/删接口（不改 `FORWARD`，持久化供 5b 重放），并重编 `adapters/qbittorrent/ui/` 与 `adapters/motrix/ui/`。
-4. **PR #32 离线全量门禁与获授权正式包 RP05 复验**：完成步骤 5b–7 开发与本地全量门禁后，按明确授权在 RP05 用正式签名包复验整机开机恢复、`b8b6f9a` 桌面新路径、Compose `v2.40.3` 与下载引擎实测、P2P/蜂窝、SMB 点目录隐藏以及剪贴板/导出端到端交互。
-5. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
+1. **获明确授权后执行 RP05 正式签名包实机复验**：严格按机主当次逐项授权，在 RP05 上以正式签名包复验整机开机恢复（`HW-09` `cron.d` `@reboot` 与持久化可选 NAT 跨重启重放）、`b8b6f9a` Windows 桌面端 Shadow DOM 内联新路径、PC 备份同目录 `os.replace` 与 SMB 点目录隐藏、Compose `v2.40.3` 真实 `compose up`、qBittorrent / Motrix 受管容器部署与 UAC `docker0` NAT 联网下载、P2P/蜂窝通道以及剪贴板/导出端到端交互，并将脱敏实测结果回填至 [RP05 M5 验收与修复方案](RP05_M5_HARDWARE_ACCEPTANCE.md)。
+2. **PR #32 验收收口与合流准备**：在实机复验结论闭环、核对全量 CI 门禁无回归后，待机主确认再合流至 `main`。
+3. **上游锁定版本升级流程（按需）**：若 `lvmaple/minas_plugin` 或 `nijez/xiaomi-nas-plugin-market` 发布新提交需升级，先审计新增提交的许可证与差异，更新 [`upstreams.lock.json`](../upstreams.lock.json)，再运行 [`scripts/build_catalog.py`](../scripts/build_catalog.py)、[`scripts/verify_release.py`](../scripts/verify_release.py) 与全量测试。
 
 ### 2. 关键文档与代码入口
 
@@ -82,8 +81,12 @@ PR #32（`feat/rp05-hardware-acceptance`）已基于最新 `main`（`113f37c`）
 
 ## 四、更新日志
 
-### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-22）
+### RP05 实机问题建档与按来源分流修复推进（PR #32，2026-11-21 — 2026-11-23）
 
+- 2026-11-23 00:59:20 提交b7faee2 ：新增 qbittorrent 与 motrix 独立受管容器引擎控制器（/data 余量校验、按引擎最小权限、所有权标签卸载保留数据）及只读预检 + 类 UAC 二次确认可选 docker0 NAT 接口并重编双插件 UI（步骤 7）
+- 2026-11-23 00:38:37 提交5bb2d93 0d5650e ：新增 dockerctl Compose 引擎探测与官方 ARM64 v2.40.3（SHA-256、SSRF/DNS Pinning、ELF64 与 version 校验）及自定义 HTTPS 源异步按需安装、受管卸载与前端交互并重编 UI（步骤 6）
+- 2026-11-22 23:04:58 提交cf92a05 ：新增 /etc/cron.d/xiaomi-plugin-hub-restore 与 boot-restore.sh @reboot 开机恢复闭环、卸载清理及 restore_managed 持久化可选 docker0 Bridge NAT 幂等重放（步骤 5b）
+- 2026-11-22 21:17:54 提交4a50bdd ：新增 步骤 5b、6、7 细化实施方案定稿并同步交接任务清单
 - 2026-11-22 20:56:01 提交fabd6cb ：新增 RP05 两次重启对照（`U1b` `crond` `@reboot` 恢复全链路）、三阶段 bridge NAT 对照（`U4c`）、真实浏览器 TOTP `aal2` 与安卓 `391px` 溢出复验回填
 - 2026-11-22 20:22:38 提交752210c ：修复 市场与恢复 systemd 单元缺少 `RequiresMountsFor=/data`、默认 `PATH` 与恢复后拉起市场服务的问题（步骤 5a）
 - 2026-11-22 19:05:37 提交881ed40 ：修复 PC 备份跨目录暂存触发 `EXDEV` 退化复制的问题，改为备份目标目录内按需点目录暂存以恢复 O(1) `os.replace`（步骤 4）
