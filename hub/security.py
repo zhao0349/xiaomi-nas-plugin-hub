@@ -597,8 +597,28 @@ class DataPoolSandbox:
                         "数据池子目录包含符号链接或非常规目录节点",
                     )
                 if created_here:
+                    target_mode = 0o755
+                    if (
+                        curr not in (self.pool_mount, self.owner_root, self.data_root)
+                        and os.name != "nt"
+                        and hasattr(os, "geteuid")
+                        and hasattr(os, "chown")
+                        and os.geteuid() == 0
+                    ):
+                        try:
+                            dr_lst = os.lstat(self.data_root)
+                            if (
+                                not stat.S_ISLNK(dr_lst.st_mode)
+                                and stat.S_ISDIR(dr_lst.st_mode)
+                                and (dr_lst.st_uid > 0 or dr_lst.st_gid > 0)
+                            ):
+                                os.chown(curr, dr_lst.st_uid, dr_lst.st_gid)
+                                if dr_lst.st_mode & 0o020:
+                                    target_mode = 0o770 if (dr_lst.st_mode & 0o007) == 0 else 0o775
+                        except OSError:
+                            pass
                     try:
-                        os.chmod(curr, 0o755)
+                        os.chmod(curr, target_mode)
                     except OSError:
                         pass
             except OSError as exc:

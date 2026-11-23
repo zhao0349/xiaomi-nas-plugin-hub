@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import hashlib
 import http.cookiejar
 import ipaddress
 import json
@@ -90,6 +91,9 @@ MANAGED_ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "tmpfs": "",
         "capAdd": ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"),
         "extraEnv": ("WEBUI_PORT=18088", "TZ=Asia/Shanghai"),
+        "configMountTarget": "/config",
+        "downloadMountTarget": "/nas-data",
+        "matchHostDataOwner": False,
     },
     "motrix": {
         "containerName": "xiaomi-hub-motrix",
@@ -106,6 +110,9 @@ MANAGED_ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "tmpfs": "/tmp:rw,noexec,nosuid,size=64m",
         "capAdd": (),
         "extraEnv": ("TZ=Asia/Shanghai",),
+        "configMountTarget": "/data",
+        "downloadMountTarget": "/downloads",
+        "matchHostDataOwner": True,
     },
 }
 
@@ -476,6 +483,136 @@ def _path_present(path: Path | None) -> bool:
         return True
 
 
+def _host_dir_to_container_path(
+    host_dir: Path,
+    host_data_root: Path | None,
+    container_root: str = "/downloads",
+) -> str:
+    """Translate a host data-pool directory to its in-container mount path when configured."""
+    if host_data_root is None:
+        return str(host_dir)
+    clean_root = "/" + (container_root or "/downloads").strip().strip("/")
+    try:
+        rel = host_dir.resolve(strict=False).relative_to(host_data_root.resolve(strict=False))
+    except ValueError:
+        return str(host_dir)
+    if not rel.parts:
+        return clean_root
+    return f"{clean_root}/{rel.as_posix()}"
+
+
+def _container_path_to_host_path(
+    raw_path: str,
+    host_data_root: Path | None,
+    container_root: str = "/downloads",
+) -> str:
+    """Translate an in-container download path back to the host data pool when configured."""
+    raw_clean = (raw_path or "").strip()
+    if not raw_clean or host_data_root is None:
+        return raw_path
+    posix_raw = raw_clean.replace("\\", "/")
+    clean_root = "/" + (container_root or "/downloads").strip().strip("/")
+    if posix_raw == clean_root:
+        return str(host_data_root)
+    prefix = clean_root + "/"
+    if not posix_raw.startswith(prefix):
+        return raw_path
+    rel_part = posix_raw[len(prefix) :].strip("/")
+    if not rel_part:
+        return str(host_data_root)
+    segs = [seg for seg in rel_part.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in segs):
+        return raw_path
+    return str(host_data_root.joinpath(*segs)) if segs else str(host_data_root)
+
+
+def _hash_qbittorrent_pbkdf2(password: str) -> str:
+    """Hash a qBittorrent v4.2+/v5 WebUI password in Qt `@ByteArray(salt:digest)` PBKDF2-SHA512 format."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000, dklen=64)
+    b64_salt = base64.b64encode(salt).decode("ascii")
+    b64_dk = base64.b64encode(dk).decode("ascii")
+    return f"@ByteArray({b64_salt}:{b64_dk})"
+
+
+def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) -> str:
+    """Idempotently ensure LegalNotice and WebUI preferences inside `qBittorrent.conf`."""
+    lines = existing_text.splitlines() if existing_text else []
+    required_by_section: dict[str, list[tuple[str, str, bool]]] = {
+        "LegalNotice": [("Accepted", "true", True)],
+        "Preferences": [
+            ("Downloads\\SavePath", "/nas-data/", True),
+            ("WebUI\\Address", "*", True),
+            ("WebUI\\Port", "18088", True),
+            ("WebUI\\ServerDomains", "*", True),
+            ("WebUI\\Username", "admin", True),
+        ],
+    }
+    if password_hash is not None:
+        required_by_section["Preferences"].append(
+            ("WebUI\\Password_PBKDF2", f'"{password_hash}"', True)
+        )
+
+    out_lines: list[str] = []
+    cur_section: str | None = None
+    seen_sections: set[str] = set()
+    seen_keys: dict[str, set[str]] = {sec: set() for sec in required_by_section}
+
+    def _flush_missing(sec: str | None) -> None:
+        if sec not in required_by_section:
+            return
+        for k, val, _force in required_by_section[sec]:
+            if k not in seen_keys[sec]:
+                out_lines.append(f"{k}={val}")
+                seen_keys[sec].add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            _flush_missing(cur_section)
+            cur_section = stripped[1:-1].strip()
+            seen_sections.add(cur_section)
+            out_lines.append(line)
+            continue
+        if cur_section in required_by_section and "=" in line and not stripped.startswith(("#", ";")):
+            key_part, _, _ = line.partition("=")
+            key_clean = key_part.strip()
+            matched_rule = next(
+                (r for r in required_by_section[cur_section] if r[0] == key_clean),
+                None,
+            )
+            if matched_rule is not None:
+                seen_keys[cur_section].add(key_clean)
+                if matched_rule[2]:
+                    out_lines.append(f"{key_clean}={matched_rule[1]}")
+                    continue
+        out_lines.append(line)
+
+    _flush_missing(cur_section)
+    for sec in ("LegalNotice", "Preferences"):
+        if sec not in seen_sections:
+            if out_lines and out_lines[-1].strip():
+                out_lines.append("")
+            out_lines.append(f"[{sec}]")
+            for k, val, _force in required_by_section[sec]:
+                out_lines.append(f"{k}={val}")
+    return "\n".join(out_lines) + "\n"
+
+
+def _has_qbittorrent_password_hash(ini_text: str) -> bool:
+    cur_section: str | None = None
+    for line in (ini_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            cur_section = stripped[1:-1].strip()
+            continue
+        if cur_section == "Preferences" and "=" in line and not stripped.startswith(("#", ";")):
+            k, _, v = line.partition("=")
+            if k.strip() == "WebUI\\Password_PBKDF2" and v.strip().strip('"'):
+                return True
+    return False
+
+
 class MotrixServerRpcDriver:
     """Loopback driver for `motrix-server:2.0.0-beta.40` operator HTTP RPC (`/rpc/command/:channel`, `/rpc/query/:channel`).
 
@@ -489,10 +626,14 @@ class MotrixServerRpcDriver:
         api_url: str = "http://127.0.0.1:8080",
         operator_token_file: Path | None = None,
         timeout_sec: float = 8.0,
+        host_data_root: Path | None = None,
+        container_download_root: str = "/downloads",
     ) -> None:
         self.api_url = (api_url or "").strip().rstrip("/")
         self.operator_token_file = operator_token_file
         self.timeout_sec = timeout_sec
+        self.host_data_root = host_data_root
+        self.container_download_root = container_download_root
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _read_operator_token(self) -> str | None:
@@ -595,19 +736,24 @@ class MotrixServerRpcDriver:
         return self._post_rpc("query", channel, args)
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+        effective_save_dir = _host_dir_to_container_path(
+            host_save_dir,
+            self.host_data_root,
+            self.container_download_root,
+        )
         if uri.lower().startswith("magnet:?"):
             req_payload: dict[str, Any] = {
                 "type": "bt",
                 "payload": {"kind": "magnet", "uri": uri},
                 "selectedFiles": [],
-                "saveDir": str(host_save_dir),
+                "saveDir": effective_save_dir,
                 "displayName": task_name,
             }
         else:
             req_payload = {
                 "type": "http",
                 "uris": [uri],
-                "saveDir": str(host_save_dir),
+                "saveDir": effective_save_dir,
                 "filename": task_name,
                 "headers": [],
             }
@@ -684,9 +830,19 @@ class MotrixServerRpcDriver:
         total_bytes = max(0, _safe_int(detail.get("totalBytes"), 0))
         downloaded_bytes = max(0, _safe_int(detail.get("downloadedBytes"), 0))
         raw_save_dir = detail.get("saveDir")
-        save_dir = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
+        save_dir_raw = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
+        save_dir = (
+            _container_path_to_host_path(save_dir_raw, self.host_data_root, self.container_download_root)
+            if save_dir_raw
+            else ""
+        )
         raw_final_path = detail.get("finalPath")
-        final_path = raw_final_path if isinstance(raw_final_path, str) and raw_final_path.strip() else ""
+        final_path_raw = raw_final_path if isinstance(raw_final_path, str) and raw_final_path.strip() else ""
+        final_path = (
+            _container_path_to_host_path(final_path_raw, self.host_data_root, self.container_download_root)
+            if final_path_raw
+            else ""
+        )
         raw_final_name = detail.get("finalName")
         final_name = raw_final_name if isinstance(raw_final_name, str) and raw_final_name.strip() else ""
 
@@ -702,11 +858,16 @@ class MotrixServerRpcDriver:
                 rel_or_abs = str(raw_rel_or_abs) if raw_rel_or_abs is not None else ""
                 if not rel_or_abs or not rel_or_abs.strip():
                     continue
-                f_path_obj = Path(rel_or_abs)
+                mapped_path = _container_path_to_host_path(
+                    rel_or_abs,
+                    self.host_data_root,
+                    self.container_download_root,
+                )
+                f_path_obj = Path(mapped_path)
                 resolved_str = (
-                    str(Path(save_dir) / rel_or_abs)
+                    str(Path(save_dir) / mapped_path)
                     if (save_dir and not f_path_obj.is_absolute())
-                    else rel_or_abs
+                    else mapped_path
                 )
                 raw_sz = f_entry.get("size")
                 parsed_sz = _safe_int(raw_sz, -1)
@@ -780,12 +941,16 @@ class QbittorrentWebApiDriver:
         timeout_sec: float = 8.0,
         poll_attempts: int = 16,
         poll_interval_sec: float = 0.15,
+        host_data_root: Path | None = None,
+        container_download_root: str = "/nas-data",
     ) -> None:
         self.api_url = (api_url or "").strip().rstrip("/")
         self.credentials_file = credentials_file
         self.timeout_sec = timeout_sec
         self.poll_attempts = max(1, int(poll_attempts))
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
+        self.host_data_root = host_data_root
+        self.container_download_root = container_download_root
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -824,6 +989,7 @@ class QbittorrentWebApiDriver:
             )
             try:
                 with self._opener.open(req, timeout=self.timeout_sec) as resp:
+                    resp_status = int(getattr(resp, "status", 200) or 200)
                     txt = resp.read(1024).decode("utf-8", errors="replace").strip()
             except Exception as exc:
                 if isinstance(exc, urllib.error.HTTPError):
@@ -833,7 +999,9 @@ class QbittorrentWebApiDriver:
                     "无法登录本机 qBittorrent Web API，请确认容器已启动",
                     int(HTTPStatus.SERVICE_UNAVAILABLE),
                 ) from exc
-            if txt.lower() != "ok.":
+            # qBittorrent v5.2+ returns HTTP 204 No Content with Set-Cookie on valid login;
+            # older versions return HTTP 200 "Ok." while invalid credentials return HTTP 200 "Fails.".
+            if not (resp_status == 204 or txt.lower() == "ok."):
                 raise SecurityBoundaryError(
                     "ENGINE_RPC_ERROR",
                     "本机 qBittorrent Web API 凭据校验未通过",
@@ -1001,12 +1169,17 @@ class QbittorrentWebApiDriver:
         btih = _extract_btih_hex(uri)
         corr_tag = (correlation_tag or "").strip() or f"xmhub-{secrets.token_hex(8)}"
 
+        effective_save_path = _host_dir_to_container_path(
+            host_save_dir,
+            self.host_data_root,
+            self.container_download_root,
+        )
         _, body = self._request(
             "POST",
             "/api/v2/torrents/add",
             {
                 "urls": uri,
-                "savepath": str(host_save_dir),
+                "savepath": effective_save_path,
                 "rename": task_name,
                 "tags": corr_tag,
             },
@@ -1099,7 +1272,12 @@ class QbittorrentWebApiDriver:
         amount_left = _safe_int(t_info.get("amount_left"), -1)
         total_size = max(0, _safe_int(t_info.get("size") or t_info.get("total_size"), 0))
         raw_save_root = t_info.get("save_path")
-        save_root = raw_save_root if isinstance(raw_save_root, str) and raw_save_root.strip() else ""
+        save_root_raw = raw_save_root if isinstance(raw_save_root, str) and raw_save_root.strip() else ""
+        save_root = (
+            _container_path_to_host_path(save_root_raw, self.host_data_root, self.container_download_root)
+            if save_root_raw
+            else ""
+        )
 
         _, raw_files = self._request(
             "GET",
@@ -1150,20 +1328,40 @@ class QbittorrentWebApiDriver:
         }
 
 
-def build_default_download_driver(provider_id: str) -> DownloadEngineDriver:
+def build_default_download_driver(
+    provider_id: str,
+    *,
+    engine_config_dir: Path | None = None,
+    state_dir: Path | None = None,
+    host_data_root: Path | None = None,
+) -> DownloadEngineDriver:
     if provider_id == "motrix":
-        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "/data/motrix-server/data/operator-token").strip()
-        tok_path = Path(op_tok_env) if op_tok_env else None
+        op_tok_env = os.environ.get("MOTRIX_OPERATOR_TOKEN_FILE", "").strip()
+        if op_tok_env:
+            tok_path: Path | None = Path(op_tok_env)
+        elif engine_config_dir is not None:
+            tok_path = engine_config_dir / "operator-token"
+        else:
+            tok_path = Path("/data/plugin/motrix/engine-config/operator-token")
         return MotrixServerRpcDriver(
             api_url=os.environ.get("MOTRIX_API_URL", "").strip() or "http://127.0.0.1:8080",
             operator_token_file=tok_path,
+            host_data_root=host_data_root,
+            container_download_root=str(MANAGED_ENGINE_SPECS["motrix"]["downloadMountTarget"]),
         )
     if provider_id == "qbittorrent":
         cred_env = os.environ.get("QBITTORRENT_CREDENTIALS_FILE", "").strip()
-        cred_path = Path(cred_env) if cred_env else None
+        if cred_env:
+            cred_path: Path | None = Path(cred_env)
+        elif state_dir is not None:
+            cred_path = state_dir / "qbittorrent-webui-credentials.json"
+        else:
+            cred_path = None
         return QbittorrentWebApiDriver(
             api_url=os.environ.get("QBITTORRENT_API_URL", "").strip() or "http://127.0.0.1:18088",
             credentials_file=cred_path,
+            host_data_root=host_data_root,
+            container_download_root=str(MANAGED_ENGINE_SPECS["qbittorrent"]["downloadMountTarget"]),
         )
     raise ValueError(f"Unsupported download provider: {provider_id!r}")
 
@@ -3739,7 +3937,81 @@ class DownloadBackend:
             "operations": self.list_engine_operations(),
         }
 
-    def _build_managed_run_argv(self, *, image_ref: str, host_data_root: Path, config_dir: Path) -> list[str]:
+    @staticmethod
+    def _detect_host_data_owner_ids(host_data_root: Path) -> tuple[int, int] | None:
+        if os.name == "nt":
+            return None
+        try:
+            st = os.lstat(host_data_root)
+        except OSError:
+            return None
+        if st.st_uid > 0 or st.st_gid > 0:
+            return int(st.st_uid), int(st.st_gid)
+        return None
+
+    def _sync_qbittorrent_managed_credentials(
+        self,
+        cfg_dir: Path,
+        owner_ids: tuple[int, int] | None,
+    ) -> None:
+        creds_path = (
+            self.driver.credentials_file
+            if isinstance(self.driver, QbittorrentWebApiDriver) and self.driver.credentials_file is not None
+            else (self.state_dir / "qbittorrent-webui-credentials.json")
+        )
+        qb_dir = cfg_dir / "qBittorrent"
+        qb_conf = qb_dir / "qBittorrent.conf"
+        for p in (creds_path, cfg_dir, qb_dir, qb_conf):
+            if p.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"qBittorrent 配置路径不允许为符号链接: {p}")
+        qb_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(qb_dir, 0o755)
+        except OSError:
+            pass
+
+        existing_creds = read_private_json(creds_path, default=None) if _path_present(creds_path) else None
+        creds_created = False
+        if (
+            isinstance(existing_creds, dict)
+            and isinstance(existing_creds.get("password"), str)
+            and existing_creds["password"].strip()
+        ):
+            username = str(existing_creds.get("username") or "admin").strip() or "admin"
+            password = str(existing_creds["password"])
+        else:
+            username = "admin"
+            password = secrets.token_urlsafe(24)
+            _atomic_write_json_0600_fsync(
+                creds_path,
+                {"username": username, "password": password},
+            )
+            creds_created = True
+
+        existing_ini = qb_conf.read_text(encoding="utf-8") if _path_present(qb_conf) else ""
+        pw_hash = (
+            _hash_qbittorrent_pbkdf2(password)
+            if (creds_created or not _has_qbittorrent_password_hash(existing_ini))
+            else None
+        )
+        updated_ini = _upsert_qbittorrent_ini(existing_ini, password_hash=pw_hash)
+        atomic_write_private_bytes(qb_conf, updated_ini.encode("utf-8"), mode=0o600)
+        if owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                os.chown(cfg_dir, owner_ids[0], owner_ids[1])
+                os.chown(qb_dir, owner_ids[0], owner_ids[1])
+                os.chown(qb_conf, owner_ids[0], owner_ids[1])
+            except OSError:
+                pass
+
+    def _build_managed_run_argv(
+        self,
+        *,
+        image_ref: str,
+        host_data_root: Path,
+        config_dir: Path,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> list[str]:
         spec = self._engine_spec()
         data_posix = host_data_root.as_posix()
         cfg_posix = config_dir.as_posix()
@@ -3774,6 +4046,8 @@ class DownloadBackend:
             "--label",
             f"{MANAGED_PROVIDER_LABEL_KEY}={self.provider_id}",
         ]
+        if owner_ids is not None and spec.get("matchHostDataOwner"):
+            argv.extend(["--user", f"{owner_ids[0]}:{owner_ids[1]}"])
         if spec["readOnly"]:
             argv.append("--read-only")
             if spec["tmpfs"]:
@@ -3782,12 +4056,16 @@ class DownloadBackend:
             argv.extend(["--cap-add", str(cap)])
         for env_kv in spec["extraEnv"]:
             argv.extend(["-e", str(env_kv)])
+        if owner_ids is not None and self.provider_id == "qbittorrent":
+            argv.extend(["-e", f"PUID={owner_ids[0]}", "-e", f"PGID={owner_ids[1]}", "-e", "UMASK=007"])
+        mount_target = str(spec.get("configMountTarget") or "/config")
+        download_target = str(spec.get("downloadMountTarget") or "/downloads")
         argv.extend(
             [
                 "-v",
-                f"{data_posix}:/downloads",
+                f"{data_posix}:{download_target}",
                 "-v",
-                f"{cfg_posix}:/config",
+                f"{cfg_posix}:{mount_target}",
                 image_ref,
             ]
         )
@@ -3855,7 +4133,28 @@ class DownloadBackend:
                     "受管下载引擎配置目录不能为符号链接",
                     int(HTTPStatus.BAD_REQUEST),
                 )
-            cfg_dir = ensure_private_dir(self.engine_config_dir, mode=0o755)
+            owner_ids = self._detect_host_data_owner_ids(host_data_root)
+            if (
+                self.provider_id in ("qbittorrent", "motrix")
+                and os.name != "nt"
+                and hasattr(os, "geteuid")
+                and os.geteuid() == 0
+                and (owner_ids is None or owner_ids[0] <= 0 or owner_ids[1] <= 0)
+            ):
+                raise SecurityBoundaryError(
+                    "DATA_POOL_OWNER_UNKNOWN",
+                    "无法安全探测宿主机数据目录属主 UID/GID，已拒绝启动下载引擎容器以防止覆盖数据目录权限",
+                    int(HTTPStatus.CONFLICT),
+                )
+            cfg_mode = 0o750 if self.provider_id == "motrix" else 0o755
+            cfg_dir = ensure_private_dir(self.engine_config_dir, mode=cfg_mode)
+            if self.provider_id == "motrix" and owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    os.chown(cfg_dir, owner_ids[0], owner_ids[1])
+                except OSError:
+                    pass
+            elif self.provider_id == "qbittorrent":
+                self._sync_qbittorrent_managed_credentials(cfg_dir, owner_ids)
 
             # 3. Refuse touching any pre-existing container lacking ownership labels
             existing = self._inspect_managed_container()
@@ -3891,6 +4190,7 @@ class DownloadBackend:
                 image_ref=final_image,
                 host_data_root=host_data_root,
                 config_dir=cfg_dir,
+                owner_ids=owner_ids,
             )
             r_rc, _, r_err = self.cmd_runner(run_argv, 60.0)
             if r_rc != 0:
@@ -4416,7 +4716,12 @@ def run_download_cli(
         optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
-    driver = build_default_download_driver(provider_id)
+    driver = build_default_download_driver(
+        provider_id,
+        engine_config_dir=args.engine_config_dir,
+        state_dir=args.state_dir,
+        host_data_root=args.pool_mount / owner_uid / "data",
+    )
     engine_api_url = str(getattr(driver, "api_url", "") or "")
     if engine_api_url:
         try:

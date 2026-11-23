@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
@@ -13,6 +16,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
 from hub.services.download_service import (
@@ -20,6 +24,7 @@ from hub.services.download_service import (
     DownloadHTTPServer,
     MotrixServerRpcDriver,
     QbittorrentWebApiDriver,
+    build_default_download_driver,
 )
 
 
@@ -3987,6 +3992,279 @@ class DownloadBackendTest(unittest.TestCase):
                 t.join(timeout=3.0)
                 qb.close()
                 mx.close()
+
+    def test_container_mounts_credentials_owner_and_bidirectional_download_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            dl_sub = data_root / "movies"
+            dl_sub.mkdir(parents=True)
+            (dl_sub / "sample.iso").write_bytes(b"0123456789")
+
+            # 1. Default driver path/credential wiring
+            mx_cfg = root / "motrix-cfg"
+            qb_state = root / "qb-state"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MOTRIX_OPERATOR_TOKEN_FILE", None)
+                os.environ.pop("QBITTORRENT_CREDENTIALS_FILE", None)
+                d_mx = build_default_download_driver("motrix", engine_config_dir=mx_cfg, host_data_root=data_root)
+                d_qb = build_default_download_driver("qbittorrent", state_dir=qb_state, host_data_root=data_root)
+            self.assertIsInstance(d_mx, MotrixServerRpcDriver)
+            self.assertEqual(d_mx.operator_token_file, mx_cfg / "operator-token")
+            self.assertEqual(d_mx.host_data_root, data_root)
+            self.assertIsInstance(d_qb, QbittorrentWebApiDriver)
+            self.assertEqual(d_qb.credentials_file, qb_state / "qbittorrent-webui-credentials.json")
+            self.assertEqual(d_qb.host_data_root, data_root)
+
+            # 2. Deploy Motrix & qBittorrent with 911:911 owner IDs -> mount targets, --user, PUID/PGID, PBKDF2 INI
+            cmd_log: list[list[str]] = []
+
+            def fake_cmd(argv: list[str], _timeout: float = 10.0) -> tuple[int, str, str]:
+                cmd_log.append(list(argv))
+                if len(argv) >= 2 and argv[1] == "inspect":
+                    return 1, "", "No such object"
+                return 0, "", ""
+
+            class FakeDisk:
+                total = 8 * 1024 * 1024 * 1024
+                used = 0
+                free = 4 * 1024 * 1024 * 1024
+
+            mx = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "mx-state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=StubDownloadDriver(),
+                engine_config_dir=mx_cfg,
+                data_partition_probe_path=root,
+                cmd_runner=fake_cmd,
+                disk_usage_fn=lambda _p: FakeDisk(),
+            )
+            with mock.patch.object(mx, "_detect_host_data_owner_ids", return_value=(911, 911)):
+                mx.deploy_managed_engine()
+            mx_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
+            self.assertIn(f"{mx_cfg.as_posix()}:/data", mx_run)
+            self.assertNotIn(f"{mx_cfg.as_posix()}:/config", mx_run)
+            u_idx = mx_run.index("--user")
+            self.assertEqual(mx_run[u_idx + 1], "911:911")
+
+            qb_cfg = root / "qb-cfg"
+            cmd_log.clear()
+            qb = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=qb_state,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=QbittorrentWebApiDriver(
+                    credentials_file=qb_state / "qbittorrent-webui-credentials.json",
+                    host_data_root=data_root,
+                ),
+                engine_config_dir=qb_cfg,
+                data_partition_probe_path=root,
+                cmd_runner=fake_cmd,
+                disk_usage_fn=lambda _p: FakeDisk(),
+            )
+            with mock.patch.object(qb, "_detect_host_data_owner_ids", return_value=(900, 10001)):
+                qb.deploy_managed_engine()
+            qb_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
+            self.assertIn(f"{qb_cfg.as_posix()}:/config", qb_run)
+            self.assertIn(f"{data_root.as_posix()}:/nas-data", qb_run)
+            self.assertNotIn(f"{data_root.as_posix()}:/downloads", qb_run)
+            self.assertIn("PUID=900", qb_run)
+            self.assertIn("PGID=10001", qb_run)
+            self.assertIn("UMASK=007", qb_run)
+
+            # Fail-closed when running as POSIX root if host data_root UID/GID cannot be determined safely
+            with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch(
+                "hub.services.download_service.os.geteuid", create=True, return_value=0
+            ), mock.patch.object(qb, "_detect_host_data_owner_ids", return_value=None):
+                with self.assertRaises(SecurityBoundaryError) as ctx_unknown_qb:
+                    qb.deploy_managed_engine()
+                self.assertEqual(ctx_unknown_qb.exception.code, "DATA_POOL_OWNER_UNKNOWN")
+            with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch(
+                "hub.services.download_service.os.geteuid", create=True, return_value=0
+            ), mock.patch.object(mx, "_detect_host_data_owner_ids", return_value=None):
+                with self.assertRaises(SecurityBoundaryError) as ctx_unknown_mx:
+                    mx.deploy_managed_engine()
+                self.assertEqual(ctx_unknown_mx.exception.code, "DATA_POOL_OWNER_UNKNOWN")
+
+            creds_file = qb_state / "qbittorrent-webui-credentials.json"
+            self.assertTrue(creds_file.is_file())
+            if os.name != "nt":
+                self.assertEqual(creds_file.stat().st_mode & 0o777, 0o600)
+            creds_doc = json.loads(creds_file.read_text(encoding="utf-8"))
+            self.assertEqual(creds_doc["username"], "admin")
+            qb_ini = (qb_cfg / "qBittorrent" / "qBittorrent.conf").read_text(encoding="utf-8")
+            self.assertIn("Accepted=true", qb_ini)
+            self.assertIn("Downloads\\SavePath=/nas-data/", qb_ini)
+            self.assertIn("WebUI\\Username=admin", qb_ini)
+            pb_line = [ln for ln in qb_ini.splitlines() if ln.startswith("WebUI\\Password_PBKDF2=")][0]
+            encoded = pb_line.split("=", 1)[1].strip().strip('"')
+            self.assertTrue(encoded.startswith("@ByteArray(") and encoded.endswith(")"))
+            salt_b64, dk_b64 = encoded[len("@ByteArray(") : -1].split(":", 1)
+            calc_dk = hashlib.pbkdf2_hmac(
+                "sha512",
+                creds_doc["password"].encode("utf-8"),
+                base64.b64decode(salt_b64),
+                100000,
+                dklen=64,
+            )
+            self.assertEqual(base64.b64encode(calc_dk).decode("ascii"), dk_b64)
+
+            # 3. Bidirectional host <-> /downloads (motrix) and /nas-data (qbittorrent) mapping
+            tok_file = mx_cfg / "operator-token"
+            tok_file.write_text("op-secret-token\n", encoding="utf-8")
+            captured_mx_rpc: list[tuple[str, Any]] = []
+
+            class MockEngineHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path.startswith("/api/v2/torrents/info"):
+                        body = json.dumps([
+                            {
+                                "hash": "0123456789abcdef0123456789abcdef01234567",
+                                "progress": 1.0,
+                                "amount_left": 0,
+                                "size": 10,
+                                "save_path": "/nas-data/movies",
+                                "state": "uploading",
+                            }
+                        ]).encode("utf-8")
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path.startswith("/api/v2/torrents/files"):
+                        body = json.dumps([{"name": "sample.iso", "size": 10, "progress": 1.0, "priority": 1}]).encode("utf-8")
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(length)
+                    if self.path == "/api/v2/torrents/add":
+                        parsed = urllib.parse.parse_qs(raw.decode("utf-8"))
+                        captured_mx_rpc.append(("qb_add", parsed))
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"Ok.")
+                        return
+                    if self.path == "/rpc/command/command%3AcreateTask":
+                        body = json.loads(raw.decode("utf-8"))
+                        captured_mx_rpc.append(("mx_add", body))
+                        resp = {"protocol": "motrix-rpc-v1", "ok": True, "value": {"outcome": "created", "taskId": "mx-1"}}
+                    elif self.path == "/rpc/query/query%3AgetTaskDetail":
+                        resp = {
+                            "protocol": "motrix-rpc-v1",
+                            "ok": True,
+                            "value": {
+                                "status": "completed",
+                                "transitionPhase": "idle",
+                                "kind": "direct",
+                                "totalBytes": 10,
+                                "downloadedBytes": 10,
+                                "saveDir": "/downloads/movies",
+                                "finalPath": "/downloads/movies/sample.iso",
+                            },
+                        }
+                    elif self.path == "/rpc/query/query%3AgetTaskFiles":
+                        resp = {
+                            "protocol": "motrix-rpc-v1",
+                            "ok": True,
+                            "value": [{"path": "/downloads/movies/sample.iso", "size": 10, "completedBytes": 10}],
+                        }
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    out = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), MockEngineHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file, host_data_root=data_root)
+                tid = mx_drv.add_uri("https://example.com/sample.iso", dl_sub, "sample.iso")
+                self.assertEqual(tid, "mx-1")
+                self.assertEqual(captured_mx_rpc[-1][1]["args"][0]["saveDir"], "/downloads/movies")
+                mx_comp = mx_drv.query_task_completion("mx-1")
+                self.assertEqual(Path(mx_comp["files"][0]["path"]), dl_sub / "sample.iso")
+
+                qb_drv = QbittorrentWebApiDriver(api_url=base_url, credentials_file=None, host_data_root=data_root)
+                qb_drv.add_uri("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", dl_sub, "sample.iso")
+                self.assertEqual(captured_mx_rpc[-1][1]["savepath"], ["/nas-data/movies"])
+                qb_comp = qb_drv.query_task_completion("0123456789abcdef0123456789abcdef01234567")
+                self.assertEqual(Path(qb_comp["files"][0]["path"]), dl_sub / "sample.iso")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=3.0)
+                qb.close()
+                mx.close()
+
+    def test_qbittorrent_login_accepts_204_and_200_ok_rejects_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            creds_file = root / "qb-creds.json"
+            atomic_write_private_json(creds_file, {"username": "admin", "password": "secret-password"})
+            responses: list[tuple[int, bytes]] = [
+                (204, b""),
+                (200, b"Ok."),
+                (200, b"Fails."),
+            ]
+
+            class LoginMockHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    _ = self.rfile.read(length)
+                    if self.path != "/api/v2/auth/login":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    status, body = responses.pop(0)
+                    self.send_response(status)
+                    if status == 204 or body == b"Ok.":
+                        self.send_header("Set-Cookie", f"SID=sid-{len(responses)}; HttpOnly; Path=/")
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), LoginMockHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                drv = QbittorrentWebApiDriver(api_url=base_url, credentials_file=creds_file)
+                drv._login_if_configured()
+                self.assertTrue(drv._authenticated)
+                self.assertEqual(drv._login_gen, 1)
+
+                drv._login_if_configured()
+                self.assertTrue(drv._authenticated)
+                self.assertEqual(drv._login_gen, 2)
+
+                with self.assertRaises(SecurityBoundaryError) as ctx:
+                    drv._login_if_configured()
+                self.assertEqual(ctx.exception.code, "ENGINE_RPC_ERROR")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=3.0)
 
 
 if __name__ == "__main__":
