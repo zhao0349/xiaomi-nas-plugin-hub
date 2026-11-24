@@ -44,7 +44,7 @@
 ├── frontend/           # React + TypeScript + Vite 前端源码（Hub 市场与各插件独立工作台入口）
 ├── scripts/            # 发行目录构建（build_catalog.py）、发布校验（verify_release.py）与可视化巡检脚本
 ├── tests/              # 自动化单元测试、集成测试与前端构建门禁
-└── docs/               # 现行专项规范、路线图、交接文档与历史验收/审计证据
+└── docs/               # 现行专项规范、路线图与交接文档
 ```
 
 ## 文档导航
@@ -66,15 +66,11 @@
 - [`docs/VALIDATION.md`](docs/VALIDATION.md)：测试策略、构建门禁与验收方式。
 
 ### 3. 插件专项文档
-- 各插件的专属打包配置与独立设计位于对应 `adapters/<plugin>/` 目录下。
-- 规划中的插件专项规范（如 `adapters/dockerctl/SECURITY.md`）仅约束对应插件自身，不外溢至全仓。
+- [`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)：设备管家（`devicemanager`）持久化边界、采样语义、UPS 保护策略与接口职责。
+- 其余各插件的专属打包配置位于对应 `adapters/<plugin>/` 目录下；规划中的插件专项规范（如 `adapters/dockerctl/SECURITY.md`）仅约束对应插件自身，不外溢至全仓。
 
-### 4. 历史验收与审计记录（仅作事实考证，零规范约束力）
-以下文档保留真实硬件踩坑记录与历史阶段证据，允许按需查阅以核实运行事实或故障原因，但**不得将其中的旧门禁、旧风控或过时设计当作现行开发标准**（后续整理归档后将统一移入 `docs/archive/`）：
-- [`docs/RP05_M5_HARDWARE_ACCEPTANCE.md`](docs/RP05_M5_HARDWARE_ACCEPTANCE.md) / [`docs/RP05-ACCEPTANCE-HANDOFF.md`](docs/RP05-ACCEPTANCE-HANDOFF.md)：RP05 历史实机验收记录与硬件问题证据。
-- [`docs/LEGACY_CLIENT_ACCEPTANCE.md`](docs/LEGACY_CLIENT_ACCEPTANCE.md)：旧版客户端兼容验收记录。
-- [`docs/M5D_AUDIT_REPORT.md`](docs/M5D_AUDIT_REPORT.md) / [`docs/SECURITY_AUDIT_GAP_LIST.md`](docs/SECURITY_AUDIT_GAP_LIST.md)：早期安全审计与差距记录（其中涉及已废弃风控的条款已失效）。
-- [`docs/MONITORING_MERGE.md`](docs/MONITORING_MERGE.md)：历史监控模块合并记录。
+### 4. 历史验收与审计记录（已归档于 Git 历史，零规范约束力）
+早期阶段验收报告与审计文档已从当前工作区清理（不再以现行文件存在于 `docs/`），重要运行事实已沉淀至 [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（含历史原始证据的固定提交链接）及各现行专项规范；仍需考证完整现场时可按固定提交查阅 Git 历史，但**不得将其中的旧门禁、旧风控或过时设计当作现行开发标准**。
 
 ## 部署、开发与贡献
 
