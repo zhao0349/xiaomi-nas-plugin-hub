@@ -24,6 +24,7 @@
   - 完成 `AGENTS.md`、`docs/SECURITY_ARCHITECTURE.md`、`README.md`、`docs/ROADMAP.md` 定稿。
   - 同步清理现行文档中落后于 PR #32 实际进展的阶段状态与失效规范，包括 `docs/HANDOFF.md`、`docs/ARCHITECTURE.md`、`docs/VALIDATION.md`、`docs/DEPLOYMENT.md`（保留其中具有长期价值的技术事实）。
   - 整理历史验收与审计报告归档，将关键实机约束（如数据池属主与权限兼容规则）沉淀至 `docs/RUNTIME_CONSTRAINTS.md`。
+  - 收敛 Docker 控制台现有的非可信 Compose 二进制下载、探测与执行入口，具体边界见 `adapters/dockerctl/SECURITY.md`。
 - **移除已废弃安全机制**
   - 从代码、配置与前端交互中彻底移除：动态风险评分、TOTP、Passkey 相关规划与占位、复杂 Step-up 认证升级流程、持久化 root SSH 熔断机制。
   - 同步删除对应废弃测试用例，不保留 `skip` 或僵尸断言；保留基本认证、CSRF、输入与路径边界、包完整性及高影响操作确认契约。
