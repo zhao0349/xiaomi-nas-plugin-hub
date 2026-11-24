@@ -7541,7 +7541,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/appid/verify":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"appId"})
             res = self.cs_server.backend.verify_and_save_app_id(self._opt_str(body, "appId"))
@@ -7549,7 +7549,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/auth/qr/start":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             self._read_optional_empty_json_object()
             res = self.cs_server.backend.start_qr_session()
@@ -7557,7 +7557,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/auth/qr/poll":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             self._read_optional_empty_json_object()
             res = self.cs_server.backend.poll_qr_session()
@@ -7565,7 +7565,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/auth/health-check":
-            if not self._require_auth(mutate=True, risk_weight=1):
+            if not self._require_auth(mutate=True):
                 return
             self._read_optional_empty_json_object()
             res = self.cs_server.backend.check_connection_health()
@@ -7575,7 +7575,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path in ("/api/auth/logout", "/api/auth/unbind"):
             body_preview_wipe = False
             # Authenticate before reading body
-            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             if self._header_values("Transfer-Encoding"):
                 self.close_connection = True
@@ -7656,7 +7656,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/directories/mkdir":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
             parent = (
@@ -7671,7 +7671,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 allowed_keys={
@@ -7699,7 +7699,7 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks/action":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 allowed_keys={"taskId", "action", "expectedAccountId", "expectedSessionEpoch"}
@@ -7707,18 +7707,6 @@ class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
             task_id_val = self._opt_str(body, "taskId")
             action_val = self._opt_str(body, "action")
             expected_acct, expected_epoch = self._req_expected_identity(body)
-            if action_val == "delete":
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=5,
-                    destructive=True,
-                )
-            else:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=3,
-                    destructive=False,
-                )
             res = self.cs_server.backend.mutate_task(
                 task_id=task_id_val,
                 action=action_val,

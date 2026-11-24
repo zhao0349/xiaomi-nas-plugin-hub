@@ -3080,29 +3080,20 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual(json.loads(ctx_non_str.exception.read().decode("utf-8"))["errorCode"], "INVALID_FIELD_TYPE")
                 ctx_non_str.exception.close()
 
-                recorded_weights: list[tuple[int, bool]] = []
-                orig_eval = dl_srv.risk_controller.evaluate_and_record
-
-                def spy_eval(*, source_fingerprint: str, weight: int, destructive: bool = False) -> None:
-                    recorded_weights.append((weight, destructive))
-                    orig_eval(source_fingerprint=source_fingerprint, weight=weight, destructive=destructive)
-
-                with mock.patch.object(dl_srv.risk_controller, "evaluate_and_record", side_effect=spy_eval):
-                    with urllib.request.urlopen(
-                        urllib.request.Request(
-                            f"{dl_base}/api/tasks/action",
-                            data=json.dumps({"taskId": t_done["id"], "action": "delete", "deleteWithFiles": True}).encode("utf-8"),
-                            headers={
-                                "Content-Type": "application/json",
-                                "X-Motrix-Session": dl_sess,
-                                "X-CSRF-Token": dl_csrf,
-                            },
-                            method="POST",
-                        ),
-                        timeout=5,
-                    ) as r_del:
-                        self.assertEqual(r_del.status, 200)
-                self.assertEqual(recorded_weights, [(5, True)])
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{dl_base}/api/tasks/action",
+                        data=json.dumps({"taskId": t_done["id"], "action": "delete", "deleteWithFiles": True}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Motrix-Session": dl_sess,
+                            "X-CSRF-Token": dl_csrf,
+                        },
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_del:
+                    self.assertEqual(r_del.status, 200)
             finally:
                 dl_srv.shutdown()
                 dl_srv.server_close()

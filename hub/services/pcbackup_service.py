@@ -2920,7 +2920,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             )
             return
         if sub_path == "/api/directories/mkdir":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"parentPath", "name"})
             parent = self._opt_str(body, "parentPath") or self.pb_server.backend.sandbox.default_logical_root
@@ -2938,7 +2938,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             )
             return
         if sub_path == "/api/jobs":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 max_bytes=8192,
@@ -2953,7 +2953,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
             return
         if sub_path == "/api/jobs/plan":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=10 * 1024 * 1024, allowed_keys={"jobId", "files"})
             files = body.get("files")
@@ -2966,7 +2966,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/chunk":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             if not self.pb_server._chunk_decode_slots.acquire(timeout=10.0):
                 self._drain_small_request_body()
@@ -3005,7 +3005,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/commit":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "sessionId"})
             res = self.pb_server.backend.commit_incremental_sync(
@@ -3015,23 +3015,11 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/action":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "action"})
             job_id_val = self._opt_str(body, "jobId")
             action_val = self._opt_str(body, "action")
-            if action_val == "delete":
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=5,
-                    destructive=True,
-                )
-            else:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=3,
-                    destructive=False,
-                )
             res = self.pb_server.backend.mutate_job(
                 job_id=job_id_val,
                 action=action_val,

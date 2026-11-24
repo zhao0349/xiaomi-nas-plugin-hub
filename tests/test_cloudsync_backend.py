@@ -8929,8 +8929,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 edge_srv.shutdown()
                 edge_srv.server_close()
 
-            # 7. HTTP handler & CLI checks (qr/poll risk_weight=0, empty-body bounds, conflicting logout,
-            #    destructive delete risk weight, mkdir under backend._lock, optional_native_access CLI)
+            # 7. HTTP handler & CLI checks (qr/poll rate-limit immunity, empty-body bounds, conflicting logout,
+            #    delete action, mkdir under backend._lock, optional_native_access CLI)
             ui_dir = root / "b3-ui"
             ui_dir.mkdir()
             (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
@@ -8970,7 +8970,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         "Content-Type": "application/json",
                     }
 
-                    # 20 rapid qr/poll requests never trip rate limit (risk_weight=0)
+                    # 20 rapid qr/poll requests never trip rate limit
                     for _ in range(20):
                         with urllib.request.urlopen(
                             urllib.request.Request(f"{base_b3}/api/auth/qr/poll", data=b"{}", headers=hdr_post, method="POST"),
@@ -9035,7 +9035,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                             self.assertTrue(json.loads(rm.read().decode("utf-8"))["ok"])
                         mk_spy.assert_called_once()
 
-                    # /api/tasks/action delete evaluates destructive=True, weight=5
+                    # /api/tasks/action delete succeeds with expected identity
                     t_del = b_http.create_task(
                         name="HttpDel",
                         direction="upload",
@@ -9043,29 +9043,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                         cloud_path="/Photos",
                         schedule="manual",
                     )
-                    with mock.patch.object(
-                        srv_b3.risk_controller,
-                        "evaluate_and_record",
-                        wraps=srv_b3.risk_controller.evaluate_and_record,
-                    ) as risk_spy:
-                        with urllib.request.urlopen(
-                            urllib.request.Request(
-                                f"{base_b3}/api/tasks/action",
-                                data=json.dumps({
-                                    "taskId": t_del["id"],
-                                    "action": "delete",
-                                    "expectedAccountId": "acct-b3-http",
-                                    "expectedSessionEpoch": b_http.current_epoch(),
-                                }).encode("utf-8"),
-                                headers=hdr_post,
-                                method="POST",
-                            ),
-                            timeout=5,
-                        ) as rd:
-                            self.assertTrue(json.loads(rd.read().decode("utf-8"))["ok"])
-                        risk_spy.assert_called_once()
-                        self.assertTrue(risk_spy.call_args.kwargs["destructive"])
-                        self.assertEqual(risk_spy.call_args.kwargs["weight"], 5)
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base_b3}/api/tasks/action",
+                            data=json.dumps({
+                                "taskId": t_del["id"],
+                                "action": "delete",
+                                "expectedAccountId": "acct-b3-http",
+                                "expectedSessionEpoch": b_http.current_epoch(),
+                            }).encode("utf-8"),
+                            headers=hdr_post,
+                            method="POST",
+                        ),
+                        timeout=5,
+                    ) as rd:
+                        self.assertTrue(json.loads(rd.read().decode("utf-8"))["ok"])
                 finally:
                     srv_b3.shutdown()
                     srv_b3.server_close()

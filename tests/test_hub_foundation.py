@@ -490,7 +490,6 @@ class HubFoundationTest(unittest.TestCase):
             "native-access.json",
             "lan-auth.json",
             "revoked-sessions.json",
-            "risk-freeze.json",
             "webdav-secrets.json",
             "cloudsync-state.json",
         ):

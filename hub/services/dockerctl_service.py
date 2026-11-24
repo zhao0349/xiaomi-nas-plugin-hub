@@ -3647,7 +3647,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/containers/action":
-            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=8192, allowed_keys={"id", "ids", "action"})
             raw_targets: list[str] = []
@@ -3667,7 +3667,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/containers/restart-policy":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"id", "restartPolicy"})
             res = self.dk_server.backend.update_restart_policy(
@@ -3678,7 +3678,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/images/pull":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"image", "waitTimeoutSec"})
             wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
@@ -3690,7 +3690,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/images/remove":
-            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"image"})
             res = self.dk_server.backend.remove_image(image_ref=self._req_str(body, "image", default=""))
@@ -3698,7 +3698,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/compose/up":
-            if not self._require_auth(mutate=True, risk_weight=6, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"stackName", "yaml", "waitTimeoutSec"})
             wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
@@ -3711,7 +3711,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/compose/engine/install":
-            if not self._require_auth(mutate=True, risk_weight=5):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 max_bytes=8192,
@@ -3728,7 +3728,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/compose/engine/uninstall":
-            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
             res = self.dk_server.backend.uninstall_compose_engine()

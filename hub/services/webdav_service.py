@@ -2035,7 +2035,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/settings":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"httpsEnabled", "readOnlyGuest"})
             https_val = body.get("httpsEnabled")
@@ -2052,7 +2052,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/connections":
-            if not self._require_auth(mutate=True, risk_weight=3):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 allowed_keys={"id", "name", "url", "username", "password"}
@@ -2069,7 +2069,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/connections/delete":
-            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"id"})
             res = self.wd_server.backend.delete_connection(connection_id=self._opt_str(body, "id"))
@@ -2077,7 +2077,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/directories/mkdir":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 allowed_keys={"target", "connectionId", "parentPath", "name"}
@@ -2110,7 +2110,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 allowed_keys={"name", "direction", "connectionId", "nasPath", "remotePath", "schedule"}
@@ -2127,23 +2127,11 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks/action":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"taskId", "action"})
             task_id_val = self._opt_str(body, "taskId")
             action_val = self._opt_str(body, "action")
-            if action_val == "delete":
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=5,
-                    destructive=True,
-                )
-            else:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=3,
-                    destructive=False,
-                )
             res = self.wd_server.backend.run_or_delete_task(
                 task_id=task_id_val,
                 action=action_val,

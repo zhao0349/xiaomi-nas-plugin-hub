@@ -4518,7 +4518,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/limits":
-            if not self._require_auth(mutate=True, risk_weight=1):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"downloadLimitMib", "uploadLimitMib"})
             limits = self.dl_server.backend.update_speed_limits(
@@ -4529,7 +4529,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/directories/mkdir":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"parentPath", "name"})
             parent = self._opt_str(body, "parentPath") or self.dl_server.backend.sandbox.default_logical_root
@@ -4548,7 +4548,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks":
-            if not self._require_auth(mutate=True, risk_weight=1):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(allowed_keys={"sourceUri", "savePath"})
             task = self.dl_server.backend.create_task(
@@ -4559,7 +4559,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/tasks/action":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 allowed_keys={"taskId", "action", "deleteWithFiles"}
@@ -4569,18 +4569,6 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             del_files = body.get("deleteWithFiles", False)
             if not isinstance(del_files, bool):
                 raise SecurityBoundaryError("INVALID_BOOLEAN", "deleteWithFiles 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
-            if action_val == "delete" and del_files:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=5,
-                    destructive=True,
-                )
-            else:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=2,
-                    destructive=False,
-                )
             res = self.dl_server.backend.mutate_task(
                 task_id=task_id_val,
                 action=action_val,
@@ -4590,7 +4578,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/engine/deploy":
-            if not self._require_auth(mutate=True, risk_weight=5):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 max_bytes=4096,
@@ -4611,7 +4599,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/engine/action":
-            if not self._require_auth(mutate=True, risk_weight=4):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=2048, allowed_keys={"action"})
             res = self.dl_server.backend.managed_engine_action(action=self._opt_str(body, "action"))
@@ -4619,7 +4607,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/engine/uninstall":
-            if not self._require_auth(mutate=True, risk_weight=5, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
             res = self.dl_server.backend.uninstall_managed_engine()
@@ -4627,7 +4615,7 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             return
 
         if sub_path == "/api/engine/bridge-nat":
-            if not self._require_auth(mutate=True, risk_weight=6, destructive=True):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 max_bytes=2048,

@@ -4,10 +4,7 @@ Implements the enforceable engineering controls from docs/SECURITY_ARCHITECTURE.
 - Descriptor-verified regular file I/O (O_NOFOLLOW + fstat) and 0600 atomic JSON persistence.
 - Owner-scoped external data pool sandbox (/nas/pool0/<owner>/data) blocking system partition and firmware backup directory access.
 - Domain-separated HMAC session signing, bounded/persistent revocation, and entry-bound sessions.
-- Monotonic-clock sliding-window login rate limiting and graduated weighted risk control
-  (cooldown for burst anomalies; rare 0600 lockfile circuit-breaker only on cross-source destructive attacks).
-- User-controlled optional TOTP MFA (UAC principle: unconfigured = informed allow without feature hostage;
-  configured = strict step-up and anti-silent-downgrade protection).
+- Monotonic-clock sliding-window login rate limiting and PBKDF2 credential verification.
 - Reusable ZeroTrustPluginHTTPServer / ZeroTrustPluginRequestHandler with health_only TCP isolation.
 """
 
@@ -1054,7 +1051,7 @@ class DataPoolSandbox:
 
 
 # ============================================================================
-# 3. Monotonic Rate Limiter, Bounded Revocation & Graduated Risk Control
+# 3. Monotonic Rate Limiter & Bounded Session Revocation
 # ============================================================================
 
 
@@ -1572,162 +1569,6 @@ class BoundedRevocationStore:
             if cur_epoch > 0 and tok_epoch < cur_epoch:
                 return True
             return digest in self._entries
-
-
-class GraduatedRiskController:
-    """Authenticated-owner-only graduated risk scorer (Axiom 2 §3 & Dimension 2 §3).
-
-    - Read-only queries have weight 0 (never penalize owner browsing/polling across IPs/browsers).
-    - Tier 1 (Routine burst): high-risk mutations exceeding `cooldown_score_threshold` within
-      `window_sec` trigger a short automatic cooldown (`cooldown_sec`, HTTP 429) without root lock.
-    - Tier 2 (Extreme attack OOB circuit breaker): ONLY when concurrent destructive bursts come
-      from >= 2 distinct client source fingerprints within `window_sec`, score >= `freeze_score_threshold`,
-      AND >= `min_auth_anomalies` CSRF/step-up failures occur, write `0600` `risk-freeze.json`
-      (`{"suspended": true}`) to freeze destructive mutations while keeping read-only telemetry
-      and background safety state machines (UPS/backup) running uninterrupted. Owner clears by
-      deleting `risk-freeze.json` or setting `"suspended": false` via root SSH.
-    """
-
-    def __init__(
-        self,
-        freeze_file: Path | None = None,
-        window_sec: float = 60.0,
-        extreme_window_sec: float | None = None,
-        cooldown_score_threshold: int = 60,
-        cooldown_sec: float = 30.0,
-        freeze_score_threshold: int = 100,
-        min_auth_anomalies: int = 3,
-        clock: Callable[[], float] = time.monotonic,
-        wall_clock: Callable[[], float] = time.time,
-    ) -> None:
-        self.freeze_file = freeze_file
-        self.window_sec = window_sec
-        self.extreme_window_sec = (
-            float(extreme_window_sec)
-            if extreme_window_sec is not None
-            else max(float(window_sec), float(cooldown_sec) * 3.0)
-        )
-        self.cooldown_score_threshold = cooldown_score_threshold
-        self.cooldown_sec = cooldown_sec
-        self.freeze_score_threshold = freeze_score_threshold
-        self.min_auth_anomalies = min_auth_anomalies
-        self.clock = clock
-        self.wall_clock = wall_clock
-        self._lock = threading.Lock()
-        self._events: list[tuple[float, str, int]] = []
-        self._extreme_events: list[tuple[float, str, int]] = []
-        self._anomalies: list[tuple[float, str]] = []
-        self._cooldown_until: float = 0.0
-
-    def _is_suspended_locked(self) -> bool:
-        if self.freeze_file is None:
-            return False
-        try:
-            if not self.freeze_file.exists() and not self.freeze_file.is_symlink():
-                return False
-            data = read_private_json(self.freeze_file, default=None)
-            if not isinstance(data, dict) or type(data.get("suspended")) is not bool:
-                return True
-            return data["suspended"] is True
-        except Exception:
-            return True
-
-    def is_suspended(self) -> bool:
-        with self._lock:
-            return self._is_suspended_locked()
-
-    def record_authenticated_anomaly(self, source_fingerprint: str) -> None:
-        now = self.clock()
-        src = (source_fingerprint or "unknown")[:128]
-        with self._lock:
-            self._anomalies = [
-                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
-            ]
-            self._anomalies.append((now, src))
-
-    def evaluate_and_record(
-        self,
-        *,
-        source_fingerprint: str,
-        weight: int,
-        destructive: bool = False,
-    ) -> None:
-        """Evaluate authenticated owner operation risk; raises SecurityBoundaryError on block."""
-        if weight <= 0:
-            return
-        now = self.clock()
-        src = (source_fingerprint or "unknown")[:128]
-        with self._lock:
-            if destructive and self._is_suspended_locked():
-                raise SecurityBoundaryError(
-                    "RISK_CIRCUIT_BREAKER_SUSPENDED",
-                    "检测到极端跨源高频破坏风险，高危变更已熔断保护；只读监控不受影响，机主可通过宿主机 root SSH 将 risk-freeze.json 中 suspended 设为 false 解封",
-                    int(HTTPStatus.LOCKED),
-                )
-
-            self._anomalies = [
-                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
-            ]
-            trigger_freeze = False
-            if destructive:
-                self._extreme_events = [
-                    (ts, s, w)
-                    for ts, s, w in self._extreme_events
-                    if (now - ts) <= self.extreme_window_sec
-                ]
-                self._extreme_events.append((now, src, weight))
-                extreme_score = sum(w for _, _, w in self._extreme_events)
-                distinct_sources = {s for _, s, w in self._extreme_events if w >= 5}
-                if (
-                    self.freeze_file is not None
-                    and extreme_score >= self.freeze_score_threshold
-                    and len(distinct_sources) >= 2
-                    and len(self._anomalies) >= self.min_auth_anomalies
-                ):
-                    trigger_freeze = True
-
-            if trigger_freeze and self.freeze_file is not None:
-                atomic_write_private_json(
-                    self.freeze_file,
-                    {
-                        "suspended": True,
-                        "triggeredAt": int(self.wall_clock()),
-                        "reason": "concurrent_cross_source_destructive_burst_with_anomalies",
-                    },
-                    mode=0o600,
-                )
-                self._events.clear()
-                self._extreme_events.clear()
-                self._anomalies.clear()
-                self._cooldown_until = 0.0
-                raise SecurityBoundaryError(
-                    "RISK_CIRCUIT_BREAKER_SUSPENDED",
-                    "检测到极端跨源高频破坏特征，已落盘安全熔断锁；机主可通过 root SSH 重置 risk-freeze.json 解封",
-                    int(HTTPStatus.LOCKED),
-                )
-
-            if self._cooldown_until > now:
-                rem = max(1, int(self._cooldown_until - now + 0.999))
-                raise SecurityBoundaryError(
-                    "RISK_COOLDOWN_ACTIVE",
-                    f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
-
-            self._events = [
-                (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
-            ]
-            self._events.append((now, src, weight))
-            cooldown_score = sum(w for _, _, w in self._events)
-            if cooldown_score >= self.cooldown_score_threshold:
-                self._cooldown_until = now + self.cooldown_sec
-                self._events.clear()
-                rem = max(1, int(self.cooldown_sec))
-                raise SecurityBoundaryError(
-                    "RISK_COOLDOWN_ACTIVE",
-                    f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
 
 
 # ============================================================================
@@ -2513,16 +2354,12 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         if health_only:
             self.secret_key = b""
             self.revocations = BoundedRevocationStore(max_entries=0, backing_file=None)
-            self.risk_controller = GraduatedRiskController(freeze_file=None)
         else:
             raw_key = load_or_create_plugin_secret(self.state_dir / "session.key")
             self.secret_key = derive_domain_key(raw_key, f"plugin-session:{self.plugin_id}")
             self.revocations = BoundedRevocationStore(
                 max_entries=512,
                 backing_file=self.state_dir / "revoked-sessions.json",
-            )
-            self.risk_controller = GraduatedRiskController(
-                freeze_file=self.state_dir / "risk-freeze.json",
             )
 
         if isinstance(address, (str, Path)):
@@ -2994,17 +2831,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return forwarded
         return self.address_string()
 
-    def _source_fingerprint(self) -> str:
-        ip = self._effective_client_ip()
-        ua = self.headers.get("User-Agent", "").strip()[:48]
-        return f"{ip}|{ua}"
-
     def _require_auth(
         self,
         *,
         mutate: bool = False,
-        risk_weight: int | None = None,
-        destructive: bool = False,
     ) -> dict[str, Any] | None:
         if self.zt_server.health_only:
             if mutate:
@@ -3038,10 +2868,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
 
-        src_fp = self._source_fingerprint()
         if mutate:
             if not self._check_same_origin_mutation_headers():
-                self.zt_server.risk_controller.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -3053,7 +2881,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 str(sess["csrf"]).encode("utf-8"),
                 provided_csrf.encode("utf-8"),
             ):
-                self.zt_server.risk_controller.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -3061,26 +2888,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
 
-        effective_weight = (
-            max(0, int(risk_weight))
-            if risk_weight is not None
-            else (5 if destructive else (1 if mutate else 0))
-        )
-        if effective_weight > 0:
-            try:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=src_fp,
-                    weight=effective_weight,
-                    destructive=destructive,
-                )
-            except SecurityBoundaryError as exc:
-                if mutate:
-                    self._drain_small_request_body()
-                self._send_json(
-                    exc.status,
-                    {"ok": False, "errorCode": exc.code, "error": exc.message},
-                )
-                return None
         return sess
 
     def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:

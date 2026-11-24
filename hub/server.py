@@ -31,7 +31,6 @@ from .signing import find_openssl
 from .native_entry import MANAGED_APP_BRIDGES, page_request
 from .security import (
     BoundedRevocationStore,
-    GraduatedRiskController,
     LanAuthManager,
     LoginRateLimiter,
     SecurityBoundaryError,
@@ -369,7 +368,6 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = shared_security_from.secret_key
             self.lan_auth = shared_security_from.lan_auth
             self.revocation_store = shared_security_from.revocation_store
-            self.risk_controller = shared_security_from.risk_controller
         else:
             self.login_concurrency_guard = threading.BoundedSemaphore(2)
         if shared_security_from is not None and not health_only:
@@ -379,7 +377,6 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
             self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
-            self.risk_controller = GraduatedRiskController(freeze_file=None)
         else:
             self.login_limiter = LoginRateLimiter(
                 trusted_sources_file=(effective_state_dir / "trusted-login-sources.json")
@@ -414,11 +411,6 @@ class HubWebServer(ThreadingHTTPServer):
                         or getattr(self.revocation_store, "_corrupted", False)
                     ):
                         raise
-            self.risk_controller = GraduatedRiskController(
-                freeze_file=(effective_state_dir / "risk-freeze.json")
-                if effective_state_dir
-                else None,
-            )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")
@@ -840,9 +832,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _require_auth(
         self,
         mutate: bool = False,
-        *,
-        risk_weight: int = 0,
-        destructive: bool = False,
     ) -> dict[str, Any] | None:
         srv = getattr(self, "server", None)
         if getattr(srv, "health_only", False):
@@ -870,12 +859,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
             )
             return None
-        risk_ctrl = getattr(srv, "risk_controller", None)
-        src_fp = self._source_fingerprint()
         if mutate:
             if not self._check_same_origin_headers():
-                if risk_ctrl is not None:
-                    risk_ctrl.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -887,27 +872,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 str(sess["csrf"]).encode("utf-8"),
                 provided_csrf.encode("utf-8"),
             ):
-                if risk_ctrl is not None:
-                    risk_ctrl.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {"ok": False, "error": "安全令牌已失效，请刷新页面后重试"},
-                )
-                return None
-        if risk_ctrl is not None and risk_weight > 0:
-            try:
-                risk_ctrl.evaluate_and_record(
-                    source_fingerprint=src_fp,
-                    weight=risk_weight,
-                    destructive=destructive,
-                )
-            except SecurityBoundaryError as exc:
-                if mutate:
-                    self._drain_small_request_body()
-                self._send_json(
-                    exc.status,
-                    {"ok": False, "errorCode": exc.code, "error": exc.message},
                 )
                 return None
         return sess
@@ -1147,7 +1115,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         **self.hub_server.lan_auth.public_status(),
-                        "suspended": self.hub_server.risk_controller.is_suspended(),
                     },
                 )
                 return
@@ -1445,7 +1412,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "/api/auth/totp/disable",
             "/api/auth/password",
         ):
-            sess = self._require_auth(mutate=True, risk_weight=3, destructive=True)
+            sess = self._require_auth(mutate=True)
             if not sess:
                 return
             try:
@@ -1590,7 +1557,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 except SecurityBoundaryError as exc:
                     if exc.code in ("INVALID_CREDENTIALS", "INVALID_TOTP_CODE", "MFA_STEP_UP_REQUIRED"):
                         self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
-                        self.hub_server.risk_controller.record_authenticated_anomaly(self._source_fingerprint())
                     else:
                         self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
                     settled = True
@@ -1607,8 +1573,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        op_weight = 8 if req_path == "/api/uninstall" else 5
-        if not self._require_auth(mutate=True, risk_weight=op_weight, destructive=True):
+        if not self._require_auth(mutate=True):
             return
         if self.hub_server.dev:
             self._drain_small_request_body()

@@ -4161,22 +4161,14 @@ class DockerCtlAndWebdavBackendTest(unittest.TestCase):
                         remote_path="/Remote",
                         schedule="manual",
                     )
-                    with mock.patch.object(
-                        wd_srv.risk_controller,
-                        "evaluate_and_record",
-                        wraps=wd_srv.risk_controller.evaluate_and_record,
-                    ) as risk_spy:
-                        req_del = urllib.request.Request(
-                            f"{base_wd}/api/tasks/action",
-                            data=json.dumps({"taskId": task_del["id"], "action": "delete"}).encode("utf-8"),
-                            headers=hdr_post,
-                            method="POST",
-                        )
-                        with urllib.request.urlopen(req_del, timeout=5) as r_del:
-                            self.assertTrue(json.loads(r_del.read().decode("utf-8"))["ok"])
-                        risk_spy.assert_called_once()
-                        self.assertTrue(risk_spy.call_args.kwargs["destructive"])
-                        self.assertEqual(risk_spy.call_args.kwargs["weight"], 5)
+                    req_del = urllib.request.Request(
+                        f"{base_wd}/api/tasks/action",
+                        data=json.dumps({"taskId": task_del["id"], "action": "delete"}).encode("utf-8"),
+                        headers=hdr_post,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_del, timeout=5) as r_del:
+                        self.assertTrue(json.loads(r_del.read().decode("utf-8"))["ok"])
 
                     with mock.patch("hub.services.webdav_service.subprocess.Popen", side_effect=_sleep_popen):
                         res_start = wd.run_or_delete_task(task_id=task_run["id"], action="run_now")

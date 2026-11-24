@@ -23,7 +23,6 @@ from hub.registry import RegistryError, atomic_write_json
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
-    GraduatedRiskController,
     LanAuthManager,
     LoginRateLimiter,
     SecurityBoundaryError,
@@ -272,133 +271,6 @@ class SecurityBaselineTest(unittest.TestCase):
                 totp_code=valid_code_3,
             )
             self.assertFalse(mgr.public_status()["totpEnabled"])
-
-    def test_graduated_risk_controller_zero_weight_reads_cooldown_and_extreme_freeze(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            freeze_file = Path(tmp) / "state" / "risk-freeze.json"
-            clock = FakeMonotonicClock(initial=500.0)
-            ctrl = GraduatedRiskController(
-                freeze_file=freeze_file,
-                window_sec=60.0,
-                cooldown_score_threshold=15,
-                cooldown_sec=20.0,
-                freeze_score_threshold=30,
-                min_auth_anomalies=2,
-                clock=clock,
-            )
-
-            # 1. Read-only multi-IP/multi-browser polling NEVER accumulates risk score
-            for idx in range(50):
-                ctrl.evaluate_and_record(
-                    source_fingerprint=f"192.168.1.{idx}|Browser-{idx}",
-                    weight=0,
-                    destructive=False,
-                )
-            self.assertFalse(ctrl.is_suspended())
-
-            # 2. Single-source burst triggers Tier-1 short cooldown (429), NOT root lockfile
-            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=8, destructive=True)
-            with self.assertRaises(SecurityBoundaryError) as ctx_cd:
-                ctrl.evaluate_and_record(
-                    source_fingerprint="192.168.1.10|Edge", weight=8, destructive=True
-                )
-            self.assertEqual(ctx_cd.exception.code, "RISK_COOLDOWN_ACTIVE")
-            self.assertEqual(ctx_cd.exception.status, 429)
-            self.assertFalse(ctrl.is_suspended())
-
-            # Cooldown recovers automatically without SSH intervention
-            clock.advance(25.0)
-            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=2, destructive=False)
-
-            # 3. Extreme cross-source destructive burst + auth anomalies triggers Tier-2 0600 freeze
-            clock.advance(70.0)
-            ctrl.record_authenticated_anomaly("192.168.1.10|Edge")
-            ctrl.record_authenticated_anomaly("192.168.1.99|Rogue")
-            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=14, destructive=True)
-            with self.assertRaises(SecurityBoundaryError) as ctx_freeze:
-                ctrl.evaluate_and_record(
-                    source_fingerprint="192.168.1.99|Rogue", weight=18, destructive=True
-                )
-            self.assertEqual(ctx_freeze.exception.code, "RISK_CIRCUIT_BREAKER_SUSPENDED")
-            self.assertEqual(ctx_freeze.exception.status, 423)
-            self.assertTrue(ctrl.is_suspended())
-
-            # Non-destructive / read-only calls remain unaffected even during freeze!
-            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=0, destructive=False)
-
-            # Simulate owner OOB root SSH recovery: setting suspended=false restores mutations immediately
-            atomic_write_private_json(freeze_file, {"suspended": False})
-            self.assertFalse(ctrl.is_suspended())
-            clock.advance(65.0)
-            ctrl.evaluate_and_record(source_fingerprint="192.168.1.10|Edge", weight=5, destructive=True)
-
-    def test_graduated_risk_controller_default_production_thresholds_and_real_route_weights(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            # Case 1: Attacker uses max real route weight=8, hits default cooldown=60, waits 31s, and continues -> reaches freeze=100!
-            freeze_file_a = Path(tmp) / "state-a" / "risk-freeze.json"
-            clock_a = FakeMonotonicClock(initial=1000.0)
-            ctrl_a = GraduatedRiskController(
-                freeze_file=freeze_file_a,
-                clock=clock_a,
-                wall_clock=clock_a,
-            )
-            for _ in range(3):
-                ctrl_a.record_authenticated_anomaly("192.168.1.50|RogueClient")
-
-            # Requests 1..7 (weight=8 -> score 56 < 60): allowed
-            for idx in range(7):
-                src = "192.168.1.10|OwnerPC" if idx % 2 == 0 else "192.168.1.50|RogueClient"
-                ctrl_a.evaluate_and_record(source_fingerprint=src, weight=8, destructive=True)
-            # Request 8 (score 64 >= 60): triggers Tier-1 cooldown (429), while preserving _extreme_events!
-            with self.assertRaises(SecurityBoundaryError) as ctx_cd:
-                ctrl_a.evaluate_and_record(
-                    source_fingerprint="192.168.1.50|RogueClient", weight=8, destructive=True
-                )
-            self.assertEqual(ctx_cd.exception.code, "RISK_COOLDOWN_ACTIVE")
-            self.assertFalse(ctrl_a.is_suspended())
-
-            # Attacker waits 31s for Tier-1 cooldown to expire and resumes weight=8 destructive calls
-            clock_a.advance(31.0)
-            for _ in range(4):
-                ctrl_a.evaluate_and_record(
-                    source_fingerprint="192.168.1.50|RogueClient", weight=8, destructive=True
-                )
-            # 13th destructive call (13 * 8 = 104 >= 100) triggers Tier-2 persistent freeze (423)!
-            with self.assertRaises(SecurityBoundaryError) as ctx_frz_a:
-                ctrl_a.evaluate_and_record(
-                    source_fingerprint="192.168.1.10|OwnerPC", weight=8, destructive=True
-                )
-            self.assertEqual(ctx_frz_a.exception.code, "RISK_CIRCUIT_BREAKER_SUSPENDED")
-            self.assertEqual(ctx_frz_a.exception.status, 423)
-            self.assertTrue(ctrl_a.is_suspended())
-
-            # Case 2: Attacker blasts weight=5 destructive calls continuously without waiting out cooldown -> escalates 429 -> 423!
-            freeze_file_b = Path(tmp) / "state-b" / "risk-freeze.json"
-            clock_b = FakeMonotonicClock(initial=2000.0)
-            ctrl_b = GraduatedRiskController(
-                freeze_file=freeze_file_b,
-                clock=clock_b,
-                wall_clock=clock_b,
-            )
-            for _ in range(3):
-                ctrl_b.record_authenticated_anomaly("192.168.1.77|Bot")
-
-            for idx in range(11):
-                src = "192.168.1.10|OwnerPC" if idx % 2 == 0 else "192.168.1.77|Bot"
-                ctrl_b.evaluate_and_record(source_fingerprint=src, weight=5, destructive=True)
-            # Calls 12..19 (score 60..95) return 429 cooldown
-            for idx in range(11, 19):
-                src = "192.168.1.10|OwnerPC" if idx % 2 == 0 else "192.168.1.77|Bot"
-                with self.assertRaises(SecurityBoundaryError) as ctx_mid:
-                    ctrl_b.evaluate_and_record(source_fingerprint=src, weight=5, destructive=True)
-                self.assertEqual(ctx_mid.exception.code, "RISK_COOLDOWN_ACTIVE")
-            # 20th call (20 * 5 = 100 >= 100) escalates to Tier-2 423 freeze!
-            with self.assertRaises(SecurityBoundaryError) as ctx_frz_b:
-                ctrl_b.evaluate_and_record(
-                    source_fingerprint="192.168.1.77|Bot", weight=5, destructive=True
-                )
-            self.assertEqual(ctx_frz_b.exception.code, "RISK_CIRCUIT_BREAKER_SUSPENDED")
-            self.assertTrue(ctrl_b.is_suspended())
 
     def test_health_only_tcp_isolation_and_login_rate_limiting_on_servers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -719,18 +591,6 @@ class SecurityBaselineTest(unittest.TestCase):
                 with unittest.mock.patch.object(srv1.lan_auth, "wall_clock", return_value=300.0):
                     srv1.lan_auth.confirm_totp_enrollment(code=code_step_10)
                 srv1.revocation_store.revoke("revoked-jti-001", 2_000_000_000)
-                for src_idx in range(3):
-                    srv1.risk_controller.record_authenticated_anomaly(f"src-{src_idx}")
-                    for _ in range(5):
-                        try:
-                            srv1.risk_controller.evaluate_and_record(
-                                source_fingerprint=f"src-{src_idx}",
-                                weight=8,
-                                destructive=True,
-                            )
-                        except SecurityBoundaryError:
-                            pass
-                self.assertTrue((installer1.security_state_dir / "risk-freeze.json").is_file())
             finally:
                 srv1.server_close()
 
@@ -772,9 +632,8 @@ class SecurityBaselineTest(unittest.TestCase):
                     )
                     self.assertTrue(ok_valid)
                     self.assertEqual(aal, "aal2")
-                # Revoked token and persistent freeze state survive restart
+                # Revoked token survives restart
                 self.assertTrue(srv2.revocation_store.is_revoked("revoked-jti-001"))
-                self.assertTrue(srv2.risk_controller.is_suspended())
             finally:
                 srv2.server_close()
 
@@ -820,15 +679,6 @@ class SecurityBaselineTest(unittest.TestCase):
             ok3, _, err_code3 = mgr_missing_pw_keys.authenticate_login("init-bootstrap-secret-2026")
             self.assertFalse(ok3)
             self.assertEqual(err_code3, "AUTH_CONFIG_CORRUPTED")
-
-            # Corrupted or schema-incomplete risk-freeze.json fails closed (`is_suspended() == True`)
-            freeze_file = Path(tmp) / "risk-freeze.json"
-            freeze_file.write_bytes(b"{corrupt-freeze")
-            os.chmod(freeze_file, 0o600)
-            ctrl_corrupt = GraduatedRiskController(freeze_file=freeze_file, clock=clock, wall_clock=clock)
-            self.assertTrue(ctrl_corrupt.is_suspended())
-            atomic_write_private_json(freeze_file, {}, mode=0o600)
-            self.assertTrue(ctrl_corrupt.is_suspended())
 
             # Revocation persistence failure raises 503 REVOCATION_PERSIST_FAILED, and corrupt file fails closed
             rev_file = Path(tmp) / "revocations.json"
@@ -915,7 +765,7 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertTrue(ok_after)
             self.assertEqual(aal_after, "aal2")
 
-            # 3. ZeroTrustPluginRequestHandler rejects empty/mismatched X-Xiaomi-Authenticated-User and honors risk_weight=0
+            # 3. ZeroTrustPluginRequestHandler rejects empty/mismatched X-Xiaomi-Authenticated-User and accepts authenticated POSTs
             zt_ui = root / "zt-ui"
             zt_ui.mkdir()
             (zt_ui / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
@@ -931,7 +781,7 @@ class SecurityBaselineTest(unittest.TestCase):
 
                 def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
                     if sub_path == "/api/zero-weight":
-                        if not self._require_auth(mutate=True, risk_weight=0):
+                        if not self._require_auth(mutate=True):
                             return
                         self._drain_small_request_body()
                         self._send_json(200, {"ok": True})
@@ -972,7 +822,7 @@ class SecurityBaselineTest(unittest.TestCase):
                     self.assertEqual(ctx_id.exception.code, 403)
                     ctx_id.exception.close()
 
-                # Bootstrap session via index.html with valid matching account header, then call risk_weight=0 POST
+                # Bootstrap session via index.html with valid matching account header, then call authenticated POST
                 jar = http.cookiejar.CookieJar()
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
                 idx_req = urllib.request.Request(
@@ -982,25 +832,20 @@ class SecurityBaselineTest(unittest.TestCase):
                 with opener.open(idx_req, timeout=5) as resp_idx:
                     idx_html = resp_idx.read().decode("utf-8")
                 csrf_tok, sess_tok = idx_html.replace("<html>", "").replace("</html>", "").split(" ", 1)
-                with unittest.mock.patch.object(
-                    zt_srv.risk_controller,
-                    "evaluate_and_record",
-                    side_effect=AssertionError("risk_weight=0 must skip evaluate_and_record"),
-                ):
-                    post_req = urllib.request.Request(
-                        f"{zt_base}/api/zero-weight",
-                        data=b"{}",
-                        headers={
-                            **trusted_mtls,
-                            "X-Xiaomi-Authenticated-User": "u10001",
-                            "X-Probe-Session": sess_tok,
-                            "X-CSRF-Token": csrf_tok,
-                            "Content-Type": "application/json",
-                        },
-                        method="POST",
-                    )
-                    with opener.open(post_req, timeout=5) as resp_post:
-                        self.assertEqual(json.loads(resp_post.read().decode("utf-8"))["ok"], True)
+                post_req = urllib.request.Request(
+                    f"{zt_base}/api/zero-weight",
+                    data=b"{}",
+                    headers={
+                        **trusted_mtls,
+                        "X-Xiaomi-Authenticated-User": "u10001",
+                        "X-Probe-Session": sess_tok,
+                        "X-CSRF-Token": csrf_tok,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with opener.open(post_req, timeout=5) as resp_post:
+                    self.assertEqual(json.loads(resp_post.read().decode("utf-8"))["ok"], True)
             finally:
                 zt_srv.shutdown()
                 zt_srv.server_close()
@@ -2781,7 +2626,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 ctx_proxy_reuse.exception.close()
 
                 # LAN login issues channel=lan_direct even when server has proxy_token configured,
-                # works without X-Xiaomi-Proxy-Token, fails on conflicting proxy headers, and password/TOTP use destructive risk gating.
+                # works without X-Xiaomi-Proxy-Token, fails on conflicting proxy headers, and password rotation returns rotated session.
                 with urllib.request.urlopen(
                     urllib.request.Request(
                         f"{base}/api/auth/login",
@@ -2812,26 +2657,22 @@ class SecurityBaselineTest(unittest.TestCase):
                 self.assertEqual(ctx_conflict.exception.code, 403)
                 ctx_conflict.exception.close()
 
-                with mock.patch.object(hub_srv.risk_controller, "evaluate_and_record", wraps=hub_srv.risk_controller.evaluate_and_record) as risk_spy:
-                    new_secret = "rotated-admin-secret-token-2026"
-                    with urllib.request.urlopen(
-                        urllib.request.Request(
-                            f"{base}/api/auth/password",
-                            data=json.dumps({"currentToken": admin_secret, "newPassword": new_secret}).encode("utf-8"),
-                            headers={
-                                "Content-Type": "application/json",
-                                "X-Hub-Session": lan_sess,
-                                "X-CSRF-Token": lan_csrf,
-                            },
-                            method="POST",
-                        ),
-                        timeout=5,
-                    ) as r_pw:
-                        pw_doc = json.loads(r_pw.read().decode("utf-8"))
-                    self.assertTrue(pw_doc["ok"])
-                    risk_spy.assert_called_once()
-                    self.assertTrue(risk_spy.call_args.kwargs["destructive"])
-                    self.assertEqual(risk_spy.call_args.kwargs["weight"], 3)
+                new_secret = "rotated-admin-secret-token-2026"
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/auth/password",
+                        data=json.dumps({"currentToken": admin_secret, "newPassword": new_secret}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Hub-Session": lan_sess,
+                            "X-CSRF-Token": lan_csrf,
+                        },
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_pw:
+                    pw_doc = json.loads(r_pw.read().decode("utf-8"))
+                self.assertTrue(pw_doc["ok"])
 
                 rotated_sess = pw_doc["sessionToken"]
                 with urllib.request.urlopen(
@@ -3017,26 +2858,7 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertEqual(ctx_rc.exception.status, 503)
             self.assertIn('"bad": "not-int"', corrupt_rev.read_text(encoding="utf-8"))
 
-            # 4. GraduatedRiskController freeze write failure preserves state without clearing buffers
-            freeze_file = root / "risk-freeze.json"
-            ctrl = GraduatedRiskController(
-                freeze_file=freeze_file,
-                cooldown_score_threshold=100,
-                freeze_score_threshold=20,
-                min_auth_anomalies=2,
-                clock=clock,
-                wall_clock=clock,
-            )
-            ctrl.record_authenticated_anomaly("ip-1|ua")
-            ctrl.record_authenticated_anomaly("ip-2|ua")
-            ctrl.evaluate_and_record(source_fingerprint="ip-1|ua", weight=10, destructive=True)
-            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    ctrl.evaluate_and_record(source_fingerprint="ip-2|ua", weight=12, destructive=True)
-            self.assertTrue(len(ctrl._extreme_events) >= 2)
-            self.assertTrue(len(ctrl._anomalies) >= 2)
-
-            # 5. prepare_unix_socket_path whitespace socket_group -> 0o700; health_only skips disk files
+            # 4. prepare_unix_socket_path whitespace socket_group -> 0o700; health_only skips disk files
             ws_sock = root / "ws-priv" / "http.sock"
             prepare_unix_socket_path(ws_sock, socket_group="   ")
             if os.name != "nt":
@@ -3045,7 +2867,6 @@ class SecurityBaselineTest(unittest.TestCase):
             health_state = root / "health-only-state"
             health_state.mkdir()
             (health_state / "revoked-sessions.json").write_text("{corrupt", encoding="utf-8")
-            (health_state / "risk-freeze.json").write_text("{corrupt", encoding="utf-8")
             ui_dir = root / "ui"
             ui_dir.mkdir()
             (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")

@@ -2801,37 +2801,27 @@ class PcBackupBackendTest(unittest.TestCase):
                     "X-Pcbackup-Session": sess_tok,
                     "X-CSRF-Token": csrf_tok,
                 }
-                with mock.patch.object(
-                    srv.risk_controller,
-                    "evaluate_and_record",
-                    wraps=srv.risk_controller.evaluate_and_record,
-                ) as risk_spy:
-                    with urllib.request.urlopen(
-                        urllib.request.Request(
-                            f"{base}/api/jobs/action",
-                            data=json.dumps({"jobId": job_pause["id"], "action": "pause"}).encode("utf-8"),
-                            headers=hdr_post,
-                            method="POST",
-                        ),
-                        timeout=5,
-                    ) as r_pause:
-                        self.assertTrue(json.loads(r_pause.read().decode("utf-8"))["ok"])
-                    self.assertFalse(risk_spy.call_args.kwargs["destructive"])
-                    self.assertEqual(risk_spy.call_args.kwargs["weight"], 3)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/jobs/action",
+                        data=json.dumps({"jobId": job_pause["id"], "action": "pause"}).encode("utf-8"),
+                        headers=hdr_post,
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_pause:
+                    self.assertTrue(json.loads(r_pause.read().decode("utf-8"))["ok"])
 
-                    risk_spy.reset_mock()
-                    with urllib.request.urlopen(
-                        urllib.request.Request(
-                            f"{base}/api/jobs/action",
-                            data=json.dumps({"jobId": job_del["id"], "action": "delete"}).encode("utf-8"),
-                            headers=hdr_post,
-                            method="POST",
-                        ),
-                        timeout=5,
-                    ) as r_del:
-                        self.assertTrue(json.loads(r_del.read().decode("utf-8"))["ok"])
-                    self.assertTrue(risk_spy.call_args.kwargs["destructive"])
-                    self.assertEqual(risk_spy.call_args.kwargs["weight"], 5)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/jobs/action",
+                        data=json.dumps({"jobId": job_del["id"], "action": "delete"}).encode("utf-8"),
+                        headers=hdr_post,
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_del:
+                    self.assertTrue(json.loads(r_del.read().decode("utf-8"))["ok"])
             finally:
                 srv.shutdown()
                 srv.server_close()
