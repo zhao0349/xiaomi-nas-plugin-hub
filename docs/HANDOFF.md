@@ -4,30 +4,33 @@
 
 ## 1. 当前基线与状态
 
-- **代码基线**：`main`（截至 PR #32，2026-11-23 已合并；PR #33 已完成 P0 规范重置、现行文档精简、设备管家设计契约沉淀与历史验收/审计文档清理）
-- **当前阶段**：P0（安全瘦身与 RP05 真机日常自用验证，见 `docs/ROADMAP.md`）
-- **基线验证边界**：RP05 已完成 8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
+- **代码基线**：`main`（截至 PR #32 / #33 / #34 已合并）；当前特性分支 `refactor/p0-security-slimming-and-compose-trust` 已完成 P0 安全瘦身与 `dockerctl` 信任链路收敛。
+- **当前阶段**：P0（等待 PR 审阅合流及机主授权后的 RP05 真机部署与长期自用验证，见 `docs/ROADMAP.md`）
+- **基线验证边界**：
+  - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
+  - **离线 / CI 验证（本次 P0 收口重构）**：已移除动态风险评分、持久化 root SSH 熔断、TOTP、AAL2 及复杂 Step-up，完成 `dockerctl` Compose 二进制全链路信任收敛与 `miot_central` 重启显式确认改造，并通过本地前后端单测、构建门禁及 GitHub Actions CI 验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
 
 ## 2. 正在推进的任务
 
-- [ ] 审阅并合流 PR #33（P0 文档重构、`docs/SECURITY_ARCHITECTURE.md` 安全瘦身基线及 `adapters/devicemanager/DESIGN.md` 契约沉淀）。
-- [ ] 按 `docs/SECURITY_ARCHITECTURE.md` §3 清理代码、配置与测试中的已废弃安全机制并补齐回归验证。
+- [ ] 审阅并合流 P0 安全瘦身与 `dockerctl` 信任收敛 PR 至 `main`。
+- [ ] 在获得机主明确授权后，将瘦身后版本部署至 RP05 并完成主要使用路径的真机回归与日常自用验收。
 
 ## 3. 下一步行动
 
-1. 审阅并合流 PR #33 文档基线，使后续代码清理与实机验证以精简后的现行规范为准。
-2. 按 `docs/SECURITY_ARCHITECTURE.md` §3 清理代码、配置与测试中的已废弃机制（动态风险评分、TOTP、Passkey 占位、复杂 Step-up、持久化 root SSH 熔断）并通过回归门禁。
-3. 在 RP05 上完成瘦身后新版本部署与主要使用路径验证，修复阻断缺陷并进入长期日常自用。
+1. 审阅并合流当前 P0 PR（移除已废弃安全机制 + `dockerctl` Compose 信任收敛与 `miot_central` 重启显式确认）至 `main`。
+2. 在机主授权后，在 RP05 上部署瘦身后版本，重点实机验证 Hub 原生入口、LAN HTTPS（`:18443`）、`dockerctl` 受管 Compose 校验/安装/部署与 `miot_central` 保护、下载与网盘/WebDAV/PC 备份核心链路，修复阻断缺陷并进入长期日常自用。
+3. 待 RP05 日常自用稳定后，按 `docs/ROADMAP.md` 推进 P1（第一方插件独立原生入口兼容性与按需投影、`dockerctl` 宿主级权限模式 `root SSH` 带外授权机制）。
 
 ## 4. 阻塞及未验证事项
 
 - **当前阻断**：暂无（出现真实阻断时填写，解决后直接删除）。
-- **待实机验证**：第一方插件独立原生入口兼容性（P1 前置）、更多 Docker Compose 与下载协议场景、真实 115/阿里云盘账户、外部 WebDAV 服务端、PC 备份及手机/桌面端日常使用验收。
+- **待实机验证**：本次 P0 瘦身后认证/会话流程、受管 Compose 可信校验与 `miot_central` 重启确认流程的 RP05 真机回归；第一方插件独立原生入口兼容性（P1 前置）、更多 Docker Compose 与下载协议场景、真实 115/阿里云盘账户、外部 WebDAV 服务端、PC 备份及手机/桌面端日常使用验收。
 
 ## 5. 关键证据与当前任务入口
 
 > 仅记录与当前在途任务直接相关的临时入口或关键证据；任务结束后清除，不维护全仓常驻索引（全仓导航见 `README.md`）。
 
 - 当前 P0 路线与验收标准：`docs/ROADMAP.md`
-- 废弃安全机制清单：`docs/SECURITY_ARCHITECTURE.md` §3
+- 废弃安全机制清单与全仓底线：`docs/SECURITY_ARCHITECTURE.md`
+- Docker 控制台权限与 Compose 信任规范：`adapters/dockerctl/SECURITY.md`
 - 硬件实机约束沉淀目标：`docs/RUNTIME_CONSTRAINTS.md`
