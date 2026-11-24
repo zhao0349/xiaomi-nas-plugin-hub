@@ -1,40 +1,80 @@
 # Xiaomi NAS Plugin Hub
 
-整合小米智能存储第三方插件的管理入口，让社区插件市场与小米官方应用市场共存。
+面向已获取 root 权限的小米 NAS，提供稳定、易用的第一方插件管理与运行环境，并以长期可靠自用和便捷的一键部署为主要目标。
 
-本项目计划基于 [nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market) 的市场机制，逐步适配 [lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) 的插件。非小米官方项目，不代表上游作者背书。
+> **声明与当前状态**：本项目为非小米官方社区项目，与小米及所参考的上游项目不存在官方隶属或背书关系。项目目前处于私有开发阶段，优先满足开发者本人长期真机自用，再逐步完善面向普通用户的一键部署、维护与使用体验。当前仅维护仓内第一方适配插件；开放第三方生态与扩展规范属于远期愿景，不纳入近期交付范围。
 
-**当前状态：已完成 M0 基线核实、M1、M2（`dockerctl` `1.0.0-hub.1` + `pcbackup` `1.6.4-hub.1`）、M3（M3a `motrix` `0.3.30-hub.1` + M3b `webdav`、`qbittorrent`、`115sync`、`aliyundrivesync`）、M4（统一分类/导航/版本状态、响应式插件中心服务 `hub/server.py` 与固定版本发布校验 `scripts/verify_release.py`）以及 Issue #7（合并 `sysmon` 与 `devicemanager` 为单一自研监控插件“设备管家” `devicemanager` `1.0.0-hub.1`，标准目录共 8 款插件），并启用 GitHub Actions CI 全链路自动验证；RP05 的 `pluginhub` 单入口已完成授权部署、官方目录刷新及所有者手机移动网络验收；设备管家 `1.0.0-hub.4` 已部署，Windows 与手机端主要流程验收通过，旧前端修复已停止；后续重写采用局域网直连完整体验与 App 内按能力降级，直连面板尚未实现，云盘账号与本项目重启/OTA 验收仍待完成。** 本仓库未复制上游源码。实机结果见 [单入口实现与验收](docs/NATIVE_ENTRY.md) 与 [旧前端客户端验收](docs/LEGACY_CLIENT_ACCEPTANCE.md)。
+## 当前进展与验证基线
 
-## 目标
+截至 **PR #32（2026-11-23 合并）**，项目已完成核心底座与首批 8 款第一方插件的构建，并在 **RP05** 真机上完成部分基础能力验证：
 
-- 保留官方市场及迅雷、百度网盘等官方应用的安装、更新路径。
-- 社区市场作为独立应用入口，统一第三方插件的安装、更新、卸载和版本状态。
-- 保留插件独立后端，逐个适配；管理流程稳定后，再统一常用界面。
-- 保留用户数据、任务和凭据，明确升级、卸载及重启恢复的归属。
+- **已完成局部 RP05 实机验证**：8 款第一方插件洁净签名包部署、统一 Hub 原生网关接入、独立 LAN HTTPS 面板（`:18443`）、Docker Compose 实际部署与清理验证、下载引擎部分真实下载与控制操作验证、重启自动恢复。
+- **待推进与待实机补充验证**：废弃安全机制清理、现行文档状态同步、长期真机日常自用、第一方插件独立原生入口兼容性验证与按需投影、Docker 专项权限收口、更多 Docker Compose 配置与下载协议场景验证、真实云盘账户 / 外部 WebDAV 服务端 / PC 备份及部分客户端场景验证，以及面向普通用户的一键部署与维护工具。
 
-## 范围
+详细阶段安排见 [`docs/ROADMAP.md`](docs/ROADMAP.md)，最新交接与状态见 [`docs/HANDOFF.md`](docs/HANDOFF.md)。
 
-整合系统监控能力为单一插件“设备管家”（`devicemanager`，合并原 `sysmon` 的多传感器/风扇/UPS 断电保护与设备管家的 24h 历史趋势、SMART 休眠保护及 Docker 只读统计），并接入 `dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`、`115sync`、`aliyundrivesync` 共 8 款插件。ERP 示例和未实现的夸克插件不属于首轮范围。
+## 包含的第一方插件与核心组件
 
-不开发 root 获取工具，不替换官方市场，不绕过官方包验签，不承诺所有机型或 OTA 兼容，不在首轮构建统一下载/备份引擎。
+### 核心运行时组件
+- **`hub-store`**（`adapters/hub-store/`）：插件管理界面与宿主原生网关接入（Nginx/FCGI/Lua 与 systemd 服务）。
+- **`hub-restore`**（`adapters/hub-restore/`）：开机自愈与系统更新后受管状态恢复脚本、定时任务与服务。
 
-## 开发入口
+### 第一方业务插件（共 8 款）
+各业务插件彼此独立维护 UI、数据与权限边界，后端默认通过独立 Unix Socket 通信：
 
-1. 阅读 [AGENTS.md](AGENTS.md) 与 [开发交接](docs/HANDOFF.md)。
-2. 按 [路线图](docs/ROADMAP.md) 执行首个未完成阶段。
-3. 先读 [开发与运行环境限制](docs/RUNTIME_CONSTRAINTS.md)，再依据 [架构设计](docs/ARCHITECTURE.md)、[安全架构规范](docs/SECURITY_ARCHITECTURE.md)、[监控合并设计](docs/MONITORING_MERGE.md)、[UI/UX 设计规范](docs/UI_UX_DESIGN.md)、[前端技术栈约定](docs/FRONTEND_STACK.md)、[上游记录](docs/UPSTREAMS.md) 和 [验证计划](docs/VALIDATION.md) 做小批次提交。
-4. 真机阶段遵循 [部署与回退计划](docs/DEPLOYMENT.md)。
+| 插件目录 | 功能定位 |
+| :--- | :--- |
+| `adapters/devicemanager/` | 设备管家（系统监控、硬件状态与 UPS 辅助管理） |
+| `adapters/dockerctl/` | Docker 容器与 Compose 编排管理 |
+| `adapters/qbittorrent/` | qBittorrent 下载管理 |
+| `adapters/motrix/` | Motrix 下载管理与代理适配 |
+| `adapters/115sync/` | 115 网盘同步 |
+| `adapters/aliyundrivesync/` | 阿里云盘同步 |
+| `adapters/webdav/` | WebDAV 远程文件传输与同步 |
+| `adapters/pcbackup/` | PC 备份服务与伴侣端适配 |
 
-项目文档描述的是目标设计；只有带证据的完成记录才代表实现。
+## 仓库结构与模块职责
 
-## 本地构建与测试
-
-```powershell
-# 运行离线单元测试（签名校验、注册表锁与冲突检查、8 款插件生命周期与重启恢复、统一设备管家采样与 UPS 策略、插件中心 Web 服务与发布校验）
-python -X utf8 -m unittest discover -s tests -v
-
-# 基于已检出的锁定提交 minas_plugin 与 xiaomi-nas-plugin-market 本地构建 8 插件签名目录并执行发布校验
-python -X utf8 scripts/build_catalog.py --minas-dir <path-to-minas_plugin> --market-dir <path-to-market> --signing-key <path-to-key.pem> --output artifacts/catalog
-python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
+```text
+.
+├── hub/                # 核心管理与运行底座：安装器、清单、注册表、签名验签、原生入口、网关与共享服务实现
+│   ├── services/       # 业务插件后端核心服务实现（与各 adapters/ 适配层配合运行）
+│   └── web/            # 插件市场前端构建产物与静态资源
+├── adapters/           # 核心适配（hub-store / hub-restore）及 8 款第一方插件打包目录（spec/service/conf/runtime/ui）
+├── frontend/           # React + TypeScript + Vite 前端源码（Hub 市场与各插件独立工作台入口）
+├── scripts/            # 发行目录构建（build_catalog.py）、发布校验（verify_release.py）与可视化巡检脚本
+├── tests/              # 自动化单元测试、集成测试与前端构建门禁
+└── docs/               # 现行专项规范、路线图与交接文档
 ```
+
+## 文档导航
+
+> **阅读建议**：首次接触仓库可通过本节定位相关模块与文档；处理具体任务时仅按需查阅直接相关材料，不必通读整个仓库。涉及 AI 开发行为约束，以 [`AGENTS.md`](AGENTS.md) 为最高优先级。
+
+### 1. 总纲与项目路线
+- [`AGENTS.md`](AGENTS.md)（入口引导：[`agent.md`](agent.md)）：Coding Agent 全局行为总纲、定位边界与协作原则。
+- [`docs/ROADMAP.md`](docs/ROADMAP.md)：当前 P0–P3 阶段目标、优先级与明确非目标。
+- [`docs/HANDOFF.md`](docs/HANDOFF.md)：当前阶段开发交接与待办状态。
+
+### 2. 现行技术与专项规范
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：模块职责、生命周期与核心接口架构。
+- [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)：全仓安全共识、底线边界与已废弃机制清单。
+- [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)：小米 NAS 固件特性、存储池权限及实机运行时约束。
+- [`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)：小米官方客户端原生入口适配说明。
+- [`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md) / [`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)：前端技术栈、构建规范与界面交互设计。
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) / [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)：部署、打包发行、恢复机制与上游依赖说明（锁文件见 [`upstreams.lock.json`](upstreams.lock.json)）。
+- [`docs/VALIDATION.md`](docs/VALIDATION.md)：测试策略、构建门禁与验收方式。
+
+### 3. 插件专项文档
+- [`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)：设备管家（`devicemanager`）持久化边界、采样语义、UPS 保护策略与接口职责。
+- 其余各插件的专属打包配置位于对应 `adapters/<plugin>/` 目录下；规划中的插件专项规范（如 `adapters/dockerctl/SECURITY.md`）仅约束对应插件自身，不外溢至全仓。
+
+### 4. 历史验收与审计记录（已归档于 Git 历史，零规范约束力）
+早期阶段验收报告与审计文档已从当前工作区清理（不再以现行文件存在于 `docs/`），重要运行事实已沉淀至 [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（含历史原始证据的固定提交链接）及各现行专项规范；仍需考证完整现场时可按固定提交查阅 Git 历史，但**不得将其中的旧门禁、旧风控或过时设计当作现行开发标准**。
+
+## 部署、开发与贡献
+
+- 安装部署与环境要求见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)。
+- 当前卸载行为以现有安装器及 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) 为准；更完整的可控卸载、可选配置清理与资源归属能力规划在 [`docs/ROADMAP.md`](docs/ROADMAP.md) P2 阶段落地，并始终遵循用户数据保留原则。
+- 本地前后端开发、测试运行与发布校验流程见 [`docs/VALIDATION.md`](docs/VALIDATION.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+- Windows 本地开发环境默认优先使用 PowerShell 7（`pwsh`）。
