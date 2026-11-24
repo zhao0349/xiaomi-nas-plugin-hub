@@ -29,7 +29,6 @@ from hub.security import (
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
     atomic_write_private_json,
-    compute_totp_code,
     read_regular_file_bytes,
 )
 from hub.server import HubWebServer
@@ -197,80 +196,6 @@ class SecurityBaselineTest(unittest.TestCase):
                 read_regular_file_bytes(link_path)
             with self.assertRaises(SecurityBoundaryError):
                 atomic_write_private_json(link_path, {"overwrite": False})
-
-    def test_uac_optional_totp_respects_unconfigured_choice_and_blocks_silent_downgrade(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            auth_file = Path(tmp) / "state" / "lan-auth.json"
-            clock = FakeMonotonicClock(initial=1_760_000_000.0)
-            mgr = LanAuthManager(
-                auth_file=auth_file,
-                bootstrap_secret="bootstrap-admin-secret-token-long-enough",
-                wall_clock=clock,
-            )
-
-            # 1. Default unconfigured MFA: owner chooses convenience -> never held hostage
-            status_initial = mgr.public_status()
-            self.assertFalse(status_initial["totpEnabled"])
-            self.assertEqual(status_initial["securityPosture"], "password_only_informed_choice")
-            ok, aal, err = mgr.authenticate_login("bootstrap-admin-secret-token-long-enough")
-            self.assertTrue(ok)
-            self.assertEqual(aal, "aal1")
-            self.assertEqual(err, "")
-            step_up_res = mgr.verify_step_up(
-                candidate_secret="bootstrap-admin-secret-token-long-enough"
-            )
-            self.assertTrue(step_up_res["verified"])
-
-            # 2. Begin TOTP enrollment -> only in memory until verified
-            secret_b32 = mgr.begin_totp_enrollment(
-                current_secret="bootstrap-admin-secret-token-long-enough"
-            )
-            self.assertFalse(mgr.public_status()["totpEnabled"])
-            with self.assertRaises(SecurityBoundaryError):
-                mgr.confirm_totp_enrollment(code="000000")
-            self.assertFalse(mgr.public_status()["totpEnabled"])
-
-            # 3. Confirm valid TOTP -> strict anti-silent-downgrade kicks in
-            valid_code_1 = compute_totp_code(secret_b32, for_time=int(clock()))
-            mgr.confirm_totp_enrollment(code=valid_code_1)
-            self.assertTrue(mgr.public_status()["totpEnabled"])
-
-            # Replay of same 30s TOTP step is rejected
-            ok_replay, _, err_replay = mgr.authenticate_login(
-                "bootstrap-admin-secret-token-long-enough", valid_code_1
-            )
-            self.assertFalse(ok_replay)
-            self.assertEqual(err_replay, "INVALID_TOTP_CODE")
-
-            # Password-only login or password-only disable MUST be rejected (anti-silent-downgrade)
-            ok_pw_only, _, err_pw_only = mgr.authenticate_login(
-                "bootstrap-admin-secret-token-long-enough"
-            )
-            self.assertFalse(ok_pw_only)
-            self.assertEqual(err_pw_only, "MFA_TOTP_REQUIRED")
-            with self.assertRaises(SecurityBoundaryError) as ctx_downgrade:
-                mgr.disable_totp(
-                    current_secret="bootstrap-admin-secret-token-long-enough",
-                    totp_code="",
-                )
-            self.assertEqual(ctx_downgrade.exception.code, "MFA_STEP_UP_REQUIRED")
-
-            # Advance clock to next TOTP window -> login & explicit disable with valid TOTP succeed
-            clock.advance(31.0)
-            valid_code_2 = compute_totp_code(secret_b32, for_time=int(clock()))
-            ok_aal2, aal2, _ = mgr.authenticate_login(
-                "bootstrap-admin-secret-token-long-enough", valid_code_2
-            )
-            self.assertTrue(ok_aal2)
-            self.assertEqual(aal2, "aal2")
-
-            clock.advance(31.0)
-            valid_code_3 = compute_totp_code(secret_b32, for_time=int(clock()))
-            mgr.disable_totp(
-                current_secret="bootstrap-admin-secret-token-long-enough",
-                totp_code=valid_code_3,
-            )
-            self.assertFalse(mgr.public_status()["totpEnabled"])
 
     def test_health_only_tcp_isolation_and_login_rate_limiting_on_servers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -460,7 +385,7 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertEqual(store.epoch, 1)
             self.assertTrue(store.is_revoked("tok-0"))
             self.assertTrue(store.is_revoked("tok-4"))
-            self.assertFalse(store.is_revoked("2000000005.u10001.app_proxy.aal1.1.fresh.sig"))
+            self.assertFalse(store.is_revoked("2000000005.u10001.app_proxy.1.fresh.sig"))
 
             class DemoHandler(ZeroTrustPluginRequestHandler):
                 def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
@@ -542,7 +467,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_hub_server_persists_password_totp_revocations_and_freeze_across_restarts_outside_restore_scan(
+    def test_hub_server_persists_password_and_revocations_across_restarts_outside_restore_scan(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -584,12 +509,6 @@ class SecurityBaselineTest(unittest.TestCase):
                     current_secret=bootstrap_secret,
                     new_password="NewCustomOwnerPass#2026!",
                 )
-                totp_secret = srv1.lan_auth.begin_totp_enrollment(
-                    current_secret="NewCustomOwnerPass#2026!"
-                )
-                code_step_10 = compute_totp_code(totp_secret, for_time=300)
-                with unittest.mock.patch.object(srv1.lan_auth, "wall_clock", return_value=300.0):
-                    srv1.lan_auth.confirm_totp_enrollment(code=code_step_10)
                 srv1.revocation_store.revoke("revoked-jti-001", 2_000_000_000)
             finally:
                 srv1.server_close()
@@ -614,55 +533,65 @@ class SecurityBaselineTest(unittest.TestCase):
                 session_signing_key=signing_material,
             )
             try:
-                self.assertTrue(srv2.lan_auth.public_status()["totpEnabled"])
                 self.assertTrue(srv2.lan_auth.public_status()["customPasswordConfigured"])
                 # Initial bootstrap password MUST no longer authenticate after restart!
-                ok_boot, _, err_boot = srv2.lan_auth.authenticate_login(bootstrap_secret)
+                ok_boot, err_boot = srv2.lan_auth.authenticate_login(bootstrap_secret)
                 self.assertFalse(ok_boot)
                 self.assertEqual(err_boot, "INVALID_CREDENTIALS")
-                # Custom password WITHOUT TOTP MUST be rejected!
-                ok_nototp, _, err_nototp = srv2.lan_auth.authenticate_login("NewCustomOwnerPass#2026!")
-                self.assertFalse(ok_nototp)
-                self.assertEqual(err_nototp, "MFA_TOTP_REQUIRED")
-                # Custom password + valid next-step TOTP succeeds
-                with unittest.mock.patch.object(srv2.lan_auth, "wall_clock", return_value=360.0):
-                    ok_valid, aal, _ = srv2.lan_auth.authenticate_login(
-                        "NewCustomOwnerPass#2026!",
-                        compute_totp_code(totp_secret, for_time=360),
-                    )
-                    self.assertTrue(ok_valid)
-                    self.assertEqual(aal, "aal2")
+                # Custom password succeeds cleanly
+                ok_valid, err_valid = srv2.lan_auth.authenticate_login("NewCustomOwnerPass#2026!")
+                self.assertTrue(ok_valid)
+                self.assertEqual(err_valid, "")
                 # Revoked token survives restart
                 self.assertTrue(srv2.revocation_store.is_revoked("revoked-jti-001"))
+
+                # Legacy lan-auth.json containing deprecated TOTP fields upgrades seamlessly without breaking login
+                auth_file = installer2.security_state_dir / "lan-auth.json"
+                legacy_data = json.loads(auth_file.read_text(encoding="utf-8"))
+                legacy_data.update({
+                    "totpEnabled": True,
+                    "totpSecretB32": "JBSWY3DPEHPK3PXP",
+                    "lastUsedTotpStep": 100,
+                })
+                atomic_write_private_json(auth_file, legacy_data, mode=0o600)
+                mgr_legacy = LanAuthManager(auth_file, bootstrap_secret=bootstrap_secret)
+                ok_leg, err_leg = mgr_legacy.authenticate_login("NewCustomOwnerPass#2026!")
+                self.assertTrue(ok_leg)
+                self.assertEqual(err_leg, "")
             finally:
                 srv2.server_close()
 
-    def test_corrupted_existing_lan_auth_config_fails_closed_without_disabling_mfa(self) -> None:
+    def test_corrupted_existing_lan_auth_config_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             auth_file = Path(tmp) / "lan-auth.json"
             clock = FakeMonotonicClock(600.0)
             mgr1 = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
-            totp_b32 = mgr1.begin_totp_enrollment(current_secret="init-bootstrap-secret-2026")
-            mgr1.confirm_totp_enrollment(code=compute_totp_code(totp_b32, for_time=600))
+            mgr1.set_custom_password(
+                current_secret="init-bootstrap-secret-2026",
+                new_password="InitialCustomPass#2026!",
+            )
             self.assertTrue(auth_file.is_file())
 
             # Truncate / corrupt the existing auth config file on disk
             auth_file.write_bytes(b"{truncated")
 
             mgr_corrupted = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
-            ok, _, err_code = mgr_corrupted.authenticate_login("init-bootstrap-secret-2026")
+            ok, err_code = mgr_corrupted.authenticate_login("init-bootstrap-secret-2026")
             self.assertFalse(ok)
             self.assertEqual(err_code, "AUTH_CONFIG_CORRUPTED")
             self.assertTrue(mgr_corrupted.public_status().get("corrupted"))
             with self.assertRaises(SecurityBoundaryError) as ctx:
-                mgr_corrupted.verify_step_up(candidate_secret="init-bootstrap-secret-2026")
+                mgr_corrupted.set_custom_password(
+                    current_secret="init-bootstrap-secret-2026",
+                    new_password="AnotherPass#2026!",
+                )
             self.assertEqual(ctx.exception.code, "AUTH_CONFIG_CORRUPTED")
             self.assertEqual(ctx.exception.status, 503)
 
-            # Schema-corrupted JSON (`totpEnabled: true` without `totpSecretB32`) ALSO fails closed
-            atomic_write_private_json(auth_file, {"totpEnabled": True, "totpSecretB32": ""}, mode=0o600)
+            # Schema-corrupted JSON (incomplete hash/salt pair) ALSO fails closed
+            atomic_write_private_json(auth_file, {"passwordHashHex": "aa" * 32, "passwordSaltHex": None}, mode=0o600)
             mgr_schema_bad = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
-            ok2, _, err_code2 = mgr_schema_bad.authenticate_login("init-bootstrap-secret-2026")
+            ok2, err_code2 = mgr_schema_bad.authenticate_login("init-bootstrap-secret-2026")
             self.assertFalse(ok2)
             self.assertEqual(err_code2, "AUTH_CONFIG_CORRUPTED")
 
@@ -670,13 +599,13 @@ class SecurityBaselineTest(unittest.TestCase):
             # rather than treating missing schema fields as "unconfigured bootstrap password"
             atomic_write_private_json(
                 auth_file,
-                {"totpEnabled": False, "totpSecretB32": None, "lastUsedTotpStep": None},
+                {"sessionEpoch": 0},
                 mode=0o600,
             )
             mgr_missing_pw_keys = LanAuthManager(
                 auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock
             )
-            ok3, _, err_code3 = mgr_missing_pw_keys.authenticate_login("init-bootstrap-secret-2026")
+            ok3, err_code3 = mgr_missing_pw_keys.authenticate_login("init-bootstrap-secret-2026")
             self.assertFalse(ok3)
             self.assertEqual(err_code3, "AUTH_CONFIG_CORRUPTED")
 
@@ -728,11 +657,9 @@ class SecurityBaselineTest(unittest.TestCase):
                 self.assertEqual(ctx_esc.exception.code, "SYMLINK_ESCAPE_DENIED")
                 self.assertFalse((real_pool / "outside-target" / "Nested").exists())
 
-            # 2. LanAuthManager._persist_locked rolls back password, TOTP confirm/disable, and TOTP step replay
+            # 2. LanAuthManager._persist_locked rolls back password changes cleanly on write failure
             auth_file = root / "lan-auth-rollback.json"
             mgr = LanAuthManager(auth_file, bootstrap_secret="init-bootstrap-secret-2026", wall_clock=clock)
-            pending_b32 = mgr.begin_totp_enrollment(current_secret="init-bootstrap-secret-2026")
-            valid_code = compute_totp_code(pending_b32, for_time=1200)
             with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
                 with self.assertRaises(SecurityBoundaryError) as ctx_pw:
                     mgr.set_custom_password(
@@ -741,29 +668,19 @@ class SecurityBaselineTest(unittest.TestCase):
                     )
                 self.assertEqual(ctx_pw.exception.code, "AUTH_PERSIST_FAILED")
                 self.assertEqual(ctx_pw.exception.status, 503)
-                with self.assertRaises(SecurityBoundaryError) as ctx_totp:
-                    mgr.confirm_totp_enrollment(code=valid_code)
-                self.assertEqual(ctx_totp.exception.code, "AUTH_PERSIST_FAILED")
             self.assertFalse(mgr.public_status()["customPasswordConfigured"])
-            self.assertFalse(mgr.public_status()["totpEnabled"])
-            ok_boot, aal_boot, _ = mgr.authenticate_login("init-bootstrap-secret-2026")
+            ok_boot, err_boot = mgr.authenticate_login("init-bootstrap-secret-2026")
             self.assertTrue(ok_boot)
-            self.assertEqual(aal_boot, "aal1")
+            self.assertEqual(err_boot, "")
 
-            mgr.confirm_totp_enrollment(code=valid_code)
-            clock.advance(60.0)
-            next_code = compute_totp_code(pending_b32, for_time=1260)
-            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
-                with self.assertRaises(SecurityBoundaryError) as ctx_dis:
-                    mgr.disable_totp(current_secret="init-bootstrap-secret-2026", totp_code=next_code)
-                self.assertEqual(ctx_dis.exception.code, "AUTH_PERSIST_FAILED")
-                ok_replay_fail, _, err_replay_fail = mgr.authenticate_login("init-bootstrap-secret-2026", next_code)
-                self.assertFalse(ok_replay_fail)
-                self.assertEqual(err_replay_fail, "AUTH_PERSIST_FAILED")
-            self.assertTrue(mgr.public_status()["totpEnabled"])
-            ok_after, aal_after, _ = mgr.authenticate_login("init-bootstrap-secret-2026", next_code)
+            mgr.set_custom_password(
+                current_secret="init-bootstrap-secret-2026",
+                new_password="ChangedCustomPass#2026!",
+            )
+            self.assertTrue(mgr.public_status()["customPasswordConfigured"])
+            ok_after, err_after = mgr.authenticate_login("ChangedCustomPass#2026!")
             self.assertTrue(ok_after)
-            self.assertEqual(aal_after, "aal2")
+            self.assertEqual(err_after, "")
 
             # 3. ZeroTrustPluginRequestHandler rejects empty/mismatched X-Xiaomi-Authenticated-User and accepts authenticated POSTs
             zt_ui = root / "zt-ui"
@@ -910,51 +827,12 @@ class SecurityBaselineTest(unittest.TestCase):
                 hub_srv.shutdown()
                 hub_srv.server_close()
 
-    def test_totp_same_step_rotation_http_malformed_inputs_sanitized_hub_errors_and_registry_atomic_write(self) -> None:
+    def test_http_malformed_inputs_sanitized_hub_errors_and_registry_atomic_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            clock = FakeMonotonicClock(1_760_001_200.0)  # step 58666706 + 40 -> clean step
+            clock = FakeMonotonicClock(1_760_001_200.0)
 
-            # 1. Same-step TOTP rotation succeeds without waiting 30s, keeps monotonic step, and rolls back cleanly
-            auth_file = root / "security" / "lan-auth.json"
-            mgr = LanAuthManager(auth_file, bootstrap_secret="boot-secret-2026-long", wall_clock=clock)
-            secret_1 = mgr.begin_totp_enrollment(current_secret="boot-secret-2026-long")
-            code_1 = compute_totp_code(secret_1, for_time=int(clock()))
-            mgr.confirm_totp_enrollment(code=code_1)
-
-            clock.advance(60.0)
-            step_rot = int(clock()) // 30
-            code_1_rot = compute_totp_code(secret_1, for_time=int(clock()))
-            secret_2 = mgr.begin_totp_enrollment(
-                current_secret="boot-secret-2026-long",
-                totp_code=code_1_rot,
-            )
-            code_2_same_step = compute_totp_code(secret_2, for_time=int(clock()))
-            with unittest.mock.patch("hub.security.atomic_write_private_json", side_effect=OSError("disk full")):
-                with self.assertRaises(SecurityBoundaryError) as ctx_rot_fail:
-                    mgr.confirm_totp_enrollment(code=code_2_same_step)
-                self.assertEqual(ctx_rot_fail.exception.code, "AUTH_PERSIST_FAILED")
-            # Rollback preserves original active secret_1 and pending secret_2
-            mgr.confirm_totp_enrollment(code=code_2_same_step)
-            self.assertEqual(json.loads(auth_file.read_text(encoding="utf-8"))["lastUsedTotpStep"], step_rot)
-            # Replay of code_2 within the same step is rejected; next step succeeds
-            ok_replay, _, _ = mgr.authenticate_login("boot-secret-2026-long", code_2_same_step)
-            self.assertFalse(ok_replay)
-            # Rotating via delta=-1 when lastUsedTotpStep is ahead MUST NOT regress lastUsedTotpStep
-            code_2_prev = compute_totp_code(secret_2, for_time=(step_rot - 1) * 30)
-            clock.advance(30.0)
-            code_2_next = compute_totp_code(secret_2, for_time=int(clock()))
-            secret_3 = mgr.begin_totp_enrollment(
-                current_secret="boot-secret-2026-long",
-                totp_code=code_2_next,
-            )
-            # At step_rot + 1, confirm secret_3 with delta=-1 (step_rot < lastUsedTotpStep == step_rot + 1)
-            code_3_delta_minus_1 = compute_totp_code(secret_3, for_time=step_rot * 30)
-            self.assertNotEqual(code_2_prev, "")
-            mgr.confirm_totp_enrollment(code=code_3_delta_minus_1)
-            self.assertEqual(json.loads(auth_file.read_text(encoding="utf-8"))["lastUsedTotpStep"], step_rot + 1)
-
-            # 2. DataPoolSandbox.list_directories skips symlinks and tolerates TOCTOU OSError/swap
+            # 1. DataPoolSandbox.list_directories skips symlinks and tolerates TOCTOU OSError/swap
             pool_mount = root / "pool0"
             good_dir = pool_mount / "u10001" / "data" / "Media"
             outside_dir = root / "outside-secret"
@@ -1452,7 +1330,7 @@ class SecurityBaselineTest(unittest.TestCase):
                     ["/nas/pool0/u10001/data/Archive"],
                 )
 
-    def test_hub_login_rate_limiter_excludes_totp_prompt_and_server_storage_errors(self) -> None:
+    def test_hub_login_rate_limiter_excludes_server_storage_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             minas = _create_fake_minas_checkout(root)
@@ -1505,66 +1383,11 @@ class SecurityBaselineTest(unittest.TestCase):
                         exc.close()
                         return exc.code, body
 
-                # Enroll TOTP using step-up bootstrap login
-                st0, _auth0 = post_login({"userId": "u10001", "token": boot_secret})
-                self.assertEqual(st0, 200)
-                secret_b32 = hub_srv.lan_auth.begin_totp_enrollment(current_secret=boot_secret)
-                step0 = 50_000_000
-                hub_srv.lan_auth.wall_clock = lambda: float(step0 * 30 + 5)  # type: ignore[method-assign]
-                hub_srv.lan_auth.confirm_totp_enrollment(code=compute_totp_code(secret_b32, for_time=step0 * 30))
+                # 1. Deprecated extra fields such as `totpCode` are strictly rejected (400)
+                st_extra, _ = post_login({"userId": "u10001", "token": boot_secret, "totpCode": "123456"})
+                self.assertEqual(st_extra, 400)
 
-                # 1. Exhaust 4 of 5 allowed failures with wrong passwords -> 5th request WITHOUT TOTP gets MFA_TOTP_REQUIRED (NOT 429),
-                #    and subsequent request WITH valid TOTP succeeds cleanly!
-                for _ in range(4):
-                    st_bad, body_bad = post_login({"userId": "u10001", "token": "wrong-password-12345"})
-                    self.assertEqual(st_bad, 401)
-                    self.assertEqual(body_bad["errorCode"], "INVALID_CREDENTIALS")
-
-                st_prompt, body_prompt = post_login({"userId": "u10001", "token": boot_secret})
-                self.assertEqual(st_prompt, 401)
-                self.assertEqual(body_prompt["errorCode"], "MFA_TOTP_REQUIRED")
-
-                # Repeated TOTP prompt without TOTP code also MUST NOT trip rate limit!
-                st_prompt2, body_prompt2 = post_login({"userId": "u10001", "token": boot_secret})
-                self.assertEqual(st_prompt2, 401)
-                self.assertEqual(body_prompt2["errorCode"], "MFA_TOTP_REQUIRED")
-
-                step1 = step0 + 1
-                hub_srv.lan_auth.wall_clock = lambda: float(step1 * 30 + 5)  # type: ignore[method-assign]
-                st_ok, body_ok = post_login(
-                    {
-                        "userId": "u10001",
-                        "token": boot_secret,
-                        "totpCode": compute_totp_code(secret_b32, for_time=step1 * 30),
-                    }
-                )
-                self.assertEqual(st_ok, 200)
-                self.assertTrue(body_ok["ok"])
-                self.assertEqual(body_ok["assurance"], "aal2")
-
-                # 2. Repeated AUTH_PERSIST_FAILED (e.g. disk full while persisting TOTP replay watermark) MUST NOT trip rate limit!
-                step2 = step1 + 1
-                hub_srv.lan_auth.wall_clock = lambda: float(step2 * 30 + 5)  # type: ignore[method-assign]
-                valid_code2 = compute_totp_code(secret_b32, for_time=step2 * 30)
-                with unittest.mock.patch(
-                    "hub.security.atomic_write_private_json",
-                    side_effect=OSError("disk full"),
-                ):
-                    for _ in range(6):
-                        st_pf, body_pf = post_login(
-                            {"userId": "u10001", "token": boot_secret, "totpCode": valid_code2}
-                        )
-                        self.assertEqual(st_pf, 503)
-                        self.assertEqual(body_pf["errorCode"], "AUTH_PERSIST_FAILED")
-
-                # Once storage recovers, valid login succeeds immediately without 429
-                st_rec, body_rec = post_login(
-                    {"userId": "u10001", "token": boot_secret, "totpCode": valid_code2}
-                )
-                self.assertEqual(st_rec, 200)
-                self.assertTrue(body_rec["ok"])
-
-                # 3. Repeated AUTH_CONFIG_CORRUPTED MUST NOT trip rate limit either
+                # 2. Repeated AUTH_CONFIG_CORRUPTED MUST NOT trip rate limit
                 prev_corrupt = hub_srv.lan_auth._corrupted_reason
                 hub_srv.lan_auth._corrupted_reason = "corrupted test state"
                 try:
@@ -1575,17 +1398,19 @@ class SecurityBaselineTest(unittest.TestCase):
                 finally:
                     hub_srv.lan_auth._corrupted_reason = prev_corrupt
 
-                # 4. 5 actual INVALID_TOTP_CODE attempts STILL trigger 429 LOGIN_RATE_LIMITED
-                for _ in range(5):
-                    st_bad_totp, body_bad_totp = post_login(
-                        {"userId": "u10001", "token": boot_secret, "totpCode": "000000"}
-                    )
-                    self.assertEqual(st_bad_totp, 401)
-                    self.assertEqual(body_bad_totp["errorCode"], "INVALID_TOTP_CODE")
+                # Valid login still succeeds immediately without 429
+                st_ok, body_ok = post_login({"userId": "u10001", "token": boot_secret})
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(body_ok["ok"])
+                self.assertNotIn("assurance", body_ok)
 
-                st_limited, body_limited = post_login(
-                    {"userId": "u10001", "token": boot_secret, "totpCode": "000000"}
-                )
+                # 3. 5 actual INVALID_CREDENTIALS attempts trigger 429 LOGIN_RATE_LIMITED
+                for _ in range(5):
+                    st_bad, body_bad = post_login({"userId": "u10001", "token": "wrong-password-12345"})
+                    self.assertEqual(st_bad, 401)
+                    self.assertEqual(body_bad["errorCode"], "INVALID_CREDENTIALS")
+
+                st_limited, body_limited = post_login({"userId": "u10001", "token": boot_secret})
                 self.assertEqual(st_limited, 429)
                 self.assertEqual(body_limited["errorCode"], "LOGIN_RATE_LIMITED")
             finally:
@@ -2247,7 +2072,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 hub_srv.shutdown()
                 hub_srv.server_close()
 
-    def test_round2_audit_totp_rate_limit_session_epoch_aal_and_secret_fail_closed(self) -> None:
+    def test_round2_audit_password_rate_limit_session_epoch_and_secret_fail_closed(self) -> None:
         from hub.security import load_or_create_plugin_secret
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2260,7 +2085,7 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertEqual(ctx_key.exception.code, "CORRUPTED_SECRET_KEY")
             self.assertEqual(trunc_key.read_bytes(), b"short")
 
-            # 2. LanAuthManager sessionEpoch + HubWebServer aal2/epoch enforcement & totp/password rate limiting
+            # 2. LanAuthManager sessionEpoch enforcement, password rate limiting, & removed TOTP endpoints -> 404
             minas = _create_fake_minas_checkout(root)
             cat_dir = root / "hub-cat"
             build_catalog(
@@ -2340,103 +2165,50 @@ class SecurityBaselineTest(unittest.TestCase):
                     self.assertEqual(ctx_old.exception.code, 401)
                     ctx_old.exception.close()
 
-                # New token works; enable TOTP on session 1 while an extra aal1 session exists
-                _, extra_aal1 = call_api(
-                    "/api/auth/login",
-                    {"userId": "u10001", "token": "UpdatedOwnerPass#2026"},
-                )
-                st_setup, body_setup = call_api(
-                    "/api/auth/totp/setup",
-                    {"currentToken": "UpdatedOwnerPass#2026"},
-                    {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
-                )
-                self.assertEqual(st_setup, 200)
-                totp_b32 = body_setup["totpSecretB32"]
-
-                step0 = 55_000_000
-                hub_srv.lan_auth.wall_clock = lambda: float(step0 * 30 + 5)  # type: ignore[method-assign]
-                # Brute-force wrong TOTP codes on /api/auth/totp/confirm triggers 429 + anomaly tracking
-                for _ in range(3):
-                    st_bad_c, body_bad_c = call_api(
-                        "/api/auth/totp/confirm",
-                        {"totpCode": "000000"},
+                # Deprecated TOTP endpoints are completely removed (404)
+                for dead_ep, payload in (
+                    ("/api/auth/totp/setup", {"currentToken": "UpdatedOwnerPass#2026"}),
+                    ("/api/auth/totp/confirm", {"totpCode": "123456"}),
+                    ("/api/auth/totp/disable", {"currentToken": "UpdatedOwnerPass#2026", "totpCode": "123456"}),
+                ):
+                    st_dead, _ = call_api(
+                        dead_ep,
+                        payload,
                         {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
                     )
-                    self.assertEqual(st_bad_c, 400)
-                    self.assertEqual(body_bad_c["errorCode"], "INVALID_TOTP_CODE")
-                st_lim_c, body_lim_c = call_api(
-                    "/api/auth/totp/confirm",
-                    {"totpCode": "000000"},
+                    self.assertEqual(st_dead, 404, msg=dead_ep)
+
+                # Brute-force wrong currentToken on /api/auth/password triggers 429 LOGIN_RATE_LIMITED
+                for _ in range(3):
+                    st_bad_pw, body_bad_pw = call_api(
+                        "/api/auth/password",
+                        {"currentToken": "wrong-current-secret", "newPassword": "AnotherOwnerPass#2026"},
+                        {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
+                    )
+                    self.assertEqual(st_bad_pw, 401)
+                    self.assertEqual(body_bad_pw["errorCode"], "INVALID_CREDENTIALS")
+                st_lim_pw, body_lim_pw = call_api(
+                    "/api/auth/password",
+                    {"currentToken": "wrong-current-secret", "newPassword": "AnotherOwnerPass#2026"},
                     {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
                 )
-                self.assertEqual(st_lim_c, 429)
-                self.assertEqual(body_lim_c["errorCode"], "LOGIN_RATE_LIMITED")
+                self.assertEqual(st_lim_pw, 429)
+                self.assertEqual(body_lim_pw["errorCode"], "LOGIN_RATE_LIMITED")
 
-                # Advance monotonic clock past cooldown -> confirm valid TOTP succeeds & invalidates prior aal1 sessions
+                # Advance monotonic clock past cooldown -> /api/auth/password succeeds and rotates token
                 fake_clock.advance(40.0)
-                st_conf, body_conf = call_api(
-                    "/api/auth/totp/confirm",
-                    {"totpCode": compute_totp_code(totp_b32, for_time=step0 * 30)},
+                st_pw2, body_pw2 = call_api(
+                    "/api/auth/password",
+                    {"currentToken": "UpdatedOwnerPass#2026", "newPassword": "FinalOwnerPass#2026"},
                     {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
                 )
-                self.assertEqual(st_conf, 200)
-                self.assertTrue(body_conf["totpEnabled"])
-                tok_aal2 = body_conf["sessionToken"]
-                csrf_aal2 = body_conf["csrfToken"]
-
-                for stale_tok in (tok_after_pw, extra_aal1["sessionToken"]):
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_stale:
-                        urllib.request.urlopen(
-                            urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": stale_tok}),
-                            timeout=5,
-                        )
-                    self.assertEqual(ctx_stale.exception.code, 401)
-                    ctx_stale.exception.close()
-
-                # New aal2 session works; even if an attacker somehow forged an aal1 token with current epoch, it is rejected
+                self.assertEqual(st_pw2, 200)
+                self.assertTrue(body_pw2["customPasswordConfigured"])
                 with urllib.request.urlopen(
-                    urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": tok_aal2}),
+                    urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": body_pw2["sessionToken"]}),
                     timeout=5,
-                ) as r_ok:
-                    self.assertEqual(r_ok.status, 200)
-
-                epoch_now = hub_srv.lan_auth.session_epoch
-                forged_body = f"{2_000_000_000}.u10001.lan_direct.aal1.{epoch_now}.nonce123"
-                import hmac as _hmac, hashlib as _hashlib
-                forged_sig = _hmac.new(hub_srv.secret_key, forged_body.encode("ascii"), _hashlib.sha256).hexdigest()
-                with self.assertRaises(urllib.error.HTTPError) as ctx_aal1:
-                    urllib.request.urlopen(
-                        urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": f"{forged_body}.{forged_sig}"}),
-                        timeout=5,
-                    )
-                self.assertEqual(ctx_aal1.exception.code, 401)
-                ctx_aal1.exception.close()
-
-                # Disable TOTP in next window invalidates tok_aal2 and rotates to new aal1 token
-                step1 = step0 + 1
-                hub_srv.lan_auth.wall_clock = lambda: float(step1 * 30 + 5)  # type: ignore[method-assign]
-                st_dis, body_dis = call_api(
-                    "/api/auth/totp/disable",
-                    {
-                        "currentToken": "UpdatedOwnerPass#2026",
-                        "totpCode": compute_totp_code(totp_b32, for_time=step1 * 30),
-                    },
-                    {"X-Hub-Session": tok_aal2, "X-CSRF-Token": csrf_aal2},
-                )
-                self.assertEqual(st_dis, 200)
-                self.assertFalse(body_dis["totpEnabled"])
-                with self.assertRaises(urllib.error.HTTPError) as ctx_old_aal2:
-                    urllib.request.urlopen(
-                        urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": tok_aal2}),
-                        timeout=5,
-                    )
-                self.assertEqual(ctx_old_aal2.exception.code, 401)
-                ctx_old_aal2.exception.close()
-                with urllib.request.urlopen(
-                    urllib.request.Request(f"{base}/api/status", headers={"X-Hub-Session": body_dis["sessionToken"]}),
-                    timeout=5,
-                ) as r_after_dis:
-                    self.assertEqual(r_after_dis.status, 200)
+                ) as r_after_pw:
+                    self.assertEqual(r_after_pw.status, 200)
             finally:
                 hub_srv.shutdown()
                 hub_srv.server_close()
@@ -3032,7 +2804,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 self.assertTrue(stop_ev.is_set())
                 self.assertTrue(disp_box[0])
 
-    def test_pr30_p2_1_atomic_login_limiter_lockfree_pbkdf2_and_totp_clock_rollback(self) -> None:
+    def test_pr30_p2_1_atomic_login_limiter_and_lockfree_pbkdf2(self) -> None:
         import hashlib
         import time
 
@@ -3114,7 +2886,7 @@ class SecurityBaselineTest(unittest.TestCase):
                     return orig_pbkdf2(hash_name, password, salt, iterations)
 
                 with unittest.mock.patch("hub.security.hashlib.pbkdf2_hmac", side_effect=_slow_pbkdf2):
-                    login_res: list[tuple[bool, str, str]] = []
+                    login_res: list[tuple[bool, str]] = []
                     t_login = threading.Thread(
                         target=lambda: login_res.append(srv.lan_auth.authenticate_login("OwnerCustomPass#2026!"))
                     )
@@ -3127,7 +2899,7 @@ class SecurityBaselineTest(unittest.TestCase):
                     self.assertLess(elapsed, 0.05)
                     pbkdf2_release.set()
                     t_login.join(timeout=5.0)
-                    self.assertEqual(login_res[0], (True, "aal1", ""))
+                    self.assertEqual(login_res[0], (True, ""))
 
                 # 3. HTTP `/api/auth/login` barrier concurrency with 20 threads: at most max_failures reach authenticate_login
                 srv.login_concurrency_guard = threading.BoundedSemaphore(20)
@@ -3135,11 +2907,11 @@ class SecurityBaselineTest(unittest.TestCase):
                 auth_lock = threading.Lock()
                 orig_auth_login = srv.lan_auth.authenticate_login
 
-                def _counting_auth(secret: str, totp: str | None = None) -> tuple[bool, str, str]:
+                def _counting_auth(secret: str) -> tuple[bool, str]:
                     with auth_lock:
                         auth_calls[0] += 1
                     time.sleep(0.03)
-                    return orig_auth_login(secret, totp)
+                    return orig_auth_login(secret)
 
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 port = srv.server_address[1]
@@ -3173,29 +2945,6 @@ class SecurityBaselineTest(unittest.TestCase):
                 self.assertLessEqual(auth_calls[0], 5)
                 self.assertEqual(statuses.count(429), 15)
                 self.assertEqual(statuses.count(401), 5)
-
-                # 4. TOTP clock-rollback guard: future `lastUsedTotpStep` does not permanently lock out TOTP
-                totp_b32 = srv.lan_auth.begin_totp_enrollment(current_secret="OwnerCustomPass#2026!")
-                base_step = 60_000_000
-                with unittest.mock.patch.object(srv.lan_auth, "wall_clock", return_value=float(base_step * 30 + 5)):
-                    srv.lan_auth.confirm_totp_enrollment(
-                        code=compute_totp_code(totp_b32, for_time=base_step * 30)
-                    )
-                # Poison lastUsedTotpStep far in the future (simulating SYS_TIME jump + subsequent rollback)
-                with srv.lan_auth._lock:
-                    prev_st = dict(srv.lan_auth._state)
-                    srv.lan_auth._state["lastUsedTotpStep"] = base_step + 10_000
-                    srv.lan_auth._persist_locked(prev_st)
-
-                next_step = base_step + 2
-                with unittest.mock.patch.object(srv.lan_auth, "wall_clock", return_value=float(next_step * 30 + 5)):
-                    ok_rb, aal_rb, err_rb = srv.lan_auth.authenticate_login(
-                        "OwnerCustomPass#2026!",
-                        compute_totp_code(totp_b32, for_time=next_step * 30),
-                    )
-                    self.assertTrue(ok_rb, msg=err_rb)
-                    self.assertEqual(aal_rb, "aal2")
-                    self.assertEqual(srv.lan_auth._state["lastUsedTotpStep"], next_step)
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -3269,7 +3018,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 srv.revocation_store.revoke(app_tok_0, future_exp)
                 for idx in range(1, 1025):
                     srv.revocation_store.revoke(
-                        f"{future_exp}.u10001.app_proxy.aal1.0.nonce{idx}.sig",
+                        f"{future_exp}.u10001.app_proxy.0.nonce{idx}.sig",
                         future_exp,
                     )
 
@@ -3448,12 +3197,12 @@ class SecurityBaselineTest(unittest.TestCase):
 
                 # 2. Seed 1,023 entries, revoke the 1,024th via API, then simulate bump_session_epoch failing on 1,025th
                 future_exp = int(srv_reset.revocation_store.wall_clock()) + 86400
-                first_tok = f"{future_exp}.u10001.app_proxy.aal1.0.nonce0.sig"
+                first_tok = f"{future_exp}.u10001.app_proxy.0.nonce0.sig"
                 with srv_reset.revocation_store._lock:
                     for idx in range(1, 1024):
                         srv_reset.revocation_store._entries[
                             srv_reset.revocation_store._digest(
-                                f"{future_exp}.u10001.app_proxy.aal1.0.nonce{idx}.sig"
+                                f"{future_exp}.u10001.app_proxy.0.nonce{idx}.sig"
                             )
                         ] = future_exp
                     srv_reset.revocation_store._persist_locked()
@@ -3465,7 +3214,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 ):
                     with self.assertRaises(SecurityBoundaryError) as ctx_err:
                         srv_reset.revocation_store.revoke(
-                            f"{future_exp}.u10001.app_proxy.aal1.0.nonce1024.sig",
+                            f"{future_exp}.u10001.app_proxy.0.nonce1024.sig",
                             future_exp,
                         )
                     self.assertEqual(ctx_err.exception.code, "REVOCATION_PERSIST_FAILED")
@@ -3898,7 +3647,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 app_csrf = m_csrf.group(1)
 
                 bad_non_ascii_tok = (
-                    f"{int(time.time()) + 3600}.u10001.lan_direct.aal1."
+                    f"{int(time.time()) + 3600}.u10001.lan_direct."
                     f"{hub_srv.lan_auth.session_epoch}.caf\xe9.deadbeef"
                 )
                 with socket.create_connection(("127.0.0.1", port), timeout=5) as s_bad:
@@ -4057,7 +3806,7 @@ class SecurityBaselineTest(unittest.TestCase):
                     conn_z.close()
 
                 bad_zt_tok = (
-                    f"{int(time.time()) + 3600}.u10001.app_proxy.aal1."
+                    f"{int(time.time()) + 3600}.u10001.app_proxy."
                     f"{zt_srv.revocations.epoch}.caf\xe9.deadbeef"
                 )
                 with socket.create_connection(("127.0.0.1", zport), timeout=5) as sz_tok:

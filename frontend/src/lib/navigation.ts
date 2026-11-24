@@ -222,32 +222,25 @@ export function detectRuntimeCapabilities(
 export interface LanLoginPayload {
   userId: string;
   token: string;
-  totpCode?: string;
 }
 
 /**
  * Builds the `/api/auth/login` JSON payload while preserving leading/trailing whitespace
  * in `adminToken` (so valid passwords with boundary spaces match the exact stored PBKDF2 digest),
- * while trimming `userId` and optional `totpCode`.
+ * while trimming `userId`.
  */
 export function buildLanLoginPayload(
   userId: string,
   adminToken: string,
-  totpCode?: string,
 ): LanLoginPayload | null {
   const trimmedUser = userId.trim();
-  const trimmedTotp = (totpCode ?? '').trim();
   if (!trimmedUser || !adminToken.trim()) {
     return null;
   }
-  const payload: LanLoginPayload = {
+  return {
     userId: trimmedUser,
     token: adminToken,
   };
-  if (trimmedTotp) {
-    payload.totpCode = trimmedTotp;
-  }
-  return payload;
 }
 
 export interface LanLogoutOutcome {

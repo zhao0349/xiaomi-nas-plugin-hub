@@ -95,17 +95,16 @@ test('detectRuntimeCapabilities marks clipboard and directoryPicker as insecure_
   assert.equal(caps.directoryPicker, 'insecure_context');
 });
 
-test('buildLanLoginPayload preserves leading/trailing spaces in password token while trimming userId and totpCode', () => {
+test('buildLanLoginPayload preserves leading/trailing spaces in password token while trimming userId', () => {
   assert.deepEqual(
-    buildLanLoginPayload(' u10001 ', '  Passphrase#2026!  ', ' 123456 '),
+    buildLanLoginPayload(' u10001 ', '  Passphrase#2026!  '),
     {
       userId: 'u10001',
       token: '  Passphrase#2026!  ',
-      totpCode: '123456',
     },
   );
   assert.deepEqual(
-    buildLanLoginPayload('u10001', ' leading-only-secret', '   '),
+    buildLanLoginPayload('u10001', ' leading-only-secret'),
     {
       userId: 'u10001',
       token: ' leading-only-secret',
