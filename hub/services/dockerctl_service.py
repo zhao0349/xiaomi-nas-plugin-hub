@@ -24,18 +24,20 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from ..security import (
     DataPoolSandbox,
@@ -64,6 +66,28 @@ DEFAULT_COMPOSE_ARM64_URL = (
     "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64"
 )
 DEFAULT_COMPOSE_ARM64_SHA256 = "d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137"
+TRUSTED_COMPOSE_ARM64_SHA256S: frozenset[str] = frozenset({DEFAULT_COMPOSE_ARM64_SHA256})
+TRUSTED_NATIVE_COMPOSE_PLUGIN_DIRS: tuple[str, ...] = (
+    "/data/docker/cli-plugins",
+    "/usr/libexec/docker/cli-plugins",
+    "/usr/lib/docker/cli-plugins",
+    "/usr/local/libexec/docker/cli-plugins",
+    "/usr/local/lib/docker/cli-plugins",
+)
+TRUSTED_EXTERNAL_COMPOSE_DIRS: tuple[str, ...] = (
+    "/data/docker",
+    "/data/docker/cli-plugins",
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+    "/usr/libexec/docker/cli-plugins",
+    "/usr/lib/docker/cli-plugins",
+    "/usr/local/libexec/docker/cli-plugins",
+    "/usr/local/lib/docker/cli-plugins",
+)
 MAX_COMPOSE_DOWNLOAD_BYTES = 128 * 1024 * 1024
 MAX_COMPOSE_REDIRECTS = 5
 EXTERNAL_COMPOSE_SEARCH_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -159,12 +183,14 @@ def build_curated_app_presets(data_logical_root: str) -> tuple[dict[str, Any], .
 
 
 def _sanitized_docker_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Strip secret/token/credential host variables before invoking docker / docker compose."""
+    """Strip secret/token/credential and CLI plugin search override variables before invoking docker / docker compose."""
     source = os.environ if base_env is None else base_env
     sanitized: dict[str, str] = {}
     for key, val in source.items():
         upper_key = str(key).upper()
-        if any(frag in upper_key for frag in _SENSITIVE_SUBPROCESS_ENV_FRAGMENTS):
+        if upper_key == "DOCKER_CLI_PLUGINS_EXTRA_DIRS" or any(
+            frag in upper_key for frag in _SENSITIVE_SUBPROCESS_ENV_FRAGMENTS
+        ):
             continue
         sanitized[str(key)] = str(val)
     return sanitized
@@ -1901,6 +1927,174 @@ def _connect_pinned_compose_socket(
     raise OSError("未找到可连接的已校验地址")
 
 
+def _sha256_regular_file(path: Path, max_bytes: int = MAX_COMPOSE_DOWNLOAD_BYTES) -> str:
+    """Stream-compute SHA-256 of an existing regular non-symlink file using O_NOFOLLOW + fstat parity."""
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            f"无法读取 Compose 二进制元数据: {exc}",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise SecurityBoundaryError(
+            "SYMLINK_FORBIDDEN",
+            "Compose 二进制不能为符号链接",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            "Compose 目标不是有效的常规文件",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    open_flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        open_flags |= os.O_BINARY
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            f"无法安全打开 Compose 二进制进行摘要校验: {exc}",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    try:
+        with os.fdopen(fd, "rb") as fp:
+            fst = os.fstat(fp.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                raise SecurityBoundaryError(
+                    "COMPOSE_BINARY_INVALID_ARCH",
+                    "Compose 目标文件句柄不是常规文件",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if st.st_ino and fst.st_ino and (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+                raise SecurityBoundaryError(
+                    "SYMLINK_FORBIDDEN",
+                    "Compose 目标文件在摘要校验期间发生替换",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if fst.st_size > max_bytes:
+                raise SecurityBoundaryError(
+                    "COMPOSE_DOWNLOAD_TOO_LARGE",
+                    f"Compose 二进制体积超过上限（最大允许 {max_bytes // (1024 * 1024)} MiB）",
+                    int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+                )
+            hasher = hashlib.sha256()
+            total_bytes = 0
+            while True:
+                chunk = fp.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise SecurityBoundaryError(
+                        "COMPOSE_DOWNLOAD_TOO_LARGE",
+                        f"Compose 二进制体积超过上限（最大允许 {max_bytes // (1024 * 1024)} MiB）",
+                        int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+                    )
+                hasher.update(chunk)
+            return hasher.hexdigest().lower()
+    except OSError as exc:
+        raise SecurityBoundaryError(
+            "COMPOSE_BINARY_INVALID_ARCH",
+            f"读取 Compose 二进制计算 SHA-256 失败: {exc}",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+
+
+def _is_posix_ancestors_root_owned(start_dir: str) -> bool:
+    """Verify every directory (or usr-merge symlink) from start_dir up to `/` is root-owned and non-writable."""
+    seen: set[str] = set()
+    cur = posixpath.normpath(start_dir)
+    while cur and cur not in seen:
+        seen.add(cur)
+        st = os.lstat(cur)
+        if st.st_uid != 0:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            if (st.st_mode & 0o022) != 0:
+                return False
+        elif not stat.S_ISLNK(st.st_mode):
+            return False
+        if cur == "/":
+            break
+        cur = posixpath.dirname(cur)
+    return "/" in seen
+
+
+def _is_trusted_host_compose_binary(
+    raw_path: str,
+    allowed_dirs: tuple[str, ...],
+    *,
+    exclude_dir: Path | None = None,
+    enforce_posix_ownership: bool | None = None,
+) -> bool:
+    """Verify host Docker/Compose CLI binary resides in an allowed system dir with root-only write chain."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned or not cleaned.startswith("/"):
+        return False
+    raw_norm = posixpath.normpath(cleaned)
+    raw_parent = posixpath.dirname(raw_norm)
+    allowed_norm = {posixpath.normpath(d) for d in allowed_dirs}
+    if raw_parent not in allowed_norm:
+        return False
+
+    try:
+        real_candidate = os.path.realpath(raw_norm)
+        real_norm = posixpath.normpath(real_candidate) if real_candidate.startswith("/") else real_candidate
+        allowed_real = set(allowed_norm)
+        for d in allowed_norm:
+            resolved_d = os.path.realpath(d)
+            if resolved_d.startswith("/"):
+                allowed_real.add(posixpath.normpath(resolved_d))
+        if not real_norm.startswith("/") or posixpath.dirname(real_norm) not in allowed_real:
+            return False
+
+        if exclude_dir is not None:
+            ex_candidates: list[str] = []
+            raw_ex = str(exclude_dir).replace("\\", "/")
+            if raw_ex.startswith("/"):
+                ex_candidates.append(posixpath.normpath(raw_ex))
+            real_ex = os.path.realpath(str(exclude_dir)).replace("\\", "/")
+            if real_ex.startswith("/"):
+                ex_candidates.append(posixpath.normpath(real_ex))
+            for ex in ex_candidates:
+                ex_prefix = "/" if ex == "/" else ex.rstrip("/") + "/"
+                if raw_norm == ex or raw_norm.startswith(ex_prefix) or real_norm == ex or real_norm.startswith(ex_prefix):
+                    return False
+
+        lstat_raw = os.lstat(raw_norm)
+        st_real = os.lstat(real_norm)
+        if not stat.S_ISREG(st_real.st_mode):
+            return False
+        if not os.access(real_norm, os.X_OK):
+            return False
+
+        check_posix = (os.name == "posix") if enforce_posix_ownership is None else bool(enforce_posix_ownership)
+        if check_posix:
+            if stat.S_ISLNK(lstat_raw.st_mode) and lstat_raw.st_uid != 0:
+                return False
+            if (
+                st_real.st_uid != 0
+                or (st_real.st_mode & 0o022) != 0
+                or (st_real.st_mode & 0o6000) != 0
+                or (st_real.st_mode & 0o111) == 0
+            ):
+                return False
+            if not _is_posix_ancestors_root_owned(raw_parent):
+                return False
+            real_parent = posixpath.dirname(real_norm)
+            if real_parent != raw_parent and not _is_posix_ancestors_root_owned(real_parent):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def verify_elf64_aarch64_binary(binary_path: Path) -> None:
     if binary_path.is_symlink() or not binary_path.is_file():
         raise SecurityBoundaryError(
@@ -2109,6 +2303,9 @@ class DockerCtlBackend:
         external_compose_which: Callable[[], str | None] | None = None,
         compose_downloader: Callable[[str, Path, int], tuple[str, int, str]] | None = None,
         compose_dns_resolver: Callable[..., Any] = socket.getaddrinfo,
+        trusted_compose_sha256s: Collection[str] | None = None,
+        native_compose_plugin_finder: Callable[[], str | None] | None = None,
+        trusted_host_compose_verifier: Callable[..., bool] | None = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
@@ -2133,6 +2330,21 @@ class DockerCtlBackend:
         )
         self._compose_downloader = compose_downloader
         self._compose_dns_resolver = compose_dns_resolver
+        self._trusted_compose_sha256s = (
+            frozenset(str(s).strip().lower() for s in trusted_compose_sha256s if str(s).strip())
+            if trusted_compose_sha256s is not None
+            else TRUSTED_COMPOSE_ARM64_SHA256S
+        )
+        self._trusted_host_compose_verifier = (
+            trusted_host_compose_verifier
+            if trusted_host_compose_verifier is not None
+            else _is_trusted_host_compose_binary
+        )
+        self._native_compose_plugin_finder = (
+            native_compose_plugin_finder
+            if native_compose_plugin_finder is not None
+            else self._default_find_trusted_native_compose_plugin
+        )
         self._lock = threading.RLock()
         self._pull_semaphore = threading.BoundedSemaphore(1)
         self._compose_engine_lock = threading.Lock()
@@ -2688,15 +2900,91 @@ class DockerCtlBackend:
         raw = read_private_json(self.compose_meta_file)
         return raw if isinstance(raw, dict) else None
 
+    def _default_find_trusted_native_compose_plugin(self) -> str | None:
+        if not self._trusted_host_compose_verifier(
+            self.docker_bin,
+            TRUSTED_EXTERNAL_COMPOSE_DIRS,
+            exclude_dir=self.compose_bin_dir,
+        ):
+            return None
+        sanitized_env = _sanitized_docker_subprocess_env()
+        shadow_candidates: list[str] = []
+        docker_cfg = sanitized_env.get("DOCKER_CONFIG", "").strip()
+        if docker_cfg:
+            shadow_candidates.append(posixpath.join(docker_cfg, "cli-plugins", "docker-compose"))
+        home_dir = sanitized_env.get("HOME", "").strip()
+        if home_dir:
+            shadow_candidates.append(posixpath.join(home_dir, ".docker", "cli-plugins", "docker-compose"))
+        shadow_candidates.append("/root/.docker/cli-plugins/docker-compose")
+        for shadow in shadow_candidates:
+            if os.path.lexists(shadow) and not self._trusted_host_compose_verifier(
+                shadow,
+                TRUSTED_NATIVE_COMPOSE_PLUGIN_DIRS,
+                exclude_dir=self.compose_bin_dir,
+            ):
+                return None
+        for plugin_dir in TRUSTED_NATIVE_COMPOSE_PLUGIN_DIRS:
+            candidate = posixpath.join(plugin_dir, "docker-compose")
+            if self._trusted_host_compose_verifier(
+                candidate,
+                TRUSTED_NATIVE_COMPOSE_PLUGIN_DIRS,
+                exclude_dir=self.compose_bin_dir,
+            ):
+                return candidate
+        return None
+
+    def _verify_managed_compose_binary(self) -> tuple[bool, str, str]:
+        try:
+            if self.compose_bin_dir.is_symlink():
+                return False, "", "受管 Compose 目录为符号链接，已禁止探测与执行。"
+            managed_bin = self._managed_compose_bin_path()
+            if managed_bin.is_symlink():
+                return False, "", "受管 Compose 二进制为符号链接，已禁止探测与执行。"
+            dir_st = self.compose_bin_dir.lstat()
+            bin_st = managed_bin.lstat()
+            if not stat.S_ISDIR(dir_st.st_mode) or not stat.S_ISREG(bin_st.st_mode):
+                return False, "", "受管 Compose 目标不是常规可执行文件。"
+            if not os.access(managed_bin, os.X_OK):
+                return False, "", "受管 Compose 二进制缺少可执行权限。"
+            if os.name == "posix":
+                allowed_uids = {0, os.geteuid()}
+                if dir_st.st_uid not in allowed_uids or (dir_st.st_mode & 0o022) != 0:
+                    return False, "", "受管 Compose 目录属主或写权限不符合安全基线，已禁止执行。"
+                if (
+                    bin_st.st_uid not in allowed_uids
+                    or (bin_st.st_mode & 0o022) != 0
+                    or (bin_st.st_mode & 0o6000) != 0
+                    or (bin_st.st_mode & 0o111) == 0
+                ):
+                    return False, "", "受管 Compose 二进制属主或权限位异常，已禁止执行。"
+            actual_sha = _sha256_regular_file(managed_bin, MAX_COMPOSE_DOWNLOAD_BYTES)
+        except (OSError, SecurityBoundaryError) as exc:
+            detail = exc.message if isinstance(exc, SecurityBoundaryError) else str(exc)
+            return False, "", f"受管 Compose 二进制完整性校验失败：{detail}"
+        if actual_sha not in self._trusted_compose_sha256s:
+            return (
+                False,
+                actual_sha,
+                "受管 Compose 二进制 SHA-256 未匹配当前普通模式官方可信摘要，已拒绝探测与执行；请重新安装官方版本或卸载受管引擎。",
+            )
+        return True, actual_sha, ""
+
     def _probe_compose_engine(self) -> tuple[dict[str, Any], list[str] | None, str]:
         managed_bin = self._managed_compose_bin_path()
         managed_installed = self._is_managed_compose_regular_file()
         meta = self._load_compose_engine_meta() if managed_installed else None
+        managed_trusted = False
+        managed_actual_sha = ""
+        managed_untrusted_reason = ""
+        if managed_installed:
+            managed_trusted, managed_actual_sha, managed_untrusted_reason = self._verify_managed_compose_binary()
         base_payload: dict[str, Any] = {
             "available": False,
             "source": "missing",
             "version": "",
             "managedInstalled": managed_installed,
+            "managedTrusted": managed_trusted if managed_installed else False,
+            "managedUntrustedReason": managed_untrusted_reason if (managed_installed and not managed_trusted) else "",
             "canUninstallManaged": managed_installed,
             "binaryPath": "",
             "managedBinaryPath": str(managed_bin),
@@ -2709,17 +2997,21 @@ class DockerCtlBackend:
         if meta:
             base_payload["managedSourceMode"] = str(meta.get("sourceMode") or "official")
             base_payload["managedSha256"] = str(meta.get("sha256") or "")
+        if managed_actual_sha:
+            base_payload["managedSha256"] = managed_actual_sha
 
-        rc, out, native_err = self.cmd_runner([self.docker_bin, "compose", "version"], 10.0)
-        if rc == 0:
-            payload = dict(base_payload)
-            payload["available"] = True
-            payload["source"] = "native_plugin"
-            payload["version"] = _parse_compose_version_output(out)
-            payload["binaryPath"] = f"{self.docker_bin} compose"
-            return payload, [self.docker_bin, "compose"], ""
+        native_err = ""
+        if self._native_compose_plugin_finder():
+            rc, out, native_err = self.cmd_runner([self.docker_bin, "compose", "version"], 10.0)
+            if rc == 0:
+                payload = dict(base_payload)
+                payload["available"] = True
+                payload["source"] = "native_plugin"
+                payload["version"] = _parse_compose_version_output(out)
+                payload["binaryPath"] = f"{self.docker_bin} compose"
+                return payload, [self.docker_bin, "compose"], ""
 
-        if managed_installed and os.access(managed_bin, os.X_OK):
+        if managed_installed and managed_trusted:
             m_rc, m_out, _ = self.cmd_runner([str(managed_bin), "version"], 10.0)
             if m_rc == 0:
                 payload = dict(base_payload)
@@ -2738,7 +3030,11 @@ class DockerCtlBackend:
                 same_as_managed = Path(ext_bin).resolve() == managed_bin.resolve()
             except OSError:
                 same_as_managed = ext_bin == str(managed_bin)
-            if not same_as_managed:
+            if not same_as_managed and self._trusted_host_compose_verifier(
+                ext_bin,
+                TRUSTED_EXTERNAL_COMPOSE_DIRS,
+                exclude_dir=self.compose_bin_dir,
+            ):
                 e_rc, e_out, _ = self.cmd_runner([ext_bin, "version"], 10.0)
                 if e_rc == 0:
                     payload = dict(base_payload)
@@ -2771,11 +3067,17 @@ class DockerCtlBackend:
             )
         if mode == "official":
             target_url = DEFAULT_COMPOSE_ARM64_URL
-            required_sha256: str | None = DEFAULT_COMPOSE_ARM64_SHA256
+            requested_sha256: str | None = None
         else:
             target_url = (custom_url or "").strip()
             validate_compose_download_url(target_url, resolve_dns=False)
-            required_sha256 = normalize_optional_sha256(expected_sha256)
+            requested_sha256 = normalize_optional_sha256(expected_sha256)
+            if requested_sha256 is not None and requested_sha256.lower() not in self._trusted_compose_sha256s:
+                raise SecurityBoundaryError(
+                    "COMPOSE_UNTRUSTED_DIGEST",
+                    "普通编排模式仅允许安装匹配项目官方可信 SHA-256 的 Compose 镜像源二进制（其他来源或自定义版本属于 P1 宿主级权限能力）",
+                    int(HTTPStatus.FORBIDDEN),
+                )
 
         owns_op = _operation_id is None
         if owns_op:
@@ -2825,10 +3127,15 @@ class DockerCtlBackend:
                     dns_resolver=self._compose_dns_resolver,
                 )
 
-            if required_sha256 and actual_sha256.lower() != required_sha256.lower():
+            on_disk_sha = _sha256_regular_file(tmp_bin, MAX_COMPOSE_DOWNLOAD_BYTES)
+            if (
+                on_disk_sha != actual_sha256.lower()
+                or on_disk_sha not in self._trusted_compose_sha256s
+                or (requested_sha256 is not None and on_disk_sha != requested_sha256.lower())
+            ):
                 raise SecurityBoundaryError(
                     "COMPOSE_SHA256_MISMATCH",
-                    "下载的 Compose 二进制 SHA-256 校验不匹配，已中止安装并清理临时文件",
+                    "下载的 Compose 二进制未通过官方可信 SHA-256 校验，已中止安装并清理临时文件",
                     int(HTTPStatus.BAD_REQUEST),
                 )
 
@@ -2861,7 +3168,7 @@ class DockerCtlBackend:
                     "sourceMode": mode,
                     "url": target_url,
                     "finalUrl": final_url,
-                    "sha256": actual_sha256.lower(),
+                    "sha256": on_disk_sha,
                     "bytes": int(downloaded_bytes),
                     "version": installed_ver,
                     "binaryPath": str(managed_bin),
@@ -2874,7 +3181,7 @@ class DockerCtlBackend:
                 "ok": True,
                 "composeEngine": engine_status,
                 "installedVersion": installed_ver,
-                "sha256": actual_sha256.lower(),
+                "sha256": on_disk_sha,
                 "bytes": int(downloaded_bytes),
                 "operationId": op_id,
                 "operationStatus": "succeeded",
@@ -2912,7 +3219,13 @@ class DockerCtlBackend:
             )
         if mode == "custom":
             validate_compose_download_url((custom_url or "").strip(), resolve_dns=False)
-            normalize_optional_sha256(expected_sha256)
+            opt_sha = normalize_optional_sha256(expected_sha256)
+            if opt_sha is not None and opt_sha.lower() not in self._trusted_compose_sha256s:
+                raise SecurityBoundaryError(
+                    "COMPOSE_UNTRUSTED_DIGEST",
+                    "普通编排模式仅允许安装匹配项目官方可信 SHA-256 的 Compose 镜像源二进制（其他来源或自定义版本属于 P1 宿主级权限能力）",
+                    int(HTTPStatus.FORBIDDEN),
+                )
         return self._run_tracked_operation(
             kind="compose_engine_install",
             target=mode,
@@ -3045,13 +3358,25 @@ class DockerCtlBackend:
                 int(HTTPStatus.FORBIDDEN),
             )
 
-    def container_action(self, *, targets: list[str], action: str) -> dict[str, Any]:
+    def container_action(
+        self,
+        *,
+        targets: list[str],
+        action: str,
+        confirm_protected_restart: bool = False,
+    ) -> dict[str, Any]:
         if action not in ("start", "stop", "restart", "remove"):
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的容器生命周期操作", int(HTTPStatus.BAD_REQUEST))
         if not targets or len(targets) > 32:
             raise SecurityBoundaryError("INVALID_TARGETS", "请指定 1 到 32 个目标容器", int(HTTPStatus.BAD_REQUEST))
         cleaned_targets = [self._validate_container_ref(t) for t in targets]
         self._assert_not_protected_target(cleaned_targets, action)
+        if action == "restart" and self._targets_include_protected_container(cleaned_targets) and not confirm_protected_restart:
+            raise SecurityBoundaryError(
+                "PROTECTED_CONTAINER_CONFIRM_REQUIRED",
+                "重启小米 NAS 核心守护容器 miot_central 属于高影响操作，须由机主明确确认（confirmProtectedRestart: true）后方可执行",
+                int(HTTPStatus.CONFLICT),
+            )
 
         docker_verb = "rm" if action == "remove" else action
         rc, _, err = self.cmd_runner([self.docker_bin, docker_verb, *cleaned_targets], 30.0)
@@ -3410,8 +3735,17 @@ class DockerCtlBackend:
 
                             atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
 
-                        _, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
+                        engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
                         if compose_cmd_prefix is None:
+                            if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
+                                raise SecurityBoundaryError(
+                                    "COMPOSE_ENGINE_UNTRUSTED",
+                                    str(
+                                        engine_payload.get("managedUntrustedReason")
+                                        or "当前受管 Compose 二进制未通过官方可信摘要校验，已禁止执行编排部署"
+                                    ),
+                                    int(HTTPStatus.FORBIDDEN),
+                                )
                             classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
                             if classified.code != "__UNCLASSIFIED__":
                                 raise classified
@@ -3649,7 +3983,10 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/containers/action":
             if not self._require_auth(mutate=True):
                 return
-            body = self._read_json_object(max_bytes=8192, allowed_keys={"id", "ids", "action"})
+            body = self._read_json_object(
+                max_bytes=8192,
+                allowed_keys={"id", "ids", "action", "confirmProtectedRestart"},
+            )
             raw_targets: list[str] = []
             if "id" in body and body["id"] is not None:
                 if not isinstance(body["id"], str):
@@ -3659,9 +3996,19 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 if not isinstance(body["ids"], list) or any(not isinstance(x, str) for x in body["ids"]):
                     raise SecurityBoundaryError("INVALID_FIELD_TYPE", "字段 ids 必须为字符串列表", int(HTTPStatus.BAD_REQUEST))
                 raw_targets.extend(body["ids"])
+            confirm_restart = body.get("confirmProtectedRestart", False)
+            if confirm_restart is None:
+                confirm_restart = False
+            elif not isinstance(confirm_restart, bool):
+                raise SecurityBoundaryError(
+                    "INVALID_FIELD_TYPE",
+                    "字段 confirmProtectedRestart 必须为布尔值",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
             res = self.dk_server.backend.container_action(
                 targets=raw_targets,
                 action=self._req_str(body, "action", default=""),
+                confirm_protected_restart=confirm_restart,
             )
             self._send_json(HTTPStatus.OK, res)
             return

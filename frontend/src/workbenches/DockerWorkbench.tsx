@@ -735,7 +735,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const actionLabel =
       sourceMode === 'official'
         ? `安装官方受管 Compose 引擎 (${defaultVer})`
-        : '从自定义 HTTPS 源安装受管 Compose 引擎';
+        : '从自定义 HTTPS 镜像源安装受管 Compose 引擎';
     if (executionMode === 'demo') {
       setStatusNotice(
         formatWorkbenchMutationFeedback(
@@ -761,7 +761,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setStatusNotice(
       sourceMode === 'official'
         ? `正在后台下载并校验官方 Compose ${defaultVer}（ELF64 AArch64 + SHA-256）…`
-        : '正在后台从自定义 HTTPS 源下载并校验 Compose 二进制…',
+        : '正在后台从自定义 HTTPS 镜像源下载并校验官方可信 Compose SHA-256…',
     );
     try {
       const res = await workbenchApiPost<{
@@ -796,7 +796,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(
         sourceMode === 'official'
           ? `已完成受管 Compose 引擎 (${defaultVer}) 在线安装与校验`
-          : '已从自定义 HTTPS 源完成受管 Compose 引擎安装与校验',
+          : '已从自定义 HTTPS 镜像源完成受管 Compose 引擎安装与官方 SHA-256 校验',
       );
     } finally {
       setMutationBusy(false);
@@ -1263,7 +1263,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <div className="hg-wb-toolbar">
                 <div>
                   <h4 className="hg-dm-panel-title">
-                    {executionMode === 'demo'
+                      {executionMode === 'demo'
                       ? 'Compose 引擎 · 演示预览（v2.40.3）'
                       : !liveSnapshotLoaded || !composeEngine
                         ? 'Compose 引擎 · 正在探测本地运行环境'
@@ -1273,14 +1273,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             ? `Compose 引擎 · 受管引擎已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
                             : composeEngine.source === 'external_binary'
                               ? `Compose 引擎 · 外部二进制已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
-                              : `Compose 引擎 · 未安装（推荐在线安装官方 ARM64 ${composeEngine.defaultRelease.version}）`}
+                              : composeEngine.managedInstalled &&
+                                  composeEngine.managedTrusted === false
+                                ? 'Compose 引擎 · 受管二进制未通过可信摘要校验（已禁止执行）'
+                                : `Compose 引擎 · 未安装（推荐在线安装官方 ARM64 ${composeEngine.defaultRelease.version}）`}
                   </h4>
                   <p className="hg-dm-panel-kicker">
                     {executionMode === 'demo'
                       ? '仓库零捆绑二进制；真实设备将按「原生插件 → 受管路径 → 外部二进制」顺序探测并支持按需在线安装。'
                       : composeEngine?.available
                         ? `当前生效路径：${composeEngine.binaryPath} · 卸载受管引擎时将完整保留既有编排栈与 YAML 配置。`
-                        : `默认官方源锁定 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}（适配 Docker 20.10.17 / Engine API 1.41），后台异步拉取并校验 SHA-256 与 ELF64 ARM64 头，绝不修改 /data/docker。`}
+                        : composeEngine?.managedInstalled &&
+                            composeEngine.managedTrusted === false
+                          ? composeEngine.managedUntrustedReason ||
+                            '当前受管 Compose 二进制未匹配官方可信 SHA-256，已禁止探测与执行；请重新安装官方版本或卸载受管引擎。'
+                          : `默认官方源锁定 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}（适配 Docker 20.10.17 / Engine API 1.41），后台异步拉取并校验 SHA-256 与 ELF64 ARM64 头，绝不修改 /data/docker。`}
                   </p>
                 </div>
                 <div className="hg-wb-actions">
@@ -1305,7 +1312,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     onClick={() => setComposeCustomOpen((prev) => !prev)}
                     data-testid="docker-compose-engine-custom-toggle"
                   >
-                    <span>{composeCustomOpen ? '收起自定义源' : '自定义 HTTPS 源'}</span>
+                    <span>{composeCustomOpen ? '收起镜像源' : '自定义 HTTPS 镜像源'}</span>
                   </button>
                   {composeEngine?.canUninstallManaged ? (
                     <button
@@ -1325,7 +1332,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <div className="hg-workbench-stack" data-testid="docker-compose-engine-custom-form">
                   <div>
                     <label className="hg-field-label" htmlFor="docker-compose-custom-url">
-                      自定义 HTTPS 下载地址（仅允许公网 https://，严禁 HTTP 或内网地址）
+                      自定义 HTTPS 镜像地址（仅允许公网 https://，严禁 HTTP 或内网地址）
                     </label>
                     <input
                       id="docker-compose-custom-url"
@@ -1339,13 +1346,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </div>
                   <div>
                     <label className="hg-field-label" htmlFor="docker-compose-custom-sha256">
-                      预期 SHA-256 校验摘要（可选，64 位十六进制字符）
+                      预期 SHA-256 校验摘要（可选；普通模式始终强制匹配官方可信摘要）
                     </label>
                     <input
                       id="docker-compose-custom-sha256"
                       type="text"
                       className="hg-input hg-tabular-nums"
-                      placeholder="可选：留空则跳过自定义摘要比对，仍强制校验 ELF64 ARM64 与冒烟执行"
+                      placeholder={`留空则自动校验官方可信 SHA-256（${composeEngine?.defaultRelease.sha256 ?? 'd26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137'}）`}
                       value={composeCustomSha256}
                       onChange={(e) => setComposeCustomSha256(e.target.value)}
                       data-testid="docker-compose-custom-sha256-input"
@@ -1359,7 +1366,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       onClick={() => void handleInstallComposeEngine('custom')}
                       data-testid="docker-compose-engine-install-custom"
                     >
-                      <span>从自定义源安装受管引擎</span>
+                      <span>从 HTTPS 镜像源安装受管引擎</span>
                     </button>
                   </div>
                 </div>

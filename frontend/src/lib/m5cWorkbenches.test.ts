@@ -39,6 +39,7 @@ import {
   inferDownloadTaskName,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
+  normalizeDockerComposeEnginePayload,
   normalizeDockerOverviewPayload,
   resolveDockerContainersEmptyState,
   openChangeAppIdFlow,
@@ -1534,12 +1535,34 @@ test('Step 2: inline Shadow DOM runtime context overrides meta tags, resolves as
       buildEndpointUrl(resolved.basePath, '/api/overview', resolved.assetBase),
       'https://127.0.0.1:24443/plugin/10001/pluginhub/apps/dockerctl/api/overview',
     );
-    assert.equal(
-      buildEndpointUrl('/plugin/10001/pluginhub/apps/dockerctl', '/api/overview', 'file:///C:/index.html'),
-      '/plugin/10001/pluginhub/apps/dockerctl/api/overview',
-    );
+  assert.equal(
+    buildEndpointUrl('/plugin/10001/pluginhub/apps/dockerctl', '/api/overview', 'file:///C:/index.html'),
+    '/plugin/10001/pluginhub/apps/dockerctl/api/overview',
+  );
   } finally {
     setInlineWorkbenchRuntimeContext('dockerctl', null);
   }
   assert.equal(resolveWorkbenchRuntimeContext('dockerctl'), null);
+});
+
+test('normalizeDockerComposeEnginePayload preserves managedTrusted and managedUntrustedReason flags', () => {
+  const untrusted = normalizeDockerComposeEnginePayload({
+    available: false,
+    source: 'missing',
+    version: '',
+    managedInstalled: true,
+    managedTrusted: false,
+    managedUntrustedReason: '受管 Compose 二进制 SHA-256 未匹配官方可信摘要',
+    canUninstallManaged: true,
+    binaryPath: '',
+    managedBinaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+  });
+  assert.ok(untrusted);
+  assert.equal(untrusted.managedInstalled, true);
+  assert.equal(untrusted.managedTrusted, false);
+  assert.equal(
+    untrusted.managedUntrustedReason,
+    '受管 Compose 二进制 SHA-256 未匹配官方可信摘要',
+  );
+  assert.equal(untrusted.canUninstallManaged, true);
 });
