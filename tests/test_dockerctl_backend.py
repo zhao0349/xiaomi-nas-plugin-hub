@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import io
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -28,16 +30,19 @@ from hub.services.dockerctl_service import (
     DEFAULT_COMPOSE_ARM64_SHA256,
     DEFAULT_COMPOSE_ARM64_URL,
     DEFAULT_COMPOSE_VERSION,
+    HOST_PRIVILEGE_PENDING_TTL_SEC,
     TRUSTED_COMPOSE_ARM64_SHA256S,
     TRUSTED_EXTERNAL_COMPOSE_DIRS,
     DockerCtlBackend,
     DockerCtlHTTPServer,
+    HostPrivilegeStore,
     _default_cmd_runner,
     _is_trusted_host_compose_binary,
     _parse_iso_timestamp_ms,
     _sanitized_docker_subprocess_env,
     audit_and_rewrite_compose_yaml,
     normalize_optional_sha256,
+    run_dockerctl_cli,
     validate_compose_download_url,
     verify_elf64_aarch64_binary,
 )
@@ -789,6 +794,430 @@ class DockerCtlBackendTest(unittest.TestCase):
                         self.assertNotIn("images", item)
             finally:
                 cmp_release.set(); pull_release.set(); srv.shutdown(); srv.server_close()
+
+    def test_host_privilege_state_machine_cli_http_and_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            st_dir = root / "dk-state"
+            now_sec = [time.time()]
+
+            dk = DockerCtlBackend(
+                state_dir=st_dir,
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=lambda _a, _t: (0, "", ""),
+                wall_clock=lambda: now_sec[0],
+                host_privilege_euid_getter=lambda: 0,
+                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
+            )
+            self.assertEqual((dk.get_host_privilege_status()["state"], dk.is_host_privilege_enabled()), ("DISABLED", False))
+
+            # Corrupted JSON & symlinks must fail closed to DISABLED
+            hp_file = st_dir / "host-privilege.json"
+            hp_file.write_text("{corrupt-json", encoding="utf-8")
+            self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+            hp_file.unlink()
+            try:
+                hp_file.symlink_to(root / "outside.json")
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+                hp_file.unlink()
+
+            # HTTP gateway/standalone routes: read, request -> PENDING, revoke -> DISABLED, never enable over HTTP
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                toks = _bootstrap_http_tokens(srv.server_address[1])
+                get_h = {"X-Dockerctl-Session": toks["sess"]}
+                post_h = {**get_h, "X-CSRF-Token": toks["csrf"]}
+
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{toks['base']}/api/host-privilege", headers=get_h), timeout=5) as r_get:
+                    self.assertEqual(json.loads(r_get.read().decode("utf-8"))["hostPrivilege"]["state"], "DISABLED")
+                for forbidden_ep in ("approve", "enable"):
+                    st_bad, _ = _http_post_json(f"{toks['base']}/api/host-privilege/{forbidden_ep}", {}, post_h)
+                    self.assertEqual(st_bad, 404)
+
+                st_req, req_doc = _http_post_json(f"{toks['base']}/api/host-privilege/request", {}, post_h)
+                self.assertEqual((st_req, req_doc["hostPrivilege"]["state"]), (200, "PENDING"))
+                code = req_doc["hostPrivilege"]["pendingCode"]
+                self.assertRegex(code, r"^[A-Z0-9]{8}$")
+                self.assertIn(f"host-privilege approve --code {code}", req_doc["hostPrivilege"]["sshApproveCommand"])
+
+                # Non-root CLI MUST fail with ROOT_REQUIRED
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_nonroot = run_dockerctl_cli(
+                        ["host-privilege", "--state-dir", str(st_dir), "approve", "--code", code],
+                        _euid_getter=lambda: 1000,
+                    )
+                self.assertEqual((rc_nonroot, json.loads(err_buf.getvalue())["errorCode"]), (1, "ROOT_REQUIRED"))
+
+                # Wrong code rejected
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_wrong = run_dockerctl_cli(
+                        ["host-privilege", "approve", "--state-dir", str(st_dir), "--code", "WRONGCODE"],
+                        _euid_getter=lambda: 0,
+                    )
+                self.assertEqual((rc_wrong, json.loads(err_buf.getvalue())["errorCode"]), (1, "HOST_PRIVILEGE_CODE_MISMATCH"))
+
+                # Out-of-band root CLI approve takes immediate effect in already-running HTTP backend without restart
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_ok = run_dockerctl_cli(
+                        ["host-privilege", "approve", "--state-dir", str(st_dir), "--code", code.lower()],
+                        _euid_getter=lambda: 0,
+                    )
+                self.assertEqual(rc_ok, 0)
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=5) as r_ov:
+                    ov = json.loads(r_ov.read().decode("utf-8"))
+                self.assertEqual((ov["hostPrivilege"]["state"], ov["hostPrivilege"]["enabled"], ov["hostPrivilege"]["pendingCode"]), ("ENABLED", True, ""))
+
+                # Request while already ENABLED returns 409 without losing ENABLED state; code is single-use
+                self.assertEqual(_http_post_json(f"{toks['base']}/api/host-privilege/request", {}, post_h)[0], 409)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc_reuse = run_dockerctl_cli(["host-privilege", "--state-dir", str(st_dir), "approve", "--code", code], _euid_getter=lambda: 0)
+                self.assertEqual((rc_reuse, json.loads(err_buf.getvalue())["errorCode"]), (1, "HOST_PRIVILEGE_NOT_PENDING"))
+
+                # HTTP revoke transitions immediately ENABLED -> DISABLED
+                st_rev, rev_doc = _http_post_json(f"{toks['base']}/api/host-privilege/revoke", {}, post_h)
+                self.assertEqual((st_rev, rev_doc["hostPrivilege"]["state"], dk.is_host_privilege_enabled()), (200, "DISABLED", False))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Challenge TTL expiry & CLI direct enable --ttl-hours expiry
+            pend = dk.request_host_privilege()["hostPrivilege"]
+            now_sec[0] += HOST_PRIVILEGE_PENDING_TTL_SEC + 1
+            self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+            store = HostPrivilegeStore(st_dir, wall_clock=lambda: now_sec[0], euid_getter=lambda: 0)
+            with self.assertRaises(SecurityBoundaryError) as ctx_exp:
+                store.approve_cli(pend["pendingCode"])
+            self.assertEqual(ctx_exp.exception.code, "HOST_PRIVILEGE_NOT_PENDING")
+
+            en_ttl = store.enable_cli(ttl_hours=2)
+            self.assertEqual((en_ttl["state"], en_ttl["enabledVia"]), ("ENABLED", "ssh_enable"))
+            now_sec[0] += 7201
+            self.assertEqual((dk.get_host_privilege_status()["state"], dk.is_host_privilege_enabled()), ("DISABLED", False))
+
+    def test_unified_compose_auditor_host_privilege_and_permanent_red_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            bak_root = pool_mount / "u10001" / "bak"
+            data_root.mkdir(parents=True)
+            bak_root.mkdir(parents=True)
+            recorded_cmds: list[list[str]] = []
+            existing_volumes: dict[str, dict[str, Any]] = {}
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(argv))
+                if len(argv) >= 5 and argv[1:4] == ["volume", "inspect", "--format"]:
+                    vid = argv[-1]
+                    if vid in existing_volumes:
+                        return 0, json.dumps(existing_volumes[vid]) + "\n", ""
+                    return 1, "", f"no such volume: {vid}"
+                return 0, "", ""
+
+            st_dir = root / "dk-st"
+            cmp_dir = root / "dk-cmp"
+            out_of_sandbox_posix = "/opt/xmhub-nonexistent-host-bind"
+            dk = DockerCtlBackend(
+                state_dir=st_dir,
+                compose_dir=cmp_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                http_long_op_wait_sec=5.0,
+                host_privilege_euid_getter=lambda: 0,
+                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
+            )
+
+            priv_yaml = (
+                "name: host-app\n"
+                "services:\n"
+                "  portainer:\n"
+                "    image: portainer/portainer-ce:latest\n"
+                "    privileged: true\n"
+                "    network_mode: host\n"
+                "    hostname: nas-node\n"
+                "    shm_size: 256m\n"
+                "    cap_add:\n"
+                "      - NET_ADMIN\n"
+                "    security_opt:\n"
+                "      - seccomp=unconfined\n"
+                "    sysctls:\n"
+                "      net.ipv4.ip_forward: '1'\n"
+                "    devices:\n"
+                "      - /dev/dri:/dev/dri\n"
+                "    volumes_from:\n"
+                "      - helper-sidecar\n"
+                "    volumes:\n"
+                "      - /var/run/docker.sock:/var/run/docker.sock\n"
+                f"      - {out_of_sandbox_posix}:/host-custom:rw,rslave\n"
+                "      - /nas/pool0/u10001/data/Apps/portainer:/data\n"
+                "      - ext_shared:/ext\n"
+                "    networks:\n"
+                "      - lan_net\n"
+                "volumes:\n"
+                "  ext_shared:\n"
+                "    external: true\n"
+                "networks:\n"
+                "  lan_net:\n"
+                "    driver: macvlan\n"
+                "    driver_opts:\n"
+                "      parent: eth0\n"
+            )
+
+            with self.subTest("disabled_rejects_and_enabled_requires_confirm_without_side_effects"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_dis:
+                    dk.start_compose_deploy_operation(stack_name="host-app", yaml_text=priv_yaml)
+                self.assertEqual(ctx_dis.exception.status, 403)
+                self.assertFalse((cmp_dir / "host-app").exists())
+
+                dk.host_privilege.enable_cli()
+                # Normal Compose under ENABLED deploys with ZERO extra confirmation
+                normal_yaml = "name: plain-ok\nservices:\n  web:\n    image: nginx:1.27\n    volumes:\n      - /nas/pool0/u10001/data/plain:/usr/share/nginx/html:ro\n"
+                st_norm, norm_res = dk.start_compose_deploy_operation(stack_name="plain-ok", yaml_text=normal_yaml)
+                self.assertEqual((st_norm, norm_res["stackName"]), (200, "plain-ok"))
+
+                recorded_cmds.clear()
+                ops_before = len(dk.list_operations())
+                with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_409:
+                    dk.start_compose_deploy_operation(stack_name="host-app", yaml_text=priv_yaml)
+                cats = {f["category"] for f in ctx_409.exception.findings}
+                self.assertEqual(
+                    (ctx_409.exception.code, ctx_409.exception.status, cats),
+                    (
+                        "HOST_PRIVILEGE_CONFIRM_REQUIRED",
+                        409,
+                        {"privileged", "host_namespace", "host_devices", "kernel_capabilities_and_security", "host_bind_mounts", "external_resources"},
+                    ),
+                )
+                # First 409 must leave ZERO side effects
+                self.assertFalse((cmp_dir / "host-app").exists())
+                self.assertFalse((data_root / "Apps" / "portainer").exists())
+                self.assertEqual((len(dk.list_operations()), recorded_cmds), (ops_before, []))
+
+                # Confirm deploy via HTTP returns full 409 on unconfirmed and 200 on confirmHostPrivilege=True
+                ui_dir = root / "dk-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+                srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    toks = _bootstrap_http_tokens(srv.server_address[1])
+                    hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+                    st409, body409 = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "host-app", "yaml": priv_yaml}, hdrs)
+                    self.assertEqual((st409, body409["errorCode"], body409["actionKind"]), (409, "HOST_PRIVILEGE_CONFIRM_REQUIRED", "compose_up"))
+                    self.assertIn("miot_central", body409["warning"])
+
+                    with mock.patch.object(dk.sandbox, "ensure_host_dir", wraps=dk.sandbox.ensure_host_dir) as spy_mkdir:
+                        st200, body200 = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "host-app", "yaml": priv_yaml, "confirmHostPrivilege": True}, hdrs)
+                    self.assertEqual((st200, body200["stackName"]), (200, "host-app"))
+                    ensured_dirs = [c.args[0] for c in spy_mkdir.call_args_list]
+                    self.assertEqual(ensured_dirs, ["/nas/pool0/u10001/data/Apps/portainer"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                # Out-of-sandbox paths are NEVER auto-mkdir'd; data pool path WAS created; AST preserved privileged features
+                self.assertTrue((data_root / "Apps" / "portainer").is_dir())
+                deployed_doc = json.loads((cmp_dir / "host-app" / "compose.yaml").read_text(encoding="utf-8"))
+                self.assertTrue(deployed_doc["services"]["portainer"]["privileged"])
+                self.assertEqual(deployed_doc["services"]["portainer"]["network_mode"], "host")
+                self.assertEqual(deployed_doc["volumes"]["ext_shared"], {"external": True})
+
+            with self.subTest("permanent_hard_red_lines_remain_blocked_even_under_enabled"):
+                try:
+                    (data_root / "sym-docker").symlink_to("/data/docker")
+                    (data_root / "sym-bak").symlink_to(bak_root)
+                    has_sym = True
+                except OSError:
+                    has_sym = False
+
+                red_cases: list[tuple[str, str]] = [
+                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    container_name: miot_central\n"),
+                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    network_mode: container:miot_central\n"),
+                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    volumes_from:\n      - container:miot_central:ro\n"),
+                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /data/docker:/host-docker:ro\n"),
+                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - //data/docker/containers:/c\n"),
+                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/bak:/bak\n"),
+                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/10001/bak/sub:/bak\n"),
+                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/../bak:/bak\n"),
+                    ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - vbak:/d\nvolumes:\n  vbak:\n    driver_opts:\n      type: none\n      o: bind\n      device: /nas/pool0/u10001/bak\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine:3.20\n    environment:\n      - '${HOST_SECRET}'\n"),
+                    ("UNSUPPORTED_COMPOSE_FIELD", "services:\n  app:\n    image: alpine:3.20\n    build: .\n"),
+                ]
+                if has_sym:
+                    red_cases.extend([
+                        ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/sym-docker:/d\n"),
+                        ("PROTECTED_HOST_PATH_DENIED", "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/sym-bak:/b\n"),
+                    ])
+                for exp_code, bad_yml in red_cases:
+                    with self.assertRaises(SecurityBoundaryError, msg=bad_yml) as ctx_red:
+                        dk.deploy_compose_stack(stack_name="red-line", yaml_text=bad_yml, confirm_host_privilege=True)
+                    self.assertEqual(ctx_red.exception.code, exp_code)
+
+            with self.subTest("queued_host_privilege_deploy_aborts_if_revoked_before_execution"):
+                dk.host_privilege.enable_cli()
+                queued_yaml = "name: queued-priv\nservices:\n  app:\n    image: alpine:3.20\n    privileged: true\n"
+                recorded_cmds.clear()
+                # Hold stack lock while queuing async operation, revoke BEFORE worker enters lock
+                with dk._get_stack_lock("queued-priv"):
+                    st_q, q_acc = dk.start_compose_deploy_operation(
+                        stack_name="queued-priv",
+                        yaml_text=queued_yaml,
+                        confirm_host_privilege=True,
+                        wait_timeout_sec=0.0,
+                    )
+                    self.assertEqual((st_q, q_acc["operationStatus"]), (202, "running"))
+                    dk.revoke_host_privilege()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    op_view = dk.get_operation(q_acc["operationId"])
+                    if op_view["operationStatus"] != "running":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual((op_view["operationStatus"], op_view["errorCode"], op_view["errorStatus"]), ("failed", "PRIVILEGED_CONTAINER_DENIED", 403))
+                self.assertFalse(any("-f" in c and "up" in c for c in recorded_cmds))
+                self.assertFalse((cmp_dir / "queued-priv").exists())
+
+    def test_custom_compose_engine_three_tier_digest_and_revocation(self) -> None:
+        hdr_off = bytearray(64)
+        hdr_off[0:4], hdr_off[4], hdr_off[5], hdr_off[18:20] = b"\x7fELF", 2, 1, (183).to_bytes(2, "little")
+        off_elf = bytes(hdr_off)
+        off_sha = hashlib.sha256(off_elf).hexdigest()
+
+        hdr_cust = bytearray(hdr_off)
+        hdr_cust[63] = 0x42
+        cust_elf = bytes(hdr_cust)
+        cust_sha = hashlib.sha256(cust_elf).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            st_dir, cmp_dir, bin_dir = root / "dk-st", root / "dk-cmp", root / "dk-bin"
+            dl_calls = [0]
+            dl_bytes = [cust_elf]
+            smoke_calls: list[list[str]] = []
+            deploy_cmds: list[list[str]] = []
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if len(argv) == 2 and argv[1] == "version":
+                    smoke_calls.append(list(argv))
+                    return 0, "Docker Compose version v2.41.0-custom\n", ""
+                if "-f" in argv and "up" in argv:
+                    deploy_cmds.append(list(argv))
+                return 0, "", ""
+
+            def fake_dl(url: str, dest_tmp: Path, _max_bytes: int) -> tuple[str, int, str]:
+                dl_calls[0] += 1
+                data = dl_bytes[0]
+                dest_tmp.write_bytes(data)
+                return hashlib.sha256(data).hexdigest(), len(data), url
+
+            dk = DockerCtlBackend(
+                state_dir=st_dir,
+                compose_dir=cmp_dir,
+                compose_bin_dir=bin_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                compose_downloader=fake_dl,
+                http_long_op_wait_sec=5.0,
+                trusted_compose_sha256s={off_sha},
+                host_privilege_euid_getter=lambda: 0,
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+            )
+            cust_url = "https://mirror.example.com/docker-compose-custom"
+            normal_yaml = "services:\n  app:\n    image: alpine:3.20\n"
+
+            # Tier 1: official trusted digest via custom mirror works in DISABLED with zero confirmation
+            dl_bytes[0] = off_elf
+            r_t1 = dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="")
+            self.assertEqual((r_t1["digestTrustSource"], r_t1["composeEngine"]["managedDigestTrustSource"]), ("official_trusted", "official_trusted"))
+            dk.uninstall_compose_engine()
+
+            # Tier 2: user-provided non-official sha256 -> DISABLED=403 (0 dl, 0 smoke), ENABLED=409 (0 dl, 0 smoke), confirmed=OK
+            dl_bytes[0] = cust_elf
+            smoke_calls.clear(); dl_calls[0] = 0
+            with self.assertRaises(SecurityBoundaryError) as ctx_d2:
+                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256=cust_sha)
+            self.assertEqual((ctx_d2.exception.code, dl_calls[0], smoke_calls), ("COMPOSE_UNTRUSTED_DIGEST", 0, []))
+
+            dk.host_privilege.enable_cli()
+            with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_c2:
+                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256=cust_sha)
+            self.assertEqual((ctx_c2.exception.extra["digestTrustSource"], dl_calls[0], smoke_calls), ("host_privileged_user_sha256", 0, []))
+
+            r_t2 = dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256=cust_sha, confirm_host_privilege=True)
+            self.assertEqual((r_t2["digestTrustSource"], r_t2["composeEngine"]["managedRequiresHostPrivilege"]), ("host_privileged_user_sha256", True))
+            dk.uninstall_compose_engine()
+
+            # Tier 3: omitted sha256 with non-official binary -> DISABLED=400 without smoke; ENABLED unconfirmed=409 without smoke (+async poll); confirmed=OK
+            dk.revoke_host_privilege()
+            smoke_calls.clear()
+            with self.assertRaises(SecurityBoundaryError) as ctx_d3:
+                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="")
+            self.assertEqual((ctx_d3.exception.code, smoke_calls), ("COMPOSE_SHA256_MISMATCH", []))
+
+            dk.host_privilege.enable_cli()
+            with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_c3:
+                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="")
+            self.assertEqual(
+                (ctx_c3.exception.extra["digestTrustSource"], ctx_c3.exception.extra["actualSha256"], smoke_calls),
+                ("host_privileged_recorded_sha256", cust_sha, []),
+            )
+
+            # Verify async operation polling (waitTimeoutSec=0) preserves 409 actualSha256 & findings without running smoke
+            st_async, acc_async = dk.start_compose_engine_install_operation(source_mode="custom", custom_url=cust_url, expected_sha256="", wait_timeout_sec=0.0)
+            self.assertEqual(st_async, 202)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                op_async = dk.get_operation(acc_async["operationId"])
+                if op_async["operationStatus"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual((op_async["operationStatus"], op_async["errorCode"], op_async["actualSha256"], op_async["digestTrustSource"], smoke_calls), ("failed", "HOST_PRIVILEGE_CONFIRM_REQUIRED", cust_sha, "host_privileged_recorded_sha256", []))
+
+            r_t3 = dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="", confirm_host_privilege=True)
+            self.assertEqual((r_t3["digestTrustSource"], r_t3["sha256"], r_t3["composeEngine"]["available"]), ("host_privileged_recorded_sha256", cust_sha, True))
+
+            # Revoke host privilege -> binary remains on disk, immediately blocked with COMPOSE_ENGINE_UNTRUSTED
+            dk.revoke_host_privilege()
+            smoke_calls.clear(); deploy_cmds.clear()
+            det_rev = dk.detect_compose_engine()
+            self.assertEqual(
+                (det_rev["managedInstalled"], det_rev["managedTrusted"], det_rev["managedRequiresHostPrivilege"], det_rev["managedDigestTrustSource"], smoke_calls),
+                (True, False, True, "host_privileged_recorded_sha256", []),
+            )
+            self.assertTrue((bin_dir / "docker-compose").is_file())
+            with self.assertRaises(SecurityBoundaryError) as ctx_block:
+                dk.deploy_compose_stack(stack_name="blocked-rev", yaml_text=normal_yaml)
+            self.assertEqual((ctx_block.exception.code, deploy_cmds), ("COMPOSE_ENGINE_UNTRUSTED", []))
+
+            # Re-enabling restores non-official binary execution, but tampering on disk is rejected without updating metadata
+            dk.host_privilege.enable_cli()
+            self.assertTrue(dk.deploy_compose_stack(stack_name="restored-ok", yaml_text=normal_yaml)["ok"])
+            (bin_dir / "docker-compose").write_bytes(b"#!/bin/sh\necho pwned\n")
+            meta_before = dk.compose_meta_file.read_text(encoding="utf-8")
+            det_tamper = dk.detect_compose_engine()
+            self.assertEqual((det_tamper["managedTrusted"], det_tamper["managedDigestTrustSource"], dk.compose_meta_file.read_text(encoding="utf-8")), (False, "untrusted", meta_before))
+
 
 
 if __name__ == "__main__":
