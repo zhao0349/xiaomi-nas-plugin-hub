@@ -780,7 +780,122 @@ class HubInstallerTest(unittest.TestCase):
                 with patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "Cannot connect to the Docker daemon")):
                     with self.assertRaises(HubError) as ctx_df:
                         inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
-                    self.assertEqual(ctx_df.exception.code, "ENGINE_CONTAINER_CHECK_FAILED")
+                    self.assertEqual((ctx_df.exception.code, ctx_df.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+
+                # 4) Missing docker binary or FileNotFoundError fail-closed with artifacts, allowed without artifacts
+                with patch.object(inst_sys, "_resolve_docker_bin", return_value=None):
+                    with self.assertRaises(HubError) as ctx_no_bin:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual((ctx_no_bin.exception.code, ctx_no_bin.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+                with patch("hub.installer.subprocess.run", side_effect=FileNotFoundError("docker")):
+                    with self.assertRaises(HubError) as ctx_fnf:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual((ctx_fnf.exception.code, ctx_fnf.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+
+                # 5) Second-stage docker ps timeout or non-zero exit code fail-closed with artifacts
+                def _ps_timeout(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1] == "inspect":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object: xiaomi-hub-motrix")
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+                def _ps_nonzero(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1] == "inspect":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object: xiaomi-hub-motrix")
+                    return subprocess.CompletedProcess(cmd, 1, "", "permission denied")
+
+                for side_fx in (_ps_timeout, _ps_nonzero):
+                    with patch("hub.installer.subprocess.run", side_effect=side_fx):
+                        with self.assertRaises(HubError) as ctx_ps2:
+                            inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                        self.assertEqual((ctx_ps2.exception.code, ctx_ps2.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+
+                # Without engine-config or managed-engine.json, missing docker/failed ps does not block clean
+                inst_clean_empty = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "empty-dl-sys", execute_system=True, docker_bin="/data/docker/docker")
+                with patch.object(inst_clean_empty, "_resolve_docker_bin", return_value=None):
+                    inst_clean_empty._ensure_clean_targets_not_in_use("motrix", "config")
+
+            with self.subTest("post_stop_recheck_aborts_toctou_container_in_install_and_uninstall"):
+                toctou_root = work / "toctou-nas"
+                HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=toctou_root, execute_system=False).install("motrix")
+                mx_state = toctou_root / "data/backup/plugins/motrix/state/t.json"
+                mx_conf = toctou_root / "data/plugin/motrix/engine-config/aria2.conf"
+                for p, content in ((mx_state, '{"ok":true}'), (mx_conf, "rpc-secret=x\n")):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+
+                for initial_active in (True, False):
+                    container_appeared = [False]
+                    cmds: list[list[str]] = []
+                    active_state = [initial_active]
+
+                    def _spy_cmd(cmd: list[str]) -> None:
+                        cmds.append(list(cmd))
+                        if cmd == ["systemctl", "stop", "motrix-web-proxy.service"]:
+                            active_state[0] = False
+                            container_appeared[0] = True
+
+                    def _spy_query(subcmd: str, _unit: str) -> bool:
+                        return active_state[0] if subcmd == "is-active" else True
+
+                    inst_toctou = HubInstaller(
+                        self._full_catalog_dir,
+                        self._full_pub_key,
+                        "u10001",
+                        root=toctou_root,
+                        execute_system=True,
+                        engine_container_checker=lambda pid: (
+                            container_appeared[0],
+                            f"检测到受管下载引擎容器 xiaomi-hub-{pid} 仍存在" if container_appeared[0] else "",
+                        ),
+                    )
+                    with (
+                        patch.object(inst_toctou, "_run_cmd", side_effect=_spy_cmd),
+                        patch.object(inst_toctou, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                        patch.object(inst_toctou, "_unit_query", side_effect=_spy_query),
+                    ):
+                        with self.assertRaises(HubError) as ctx_un:
+                            inst_toctou.uninstall("motrix", clean_mode="config")
+                    self.assertEqual((ctx_un.exception.code, ctx_un.exception.status_code), ("ENGINE_CONTAINER_EXISTS", 409))
+                    self.assertNotIn(["systemctl", "disable", "--now", "motrix-web-proxy.service"], cmds)
+                    if initial_active:
+                        self.assertIn(["systemctl", "restart", "motrix-web-proxy.service"], cmds)
+                    else:
+                        self.assertNotIn(["systemctl", "restart", "motrix-web-proxy.service"], cmds)
+                    self.assertTrue((toctou_root / "etc/systemd/system/motrix-web-proxy.service").is_file())
+                    self.assertEqual(mx_state.read_text(encoding="utf-8"), '{"ok":true}')
+                    self.assertEqual(mx_conf.read_text(encoding="utf-8"), "rpc-secret=x\n")
+
+                # install(..., clean_mode="config") post-stop recheck aborts & rolls back service
+                install_appeared = [False]
+                install_cmds: list[list[str]] = []
+
+                def _spy_install_cmd(cmd: list[str]) -> None:
+                    install_cmds.append(list(cmd))
+                    if cmd == ["systemctl", "stop", "motrix-web-proxy.service"]:
+                        install_appeared[0] = True
+
+                inst_race = HubInstaller(
+                    self._full_catalog_dir,
+                    self._full_pub_key,
+                    "u10001",
+                    root=toctou_root,
+                    execute_system=True,
+                    engine_container_checker=lambda pid: (
+                        install_appeared[0],
+                        f"检测到受管下载引擎容器 xiaomi-hub-{pid} 仍存在" if install_appeared[0] else "",
+                    ),
+                )
+                with (
+                    patch.object(inst_race, "_run_cmd", side_effect=_spy_install_cmd),
+                    patch.object(inst_race, "_run_cmd_best_effort", side_effect=lambda c: install_cmds.append(list(c))),
+                    patch.object(inst_race, "_unit_query", side_effect=lambda sub, _u: sub == "is-enabled"),
+                ):
+                    with self.assertRaises(HubError) as ctx_in:
+                        inst_race.install("motrix", clean_mode="config")
+                self.assertEqual((ctx_in.exception.code, ctx_in.exception.status_code), ("ENGINE_CONTAINER_EXISTS", 409))
+                self.assertIn(["systemctl", "restart", "motrix-web-proxy.service"], install_cmds)
+                self.assertEqual(mx_state.read_text(encoding="utf-8"), '{"ok":true}')
+                self.assertEqual(mx_conf.read_text(encoding="utf-8"), "rpc-secret=x\n")
 
             with self.subTest("http_api_returns_409_engine_container_exists"):
                 http_root = work / "http-dl-nas"

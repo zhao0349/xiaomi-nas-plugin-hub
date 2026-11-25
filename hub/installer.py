@@ -541,9 +541,23 @@ class HubInstaller:
         cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS.get(plugin_id)
         if not cname:
             return False, ""
+        has_artifacts = self._has_download_engine_artifacts(plugin_id)
+
+        def _fail_or_allow(reason: str, cause: Exception | None = None) -> tuple[bool, str]:
+            if has_artifacts:
+                err = HubError(
+                    f"无法确认下载引擎容器 {cname} 状态（{reason}），已拒绝清理配置以防破坏存量容器挂载",
+                    code="ENGINE_CONTAINER_CHECK_FAILED",
+                    status_code=409,
+                )
+                if cause is not None:
+                    raise err from cause
+                raise err
+            return False, ""
+
         docker_exe = self._resolve_docker_bin()
         if not docker_exe:
-            return False, ""
+            return _fail_or_allow("未找到可用的 Docker 可执行程序")
         try:
             inspect_res = subprocess.run(
                 [docker_exe, "inspect", cname],
@@ -552,16 +566,8 @@ class HubInstaller:
                 timeout=10,
                 check=False,
             )
-        except FileNotFoundError:
-            return False, ""
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            if self._has_download_engine_artifacts(plugin_id):
-                raise HubError(
-                    f"无法确认下载引擎容器 {cname} 状态（{exc}），已拒绝清理配置以防破坏存量容器挂载",
-                    code="ENGINE_CONTAINER_CHECK_FAILED",
-                    status_code=409,
-                ) from exc
-            return False, ""
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return _fail_or_allow(str(exc), cause=exc)
         if inspect_res.returncode == 0:
             return (
                 True,
@@ -569,13 +575,7 @@ class HubInstaller:
             )
         err_text = (inspect_res.stderr or inspect_res.stdout or "").lower()
         if "no such" not in err_text:
-            if self._has_download_engine_artifacts(plugin_id):
-                raise HubError(
-                    f"无法确认下载引擎容器 {cname} 状态（Docker 守护进程不可用），已拒绝清理配置以防破坏存量容器挂载",
-                    code="ENGINE_CONTAINER_CHECK_FAILED",
-                    status_code=409,
-                )
-            return False, ""
+            return _fail_or_allow("Docker 守护进程不可用")
 
         mount_posix = f"/data/plugin/{plugin_id}/engine-config"
         try:
@@ -594,16 +594,17 @@ class HubInstaller:
                 timeout=10,
                 check=False,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            return False, ""
-        if ps_res.returncode == 0:
-            mounted = [line.strip() for line in ps_res.stdout.splitlines() if line.strip()]
-            if mounted:
-                joined = ", ".join(mounted[:3])
-                return (
-                    True,
-                    f"检测到容器（{joined}）仍在挂载 {mount_posix}，请先在插件内卸载相关容器后再执行配置清理",
-                )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return _fail_or_allow(f"挂载检查失败: {exc}", cause=exc)
+        if ps_res.returncode != 0:
+            return _fail_or_allow("Docker 挂载容器列表查询失败")
+        mounted = [line.strip() for line in ps_res.stdout.splitlines() if line.strip()]
+        if mounted:
+            joined = ", ".join(mounted[:3])
+            return (
+                True,
+                f"检测到容器（{joined}）仍在挂载 {mount_posix}，请先在插件内卸载相关容器后再执行配置清理",
+            )
         return False, ""
 
     def _ensure_clean_targets_not_in_use(self, plugin_id: str, clean_mode: str) -> None:
@@ -1212,6 +1213,7 @@ class HubInstaller:
                 if clean_targets:
                     if had_existing["service"]:
                         self._stop_and_confirm_service_stopped(manifest["service"])
+                        self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
                     for idx, (posix_p, host_p) in enumerate(clean_targets):
                         if host_p.is_symlink():
                             raise HubError(f"Refusing symlink in clean target path: {posix_p}")
@@ -1428,6 +1430,16 @@ class HubInstaller:
             for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
         ]
         self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+
+        if clean_targets and manifest["id"] in MANAGED_DOWNLOAD_ENGINE_CONTAINERS:
+            was_service_active = self._unit_query("is-active", manifest["service"])
+            self._stop_and_confirm_service_stopped(manifest["service"])
+            try:
+                self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+            except Exception:
+                if was_service_active:
+                    self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
+                raise
 
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
 
