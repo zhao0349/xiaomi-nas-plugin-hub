@@ -17,11 +17,16 @@ import {
   formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
   normalizeDockerComposeEnginePayload,
+  normalizeDockerHostPrivilegePayload,
   normalizeDockerOverviewPayload,
+  parseHostPrivilegeConfirmPayload,
   resolveDockerContainersEmptyState,
   sortDockerImages,
+  type DockerComposeDigestTrustSource,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
+  type DockerHostPrivilegeConfirmPayload,
+  type DockerHostPrivilegeStatus,
   type DockerUnconfirmedComposeDeploymentItem,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
@@ -32,6 +37,7 @@ export interface DockerLiveSnapshotSeed {
   composeStacks?: DockerComposeStackItem[];
   unconfirmedComposeDeployments?: DockerUnconfirmedComposeDeploymentItem[];
   composeEngine?: DockerComposeEngineStatus | null;
+  hostPrivilege?: DockerHostPrivilegeStatus | null;
 }
 
 export interface DockerWorkbenchProps {
@@ -174,6 +180,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [composeEngine, setComposeEngine] = useState<DockerComposeEngineStatus | null>(() =>
     executionMode === 'demo' ? null : (initialLiveSnapshot?.composeEngine ?? null),
   );
+  const [hostPrivilege, setHostPrivilege] = useState<DockerHostPrivilegeStatus | null>(() =>
+    executionMode === 'demo' ? null : (initialLiveSnapshot?.hostPrivilege ?? null),
+  );
+  const [hostPrivPanelOpen, setHostPrivPanelOpen] = useState(false);
+  const [hostPrivConfirm, setHostPrivConfirm] = useState<{
+    payload: DockerHostPrivilegeConfirmPayload;
+    fromModal?: boolean;
+    stackName?: string;
+    yaml?: string;
+    customUrl?: string;
+    customSha256?: string;
+  } | null>(null);
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
   const [composeCustomUrl, setComposeCustomUrl] = useState('');
   const [composeCustomSha256, setComposeCustomSha256] = useState('');
@@ -197,6 +215,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const logsDialogRef = useRef<HTMLDivElement | null>(null);
   const composeDialogRef = useRef<HTMLDivElement | null>(null);
+  const hostPrivConfirmDialogRef = useRef<HTMLDivElement | null>(null);
 
   const { restoreTriggerFocus: restoreLogsTriggerFocus } = useModalKeyboardFocus({
     layerId: 'docker-logs-modal',
@@ -214,6 +233,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     onCancel: () => setComposeModalOpen(false),
   });
 
+  const { restoreTriggerFocus: restoreHostPrivConfirmFocus } = useModalKeyboardFocus({
+    layerId: 'docker-host-priv-confirm-modal',
+    isOpen: hostPrivConfirm !== null,
+    dialogRef: hostPrivConfirmDialogRef,
+    onCancel: () => setHostPrivConfirm(null),
+  });
+
   const handleCloseLogsModal = () => {
     setLogContainer(null);
     restoreLogsTriggerFocus();
@@ -222,6 +248,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const handleCloseComposeModal = () => {
     setComposeModalOpen(false);
     restoreComposeTriggerFocus();
+  };
+
+  const handleCloseHostPrivConfirmModal = () => {
+    setHostPrivConfirm(null);
+    restoreHostPrivConfirmFocus();
   };
 
   useEffect(() => {
@@ -251,6 +282,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeEngine(
       executionMode === 'demo' ? null : (initialLiveSnapshot?.composeEngine ?? null),
     );
+    setHostPrivilege(
+      executionMode === 'demo' ? null : (initialLiveSnapshot?.hostPrivilege ?? null),
+    );
+    setHostPrivPanelOpen(false);
+    setHostPrivConfirm(null);
     setComposeCustomOpen(false);
     setComposeCustomUrl('');
     setComposeCustomSha256('');
@@ -306,6 +342,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
         setComposeEngine(normalized.composeEngine);
+        setHostPrivilege(normalized.hostPrivilege);
         if (opts?.clearNoticeOnSuccess !== false) {
           setStatusNotice(null);
         }
@@ -410,15 +447,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     async (
       ctx: NonNullable<ReturnType<typeof resolveWorkbenchRuntimeContext>>,
       opId: string,
-    ): Promise<{ ok: boolean; error?: string }> => {
+    ): Promise<{ ok: boolean; error?: string; errorCode?: string; raw?: Record<string, unknown> }> => {
       const deadline = Date.now() + 90_000;
       while (Date.now() < deadline) {
         await new Promise((resolve) => window.setTimeout(resolve, 750));
-        const res = await workbenchApiGet<{
-          ok?: boolean;
-          operationStatus?: string;
-          error?: string;
-        }>(ctx, `/api/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
+        const res = await workbenchApiGet<
+          Record<string, unknown> & {
+            ok?: boolean;
+            operationStatus?: string;
+            error?: string;
+            errorCode?: string;
+          }
+        >(ctx, `/api/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
         if (!res.ok || !res.data) {
           return { ok: false, error: res.error || '查询后台操作状态失败' };
         }
@@ -426,13 +466,112 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           return { ok: true };
         }
         if (res.data.operationStatus === 'failed') {
-          return { ok: false, error: res.data.error || '后台执行失败' };
+          return {
+            ok: false,
+            error: res.data.error || '后台执行失败',
+            errorCode: typeof res.data.errorCode === 'string' ? res.data.errorCode : undefined,
+            raw: res.data,
+          };
         }
       }
       return { ok: false, error: '后台操作耗时较长，请稍后点击「刷新状态」确认结果' };
     },
     [],
   );
+
+  const handleCopySshCommand = async (cmdText: string, label: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmdText);
+        setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
+        return;
+      }
+    } catch {
+      // Fallback notice below
+    }
+    setStatusNotice(`请手动复制${label}：${cmdText}`);
+  };
+
+  const handleRequestHostPrivilege = async () => {
+    if (executionMode !== 'live') {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          executionMode,
+          '申请开启宿主级权限模式',
+          '演示模式下不会写入宿主机授权文件；真实设备将生成 10 分钟一次性验证码并提示通过 root SSH 执行 approve 命令。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', '申请开启宿主级权限模式', '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; hostPrivilege?: unknown }>(
+        ctx,
+        '/api/host-privilege/request',
+        {},
+      );
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || '发起宿主级权限授权申请失败');
+        return;
+      }
+      const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
+      if (nextHp) {
+        setHostPrivilege(nextHp);
+        setHostPrivPanelOpen(true);
+        setStatusNotice(
+          `已生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效）；请使用 root SSH 执行页面展示的授权命令后点击「刷新状态」。`,
+        );
+      }
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleRevokeHostPrivilege = async () => {
+    if (executionMode !== 'live') {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          executionMode,
+          '撤销宿主级权限授权',
+          '演示模式下已模拟恢复普通编排模式。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', '撤销宿主级权限授权', '').message);
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; hostPrivilege?: unknown }>(
+        ctx,
+        '/api/host-privilege/revoke',
+        {},
+      );
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || '撤销宿主级权限授权失败');
+        return;
+      }
+      const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
+      if (nextHp) {
+        setHostPrivilege(nextHp);
+      }
+      setHostPrivConfirm(null);
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(
+        '已撤销宿主级权限并恢复普通编排模式；后续高权限编排与非官方 Compose 引擎将立即被阻止（既有运行中容器不会自动停止）。',
+      );
+    } finally {
+      setMutationBusy(false);
+    }
+  };
 
   const handleRestartPolicyChange = async (id: string, nextPolicy: DockerRestartPolicy) => {
     const target = containers.find((c) => c.id === id);
@@ -665,8 +804,39 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
-  const handleDeployCompose = async (fromModal: boolean) => {
-    const resolvedStack = inferStackName();
+  const formatDigestTrustLabel = (trustSource?: DockerComposeDigestTrustSource | null): string => {
+    switch (trustSource) {
+      case 'official_trusted':
+        return '官方可信 SHA-256';
+      case 'host_privileged_user_sha256':
+        return '宿主级用户提供 SHA-256（仅校验一致性）';
+      case 'host_privileged_recorded_sha256':
+        return '宿主级自动记录 SHA-256（未独立验证发布者）';
+      case 'untrusted':
+        return '未通过可信校验';
+      default:
+        return '';
+    }
+  };
+
+  const formatHostPrivExpiry = (status: DockerHostPrivilegeStatus): string => {
+    if (!status.expiresAtMs) {
+      return '长期有效（直至手动撤销或清理 state/）';
+    }
+    try {
+      const formatted = new Date(status.expiresAtMs).toLocaleString('zh-CN', { hour12: false });
+      return `临时有效期至 ${formatted}`;
+    } catch {
+      return '临时有效';
+    }
+  };
+
+  const handleDeployCompose = async (
+    fromModal: boolean,
+    opts?: { confirmHostPrivilege?: boolean; stackNameOverride?: string; yamlOverride?: string },
+  ) => {
+    const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
+    const targetYaml = opts?.yamlOverride ?? composeYaml;
     if (executionMode !== 'live') {
       const feedback = formatWorkbenchMutationFeedback(
         executionMode,
@@ -690,23 +860,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       );
       return;
     }
-    if (!resolvedStack || !composeYaml.trim()) {
+    if (!resolvedStack || !targetYaml.trim()) {
       setStatusNotice('请填写 Compose 编排栈名称（小写字母/数字/连字符）与 YAML 内容');
       return;
     }
     setMutationBusy(true);
     setStatusNotice(`正在校验并部署 Compose 栈 ${resolvedStack}…`);
     try {
-      const res = await workbenchApiPost<{
-        ok?: boolean;
-        operationId?: string;
-        operationStatus?: string;
-      }>(ctx, '/api/compose/up', {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+        }
+      >(ctx, '/api/compose/up', {
         stackName: resolvedStack,
-        yaml: composeYaml,
+        yaml: targetYaml,
+        confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
         waitTimeoutSec: 3,
       });
       if (!res.ok || !res.data) {
+        const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, 'compose_up');
+        if (confirmPayload && !opts?.confirmHostPrivilege) {
+          setHostPrivConfirm({
+            payload: confirmPayload,
+            fromModal,
+            stackName: resolvedStack,
+            yaml: targetYaml,
+          });
+          setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后执行');
+          return;
+        }
         setStatusNotice(res.error || 'Compose 校验或部署失败');
         await fetchLiveOverview({ clearNoticeOnSuccess: false });
         return;
@@ -714,6 +898,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
         const opRes = await pollDockerOperation(ctx, res.data.operationId);
         if (!opRes.ok) {
+          const confirmPayload = parseHostPrivilegeConfirmPayload(opRes.raw, 'compose_up');
+          if (confirmPayload && !opts?.confirmHostPrivilege) {
+            setHostPrivConfirm({
+              payload: confirmPayload,
+              fromModal,
+              stackName: resolvedStack,
+              yaml: targetYaml,
+            });
+            setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后执行');
+            return;
+          }
           setStatusNotice(opRes.error || 'Compose 部署未完成');
           await fetchLiveOverview({ clearNoticeOnSuccess: false });
           return;
@@ -730,7 +925,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
-  const handleInstallComposeEngine = async (sourceMode: 'official' | 'custom') => {
+  const handleInstallComposeEngine = async (
+    sourceMode: 'official' | 'custom',
+    opts?: { confirmHostPrivilege?: boolean; urlOverride?: string; shaOverride?: string },
+  ) => {
     const defaultVer = composeEngine?.defaultRelease.version || 'v2.40.3';
     const actionLabel =
       sourceMode === 'official'
@@ -751,8 +949,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
       return;
     }
-    const trimmedUrl = composeCustomUrl.trim();
-    const trimmedSha = composeCustomSha256.trim();
+    const trimmedUrl = (opts?.urlOverride ?? composeCustomUrl).trim();
+    const trimmedSha = (opts?.shaOverride ?? composeCustomSha256).trim();
     if (sourceMode === 'custom' && !trimmedUrl.toLowerCase().startsWith('https://')) {
       setStatusNotice('自定义下载源必须以 https:// 开头');
       return;
@@ -761,27 +959,50 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setStatusNotice(
       sourceMode === 'official'
         ? `正在后台下载并校验官方 Compose ${defaultVer}（ELF64 AArch64 + SHA-256）…`
-        : '正在后台从自定义 HTTPS 镜像源下载并校验官方可信 Compose SHA-256…',
+        : '正在后台从自定义 HTTPS 镜像源下载并核验 Compose 二进制摘要…',
     );
     try {
-      const res = await workbenchApiPost<{
-        ok?: boolean;
-        operationId?: string;
-        operationStatus?: string;
-        composeEngine?: unknown;
-      }>(ctx, '/api/compose/engine/install', {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+          composeEngine?: unknown;
+        }
+      >(ctx, '/api/compose/engine/install', {
         sourceMode,
         url: sourceMode === 'custom' ? trimmedUrl : '',
         sha256: sourceMode === 'custom' ? trimmedSha : '',
+        confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
         waitTimeoutSec: 3,
       });
       if (!res.ok || !res.data) {
+        const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, 'compose_engine_install');
+        if (confirmPayload && sourceMode === 'custom' && !opts?.confirmHostPrivilege) {
+          setHostPrivConfirm({
+            payload: confirmPayload,
+            customUrl: trimmedUrl,
+            customSha256: trimmedSha,
+          });
+          setStatusNotice('自定义 Compose 二进制不属于官方可信摘要，请核对弹窗详情并确认后继续');
+          return;
+        }
         setStatusNotice(res.error || '受管 Compose 引擎安装失败');
         return;
       }
       if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
         const opRes = await pollDockerOperation(ctx, res.data.operationId);
         if (!opRes.ok) {
+          const confirmPayload = parseHostPrivilegeConfirmPayload(opRes.raw, 'compose_engine_install');
+          if (confirmPayload && sourceMode === 'custom' && !opts?.confirmHostPrivilege) {
+            setHostPrivConfirm({
+              payload: confirmPayload,
+              customUrl: trimmedUrl,
+              customSha256: trimmedSha,
+            });
+            setStatusNotice('自定义 Compose 二进制不属于官方可信摘要，请核对弹窗详情并确认后继续');
+            return;
+          }
           setStatusNotice(opRes.error || '受管 Compose 引擎安装未完成');
           return;
         }
@@ -796,11 +1017,33 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(
         sourceMode === 'official'
           ? `已完成受管 Compose 引擎 (${defaultVer}) 在线安装与校验`
-          : '已从自定义 HTTPS 镜像源完成受管 Compose 引擎安装与官方 SHA-256 校验',
+          : '已从自定义 HTTPS 镜像源完成受管 Compose 引擎安装与摘要核验',
       );
     } finally {
       setMutationBusy(false);
     }
+  };
+
+  const handleConfirmHostPrivilegeSubmit = async () => {
+    const current = hostPrivConfirm;
+    if (!current) {
+      return;
+    }
+    setHostPrivConfirm(null);
+    restoreHostPrivConfirmFocus();
+    if (current.payload.actionKind === 'compose_engine_install') {
+      await handleInstallComposeEngine('custom', {
+        confirmHostPrivilege: true,
+        urlOverride: current.customUrl ?? current.payload.url,
+        shaOverride: current.customSha256 ?? current.payload.requestedSha256 ?? '',
+      });
+      return;
+    }
+    await handleDeployCompose(Boolean(current.fromModal), {
+      confirmHostPrivilege: true,
+      stackNameOverride: current.stackName ?? current.payload.stackName,
+      yamlOverride: current.yaml,
+    });
   };
 
   const handleUninstallComposeEngine = async () => {
@@ -921,6 +1164,108 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           </div>
         </article>
       </section>
+
+      {executionMode === 'live' &&
+      hostPrivilege &&
+      (hostPrivilege.state === 'PENDING' || hostPrivilege.state === 'ENABLED') ? (
+        <div
+          className={
+            hostPrivilege.state === 'ENABLED' ? 'hg-modal-danger-box' : 'hg-modal-info-box'
+          }
+          role="status"
+          data-testid="docker-host-privilege-banner"
+        >
+          <div className="hg-wb-toolbar">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                <span
+                  className={`hg-dm-status-pill ${
+                    hostPrivilege.state === 'ENABLED' ? 'hg-pill-danger' : 'hg-pill-warn'
+                  }`}
+                >
+                  {hostPrivilege.state === 'ENABLED'
+                    ? '宿主级权限模式已开启'
+                    : '等待 root SSH 带外授权'}
+                </span>
+                {hostPrivilege.state === 'PENDING' ? (
+                  <span>
+                    授权验证码：
+                    <code
+                      className="hg-tabular-nums"
+                      data-testid="docker-host-privilege-pending-code"
+                      style={{ fontWeight: 700, marginLeft: 4 }}
+                    >
+                      {hostPrivilege.pendingCode}
+                    </code>
+                    {` · 剩余有效期 ${hostPrivilege.pendingRemainingSec} 秒`}
+                  </span>
+                ) : (
+                  <span>
+                    {hostPrivilege.enabledVia === 'ssh_approve' ? 'SSH 验证码确认开启' : 'SSH 直接开启'}
+                    {` · ${formatHostPrivExpiry(hostPrivilege)}`}
+                  </span>
+                )}
+              </div>
+              {hostPrivilege.state === 'PENDING' ? (
+                <div style={{ fontSize: 12.5 }}>
+                  请在 NAS 的 root SSH 终端执行：
+                  <code className="hg-tabular-nums" style={{ marginLeft: 6, wordBreak: 'break-all' }}>
+                    {hostPrivilege.sshApproveCommand}
+                  </code>
+                </div>
+              ) : (
+                <div style={{ fontSize: 12.5 }}>
+                  撤销仅阻止后续高权限部署与非官方 Compose 二进制执行，不会自动停止或销毁已运行容器；受保护路径 /data/docker、/nas/pool0/*/bak 与 miot_central 仍受管理层拦截。
+                </div>
+              )}
+            </div>
+            <div className="hg-wb-actions">
+              {hostPrivilege.state === 'PENDING' ? (
+                <>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    disabled={mutationBusy}
+                    onClick={() =>
+                      void handleCopySshCommand(hostPrivilege.sshApproveCommand, 'root SSH 授权命令')
+                    }
+                    data-testid="docker-host-privilege-copy-cmd-btn"
+                  >
+                    <span>复制 SSH 命令</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    disabled={refreshingOverview || mutationBusy}
+                    onClick={() => void fetchLiveOverview()}
+                  >
+                    <span>刷新状态</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    disabled={mutationBusy}
+                    onClick={() => void handleRevokeHostPrivilege()}
+                    data-testid="docker-host-privilege-cancel-btn"
+                  >
+                    <span>取消申请</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-danger"
+                  disabled={mutationBusy}
+                  onClick={() => void handleRevokeHostPrivilege()}
+                  data-testid="docker-host-privilege-revoke-btn"
+                >
+                  <span>撤销并恢复普通模式</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {executionMode === 'live' && unconfirmedComposeDeployments.length > 0 ? (
         <div
@@ -1258,6 +1603,109 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {/* Tab 3: Compose */}
         {activeTab === 'compose' ? (
           <div className="hg-workbench-stack" data-testid="docker-compose-view">
+            {/* Collapsible Host-Level Privilege Control Panel (Collapsed by default when DISABLED) */}
+            <div className="hg-modal-info-box" data-testid="docker-host-privilege-panel">
+              <div className="hg-wb-toolbar">
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontWeight: 600 }}>宿主级权限模式 (root SSH 带外授权)</span>
+                  <span
+                    className={`hg-dm-status-pill ${
+                      hostPrivilege?.state === 'ENABLED'
+                        ? 'hg-pill-danger'
+                        : hostPrivilege?.state === 'PENDING'
+                          ? 'hg-pill-warn'
+                          : 'hg-pill-neutral'
+                    }`}
+                  >
+                    {hostPrivilege?.state === 'ENABLED'
+                      ? '当前：已开启'
+                      : hostPrivilege?.state === 'PENDING'
+                        ? '当前：等待 SSH 确认'
+                        : '当前：普通编排模式（已关闭）'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-ghost"
+                  onClick={() => setHostPrivPanelOpen((prev) => !prev)}
+                  data-testid="docker-host-privilege-panel-toggle"
+                >
+                  <span>{hostPrivPanelOpen ? '收起说明' : '展开权限说明与授权'}</span>
+                </button>
+              </div>
+              {hostPrivPanelOpen ? (
+                <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
+                  <p className="hg-dm-panel-kicker">
+                    开启后将放宽 privileged、宿主机网络/命名空间 (host network/pid/ipc)、设备节点 (devices)、内核能力 (cap_add)、数据池外路径挂载，以及非官方摘要自定义 Compose 二进制的安装与执行；高影响操作仍须二次确认，/data/docker、/nas/pool0/*/bak 与 miot_central 停删红线始终保留。
+                  </p>
+                  <p className="hg-dm-panel-kicker">
+                    信任边界：一旦赋予等效宿主机 root 的容器能力（如 Docker Socket 或 privileged），容器进程本身可绕过管理接口；撤销仅恢复普通编排门禁与禁用非官方 Compose，不会自动停止既有容器。
+                  </p>
+                  <div className="hg-wb-actions">
+                    {hostPrivilege?.state === 'ENABLED' ? (
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-btn-danger"
+                        disabled={mutationBusy}
+                        onClick={() => void handleRevokeHostPrivilege()}
+                        data-testid="docker-host-privilege-panel-revoke-btn"
+                      >
+                        <span>撤销并恢复普通模式</span>
+                      </button>
+                    ) : hostPrivilege?.state === 'PENDING' ? (
+                      <>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          disabled={mutationBusy}
+                          onClick={() =>
+                            void handleCopySshCommand(
+                              hostPrivilege.sshApproveCommand,
+                              'root SSH 授权命令',
+                            )
+                          }
+                        >
+                          <span>复制 SSH 授权命令</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm hg-btn-ghost"
+                          disabled={mutationBusy}
+                          onClick={() => void handleRevokeHostPrivilege()}
+                        >
+                          <span>取消申请</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-btn-primary"
+                        disabled={mutationBusy}
+                        onClick={() => void handleRequestHostPrivilege()}
+                        data-testid="docker-host-privilege-request-btn"
+                      >
+                        <span>申请开启宿主级模式</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      disabled={mutationBusy}
+                      onClick={() =>
+                        void handleCopySshCommand(
+                          hostPrivilege?.sshEnableCommand ??
+                            'python3 /data/plugin/dockerctl/current/server.py host-privilege enable',
+                          'root SSH 直接开启命令',
+                        )
+                      }
+                    >
+                      <span>复制 SSH enable 命令</span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
             {/* Compose Engine Status & On-Demand Managed Installer */}
             <div className="hg-modal-info-box" data-testid="docker-compose-engine-panel">
               <div className="hg-wb-toolbar">
@@ -1282,7 +1730,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     {executionMode === 'demo'
                       ? '仓库零捆绑二进制；真实设备将按「原生插件 → 受管路径 → 外部二进制」顺序探测并支持按需在线安装。'
                       : composeEngine?.available
-                        ? `当前生效路径：${composeEngine.binaryPath} · 卸载受管引擎时将完整保留既有编排栈与 YAML 配置。`
+                        ? `当前生效路径：${composeEngine.binaryPath}${composeEngine.managedDigestTrustSource ? ` · 摘要来源：${formatDigestTrustLabel(composeEngine.managedDigestTrustSource)}` : ''} · 卸载受管引擎时将完整保留既有编排栈与 YAML 配置。`
                         : composeEngine?.managedInstalled &&
                             composeEngine.managedTrusted === false
                           ? composeEngine.managedUntrustedReason ||
@@ -1346,13 +1794,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </div>
                   <div>
                     <label className="hg-field-label" htmlFor="docker-compose-custom-sha256">
-                      预期 SHA-256 校验摘要（可选；普通模式始终强制匹配官方可信摘要）
+                      预期 SHA-256 校验摘要（可选；若上游提供摘要建议优先填写）
                     </label>
                     <input
                       id="docker-compose-custom-sha256"
                       type="text"
                       className="hg-input hg-tabular-nums"
-                      placeholder={`留空则自动校验官方可信 SHA-256（${composeEngine?.defaultRelease.sha256 ?? 'd26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137'}）`}
+                      placeholder="普通模式仅允许官方可信 SHA-256；宿主级模式留空将计算并记录落盘 SHA-256 仅防篡改，不验证发布者真实性"
                       value={composeCustomSha256}
                       onChange={(e) => setComposeCustomSha256(e.target.value)}
                       data-testid="docker-compose-custom-sha256-input"
@@ -1593,6 +2041,130 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 onClick={() => void handleDeployCompose(true)}
               >
                 验证并部署
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 3-Zone Host-Privilege Risk Confirmation Modal */}
+      {hostPrivConfirm ? (
+        <div
+          className="hg-modal-overlay"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              handleCloseHostPrivConfirmModal();
+            }
+          }}
+          data-testid="docker-host-privilege-confirm-modal"
+        >
+          <div
+            ref={hostPrivConfirmDialogRef}
+            className="hg-modal-dialog hg-modal-wide"
+            role="dialog"
+            aria-modal="true"
+            aria-label="宿主级高风险操作确认"
+            tabIndex={-1}
+          >
+            <div className="hg-modal-header">
+              <div>
+                <h3 className="hg-modal-title">确认宿主级高权限操作</h3>
+                <p className="hg-modal-subtitle">{hostPrivConfirm.payload.message}</p>
+              </div>
+              <button
+                type="button"
+                className="hg-modal-close"
+                aria-label="关闭宿主级高风险确认弹窗"
+                onClick={handleCloseHostPrivConfirmModal}
+              >
+                <HyperGlassIcon name="close" size={16} />
+              </button>
+            </div>
+            <div className="hg-modal-body">
+              <div className="hg-modal-danger-box" role="alert">
+                {hostPrivConfirm.payload.warning}
+              </div>
+
+              {hostPrivConfirm.payload.actionKind === 'compose_engine_install' ? (
+                <div className="hg-modal-info-box">
+                  <div>
+                    <strong>目标下载地址：</strong>
+                    <span className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
+                      {hostPrivConfirm.payload.url || composeCustomUrl}
+                    </span>
+                  </div>
+                  {hostPrivConfirm.payload.actualSha256 ? (
+                    <div style={{ marginTop: 4 }}>
+                      <strong>实测 SHA-256（将记录防篡改）：</strong>
+                      <code className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
+                        {hostPrivConfirm.payload.actualSha256}
+                      </code>
+                    </div>
+                  ) : null}
+                  {hostPrivConfirm.payload.requestedSha256 ? (
+                    <div style={{ marginTop: 4 }}>
+                      <strong>用户提供 SHA-256：</strong>
+                      <code className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
+                        {hostPrivConfirm.payload.requestedSha256}
+                      </code>
+                    </div>
+                  ) : null}
+                  {hostPrivConfirm.payload.digestTrustSource ? (
+                    <div style={{ marginTop: 4 }}>
+                      <strong>信任语义标签：</strong>
+                      <span>{formatDigestTrustLabel(hostPrivConfirm.payload.digestTrustSource)}</span>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className="hg-workbench-stack" style={{ marginTop: 12 }}>
+                {hostPrivConfirm.payload.findings.map((finding) => (
+                  <div key={finding.category} className="hg-modal-info-box">
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                      <strong>{finding.title}</strong>
+                      <span
+                        className={`hg-dm-status-pill ${
+                          finding.highRisk ? 'hg-pill-danger' : 'hg-pill-warn'
+                        }`}
+                      >
+                        {finding.highRisk ? '高影响能力' : '扩展能力'}
+                      </span>
+                    </div>
+                    {finding.summary ? (
+                      <div style={{ marginTop: 4, fontSize: 12.5 }}>{finding.summary}</div>
+                    ) : null}
+                    {finding.items.length > 0 ? (
+                      <ul style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12.5 }}>
+                        {finding.items.map((item) => (
+                          <li key={item} style={{ wordBreak: 'break-all' }}>
+                            {item}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="hg-modal-footer">
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={mutationBusy}
+                onClick={handleCloseHostPrivConfirmModal}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-danger"
+                disabled={mutationBusy}
+                onClick={() => void handleConfirmHostPrivilegeSubmit()}
+                data-testid="docker-host-privilege-confirm-submit"
+              >
+                我已了解风险并确认执行
               </button>
             </div>
           </div>
