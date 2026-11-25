@@ -20,7 +20,7 @@ from unittest.mock import patch
 import hub.installer as installer_mod
 from adapters.devicemanager.runtime.server import DeviceManagerRequestHandler
 from hub.installer import HubError, HubInstaller
-from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main, install, page_request, render_nginx, withdraw
+from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main, install, main as native_entry_main, page_request, render_nginx, withdraw
 from hub.registry import atomic_write_json
 from hub.security import load_native_access_and_proxy_token
 from hub.server import HubRequestHandler
@@ -91,6 +91,41 @@ class NativeEntryTest(unittest.TestCase):
             self.assertTrue(other_cron.is_file())
             for reg in registries:
                 self.assertEqual(reg.read_bytes(), b'{"official":{"install":true}}\n')
+
+    def test_withdraw_clean_security_opt_in_and_symlink_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sec_dir = root / "data/plugin/plugin-hub/security"
+            tls_dir = sec_dir / "tls"
+            tls_dir.mkdir(parents=True)
+            tls_cert = tls_dir / "lan-cert.pem"
+            tls_cert.write_text("CERT", encoding="utf-8")
+            sec_names = ("lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
+            for name in sec_names:
+                (sec_dir / name).write_text("{}", encoding="utf-8")
+
+            # Default withdraw keeps security files untouched; --clean-security requires --withdraw
+            withdraw(root)
+            for name in sec_names:
+                self.assertTrue((sec_dir / name).is_file())
+            with self.assertRaises(SystemExit) as cm:
+                with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--clean-security"]):
+                    native_entry_main()
+            self.assertEqual(cm.exception.code, 2)
+
+            # Symlink guard refuses deletion of security files
+            orig_is_symlink = Path.is_symlink
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s: True if s == sec_dir else orig_is_symlink(s)):
+                with self.assertRaisesRegex(RuntimeError, "Refusing symlink"):
+                    withdraw(root, clean_security=True)
+            self.assertTrue((sec_dir / "lan-auth.json").is_file())
+
+            # Opt-in --withdraw --clean-security removes security JSON files while keeping tls/
+            with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--withdraw", "--clean-security"]):
+                native_entry_main()
+            for name in sec_names:
+                self.assertFalse((sec_dir / name).exists())
+            self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
 
     def test_bridge_routing_auth_session_isolation_and_query_sanitization(self) -> None:
         access = {"user_id": "u10001", "allowed_users": ["u10001"]}

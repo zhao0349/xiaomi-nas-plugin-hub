@@ -57,6 +57,7 @@
   - **第一档（`config` / `--clean-config`）**：清理插件自身状态目录（`devicemanager` 为 `/data/plugin/xiaomi-device-manager/state`，其余插件为 `/data/backup/plugins/<id>/state`；`motrix` 与 `qbittorrent` 额外包含 `/data/plugin/<id>/engine-config`，且执行前会检测受管下载引擎容器及 `engine-config` 挂载依赖，若容器仍存在则返回 `409 ENGINE_CONTAINER_EXISTS` 拒绝清理，提示先在插件内卸载受管引擎容器）。
   - **第二档（`all` / `--clean-all`，仅 `dockerctl` 额外可见并生效）**：在第一档基础上额外清理 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`。
   - **永久隔离红线**：两档清理执行前均逐级校验非符号链接与白名单前缀，**永不删除 `/nas/pool0` 用户数据池、Docker 容器/镜像/存储卷/网络及小米原厂应用资源**。
+- **开发期洁净重装边界（含 Hub 自身安全配置）**：从 PR #32 等开发期旧版洁净重装时，单独卸载业务插件或执行默认 `--withdraw` 并不会清除 `/data/plugin/plugin-hub/security/lan-auth.json`；若残留包含已废弃 TOTP 字段的旧版 `lan-auth.json`，新版 `LanAuthManager` 将判定配置损坏（`AUTH_CONFIG_CORRUPTED`）并由 `_verify_session()` 同步阻断 LAN `:18443` 与原生 App 入口（401）。经机主明确授权并在宿主机私有位置完成备份后，应先停用 `xiaomi-plugin-hub.service`，再通过 `python3 -m hub.native_entry --withdraw --clean-security`（默认不带该参数仍保留安全配置）清理 `/data/plugin/plugin-hub/security/` 下的 `lan-auth.json`、`revoked-sessions.json`、`trusted-login-sources.json` 与 `risk-freeze.json`（保留 `tls/` 证书目录），随后按洁净环境流程重新安装（仓库不恢复旧版配置自动迁移兼容逻辑）。
 
 ## 更新维护
 

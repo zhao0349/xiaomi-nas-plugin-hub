@@ -23,6 +23,12 @@ from .security import SecurityBoundaryError, check_mutation_origin_headers, read
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
+HUB_CLEAN_SECURITY_FILES = (
+    'lan-auth.json',
+    'revoked-sessions.json',
+    'trusted-login-sources.json',
+    'risk-freeze.json',
+)
 SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
@@ -800,16 +806,23 @@ def main() -> None:
     parser.add_argument('--root', type=Path, default=Path('/'))
     parser.add_argument('--catalog', type=Path)
     parser.add_argument('--withdraw', action='store_true', help='Remove owned entry files after stopping the market service')
+    parser.add_argument(
+        '--clean-security',
+        action='store_true',
+        help='With --withdraw, remove Hub auth/revocation/legacy risk files while keeping tls/',
+    )
     args = parser.parse_args()
+    if args.clean_security and not args.withdraw:
+        parser.error('--clean-security requires --withdraw')
     if args.withdraw:
-        withdraw(args.root)
+        withdraw(args.root, clean_security=args.clean_security)
         return
     if not args.user_id or not args.catalog:
         parser.error('Installation requires --user-id and --catalog')
     install(args.user_id, args.root, args.catalog)
 
 
-def withdraw(root: Path) -> None:
+def withdraw(root: Path, *, clean_security: bool = False) -> None:
     # Stop/disable the service before this step, then reload systemd and Nginx.
     for name in (
         '/etc/systemd/system/xiaomi-plugin-hub.service',
@@ -821,6 +834,26 @@ def withdraw(root: Path) -> None:
         str(BASE / 'native-access.json'), str(BASE / 'native-entry.json'),
     ):
         (root / name.lstrip('/')).unlink(missing_ok=True)
+    if clean_security:
+        cur = root
+        if cur.is_symlink():
+            raise RuntimeError('Refusing symlink in managed root while cleaning Hub security state')
+        for part in (*BASE.parts[1:], 'security'):
+            cur = cur / part
+            if cur.is_symlink():
+                raise RuntimeError(f'Refusing symlink in Hub security state path: {cur}')
+        if cur.exists():
+            resolved_root = root.resolve()
+            try:
+                cur.resolve().relative_to(resolved_root)
+            except ValueError as exc:
+                raise RuntimeError(f'Hub security state path escaped managed root: {cur}') from exc
+            for fname in HUB_CLEAN_SECURITY_FILES:
+                target = cur / fname
+                if target.is_symlink():
+                    raise RuntimeError(f'Refusing symlink in Hub security file: {target}')
+            for fname in HUB_CLEAN_SECURITY_FILES:
+                (cur / fname).unlink(missing_ok=True)
     state_dir = root / str(BASE / 'state').lstrip('/')
     if not state_dir.is_dir() or not any(state_dir.glob('*.json')):
         (root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service').unlink(missing_ok=True)
