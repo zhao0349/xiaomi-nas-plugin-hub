@@ -1490,14 +1490,32 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行安装或卸载"})
             return
         try:
-            body = self._read_strict_json_dict(max_bytes=4096, allowed_keys={"id"})
+            body = self._read_strict_json_dict(
+                max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean"}
+            )
             if not isinstance(body.get("id"), str):
                 raise HubError("Request body must provide string field 'id'")
             pkg_id = body["id"].strip()
+            clean_mode = body.get("cleanMode", "none")
+            if not isinstance(clean_mode, str) or clean_mode not in ("none", "config", "all"):
+                raise HubError("Request body field 'cleanMode' must be none, config, or all")
+            confirm_clean = body.get("confirmClean", False)
+            if not isinstance(confirm_clean, bool):
+                raise HubError("Request body field 'confirmClean' must be a boolean")
         except HubError:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "errorCode": "INVALID_REQUEST", "error": "插件请求参数无效"},
+            )
+            return
+        if clean_mode != "none" and confirm_clean is not True:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "ok": False,
+                    "errorCode": "CLEAN_CONFIRM_REQUIRED",
+                    "error": "清理安装/卸载需要显式确认（confirmClean=true）",
+                },
             )
             return
 
@@ -1510,9 +1528,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         try:
             try:
                 if req_path == "/api/install":
-                    res = self.hub_server.installer.install(pkg_id)
+                    res = self.hub_server.installer.install(pkg_id, clean_mode=clean_mode)
                 else:
-                    res = self.hub_server.installer.uninstall(pkg_id)
+                    res = self.hub_server.installer.uninstall(pkg_id, clean_mode=clean_mode)
             finally:
                 MUTATION_LOCK.release()
             self._send_json(HTTPStatus.OK, res)

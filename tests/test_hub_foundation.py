@@ -1102,5 +1102,418 @@ class HubFoundationTest(unittest.TestCase):
                     if backup_dir.exists():
                         shutil.rmtree(backup_dir)
 
+    def test_clean_mode_uninstall_tiers_preserve_pool_containers_and_respect_plugin_paths(self) -> None:
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["devicemanager", "dockerctl", "motrix"],
+            )
+            nas_root = work / "nas-root"
+            installer = HubInstaller(
+                cat_dir,
+                cat_dir / "repository-public.pem",
+                "u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+
+            # Sentinels that MUST NEVER be touched by any clean mode
+            pool_file = nas_root / "nas/pool0/downloads/movie.mkv"
+            docker_vol = nas_root / "data/docker/volumes/myvol/data.txt"
+            official_state = nas_root / "data/plugin/baidupan/state/keep.txt"
+            for sentinel, content in (
+                (pool_file, "movie-bytes"),
+                (docker_vol, "volume-data"),
+                (official_state, "official-keep"),
+            ):
+                sentinel.parent.mkdir(parents=True, exist_ok=True)
+                sentinel.write_text(content, encoding="utf-8")
+
+            def _seed_dockerctl_dirs() -> tuple[Path, Path, Path]:
+                state_f = nas_root / "data/backup/plugins/dockerctl/state/ui.json"
+                comp_f = nas_root / "data/backup/plugins/dockerctl/compose/app/compose.yaml"
+                bin_f = nas_root / "data/plugin/dockerctl/bin/docker-compose"
+                for p, text in (
+                    (state_f, '{"ok":true}\n'),
+                    (comp_f, "services: {}\n"),
+                    (bin_f, "#!/bin/sh\n"),
+                ):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(text, encoding="utf-8")
+                return state_f, comp_f, bin_f
+
+            # 1. Default uninstall (clean_mode='none') keeps state, compose, bin, and sentinels
+            installer.install("dockerctl")
+            state_f, comp_f, bin_f = _seed_dockerctl_dirs()
+            res_none = installer.uninstall("dockerctl")
+            self.assertEqual(res_none["cleanMode"], "none")
+            self.assertEqual(res_none["cleanedPaths"], [])
+            self.assertTrue(state_f.is_file())
+            self.assertTrue(comp_f.is_file())
+            self.assertTrue(bin_f.is_file())
+
+            # 2. Tier 1 ('config') removes dockerctl state but preserves compose & bin
+            installer.install("dockerctl")
+            res_cfg = installer.uninstall("dockerctl", clean_mode="config")
+            self.assertEqual(res_cfg["cleanMode"], "config")
+            self.assertEqual(res_cfg["cleanedPaths"], ["/data/backup/plugins/dockerctl/state"])
+            self.assertFalse((nas_root / "data/backup/plugins/dockerctl/state").exists())
+            self.assertTrue(comp_f.is_file())
+            self.assertTrue(bin_f.is_file())
+
+            # 3. Tier 2 ('all') removes dockerctl state, compose, and managed bin
+            installer.install("dockerctl")
+            state_f, comp_f, bin_f = _seed_dockerctl_dirs()
+            res_all = installer.uninstall("dockerctl", clean_mode="all")
+            self.assertEqual(res_all["cleanMode"], "all")
+            self.assertEqual(
+                res_all["cleanedPaths"],
+                [
+                    "/data/backup/plugins/dockerctl/state",
+                    "/data/backup/plugins/dockerctl/compose",
+                    "/data/plugin/dockerctl/bin",
+                ],
+            )
+            self.assertFalse((nas_root / "data/backup/plugins/dockerctl/state").exists())
+            self.assertFalse((nas_root / "data/backup/plugins/dockerctl/compose").exists())
+            self.assertFalse((nas_root / "data/plugin/dockerctl/bin").exists())
+
+            # 4. motrix clears state + engine-config under both config and all; qbittorrent target mapping matches
+            installer.install("motrix")
+            motrix_state = nas_root / "data/backup/plugins/motrix/state/tasks.json"
+            motrix_eng = nas_root / "data/plugin/motrix/engine-config/aria2.conf"
+            motrix_state.parent.mkdir(parents=True, exist_ok=True)
+            motrix_eng.parent.mkdir(parents=True, exist_ok=True)
+            motrix_state.write_text("[]", encoding="utf-8")
+            motrix_eng.write_text("dir=/nas/pool0/downloads\n", encoding="utf-8")
+            res_motrix = installer.uninstall("motrix", clean_mode="all")
+            self.assertEqual(
+                res_motrix["cleanedPaths"],
+                ["/data/backup/plugins/motrix/state", "/data/plugin/motrix/engine-config"],
+            )
+            self.assertFalse((nas_root / "data/backup/plugins/motrix/state").exists())
+            self.assertFalse((nas_root / "data/plugin/motrix/engine-config").exists())
+            self.assertEqual(
+                installer._resolve_clean_targets("qbittorrent", "config"),
+                ["/data/backup/plugins/qbittorrent/state", "/data/plugin/qbittorrent/engine-config"],
+            )
+
+            # 5. devicemanager clears /data/plugin/xiaomi-device-manager/state
+            installer.install("devicemanager")
+            dm_state = nas_root / "data/plugin/xiaomi-device-manager/state/config.json"
+            dm_state.parent.mkdir(parents=True, exist_ok=True)
+            dm_state.write_text('{"fan":"auto"}', encoding="utf-8")
+            res_dm = installer.uninstall("devicemanager", clean_mode="config")
+            self.assertEqual(res_dm["cleanedPaths"], ["/data/plugin/xiaomi-device-manager/state"])
+            self.assertFalse((nas_root / "data/plugin/xiaomi-device-manager/state").exists())
+
+            # Sentinels remain intact across every cleanup tier
+            self.assertEqual(pool_file.read_text(encoding="utf-8"), "movie-bytes")
+            self.assertEqual(docker_vol.read_text(encoding="utf-8"), "volume-data")
+            self.assertEqual(official_state.read_text(encoding="utf-8"), "official-keep")
+
+    def test_clean_mode_install_and_rollback_restores_cleaned_config_on_failure(self) -> None:
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["dockerctl"],
+            )
+            nas_root = work / "nas-root"
+            inst_offline = HubInstaller(
+                cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False
+            )
+            inst_offline.install("dockerctl")
+
+            prefs = nas_root / "data/backup/plugins/dockerctl/state/prefs.json"
+            compose_f = nas_root / "data/backup/plugins/dockerctl/compose/app/compose.yaml"
+            pool_f = nas_root / "nas/pool0/keep.bin"
+            for p, text in (
+                (prefs, '{"theme":"dark"}'),
+                (compose_f, "services: {}\n"),
+                (pool_f, "keep"),
+            ):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+
+            # Simulated failure during clean reinstall must stop old service first and restore cleaned state
+            inst_sys = HubInstaller(
+                cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=True
+            )
+            cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd: list[str]) -> None:
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "restart"]:
+                    raise HubError("simulated restart failure")
+
+            with (
+                patch.object(inst_sys, "_unit_query", return_value=False),
+                patch.object(inst_sys, "_run_cmd", side_effect=fake_run_cmd),
+                patch.object(inst_sys, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+            ):
+                with self.assertRaisesRegex(HubError, "simulated restart failure"):
+                    inst_sys.install("dockerctl", clean_mode="config")
+
+            self.assertIn(["systemctl", "stop", "xiaomi-dockerctl.service"], cmds)
+            self.assertLess(
+                cmds.index(["systemctl", "stop", "xiaomi-dockerctl.service"]),
+                cmds.index(["systemctl", "restart", "xiaomi-dockerctl.service"]),
+            )
+            self.assertEqual(prefs.read_text(encoding="utf-8"), '{"theme":"dark"}')
+            self.assertEqual(compose_f.read_text(encoding="utf-8"), "services: {}\n")
+            self.assertEqual(pool_f.read_text(encoding="utf-8"), "keep")
+
+            # Successful clean reinstall wipes state while leaving compose and pool untouched
+            res_ok = inst_offline.install("dockerctl", clean_mode="config")
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["cleanMode"], "config")
+            self.assertEqual(res_ok["cleanedPaths"], ["/data/backup/plugins/dockerctl/state"])
+            self.assertFalse(prefs.exists())
+            self.assertEqual(compose_f.read_text(encoding="utf-8"), "services: {}\n")
+            self.assertEqual(pool_f.read_text(encoding="utf-8"), "keep")
+
+    def test_verify_safe_clean_target_rejects_symlinks_and_unsafe_paths(self) -> None:
+        import shutil
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["dockerctl"],
+            )
+            nas_root = work / "nas-root"
+            installer = HubInstaller(
+                cat_dir, cat_dir / "repository-public.pem", "u10001", root=nas_root, execute_system=False
+            )
+            installer.install("dockerctl")
+
+            with self.assertRaisesRegex(HubError, "Invalid cleanMode"):
+                installer.uninstall("dockerctl", clean_mode="bogus")
+            with self.assertRaisesRegex(HubError, "Invalid cleanMode"):
+                installer.install("dockerctl", clean_mode="bogus")
+
+            for bad_posix in (
+                "relative/path",
+                "/data/plugin/dockerctl/../etc",
+                "/nas/pool0/downloads",
+                "/data/docker/volumes",
+                "/data/plugin/",
+                "/data/backup/plugins/",
+                "/etc/passwd",
+            ):
+                with self.assertRaises(HubError):
+                    installer._verify_safe_clean_target(bad_posix)
+
+            # Deterministic symlink refusal check (always runs even on Windows without symlink privilege)
+            target_state = nas_root / "data/backup/plugins/dockerctl/state"
+            target_state.mkdir(parents=True, exist_ok=True)
+            keep_file = target_state / "keep.json"
+            keep_file.write_text("keep", encoding="utf-8")
+            orig_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(path_self: Path) -> bool:
+                if path_self == target_state:
+                    return True
+                return orig_is_symlink(path_self)
+
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=fake_is_symlink):
+                with self.assertRaisesRegex(HubError, "Refusing symlink in clean target path"):
+                    installer.uninstall("dockerctl", clean_mode="config")
+            self.assertTrue(keep_file.is_file())
+
+            # Real OS symlink check when environment permits creating symlinks
+            external = work / "external-secret"
+            external.mkdir(parents=True)
+            (external / "secret.txt").write_text("untouched", encoding="utf-8")
+            shutil.rmtree(target_state)
+            try:
+                target_state.symlink_to(external, target_is_directory=True)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                with self.assertRaisesRegex(HubError, "Refusing symlink in clean target path"):
+                    installer.uninstall("dockerctl", clean_mode="config")
+                self.assertEqual((external / "secret.txt").read_text(encoding="utf-8"), "untouched")
+
+    def test_cli_and_http_api_clean_mode_contract(self) -> None:
+        import contextlib
+        import http.cookiejar
+        import io
+        import threading
+        import urllib.error
+        import urllib.request
+        from hub import cli as hub_cli
+        from hub.server import HubWebServer
+        from scripts.build_catalog import build_catalog
+        from tests.test_motrix_adapter import _create_fake_minas_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            minas = _create_fake_minas_checkout(work)
+            cat_dir = work / "cat"
+            build_catalog(
+                minas_dir=minas,
+                output_dir=cat_dir,
+                signing_key=work / "keys" / "cat.pem",
+                create_key=True,
+                allow_unverified_source=True,
+                plugin_ids=["dockerctl"],
+            )
+            pub_key = cat_dir / "repository-public.pem"
+
+            # 1. CLI mutually exclusive --clean-config / --clean-all flags
+            cli_root = work / "cli-nas-root"
+            base_argv = [
+                "--catalog-dir",
+                str(cat_dir),
+                "--public-key",
+                str(pub_key),
+                "--user-id",
+                "u10001",
+                "--root",
+                str(cli_root),
+                "--no-system",
+            ]
+            with self.assertRaises(SystemExit) as cm:
+                hub_cli.main([*base_argv, "install", "dockerctl", "--clean-config", "--clean-all"])
+            self.assertEqual(cm.exception.code, 2)
+
+            def _seed_all(root_dir: Path) -> None:
+                for rel in (
+                    "data/backup/plugins/dockerctl/state/s.json",
+                    "data/backup/plugins/dockerctl/compose/c.yaml",
+                    "data/plugin/dockerctl/bin/docker-compose",
+                ):
+                    p = root_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("x", encoding="utf-8")
+
+            _seed_all(cli_root)
+            buf_inst = io.StringIO()
+            with contextlib.redirect_stdout(buf_inst):
+                rc_inst = hub_cli.main([*base_argv, "install", "dockerctl", "--clean-config"])
+            self.assertEqual(rc_inst, 0)
+            cli_inst = json.loads(buf_inst.getvalue())
+            self.assertEqual(cli_inst["cleanMode"], "config")
+            self.assertEqual(cli_inst["cleanedPaths"], ["/data/backup/plugins/dockerctl/state"])
+            self.assertTrue((cli_root / "data/backup/plugins/dockerctl/compose/c.yaml").is_file())
+
+            _seed_all(cli_root)
+            buf_uninst = io.StringIO()
+            with contextlib.redirect_stdout(buf_uninst):
+                rc_uninst = hub_cli.main([*base_argv, "uninstall", "dockerctl", "--clean-all"])
+            self.assertEqual(rc_uninst, 0)
+            cli_uninst = json.loads(buf_uninst.getvalue())
+            self.assertEqual(cli_uninst["cleanMode"], "all")
+            self.assertFalse((cli_root / "data/plugin/dockerctl/bin/docker-compose").exists())
+
+            # 2. HTTP API strict validation + 409 CLEAN_CONFIRM_REQUIRED + 200 confirmed
+            http_root = work / "http-nas-root"
+            installer = HubInstaller(cat_dir, pub_key, "u10001", root=http_root, execute_system=False)
+            srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=installer,
+                admin_secret="unit-test-secret-token-with-sufficient-length",
+                dev=False,
+                trusted_proxy=False,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                login_req = urllib.request.Request(
+                    f"{base_url}/api/auth/login",
+                    data=json.dumps(
+                        {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(login_req, timeout=5) as resp_login:
+                    auth = json.loads(resp_login.read().decode("utf-8"))
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Hub-Session": auth["sessionToken"],
+                    "X-CSRF-Token": auth["csrfToken"],
+                }
+
+                def _post(path: str, payload: dict) -> tuple[int, dict]:
+                    req = urllib.request.Request(
+                        f"{base_url}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    try:
+                        with opener.open(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        body = json.loads(exc.read().decode("utf-8"))
+                        code = exc.code
+                        exc.close()
+                        return code, body
+
+                st, body = _post("/api/install", {"id": "dockerctl", "cleanMode": "config"})
+                self.assertEqual((st, body.get("errorCode")), (409, "CLEAN_CONFIRM_REQUIRED"))
+
+                st, body = _post("/api/uninstall", {"id": "dockerctl", "cleanMode": "all"})
+                self.assertEqual((st, body.get("errorCode")), (409, "CLEAN_CONFIRM_REQUIRED"))
+
+                for bad_payload in (
+                    {"id": "dockerctl", "cleanMode": "bogus", "confirmClean": True},
+                    {"id": "dockerctl", "cleanMode": "config", "confirmClean": "yes"},
+                ):
+                    st, body = _post("/api/uninstall", bad_payload)
+                    self.assertEqual((st, body.get("errorCode")), (400, "INVALID_REQUEST"))
+
+                _seed_all(http_root)
+                st, body = _post("/api/install", {"id": "dockerctl", "cleanMode": "config", "confirmClean": True})
+                self.assertEqual(st, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["cleanMode"], "config")
+                self.assertFalse((http_root / "data/backup/plugins/dockerctl/state").exists())
+                self.assertTrue((http_root / "data/backup/plugins/dockerctl/compose/c.yaml").is_file())
+
+                _seed_all(http_root)
+                st, body = _post("/api/uninstall", {"id": "dockerctl", "cleanMode": "all", "confirmClean": True})
+                self.assertEqual(st, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["cleanMode"], "all")
+                self.assertFalse((http_root / "data/backup/plugins/dockerctl/compose").exists())
+                self.assertFalse((http_root / "data/plugin/dockerctl/bin").exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()

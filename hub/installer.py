@@ -383,6 +383,9 @@ def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
     return manifest.get("firstPartySocketBridge") is True
 
 
+VALID_CLEAN_MODES = ("none", "config", "all")
+
+
 class HubInstaller:
     """Manages bundle-v1 installation, uninstallation, and boot recovery."""
 
@@ -437,6 +440,56 @@ class HubInstaller:
         if not abs_posix.startswith("/"):
             raise HubError(f"Expected absolute POSIX path: {abs_posix}")
         return self.root / abs_posix.lstrip("/")
+
+    def _resolve_clean_targets(self, plugin_id: str, clean_mode: str) -> list[str]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
+        if clean_mode == "none":
+            return []
+        targets: list[str] = (
+            ["/data/plugin/xiaomi-device-manager/state"]
+            if plugin_id == "devicemanager"
+            else [f"/data/backup/plugins/{plugin_id}/state"]
+        )
+        if plugin_id in ("motrix", "qbittorrent"):
+            targets.append(f"/data/plugin/{plugin_id}/engine-config")
+        if clean_mode == "all" and plugin_id == "dockerctl":
+            targets.extend(
+                [
+                    "/data/backup/plugins/dockerctl/compose",
+                    "/data/plugin/dockerctl/bin",
+                ]
+            )
+        return targets
+
+    def _verify_safe_clean_target(self, posix_path: str) -> Path:
+        if not isinstance(posix_path, str) or not posix_path.startswith("/"):
+            raise HubError(f"Expected absolute POSIX path: {posix_path!r}")
+        pure = PurePosixPath(posix_path)
+        if ".." in pure.parts:
+            raise HubError(f"Refusing path traversal in clean target: {posix_path}")
+        in_plugin = posix_path.startswith("/data/plugin/") and len(pure.parts) >= 4
+        in_backup = posix_path.startswith("/data/backup/plugins/") and len(pure.parts) >= 5
+        if not (in_plugin or in_backup):
+            raise HubError(
+                f"Refusing clean target outside managed plugin directories: {posix_path}"
+            )
+        host_path = self._host(posix_path)
+        cur = self.root
+        if cur.is_symlink():
+            raise HubError(f"Refusing symlink in clean target path: {posix_path}")
+        for part in pure.parts[1:]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise HubError(f"Refusing symlink in clean target path: {posix_path}")
+        if host_path.parent.exists():
+            try:
+                host_path.parent.resolve().relative_to(self.root)
+            except ValueError as exc:
+                raise HubError(
+                    f"Clean target parent escaped managed root: {posix_path}"
+                ) from exc
+        return host_path
 
     def _run_cmd(self, cmd: list[str]) -> None:
         if not self.execute_system:
@@ -901,7 +954,9 @@ class HubInstaller:
             raise HubError(f"Missing catalog artifact: {rel_path}")
         return candidate
 
-    def install(self, package_id: str) -> dict[str, Any]:
+    def install(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
         pkg = self._find_package(package_id)
         bundle_path = self._resolve_catalog_artifact(pkg["bundle"])
         sig_path = self._resolve_catalog_artifact(pkg["signature"])
@@ -999,6 +1054,13 @@ class HubInstaller:
                 if had_existing[key]:
                     _replace_tree_or_file(path, backup_dir / key)
 
+            clean_targets = [
+                (posix_p, self._verify_safe_clean_target(posix_p))
+                for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
+            ]
+            clean_backups: list[tuple[Path, Path]] = []
+            cleaned_posix: list[str] = []
+
             created_gateway_paths: list[Path] = []
             created_hub_release: Path | None = None
             new_service_started = False
@@ -1017,6 +1079,19 @@ class HubInstaller:
             service_enabled_here = False
 
             try:
+                if clean_targets:
+                    if had_existing["service"]:
+                        self._stop_and_confirm_service_stopped(manifest["service"])
+                    for idx, (posix_p, host_p) in enumerate(clean_targets):
+                        if host_p.is_symlink():
+                            raise HubError(f"Refusing symlink in clean target path: {posix_p}")
+                        if host_p.exists():
+                            bak_p = backup_dir / "clean_targets" / str(idx)
+                            _replace_tree_or_file(host_p, bak_p)
+                            clean_backups.append((host_p, bak_p))
+                            _remove_path(host_p)
+                            cleaned_posix.append(posix_p)
+
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
@@ -1146,6 +1221,9 @@ class HubInstaller:
                     _remove_path(path)
                     if had_existing[key]:
                         _replace_tree_or_file(backup_dir / key, path)
+                for host_p, bak_p in reversed(clean_backups):
+                    _remove_path(host_p)
+                    _replace_tree_or_file(bak_p, host_p)
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
@@ -1167,6 +1245,8 @@ class HubInstaller:
                 "ok": True,
                 "id": manifest["id"],
                 "version": manifest["version"],
+                "cleanMode": clean_mode,
+                "cleanedPaths": cleaned_posix,
             }
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1181,7 +1261,9 @@ class HubInstaller:
             raise ValueError("Plugin state root must be a JSON object")
         return parsed
 
-    def uninstall(self, package_id: str) -> dict[str, Any]:
+    def uninstall(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
         if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
             raise HubError(f"Invalid plugin id: {package_id!r}")
         state_file = self.state_dir / f"{package_id}.json"
@@ -1211,6 +1293,11 @@ class HubInstaller:
         except ValueError as exc:
             raise HubError("Managed release path is outside plugin releaseRoot") from exc
 
+        clean_targets = [
+            (posix_p, self._verify_safe_clean_target(posix_p))
+            for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
+        ]
+
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
 
         ui_key = manifest["paths"]["uiKey"]
@@ -1232,6 +1319,14 @@ class HubInstaller:
         if raw_releases_root.is_dir():
             shutil.rmtree(raw_releases_root)
 
+        cleaned_posix: list[str] = []
+        for posix_p, host_p in clean_targets:
+            if host_p.is_symlink():
+                raise HubError(f"Refusing symlink in clean target path: {posix_p}")
+            if host_p.exists():
+                _remove_path(host_p)
+                cleaned_posix.append(posix_p)
+
         if self.community_only:
             self.registry.restore_plugin_entry(manifest['id'], None)
         else:
@@ -1241,7 +1336,13 @@ class HubInstaller:
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
         self._run_cmd(["systemctl", "reload", "nginx"])
-        return {"ok": True, "id": package_id, "dataPreserved": True}
+        return {
+            "ok": True,
+            "id": package_id,
+            "cleanMode": clean_mode,
+            "cleanedPaths": cleaned_posix,
+            "dataPreserved": True,
+        }
 
     def restore_managed(self) -> dict[str, Any]:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""

@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildPluginMutationPayload,
   derivePluginCardModel,
   filterCatalogPackages,
+  formatUninstallSuccessToast,
+  getUninstallCleanOptions,
   type CatalogPackage,
 } from './pluginCardState';
 
@@ -131,4 +134,45 @@ test('filterCatalogPackages filters by category and search query across name, id
     filterCatalogPackages(samplePackages, 'all', 'ups').map((p) => p.id),
     ['devicemanager'],
   );
+});
+
+test('getUninstallCleanOptions exposes two clean tiers only where applicable', () => {
+  const dmOptions = getUninstallCleanOptions('devicemanager');
+  assert.deepEqual(
+    dmOptions.map((o) => o.mode),
+    ['none', 'config'],
+  );
+  assert.match(dmOptions[1].description, /xiaomi-device-manager\/state/);
+
+  const motrixOptions = getUninstallCleanOptions('motrix');
+  assert.deepEqual(
+    motrixOptions.map((o) => o.mode),
+    ['none', 'config'],
+  );
+  assert.match(motrixOptions[1].description, /\/data\/plugin\/motrix\/engine-config/);
+
+  const dockerOptions = getUninstallCleanOptions('dockerctl');
+  assert.deepEqual(
+    dockerOptions.map((o) => o.mode),
+    ['none', 'config', 'all'],
+  );
+  assert.match(dockerOptions[2].description, /dockerctl\/compose/);
+  assert.match(dockerOptions[2].description, /dockerctl\/bin/);
+});
+
+test('buildPluginMutationPayload and formatUninstallSuccessToast reflect cleanMode', () => {
+  assert.deepEqual(buildPluginMutationPayload('dockerctl', 'none'), { id: 'dockerctl' });
+  assert.deepEqual(buildPluginMutationPayload('dockerctl', 'config'), {
+    id: 'dockerctl',
+    cleanMode: 'config',
+    confirmClean: true,
+  });
+  assert.deepEqual(buildPluginMutationPayload('dockerctl', 'all'), {
+    id: 'dockerctl',
+    cleanMode: 'all',
+    confirmClean: true,
+  });
+  assert.match(formatUninstallSuccessToast('Docker 控制台', 'none'), /用户数据与持久状态已保留/);
+  assert.match(formatUninstallSuccessToast('Docker 控制台', 'config'), /清理配置与运行状态/);
+  assert.match(formatUninstallSuccessToast('Docker 控制台', 'all'), /彻底卸载并清理受管目录/);
 });
