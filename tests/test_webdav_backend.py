@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -13,7 +13,6 @@ import threading
 import time
 import unittest
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -73,6 +72,21 @@ def _http_req_json(url: str, hdrs: dict[str, str], payload: dict[str, Any] | Non
             exc.close()
 
 
+@contextlib.contextmanager
+def _patched_public_dns():
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _fake_dns(host: Any, port: Any, *a: Any, **kw: Any) -> Any:
+        return (
+            orig_getaddrinfo(host, port, *a, **kw)
+            if host in ("127.0.0.1", "localhost", "::1")
+            else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+        )
+
+    with mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
+        yield
+
+
 class WebdavBackendTest(unittest.TestCase):
     def test_zero_secret_echo_ssrf_nat64_origin_binding_and_rclone_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,39 +110,34 @@ class WebdavBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = WebdavHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
-            t.start()
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 get_h = {"X-Webdav-Session": toks["sess"]}
                 post_h = {**get_h, "X-CSRF-Token": toks["csrf"]}
 
-                # 1. SSRF checks (loopback, metadata, NAT64, translated IPv4, alternate IP notations, malformed IPv6)
-                for bad_url in (
-                    "http://127.0.0.1:8080/dav", "http://[::ffff:127.0.0.1]:18080/dav",
-                    "https://[::ffff:0:127.0.0.1]/dav", "http://[2002:7f00:0001::1]/dav",
-                    "https://[64:ff9b:1:7f00:0:100:808:808]/dav", "http://[64:ff9b:1::192.168.1.50]/dav",
-                    "http://[fe80::1%25eth0]/dav", "http://127.1/dav", "http://2130706433/dav",
-                    "http://0177.0.0.1/dav", "http://0x7f000001/dav", "http://169.254.169.254/latest/meta-data",
-                    "file:///etc/passwd", "https://user:pass@dav.example.com/files",
-                ):
-                    st, _, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"name": "Bad", "url": bad_url})
-                    self.assertIn(st, (400, 403), bad_url)
+                with self.subTest("ssrf_nat64_malformed_ipv6_and_dns_rebinding_guards"):
+                    for bad_url in (
+                        "http://127.0.0.1:8080/dav", "http://[::ffff:127.0.0.1]:18080/dav",
+                        "https://[::ffff:0:127.0.0.1]/dav", "http://[2002:7f00:0001::1]/dav",
+                        "https://[64:ff9b:1:7f00:0:100:808:808]/dav", "http://[64:ff9b:1::192.168.1.50]/dav",
+                        "http://[fe80::1%25eth0]/dav", "http://127.1/dav", "http://2130706433/dav",
+                        "http://0177.0.0.1/dav", "http://0x7f000001/dav", "http://169.254.169.254/latest/meta-data",
+                        "file:///etc/passwd", "https://user:pass@dav.example.com/files",
+                    ):
+                        st, _, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"name": "Bad", "url": bad_url})
+                        self.assertIn(st, (400, 403), bad_url)
+                    for bad_v6 in ("https://[::1/share", "http://[::1:99999/share"):
+                        for fn in (validate_remote_webdav_url, _webdav_origin_id):
+                            with self.assertRaises(SecurityBoundaryError) as ctx_v6:
+                                fn(bad_v6)
+                            self.assertEqual((ctx_v6.exception.code, ctx_v6.exception.status), ("INVALID_WEBDAV_URL", 400))
+                    with mock.patch("hub.services.webdav_service.socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
+                        with self.assertRaises(SecurityBoundaryError):
+                            validate_remote_webdav_url("https://rebind.attacker.example/dav", resolve_dns=True)
+                    for ok_lan in ("http://192.168.31.200:5005/dav", "http://[fd12:3456:789a::50]/dav"):
+                        self.assertEqual(validate_remote_webdav_url(ok_lan, resolve_dns=False), ok_lan)
 
-                for bad_v6 in ("https://[::1/share", "http://[::1:99999/share"):
-                    for fn in (validate_remote_webdav_url, _webdav_origin_id):
-                        with self.assertRaises(SecurityBoundaryError) as ctx_v6:
-                            fn(bad_v6)
-                        self.assertEqual((ctx_v6.exception.code, ctx_v6.exception.status), ("INVALID_WEBDAV_URL", 400))
-
-                with mock.patch("hub.services.webdav_service.socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
-                    with self.assertRaises(SecurityBoundaryError):
-                        validate_remote_webdav_url("https://rebind.attacker.example/dav", resolve_dns=True)
-
-                for ok_lan in ("http://192.168.31.200:5005/dav", "http://[fd12:3456:789a::50]/dav"):
-                    self.assertEqual(validate_remote_webdav_url(ok_lan, resolve_dns=False), ok_lan)
-
-                # 2. Zero secret echo & origin-bound credential enforcement
                 st_c, body_c, raw_c = _http_req_json(f"{toks['base']}/api/connections", post_h, {
                     "name": "家庭异地备份盘", "url": "https://dav.family-cloud.example:5006/webdav",
                     "username": "backup_admin", "password": "super-secret-dav-password-2026",
@@ -137,49 +146,43 @@ class WebdavBackendTest(unittest.TestCase):
                 self.assertNotIn("super-secret-dav-password-2026", raw_c)
                 cid = body_c["connection"]["id"]
 
-                for diff_url in ("https://attacker-sink.example:5006/webdav", "http://dav.family-cloud.example:5006/webdav", "https://dav.family-cloud.example:8443/webdav"):
-                    st_h, body_h, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"id": cid, "name": "盘", "url": diff_url, "username": "backup_admin", "password": ""})
-                    self.assertEqual((st_h, body_h["errorCode"]), (400, "CREDENTIALS_REENTRY_REQUIRED"))
+                with self.subTest("zero_secret_echo_and_origin_bound_credentials"):
+                    for diff_url in ("https://attacker-sink.example:5006/webdav", "http://dav.family-cloud.example:5006/webdav", "https://dav.family-cloud.example:8443/webdav"):
+                        st_h, body_h, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"id": cid, "name": "盘", "url": diff_url, "username": "backup_admin", "password": ""})
+                        self.assertEqual((st_h, body_h["errorCode"]), (400, "CREDENTIALS_REENTRY_REQUIRED"))
+                    st_s, body_s, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"id": cid, "name": "家庭异地备份盘", "url": "https://dav.family-cloud.example:5006/webdav", "username": "backup_admin", "password": ""})
+                    self.assertEqual((st_s, body_s["connection"]["hasPassword"]), (200, True))
 
-                st_s, body_s, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"id": cid, "name": "家庭异地备份盘", "url": "https://dav.family-cloud.example:5006/webdav", "username": "backup_admin", "password": ""})
-                self.assertEqual((st_s, body_s["connection"]["hasPassword"]), (200, True))
-
-                # 3. Settings, remote dirs, async task run -> single-flight 409 -> completion & delete
-                self.assertEqual(_http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})[1]["settings"]["readOnlyGuest"], True)
-                self.assertEqual(_http_req_json(f"{toks['base']}/api/directories?target=remote&connectionId={cid}&parent=/", get_h)[1]["directories"], ["/Archive", "/Backup"])
-
-                _, body_t, _ = _http_req_json(f"{toks['base']}/api/tasks", post_h, {
-                    "name": "相册同步", "direction": "upload", "connectionId": cid,
-                    "nasPath": "/nas/pool0/u10001/data/Photos", "remotePath": "/Backup", "schedule": "6h",
-                })
-                tid = body_t["task"]["id"]
-                st_run, run_doc, _ = _http_req_json(f"{toks['base']}/api/tasks/action", post_h, {"taskId": tid, "action": "run_now"})
-                self.assertEqual((st_run, run_doc["accepted"], run_doc["task"]["status"], run_doc["task"]["serverConfirmedCompleted"]), (202, True, "running", False))
-                self.assertTrue(copy_entered.wait(timeout=3.0))
-
-                for act in ("delete", "run_now"):
-                    with self.assertRaises(SecurityBoundaryError) as ctx_dup:
-                        backend.run_or_delete_task(task_id=tid, action=act)
-                    self.assertEqual((ctx_dup.exception.code, ctx_dup.exception.status), ("TASK_ALREADY_RUNNING", 409))
-
-                copy_release.set()
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    t_list = _http_req_json(f"{toks['base']}/api/tasks", get_h)[1]["tasks"]
-                    if t_list and t_list[0]["status"] == "completed":
-                        self.assertTrue(t_list[0]["serverConfirmedCompleted"])
-                        break
-                    time.sleep(0.02)
-                for cli_args in rclone_calls:
-                    self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
-                self.assertEqual(backend.run_or_delete_task(task_id=tid, action="delete")["deletedTaskId"], tid)
+                with self.subTest("settings_remote_dirs_and_singleflight_rclone_sync"):
+                    self.assertEqual(_http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})[1]["settings"]["readOnlyGuest"], True)
+                    self.assertEqual(_http_req_json(f"{toks['base']}/api/directories?target=remote&connectionId={cid}&parent=/", get_h)[1]["directories"], ["/Archive", "/Backup"])
+                    _, body_t, _ = _http_req_json(f"{toks['base']}/api/tasks", post_h, {
+                        "name": "相册同步", "direction": "upload", "connectionId": cid,
+                        "nasPath": "/nas/pool0/u10001/data/Photos", "remotePath": "/Backup", "schedule": "6h",
+                    })
+                    tid = body_t["task"]["id"]
+                    st_run, run_doc, _ = _http_req_json(f"{toks['base']}/api/tasks/action", post_h, {"taskId": tid, "action": "run_now"})
+                    self.assertEqual((st_run, run_doc["accepted"], run_doc["task"]["status"], run_doc["task"]["serverConfirmedCompleted"]), (202, True, "running", False))
+                    self.assertTrue(copy_entered.wait(timeout=3.0))
+                    for act in ("delete", "run_now"):
+                        with self.assertRaises(SecurityBoundaryError) as ctx_dup:
+                            backend.run_or_delete_task(task_id=tid, action=act)
+                        self.assertEqual((ctx_dup.exception.code, ctx_dup.exception.status), ("TASK_ALREADY_RUNNING", 409))
+                    copy_release.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        t_list = _http_req_json(f"{toks['base']}/api/tasks", get_h)[1]["tasks"]
+                        if t_list and t_list[0]["status"] == "completed":
+                            self.assertTrue(t_list[0]["serverConfirmedCompleted"])
+                            break
+                        time.sleep(0.02)
+                    for cli_args in rclone_calls:
+                        self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
+                    self.assertEqual(backend.run_or_delete_task(task_id=tid, action="delete")["deletedTaskId"], tid)
             finally:
-                copy_release.set()
-                srv.shutdown()
-                srv.server_close()
+                copy_release.set(); srv.shutdown(); srv.server_close()
 
-    def test_periodic_scheduler_races_and_rclone_stall_watchdog_and_resource_bounds(self) -> None:
-        # 1. rclone runner progress stall watchdog + bounded flags + shutdown stop_event lock
+    def test_rclone_stall_watchdog_bounded_flags_and_stop_abort(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_rclone = Path(tmp) / "fake_rclone.py"
             fake_rclone.write_text(
@@ -201,15 +204,11 @@ class WebdavBackendTest(unittest.TestCase):
                 self.assertIn("stalled without progress", err_s)
                 self.assertLess(time.monotonic() - t0, 1.5)
 
-            # Verify bounded flags (--transfers=2 --checkers=4 --buffer-size=4M) & shutdown stop_event -> 130
             spawned: list[list[str]] = []
             class _OkProc:
-                stdout = None
-                stderr = None
-                returncode = 0
+                stdout = None; stderr = None; returncode = 0
                 def __init__(self, cmd: list[str], **_kw: Any) -> None:
-                    self.args = cmd
-                    spawned.append(list(cmd))
+                    self.args = cmd; spawned.append(list(cmd))
                 def __enter__(self) -> "_OkProc": return self
                 def __exit__(self, *_e: Any) -> None: pass
                 def communicate(self, *_a: Any, **_k: Any) -> tuple[str, str]: return "pw\n", ""
@@ -232,15 +231,8 @@ class WebdavBackendTest(unittest.TestCase):
             self.assertEqual((rc130, p_spy.called, active_set), (130, False, set()))
             self.assertIn("aborted", err130)
 
-        # 2. Periodic scheduler thread, due snapshot skip after manual completion, & Thread.start / persist error handling
-        orig_getaddrinfo = socket.getaddrinfo
-
-        def _fake_dns(host: Any, port: Any, *a: Any, **kw: Any) -> Any:
-            if host in ("127.0.0.1", "localhost", "::1"):
-                return orig_getaddrinfo(host, port, *a, **kw)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
+    def test_periodic_scheduler_auto_run_and_thread_start_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _patched_public_dns():
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             for sub in ("Documents", "Src1", "Src2"):
@@ -251,82 +243,71 @@ class WebdavBackendTest(unittest.TestCase):
 
             def spy_rclone(_b: str, args: list[str], **_k: Any) -> tuple[int, str, str]:
                 if args[0] == "copy":
-                    exec_log.append(args[2])
-                    ran_ev.set()
+                    exec_log.append(args[2]); ran_ev.set()
                 return 0, "", ""
 
-            b_auto = WebdavBackend(state_dir=root / "wd-auto", pool_mount=pool_mount, owner_id="u10001", rclone_runner=spy_rclone, wall_clock=lambda: now_sec[0], auto_start_scheduler=True, scheduler_poll_sec=0.05)
-            try:
-                conn = b_auto.upsert_connection(name="定时", url="https://dav.archive.example/files", username="a", password="pw")
-                t_sched = b_auto.create_task(name="Auto1h", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/Documents", remote_path="/H", schedule="1h")
-                t_man = b_auto.create_task(name="Manual", direction="download", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/Downloads", remote_path="/M", schedule="manual")
-                time.sleep(0.1)
-                self.assertEqual(exec_log, [])
-                now_sec[0] += 3601.0
-                self.assertTrue(ran_ev.wait(timeout=3.0))
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    by_id = {t["id"]: t for t in b_auto.get_status()["tasks"]}
-                    if by_id[t_sched["id"]]["status"] == "completed":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual((by_id[t_sched["id"]]["status"], by_id[t_man["id"]]["status"]), ("completed", "queued"))
-            finally:
-                b_auto.close()
+            with self.subTest("background_scheduler_executes_due_1h_task_and_skips_manual"):
+                b_auto = WebdavBackend(state_dir=root / "wd-auto", pool_mount=pool_mount, owner_id="u10001", rclone_runner=spy_rclone, wall_clock=lambda: now_sec[0], auto_start_scheduler=True, scheduler_poll_sec=0.05)
+                try:
+                    conn = b_auto.upsert_connection(name="定时", url="https://dav.archive.example/files", username="a", password="pw")
+                    t_sched = b_auto.create_task(name="Auto1h", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/Documents", remote_path="/H", schedule="1h")
+                    t_man = b_auto.create_task(name="Manual", direction="download", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/Downloads", remote_path="/M", schedule="manual")
+                    time.sleep(0.1)
+                    self.assertEqual(exec_log, [])
+                    now_sec[0] += 3601.0
+                    self.assertTrue(ran_ev.wait(timeout=3.0))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        by_id = {t["id"]: t for t in b_auto.get_status()["tasks"]}
+                        if by_id[t_sched["id"]]["status"] == "completed":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual((by_id[t_sched["id"]]["status"], by_id[t_man["id"]]["status"]), ("completed", "queued"))
+                finally:
+                    b_auto.close()
 
-            # Snapshot skip + Thread.start fail advances nextRunAt + finish persist ENOSPC resets failed
-            exec_log.clear()
-            cur_t = [1000.0]
-            b_race = WebdavBackend(state_dir=root / "wd-race", pool_mount=pool_mount, owner_id="u10001", rclone_runner=spy_rclone, wall_clock=lambda: cur_t[0], auto_start_scheduler=False)
-            try:
-                conn2 = b_race.upsert_connection(name="Vault", url="https://93.184.216.34/dav", username="u", password="p")
-                t2 = b_race.create_task(name="T2", direction="upload", connection_id=conn2["id"], nas_path="/nas/pool0/u10001/data/Src2", remote_path="/Two", schedule="15m")
-                t1 = b_race.create_task(name="T1", direction="upload", connection_id=conn2["id"], nas_path="/nas/pool0/u10001/data/Src1", remote_path="/One", schedule="15m")
+            with self.subTest("due_snapshot_skip_and_thread_start_failure_backoff"):
+                exec_log.clear()
+                cur_t = [1000.0]
+                b_race = WebdavBackend(state_dir=root / "wd-race", pool_mount=pool_mount, owner_id="u10001", rclone_runner=spy_rclone, wall_clock=lambda: cur_t[0], auto_start_scheduler=False)
+                try:
+                    conn2 = b_race.upsert_connection(name="Vault", url="https://93.184.216.34/dav", username="u", password="p")
+                    t2 = b_race.create_task(name="T2", direction="upload", connection_id=conn2["id"], nas_path="/nas/pool0/u10001/data/Src2", remote_path="/Two", schedule="15m")
+                    t1 = b_race.create_task(name="T1", direction="upload", connection_id=conn2["id"], nas_path="/nas/pool0/u10001/data/Src1", remote_path="/One", schedule="15m")
+                    cur_t[0] = 2000.0
+                    entered_t1, release_t1 = threading.Event(), threading.Event()
+                    orig_start = b_race._start_task_async
+                    def intercept_start(task_id: str, *, raise_on_error: bool, scheduled: bool) -> dict[str, Any] | None:
+                        if scheduled and task_id == t1["id"] and not entered_t1.is_set():
+                            entered_t1.set(); release_t1.wait(timeout=5.0)
+                        return orig_start(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
+                    b_race._start_task_async = intercept_start  # type: ignore[method-assign]
+                    tick_box: list[list[str]] = []
+                    tt = threading.Thread(target=lambda: tick_box.append(b_race.tick_scheduler()), daemon=True)
+                    tt.start()
+                    self.assertTrue(entered_t1.wait(timeout=3.0))
+                    b_race.run_or_delete_task(task_id=t2["id"], action="run_now")
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if next(t for t in b_race.get_status()["tasks"] if t["id"] == t2["id"])["status"] == "completed":
+                            break
+                        time.sleep(0.02)
+                    release_t1.set(); tt.join(timeout=3.0)
+                    self.assertEqual(tick_box, [[t1["id"]]])
 
-                cur_t[0] = 2000.0
-                entered_t1, release_t1 = threading.Event(), threading.Event()
-                orig_start = b_race._start_task_async
-                def intercept_start(task_id: str, *, raise_on_error: bool, scheduled: bool) -> dict[str, Any] | None:
-                    if scheduled and task_id == t1["id"] and not entered_t1.is_set():
-                        entered_t1.set(); release_t1.wait(timeout=5.0)
-                    return orig_start(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
-                b_race._start_task_async = intercept_start  # type: ignore[method-assign]
-                tick_box: list[list[str]] = []
-                tt = threading.Thread(target=lambda: tick_box.append(b_race.tick_scheduler()), daemon=True)
-                tt.start()
-                self.assertTrue(entered_t1.wait(timeout=3.0))
-                b_race.run_or_delete_task(task_id=t2["id"], action="run_now")
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    if next(t for t in b_race.get_status()["tasks"] if t["id"] == t2["id"])["status"] == "completed":
-                        break
-                    time.sleep(0.02)
-                release_t1.set(); tt.join(timeout=3.0)
-                self.assertEqual(tick_box, [[t1["id"]]])
+                    cur_t[0] = 5000.0
+                    with mock.patch("hub.services.webdav_service.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
+                        self.assertEqual(b_race.tick_scheduler(), [])
+                    for tid in (t1["id"], t2["id"]):
+                        item = next(t for t in b_race.get_status()["tasks"] if t["id"] == tid)
+                        self.assertEqual((item["status"], item["nextRunAt"]), ("failed", 5900))
+                finally:
+                    b_race.close()
 
-                # Thread.start error advances nextRunAt without spin-loop; finish persist failure leaves failed
-                cur_t[0] = 5000.0
-                with mock.patch("hub.services.webdav_service.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
-                    self.assertEqual(b_race.tick_scheduler(), [])
-                for tid in (t1["id"], t2["id"]):
-                    item = next(t for t in b_race.get_status()["tasks"] if t["id"] == tid)
-                    self.assertEqual((item["status"], item["nextRunAt"]), ("failed", 5900))
-            finally:
-                b_race.close()
-
-    def test_unmounted_pool_missing_source_listing_cap_and_persist_rollbacks(self) -> None:
-        orig_getaddrinfo = socket.getaddrinfo
-
-        def _fake_dns(host: Any, port: Any, *a: Any, **kw: Any) -> Any:
-            if host in ("127.0.0.1", "localhost", "::1"):
-                return orig_getaddrinfo(host, port, *a, **kw)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
+    def test_unmounted_pool_and_directory_listing_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _patched_public_dns():
             root = Path(tmp)
             missing_pool = root / "missing-pool0"
-
-            # 1. Idle/missing pool read-only get_status never creates dir; create_task fails closed 503
             wd_m = WebdavBackend(state_dir=root / "wd-miss", pool_mount=missing_pool, owner_id="u10001", auto_start_scheduler=False)
             try:
                 st = wd_m.get_status()
@@ -338,14 +319,9 @@ class WebdavBackendTest(unittest.TestCase):
             finally:
                 wd_m.close()
 
-            # 2. DataPoolSandbox directory listing caps entries and skips staging dirs
             pool_mount = root / "nas" / "pool0"
-            data_root = pool_mount / "u10001" / "data"
-            photos_dir = data_root / "Photos"
-            docs_dir = data_root / "DocsSource"
-            keep_dir = data_root / "ExistingKeep"
-            for d in (photos_dir, docs_dir, keep_dir):
-                d.mkdir(parents=True)
+            photos_dir = pool_mount / "u10001" / "data" / "Photos"
+            photos_dir.mkdir(parents=True)
             sb = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
             sb.ensure_staging_dir("pcbackup")
             for i in range(40):
@@ -354,9 +330,14 @@ class WebdavBackendTest(unittest.TestCase):
             self.assertEqual(len([d for d in capped if "/album-" in d]), 25)
             self.assertFalse(any(".xiaomi-plugin-hub-staging" in d for d in capped))
 
-            # 3. Missing NAS upload source & download dir rollback & _persist_locked rollbacks
-            now_s = [1_800_000_000.0]
-            rclone_runs: list[list[str]] = []
+    def test_missing_source_and_persist_rollbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _patched_public_dns():
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            docs_dir, keep_dir = data_root / "DocsSource", data_root / "ExistingKeep"
+            docs_dir.mkdir(parents=True); keep_dir.mkdir(parents=True)
+            now_s, rclone_runs = [1_800_000_000.0], []
             wd = WebdavBackend(
                 state_dir=root / "wd-rb", pool_mount=pool_mount, owner_id="u10001",
                 rclone_runner=lambda _b, a, **_k: (rclone_runs.append(list(a)) if a and a[0] == "copy" else None, (0, "", ""))[1],
@@ -369,14 +350,11 @@ class WebdavBackendTest(unittest.TestCase):
                 self.assertEqual((ctx_src.exception.code, (data_root / "NoSuchDir").exists()), ("SOURCE_DIR_MISSING", False))
 
                 task = wd.create_task(name="DocsSync", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/DocsSource", remote_path="/Docs", schedule="manual")
-
-                # run_now ENOSPC rollback allows retry & delete
                 with mock.patch.object(wd, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
                     with self.assertRaises(OSError):
                         wd.run_or_delete_task(task_id=task["id"], action="run_now")
                 self.assertEqual((rclone_runs, len(wd._running_task_ids)), ([], 0))
 
-                # Persist failure rolls back settings, connections, secrets, tasks, & new download subdirs
                 with mock.patch.object(wd, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
                     with self.assertRaises(OSError):
                         wd.update_settings(https_enabled=False, read_only_guest=True)
@@ -395,7 +373,6 @@ class WebdavBackendTest(unittest.TestCase):
                         wd.run_or_delete_task(task_id=task["id"], action="delete")
                     self.assertEqual([t["id"] for t in wd._state["tasks"]], [task["id"]])
 
-                # Upload task whose source dir disappears fails closed without recreating dir
                 t_up = wd.create_task(name="Vanish", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/DocsSource", remote_path="/R", schedule="1h")
                 docs_dir.rename(data_root / "DocsRenamed")
                 now_s[0] += 3605.0
@@ -406,29 +383,18 @@ class WebdavBackendTest(unittest.TestCase):
             finally:
                 wd.close()
 
-    def test_two_phase_secret_commit_and_symmetric_size_bounds(self) -> None:
-        self.assertEqual((MAX_WEBDAV_STATE_JSON_BYTES, MAX_WEBDAV_SECRETS_JSON_BYTES), (16 * 1024 * 1024, 16 * 1024 * 1024))
-
-        orig_getaddrinfo = socket.getaddrinfo
-
-        def _fake_dns(host: Any, port: Any, *a: Any, **kw: Any) -> Any:
-            if host in ("127.0.0.1", "localhost", "::1"):
-                return orig_getaddrinfo(host, port, *a, **kw)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
+    def test_two_phase_secret_commit_and_restart_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _patched_public_dns():
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
             st_dir = root / "wd-two-phase"
-
             wd = WebdavBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001", auto_start_scheduler=False)
             try:
                 def fail_secrets(path: Path, payload: object, mode: int = 0o600) -> None:
                     if Path(path) == wd.secrets_file:
                         raise OSError(errno.ENOSPC, "secrets full")
                     real_atomic_write_json(path, payload, mode=mode)
-
                 def fail_state(path: Path, payload: object, mode: int = 0o600) -> None:
                     if Path(path) == wd.state_file:
                         raise OSError(errno.ENOSPC, "state full")
@@ -448,7 +414,6 @@ class WebdavBackendTest(unittest.TestCase):
             finally:
                 wd.close()
 
-            # Restart sweeps uncommitted candidate secretRef & keeps original password
             wd2 = WebdavBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001", auto_start_scheduler=False)
             try:
                 self.assertEqual(len(json.loads(wd2.secrets_file.read_text(encoding="utf-8"))), 1)
@@ -458,7 +423,12 @@ class WebdavBackendTest(unittest.TestCase):
             finally:
                 wd2.close()
 
-            # >1 MiB state & secrets persist/reload; tight limits enforce FILE_TOO_LARGE pre-write
+    def test_symmetric_state_and_secrets_size_bounds(self) -> None:
+        self.assertEqual((MAX_WEBDAV_STATE_JSON_BYTES, MAX_WEBDAV_SECRETS_JSON_BYTES), (16 * 1024 * 1024, 16 * 1024 * 1024))
+        with tempfile.TemporaryDirectory() as tmp, _patched_public_dns():
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Photos").mkdir(parents=True)
             large_dir = root / "wd-large"
             b_big = WebdavBackend(state_dir=large_dir, pool_mount=pool_mount, owner_id="u10001", auto_start_scheduler=False)
             try:
@@ -490,18 +460,10 @@ class WebdavBackendTest(unittest.TestCase):
             normalize_remote_dav_path("/   ")
         self.assertEqual(ctx_ws.exception.code, "REMOTE_PATH_TRAVERSAL_DENIED")
 
-        orig_getaddrinfo = socket.getaddrinfo
-
-        def _fake_dns(host: Any, port: Any, *a: Any, **kw: Any) -> Any:
-            if host in ("127.0.0.1", "localhost", "::1"):
-                return orig_getaddrinfo(host, port, *a, **kw)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
+        with tempfile.TemporaryDirectory() as tmp, _patched_public_dns():
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            data_root = pool_mount / "u10001" / "data"
-            (data_root / " Photos").mkdir(parents=True)
+            (pool_mount / "u10001" / "data" / " Photos").mkdir(parents=True)
             executed: list[tuple[str, str]] = []
             hold, entered, release = [False], threading.Event(), threading.Event()
 
@@ -518,8 +480,7 @@ class WebdavBackendTest(unittest.TestCase):
                         entered.set(); release.wait(timeout=3.0)
                 return 0, "", ""
 
-            st_dir = root / "wd-iso"
-            b = WebdavBackend(state_dir=st_dir, pool_mount=pool_mount, owner_id="u10001", rclone_runner=rclone_fn, auto_start_scheduler=False)
+            b = WebdavBackend(state_dir=root / "wd-iso", pool_mount=pool_mount, owner_id="u10001", rclone_runner=rclone_fn, auto_start_scheduler=False)
             ui_dir = root / "wd-ui"
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -529,42 +490,38 @@ class WebdavBackendTest(unittest.TestCase):
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 post_h = {"X-Webdav-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
                 conn = b.upsert_connection(name="NodeA", url="https://node-a.example/dav", username="alice", password="pw-a")
-                self.assertEqual(b.list_remote_directories(connection_id=conn["id"], parent_path="/"), ["/ Photos", "/Archive "])
-                self.assertEqual(b.list_remote_directories(connection_id=conn["id"], parent_path="/ Photos"), ["/ Photos/Sub "])
-                self.assertEqual(b.create_remote_subdirectory(connection_id=conn["id"], parent_path="/Archive ", name="2026 "), "/Archive /2026 ")
-
-                st_mk, mk_doc, _ = _http_req_json(f"{toks['base']}/api/directories/mkdir", post_h, {"target": "nas", "parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"})
-                self.assertEqual((st_mk, mk_doc["path"]), (200, "/nas/pool0/u10001/data/ Photos/ Sub"))
+                with self.subTest("remote_and_nas_boundary_spaces_directories"):
+                    self.assertEqual(b.list_remote_directories(connection_id=conn["id"], parent_path="/"), ["/ Photos", "/Archive "])
+                    self.assertEqual(b.list_remote_directories(connection_id=conn["id"], parent_path="/ Photos"), ["/ Photos/Sub "])
+                    self.assertEqual(b.create_remote_subdirectory(connection_id=conn["id"], parent_path="/Archive ", name="2026 "), "/Archive /2026 ")
+                    st_mk, mk_doc, _ = _http_req_json(f"{toks['base']}/api/directories/mkdir", post_h, {"target": "nas", "parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"})
+                    self.assertEqual((st_mk, mk_doc["path"]), (200, "/nas/pool0/u10001/data/ Photos/ Sub"))
 
                 task = b.create_task(name="空间同步", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/ Photos", remote_path="/Archive ", schedule="manual")
                 b._execute_task_sync(task["id"], raise_on_error=True, scheduled=False)
                 b.upsert_connection(connection_id=conn["id"], name="NodeA-Disp", url="https://node-a.example/dav", username="alice", password="")
                 self.assertEqual(b.get_status()["tasks"][0]["routeSummaryText"], "NAS (/nas/pool0/u10001/data/ Photos) → NodeA-Disp (/Archive )")
 
-                # Changing URL/account separates completed lastExecution (NodeA-Disp) from queued nextTarget (NodeB)
                 b.upsert_connection(connection_id=conn["id"], name="NodeB", url="https://node-b.example/dav", username="bob", password="pw-b")
                 t_b = b.get_status()["tasks"][0]
                 self.assertEqual((t_b["status"], t_b["nextTarget"]["url"], t_b["lastExecution"]["connectionName"]), ("queued", "https://node-b.example/dav", "NodeA-Disp"))
 
-                # Mid-run connection edit to NodeC isolates activeRunTarget=NodeB until finish, then queues NodeC
-                hold[0] = True
-                b.run_or_delete_task(task_id=task["id"], action="run_now")
-                self.assertTrue(entered.wait(timeout=3.0))
-                b.upsert_connection(connection_id=conn["id"], name="NodeC", url="https://node-c.example/dav", username="carol", password="pw-c")
-                self.assertEqual(b.get_status()["tasks"][0]["activeRunTarget"]["url"], "https://node-b.example/dav")
-                release.set()
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    t_post = b.get_status()["tasks"][0]
-                    if t_post["status"] != "running":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual((t_post["status"], t_post["nextTarget"]["url"], t_post["lastExecution"]["url"]), ("queued", "https://node-c.example/dav", "https://node-b.example/dav"))
+                with self.subTest("mid_run_connection_edit_isolates_active_run_target"):
+                    hold[0] = True
+                    b.run_or_delete_task(task_id=task["id"], action="run_now")
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    b.upsert_connection(connection_id=conn["id"], name="NodeC", url="https://node-c.example/dav", username="carol", password="pw-c")
+                    self.assertEqual(b.get_status()["tasks"][0]["activeRunTarget"]["url"], "https://node-b.example/dav")
+                    release.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        t_post = b.get_status()["tasks"][0]
+                        if t_post["status"] != "running":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual((t_post["status"], t_post["nextTarget"]["url"], t_post["lastExecution"]["url"]), ("queued", "https://node-c.example/dav", "https://node-b.example/dav"))
             finally:
-                release.set()
-                srv.shutdown()
-                srv.server_close()
-                b.close()
+                release.set(); srv.shutdown(); srv.server_close(); b.close()
 
 
 if __name__ == "__main__":

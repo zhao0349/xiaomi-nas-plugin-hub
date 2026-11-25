@@ -27,11 +27,7 @@ from unittest import mock
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.services import pcbackup_companion as comp_mod
 from hub.services.cloudsync_service import _collect_local_regular_files
-from hub.services.pcbackup_companion import (
-    PcBackupCompanionRequestHandler,
-    PcBackupCompanionServer,
-    normalize_origin,
-)
+from hub.services.pcbackup_companion import PcBackupCompanionServer, normalize_origin
 from hub.services.pcbackup_service import (
     PCBACKUP_COMPANION_LOOPBACK_ORIGIN,
     PCBACKUP_HTML_CSP,
@@ -70,7 +66,7 @@ def _http_post_json(url: str, payload: dict[str, Any], hdrs: dict[str, str]) -> 
 
 
 class PcBackupBackendTest(unittest.TestCase):
-    def test_nas_incremental_sync_pool_staging_fsync_streaming_and_idempotency(self) -> None:
+    def test_nas_incremental_http_sync_idempotent_commit_and_tombstone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             flash_state = root / "data-emmc" / "pcbackup-state"
@@ -94,21 +90,17 @@ class PcBackupBackendTest(unittest.TestCase):
                 job = _http_post_json(f"{base}/api/jobs", {"pcName": "Studio-WS", "sourcePath": r"D:\Studio", "nasTargetPath": "/nas/pool0/u10001/data/WorkArchive", "schedule": "6h"}, headers)[1]["job"]
                 jid = job["id"]
 
-                # Round 1: 2 files -> Type B confirming before commit -> .del tombstone in Round 2
                 fa, fb, fc = b"alpha-doc-v1" * 20, b"beta-old-draft", b"gamma-added-v2"
                 m_r1 = [{"relPath": "docs/arch.md", "size": len(fa), "sha256": hashlib.sha256(fa).hexdigest()}, {"relPath": "drafts/legacy.txt", "size": len(fb), "sha256": hashlib.sha256(fb).hexdigest()}]
                 _, plan1 = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid, "files": m_r1}, headers)
-                s1 = plan1["sessionId"]
-                mid = len(fa) // 2
+                s1, mid = plan1["sessionId"], len(fa) // 2
                 for rel, off, chk in (("docs/arch.md", 0, fa[:mid]), ("docs/arch.md", mid, fa[mid:]), ("drafts/legacy.txt", 0, fb)):
                     _, last_c = _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": s1, "relPath": rel, "offset": off, "dataBase64": base64.b64encode(chk).decode("ascii")}, headers)
                 self.assertEqual((last_c["job"]["percent"], last_c["job"]["status"], last_c["job"]["serverConfirmedCompleted"]), (100, "confirming", False))
 
-                # Commit + idempotent replay across memory & restart + HTTP replay
                 cm1 = _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, headers)[1]
                 self.assertEqual((cm1["job"]["status"], cm1["job"]["serverConfirmedCompleted"], cm1["manifestGeneration"]), ("completed", True, 1))
-                cm1_rep = _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, headers)[1]
-                self.assertTrue(cm1_rep["idempotentReplay"])
+                self.assertTrue(_http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, headers)[1]["idempotentReplay"])
 
                 target = pool_mount / "u10001" / "data" / "WorkArchive"
                 self.assertEqual((target / "docs/arch.md").read_bytes(), fa)
@@ -117,16 +109,18 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertEqual((plan2["unchangedPaths"], plan2["uploadPaths"], plan2["deletedPaths"]), (["docs/arch.md"], ["notes/log.txt"], ["drafts/legacy.txt"]))
                 _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": plan2["sessionId"], "relPath": "notes/log.txt", "offset": 0, "dataBase64": base64.b64encode(fc).decode("ascii")}, headers)
                 _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": plan2["sessionId"]}, headers)
-                self.assertEqual((target / "drafts/legacy.txt.del").read_bytes(), fb)
-                self.assertEqual((target / "notes/log.txt").read_bytes(), fc)
+                self.assertEqual(((target / "drafts/legacy.txt.del").read_bytes(), (target / "notes/log.txt").read_bytes()), (fb, fc))
             finally:
                 srv.shutdown(); srv.server_close()
 
-            # 2. Hardware resource bounds: 4 MiB streaming commit (<1 MiB heap, 0 stream copies, <=6 flash JSON writes) + corrupted part rejected
+    def test_streaming_4mib_heap_bound_and_checksum_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
             b_str = PcBackupBackend(state_dir=root / "str-st", pool_mount=pool_mount, owner_id="u10001")
             j_str = b_str.create_job(pc_name="Render", source_path=r"E:\Big", nas_target_path="/nas/pool0/u10001/data/BigVideo")["id"]
-            chunk_64k = b"x" * 65536
-            n_chunks = 64
+            chunk_64k, n_chunks = b"x" * 65536, 64
             h_4m = hashlib.sha256()
             for _ in range(n_chunks):
                 h_4m.update(chunk_64k)
@@ -157,10 +151,14 @@ class PcBackupBackendTest(unittest.TestCase):
                 b_str.commit_incremental_sync(job_id=j_str, session_id=p_bad["sessionId"])
             self.assertEqual((ctx_csum.exception.code, (pool_mount / "u10001/data/BigVideo/4k.mov").stat().st_size), ("CHECKSUM_MISMATCH", 65536 * n_chunks))
 
-            # 3. Strict `.part` fsync ordering BEFORE writing `-offsets.json` on chunk flush & pause + EIO retryable commit
+    def test_part_fsync_ordering_before_offsets_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
             events: list[tuple[str, int]] = []
             fd_map: dict[int, Path] = {}
-            o_open, o_close, o_fsync = os.open, os.close, os.fsync
+            o_open, o_close, o_fsync, orig_wb = os.open, os.close, os.fsync, PcBackupBackend._write_bounded_json
             b_fs = PcBackupBackend(state_dir=root / "fs-st", pool_mount=pool_mount, owner_id="u10001")
             j_fs = b_fs.create_job(pc_name="Order", source_path=r"D:\M", nas_target_path="/nas/pool0/u10001/data/OrderSync")["id"]
             pay_fs = b"m" * (192 * 1024)
@@ -177,7 +175,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 b_fs.mutate_job(job_id=j_fs, action="pause")
             self.assertEqual(events, [("fsync_part", 65536), ("persist_offsets", 65536), ("fsync_part", 131072), ("persist_offsets", 131072)])
 
-    def test_pc_companion_cors_pna_timeout_token_security_and_html_csp(self) -> None:
+    def test_pc_companion_cors_pna_origin_and_token_auth(self) -> None:
         with self.assertRaises(ValueError):
             PcBackupCompanionServer(("0.0.0.0", 0), companion_token="pair-secret-2026", allowed_origins={"https://192.168.31.100"})
         with self.assertRaises(ValueError):
@@ -215,7 +213,6 @@ class PcBackupBackendTest(unittest.TestCase):
             st_200, _, b200 = raw_req("POST", "/api/select-folder", {"Host": f"127.0.0.1:{port}", "Origin": "https://192.168.31.100", "X-PCBackup-Companion-Token": "pair-secret-2026"})
             self.assertEqual((st_200, json.loads(b200)["path"]), (200, r"D:\Workspace"))
 
-            # Malformed IPv6 URL & fast rejection before draining body on untrusted origin
             for method, path_raw, exp_st in (("OPTIONS", "/api/select-folder", 403), ("GET", "http://[::1/bad", 403)):
                 st_m, _, _ = raw_req(method, "/api/select-folder" if method == "OPTIONS" else path_raw, {"Host": f"127.0.0.1:{port}", "Origin": "http://[::1" if method == "OPTIONS" else "https://nas.local:8443"})
                 self.assertEqual(st_m, exp_st)
@@ -229,7 +226,7 @@ class PcBackupBackendTest(unittest.TestCase):
         finally:
             comp.shutdown(); comp.server_close()
 
-        # Token file newline / symlink / CRLF checks + HTML CSP vs API CSP
+    def test_companion_token_file_and_symlink_validators(self) -> None:
         for bad_tok in ("short", "abc\ndef-123456", "abc\x00def-123456", "abc\x7fdef-123456"):
             with self.assertRaises(ValueError):
                 comp_mod._validate_companion_token(bad_tok)
@@ -244,7 +241,10 @@ class PcBackupBackendTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local"])
 
-            pool = root / "nas/pool0/u10001/data"; pool.mkdir(parents=True)
+    def test_pcbackup_http_html_vs_api_csp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "nas/pool0/u10001/data").mkdir(parents=True)
             ui_dir = root / "ui"; ui_dir.mkdir(); (ui_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
             b_csp = PcBackupBackend(state_dir=root / "csp-st", pool_mount=root / "nas/pool0", owner_id="u10001")
             srv_csp = PcBackupHTTPServer(("127.0.0.1", 0), backend=b_csp, ui_dir=ui_dir, user_id="u10001", dev=True)
@@ -259,10 +259,9 @@ class PcBackupBackendTest(unittest.TestCase):
             finally:
                 srv_csp.shutdown(); srv_csp.server_close()
 
-    def test_large_split_manifest_stale_session_pool_gates_and_conflict_checks(self) -> None:
+    def test_unready_pool_and_507_free_space_reserve(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. Unready pool / 507 free-space reserve / _ensure_staging_dir owner permission preservation
             missing_pool = root / "absent-pool"
             b_miss = PcBackupBackend(state_dir=root / "miss-st", pool_mount=missing_pool, owner_id="u10001")
             with self.assertRaises(SecurityBoundaryError) as ctx_m:
@@ -287,7 +286,11 @@ class PcBackupBackendTest(unittest.TestCase):
                 b_res.plan_incremental_sync(job_id=j_res, files=[{"relPath": "big.bin", "size": 1024, "sha256": "a" * 64}])
             self.assertEqual((ctx_507.exception.code, ctx_507.exception.status), ("INSUFFICIENT_POOL_STORAGE", int(HTTPStatus.INSUFFICIENT_STORAGE)))
 
-            # 2. >1 MiB split manifest & active session reload across restarts (long paths keep file count ~2,300 & fast!)
+    def test_over_1mib_split_manifest_and_restart_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
             empty_sha = hashlib.sha256(b"").hexdigest()
             lg_st = root / "lg-st"
             b_lg1 = PcBackupBackend(state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001")
@@ -317,24 +320,29 @@ class PcBackupBackendTest(unittest.TestCase):
             b_lg3.mutate_job(job_id=j_lg, action="delete")
             self.assertFalse(b_lg3._manifest_file(j_lg).exists())
 
-            # 3. Stale session 409, TARGET_PATH_CONFLICT, TARGET_DRIFT_DETECTED, foreign PATH_TYPE_CONFLICT, same-len edit & JOB_PAUSED
+    def test_target_path_conflicts_job_pause_stale_session_and_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
             b = PcBackupBackend(state_dir=root / "conf-st", pool_mount=pool_mount, owner_id="u10001")
             j_a = b.create_job(pc_name="FinA", source_path=r"C:\A", nas_target_path="/nas/pool0/u10001/data/Vault/FinA")["id"]
-            for bad_tgt in ("/nas/pool0/u10001/data/Vault/FinA", "/nas/pool0/10001/data/Vault/FinA", "/nas/pool0/u10001/data/Vault", "/nas/pool0/u10001/data", "/nas/pool0/u10001/data/Vault/FinA/Sub"):
-                with self.assertRaises(SecurityBoundaryError) as ctx_ov:
-                    b.create_job(pc_name="FinB", source_path=r"C:\B", nas_target_path=bad_tgt)
-                self.assertEqual(ctx_ov.exception.code, "TARGET_PATH_CONFLICT")
-
             t_dir = pool_mount / "u10001" / "data" / "Vault" / "FinA"
-            (t_dir / "foreign_dir").mkdir(); (t_dir / "foreign_dir" / "x.txt").write_bytes(b"keep")
-            (t_dir / "foreign_file").write_bytes(b"keep")
-            for rel in ("foreign_dir", "foreign_file"):
-                with self.assertRaises(SecurityBoundaryError) as ctx_ft:
-                    b.plan_incremental_sync(job_id=j_a, files=[{"relPath": rel, "size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}])
-                self.assertEqual(ctx_ft.exception.code, "PATH_TYPE_CONFLICT")
 
-            tiny_b = b"ABC"
-            large_a = b"A" * 150_000
+            with self.subTest("target_path_overlap_and_foreign_path_type_conflicts"):
+                for bad_tgt in ("/nas/pool0/u10001/data/Vault/FinA", "/nas/pool0/10001/data/Vault/FinA", "/nas/pool0/u10001/data/Vault", "/nas/pool0/u10001/data", "/nas/pool0/u10001/data/Vault/FinA/Sub"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_ov:
+                        b.create_job(pc_name="FinB", source_path=r"C:\B", nas_target_path=bad_tgt)
+                    self.assertEqual(ctx_ov.exception.code, "TARGET_PATH_CONFLICT")
+
+                (t_dir / "foreign_dir").mkdir(); (t_dir / "foreign_dir" / "x.txt").write_bytes(b"keep")
+                (t_dir / "foreign_file").write_bytes(b"keep")
+                for rel in ("foreign_dir", "foreign_file"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_ft:
+                        b.plan_incremental_sync(job_id=j_a, files=[{"relPath": rel, "size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}])
+                    self.assertEqual(ctx_ft.exception.code, "PATH_TYPE_CONFLICT")
+
+            tiny_b, large_a = b"ABC", b"A" * 150_000
             m_sl = [{"relPath": "tiny.txt", "size": 3, "sha256": hashlib.sha256(tiny_b).hexdigest()}, {"relPath": "large.bin", "size": len(large_a), "sha256": hashlib.sha256(large_a).hexdigest()}]
             p1 = b.plan_incremental_sync(job_id=j_a, files=m_sl)
             b.upload_chunk(job_id=j_a, session_id=p1["sessionId"], rel_path="tiny.txt", offset=0, chunk_bytes=tiny_b)
@@ -346,45 +354,41 @@ class PcBackupBackendTest(unittest.TestCase):
             b.upload_chunk(job_id=j_a, session_id=p1["sessionId"], rel_path="large.bin", offset=0, chunk_bytes=large_a)
             b.commit_incremental_sync(job_id=j_a, session_id=p1["sessionId"])
 
-            # Stale session blocked when newer session commits
-            pa = b.plan_incremental_sync(job_id=j_a, files=m_sl)
-            new_tiny = b"XYZ"
-            pb = b.plan_incremental_sync(job_id=j_a, files=[{"relPath": "tiny.txt", "size": 3, "sha256": hashlib.sha256(new_tiny).hexdigest()}, m_sl[1]])
-            b.upload_chunk(job_id=j_a, session_id=pb["sessionId"], rel_path="tiny.txt", offset=0, chunk_bytes=new_tiny)
-            b.commit_incremental_sync(job_id=j_a, session_id=pb["sessionId"])
-            with self.assertRaises(SecurityBoundaryError) as ctx_st:
-                b.commit_incremental_sync(job_id=j_a, session_id=pa["sessionId"])
-            self.assertEqual((ctx_st.exception.code, ctx_st.exception.status), ("STALE_BACKUP_SESSION", 409))
+            with self.subTest("stale_session_and_post_plan_drift_detected"):
+                pa = b.plan_incremental_sync(job_id=j_a, files=m_sl)
+                new_tiny = b"XYZ"
+                pb = b.plan_incremental_sync(job_id=j_a, files=[{"relPath": "tiny.txt", "size": 3, "sha256": hashlib.sha256(new_tiny).hexdigest()}, m_sl[1]])
+                b.upload_chunk(job_id=j_a, session_id=pb["sessionId"], rel_path="tiny.txt", offset=0, chunk_bytes=new_tiny)
+                b.commit_incremental_sync(job_id=j_a, session_id=pb["sessionId"])
+                with self.assertRaises(SecurityBoundaryError) as ctx_st:
+                    b.commit_incremental_sync(job_id=j_a, session_id=pa["sessionId"])
+                self.assertEqual((ctx_st.exception.code, ctx_st.exception.status), ("STALE_BACKUP_SESSION", 409))
 
-            # Same-length NAS edit & post-plan drift detected
-            (t_dir / "large.bin").write_bytes(b"X" * 150_000)
-            p_det = b.plan_incremental_sync(job_id=j_a, files=[{"relPath": "tiny.txt", "size": 3, "sha256": hashlib.sha256(new_tiny).hexdigest()}, m_sl[1]])
-            self.assertEqual(p_det["uploadPaths"], ["large.bin"])
-            (t_dir / "tiny.txt").write_bytes(b"000")
-            b.upload_chunk(job_id=j_a, session_id=p_det["sessionId"], rel_path="large.bin", offset=0, chunk_bytes=large_a)
-            with self.assertRaises(SecurityBoundaryError) as ctx_dr:
-                b.commit_incremental_sync(job_id=j_a, session_id=p_det["sessionId"])
-            self.assertEqual(ctx_dr.exception.code, "TARGET_DRIFT_DETECTED")
+                (t_dir / "large.bin").write_bytes(b"X" * 150_000)
+                p_det = b.plan_incremental_sync(job_id=j_a, files=[{"relPath": "tiny.txt", "size": 3, "sha256": hashlib.sha256(new_tiny).hexdigest()}, m_sl[1]])
+                self.assertEqual(p_det["uploadPaths"], ["large.bin"])
+                (t_dir / "tiny.txt").write_bytes(b"000")
+                b.upload_chunk(job_id=j_a, session_id=p_det["sessionId"], rel_path="large.bin", offset=0, chunk_bytes=large_a)
+                with self.assertRaises(SecurityBoundaryError) as ctx_dr:
+                    b.commit_incremental_sync(job_id=j_a, session_id=p_det["sessionId"])
+                self.assertEqual(ctx_dr.exception.code, "TARGET_DRIFT_DETECTED")
 
-    def test_tombstones_transitions_offline_reclaim_and_commit_guard(self) -> None:
+    def test_tombstone_file_dir_file_transitions_and_symlink_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
-            mounted = [True]
-            b = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: mounted[0])
+            b = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001")
             jid = b.create_job(pc_name="Desk", source_path=r"D:\D", nas_target_path="/nas/pool0/u10001/data/TombDom")["id"]
             t_dir = pool_mount / "u10001" / "data" / "TombDom"
             foreign_del = t_dir / "report.del"
 
-            # Commit -> file->dir->file transitions -> foreign tombstone preservation + outside symlink safety
             rep_b, child_b = b"rep-v1", b"child-v1"
             p1 = b.plan_incremental_sync(job_id=jid, files=[{"relPath": "report", "size": len(rep_b), "sha256": hashlib.sha256(rep_b).hexdigest()}, {"relPath": "node", "size": len(rep_b), "sha256": hashlib.sha256(rep_b).hexdigest()}])
             for r, data in (("report", rep_b), ("node", rep_b)):
                 b.upload_chunk(job_id=jid, session_id=p1["sessionId"], rel_path=r, offset=0, chunk_bytes=data)
             b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
 
-            # Transition `node` -> `node/c.txt` and check terminal `.del` symlink doesn't follow outside
             outside = root / "out.txt"; outside.write_bytes(b"secret")
             try:
                 foreign_del.symlink_to(outside)
@@ -395,53 +399,56 @@ class PcBackupBackendTest(unittest.TestCase):
             p2 = b.plan_incremental_sync(job_id=jid, files=[{"relPath": "node/c.txt", "size": len(child_b), "sha256": hashlib.sha256(child_b).hexdigest()}])
             b.upload_chunk(job_id=jid, session_id=p2["sessionId"], rel_path="node/c.txt", offset=0, chunk_bytes=child_b)
             b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"])
-            self.assertEqual((t_dir / "node/c.txt").read_bytes(), child_b)
-            self.assertEqual((t_dir / "node.del").read_bytes(), rep_b)
+            self.assertEqual(((t_dir / "node/c.txt").read_bytes(), (t_dir / "node.del").read_bytes()), (child_b, rep_b))
             if has_sym:
                 self.assertEqual(outside.read_bytes(), b"secret"); foreign_del.unlink()
             else:
                 self.assertEqual(foreign_del.read_bytes(), b"foreign-user-del")
 
-            # Collapse `node/c.txt` back to regular file `node`
             p3 = b.plan_incremental_sync(job_id=jid, files=[{"relPath": "node", "size": 3, "sha256": hashlib.sha256(b"col").hexdigest()}])
             b.upload_chunk(job_id=jid, session_id=p3["sessionId"], rel_path="node", offset=0, chunk_bytes=b"col")
             b.commit_incremental_sync(job_id=jid, session_id=p3["sessionId"])
             self.assertTrue((t_dir / "node").is_file() and (t_dir / "node.dir.del/c.txt.del").read_bytes() == child_b)
 
-            # Offline pool delete reclaims staging parts on remount + refuses symlinked `.xiaomi-pcbackup-staging`
-            jid2 = b.create_job(pc_name="Mob", source_path=r"C:\M", nas_target_path="/nas/pool0/u10001/data/MobSync")["id"]
-            blob = b"part-chunk"
-            s_off = b.plan_incremental_sync(job_id=jid2, files=[{"relPath": "v.mp4", "size": 20, "sha256": "a" * 64}])["sessionId"]
-            b.upload_chunk(job_id=jid2, session_id=s_off, rel_path="v.mp4", offset=0, chunk_bytes=blob)
-            stg_dir = pool_mount / "u10001/data/MobSync/.xiaomi-pcbackup-staging" / s_off
-            mounted[0] = False
-            b.mutate_job(job_id=jid2, action="delete")
-            self.assertTrue(stg_dir.exists())
-            mounted[0] = True
-            b_rem = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: True)
-            self.assertFalse(stg_dir.exists())
-
-            # Upload chunk after commit starts returns 409 COMMIT_IN_PROGRESS without recreating deleted `.part`
-            jid3 = b_rem.create_job(pc_name="Guard", source_path=r"C:\G", nas_target_path="/nas/pool0/u10001/data/GuardSync")["id"]
-            p_g = b_rem.plan_incremental_sync(job_id=jid3, files=[{"relPath": "a.txt", "size": 3, "sha256": hashlib.sha256(b"aaa").hexdigest()}, {"relPath": "b.txt", "size": 3, "sha256": hashlib.sha256(b"bbb").hexdigest()}])["sessionId"]
-            b_rem.upload_chunk(job_id=jid3, session_id=p_g, rel_path="a.txt", offset=0, chunk_bytes=b"aaa")
-            b_rem.upload_chunk(job_id=jid3, session_id=p_g, rel_path="b.txt", offset=0, chunk_bytes=b"bbb")
-            orig_r, cnt = b_rem._stream_atomic_replace, [0]
-            with mock.patch.object(b_rem, "_stream_atomic_replace", side_effect=lambda *a, **k: (cnt.__setitem__(0, cnt[0] + 1), (_ for _ in ()).throw(OSError("disk")) if cnt[0] == 2 else orig_r(*a, **k))[1]):
-                with self.assertRaises(OSError):
-                    b_rem.commit_incremental_sync(job_id=jid3, session_id=p_g)
-            with self.assertRaises(SecurityBoundaryError) as ctx_cg:
-                b_rem.upload_chunk(job_id=jid3, session_id=p_g, rel_path="a.txt", offset=3, chunk_bytes=b"")
-            self.assertEqual((ctx_cg.exception.code, ctx_cg.exception.status), ("COMMIT_IN_PROGRESS", 409))
-            self.assertTrue(b_rem.commit_incremental_sync(job_id=jid3, session_id=p_g)["ok"])
-
-    def test_enospc_retry_equal_length_journal_recovery_and_persist_rollbacks(self) -> None:
+    def test_offline_pool_delete_reclaims_staging_and_commit_in_progress_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
+            mounted = [True]
+            b = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: mounted[0])
 
-            # 1. EIO / ENOSPC mid-commit preserves a.txt, fails before b.txt, retries & replans cleanly across restart
+            with self.subTest("offline_pool_delete_reclaims_staging_parts_on_remount"):
+                jid2 = b.create_job(pc_name="Mob", source_path=r"C:\M", nas_target_path="/nas/pool0/u10001/data/MobSync")["id"]
+                s_off = b.plan_incremental_sync(job_id=jid2, files=[{"relPath": "v.mp4", "size": 20, "sha256": "a" * 64}])["sessionId"]
+                b.upload_chunk(job_id=jid2, session_id=s_off, rel_path="v.mp4", offset=0, chunk_bytes=b"part-chunk")
+                stg_dir = pool_mount / "u10001/data/MobSync/.xiaomi-pcbackup-staging" / s_off
+                mounted[0] = False
+                b.mutate_job(job_id=jid2, action="delete")
+                self.assertTrue(stg_dir.exists())
+                mounted[0] = True
+                b_rem = PcBackupBackend(state_dir=root / "tomb-st", pool_mount=pool_mount, owner_id="u10001", require_pool_mount=True, mount_checker=lambda _p: True)
+                self.assertFalse(stg_dir.exists())
+
+            with self.subTest("commit_in_progress_rejects_late_chunk_with_409"):
+                jid3 = b.create_job(pc_name="Guard", source_path=r"C:\G", nas_target_path="/nas/pool0/u10001/data/GuardSync")["id"]
+                p_g = b.plan_incremental_sync(job_id=jid3, files=[{"relPath": "a.txt", "size": 3, "sha256": hashlib.sha256(b"aaa").hexdigest()}, {"relPath": "b.txt", "size": 3, "sha256": hashlib.sha256(b"bbb").hexdigest()}])["sessionId"]
+                b.upload_chunk(job_id=jid3, session_id=p_g, rel_path="a.txt", offset=0, chunk_bytes=b"aaa")
+                b.upload_chunk(job_id=jid3, session_id=p_g, rel_path="b.txt", offset=0, chunk_bytes=b"bbb")
+                orig_r, cnt = b._stream_atomic_replace, [0]
+                with mock.patch.object(b, "_stream_atomic_replace", side_effect=lambda *a, **k: (cnt.__setitem__(0, cnt[0] + 1), (_ for _ in ()).throw(OSError("disk")) if cnt[0] == 2 else orig_r(*a, **k))[1]):
+                    with self.assertRaises(OSError):
+                        b.commit_incremental_sync(job_id=jid3, session_id=p_g)
+                with self.assertRaises(SecurityBoundaryError) as ctx_cg:
+                    b.upload_chunk(job_id=jid3, session_id=p_g, rel_path="a.txt", offset=3, chunk_bytes=b"")
+                self.assertEqual((ctx_cg.exception.code, ctx_cg.exception.status), ("COMMIT_IN_PROGRESS", 409))
+                self.assertTrue(b.commit_incremental_sync(job_id=jid3, session_id=p_g)["ok"])
+
+    def test_enospc_mid_commit_preserves_published_files_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
             st_a = root / "enospc-st"
             b1 = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
             ja = b1.create_job(pc_name="E", source_path=r"C:\E", nas_target_path="/nas/pool0/u10001/data/E1")["id"]
@@ -456,30 +463,40 @@ class PcBackupBackendTest(unittest.TestCase):
             ):
                 with self.assertRaises(OSError):
                     b1.commit_incremental_sync(job_id=ja, session_id=pa)
-            # Externally placed b.txt at unpublished path is NOT claimed when replanning without b.txt; retry publishes cleanly
             self.assertEqual((pool_mount / "u10001/data/E1/a.txt").read_bytes(), ba)
             b1_r = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
             self.assertTrue(b1_r.commit_incremental_sync(job_id=ja, session_id=pa)["job"]["serverConfirmedCompleted"])
 
-            # 2. Equal-length 128 KiB file update (> 64 KiB buffer) bypasses mtime fast-path on retry after ENOSPC
+    def test_equal_length_128kib_update_retries_past_eio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            st_a = root / "eq-st"
+            b = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
+            ja = b.create_job(pc_name="Eq", source_path=r"C:\Eq", nas_target_path="/nas/pool0/u10001/data/Eq1")["id"]
             old_big, new_big = b"O" * (128 * 1024), b"N" * (128 * 1024)
-            p_b1 = b1_r.plan_incremental_sync(job_id=ja, files=[{"relPath": "big.bin", "size": len(old_big), "sha256": hashlib.sha256(old_big).hexdigest()}])["sessionId"]
-            b1_r.upload_chunk(job_id=ja, session_id=p_b1, rel_path="big.bin", offset=0, chunk_bytes=old_big)
-            b1_r.commit_incremental_sync(job_id=ja, session_id=p_b1)
+            p_b1 = b.plan_incremental_sync(job_id=ja, files=[{"relPath": "big.bin", "size": len(old_big), "sha256": hashlib.sha256(old_big).hexdigest()}])["sessionId"]
+            b.upload_chunk(job_id=ja, session_id=p_b1, rel_path="big.bin", offset=0, chunk_bytes=old_big)
+            b.commit_incremental_sync(job_id=ja, session_id=p_b1)
             time.sleep(0.25)
-            p_b2 = b1_r.plan_incremental_sync(job_id=ja, files=[{"relPath": "big.bin", "size": len(new_big), "sha256": hashlib.sha256(new_big).hexdigest()}])["sessionId"]
-            b1_r.upload_chunk(job_id=ja, session_id=p_b2, rel_path="big.bin", offset=0, chunk_bytes=new_big)
-            with mock.patch.object(b1_r, "_stream_atomic_replace", side_effect=OSError(errno.ENOSPC, "full")):
+            p_b2 = b.plan_incremental_sync(job_id=ja, files=[{"relPath": "big.bin", "size": len(new_big), "sha256": hashlib.sha256(new_big).hexdigest()}])["sessionId"]
+            b.upload_chunk(job_id=ja, session_id=p_b2, rel_path="big.bin", offset=0, chunk_bytes=new_big)
+            with mock.patch.object(b, "_stream_atomic_replace", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError):
-                    b1_r.commit_incremental_sync(job_id=ja, session_id=p_b2)
+                    b.commit_incremental_sync(job_id=ja, session_id=p_b2)
             orig_os_replace, fail_eio = os.replace, [True]
             with mock.patch("hub.services.pcbackup_service.os.replace", side_effect=lambda s, d: (_ for _ in ()).throw(OSError(errno.EIO, "eio")) if (fail_eio[0] and not fail_eio.__setitem__(0, False) and str(d).endswith("big.bin")) else orig_os_replace(s, d)):
                 with self.assertRaises(OSError):
                     PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001").commit_incremental_sync(job_id=ja, session_id=p_b2)
             self.assertTrue(PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001").commit_incremental_sync(job_id=ja, session_id=p_b2)["job"]["serverConfirmedCompleted"])
-            self.assertEqual((pool_mount / "u10001/data/E1/big.bin").read_bytes(), new_big)
+            self.assertEqual((pool_mount / "u10001/data/Eq1/big.bin").read_bytes(), new_big)
 
-            # 3. Split `-commit.json` journal exceeding MAX_STATE_JSON_BYTES + pre-mutation guard + persist rollbacks + ghost sweep
+    def test_split_commit_journal_cap_and_ghost_session_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
             st_j = root / "split-j-st"
             bj = PcBackupBackend(state_dir=st_j, pool_mount=pool_mount, owner_id="u10001")
             jj = bj.create_job(pc_name="SJ", source_path=r"C:\SJ", nas_target_path="/nas/pool0/u10001/data/SplitJ")["id"]
@@ -496,7 +513,7 @@ class PcBackupBackendTest(unittest.TestCase):
                     bj.commit_incremental_sync(job_id=jj, session_id=p_del)
             self.assertFalse(bj._sessions[p_del].get("commitStarted", False))
 
-            cw = [0]
+            orig_r, cw = PcBackupBackend._stream_atomic_replace, [0]
             with (
                 mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", 4096),
                 mock.patch.object(PcBackupBackend, "MAX_COMMIT_JOURNAL_BYTES", 32768),
@@ -509,7 +526,6 @@ class PcBackupBackendTest(unittest.TestCase):
             with mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", 4096), mock.patch.object(PcBackupBackend, "MAX_COMMIT_JOURNAL_BYTES", 32768):
                 self.assertTrue(PcBackupBackend(state_dir=st_j, pool_mount=pool_mount, owner_id="u10001").commit_incremental_sync(job_id=jj, session_id=p_del)["job"]["serverConfirmedCompleted"])
 
-            # Ghost session / orphan crash sweep + create/plan/chunk/delete persist failure rollbacks
             with mock.patch.object(bj, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError):
                     bj.create_job(pc_name="Ghost", source_path=r"C:\G", nas_target_path="/nas/pool0/u10001/data/Ghost")
@@ -537,7 +553,6 @@ class PcBackupBackendTest(unittest.TestCase):
             t_root = pool_mount / "u10001" / "data" / "WorkDocs"
             stg_root = t_root / ".xiaomi-pcbackup-staging"
 
-            # Idle & plan do not create staging dir; first chunk creates it on demand; hidden from sandbox & CloudSync; commit removes it
             b.list_jobs(); self.assertFalse(stg_root.exists())
             with self.assertRaises(SecurityBoundaryError) as ctx_dup:
                 b.plan_incremental_sync(job_id=jid, files=[{"relPath": "a/b.txt", "size": 1, "sha256": hashlib.sha256(b"1").hexdigest()}, {"relPath": "a\\b.txt", "size": 1, "sha256": hashlib.sha256(b"2").hexdigest()}])
@@ -563,7 +578,6 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertFalse(stg_root.exists())
             self.assertEqual((t_root / " report.txt").read_bytes(), pay_s)
 
-            # Tombstones stay <= 255 UTF-8 bytes & empty commit creates zero staging dir
             p2 = b.plan_incremental_sync(job_id=jid, files=[files[0], {"relPath": "d" * 250, "size": 2, "sha256": hashlib.sha256(b"ok").hexdigest()}])
             b.upload_chunk(job_id=jid, session_id=p2["sessionId"], rel_path="d" * 250, offset=0, chunk_bytes=b"ok")
             b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"])

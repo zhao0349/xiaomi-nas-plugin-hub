@@ -8,7 +8,6 @@ import hashlib
 import inspect
 import json
 import os
-import socket
 import tempfile
 import threading
 import time
@@ -103,15 +102,15 @@ class StubDownloadDriver:
 
 
 class DownloadBackendTest(unittest.TestCase):
-    def test_ssrf_guard_sandbox_type_b_confirming_filters_safe_delete_and_cli_ports(self) -> None:
-        src = inspect.getsource(mx_entry.main)
-        self.assertIn("default_port=18123", src)
+    def test_motrix_cli_port_default_and_collision_guard(self) -> None:
+        self.assertIn("default_port=18123", inspect.getsource(mx_entry.main))
         self.assertEqual(getattr(build_default_download_driver("motrix"), "api_url"), "http://127.0.0.1:8080")
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SystemExit) as ctx_collide:
                 run_download_cli("motrix", 18123, str(Path(tmp) / "mx.sock"), ["--host", "127.0.0.1", "--port", "8080", "--state-dir", tmp])
             self.assertIn("collides", str(ctx_collide.exception))
 
+    def test_ssrf_guard_sandbox_type_b_confirming_filters_and_safe_delete(self) -> None:
         for provider_id in ("qbittorrent", "motrix"):
             with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -165,17 +164,17 @@ class DownloadBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
-            (pool_mount / "u10001" / "data" / "BigManifest" / "shards").mkdir(parents=True)
-            (pool_mount / "u10001" / "data" / "QbSelective").mkdir(parents=True)
             media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
             big_save = pool_mount / "u10001" / "data" / "BigManifest"
             sel_save = pool_mount / "u10001" / "data" / "QbSelective"
+            media_dir.mkdir(parents=True)
+            (big_save / "shards").mkdir(parents=True)
+            sel_save.mkdir(parents=True)
 
-            # Unreachable drivers fail closed (ENGINE_UNAVAILABLE)
-            with self.assertRaises(SecurityBoundaryError) as ctx_down:
-                DownloadBackend(provider_id="motrix", state_dir=root / "u-mx", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url="http://127.0.0.1:1", timeout_sec=0.3)).create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-            self.assertEqual(ctx_down.exception.code, "ENGINE_UNAVAILABLE")
+            with self.subTest("unreachable_driver_fails_closed"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_down:
+                    DownloadBackend(provider_id="motrix", state_dir=root / "u-mx", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url="http://127.0.0.1:1", timeout_sec=0.3)).create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                self.assertEqual(ctx_down.exception.code, "ENGINE_UNAVAILABLE")
 
             motrix_calls: list[tuple[str, str, list[Any]]] = []
             motrix_tasks: dict[str, dict[str, Any]] = {}
@@ -300,97 +299,98 @@ class DownloadBackendTest(unittest.TestCase):
             try:
                 tok_file = root / "op.tok"
                 atomic_write_private_bytes(tok_file, b"mx-op-tok\n")
-                mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
-                mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, driver=mx_drv)
-                t_mx = mx.create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                mx.mutate_task(task_id=t_mx["id"], action="pause"); mx.mutate_task(task_id=t_mx["id"], action="resume")
-                mx.update_speed_limits(download_limit_mib=90, upload_limit_mib=15)
-                (media_dir / "debian.iso").write_bytes(b"debian-14bytes")
-                motrix_tasks["mtx-1"].update({"status": "completed", "downloadedBytes": 14})
-                self.assertTrue(mx.mutate_task(task_id=t_mx["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
-                mx.mutate_task(task_id=t_mx["id"], action="delete")
-                self.assertEqual(next(a for _, c, a in motrix_calls if c == "command:updateSettings")[0]["speedLimit"], {"turtle": "off", "base": {"download": 90 * 1024 * 1024, "upload": 15 * 1024 * 1024}})
 
-                bad_tok = root / "bad.tok"; atomic_write_private_bytes(bad_tok, b"wrong")
-                with self.assertRaises(SecurityBoundaryError) as ctx_auth:
-                    DownloadBackend(provider_id="motrix", state_dir=root / "mx-b", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url=base_url, operator_token_file=bad_tok)).create_task(source_uri="https://93.184.216.34/a.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                self.assertEqual(ctx_auth.exception.code, "ENGINE_RPC_ERROR")
-                for fail_m in ("invalid_source", "http_500"):
-                    mx_mode[0] = fail_m
-                    with self.assertRaises(SecurityBoundaryError) as ctx_f:
-                        mx.create_task(source_uri="https://93.184.216.34/f.iso", save_path="/nas/pool0/u10001/data/MediaLibrary") if fail_m == "invalid_source" else mx.update_speed_limits(download_limit_mib=10, upload_limit_mib=5)
-                    self.assertEqual(ctx_f.exception.code, "ENGINE_RPC_ERROR")
+                with self.subTest("motrix_rpc_lifecycle_auth_and_error_modes"):
+                    mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
+                    mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, driver=mx_drv)
+                    t_mx = mx.create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    mx.mutate_task(task_id=t_mx["id"], action="pause"); mx.mutate_task(task_id=t_mx["id"], action="resume")
+                    mx.update_speed_limits(download_limit_mib=90, upload_limit_mib=15)
+                    (media_dir / "debian.iso").write_bytes(b"debian-14bytes")
+                    motrix_tasks["mtx-1"].update({"status": "completed", "downloadedBytes": 14})
+                    self.assertTrue(mx.mutate_task(task_id=t_mx["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
+                    mx.mutate_task(task_id=t_mx["id"], action="delete")
+                    self.assertEqual(next(a for _, c, a in motrix_calls if c == "command:updateSettings")[0]["speedLimit"], {"turtle": "off", "base": {"download": 90 * 1024 * 1024, "upload": 15 * 1024 * 1024}})
 
-                # 0-byte placeholder in multifile Motrix manifest
-                mx_mode[0] = ""
-                z_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
-                z_save = pool_mount / "u10001" / "data" / "MediaLibrary" / "ZeroPack"
-                (z_save / "pkg").mkdir(parents=True)
-                with (
-                    mock.patch.object(z_drv, "add_uri", return_value="mtx-z"),
-                    mock.patch.object(z_drv, "_call_query", side_effect=lambda ch, _a: {"id": "mtx-z", "kind": "torrent", "status": "completed", "transitionPhase": "idle", "saveDir": str(z_save), "totalBytes": 8, "downloadedBytes": 8} if ch == "query:getTaskDetail" else [{"path": "pkg/payload.bin", "size": 8, "completedBytes": 8, "selected": True}, {"path": "pkg/EMPTY", "size": 0, "completedBytes": 0, "selected": True}]),
-                ):
-                    bz = DownloadBackend(provider_id="motrix", state_dir=root / "mx-z", pool_mount=pool_mount, driver=z_drv)
-                    tz = bz.create_task(source_uri="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233&dn=Z", save_path="/nas/pool0/u10001/data/MediaLibrary/ZeroPack")
-                    (z_save / "pkg" / "payload.bin").write_bytes(b"8BYTES!!")
-                    with self.assertRaises(SecurityBoundaryError) as ctx_z:
-                        bz.mutate_task(task_id=tz["id"], action="verify_complete")
-                    self.assertEqual(ctx_z.exception.code, "PAYLOAD_NOT_ON_DISK")
-                    (z_save / "pkg" / "EMPTY").write_bytes(b"")
-                    self.assertTrue(bz.mutate_task(task_id=tz["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
+                    bad_tok = root / "bad.tok"; atomic_write_private_bytes(bad_tok, b"wrong")
+                    with self.assertRaises(SecurityBoundaryError) as ctx_auth:
+                        DownloadBackend(provider_id="motrix", state_dir=root / "mx-b", pool_mount=pool_mount, driver=MotrixServerRpcDriver(api_url=base_url, operator_token_file=bad_tok)).create_task(source_uri="https://93.184.216.34/a.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    self.assertEqual(ctx_auth.exception.code, "ENGINE_RPC_ERROR")
+                    for fail_m in ("invalid_source", "http_500"):
+                        mx_mode[0] = fail_m
+                        with self.assertRaises(SecurityBoundaryError) as ctx_f:
+                            mx.create_task(source_uri="https://93.184.216.34/f.iso", save_path="/nas/pool0/u10001/data/MediaLibrary") if fail_m == "invalid_source" else mx.update_speed_limits(download_limit_mib=10, upload_limit_mib=5)
+                        self.assertEqual(ctx_f.exception.code, "ENGINE_RPC_ERROR")
 
-                # qBittorrent login (204 / 200 Ok. / Fails.), correlation tag, delayed pending-tag, 320-file manifest & selective priority=0
-                cred_f = root / "qb-creds.json"; atomic_write_private_json(cred_f, {"username": "admin", "password": "pw"})
-                qb_state["login_responses"] = [(204, b""), (200, b"Ok."), (200, b"Fails.")]
-                qb_auth_drv = QbittorrentWebApiDriver(api_url=base_url, credentials_file=cred_f)
-                qb_auth_drv._login_if_configured(); self.assertEqual(qb_auth_drv._login_gen, 1)
-                qb_auth_drv._login_if_configured(); self.assertEqual(qb_auth_drv._login_gen, 2)
-                with self.assertRaises(SecurityBoundaryError) as ctx_lg:
-                    qb_auth_drv._login_if_configured()
-                self.assertEqual(ctx_lg.exception.code, "ENGINE_RPC_ERROR")
+                with self.subTest("motrix_zero_byte_placeholder_requires_disk_entry"):
+                    mx_mode[0] = ""
+                    z_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
+                    z_save = media_dir / "ZeroPack"
+                    (z_save / "pkg").mkdir(parents=True)
+                    with (
+                        mock.patch.object(z_drv, "add_uri", return_value="mtx-z"),
+                        mock.patch.object(z_drv, "_call_query", side_effect=lambda ch, _a: {"id": "mtx-z", "kind": "torrent", "status": "completed", "transitionPhase": "idle", "saveDir": str(z_save), "totalBytes": 8, "downloadedBytes": 8} if ch == "query:getTaskDetail" else [{"path": "pkg/payload.bin", "size": 8, "completedBytes": 8, "selected": True}, {"path": "pkg/EMPTY", "size": 0, "completedBytes": 0, "selected": True}]),
+                    ):
+                        bz = DownloadBackend(provider_id="motrix", state_dir=root / "mx-z", pool_mount=pool_mount, driver=z_drv)
+                        tz = bz.create_task(source_uri="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233&dn=Z", save_path="/nas/pool0/u10001/data/MediaLibrary/ZeroPack")
+                        (z_save / "pkg" / "payload.bin").write_bytes(b"8BYTES!!")
+                        with self.assertRaises(SecurityBoundaryError) as ctx_z:
+                            bz.mutate_task(task_id=tz["id"], action="verify_complete")
+                        self.assertEqual(ctx_z.exception.code, "PAYLOAD_NOT_ON_DISK")
+                        (z_save / "pkg" / "EMPTY").write_bytes(b"")
+                        self.assertTrue(bz.mutate_task(task_id=tz["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
 
-                qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=3, poll_interval_sec=0.01)
-                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-real", pool_mount=pool_mount, driver=qb_drv)
-                qb.create_task(source_uri="https://releases.example.com/Fedora-41.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                self.assertEqual(qb._state["tasks"][0]["engineGid"], "bbbb" * 10)
+                with self.subTest("qbittorrent_login_statuses_tag_correlation_320_selective_and_rejections"):
+                    cred_f = root / "qb-creds.json"; atomic_write_private_json(cred_f, {"username": "admin", "password": "pw"})
+                    qb_state["login_responses"] = [(204, b""), (200, b"Ok."), (200, b"Fails.")]
+                    qb_auth_drv = QbittorrentWebApiDriver(api_url=base_url, credentials_file=cred_f)
+                    qb_auth_drv._login_if_configured(); self.assertEqual(qb_auth_drv._login_gen, 1)
+                    qb_auth_drv._login_if_configured(); self.assertEqual(qb_auth_drv._login_gen, 2)
+                    with self.assertRaises(SecurityBoundaryError) as ctx_lg:
+                        qb_auth_drv._login_if_configured()
+                    self.assertEqual(ctx_lg.exception.code, "ENGINE_RPC_ERROR")
 
-                qb_drv.poll_attempts = 1
-                t_delay = qb.create_task(source_uri="https://releases.example.com/Debian.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
-                qb_state["delayed"] = True
-                self.assertEqual((qb.get_status()["tasks"][0]["id"], qb.get_status()["tasks"][0]["percent"], qb._state["tasks"][0]["engineGid"]), (t_delay["id"], 25, "cccc" * 10))
+                    qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=3, poll_interval_sec=0.01)
+                    qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-real", pool_mount=pool_mount, driver=qb_drv)
+                    qb.create_task(source_uri="https://releases.example.com/Fedora-41.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    self.assertEqual(qb._state["tasks"][0]["engineGid"], "bbbb" * 10)
 
-                t_qbig = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'3200' * 10}&dn=QbBig", save_path="/nas/pool0/u10001/data/BigManifest")
-                for i in range(shard_count):
-                    (big_save / f"shards/part-{i:05d}.bin").write_bytes(b"x")
-                self.assertTrue(qb.mutate_task(task_id=t_qbig["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
-                qb_state["corrupt"] = True
-                with self.assertRaises(SecurityBoundaryError) as ctx_corrupt:
-                    qb_drv.query_task_completion("3200" * 10)
-                self.assertEqual(ctx_corrupt.exception.code, "ENGINE_RPC_ERROR")
-                qb_state["corrupt"] = False
+                    qb_drv.poll_attempts = 1
+                    t_delay = qb.create_task(source_uri="https://releases.example.com/Debian.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
+                    qb_state["delayed"] = True
+                    self.assertEqual((qb.get_status()["tasks"][0]["id"], qb.get_status()["tasks"][0]["percent"], qb._state["tasks"][0]["engineGid"]), (t_delay["id"], 25, "cccc" * 10))
 
-                t_sel = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'beef' * 10}&dn=QbSel", save_path="/nas/pool0/u10001/data/QbSelective")
-                (sel_save / "selected.bin").write_bytes(b"12BYTES_OK!!")
-                v_sel = qb.mutate_task(task_id=t_sel["id"], action="verify_complete")["task"]
-                self.assertEqual((v_sel["serverConfirmedCompleted"], v_sel["sizeText"]), (True, "12 B"))
+                    t_qbig = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'3200' * 10}&dn=QbBig", save_path="/nas/pool0/u10001/data/BigManifest")
+                    for i in range(shard_count):
+                        (big_save / f"shards/part-{i:05d}.bin").write_bytes(b"x")
+                    self.assertTrue(qb.mutate_task(task_id=t_qbig["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
+                    qb_state["corrupt"] = True
+                    with self.assertRaises(SecurityBoundaryError) as ctx_corrupt:
+                        qb_drv.query_task_completion("3200" * 10)
+                    self.assertEqual(ctx_corrupt.exception.code, "ENGINE_RPC_ERROR")
+                    qb_state["corrupt"] = False
 
-                # Pre-connect / HTTP 400 / Fails. set add_rejected (0 cancelledPending), post-connect timeout keeps cancelledPending
-                for bad_m, exp_code in (("http400", "ENGINE_RPC_ERROR"), ("fails", "ENGINE_RPC_ERROR")):
-                    qb_state["fail_add"] = bad_m
-                    before_cp = len(qb._state["cancelledPending"])
-                    with self.assertRaises(SecurityBoundaryError) as ctx_rej:
-                        qb.create_task(source_uri="https://93.184.216.34/bad.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                    self.assertEqual((ctx_rej.exception.code, len(qb._state["cancelledPending"])), (exp_code, before_cp))
-                qb_drv.timeout_sec = 0.2
-                qb_state["fail_add"] = "timeout"
-                with self.assertRaises(SecurityBoundaryError) as ctx_to:
-                    qb.create_task(source_uri="https://93.184.216.34/ambig.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                self.assertEqual((ctx_to.exception.code, len(qb._state["cancelledPending"])), ("ENGINE_UNAVAILABLE", 1))
+                    t_sel = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'beef' * 10}&dn=QbSel", save_path="/nas/pool0/u10001/data/QbSelective")
+                    (sel_save / "selected.bin").write_bytes(b"12BYTES_OK!!")
+                    v_sel = qb.mutate_task(task_id=t_sel["id"], action="verify_complete")["task"]
+                    self.assertEqual((v_sel["serverConfirmedCompleted"], v_sel["sizeText"]), (True, "12 B"))
+
+                    for bad_m, exp_code in (("http400", "ENGINE_RPC_ERROR"), ("fails", "ENGINE_RPC_ERROR")):
+                        qb_state["fail_add"] = bad_m
+                        before_cp = len(qb._state["cancelledPending"])
+                        with self.assertRaises(SecurityBoundaryError) as ctx_rej:
+                            qb.create_task(source_uri="https://93.184.216.34/bad.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                        self.assertEqual((ctx_rej.exception.code, len(qb._state["cancelledPending"])), (exp_code, before_cp))
+                    qb_drv.timeout_sec = 0.2
+                    qb_state["fail_add"] = "timeout"
+                    with self.assertRaises(SecurityBoundaryError) as ctx_to:
+                        qb.create_task(source_uri="https://93.184.216.34/ambig.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    self.assertEqual((ctx_to.exception.code, len(qb._state["cancelledPending"])), ("ENGINE_UNAVAILABLE", 1))
             finally:
                 srv.shutdown(); srv.server_close()
 
-    def test_verify_guards_fingerprints_sidecars_siblings_and_dedup(self) -> None:
+    def test_verify_guards_fingerprints_sidecars_and_siblings(self) -> None:
         class WipeOnDelDriver(StubDownloadDriver):
             def apply_action(self, engine_gid: str, action: str) -> None:
                 super().apply_action(engine_gid, action)
@@ -402,55 +402,63 @@ class DownloadBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             media_host = pool_mount / "u10001" / "data" / "MediaBox"
             (media_host / "sub").mkdir(parents=True)
-
-            # 1. Preexisting stale file & manifest validation guards
-            stale_f = media_host / "SameName.iso"
-            stale_f.write_bytes(b"stale-16-bytes!!")
             drv = WipeOnDelDriver()
             b = DownloadBackend(provider_id="motrix", state_dir=root / "dl-guard", pool_mount=pool_mount, driver=drv)
-            t1 = b.create_task(source_uri="https://93.184.216.34/SameName.iso", save_path="/nas/pool0/u10001/data/MediaBox")
-            for comp, exp_c in (
-                ({"engineCompleted": False, "totalBytes": 16, "files": [{"path": str(stale_f), "size": 16}]}, "ENGINE_NOT_COMPLETED"),
-                ({"engineCompleted": True, "totalBytes": 16, "files": [{"path": str(stale_f), "size": 16}]}, "PREEXISTING_FILE_UNMODIFIED"),
-                ({"engineCompleted": True, "totalBytes": 16, "files": []}, "ENGINE_MANIFEST_INVALID"),
-                ({"engineCompleted": True, "totalBytes": 10, "files": [{"path": str(root / "escape.bin"), "size": 10}]}, "SANDBOX_VIOLATION"),
-            ):
-                drv.completion_by_gid["gid-1"] = comp
-                with self.assertRaises(SecurityBoundaryError) as ctx_g:
-                    b.mutate_task(task_id=t1["id"], action="verify_complete")
-                self.assertEqual(ctx_g.exception.code, exp_c)
-            b.mutate_task(task_id=t1["id"], action="delete", delete_with_files=True)
-            self.assertTrue(stale_f.is_file())
 
-            # 2. Repeat verify_complete keeps original stat fingerprint; later replacement survives deleteWithFiles
-            tf = media_host / "file-a.bin"
-            t2 = b.create_task(source_uri="https://93.184.216.34/file-a.bin", save_path="/nas/pool0/u10001/data/MediaBox")
-            tf.write_bytes(b"ORIG8BYT")
-            drv.completion_by_gid["gid-2"] = {"engineCompleted": True, "totalBytes": 8, "files": [{"path": str(tf), "size": 8}]}
-            b.mutate_task(task_id=t2["id"], action="verify_complete")
-            tf.unlink(); tf.write_bytes(b"LATER8BY")
-            os.utime(tf, ns=(time.time_ns() + 10_000_000, time.time_ns() + 10_000_000))
-            b.mutate_task(task_id=t2["id"], action="verify_complete")
-            b.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
-            self.assertEqual(tf.read_bytes(), b"LATER8BY")
+            with self.subTest("preexisting_stale_file_and_manifest_guards"):
+                stale_f = media_host / "SameName.iso"
+                stale_f.write_bytes(b"stale-16-bytes!!")
+                t1 = b.create_task(source_uri="https://93.184.216.34/SameName.iso", save_path="/nas/pool0/u10001/data/MediaBox")
+                g1 = next(t["engineGid"] for t in b._state["tasks"] if t["id"] == t1["id"])
+                for comp, exp_c in (
+                    ({"engineCompleted": False, "totalBytes": 16, "files": [{"path": str(stale_f), "size": 16}]}, "ENGINE_NOT_COMPLETED"),
+                    ({"engineCompleted": True, "totalBytes": 16, "files": [{"path": str(stale_f), "size": 16}]}, "PREEXISTING_FILE_UNMODIFIED"),
+                    ({"engineCompleted": True, "totalBytes": 16, "files": []}, "ENGINE_MANIFEST_INVALID"),
+                    ({"engineCompleted": True, "totalBytes": 10, "files": [{"path": str(root / "escape.bin"), "size": 10}]}, "SANDBOX_VIOLATION"),
+                ):
+                    drv.completion_by_gid[g1] = comp
+                    with self.assertRaises(SecurityBoundaryError) as ctx_g:
+                        b.mutate_task(task_id=t1["id"], action="verify_complete")
+                    self.assertEqual(ctx_g.exception.code, exp_c)
+                b.mutate_task(task_id=t1["id"], action="delete", delete_with_files=True)
+                self.assertTrue(stale_f.is_file())
 
-            # 3. Completed delete preserves later sidecar files & active sibling/parent-child shared files
-            later_a = media_host / "file-a.bin.aria2"; later_a.write_bytes(b"keep-aria2")
-            t_sib1 = b.create_task(source_uri="https://93.184.216.34/p/file.bin", save_path="/nas/pool0/u10001/data/MediaBox")
-            t_sib2 = b.create_task(source_uri="https://93.184.216.34/c/file.bin", save_path="/nas/pool0/u10001/data/MediaBox/sub")
-            sub_f, sub_ctrl = media_host / "sub/file.bin", media_host / "sub/file.bin.aria2"
-            sub_f.write_bytes(b"part"); sub_ctrl.write_bytes(b"ctrl")
-            drv.completion_by_gid["gid-3"] = {"engineCompleted": False, "totalBytes": 200, "downloadedBytes": 4, "files": [{"path": "sub/file.bin", "size": 200, "completedBytes": 4}]}
-            drv.completion_by_gid["gid-4"] = {"engineCompleted": False, "totalBytes": 200, "downloadedBytes": 4, "files": [{"path": "file.bin", "size": 200, "completedBytes": 4}]}
-            b.mutate_task(task_id=t_sib1["id"], action="delete", delete_with_files=True)
-            self.assertTrue(later_a.is_file() and sub_f.is_file() and sub_ctrl.is_file())
+            with self.subTest("repeat_verify_keeps_original_fingerprint_on_replacement"):
+                tf = media_host / "file-a.bin"
+                t2 = b.create_task(source_uri="https://93.184.216.34/file-a.bin", save_path="/nas/pool0/u10001/data/MediaBox")
+                g2 = next(t["engineGid"] for t in b._state["tasks"] if t["id"] == t2["id"])
+                tf.write_bytes(b"ORIG8BYT")
+                drv.completion_by_gid[g2] = {"engineCompleted": True, "totalBytes": 8, "files": [{"path": str(tf), "size": 8}]}
+                b.mutate_task(task_id=t2["id"], action="verify_complete")
+                tf.unlink(); tf.write_bytes(b"LATER8BY")
+                os.utime(tf, ns=(time.time_ns() + 10_000_000, time.time_ns() + 10_000_000))
+                b.mutate_task(task_id=t2["id"], action="verify_complete")
+                b.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
+                self.assertEqual(tf.read_bytes(), b"LATER8BY")
 
-            # 4. Duplicate hex / Base32 magnet & same-infohash .torrent rejected (409 DUPLICATE_DOWNLOAD_TASK)
-            class SameHashDrv(StubDownloadDriver):
-                def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
-                    self.added.append((uri, host_save_dir, task_name))
-                    return "8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1"
+            with self.subTest("delete_preserves_later_sidecars_and_active_sibling_files"):
+                later_a = media_host / "file-a.bin.aria2"; later_a.write_bytes(b"keep-aria2")
+                t_sib1 = b.create_task(source_uri="https://93.184.216.34/p/file.bin", save_path="/nas/pool0/u10001/data/MediaBox")
+                t_sib2 = b.create_task(source_uri="https://93.184.216.34/c/file.bin", save_path="/nas/pool0/u10001/data/MediaBox/sub")
+                g3 = next(t["engineGid"] for t in b._state["tasks"] if t["id"] == t_sib1["id"])
+                g4 = next(t["engineGid"] for t in b._state["tasks"] if t["id"] == t_sib2["id"])
+                sub_f, sub_ctrl = media_host / "sub/file.bin", media_host / "sub/file.bin.aria2"
+                sub_f.write_bytes(b"part"); sub_ctrl.write_bytes(b"ctrl")
+                drv.completion_by_gid[g3] = {"engineCompleted": False, "totalBytes": 200, "downloadedBytes": 4, "files": [{"path": "sub/file.bin", "size": 200, "completedBytes": 4}]}
+                drv.completion_by_gid[g4] = {"engineCompleted": False, "totalBytes": 200, "downloadedBytes": 4, "files": [{"path": "file.bin", "size": 200, "completedBytes": 4}]}
+                b.mutate_task(task_id=t_sib1["id"], action="delete", delete_with_files=True)
+                self.assertTrue(later_a.is_file() and sub_f.is_file() and sub_ctrl.is_file())
 
+    def test_duplicate_magnet_and_torrent_409_rejected(self) -> None:
+        class SameHashDrv(StubDownloadDriver):
+            def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+                self.added.append((uri, host_save_dir, task_name))
+                return "8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "MediaBox" / "sub").mkdir(parents=True)
             hex_h = "8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1"
             b32_h = base64.b32encode(bytes.fromhex(hex_h)).decode("ascii")
             b_ded = DownloadBackend(provider_id="qbittorrent", state_dir=root / "dl-dedup", pool_mount=pool_mount, driver=SameHashDrv())
@@ -460,7 +468,7 @@ class DownloadBackendTest(unittest.TestCase):
                     b_ded.create_task(source_uri=dup_u, save_path="/nas/pool0/u10001/data/MediaBox/sub")
                 self.assertEqual((ctx_d.exception.code, ctx_d.exception.status), ("DUPLICATE_DOWNLOAD_TASK", 409))
 
-    def test_snapshots_offload_pending_cancel_reaper_unmounted_pool_and_rollbacks(self) -> None:
+    def test_unmounted_pool_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             unmounted_stub = root / "unmounted-pool0"
@@ -471,11 +479,12 @@ class DownloadBackendTest(unittest.TestCase):
                 b_unm.create_task(source_uri="https://93.184.216.34/a.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
             self.assertEqual((ctx_unm.exception.code, ctx_unm.exception.status, list(unmounted_stub.iterdir())), ("DATA_POOL_NOT_READY", 503, []))
 
+    def test_snapshots_offload_and_persist_rollbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
             (media_dir / "shards").mkdir(parents=True)
-
-            # 1. Split snapshots, unchanged status skip persist, capacity pre-check & post-add delete rollback
             snap_st = root / "snap-st"
             drv = StubDownloadDriver()
             b1 = DownloadBackend(provider_id="qbittorrent", state_dir=snap_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
@@ -483,60 +492,65 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue((snap_st / "snapshots" / f"{t1['id']}.json").is_file())
             self.assertLess((snap_st / "qbittorrent-state.json").stat().st_size, 32 * 1024)
 
-            # Unchanged polled task triggers zero redundant persists
-            p_calls = [0]
-            real_p = b1._persist_locked
-            with mock.patch.object(b1, "_persist_locked", side_effect=lambda: (p_calls.__setitem__(0, p_calls[0] + 1), real_p())[1]):
-                drv.completion_by_gid["gid-1"] = {"engineCompleted": False, "status": "paused", "totalBytes": 100, "downloadedBytes": 20}
-                b1.get_status()
-                for _ in range(4):
+            with self.subTest("unchanged_polled_task_skips_redundant_persists"):
+                p_calls = [0]
+                real_p = b1._persist_locked
+                with mock.patch.object(b1, "_persist_locked", side_effect=lambda: (p_calls.__setitem__(0, p_calls[0] + 1), real_p())[1]):
+                    drv.completion_by_gid["gid-1"] = {"engineCompleted": False, "status": "paused", "totalBytes": 100, "downloadedBytes": 20}
                     b1.get_status()
-            self.assertEqual(p_calls[0], 1)
+                    for _ in range(4):
+                        b1.get_status()
+                self.assertEqual(p_calls[0], 1)
 
-            # Pre-check STATE_CAPACITY_EXCEEDED rejects before driver.add_uri; post-add persist failure compensates with delete
-            cur_sz = (snap_st / "qbittorrent-state.json").stat().st_size
-            with mock.patch.object(dl_mod, "MAX_DOWNLOAD_STATE_BYTES", cur_sz + 10):
-                with self.assertRaises(SecurityBoundaryError) as ctx_cap:
-                    b1.create_task(source_uri="https://93.184.216.34/over.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                self.assertEqual(ctx_cap.exception.code, "STATE_CAPACITY_EXCEEDED")
-            with mock.patch.object(b1, "_persist_locked", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    b1.create_task(source_uri="https://93.184.216.34/fail.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-            self.assertEqual(drv.actions[-1], ("gid-2", "delete"))
+            with self.subTest("capacity_precheck_and_post_add_delete_compensation"):
+                cur_sz = (snap_st / "qbittorrent-state.json").stat().st_size
+                with mock.patch.object(dl_mod, "MAX_DOWNLOAD_STATE_BYTES", cur_sz + 10):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_cap:
+                        b1.create_task(source_uri="https://93.184.216.34/over.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    self.assertEqual(ctx_cap.exception.code, "STATE_CAPACITY_EXCEEDED")
+                with mock.patch.object(b1, "_persist_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        b1.create_task(source_uri="https://93.184.216.34/fail.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                self.assertEqual(drv.actions[-1], ("gid-2", "delete"))
 
-            # 2. Verified 265-file offload + rollback on finalize persist failure + _persist_locked rollbacks
-            t_big = b1.create_task(source_uri="magnet:?xt=urn:btih:22334455667788990011aabbccddeeff00112233&dn=Big265", save_path="/nas/pool0/u10001/data/MediaLibrary")
-            files_265 = [{"path": str(media_dir / "shards" / f"part-{i:04d}.bin"), "size": 1, "completedBytes": 1} for i in range(265)]
-            for idx in range(265):
-                (media_dir / "shards" / f"part-{idx:04d}.bin").write_bytes(b"m")
-            gid_big = next(t["engineGid"] for t in b1._state["tasks"] if t["id"] == t_big["id"])
-            drv.completion_by_gid[gid_big] = {"engineCompleted": True, "totalBytes": 265, "downloadedBytes": 265, "files": files_265}
-            with mock.patch.object(b1, "_persist_locked", side_effect=SecurityBoundaryError("STATE_CAPACITY_EXCEEDED", "cap", 409)):
-                with self.assertRaises(SecurityBoundaryError):
-                    b1.get_status()
-            self.assertTrue(next(t for t in b1.get_status()["tasks"] if t["id"] == t_big["id"])["serverConfirmedCompleted"])
-            self.assertTrue((snap_st / "verified" / f"{t_big['id']}.json").is_file())
-            self.assertLess((snap_st / "qbittorrent-state.json").stat().st_size, 16 * 1024)
+            with self.subTest("verified_265_file_offload_and_persist_rollback"):
+                t_big = b1.create_task(source_uri="magnet:?xt=urn:btih:22334455667788990011aabbccddeeff00112233&dn=Big265", save_path="/nas/pool0/u10001/data/MediaLibrary")
+                files_265 = [{"path": str(media_dir / "shards" / f"part-{i:04d}.bin"), "size": 1, "completedBytes": 1} for i in range(265)]
+                for idx in range(265):
+                    (media_dir / "shards" / f"part-{idx:04d}.bin").write_bytes(b"m")
+                gid_big = next(t["engineGid"] for t in b1._state["tasks"] if t["id"] == t_big["id"])
+                drv.completion_by_gid[gid_big] = {"engineCompleted": True, "totalBytes": 265, "downloadedBytes": 265, "files": files_265}
+                with mock.patch.object(b1, "_persist_locked", side_effect=SecurityBoundaryError("STATE_CAPACITY_EXCEEDED", "cap", 409)):
+                    with self.assertRaises(SecurityBoundaryError):
+                        b1.get_status()
+                self.assertTrue(next(t for t in b1.get_status()["tasks"] if t["id"] == t_big["id"])["serverConfirmedCompleted"])
+                self.assertTrue((snap_st / "verified" / f"{t_big['id']}.json").is_file())
+                self.assertLess((snap_st / "qbittorrent-state.json").stat().st_size, 16 * 1024)
 
-            with mock.patch.object(b1, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
-                with self.assertRaises(OSError):
-                    b1.update_speed_limits(download_limit_mib=120, upload_limit_mib=40)
-                with self.assertRaises(OSError):
-                    b1.mutate_task(task_id=t1["id"], action="pause")
-                with self.assertRaises(OSError):
-                    b1.mutate_task(task_id=t1["id"], action="delete")
+            with self.subTest("enospc_rolls_back_limits_pause_and_delete"):
+                with mock.patch.object(b1, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
+                    with self.assertRaises(OSError):
+                        b1.update_speed_limits(download_limit_mib=120, upload_limit_mib=40)
+                    with self.assertRaises(OSError):
+                        b1.mutate_task(task_id=t1["id"], action="pause")
+                    with self.assertRaises(OSError):
+                        b1.mutate_task(task_id=t1["id"], action="delete")
 
-            # 3. Pending-tag background reaper >24h + 130 non-evicting queue + offline cleanup_manifests offload & truncation
-            self.assertGreaterEqual(MAX_CANCELLED_PENDING_ENTRIES, 1024)
+    def test_pending_tag_reaper_over_24h(self) -> None:
+        self.assertGreaterEqual(MAX_CANCELLED_PENDING_ENTRIES, 1024)
 
-            class PendDrv(StubDownloadDriver):
-                def __init__(self) -> None:
-                    super().__init__(); self.resolved: dict[str, str] = {}; self.p_gids: list[str] = []
-                def add_uri(self, uri: str, d: Path, n: str) -> str:
-                    self.added.append((uri, d, n)); g = f"pending-tag:xmhub-{len(self.added)}"; self.p_gids.append(g); return g
-                def resolve_pending_gid(self, g: str) -> str:
-                    return self.resolved.get(g, g)
+        class PendDrv(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__(); self.resolved: dict[str, str] = {}; self.p_gids: list[str] = []
+            def add_uri(self, uri: str, d: Path, n: str) -> str:
+                self.added.append((uri, d, n)); g = f"pending-tag:xmhub-{len(self.added)}"; self.p_gids.append(g); return g
+            def resolve_pending_gid(self, g: str) -> str:
+                return self.resolved.get(g, g)
 
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
             p_drv, now_c = PendDrv(), [1_800_000_000.0]
             b_reap = DownloadBackend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount, driver=p_drv, wall_clock=lambda: now_c[0], start_reconciler=True, reconcile_poll_sec=0.03)
             try:
@@ -552,10 +566,14 @@ class DownloadBackendTest(unittest.TestCase):
             finally:
                 b_reap.close()
 
-            # Offline pool 265-file cleanup offloads to cleanup_manifests/<id>.json and cleans up on remount + truncation gate
+    def test_offline_pool_deferred_cleanup_manifest_and_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
             off_st = root / "off-cm-st"
             off_dir = pool_mount / "u10001" / "data" / "OffPack"
             (off_dir / "shards").mkdir(parents=True)
+            drv = StubDownloadDriver()
             b_off = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             t_off = b_off.create_task(source_uri="https://93.184.216.34/big-pack", save_path="/nas/pool0/u10001/data/OffPack")
             files_off = [{"path": str(off_dir / "shards" / f"part-{i:04d}.bin"), "size": 1, "completedBytes": 1} for i in range(265)]
@@ -576,8 +594,7 @@ class DownloadBackendTest(unittest.TestCase):
                 b_rem._save_task_cleanup_manifest_locked("qb-task-trunc01", {"engineCompleted": False, "downloadedBytes": 10, "files": [{"path": f"i-{i:03d}.bin", "size": 10, "completedBytes": 5} for i in range(40)]})
                 self.assertLessEqual((off_st / "cleanup_manifests" / "qb-task-trunc01.json").stat().st_size, 512)
 
-    def test_hw06_managed_engine_lifecycle_credentials_mounts_and_bridge_nat(self) -> None:
-        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    def test_engine_image_ref_and_rfc1918_cidr_validators(self) -> None:
         for bad_img in ("", "-bad:latest", "alpine;id", "repo/../evil:1"):
             with self.assertRaises(SecurityBoundaryError):
                 validate_engine_image_ref(bad_img)
@@ -586,6 +603,8 @@ class DownloadBackendTest(unittest.TestCase):
             with self.assertRaises(SecurityBoundaryError):
                 validate_rfc1918_bridge_cidr(bad_c)
 
+    def test_hw06_managed_engine_lifecycle_credentials_mounts_and_bridge_nat(self) -> None:
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "pool0"
@@ -631,70 +650,70 @@ class DownloadBackendTest(unittest.TestCase):
             mx_cfg, qb_cfg, qb_state = root / "mx-cfg", root / "qb-cfg", root / "qb-st"
             mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=mx_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, free_b[0]))
             qb = DownloadBackend(provider_id="qbittorrent", state_dir=qb_state, pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=qb_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, free_b[0]))
-
-            with self.assertRaises(SecurityBoundaryError) as ctx_sp:
-                mx.deploy_managed_engine()
-            self.assertEqual((ctx_sp.exception.code, ctx_sp.exception.status), ("INSUFFICIENT_DATA_SPACE", int(HTTPStatus.INSUFFICIENT_STORAGE)))
-            free_b[0] = 2 * 1024 * 1024 * 1024
-
-            with mock.patch.object(mx, "_detect_host_data_owner_ids", return_value=(911, 911)):
-                self.assertTrue(mx.deploy_managed_engine()["ok"])
-            mx_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
-            for flag in ("--read-only", "127.0.0.1:8080:8080", "no-new-privileges:true", "ALL", f"{MANAGED_CONTAINER_LABEL_KEY}=true", f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", f"{mx_cfg.as_posix()}:/data", "911:911"):
-                self.assertIn(flag, mx_run)
-            self.assertFalse(any("/bak" in tok for tok in mx_run))
-
-            cmd_log.clear()
-            with mock.patch.object(qb, "_detect_host_data_owner_ids", return_value=(900, 10001)):
-                self.assertTrue(qb.deploy_managed_engine(mirror_prefix="docker.m.daocloud.io")["ok"])
-            qb_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
-            for flag in ("--cap-drop", "CHOWN", "SETUID", "127.0.0.1:18088:18088", f"{data_dir.as_posix()}:/nas-data", "PUID=900", "PGID=10001", "UMASK=007"):
-                self.assertIn(flag, qb_run)
-
-            # Fail closed as POSIX root if host data_root owner cannot be verified
-            for b_inst in (qb, mx):
-                with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch("hub.services.download_service.os.geteuid", create=True, return_value=0), mock.patch.object(b_inst, "_detect_host_data_owner_ids", return_value=None):
-                    with self.assertRaises(SecurityBoundaryError) as ctx_ow:
-                        b_inst.deploy_managed_engine()
-                    self.assertEqual(ctx_ow.exception.code, "DATA_POOL_OWNER_UNKNOWN")
-
-            # Verify PBKDF2 password hash & INI defaults
-            creds_doc = json.loads((qb_state / "qbittorrent-webui-credentials.json").read_text(encoding="utf-8"))
-            qb_ini = (qb_cfg / "qBittorrent" / "qBittorrent.conf").read_text(encoding="utf-8")
-            pb_line = [ln for ln in qb_ini.splitlines() if ln.startswith("WebUI\\Password_PBKDF2=")][0].split("=", 1)[1].strip().strip('"')
-            salt_b64, dk_b64 = pb_line[len("@ByteArray("):-1].split(":", 1)
-            self.assertEqual(base64.b64encode(hashlib.pbkdf2_hmac("sha512", creds_doc["password"].encode("utf-8"), base64.b64decode(salt_b64), 100000, dklen=64)).decode("ascii"), dk_b64)
-
-            # Protect unmanaged container & stop/start/uninstall managed
-            mx.uninstall_managed_engine()
-            self.assertTrue((dl_sub / "sample.iso").is_file())
-            containers["xiaomi-hub-motrix"] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": "custom:1", "Labels": {}}}
-            with self.assertRaises(SecurityBoundaryError) as ctx_unm:
-                mx.uninstall_managed_engine()
-            self.assertEqual(ctx_unm.exception.code, "CONTAINER_NOT_MANAGED")
-
-            # Bridge NAT preflight + opt-in + HTTP /api/engine/bridge-nat + bidirectional container paths
-            self.assertTrue(qb.probe_bridge_nat_preflight()["natNeeded"])
-            with self.assertRaises(SecurityBoundaryError) as ctx_nat:
-                qb.set_bridge_nat_enabled(enabled=True, confirm_nat_mutation=False)
-            self.assertEqual(ctx_nat.exception.code, "NAT_CONFIRMATION_REQUIRED")
-            self.assertTrue(qb.set_bridge_nat_enabled(enabled=True, confirm_nat_mutation=True)["bridgeNat"]["masqueradeRuleActive"])
-            for c in cmd_log:
-                if c[0] == "/usr/sbin/iptables" and any(f in c for f in ("-A", "-D", "-P")):
-                    self.assertNotIn("FORWARD", c); self.assertNotIn("comment", c)
-
-            ui_dir = root / "qb-ui"
-            ui_dir.mkdir(parents=True)
-            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
-            srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
-                self.assertTrue(_http_req(f"{base}/api/engine/status", get_h)[1]["managedEngine"]["running"])
-                self.assertEqual(_http_req(f"{base}/api/engine/bridge-nat", post_h, {"enabled": True, "confirmNatMutation": False})[0], 400)
-                self.assertEqual(_http_req(f"{base}/api/engine/bridge-nat", post_h, {"enabled": False, "confirmNatMutation": True})[1]["bridgeNat"]["masqueradeRuleActive"], False)
+                with self.subTest("space_gate_and_motrix_qbittorrent_deploy_credentials"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_sp:
+                        mx.deploy_managed_engine()
+                    self.assertEqual((ctx_sp.exception.code, ctx_sp.exception.status), ("INSUFFICIENT_DATA_SPACE", int(HTTPStatus.INSUFFICIENT_STORAGE)))
+                    free_b[0] = 2 * 1024 * 1024 * 1024
+
+                    with mock.patch.object(mx, "_detect_host_data_owner_ids", return_value=(911, 911)):
+                        self.assertTrue(mx.deploy_managed_engine()["ok"])
+                    mx_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
+                    for flag in ("--read-only", "127.0.0.1:8080:8080", "no-new-privileges:true", "ALL", f"{MANAGED_CONTAINER_LABEL_KEY}=true", f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", f"{mx_cfg.as_posix()}:/data", "911:911"):
+                        self.assertIn(flag, mx_run)
+                    self.assertFalse(any("/bak" in tok for tok in mx_run))
+
+                    cmd_log.clear()
+                    with mock.patch.object(qb, "_detect_host_data_owner_ids", return_value=(900, 10001)):
+                        self.assertTrue(qb.deploy_managed_engine(mirror_prefix="docker.m.daocloud.io")["ok"])
+                    qb_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
+                    for flag in ("--cap-drop", "CHOWN", "SETUID", "127.0.0.1:18088:18088", f"{data_dir.as_posix()}:/nas-data", "PUID=900", "PGID=10001", "UMASK=007"):
+                        self.assertIn(flag, qb_run)
+
+                    creds_doc = json.loads((qb_state / "qbittorrent-webui-credentials.json").read_text(encoding="utf-8"))
+                    qb_ini = (qb_cfg / "qBittorrent" / "qBittorrent.conf").read_text(encoding="utf-8")
+                    pb_line = [ln for ln in qb_ini.splitlines() if ln.startswith("WebUI\\Password_PBKDF2=")][0].split("=", 1)[1].strip().strip('"')
+                    salt_b64, dk_b64 = pb_line[len("@ByteArray("):-1].split(":", 1)
+                    self.assertEqual(base64.b64encode(hashlib.pbkdf2_hmac("sha512", creds_doc["password"].encode("utf-8"), base64.b64decode(salt_b64), 100000, dklen=64)).decode("ascii"), dk_b64)
+
+                with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
+                    for b_inst in (qb, mx):
+                        with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch("hub.services.download_service.os.geteuid", create=True, return_value=0), mock.patch.object(b_inst, "_detect_host_data_owner_ids", return_value=None):
+                            with self.assertRaises(SecurityBoundaryError) as ctx_ow:
+                                b_inst.deploy_managed_engine()
+                            self.assertEqual(ctx_ow.exception.code, "DATA_POOL_OWNER_UNKNOWN")
+                    mx.uninstall_managed_engine()
+                    self.assertTrue((dl_sub / "sample.iso").is_file())
+                    containers["xiaomi-hub-motrix"] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": "custom:1", "Labels": {}}}
+                    with self.assertRaises(SecurityBoundaryError) as ctx_unm:
+                        mx.uninstall_managed_engine()
+                    self.assertEqual(ctx_unm.exception.code, "CONTAINER_NOT_MANAGED")
+
+                with self.subTest("bridge_nat_preflight_opt_in_and_http_routes"):
+                    self.assertTrue(qb.probe_bridge_nat_preflight()["natNeeded"])
+                    with self.assertRaises(SecurityBoundaryError) as ctx_nat:
+                        qb.set_bridge_nat_enabled(enabled=True, confirm_nat_mutation=False)
+                    self.assertEqual(ctx_nat.exception.code, "NAT_CONFIRMATION_REQUIRED")
+                    self.assertTrue(qb.set_bridge_nat_enabled(enabled=True, confirm_nat_mutation=True)["bridgeNat"]["masqueradeRuleActive"])
+                    for c in cmd_log:
+                        if c[0] == "/usr/sbin/iptables" and any(f in c for f in ("-A", "-D", "-P")):
+                            self.assertNotIn("FORWARD", c); self.assertNotIn("comment", c)
+
+                    ui_dir = root / "qb-ui"
+                    ui_dir.mkdir(parents=True)
+                    (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+                    srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+                    threading.Thread(target=srv.serve_forever, daemon=True).start()
+                    try:
+                        base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
+                        self.assertTrue(_http_req(f"{base}/api/engine/status", get_h)[1]["managedEngine"]["running"])
+                        self.assertEqual(_http_req(f"{base}/api/engine/bridge-nat", post_h, {"enabled": True, "confirmNatMutation": False})[0], 400)
+                        self.assertEqual(_http_req(f"{base}/api/engine/bridge-nat", post_h, {"enabled": False, "confirmNatMutation": True})[1]["bridgeNat"]["masqueradeRuleActive"], False)
+                    finally:
+                        srv.shutdown(); srv.server_close()
             finally:
-                srv.shutdown(); srv.server_close(); qb.close(); mx.close()
+                qb.close(); mx.close()
 
 
 if __name__ == "__main__":
