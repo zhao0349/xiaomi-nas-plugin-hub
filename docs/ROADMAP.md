@@ -47,7 +47,7 @@
   - 先在 RP05 上验证第一方插件独立原生入口与官方应用列表、身份认证、导航和重启恢复的兼容性；确认可行后，复用现有统一固件适配层（`hub/native_entry.py` 与 `adapters/hub-restore/`）并根据实际需要局部扩展，按已安装第一方插件状态与用户配置实现按需投影，并保留现有 Hub 内部导航作为可用入口。
   - 高频插件支持投影直达，低频插件可按需固定或收纳，不要求开发面向任意第三方插件的动态注册系统。
 - **Docker 专项权限收口**
-  - 建立 `adapters/dockerctl/SECURITY.md`，明确普通编排模式与经 root SSH 明确授权的宿主级权限模式（`DISABLED → PENDING → ENABLED`）的执行边界。
+  - 建立并落实 `adapters/dockerctl/SECURITY.md`，完成经 root SSH 带外授权的宿主级权限模式（`DISABLED → PENDING → ENABLED`）、统一结构化 Compose 分级审计、永久红线保护与三档 Compose 摘要信任实现（已完成离线单测与前端构建验证，待 RP05 实机回归）。
   - 确保默认编排模式满足常见常规容器需求，同时守住 rootful Docker Socket 的实际受控边界，不针对特定应用预设硬编码特例清单，且该状态机绝不扩散至其他插件。
 - **审慎的业务服务权限整理**
   - 对不涉及用户数据池读写的组件优先推进非 root 运行。
