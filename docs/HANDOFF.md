@@ -4,27 +4,27 @@
 
 ## 1. 当前基线与状态
 
-- **代码基线**：`main`（截至 PR #32 / #33 / #34 已合并）；当前特性分支 `refactor/p0-security-slimming-and-compose-trust` 已完成 P0 安全瘦身与 `dockerctl` 信任链路收敛。
-- **当前阶段**：P0（等待 PR 审阅合流及机主授权后的 RP05 真机部署与长期自用验证，见 `docs/ROADMAP.md`）
+- **代码基线**：`main`（截至 PR #32 / #33 / #34 已合并）；当前特性分支 `refactor/p0-security-slimming-and-compose-trust`（PR #35）已完成 P0 安全瘦身、`dockerctl` 信任链路收敛、开发期零兼容清理与两档受控清理能力改造。
+- **当前阶段**：P0（等待 PR #35 审阅合流及机主授权后的 RP05 全新洁净真机部署与长期自用验证，见 `docs/ROADMAP.md`）
 - **基线验证边界**：
   - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
-  - **离线 / CI 验证（本次 P0 收口重构）**：已移除动态风险评分、持久化 root SSH 熔断、TOTP、AAL2 及复杂 Step-up，完成 `dockerctl` Compose 二进制全链路信任收敛与 `miot_central` 重启显式确认改造，并通过本地前后端单测、构建门禁及 GitHub Actions CI 验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
+  - **离线 / CI 验证（本次 PR #35 重构）**：已移除动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容与旧版迁移接管代码（仅保留单机主口令认证与 `lan-auth.json` 严格三键 schema）；完成 `dockerctl` Compose 二进制全链路信任收敛与 `miot_central` 重启显式确认；实现安装/卸载默认保留与两档可控清理（CLI `--clean-config` / `--clean-all`、API `confirmClean=true` 门禁及前端卸载确认弹窗选项），并通过本地单测与构建门禁验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
 
 ## 2. 正在推进的任务
 
-- [ ] 审阅并合流 P0 安全瘦身与 `dockerctl` 信任收敛 PR 至 `main`。
-- [ ] 在获得机主明确授权后，将瘦身后版本部署至 RP05 并完成主要使用路径的真机回归与日常自用验收。
+- [ ] 审阅并合流 P0 安全瘦身、开发期零兼容清理与两档可控清理 PR #35 至 `main`。
+- [ ] 在获得机主明确授权后，以开发期全新洁净安装方式将瘦身后版本部署至 RP05，完成主要使用路径的真机回归与日常自用验收。
 
 ## 3. 下一步行动
 
-1. 审阅并合流当前 P0 PR（移除已废弃安全机制 + `dockerctl` Compose 信任收敛与 `miot_central` 重启显式确认）至 `main`。
-2. 在机主授权后，在 RP05 上部署瘦身后版本，重点实机验证 Hub 原生入口、LAN HTTPS（`:18443`）、`dockerctl` 受管 Compose 校验/安装/部署与 `miot_central` 保护、下载与网盘/WebDAV/PC 备份核心链路，修复阻断缺陷并进入长期日常自用。
-3. 待 RP05 日常自用稳定后，按 `docs/ROADMAP.md` 推进 P1（第一方插件独立原生入口兼容性与按需投影、`dockerctl` 宿主级权限模式 `root SSH` 带外授权机制）。
+1. 审阅并合流 PR #35 至 `main`。
+2. 在机主授权后，在 RP05 上执行全新洁净安装部署，重点实机验证 Hub 原生入口、LAN HTTPS（`:18443`）、`dockerctl` 受管 Compose 校验/安装/部署与 `miot_central` 保护、两档清理行为（含 `/nas/pool0` 与 Docker 资产保护）、下载与网盘/WebDAV/PC 备份核心链路，修复阻断缺陷并进入长期日常自用。
+3. 待 RP05 日常自用稳定后，按 `docs/ROADMAP.md` 推进 P1（第一方插件独立原生入口兼容性与按需投影、`dockerctl` 宿主级权限模式 `root SSH` 带外授权机制），并在首个正式 Release 前恢复跨版本配置兼容策略。
 
 ## 4. 阻塞及未验证事项
 
 - **当前阻断**：暂无（出现真实阻断时填写，解决后直接删除）。
-- **待实机验证**：本次 P0 瘦身后认证/会话流程、受管 Compose 可信校验与 `miot_central` 重启确认流程的 RP05 真机回归；第一方插件独立原生入口兼容性（P1 前置）、更多 Docker Compose 与下载协议场景、真实 115/阿里云盘账户、外部 WebDAV 服务端、PC 备份及手机/桌面端日常使用验收。
+- **待实机验证**：PR #35 全新部署至 RP05 后的认证/会话流程、受管 Compose 可信校验、`miot_central` 重启确认及前端两档清理卸载真机回归；第一方插件独立原生入口兼容性（P1 前置）、更多 Docker Compose 与下载协议场景、真实 115/阿里云盘账户、外部 WebDAV 服务端、PC 备份及手机/桌面端日常使用验收。
 
 ## 5. 关键证据与当前任务入口
 

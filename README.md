@@ -9,7 +9,7 @@
 截至 **PR #32（2026-11-23 合并）** 与 **PR #33 / #34（2026-11-24 合并）**，项目已完成核心底座、首批 8 款第一方插件及现行 P0 规范体系构建；在 `refactor/p0-security-slimming-and-compose-trust` 分支上已进一步完成 P0 安全瘦身与 `dockerctl` 信任链路收敛，当前实机与离线验证严格区分如下：
 
 - **已完成局部 RP05 实机验证（截至 PR #32 基线）**：8 款第一方插件洁净签名包部署、统一 Hub 原生网关接入、独立 LAN HTTPS 面板（`:18443`）、Docker Compose 实际部署与清理验证、下载引擎部分真实下载与控制操作验证、重启自动恢复。
-- **已完成离线 / CI 验证（P0 收口重构）**：清理动态风险评分、持久化 root SSH 熔断、TOTP/Passkey/AAL2 及复杂 Step-up；收敛 `dockerctl` Compose 二进制下载/探测/执行全链路信任并强制 `miot_central` 重启显式确认（上述改动尚待机主授权后于 RP05 真机部署验证）。
+- **已完成离线 / CI 验证（P0 收口重构）**：清理动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容迁移层（仅保留单机主口令认证）；收敛 `dockerctl` Compose 二进制全链路信任并强制 `miot_central` 重启显式确认；实现 CLI 与前端卸载弹窗两档可控清理（默认保留配置与用户数据）（上述改动尚待机主授权后于 RP05 真机部署验证）。
 - **待推进与待实机补充验证**：在 RP05 上部署并回归验证 P0 瘦身后新版本、长期真机日常自用、第一方插件独立原生入口兼容性验证与按需投影（P1）、`dockerctl` P1 宿主级 `root SSH` 带外授权、更多 Docker Compose 配置与下载协议场景验证、真实云盘账户 / 外部 WebDAV 服务端 / PC 备份及部分客户端场景验证，以及面向普通用户的一键部署与维护工具。
 
 详细阶段安排见 [`docs/ROADMAP.md`](docs/ROADMAP.md)，最新交接与状态见 [`docs/HANDOFF.md`](docs/HANDOFF.md)。

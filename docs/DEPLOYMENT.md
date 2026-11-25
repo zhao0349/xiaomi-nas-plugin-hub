@@ -24,9 +24,9 @@
    ```
 2. **各插件升级与回退数据保留契约**（具体版本号以各 `adapters/<plugin>/spec.json` 与生成的 `catalog.json` 为准）：
    - `devicemanager`（统一监控与设备管家）：卸载时清理 `/data/plugin/xiaomi-device-manager/releases/` 下的受管程序版本及 `current` 软链，同时移除本项目专属的服务和入口资源；完整保留持久化状态目录 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`）。UPS 断电自动关机策略默认关闭，须由用户在插件内显式开启。
-   - `dockerctl`：持久化 Compose 定义位于 `/data/backup/plugins/dockerctl/compose/*`（首次接管旧环境时单向迁移 `/tmp/dockerctl/compose/*`）；新服务启动后若回退，先确认新服务已停止再恢复旧版本程序，绝不删除已迁移或新写入的 Compose 项目，且不自动清除 Docker 容器、镜像、卷与网络。
-   - `pcbackup`：持久化状态目录位于 `/data/backup/plugins/pcbackup/state`（首次接管且目标不存在时，停用旧 `pcbackup.service` 后从 `/home/<user>/plugin/pcbackup/etc` 原子迁移）；后续升级、回退与卸载均完整保留该目录中的备份任务与断点记录。
-   - `motrix`：`ws-ticket` 采用受限文件权限（无专用服务组时 `0600`，存在受控服务组时 `0640`）。插件卸载时移除自身程序与代理服务；旧版代理模式可能涉及对 `motrix-server` 容器的协同停止。新版受管下载引擎具有独立的生命周期管理，不将卸载 Motrix 管理插件等同于删除下载引擎或其数据。具体停止、保留与清理行为以实际实现及后续 P2 可控卸载契约为准。
+   - `dockerctl`：持久化运行状态位于 `/data/backup/plugins/dockerctl/state`，Compose 定义位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin`。新服务启动后若回退，先确认新服务已停止再恢复旧版本程序，默认保留上述目录且绝不自动清除 Docker 容器、镜像、卷与网络。
+   - `pcbackup`：持久化状态目录位于 `/data/backup/plugins/pcbackup/state`；默认安装、升级、回退与卸载均完整保留该目录中的备份任务与断点记录。
+   - `motrix` 与 `qbittorrent`：通过第一方 per-plugin Unix Socket 网关与独立 `0600` `gateway-proxy-token` / `native-access.json` 接入，持久化状态位于 `/data/backup/plugins/<id>/state`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config`。默认卸载不删除任务状态或 `/nas/pool0` 用户下载文件；显式清理第一档配置时会连带清理上述 `state` 与 `engine-config`。
    - `webdav` / `qbittorrent` / `115sync` / `aliyundrivesync`：程序版本文件仅清理 `current` 与 `releases/`，卸载同时移除本项目专属的服务和入口资源；完整保留各插件 `releaseRoot` 下的持久化配置/数据目录及用户数据池文件，并通过受管开机恢复机制在重启后自动还原已安装插件的易失 UI 目录。
 
 ## 部署前检查
@@ -48,12 +48,15 @@
 
 停止失败插件的变更，恢复本批自有的程序、服务与代理配置，校验 Nginx 配置后再重载。注册表仅回退目标插件条目，避免用旧整表覆盖其他应用的新变化。停用旧恢复服务需与本次迁移记录对应。
 
-保留用户下载、备份、同步文件及插件配置。程序回退不自动回退数据格式；若状态已经迁移，按该版本已验证的兼容方案处理，无法安全降级时明确报告限制。严禁以卸载或重装为理由清空用户业务数据。
+默认保留用户下载、备份、同步文件及插件配置；回退时亦自动恢复因清理安装而暂存的原有配置。严禁以卸载或重装为理由清空 `/nas/pool0` 等用户业务数据目录或现有 Docker 容器与卷。
 
 ## 卸载与目录归属原则
 
-- **三类目录分离**：程序安装目录、插件配置目录与用户业务数据目录保持分离，用户业务数据（下载文件、同步文件、备份数据等）始终保留，不属于任何卸载或配置清理范围。
-- **当前实现与 P2 规划**：当前卸载行为以现有安装器（`hub/installer.py` / `hub/cli.py`）为准，默认移除插件自身程序、专属服务与集成资源，保留用户业务数据与持久化状态。更完整的可控卸载交互、配置可选清理、受管附属组件独立勾选及白名单诊断包导出规划在 [项目路线图](ROADMAP.md) P2 阶段落地，届时同步更新本节与对应插件文档。
+- **三类目录分离与开发期零兼容策略**：程序安装目录、插件配置目录与用户业务数据目录保持分离；当前仍处于正式 Release 前开发阶段，仓库不维护历史兼容层与旧版迁移接管逻辑，默认假设全新洁净环境安装（待发布正式 Release 后再恢复与固化跨版本配置兼容）。
+- **两档受控清理能力**：`hub/installer.py`、`hub/cli.py`（`--clean-config` / `--clean-all`）与 `hub/server.py`（`/api/install` 与 `/api/uninstall` 支持 `cleanMode` + 强制 `confirmClean=true`）默认采用 `"none"` 保留全部配置与状态；前端卸载确认弹窗默认保留全部配置，并允许按需勾选：
+  - **第一档（`config` / `--clean-config`）**：清理插件自身状态目录（`devicemanager` 为 `/data/plugin/xiaomi-device-manager/state`，其余插件为 `/data/backup/plugins/<id>/state`；`motrix` 与 `qbittorrent` 额外包含 `/data/plugin/<id>/engine-config`）。
+  - **第二档（`all` / `--clean-all`，仅 `dockerctl` 额外可见并生效）**：在第一档基础上额外清理 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`。
+  - **永久隔离红线**：两档清理执行前均逐级校验非符号链接与白名单前缀，**永不删除 `/nas/pool0` 用户数据池、Docker 容器/镜像/存储卷/网络及小米原厂应用资源**。
 
 ## 更新维护
 

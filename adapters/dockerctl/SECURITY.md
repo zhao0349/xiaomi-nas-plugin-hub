@@ -60,9 +60,9 @@
 
 - **定义文件原子提交不等于外部资源事务化**：同一编排栈部署串行互斥；更新已有栈时采用候选定义暂存，仅在引擎执行成功后原子切换正式 `compose.yaml`，并在重启后继续保留未确认部署状态供核对。但须明确：**`compose.yaml` 的原子提交不代表 Docker 外部资源变更具备完整事务回滚能力**。若部署中途失败或中断，Docker 引擎可能已创建或修改部分容器、网络或卷；项目负责如实保留可供机主核对的实际状态，不宣称已自动恢复全部外部资源。
 - **插件生命周期与受管组件、用户资产解耦**：
-  - **插件升级、回退与默认卸载**：仅管理插件自身程序、服务与入口资源，完整保留 `/data/backup/plugins/dockerctl/compose/` 中的编排定义，**严禁自动删除用户的容器、镜像、存储卷或网络**。
-  - **受管 Compose 二进制移除**：主动移除受管 `/data/plugin/dockerctl/bin/docker-compose` 属于独立的可选清理操作，不与插件默认卸载强绑定（后续遵循 `docs/ROADMAP.md` P2 可选清理原则），且移除二进制同样不删除既有编排定义与容器资源。
-  - 主动删除容器、镜像、卷、网络或编排栈属于独立的用户显式操作，与插件卸载解耦。
+  - **默认行为与第一档（`config` / `--clean-config`）**：默认安装、升级、回退与卸载仅管理插件程序、服务与入口资源，完整保留 `/data/backup/plugins/dockerctl/state/`、`/data/backup/plugins/dockerctl/compose/` 与 `/data/plugin/dockerctl/bin/`；勾选第一档 `config` 时仅额外清理 `state/`，仍保留 `compose/` 与受管 Compose 二进制。
+  - **第二档显式彻底清理（`all` / `--clean-all`）**：仅在机主显式选择并确认第二档时，在清理 `state/` 的同时一并清理 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`。
+  - **用户 Docker 资产与数据池永久豁免**：无论任何安装/卸载/清理档位，**严禁自动删除用户的容器、镜像、存储卷、网络或 `/nas/pool0` 用户数据**；主动删除容器、镜像、卷或网络属于独立的用户显式操作。
 
 ## 4. 受管 Compose 引擎与宿主机网络边界
 
