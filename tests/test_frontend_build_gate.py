@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -196,6 +197,40 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertNotIn("download-workbench-", bundle_js)
                 if pid not in ("115sync", "aliyundrivesync"):
                     self.assertNotIn("cloudsync-workbench-", bundle_js)
+
+    def test_walkthrough_inner_probe_selectors_and_strict_inner_checks_gate(self) -> None:
+        walkthrough_path = REPO_ROOT / "scripts" / "ui_smoke_walkthrough.py"
+        spec = importlib.util.spec_from_file_location("ui_smoke_walkthrough", walkthrough_path)
+        assert spec is not None and spec.loader is not None
+        vw_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vw_mod)
+
+        probe_js = str(vw_mod.AUDIT_PROBE_JS)
+        self.assertIn(".hg-wheel-lens", probe_js)
+        self.assertIn(".hg-wheel-row.is-center", probe_js)
+        self.assertIn(".hg-chart-recessed-well", probe_js)
+        self.assertNotIn(".hg-wheel-center-lens", probe_js)
+        self.assertNotIn(".hg-wheel-item.is-selected", probe_js)
+
+        valid_dm_inner = {
+            "upsToggle": {"trackWidth": 48.0, "trackHeight": 28.0, "thumbFitsTrack": True},
+            "chartWell": {"width": 960, "height": 220, "svgFitsHorizontally": True, "readoutFitsHorizontally": True},
+        }
+        valid_captures = [
+            {"name": "01_pc_app_hub_light", "audit": {"innerChecks": {"searchClearInside": {"withinHorizontalBounds": True, "withinVerticalBounds": True, "centerDeltaY": 0.0}}}},
+            {"name": "03_pc_app_shadow_dm_normal_light", "audit": {"innerChecks": valid_dm_inner}},
+            {"name": "04_pc_app_shadow_dm_ups_emergency_dark", "audit": {"innerChecks": valid_dm_inner}},
+            {"name": "07_mobile_app_390_dm_ups_dark", "audit": {"innerChecks": valid_dm_inner}},
+            {"name": "12_desktop_chromium_cloudsync_qr_dark", "audit": {"innerChecks": {"qrFrameBg": "rgb(255, 255, 255)"}}},
+            {"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 0.0}}}},
+        ]
+        self.assertEqual(vw_mod.validate_expected_inner_checks(valid_captures), [])
+
+        missing_wheel = [{"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {}}} if c["name"] == "13_mobile_chromium_wheel_picker_light" else c for c in valid_captures]
+        self.assertTrue(any("missing wheelLensAlignment probe" in m for m in vw_mod.validate_expected_inner_checks(missing_wheel)))
+
+        misaligned = [{"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 6.5}}}} if c["name"] == "13_mobile_chromium_wheel_picker_light" else c for c in valid_captures]
+        self.assertTrue(any("deltaY" in m for m in vw_mod.validate_expected_inner_checks(misaligned)))
 
 
 if __name__ == "__main__":

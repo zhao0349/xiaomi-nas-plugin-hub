@@ -1,4 +1,4 @@
-"""Declarative bundle-v1 installer, legacy restore handover, and boot recovery manager."""
+"""Declarative bundle-v1 installer and boot recovery manager."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 from .manifest import (
     CATEGORY_LABELS,
@@ -39,11 +39,6 @@ from .signing import (
 
 
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
-MOTRIX_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+$")
-MOTRIX_TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
-MOTRIX_DOCKER_BIN = "/data/docker/docker"
-MOTRIX_CONTAINER_NAME = "motrix-server"
-MOTRIX_PROXY_SOCK_PATH = "/run/motrix-web-proxy/proxy.sock"
 HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
@@ -200,75 +195,28 @@ ExecStart=/usr/bin/python3 -m hub.cli --user-id __NAS_USER_ID__ restore
 [Install]
 WantedBy=multi-user.target
 """
-MOTRIX_PROXY_LAUNCHER_CODE = """#!/usr/bin/env python3
-\"\"\"Launch Motrix web_proxy.py after loading the WebSocket ticket from a restricted file.\"\"\"
-
-from __future__ import annotations
-
-import argparse
-import os
-import re
-import runpy
-import stat
-import sys
-from pathlib import Path
-
-TICKET_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _read_regular_ticket(path: Path) -> str:
-    lst = os.lstat(path)
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        raise SystemExit("Motrix ticket-file is not a regular file")
-    if os.name != "nt" and lst.st_nlink != 1:
-        raise SystemExit("Motrix ticket-file must not be hardlinked")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (
-            os.name != "nt" and (st.st_nlink != 1 or st.st_ino != lst.st_ino or st.st_dev != lst.st_dev)
-        ):
-            raise SystemExit("Motrix ticket-file is not a regular file")
-        return os.read(fd, 256).decode("ascii").strip()
-    finally:
-        os.close(fd)
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Motrix web_proxy launcher")
-    parser.add_argument("--unix-socket", required=True)
-    parser.add_argument("--prefix-base", required=True)
-    parser.add_argument("--ticket-file", type=Path, required=True)
-    parser.add_argument("--public-origin", required=True)
-    args = parser.parse_args(argv)
-
-    ticket = _read_regular_ticket(args.ticket_file)
-    if not TICKET_RE.fullmatch(ticket):
-        raise SystemExit("Invalid Motrix WebSocket ticket in ticket-file")
-
-    prefix = f"{args.prefix_base.rstrip('/')}/{ticket}"
-    target = Path(__file__).resolve().with_name("web_proxy.py")
-    sys.argv = [
-        str(target),
-        "--unix-socket",
-        args.unix_socket,
-        "--prefix",
-        prefix,
-        "--public-origin",
-        args.public_origin,
-    ]
-    runpy.run_path(str(target), run_name="__main__")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-"""
 
 
 class HubError(RuntimeError):
     """Raised when a hub install, uninstall, or restore operation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+MANAGED_DOWNLOAD_ENGINE_CONTAINERS: dict[str, str] = {
+    "qbittorrent": "xiaomi-hub-qbittorrent",
+    "motrix": "xiaomi-hub-motrix",
+}
+DEFAULT_DOCKER_BIN = "/data/docker/docker"
 
 
 def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
@@ -397,57 +345,6 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst, follow_symlinks=False)
 
 
-def _copy_regular_tree_no_symlinks(src_dir: Path, dst_dir: Path) -> None:
-    """Copy only non-symlink regular files and directories from an untrusted source tree."""
-    _mkdir_traversable(dst_dir, 0o755)
-    for root_str, dir_names, file_names in os.walk(src_dir, topdown=True, followlinks=False):
-        root_path = Path(root_str)
-        if root_path.is_symlink():
-            dir_names[:] = []
-            continue
-        rel = root_path.relative_to(src_dir)
-        target_root = dst_dir if str(rel) == "." else (dst_dir / rel)
-        _mkdir_traversable(target_root, 0o755)
-        safe_dirs: list[str] = []
-        for dname in dir_names:
-            cand_dir = root_path / dname
-            try:
-                dlst = os.lstat(cand_dir)
-            except OSError:
-                continue
-            if not stat.S_ISLNK(dlst.st_mode) and stat.S_ISDIR(dlst.st_mode):
-                safe_dirs.append(dname)
-        dir_names[:] = safe_dirs
-        for fname in file_names:
-            cand_file = root_path / fname
-            try:
-                flst = os.lstat(cand_file)
-            except OSError:
-                continue
-            if stat.S_ISLNK(flst.st_mode) or not stat.S_ISREG(flst.st_mode):
-                continue
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            if hasattr(os, "O_BINARY"):
-                flags |= getattr(os, "O_BINARY")
-            fd = os.open(cand_file, flags)
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    continue
-                out_file = target_root / fname
-                with os.fdopen(fd, "rb") as rf:
-                    fd = -1
-                    with out_file.open("wb") as wf:
-                        shutil.copyfileobj(rf, wf)
-                try:
-                    os.chmod(out_file, stat.S_IMODE(fst.st_mode) & 0o644)
-                except OSError:
-                    pass
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-
-
 def _remove_path(target: Path) -> None:
     if target.is_symlink() or target.is_file():
         target.unlink()
@@ -499,24 +396,16 @@ def _is_same_dir(path_a: Path, path_b: Path) -> bool:
         return path_a.resolve() == path_b.resolve()
 
 
-def _uses_legacy_motrix_proxy(manifest: dict[str, Any]) -> bool:
-    return manifest["id"] == "motrix" and manifest.get("firstPartySocketBridge") is not True
-
-
 def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
     """Return True when an installed manifest uses first-party per-plugin socket isolation."""
-    if manifest.get("firstPartySocketBridge") is True:
-        return True
-    # Transitional compatibility for pre-PR#30 devicemanager state files lacking the explicit flag;
-    # removable in 1.0.0-hub.6+ once all active installations have upgraded through 1.0.0-hub.5.
-    return (
-        manifest.get("id") == "devicemanager"
-        and manifest.get("firstPartySocketBridge") is not False
-    )
+    return manifest.get("firstPartySocketBridge") is True
+
+
+VALID_CLEAN_MODES = ("none", "config", "all")
 
 
 class HubInstaller:
-    """Manages bundle-v1 installation, legacy restore handover, and boot recovery."""
+    """Manages bundle-v1 installation, uninstallation, and boot recovery."""
 
     def __init__(
         self,
@@ -525,6 +414,8 @@ class HubInstaller:
         user_id: str,
         root: Path = Path("/"),
         execute_system: bool = True,
+        docker_bin: str | None = None,
+        engine_container_checker: Callable[[str], tuple[bool, str]] | None = None,
     ) -> None:
         if not USER_ID_RE.fullmatch(user_id):
             raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
@@ -534,18 +425,18 @@ class HubInstaller:
         self.uid_num = self.user_id.lstrip("u")
         self.root = root.resolve()
         self.execute_system = execute_system
+        self.docker_bin = docker_bin
+        self._engine_container_checker = engine_container_checker
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
         self.security_state_dir = self.hub_root / "security"
         self.ui_cache_dir = self.hub_root / "ui-cache"
-        self.migrations_dir = self.hub_root / "migrations"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.security_state_dir.mkdir(parents=True, exist_ok=True)
         self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.migrations_dir.mkdir(parents=True, exist_ok=True)
-        for priv_dir in (self.state_dir, self.security_state_dir, self.ui_cache_dir, self.migrations_dir):
+        for priv_dir in (self.state_dir, self.security_state_dir, self.ui_cache_dir):
             try:
                 os.chmod(priv_dir, 0o700)
             except OSError:
@@ -571,6 +462,163 @@ class HubInstaller:
         if not abs_posix.startswith("/"):
             raise HubError(f"Expected absolute POSIX path: {abs_posix}")
         return self.root / abs_posix.lstrip("/")
+
+    def _resolve_clean_targets(self, plugin_id: str, clean_mode: str) -> list[str]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
+        if clean_mode == "none":
+            return []
+        targets: list[str] = (
+            ["/data/plugin/xiaomi-device-manager/state"]
+            if plugin_id == "devicemanager"
+            else [f"/data/backup/plugins/{plugin_id}/state"]
+        )
+        if plugin_id in ("motrix", "qbittorrent"):
+            targets.append(f"/data/plugin/{plugin_id}/engine-config")
+        if clean_mode == "all" and plugin_id == "dockerctl":
+            targets.extend(
+                [
+                    "/data/backup/plugins/dockerctl/compose",
+                    "/data/plugin/dockerctl/bin",
+                ]
+            )
+        return targets
+
+    def _verify_safe_clean_target(self, posix_path: str) -> Path:
+        if not isinstance(posix_path, str) or not posix_path.startswith("/"):
+            raise HubError(f"Expected absolute POSIX path: {posix_path!r}")
+        pure = PurePosixPath(posix_path)
+        if ".." in pure.parts:
+            raise HubError(f"Refusing path traversal in clean target: {posix_path}")
+        in_plugin = posix_path.startswith("/data/plugin/") and len(pure.parts) >= 4
+        in_backup = posix_path.startswith("/data/backup/plugins/") and len(pure.parts) >= 5
+        if not (in_plugin or in_backup):
+            raise HubError(
+                f"Refusing clean target outside managed plugin directories: {posix_path}"
+            )
+        host_path = self._host(posix_path)
+        cur = self.root
+        if cur.is_symlink():
+            raise HubError(f"Refusing symlink in clean target path: {posix_path}")
+        for part in pure.parts[1:]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise HubError(f"Refusing symlink in clean target path: {posix_path}")
+        if host_path.parent.exists():
+            try:
+                host_path.parent.resolve().relative_to(self.root)
+            except ValueError as exc:
+                raise HubError(
+                    f"Clean target parent escaped managed root: {posix_path}"
+                ) from exc
+        return host_path
+
+    def _resolve_docker_bin(self) -> str | None:
+        if self.docker_bin:
+            return self.docker_bin
+        host_default = self._host(DEFAULT_DOCKER_BIN)
+        if host_default.exists():
+            return str(host_default)
+        if Path(DEFAULT_DOCKER_BIN).exists():
+            return DEFAULT_DOCKER_BIN
+        return shutil.which("docker")
+
+    def _has_download_engine_artifacts(self, plugin_id: str) -> bool:
+        engine_cfg = self._host(f"/data/plugin/{plugin_id}/engine-config")
+        managed_meta = self._host(f"/data/backup/plugins/{plugin_id}/state/managed-engine.json")
+        return (
+            engine_cfg.exists()
+            or engine_cfg.is_symlink()
+            or managed_meta.exists()
+            or managed_meta.is_symlink()
+        )
+
+    def _check_download_engine_container_exists(self, plugin_id: str) -> tuple[bool, str]:
+        if self._engine_container_checker is not None:
+            return self._engine_container_checker(plugin_id)
+        if not self.execute_system:
+            return False, ""
+        cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS.get(plugin_id)
+        if not cname:
+            return False, ""
+        has_artifacts = self._has_download_engine_artifacts(plugin_id)
+
+        def _fail_or_allow(reason: str, cause: Exception | None = None) -> tuple[bool, str]:
+            if has_artifacts:
+                err = HubError(
+                    f"无法确认下载引擎容器 {cname} 状态（{reason}），已拒绝清理配置以防破坏存量容器挂载",
+                    code="ENGINE_CONTAINER_CHECK_FAILED",
+                    status_code=409,
+                )
+                if cause is not None:
+                    raise err from cause
+                raise err
+            return False, ""
+
+        docker_exe = self._resolve_docker_bin()
+        if not docker_exe:
+            return _fail_or_allow("未找到可用的 Docker 可执行程序")
+        try:
+            inspect_res = subprocess.run(
+                [docker_exe, "inspect", cname],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return _fail_or_allow(str(exc), cause=exc)
+        if inspect_res.returncode == 0:
+            return (
+                True,
+                f"检测到受管下载引擎容器 {cname} 仍存在，请先在插件内卸载受管下载引擎容器后再执行配置清理",
+            )
+        err_text = (inspect_res.stderr or inspect_res.stdout or "").lower()
+        if "no such" not in err_text:
+            return _fail_or_allow("Docker 守护进程不可用")
+
+        mount_posix = f"/data/plugin/{plugin_id}/engine-config"
+        try:
+            ps_res = subprocess.run(
+                [
+                    docker_exe,
+                    "ps",
+                    "-a",
+                    "--filter",
+                    f"volume={mount_posix}",
+                    "--format",
+                    "{{.Names}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return _fail_or_allow(f"挂载检查失败: {exc}", cause=exc)
+        if ps_res.returncode != 0:
+            return _fail_or_allow("Docker 挂载容器列表查询失败")
+        mounted = [line.strip() for line in ps_res.stdout.splitlines() if line.strip()]
+        if mounted:
+            joined = ", ".join(mounted[:3])
+            return (
+                True,
+                f"检测到容器（{joined}）仍在挂载 {mount_posix}，请先在插件内卸载相关容器后再执行配置清理",
+            )
+        return False, ""
+
+    def _ensure_clean_targets_not_in_use(self, plugin_id: str, clean_mode: str) -> None:
+        if clean_mode == "none" or plugin_id not in MANAGED_DOWNLOAD_ENGINE_CONTAINERS:
+            return
+        in_use, detail = self._check_download_engine_container_exists(plugin_id)
+        if in_use:
+            cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS[plugin_id]
+            raise HubError(
+                detail
+                or f"检测到受管下载引擎容器 {cname} 仍存在，请先在插件内卸载受管下载引擎容器后再执行配置清理",
+                code="ENGINE_CONTAINER_EXISTS",
+                status_code=409,
+            )
 
     def _run_cmd(self, cmd: list[str]) -> None:
         if not self.execute_system:
@@ -603,33 +651,6 @@ class HubInstaller:
         self._run_cmd(["systemctl", "stop", unit_name])
         if self._unit_query("is-active", unit_name):
             raise HubError(f"Service {unit_name} is still active after systemctl stop")
-
-    def _restore_legacy_unit_state(
-        self, unit_name: str, was_enabled: bool, was_active: bool
-    ) -> None:
-        if not self.execute_system:
-            return
-        self._run_cmd_best_effort(["systemctl", "daemon-reload"])
-        if was_enabled:
-            self._run_cmd_best_effort(["systemctl", "enable", unit_name])
-        if was_active:
-            self._run_cmd_best_effort(["systemctl", "restart", unit_name])
-
-    def _container_query_running(self, container_name: str) -> bool:
-        if not self.execute_system:
-            return False
-        res = subprocess.run(
-            [MOTRIX_DOCKER_BIN, "inspect", "-f", "{{.State.Running}}", container_name],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return res.returncode == 0 and res.stdout.strip().lower() == "true"
-
-    def _stop_and_confirm_container_stopped(self, container_name: str) -> None:
-        self._run_cmd([MOTRIX_DOCKER_BIN, "stop", container_name])
-        if self._container_query_running(container_name):
-            raise HubError(f"Container {container_name} is still running after docker stop")
 
     def _wait_health(self, url: str, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
@@ -768,439 +789,12 @@ class HubInstaller:
             ]
         )
 
-    def _render_template(self, text: str, extra: dict[str, str] | None = None) -> str:
-        rendered = (
+    def _render_template(self, text: str) -> str:
+        return (
             text.replace("__NAS_USER_ID__", self.user_id)
             .replace("__NAS_UID__", self.uid_num)
             .replace("__URL_USER_ID__", self.uid_num)
         )
-        if extra:
-            for placeholder, value in extra.items():
-                rendered = rendered.replace(placeholder, value)
-        return rendered
-
-    def _detect_nas_ip(self) -> str:
-        env_ip = os.environ.get("MOTRIX_NAS_IP", "").strip()
-        if env_ip:
-            try:
-                ipaddress.ip_address(env_ip)
-                return env_ip
-            except ValueError as exc:
-                raise HubError(f"Invalid MOTRIX_NAS_IP: {env_ip!r}") from exc
-        if not self.execute_system:
-            return "127.0.0.1"
-        res = subprocess.run(
-            ["ip", "route", "get", "1.1.1.1"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            match = re.search(r"\bsrc\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b", res.stdout)
-            if match:
-                return match.group(1)
-        res_host = subprocess.run(
-            ["hostname", "-I"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res_host.returncode == 0:
-            for candidate in res_host.stdout.split():
-                if not candidate.startswith("127."):
-                    try:
-                        if isinstance(ipaddress.ip_address(candidate), ipaddress.IPv4Address):
-                            return candidate
-                    except ValueError:
-                        continue
-        raise HubError("Unable to determine NAS IPv4 address for Motrix web proxy")
-
-    def _resolve_nas_user_ids(self) -> tuple[int, int] | None:
-        if os.name == "nt":
-            return None
-        try:
-            import pwd
-
-            pw = pwd.getpwnam(self.user_id)
-            return pw.pw_uid, pw.pw_gid
-        except Exception:
-            try:
-                uid = int(self.uid_num)
-                return uid, uid
-            except ValueError:
-                return None
-
-    def _secure_motrix_backup_dir(
-        self, create: bool = True, keep_fd: bool = False
-    ) -> tuple[Path, int | None, int | None, int | None]:
-        """Ensure /data/backup/plugins/motrix is a real directory owned by root with 0750 service-group read/traverse."""
-        motrix_dir = self._host("/data/backup/plugins/motrix")
-        ug = self._resolve_nas_user_ids()
-        service_uid = ug[0] if ug is not None else None
-        service_gid = ug[1] if ug is not None else None
-        dir_mode = 0o750 if service_gid is not None else 0o700
-
-        try:
-            lst = os.lstat(motrix_dir)
-        except FileNotFoundError:
-            if not create:
-                return motrix_dir, service_uid, service_gid, None
-            _mkdir_traversable(motrix_dir.parent, 0o755)
-            for shared_ancestor in (self._host("/data/backup"), self._host("/data/backup/plugins")):
-                try:
-                    anc_lst = os.lstat(shared_ancestor)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
-                    raise HubError(f"Refusing non-directory shared backup ancestor: {shared_ancestor}")
-                if (stat.S_IMODE(anc_lst.st_mode) & 0o755) != 0o755:
-                    try:
-                        os.chmod(shared_ancestor, 0o755)
-                    except OSError:
-                        pass
-            motrix_dir.mkdir(mode=dir_mode, exist_ok=True)
-            lst = os.lstat(motrix_dir)
-
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
-            raise HubError(f"Refusing non-directory Motrix credential directory: {motrix_dir}")
-
-        if create:
-            for shared_ancestor in (self._host("/data/backup"), self._host("/data/backup/plugins")):
-                try:
-                    anc_lst = os.lstat(shared_ancestor)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(anc_lst.st_mode) or not stat.S_ISDIR(anc_lst.st_mode):
-                    raise HubError(f"Refusing non-directory shared backup ancestor: {shared_ancestor}")
-                if (stat.S_IMODE(anc_lst.st_mode) & 0o755) != 0o755:
-                    try:
-                        os.chmod(shared_ancestor, 0o755)
-                    except OSError:
-                        pass
-
-        if os.name != "nt":
-            dir_flags = (
-                os.O_RDONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            try:
-                dir_fd = os.open(motrix_dir, dir_flags)
-            except OSError as exc:
-                raise HubError(f"Failed to safely open Motrix credential directory: {exc}") from exc
-            success = False
-            try:
-                fst = os.fstat(dir_fd)
-                if (
-                    not stat.S_ISDIR(fst.st_mode)
-                    or fst.st_ino != lst.st_ino
-                    or fst.st_dev != lst.st_dev
-                ):
-                    raise HubError(f"Motrix credential directory changed during open: {motrix_dir}")
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
-                    allowed_uids = {0} | ({service_uid} if service_uid is not None else set())
-                    if fst.st_uid not in allowed_uids:
-                        raise HubError(
-                            f"Refusing Motrix credential directory with unexpected owner uid={fst.st_uid}: {motrix_dir}"
-                        )
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(dir_fd, 0o700)
-                    if hasattr(os, "fchown"):
-                        os.fchown(dir_fd, 0, service_gid if service_gid is not None else 0)
-                if hasattr(os, "fchmod"):
-                    os.fchmod(dir_fd, dir_mode)
-                success = True
-            finally:
-                if not (keep_fd and success):
-                    os.close(dir_fd)
-            return motrix_dir, service_uid, service_gid, (dir_fd if keep_fd else None)
-        else:
-            try:
-                os.chmod(motrix_dir, dir_mode)
-            except OSError:
-                pass
-            return motrix_dir, service_uid, service_gid, None
-
-    def _write_root_ticket_file_in_dir(
-        self,
-        motrix_dir: Path,
-        entry_name: str,
-        ws_ticket: str,
-        service_gid: int | None,
-        ticket_mode: int,
-        dir_fd: int | None,
-    ) -> None:
-        create_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_BINARY", 0)
-        )
-        open_target: str | Path = entry_name if dir_fd is not None else (motrix_dir / entry_name)
-        open_kwargs: dict[str, Any] = {"dir_fd": dir_fd} if dir_fd is not None else {}
-        try:
-            fd = os.open(open_target, create_flags, 0o600, **open_kwargs)
-        except OSError as exc:
-            raise HubError(f"Failed to create Motrix WebSocket ticket file: {exc}") from exc
-        try:
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
-                raise HubError(f"Created Motrix WebSocket ticket is not a regular file: {motrix_dir / entry_name}")
-            payload = (ws_ticket + "\n").encode("ascii")
-            written = 0
-            while written < len(payload):
-                n = os.write(fd, payload[written:])
-                if n <= 0:
-                    raise HubError("Short write while saving Motrix WebSocket ticket")
-                written += n
-            os.fsync(fd)
-            if os.name != "nt":
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
-                    os.fchown(fd, 0, service_gid if service_gid is not None else 0)
-                if hasattr(os, "fchmod"):
-                    os.fchmod(fd, ticket_mode)
-            else:
-                try:
-                    os.chmod(motrix_dir / entry_name, ticket_mode)
-                except OSError:
-                    pass
-        finally:
-            os.close(fd)
-
-    def _load_or_create_motrix_ticket(
-        self,
-        motrix_dir: Path,
-        service_uid: int | None,
-        service_gid: int | None,
-        dir_fd: int | None,
-        created_paths: list[Path],
-    ) -> str:
-        ws_ticket_file = motrix_dir / "ws-ticket"
-        ticket_mode = 0o640 if service_gid is not None else 0o600
-        open_ro_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        stat_target: str | Path = "ws-ticket" if dir_fd is not None else ws_ticket_file
-        dir_kwargs: dict[str, Any] = {"dir_fd": dir_fd} if dir_fd is not None else {}
-
-        need_unlink_empty = False
-        try:
-            lst = os.stat(stat_target, follow_symlinks=False, **dir_kwargs)
-        except FileNotFoundError:
-            lst = None
-
-        if lst is not None:
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-                raise HubError(f"Refusing non-regular Motrix WebSocket ticket file: {ws_ticket_file}")
-            if os.name != "nt" and lst.st_nlink != 1:
-                raise HubError(f"Refusing hardlinked Motrix WebSocket ticket file: {ws_ticket_file}")
-            try:
-                fd = os.open(stat_target, open_ro_flags, **dir_kwargs)
-            except OSError as exc:
-                raise HubError(f"Failed to safely open Motrix WebSocket ticket file: {exc}") from exc
-            replace_service_owned = False
-            ws_ticket = ""
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode) or (
-                    os.name != "nt"
-                    and (fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev)
-                ):
-                    raise HubError(f"Refusing non-regular Motrix WebSocket ticket file: {ws_ticket_file}")
-                if fst.st_size == 0:
-                    need_unlink_empty = True
-                else:
-                    if fst.st_size > 128:
-                        raise HubError("Invalid Motrix WebSocket ticket format")
-                    raw_bytes = os.read(fd, 129)
-                    try:
-                        ws_ticket = raw_bytes.decode("ascii").strip()
-                    except UnicodeDecodeError as exc:
-                        raise HubError("Invalid Motrix WebSocket ticket encoding") from exc
-                    if not MOTRIX_TICKET_RE.fullmatch(ws_ticket):
-                        raise HubError("Invalid Motrix WebSocket ticket format")
-                    if os.name != "nt":
-                        if hasattr(os, "geteuid") and os.geteuid() == 0:
-                            allowed_uids = {0} | ({service_uid} if service_uid is not None else set())
-                            if fst.st_uid not in allowed_uids:
-                                raise HubError(
-                                    f"Refusing Motrix WebSocket ticket file with unexpected owner uid={fst.st_uid}: {ws_ticket_file}"
-                                )
-                            if fst.st_uid != 0:
-                                replace_service_owned = True
-                            else:
-                                if hasattr(os, "fchown"):
-                                    os.fchown(fd, 0, service_gid if service_gid is not None else 0)
-                                if hasattr(os, "fchmod"):
-                                    os.fchmod(fd, ticket_mode)
-                        elif hasattr(os, "fchmod"):
-                            os.fchmod(fd, ticket_mode)
-                    else:
-                        try:
-                            os.chmod(ws_ticket_file, ticket_mode)
-                        except OSError:
-                            pass
-            finally:
-                os.close(fd)
-
-            if replace_service_owned:
-                tmp_name = f".ws-ticket.tmp-{os.getpid()}-{secrets.token_hex(4)}"
-                try:
-                    self._write_root_ticket_file_in_dir(
-                        motrix_dir, tmp_name, ws_ticket, service_gid, ticket_mode, dir_fd
-                    )
-                    if dir_fd is not None:
-                        os.replace(tmp_name, "ws-ticket", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    else:
-                        os.replace(motrix_dir / tmp_name, ws_ticket_file)
-                finally:
-                    try:
-                        if dir_fd is not None:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
-                        else:
-                            (motrix_dir / tmp_name).unlink(missing_ok=True)
-                    except FileNotFoundError:
-                        pass
-                return ws_ticket
-
-            if not need_unlink_empty:
-                return ws_ticket
-
-            if dir_fd is not None:
-                os.unlink("ws-ticket", dir_fd=dir_fd)
-            else:
-                ws_ticket_file.unlink()
-
-        ws_ticket = secrets.token_hex(32)
-        self._write_root_ticket_file_in_dir(
-            motrix_dir, "ws-ticket", ws_ticket, service_gid, ticket_mode, dir_fd
-        )
-        created_paths.append(ws_ticket_file)
-        return ws_ticket
-
-    def _load_or_create_motrix_operator_token(self, created_paths: list[Path]) -> str:
-        token_file = self._host("/data/motrix-server/data/operator-token")
-        open_ro_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            lst = os.lstat(token_file)
-        except FileNotFoundError:
-            lst = None
-
-        if lst is not None:
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-                raise HubError(f"Refusing non-regular Motrix operator token file: {token_file}")
-            if os.name != "nt" and lst.st_nlink != 1:
-                raise HubError(f"Refusing hardlinked Motrix operator token file: {token_file}")
-            try:
-                fd = os.open(token_file, open_ro_flags)
-            except OSError as exc:
-                raise HubError(f"Failed to safely open Motrix operator token file: {exc}") from exc
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode) or (
-                    os.name != "nt"
-                    and (fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev)
-                ):
-                    raise HubError(f"Refusing non-regular Motrix operator token file: {token_file}")
-                if fst.st_size > 0:
-                    try:
-                        operator_token = os.read(fd, 512).decode("utf-8").strip()
-                    except UnicodeDecodeError as exc:
-                        raise HubError("Invalid Motrix operator token encoding") from exc
-                    if not MOTRIX_TOKEN_RE.fullmatch(operator_token):
-                        raise HubError("Invalid Motrix operator token format")
-                    return operator_token
-            finally:
-                os.close(fd)
-            token_file.unlink()
-
-        if self.execute_system:
-            raise HubError(
-                "Missing /data/motrix-server/data/operator-token; start motrix-server container first"
-            )
-
-        _mkdir_traversable(token_file.parent, 0o755)
-        operator_token = secrets.token_urlsafe(32)
-        create_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_BINARY", 0)
-        )
-        try:
-            fd = os.open(token_file, create_flags, 0o600)
-        except OSError as exc:
-            raise HubError(f"Failed to create Motrix operator token file: {exc}") from exc
-        created_paths.append(token_file)
-        try:
-            payload = (operator_token + "\n").encode("utf-8")
-            written = 0
-            while written < len(payload):
-                n = os.write(fd, payload[written:])
-                if n <= 0:
-                    raise HubError("Short write while saving Motrix operator token")
-                written += n
-            os.fsync(fd)
-            if os.name != "nt" and hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        return operator_token
-
-    def _ensure_motrix_credentials_and_patch_ui(
-        self,
-        staging_dir: Path,
-        created_paths: list[Path],
-    ) -> dict[str, str]:
-        motrix_dir, service_uid, service_gid, dir_fd = self._secure_motrix_backup_dir(
-            create=True, keep_fd=True
-        )
-        try:
-            ws_ticket = self._load_or_create_motrix_ticket(
-                motrix_dir, service_uid, service_gid, dir_fd, created_paths
-            )
-        finally:
-            if dir_fd is not None:
-                os.close(dir_fd)
-        operator_token = self._load_or_create_motrix_operator_token(created_paths)
-
-        launcher_path = staging_dir / "runtime" / "launch_web_proxy.py"
-        if launcher_path.parent.is_dir():
-            launcher_path.write_text(MOTRIX_PROXY_LAUNCHER_CODE, encoding="utf-8")
-            try:
-                os.chmod(launcher_path, 0o755)
-            except OSError:
-                pass
-
-        patch_script = staging_dir / "runtime" / "patch-web-assets.py"
-        ui_stage = staging_dir / "ui"
-        if patch_script.is_file() and (ui_stage / "assets" / "window-chrome-CZCTzY6z.js").is_file():
-            res = subprocess.run(
-                [sys.executable, str(patch_script), str(ui_stage), self.uid_num, ws_ticket],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout or "patch-web-assets.py failed").strip()
-                raise HubError(f"Motrix UI asset patching failed: {detail}")
-
-        return {
-            "__WS_TICKET__": ws_ticket,
-            "__OPERATOR_TOKEN__": operator_token,
-            "__NAS_IP__": self._detect_nas_ip(),
-        }
 
     def _deploy_hub_restore_runtime(self, op_id: str) -> Path | None:
         """Deploy Hub CLI runtime into a new release dir (unless running from current) and write restore unit."""
@@ -1469,287 +1063,6 @@ class HubInstaller:
         )
         return not (existing_valid and (not hub_tok or not secrets.compare_digest(existing_tok, hub_tok)))
 
-    def _needs_legacy_bridge_unit_migration(self, manifest: dict[str, Any]) -> bool:
-        """Read-only check whether the installed systemd unit still references legacy hub native-access path."""
-        if not _is_first_party_socket_bridge(manifest):
-            return False
-        legacy_access = "/data/plugin/plugin-hub/native-access.json"
-        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
-        if service_target.is_symlink() or not service_target.is_file():
-            return False
-        try:
-            return legacy_access in service_target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return False
-
-    def _migrate_legacy_bridge_unit(self, manifest: dict[str, Any]) -> bool:
-        """Rewrite legacy plugin-hub NATIVE_ACCESS_FILE paths in installed first-party bridge units."""
-        if not _is_first_party_socket_bridge(manifest):
-            return False
-        legacy_access = "/data/plugin/plugin-hub/native-access.json"
-        rel_root = str(manifest["paths"]["releaseRoot"]).rstrip("/")
-        new_access = f"{rel_root}/native-access.json"
-        cached_unit = self._host(rel_root) / "current" / "config" / manifest["service"]
-        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
-        service_modified = False
-        for unit_path in (cached_unit, service_target):
-            if unit_path.is_symlink() or not unit_path.is_file():
-                continue
-            try:
-                raw_text = unit_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            if legacy_access not in raw_text:
-                continue
-            updated = raw_text.replace(legacy_access, new_access).replace("\r\n", "\n")
-            _atomic_write_file_bytes(unit_path, updated.encode("utf-8"), mode=0o644)
-            if unit_path == service_target:
-                service_modified = True
-        return service_modified
-
-    def migrate_installed_gateway_bridges(self) -> list[str]:
-        """Provision missing plugin gateway tokens and rewrite legacy units for installed bridges."""
-        migrated: list[str] = []
-        if not self.state_dir.is_dir():
-            return migrated
-        for state_file in sorted(self.state_dir.glob("*.json")):
-            try:
-                state = self._read_state_file(state_file)
-                if state.get("managed") is not True:
-                    continue
-                raw_uid = str(state.get("userId") or "").strip()
-                norm_uid = (
-                    raw_uid
-                    if raw_uid.startswith("u")
-                    else (f"u{raw_uid}" if raw_uid else "")
-                )
-                if norm_uid != self.user_id:
-                    continue
-                manifest = validate_manifest(state.get("manifest"))
-                if not _is_first_party_socket_bridge(manifest):
-                    continue
-                state_updated = False
-                if (
-                    isinstance(state.get("manifest"), dict)
-                    and "firstPartySocketBridge" not in state["manifest"]
-                ):
-                    state["manifest"]["firstPartySocketBridge"] = True
-                    manifest = validate_manifest(state["manifest"])
-                    state_updated = True
-                release_root = self._host(manifest["paths"]["releaseRoot"])
-                will_change_token = self._needs_plugin_gateway_token_provision(release_root)
-                will_migrate_unit = self._needs_legacy_bridge_unit_migration(manifest)
-                pending_changed = False
-                if will_migrate_unit and state.get("pendingBridgeDaemonReload") is not True:
-                    state["pendingBridgeDaemonReload"] = True
-                    pending_changed = True
-                if (will_migrate_unit or will_change_token) and state.get("pendingBridgeRestart") is not True:
-                    state["pendingBridgeRestart"] = True
-                    pending_changed = True
-                # Write-ahead: persist intent flags BEFORE mutating unit file or token on disk
-                if state_updated or pending_changed:
-                    atomic_write_json(state_file, state, mode=0o600)
-                tok_changed = self._ensure_plugin_gateway_credentials(release_root)
-                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
-                post_pending_changed = False
-                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
-                    state["pendingBridgeDaemonReload"] = True
-                    post_pending_changed = True
-                if (unit_migrated or tok_changed) and state.get("pendingBridgeRestart") is not True:
-                    state["pendingBridgeRestart"] = True
-                    post_pending_changed = True
-                if post_pending_changed:
-                    atomic_write_json(state_file, state, mode=0o600)
-                if state_updated or tok_changed or unit_migrated:
-                    migrated.append(manifest["id"])
-            except Exception:
-                continue
-        return migrated
-
-    def _migrate_legacy_data(self, plugin_id: str, created_paths: list[Path]) -> list[str]:
-        """Migrate plugin-specific legacy runtime data into persistent storage before starting service."""
-        migrated: list[str] = []
-        if plugin_id == "dockerctl":
-            legacy_tmp_dir = self._host("/tmp/dockerctl")
-            legacy_compose = self._host("/tmp/dockerctl/compose")
-            persistent_compose = self._host("/data/backup/plugins/dockerctl/compose")
-            if (
-                not legacy_tmp_dir.is_symlink()
-                and not legacy_compose.is_symlink()
-                and legacy_compose.is_dir()
-            ):
-                _mkdir_traversable(self._host("/data/backup/plugins"), 0o755)
-                _mkdir_traversable(persistent_compose, 0o700)
-                for old_proj in sorted(legacy_compose.iterdir()):
-                    if old_proj.is_symlink() or not old_proj.is_dir() or old_proj.name in (".", ".."):
-                        continue
-                    dst_proj = persistent_compose / old_proj.name
-                    if not dst_proj.exists() and not dst_proj.is_symlink():
-                        created_paths.append(dst_proj)
-                        _copy_regular_tree_no_symlinks(old_proj, dst_proj)
-                        migrated.append(old_proj.name)
-        elif plugin_id == "pcbackup":
-            target_state = self._host("/data/backup/plugins/pcbackup/state")
-            if not target_state.exists() and not target_state.is_symlink():
-                legacy_etc = self._host(f"/home/{self.user_id}/plugin/pcbackup/etc")
-                backup_etc = self._host("/data/backup/plugins/pcbackup/pcbackup/etc")
-                source_etc = (
-                    legacy_etc
-                    if (not legacy_etc.is_symlink() and legacy_etc.is_dir())
-                    else (
-                        backup_etc
-                        if (not backup_etc.is_symlink() and backup_etc.is_dir())
-                        else None
-                    )
-                )
-                parent_dir = target_state.parent
-                _mkdir_traversable(self._host("/data/backup/plugins"), 0o755)
-                _mkdir_traversable(parent_dir, 0o700)
-                temp_dir = Path(tempfile.mkdtemp(prefix=".state-migrate-", dir=str(parent_dir)))
-                try:
-                    if source_etc is not None:
-                        _copy_regular_tree_no_symlinks(source_etc, temp_dir)
-                    created_paths.append(target_state)
-                    os.replace(temp_dir, target_state)
-                    if source_etc is not None:
-                        migrated.append(str(source_etc))
-                finally:
-                    if temp_dir.is_dir():
-                        shutil.rmtree(temp_dir, ignore_errors=True)
-        return migrated
-
-    def _disarm_legacy_restore(
-        self,
-        plugin_id: str,
-        managed_service: str,
-        rollback_journal: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        """Take over from legacy minas_plugin deploy2.sh restore service with transactional rollback tracking."""
-        legacy_restore_unit_name = f"{plugin_id}-restore.service"
-        legacy_service_unit_name = f"{plugin_id}.service"
-        legacy_restore_unit = self._host(f"/etc/systemd/system/{legacy_restore_unit_name}")
-        legacy_restore_script = self._host(f"/data/backup/plugins/{plugin_id}/restore.sh")
-        legacy_service_unit = self._host(f"/etc/systemd/system/{legacy_service_unit_name}")
-        migration_target = self.migrations_dir / plugin_id
-        actions: dict[str, Any] = {"disarmed": False, "archived": []}
-
-        if plugin_id == "motrix":
-            self._secure_motrix_backup_dir(create=False)
-
-        def _archive_item(src: Path, archive_name: str, unit_name: str | None) -> None:
-            if not src.exists() and not src.is_symlink():
-                return
-            was_enabled = self._unit_query("is-enabled", unit_name) if unit_name else False
-            was_active = self._unit_query("is-active", unit_name) if unit_name else False
-            archived_dst = migration_target / archive_name
-
-            # Register in rollback_journal BEFORE any side effect (disable or file copy)
-            journal_entry: dict[str, Any] = {
-                "original": src,
-                "archived": archived_dst,
-                "prev_archive_backup": None,
-                "file_archived": False,
-                "unit_name": unit_name,
-                "was_enabled": was_enabled,
-                "was_active": was_active,
-                "unit_disabled": False,
-            }
-            if rollback_journal is not None:
-                rollback_journal.append(journal_entry)
-
-            if unit_name:
-                self._run_cmd(["systemctl", "disable", "--now", unit_name])
-                journal_entry["unit_disabled"] = True
-
-            migration_target.mkdir(parents=True, exist_ok=True)
-            had_previous_archive = archived_dst.exists() or archived_dst.is_symlink()
-            if had_previous_archive and rollback_journal is not None:
-                prev_archive_backup = migration_target / f"{archive_name}.prev-bak"
-                _replace_tree_or_file(archived_dst, prev_archive_backup)
-                journal_entry["prev_archive_backup"] = prev_archive_backup
-
-            _replace_tree_or_file(src, archived_dst)
-            journal_entry["file_archived"] = True
-            _remove_path(src)
-            actions["archived"].append(str(archived_dst))
-
-        has_legacy_restore_script = False
-        if legacy_restore_script.exists() or legacy_restore_script.is_symlink():
-            script_lst = os.lstat(legacy_restore_script)
-            if stat.S_ISLNK(script_lst.st_mode) or not stat.S_ISREG(script_lst.st_mode):
-                raise HubError(
-                    f"Refusing non-regular legacy restore script: {legacy_restore_script}"
-                )
-            if os.name != "nt" and script_lst.st_nlink != 1:
-                raise HubError(
-                    f"Refusing hardlinked legacy restore script: {legacy_restore_script}"
-                )
-            if (
-                os.name != "nt"
-                and hasattr(os, "geteuid")
-                and os.geteuid() == 0
-                and script_lst.st_uid != 0
-            ):
-                raise HubError(
-                    f"Refusing legacy restore script not owned by root: {legacy_restore_script}"
-                )
-            has_legacy_restore_script = True
-
-        if legacy_restore_unit.exists() or legacy_restore_unit.is_symlink():
-            _archive_item(
-                legacy_restore_unit,
-                f"{legacy_restore_unit_name}.legacy",
-                legacy_restore_unit_name,
-            )
-            actions["disarmed"] = True
-
-        if has_legacy_restore_script:
-            _archive_item(legacy_restore_script, "restore.sh.legacy", None)
-            actions["disarmed"] = True
-
-        if managed_service != legacy_service_unit_name and (
-            legacy_service_unit.exists() or legacy_service_unit.is_symlink()
-        ):
-            _archive_item(
-                legacy_service_unit,
-                f"{legacy_service_unit_name}.legacy",
-                legacy_service_unit_name,
-            )
-
-        if plugin_id == "motrix":
-            legacy_motrix_nginx = self._host("/etc/nginx/conf.d/luci/motrix.conf")
-            if legacy_motrix_nginx.exists() or legacy_motrix_nginx.is_symlink():
-                _archive_item(legacy_motrix_nginx, "motrix.conf.legacy", None)
-                actions["disarmed"] = True
-
-        return actions
-
-    def _restore_legacy_journal(self, plugin_id: str, rollback_journal: list[dict[str, Any]]) -> None:
-        for item in reversed(rollback_journal):
-            orig: Path = item["original"]
-            archived: Path = item["archived"]
-            prev_bak: Path | None = item["prev_archive_backup"]
-            if item.get("file_archived"):
-                if archived.exists() or archived.is_symlink():
-                    _replace_tree_or_file(archived, orig)
-                    _remove_path(archived)
-            else:
-                if (orig.exists() or orig.is_symlink()) and (
-                    archived.exists() or archived.is_symlink()
-                ):
-                    _remove_path(archived)
-            if prev_bak is not None and (prev_bak.exists() or prev_bak.is_symlink()):
-                _replace_tree_or_file(prev_bak, archived)
-                _remove_path(prev_bak)
-            unit_name: str | None = item["unit_name"]
-            if unit_name and item.get("unit_disabled"):
-                self._restore_legacy_unit_state(
-                    unit_name, bool(item["was_enabled"]), bool(item["was_active"])
-                )
-        migration_target = self.migrations_dir / plugin_id
-        if migration_target.is_dir() and not any(migration_target.iterdir()):
-            shutil.rmtree(migration_target, ignore_errors=True)
-
     def _find_package(self, package_id: str) -> dict[str, Any]:
         try:
             catalog = load_verified_catalog(self.catalog_dir, self.public_key)
@@ -1770,7 +1083,9 @@ class HubInstaller:
             raise HubError(f"Missing catalog artifact: {rel_path}")
         return candidate
 
-    def install(self, package_id: str) -> dict[str, Any]:
+    def install(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
         pkg = self._find_package(package_id)
         bundle_path = self._resolve_catalog_artifact(pkg["bundle"])
         sig_path = self._resolve_catalog_artifact(pkg["signature"])
@@ -1834,6 +1149,8 @@ class HubInstaller:
                 else None
             )
 
+            self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+
             release_root = self._host(manifest["paths"]["releaseRoot"])
             release_dir = release_root / "releases" / f"{manifest['version']}-{op_id}"
             current_link = release_root / "current"
@@ -1868,12 +1185,15 @@ class HubInstaller:
                 if had_existing[key]:
                     _replace_tree_or_file(path, backup_dir / key)
 
-            legacy_rollback_journal: list[dict[str, Any]] = []
-            migrated_data_paths: list[Path] = []
+            clean_targets = [
+                (posix_p, self._verify_safe_clean_target(posix_p))
+                for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
+            ]
+            clean_backups: list[tuple[Path, Path]] = []
+            cleaned_posix: list[str] = []
+
             created_gateway_paths: list[Path] = []
             created_hub_release: Path | None = None
-            motrix_container_was_running = False
-            motrix_container_started = False
             new_service_started = False
             registry_modified = False
             was_hub_restore_enabled = (
@@ -1890,20 +1210,20 @@ class HubInstaller:
             service_enabled_here = False
 
             try:
-                migration_info = self._disarm_legacy_restore(
-                    manifest["id"], manifest["service"], rollback_journal=legacy_rollback_journal
-                )
-                migrated_items = self._migrate_legacy_data(manifest["id"], migrated_data_paths)
-                if migrated_items:
-                    if manifest["id"] == "dockerctl":
-                        migration_info["migratedCompose"] = migrated_items
-                    else:
-                        migration_info["migratedState"] = migrated_items
-                extra_vars: dict[str, str] | None = None
-                if _uses_legacy_motrix_proxy(manifest):
-                    extra_vars = self._ensure_motrix_credentials_and_patch_ui(
-                        staging_dir, migrated_data_paths
-                    )
+                if clean_targets:
+                    if had_existing["service"]:
+                        self._stop_and_confirm_service_stopped(manifest["service"])
+                        self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+                    for idx, (posix_p, host_p) in enumerate(clean_targets):
+                        if host_p.is_symlink():
+                            raise HubError(f"Refusing symlink in clean target path: {posix_p}")
+                        if host_p.exists():
+                            bak_p = backup_dir / "clean_targets" / str(idx)
+                            _replace_tree_or_file(host_p, bak_p)
+                            clean_backups.append((host_p, bak_p))
+                            _remove_path(host_p)
+                            cleaned_posix.append(posix_p)
+
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
@@ -1918,24 +1238,17 @@ class HubInstaller:
                     except OSError:
                         pass
 
-                svc_extra = (
-                    {"__NAS_IP__": extra_vars["__NAS_IP__"]}
-                    if extra_vars and "__NAS_IP__" in extra_vars
-                    else None
-                )
                 svc_content = self._render_template(
                     (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8"),
-                    extra=svc_extra,
                 ).replace("\r\n", "\n")
                 nginx_content = self._render_template(
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
-                    extra=extra_vars,
                 ).replace("\r\n", "\n")
                 _atomic_write_file_bytes(service_target, svc_content.encode("utf-8"), mode=0o644)
                 _atomic_write_file_bytes(
                     nginx_target,
                     nginx_content.encode("utf-8"),
-                    mode=0o600 if _uses_legacy_motrix_proxy(manifest) else 0o644,
+                    mode=0o644,
                 )
 
                 _link_or_copy_dir(release_dir, current_link)
@@ -1947,15 +1260,6 @@ class HubInstaller:
                 hub_restore_enabled_here = True
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
                 service_enabled_here = True
-                if _uses_legacy_motrix_proxy(manifest):
-                    motrix_container_was_running = self._container_query_running(
-                        MOTRIX_CONTAINER_NAME
-                    )
-                    motrix_container_started = True
-                    self._run_cmd([MOTRIX_DOCKER_BIN, "start", MOTRIX_CONTAINER_NAME])
-                    egress_script = current_link / "ensure-egress.sh"
-                    if egress_script.is_file():
-                        self._run_cmd(["/bin/sh", str(egress_script)])
                 new_service_started = True
                 self._run_cmd(["systemctl", "restart", manifest["service"]])
                 self._run_cmd(["systemctl", "reload", "nginx"])
@@ -1967,10 +1271,6 @@ class HubInstaller:
                         self._wait_unix_socket_health(
                             self._host(MANAGED_APP_BRIDGES[manifest["id"]][1]), "/healthz"
                         )
-                    elif _uses_legacy_motrix_proxy(manifest):
-                        self._wait_unix_socket_health(
-                            self._host(MOTRIX_PROXY_SOCK_PATH), manifest["healthPath"]
-                        )
 
                 self._publish_plugin(manifest)
                 registry_modified = True
@@ -1980,12 +1280,8 @@ class HubInstaller:
                     "userId": self.user_id,
                     "manifest": manifest,
                     "release": str(release_dir),
-                    "legacyMigration": migration_info,
                 }
                 atomic_write_json(state_file, state_payload, mode=0o600)
-                for item in legacy_rollback_journal:
-                    if item["prev_archive_backup"] is not None:
-                        _remove_path(item["prev_archive_backup"])
                 # Prune superseded release directories now that the new release is active and recorded.
                 releases_root = release_root / "releases"
                 if releases_root.is_dir():
@@ -2038,7 +1334,7 @@ class HubInstaller:
                                 pass
             except Exception as exc:
                 if new_service_started:
-                    # Confirm the running new writer is stopped BEFORE touching program files or starting legacy writer
+                    # Confirm the running new service is stopped BEFORE touching program files
                     try:
                         self._stop_and_confirm_service_stopped(manifest["service"])
                     except Exception as stop_exc:
@@ -2047,20 +1343,6 @@ class HubInstaller:
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
                             f"current program and user data were preserved to prevent concurrent writers"
-                        ) from exc
-                if (
-                    manifest["id"] == "motrix"
-                    and motrix_container_started
-                    and not motrix_container_was_running
-                ):
-                    try:
-                        self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
-                    except Exception as stop_exc:
-                        preserve_backup_on_abort = True
-                        raise HubError(
-                            f"Installation failed ({exc}), and rollback was aborted because "
-                            f"container {MOTRIX_CONTAINER_NAME} could not be confirmed stopped ({stop_exc}); "
-                            f"current program and user data were preserved to prevent orphaned download writer"
                         ) from exc
                 if self.execute_system:
                     if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
@@ -2071,17 +1353,16 @@ class HubInstaller:
                     _remove_path(path)
                     if had_existing[key]:
                         _replace_tree_or_file(backup_dir / key, path)
+                for host_p, bak_p in reversed(clean_backups):
+                    _remove_path(host_p)
+                    _replace_tree_or_file(bak_p, host_p)
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
                 for gw_path in reversed(created_gateway_paths):
                     _remove_path(gw_path)
-                if not new_service_started:
-                    for migrated_path in reversed(migrated_data_paths):
-                        _remove_path(migrated_path)
                 if registry_modified:
                     self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
-                self._restore_legacy_journal(manifest["id"], legacy_rollback_journal)
                 if self.execute_system:
                     self._run_cmd_best_effort(["systemctl", "daemon-reload"])
                     self._run_cmd_best_effort(["nginx", "-t"])
@@ -2096,7 +1377,8 @@ class HubInstaller:
                 "ok": True,
                 "id": manifest["id"],
                 "version": manifest["version"],
-                "legacyMigration": migration_info,
+                "cleanMode": clean_mode,
+                "cleanedPaths": cleaned_posix,
             }
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -2111,7 +1393,9 @@ class HubInstaller:
             raise ValueError("Plugin state root must be a JSON object")
         return parsed
 
-    def uninstall(self, package_id: str) -> dict[str, Any]:
+    def uninstall(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
         if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
             raise HubError(f"Invalid plugin id: {package_id!r}")
         state_file = self.state_dir / f"{package_id}.json"
@@ -2141,10 +1425,23 @@ class HubInstaller:
         except ValueError as exc:
             raise HubError("Managed release path is outside plugin releaseRoot") from exc
 
-        self._disarm_legacy_restore(manifest["id"], manifest["service"])
+        clean_targets = [
+            (posix_p, self._verify_safe_clean_target(posix_p))
+            for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
+        ]
+        self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+
+        if clean_targets and manifest["id"] in MANAGED_DOWNLOAD_ENGINE_CONTAINERS:
+            was_service_active = self._unit_query("is-active", manifest["service"])
+            self._stop_and_confirm_service_stopped(manifest["service"])
+            try:
+                self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+            except Exception:
+                if was_service_active:
+                    self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
+                raise
+
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
-        if _uses_legacy_motrix_proxy(manifest):
-            self._stop_and_confirm_container_stopped(MOTRIX_CONTAINER_NAME)
 
         ui_key = manifest["paths"]["uiKey"]
         cleanup_paths = [
@@ -2165,6 +1462,14 @@ class HubInstaller:
         if raw_releases_root.is_dir():
             shutil.rmtree(raw_releases_root)
 
+        cleaned_posix: list[str] = []
+        for posix_p, host_p in clean_targets:
+            if host_p.is_symlink():
+                raise HubError(f"Refusing symlink in clean target path: {posix_p}")
+            if host_p.exists():
+                _remove_path(host_p)
+                cleaned_posix.append(posix_p)
+
         if self.community_only:
             self.registry.restore_plugin_entry(manifest['id'], None)
         else:
@@ -2174,7 +1479,13 @@ class HubInstaller:
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
         self._run_cmd(["systemctl", "reload", "nginx"])
-        return {"ok": True, "id": package_id, "dataPreserved": True}
+        return {
+            "ok": True,
+            "id": package_id,
+            "cleanMode": clean_mode,
+            "cleanedPaths": cleaned_posix,
+            "dataPreserved": True,
+        }
 
     def restore_managed(self) -> dict[str, Any]:
         """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
@@ -2207,7 +1518,6 @@ class HubInstaller:
                 ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
                 www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
 
-                self._disarm_legacy_restore(plugin_id, manifest["service"])
                 if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
                     _replace_tree_or_file(ui_cache, ui_target)
                 if ui_target.is_dir() and not www_link.exists():
@@ -2215,75 +1525,22 @@ class HubInstaller:
 
                 self._publish_plugin(manifest)
                 state_dirty = False
-                if (
-                    _is_first_party_socket_bridge(manifest)
-                    and isinstance(state.get("manifest"), dict)
-                    and "firstPartySocketBridge" not in state["manifest"]
-                ):
-                    state["manifest"]["firstPartySocketBridge"] = True
-                    manifest = validate_manifest(state["manifest"])
-                    state_dirty = True
                 release_root = self._host(manifest["paths"]["releaseRoot"])
                 is_bridge = _is_first_party_socket_bridge(manifest)
                 will_change_token = is_bridge and self._needs_plugin_gateway_token_provision(release_root)
-                will_migrate_unit = self._needs_legacy_bridge_unit_migration(manifest)
-                needs_reload = bool(state.get("pendingBridgeDaemonReload")) or will_migrate_unit
-                needs_restart = bool(state.get("pendingBridgeRestart")) or will_migrate_unit or will_change_token
-                if needs_reload and state.get("pendingBridgeDaemonReload") is not True:
-                    state["pendingBridgeDaemonReload"] = True
-                    state_dirty = True
+                needs_restart = bool(state.get("pendingBridgeRestart")) or will_change_token
                 if needs_restart and state.get("pendingBridgeRestart") is not True:
                     state["pendingBridgeRestart"] = True
                     state_dirty = True
-                # Write-ahead: durably record reload/restart intent BEFORE mutating unit or credentials
+                # Write-ahead: durably record restart intent BEFORE mutating gateway credentials
                 if state_dirty:
                     atomic_write_json(state_file, state, mode=0o600)
                 tok_changed = self._ensure_plugin_gateway_credentials(release_root)
-                unit_migrated = self._migrate_legacy_bridge_unit(manifest)
-                post_dirty = False
-                if unit_migrated and state.get("pendingBridgeDaemonReload") is not True:
-                    state["pendingBridgeDaemonReload"] = True
-                    needs_reload = True
-                    post_dirty = True
-                if (unit_migrated or (tok_changed and is_bridge)) and state.get("pendingBridgeRestart") is not True:
+                if tok_changed and is_bridge and state.get("pendingBridgeRestart") is not True:
                     state["pendingBridgeRestart"] = True
                     needs_restart = True
-                    post_dirty = True
-                if post_dirty:
                     atomic_write_json(state_file, state, mode=0o600)
                 if self.execute_system:
-                    if _uses_legacy_motrix_proxy(manifest):
-                        subprocess.run(
-                            ["/data/docker/docker", "start", "motrix-server"],
-                            capture_output=True,
-                            check=False,
-                        )
-                        egress_script = (
-                            self._host(manifest["paths"]["releaseRoot"])
-                            / "current"
-                            / "ensure-egress.sh"
-                        )
-                        if egress_script.is_file():
-                            subprocess.run(
-                                ["/bin/sh", str(egress_script)],
-                                capture_output=True,
-                                check=False,
-                            )
-                    if needs_reload:
-                        reload_proc = subprocess.run(
-                            ["systemctl", "daemon-reload"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if reload_proc.returncode != 0:
-                            err_detail = (reload_proc.stderr or reload_proc.stdout or "").strip()
-                            raise HubError(
-                                f"systemctl daemon-reload failed ({reload_proc.returncode})"
-                                + (f": {err_detail}" if err_detail else "")
-                            )
-                        if state.pop("pendingBridgeDaemonReload", None) is not None:
-                            atomic_write_json(state_file, state, mode=0o600)
                     if needs_restart:
                         restart_proc = subprocess.run(
                             ["systemctl", "restart", manifest["service"]],

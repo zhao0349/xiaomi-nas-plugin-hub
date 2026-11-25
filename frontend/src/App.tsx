@@ -14,9 +14,13 @@ import {
   type ModalStackState,
 } from './lib/modalStack';
 import {
+  buildPluginMutationPayload,
   filterCatalogPackages,
+  formatUninstallSuccessToast,
+  getUninstallCleanOptions,
   type CatalogPackage,
   type CatalogPayload,
+  type PluginCleanMode,
 } from './lib/pluginCardState';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
@@ -103,10 +107,8 @@ const HubStoreScreen: React.FC = () => {
   const [requiresLanLogin, setRequiresLanLogin] = useState<boolean>(false);
   const [lanUserId, setLanUserId] = useState<string>('u10001');
   const [lanAdminToken, setLanAdminToken] = useState<string>('');
-  const [lanTotpCode, setLanTotpCode] = useState<string>('');
   const [lanLoginBusy, setLanLoginBusy] = useState<boolean>(false);
   const [lanLoginError, setLanLoginError] = useState<string | null>(null);
-  const totpInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -117,6 +119,7 @@ const HubStoreScreen: React.FC = () => {
   const [modalState, setModalState] = useState<ModalStackState<UninstallModalPayload>>(
     () => createModalStackState<UninstallModalPayload>(),
   );
+  const [uninstallCleanMode, setUninstallCleanMode] = useState<PluginCleanMode>('none');
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -250,6 +253,7 @@ const HubStoreScreen: React.FC = () => {
       setSessionToken('');
       setCsrfToken('');
       setModalState(createModalStackState<UninstallModalPayload>());
+      setUninstallCleanMode('none');
       setRequiresLanLogin(true);
       if (message !== undefined) {
         setErrorMessage(message);
@@ -343,7 +347,7 @@ const HubStoreScreen: React.FC = () => {
 
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const loginPayload = buildLanLoginPayload(lanUserId, lanAdminToken, lanTotpCode);
+    const loginPayload = buildLanLoginPayload(lanUserId, lanAdminToken);
     if (!loginPayload) {
       setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
       return;
@@ -368,9 +372,6 @@ const HubStoreScreen: React.FC = () => {
       } | null;
 
       if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        if (body?.errorCode === 'MFA_TOTP_REQUIRED' || body?.errorCode === 'INVALID_TOTP_CODE') {
-          totpInputRef.current?.focus();
-        }
         let errMsg = body?.error || '登录验证失败，请核对账号白名单与管理令牌';
         if (
           body?.errorCode === 'LOGIN_RATE_LIMITED' &&
@@ -399,7 +400,6 @@ const HubStoreScreen: React.FC = () => {
       setSessionToken(body.sessionToken);
       setCsrfToken(body.csrfToken);
       setLanAdminToken('');
-      setLanTotpCode('');
       setRequiresLanLogin(false);
       showToast('已通过局域网管理认证');
       await fetchCatalog(false, body.sessionToken);
@@ -454,7 +454,7 @@ const HubStoreScreen: React.FC = () => {
   }, [clearAuthSession, hubUrl, showToast]);
 
   const runPluginMutation = useCallback(
-    async (action: 'install' | 'uninstall', pkg: CatalogPackage) => {
+    async (action: 'install' | 'uninstall', pkg: CatalogPackage, cleanMode: PluginCleanMode = 'none') => {
       if (isPreview) {
         showToast('预览模式不会修改真实 NAS 系统');
         return false;
@@ -474,11 +474,12 @@ const HubStoreScreen: React.FC = () => {
           headers['X-CSRF-Token'] = activeCsrf;
         }
 
+        const effectiveCleanMode: PluginCleanMode = action === 'uninstall' ? cleanMode : 'none';
         const resp = await fetch(hubUrl(`api/${action}`), {
           method: 'POST',
           credentials: 'same-origin',
           headers,
-          body: JSON.stringify({ id: pkg.id }),
+          body: JSON.stringify(buildPluginMutationPayload(pkg.id, effectiveCleanMode)),
         });
 
         const body = (await resp.json().catch(() => null)) as {
@@ -500,7 +501,7 @@ const HubStoreScreen: React.FC = () => {
         showToast(
           action === 'install'
             ? `${pkg.name} 已部署完成`
-            : `${pkg.name} 已卸载（用户数据与持久状态已保留）`,
+            : formatUninstallSuccessToast(pkg.name, effectiveCleanMode),
         );
         await fetchCatalog(true);
         return true;
@@ -537,6 +538,7 @@ const HubStoreScreen: React.FC = () => {
   );
 
   const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
+    setUninstallCleanMode('none');
     setModalState((prev) =>
       pushModal(prev, {
         id: `uninstall-${pkg.id}`,
@@ -548,6 +550,7 @@ const HubStoreScreen: React.FC = () => {
   }, []);
 
   const handlePopTopModal = useCallback(() => {
+    setUninstallCleanMode('none');
     setModalState((prev) => popTopModal(prev));
   }, []);
 
@@ -683,7 +686,7 @@ const HubStoreScreen: React.FC = () => {
                   autoComplete="username"
                 />
               </div>
-              <div style={{ marginBottom: 12 }}>
+              <div style={{ marginBottom: 16 }}>
                 <label htmlFor="lan-admin-token" className="hg-field-label">
                   插件中心管理令牌（Admin Token）
                 </label>
@@ -695,23 +698,6 @@ const HubStoreScreen: React.FC = () => {
                   onChange={(e) => setLanAdminToken(e.target.value)}
                   placeholder="请输入 admin-token 文件内容"
                   autoComplete="current-password"
-                />
-              </div>
-              <div style={{ marginBottom: 16 }}>
-                <label htmlFor="lan-totp-code" className="hg-field-label">
-                  动态验证码（仅启用 TOTP 双因素时填写）
-                </label>
-                <input
-                  ref={totpInputRef}
-                  id="lan-totp-code"
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  className="hg-text-input"
-                  value={lanTotpCode}
-                  onChange={(e) => setLanTotpCode(e.target.value)}
-                  placeholder="6 位数字验证码（未启用可留空）"
-                  autoComplete="one-time-code"
                 />
               </div>
               {lanLoginError && (
@@ -833,6 +819,8 @@ const HubStoreScreen: React.FC = () => {
           if (!pkg) {
             return null;
           }
+          const cleanOptions = getUninstallCleanOptions(pkg.id);
+          const isDestructiveClean = uninstallCleanMode !== 'none';
           return (
             <div>
               <p style={{ margin: 0, color: 'var(--text-primary)', fontWeight: 500 }}>
@@ -840,16 +828,111 @@ const HubStoreScreen: React.FC = () => {
                 <span className="tabular-nums">{pkg.installedVersion ?? pkg.version}</span>，端口{' '}
                 <span className="tabular-nums">{pkg.port}</span>）吗？
               </p>
-              <div className="hg-modal-info-box">
-                <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-                  数据与配置保留说明
+              <div
+                role="radiogroup"
+                aria-label="卸载清理选项"
+                style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}
+              >
+                {cleanOptions.map((opt) => {
+                  const selected = uninstallCleanMode === opt.mode;
+                  const radioId = `uninstall-clean-${pkg.id}-${opt.mode}`;
+                  return (
+                    <label
+                      key={opt.mode}
+                      htmlFor={radioId}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 8,
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        border: selected
+                          ? opt.destructive
+                            ? '1px solid rgba(220, 38, 38, 0.55)'
+                            : '1px solid var(--accent-primary, #2563eb)'
+                          : '1px solid var(--border-hairline)',
+                        background: selected
+                          ? opt.destructive
+                            ? 'var(--status-danger-bg)'
+                            : 'var(--surface-recessed)'
+                          : 'transparent',
+                        cursor: isModalBusy ? 'not-allowed' : 'pointer',
+                        fontSize: 13,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      <input
+                        id={radioId}
+                        type="radio"
+                        name={`uninstall-clean-mode-${pkg.id}`}
+                        value={opt.mode}
+                        checked={selected}
+                        disabled={isModalBusy}
+                        onChange={() => setUninstallCleanMode(opt.mode)}
+                        style={{ marginTop: 3, flexShrink: 0 }}
+                      />
+                      <span>
+                        <strong
+                          style={{
+                            display: 'block',
+                            color:
+                              selected && opt.destructive
+                                ? 'var(--status-danger-text)'
+                                : 'var(--text-primary)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {opt.label}
+                        </strong>
+                        <span
+                          style={{
+                            display: 'block',
+                            fontSize: 12,
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {opt.description}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              <div
+                className={isDestructiveClean ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+                style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}
+              >
+                <div
+                  style={{
+                    fontWeight: 600,
+                    color: isDestructiveClean
+                      ? 'var(--status-danger-text)'
+                      : 'var(--text-primary)',
+                    marginBottom: 2,
+                  }}
+                >
+                  {isDestructiveClean
+                    ? '不可逆清理提示（用户存储池与容器仍受保护）'
+                    : '数据与配置保留说明'}
                 </div>
                 <div>
-                  卸载操作仅停止并移除本插件的程序运行目录、systemd 服务单元与反向代理配置；
-                  <strong>
-                    您在 NAS 上的历史采样记录、下载文件、同步任务、断点与账号配置将完整保留
-                  </strong>
-                  ，后续重新安装时可无缝恢复。
+                  {isDestructiveClean ? (
+                    <>
+                      将同时移除所选插件可控配置/状态目录且不可恢复；
+                      <strong>
+                        /nas/pool0 中的用户文件、现有 Docker 容器/镜像/存储卷及官方小米应用均不受影响
+                      </strong>
+                      。
+                    </>
+                  ) : (
+                    <>
+                      卸载操作仅停止并移除本插件的程序运行目录、systemd 服务单元与反向代理配置；
+                      <strong>
+                        您在 NAS 上的历史采样记录、下载文件、同步任务、断点与账号配置将完整保留
+                      </strong>
+                      ，后续重新安装时可无缝恢复。
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -877,8 +960,9 @@ const HubStoreScreen: React.FC = () => {
                 className="hg-btn hg-btn-danger-solid"
                 disabled={uninstalling}
                 onClick={async () => {
-                  const ok = await runPluginMutation('uninstall', pkg);
+                  const ok = await runPluginMutation('uninstall', pkg, uninstallCleanMode);
                   if (ok) {
+                    setUninstallCleanMode('none');
                     setModalState((prev) => closeModalById(prev, entry.id));
                   }
                 }}
@@ -891,7 +975,7 @@ const HubStoreScreen: React.FC = () => {
                 ) : (
                   <>
                     <HyperGlassIcon name="trash-uninstall" size={15} />
-                    <span>确认卸载</span>
+                    <span>{uninstallCleanMode === 'none' ? '确认卸载' : '确认卸载并清理'}</span>
                   </>
                 )}
               </button>

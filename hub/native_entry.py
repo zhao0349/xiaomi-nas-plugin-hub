@@ -23,6 +23,13 @@ from .security import SecurityBoundaryError, check_mutation_origin_headers, read
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
+HUB_CLEAN_SECURITY_FILES = (
+    'lan-auth.json',
+    'revoked-sessions.json',
+    'trusted-login-sources.json',
+    'risk-freeze.json',
+)
+HUB_SESSION_SIGNING_KEY_FILE = 'session-signing.key'
 SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
@@ -464,10 +471,7 @@ def page_request(
         manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
         if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
-        # Transitional compatibility for pre-PR#30 devicemanager state files; removable in 1.0.0-hub.6+.
-        bridge_active = manifest.get('firstPartySocketBridge') is True or (
-            app_id == 'devicemanager' and manifest.get('firstPartySocketBridge') is not False
-        )
+        bridge_active = manifest.get('firstPartySocketBridge') is True
         if not bridge_active:
             return 404, [], b'Plugin native socket bridge is not active'
         paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
@@ -795,16 +799,6 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         os.chmod(icon, 0o644)
     except OSError:
         pass
-    if (base / 'state').is_dir():
-        from .installer import HubInstaller
-
-        HubInstaller(
-            catalog_dir=catalog_dst,
-            public_key=catalog_dst / 'repository-public.pem',
-            user_id=user_id,
-            root=root,
-            execute_system=False,
-        ).migrate_installed_gateway_bridges()
 
 
 def main() -> None:
@@ -813,17 +807,70 @@ def main() -> None:
     parser.add_argument('--root', type=Path, default=Path('/'))
     parser.add_argument('--catalog', type=Path)
     parser.add_argument('--withdraw', action='store_true', help='Remove owned entry files after stopping the market service')
+    parser.add_argument(
+        '--clean-security',
+        action='store_true',
+        help='With --withdraw, remove Hub auth/revocation/legacy risk files and session-signing.key while keeping admin-token and tls/',
+    )
     args = parser.parse_args()
+    if args.clean_security and not args.withdraw:
+        parser.error('--clean-security requires --withdraw')
     if args.withdraw:
-        withdraw(args.root)
+        withdraw(args.root, clean_security=args.clean_security)
         return
     if not args.user_id or not args.catalog:
         parser.error('Installation requires --user-id and --catalog')
     install(args.user_id, args.root, args.catalog)
 
 
-def withdraw(root: Path) -> None:
+def _assert_clean_security_targets_safe(root: Path) -> tuple[Path, Path]:
+    if root.is_symlink():
+        raise RuntimeError('Refusing symlink in managed root while cleaning Hub security state')
+    base_dir = root
+    for part in BASE.parts[1:]:
+        base_dir = base_dir / part
+        if base_dir.is_symlink():
+            raise RuntimeError(f'Refusing symlink in Hub base path: {base_dir}')
+    resolved_root = root.resolve()
+    if base_dir.exists():
+        try:
+            base_dir.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'Hub base path escaped managed root: {base_dir}') from exc
+    signing_key = base_dir / HUB_SESSION_SIGNING_KEY_FILE
+    if signing_key.is_symlink():
+        raise RuntimeError(f'Refusing symlink in Hub session signing key: {signing_key}')
+    if signing_key.exists():
+        try:
+            signing_key.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'Hub session signing key escaped managed root: {signing_key}') from exc
+    sec_dir = base_dir / 'security'
+    if sec_dir.is_symlink():
+        raise RuntimeError(f'Refusing symlink in Hub security state path: {sec_dir}')
+    if sec_dir.exists():
+        try:
+            sec_dir.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'Hub security state path escaped managed root: {sec_dir}') from exc
+        for fname in HUB_CLEAN_SECURITY_FILES:
+            target = sec_dir / fname
+            if target.is_symlink():
+                raise RuntimeError(f'Refusing symlink in Hub security file: {target}')
+            if target.exists():
+                try:
+                    target.resolve().relative_to(resolved_root)
+                except ValueError as exc:
+                    raise RuntimeError(f'Hub security file escaped managed root: {target}') from exc
+    return signing_key, sec_dir
+
+
+def withdraw(root: Path, *, clean_security: bool = False) -> None:
     # Stop/disable the service before this step, then reload systemd and Nginx.
+    security_targets: tuple[Path, Path] | None = None
+    if clean_security:
+        security_targets = _assert_clean_security_targets_safe(root)
+
     for name in (
         '/etc/systemd/system/xiaomi-plugin-hub.service',
         '/etc/cron.d/xiaomi-plugin-hub-restore',
@@ -834,6 +881,12 @@ def withdraw(root: Path) -> None:
         str(BASE / 'native-access.json'), str(BASE / 'native-entry.json'),
     ):
         (root / name.lstrip('/')).unlink(missing_ok=True)
+    if security_targets is not None:
+        signing_key, sec_dir = security_targets
+        signing_key.unlink(missing_ok=True)
+        if sec_dir.exists():
+            for fname in HUB_CLEAN_SECURITY_FILES:
+                (sec_dir / fname).unlink(missing_ok=True)
     state_dir = root / str(BASE / 'state').lstrip('/')
     if not state_dir.is_dir() or not any(state_dir.glob('*.json')):
         (root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service').unlink(missing_ok=True)

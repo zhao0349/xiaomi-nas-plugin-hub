@@ -33,15 +33,42 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     install_p = sub.add_parser("install")
     install_p.add_argument("package_id")
+    install_clean = install_p.add_mutually_exclusive_group()
+    install_clean.add_argument(
+        "--clean-config",
+        action="store_true",
+        help="Clean plugin config/state directories before installing",
+    )
+    install_clean.add_argument(
+        "--clean-all",
+        action="store_true",
+        help="Clean all plugin-owned config/state/managed directories (dockerctl includes compose and bin)",
+    )
 
     uninstall_p = sub.add_parser("uninstall")
     uninstall_p.add_argument("package_id")
+    uninstall_clean = uninstall_p.add_mutually_exclusive_group()
+    uninstall_clean.add_argument(
+        "--clean-config",
+        action="store_true",
+        help="Clean plugin config/state directories while uninstalling",
+    )
+    uninstall_clean.add_argument(
+        "--clean-all",
+        action="store_true",
+        help="Clean all plugin-owned config/state/managed directories while uninstalling",
+    )
 
     sub.add_parser("restore")
     sub.add_parser("inventory")
     sub.add_parser("status")
 
     args = parser.parse_args(argv)
+    clean_mode = (
+        "all"
+        if getattr(args, "clean_all", False)
+        else ("config" if getattr(args, "clean_config", False) else "none")
+    )
     try:
         installer = HubInstaller(
             catalog_dir=args.catalog_dir,
@@ -51,9 +78,9 @@ def main(argv: list[str] | None = None) -> int:
             execute_system=not args.no_system,
         )
         if args.command == "install":
-            result = installer.install(args.package_id)
+            result = installer.install(args.package_id, clean_mode=clean_mode)
         elif args.command == "uninstall":
-            result = installer.uninstall(args.package_id)
+            result = installer.uninstall(args.package_id, clean_mode=clean_mode)
         elif args.command == "restore":
             result = installer.restore_managed()
         elif args.command == "status":

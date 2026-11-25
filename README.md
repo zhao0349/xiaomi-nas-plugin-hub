@@ -6,10 +6,11 @@
 
 ## 当前进展与验证基线
 
-截至 **PR #32（2026-11-23 合并）**，项目已完成核心底座与首批 8 款第一方插件的构建，并在 **RP05** 真机上完成部分基础能力验证：
+截至 **PR #32（2026-11-23 合并）** 与 **PR #33 / #34（2026-11-24 合并）**，项目已完成核心底座、首批 8 款第一方插件及现行 P0 规范体系构建；在 `refactor/p0-security-slimming-and-compose-trust` 分支上已进一步完成 P0 安全瘦身与 `dockerctl` 信任链路收敛，当前实机与离线验证严格区分如下：
 
-- **已完成局部 RP05 实机验证**：8 款第一方插件洁净签名包部署、统一 Hub 原生网关接入、独立 LAN HTTPS 面板（`:18443`）、Docker Compose 实际部署与清理验证、下载引擎部分真实下载与控制操作验证、重启自动恢复。
-- **待推进与待实机补充验证**：废弃安全机制清理、现行文档状态同步、长期真机日常自用、第一方插件独立原生入口兼容性验证与按需投影、Docker 专项权限收口、更多 Docker Compose 配置与下载协议场景验证、真实云盘账户 / 外部 WebDAV 服务端 / PC 备份及部分客户端场景验证，以及面向普通用户的一键部署与维护工具。
+- **已完成局部 RP05 实机验证（截至 PR #32 基线）**：8 款第一方插件洁净签名包部署、统一 Hub 原生网关接入、独立 LAN HTTPS 面板（`:18443`）、Docker Compose 实际部署与清理验证、下载引擎部分真实下载与控制操作验证、重启自动恢复。
+- **已完成离线 / CI 验证（P0 收口重构）**：清理动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容迁移层（仅保留单机主口令认证）；收敛 `dockerctl` Compose 二进制全链路信任并强制 `miot_central` 重启显式确认；实现 CLI 与前端卸载弹窗两档可控清理（默认保留配置与用户数据）（上述改动尚待机主授权后于 RP05 真机部署验证）。
+- **待推进与待实机补充验证**：在 RP05 上部署并回归验证 P0 瘦身后新版本、长期真机日常自用、第一方插件独立原生入口兼容性验证与按需投影（P1）、`dockerctl` P1 宿主级 `root SSH` 带外授权、更多 Docker Compose 配置与下载协议场景验证、真实云盘账户 / 外部 WebDAV 服务端 / PC 备份及部分客户端场景验证，以及面向普通用户的一键部署与维护工具。
 
 详细阶段安排见 [`docs/ROADMAP.md`](docs/ROADMAP.md)，最新交接与状态见 [`docs/HANDOFF.md`](docs/HANDOFF.md)。
 
@@ -67,7 +68,8 @@
 
 ### 3. 插件专项文档
 - [`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)：设备管家（`devicemanager`）持久化边界、采样语义、UPS 保护策略与接口职责。
-- 其余各插件的专属打包配置位于对应 `adapters/<plugin>/` 目录下；规划中的插件专项规范（如 `adapters/dockerctl/SECURITY.md`）仅约束对应插件自身，不外溢至全仓。
+- [`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)：Docker 控制台（`dockerctl`）双模式权限模型、`miot_central` 保护边界与 Compose 二进制可信校验规范。
+- 其余各插件的专属打包配置位于对应 `adapters/<plugin>/` 目录下；各插件专项文档仅约束对应插件自身，不外溢至全仓。
 
 ### 4. 历史验收与审计记录（已归档于 Git 历史，零规范约束力）
 早期阶段验收报告与审计文档已从当前工作区清理（不再以现行文件存在于 `docs/`），重要运行事实已沉淀至 [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（含历史原始证据的固定提交链接）及各现行专项规范；仍需考证完整现场时可按固定提交查阅 Git 历史，但**不得将其中的旧门禁、旧风控或过时设计当作现行开发标准**。

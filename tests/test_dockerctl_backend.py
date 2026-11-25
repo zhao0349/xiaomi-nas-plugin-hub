@@ -1,0 +1,795 @@
+"""First-party dockerctl zero-trust backend tests."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+import unittest
+import urllib.error
+import urllib.request
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.services import dockerctl_service
+from hub.services.dockerctl_service import (
+    DEFAULT_COMPOSE_ARM64_SHA256,
+    DEFAULT_COMPOSE_ARM64_URL,
+    DEFAULT_COMPOSE_VERSION,
+    TRUSTED_COMPOSE_ARM64_SHA256S,
+    TRUSTED_EXTERNAL_COMPOSE_DIRS,
+    DockerCtlBackend,
+    DockerCtlHTTPServer,
+    _default_cmd_runner,
+    _is_trusted_host_compose_binary,
+    _parse_iso_timestamp_ms,
+    _sanitized_docker_subprocess_env,
+    audit_and_rewrite_compose_yaml,
+    normalize_optional_sha256,
+    validate_compose_download_url,
+    verify_elf64_aarch64_binary,
+)
+from tests._helpers import REPO_ROOT
+
+
+_NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
+def _bootstrap_http_tokens(port: int) -> dict[str, str]:
+    base = f"http://127.0.0.1:{port}/plugin/u10001/dockerctl"
+    idx_req = urllib.request.Request(
+        f"{base}/index.html",
+        headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc"},
+    )
+    with _NO_PROXY_OPEN(idx_req, timeout=5) as r_idx:
+        html = r_idx.read().decode("utf-8")
+    return {
+        "base": base,
+        "csrf": html.split('name="csrf" content="')[1].split('"')[0],
+        "sess": html.split('name="sess" content="')[1].split('"')[0],
+    }
+
+
+def _http_post_json(url: str, payload: dict[str, Any], hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **hdrs},
+        method="POST",
+    )
+    try:
+        with _NO_PROXY_OPEN(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        finally:
+            exc.close()
+
+
+class DockerCtlBackendTest(unittest.TestCase):
+    def test_miot_central_protection_restart_confirmation_and_http_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            recorded_cmds: list[list[str]] = []
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(argv))
+                verb = argv[1] if len(argv) > 1 else ""
+                if verb == "ps":
+                    rows = [
+                        {
+                            "ID": "99aa88bb77cc66dd",
+                            "Names": "/sidecar,/miot_central",
+                            "Image": "registry.mi.com/nas/miot-central:2.4.1",
+                            "State": "running",
+                            "Status": "Up 12 days",
+                            "Ports": "host",
+                        },
+                        {
+                            "ID": "1122334455667788",
+                            "Names": "jellyfin-hw",
+                            "Image": "jellyfin/jellyfin:10.9.11",
+                            "State": "running",
+                            "Status": "Up 2 days",
+                            "Ports": "0.0.0.0:8096->8096/tcp",
+                        },
+                    ]
+                    return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+                if verb == "stats":
+                    rows = [
+                        {"Name": "miot_central", "CPUPerc": "0.85%", "MemUsage": "84MiB / 8GiB"},
+                        {"Name": "jellyfin-hw", "CPUPerc": "3.20%", "MemUsage": "412MiB / 8GiB"},
+                    ]
+                    return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
+                if verb == "inspect":
+                    return 0, "99aa88bb77cc66dd|always\n1122334455667788|unless-stopped\n", ""
+                if verb == "logs":
+                    return 0, "Jellyfin server ready on 8096\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
+            )
+            overview = dk.get_overview()
+            miot = next(c for c in overview["containers"] if c["protectedSystem"])
+            self.assertEqual((miot["protectedSystem"], miot["restartPolicy"]), (True, "always"))
+
+            with self.subTest("protected_stop_remove_and_restart_policy_blocked"):
+                for bad_targets, act in (
+                    (["miot_central"], "stop"),
+                    (["/miot_central"], "remove"),
+                    (["99aa88bb77cc"], "stop"),
+                    (["112233445566", "99aa88bb77cc"], "remove"),
+                ):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_prot:
+                        dk.container_action(targets=bad_targets, action=act, confirm_protected_restart=True)
+                    self.assertEqual(ctx_prot.exception.code, "PROTECTED_CONTAINER")
+                for miot_ref in ("miot_central", "99aa88bb77cc", "99aa88bb77cc66dd", "99aa88"):
+                    for pol in ("no", "on-failure", "unless-stopped"):
+                        with self.assertRaises(SecurityBoundaryError) as ctx_pol:
+                            dk.update_restart_policy(container_id=miot_ref, policy=pol)
+                        self.assertEqual(ctx_pol.exception.code, "PROTECTED_CONTAINER")
+
+            with self.subTest("confirm_protected_restart_gate_and_normal_container_actions"):
+                for ref_list in (["miot_central"], ["/miot_central"], ["sidecar"], ["99aa88"], ["112233445566", "99aa88bb77cc"]):
+                    recorded_cmds.clear()
+                    with self.assertRaises(SecurityBoundaryError) as ctx_cf:
+                        dk.container_action(targets=ref_list, action="restart")
+                    self.assertEqual((ctx_cf.exception.code, ctx_cf.exception.status), ("PROTECTED_CONTAINER_CONFIRM_REQUIRED", int(HTTPStatus.CONFLICT)))
+                    self.assertFalse(any(cmd[1] == "restart" for cmd in recorded_cmds))
+
+                self.assertTrue(dk.container_action(targets=["jellyfin-hw"], action="restart")["ok"])
+                self.assertTrue(dk.container_action(targets=["112233445566"], action="stop")["ok"])
+                self.assertEqual(dk.update_restart_policy(container_id="112233445566", policy="no")["restartPolicy"], "no")
+
+                recorded_cmds.clear()
+                self.assertTrue(dk.container_action(targets=["miot_central"], action="restart", confirm_protected_restart=True)["ok"])
+                self.assertTrue(any(cmd[:3] == ["/data/docker/docker", "restart", "miot_central"] for cmd in recorded_cmds))
+
+            with self.subTest("http_health_and_container_action_gates"):
+                ui_dir = root / "dk-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+                srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    toks = _bootstrap_http_tokens(srv.server_address[1])
+                    with urllib.request.urlopen(f"{toks['base']}/api/health", timeout=5) as rh:
+                        self.assertEqual(rh.status, 200)
+                    hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+                    for payload, exp_st, exp_code in (
+                        ({"id": "miot_central", "action": "stop"}, 403, "PROTECTED_CONTAINER"),
+                        ({"id": "miot_central", "action": "restart"}, 409, "PROTECTED_CONTAINER_CONFIRM_REQUIRED"),
+                        ({"id": "miot_central", "action": "restart", "confirmProtectedRestart": False}, 409, "PROTECTED_CONTAINER_CONFIRM_REQUIRED"),
+                        ({"id": "miot_central", "action": "restart", "confirmProtectedRestart": "yes"}, 400, "INVALID_FIELD_TYPE"),
+                        ({"id": "miot_central", "action": "stop", "confirmProtectedRestart": True}, 403, "PROTECTED_CONTAINER"),
+                    ):
+                        st, body = _http_post_json(f"{toks['base']}/api/containers/action", payload, hdrs)
+                        self.assertEqual((st, body.get("errorCode")), (exp_st, exp_code))
+                    st_ok, ok_body = _http_post_json(f"{toks['base']}/api/containers/action", {"id": "miot_central", "action": "restart", "confirmProtectedRestart": True}, hdrs)
+                    self.assertEqual((st_ok, ok_body["ok"]), (200, True))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_subprocess_env_scrubber_strips_secrets_and_extra_dirs(self) -> None:
+        scrubbed = _sanitized_docker_subprocess_env({
+            "PATH": "/usr/bin:/bin",
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
+            "DOCKER_CLI_PLUGINS_EXTRA_DIRS": "/tmp/evil-plugins",
+            "HUB_API_TOKEN": "tok",
+            "GATEWAY_PROXY_TOKEN": "gw",
+            "HUB_SESSION_SECRET": "sess",
+            "WEBDAV_PASSWORD": "pw",
+            "DOCKER_AUTH_CONFIG": "{}",
+        })
+        self.assertEqual((scrubbed["PATH"], scrubbed["DOCKER_HOST"]), ("/usr/bin:/bin", "unix:///var/run/docker.sock"))
+        for forbidden in ("DOCKER_CLI_PLUGINS_EXTRA_DIRS", "HUB_API_TOKEN", "GATEWAY_PROXY_TOKEN", "HUB_SESSION_SECRET", "WEBDAV_PASSWORD", "DOCKER_AUTH_CONFIG"):
+            self.assertNotIn(forbidden, scrubbed)
+
+    def test_compose_dollar_escape_differential_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            data_root.mkdir(parents=True)
+            sb = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001", require_ready=True)
+            legit_dollar = 'services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - "/nas/pool0/u10001/data/budget$$2026:/data:ro"\n'
+            out_dollar = json.loads(audit_and_rewrite_compose_yaml(legit_dollar, sb, stack_name="s-ok", create_host_dirs=True))
+            self.assertTrue((data_root / "budget$2026").is_dir())
+            self.assertFalse((data_root / "budget$$2026").exists())
+            self.assertTrue(out_dollar["services"]["app"]["volumes"][0].endswith("/budget$$2026:/data:ro"))
+
+            try:
+                (data_root / "escape$link").symlink_to("/etc")
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                for esc_yml in (
+                    'services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - "/nas/pool0/u10001/data/escape$$link:/host_etc:rw"\n',
+                    'services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - type: bind\n        source: "/nas/pool0/u10001/data/escape$$link"\n        target: /host_etc\n',
+                    'services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - mv:/host_etc\nvolumes:\n  mv:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: "/nas/pool0/u10001/data/escape$$link"\n',
+                ):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_esc:
+                        audit_and_rewrite_compose_yaml(esc_yml, sb, stack_name="s-esc", create_host_dirs=True)
+                    self.assertEqual(ctx_esc.exception.code, "SYSTEM_MOUNT_DENIED")
+
+    def test_compose_ast_sandbox_volumes_and_structured_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            simulated_err: dict[str, str] = {}
+            existing_volumes: dict[str, dict[str, object]] = {}
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                verb = "compose" if ("-f" in argv and "up" in argv) else argv[1]
+                if verb in simulated_err:
+                    return 1, "", simulated_err[verb]
+                if verb == "volume" and len(argv) >= 5 and argv[2] == "inspect":
+                    vid = argv[-1]
+                    if vid in existing_volumes:
+                        return 0, json.dumps(existing_volumes[vid]) + "\n", ""
+                    return 1, "", f"Error response from daemon: get {vid}: no such volume"
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
+            )
+
+            with self.subTest("ast_rejects_unsafe_compose_constructs"):
+                unsafe_yamls = [
+                    ("PRIVILEGED_CONTAINER_DENIED", "services:\n  app:\n    image: alpine\n    privileged: true\n"),
+                    ("PRIVILEGED_CONTAINER_DENIED", '{"services":{"app":{"image":"alpine","privileged":true,"volumes":["/etc:/host-etc"]}}}'),
+                    ("SYSTEM_MOUNT_DENIED", '{"services":{"app":{"image":"alpine","volumes":["/etc:/host-etc"]}}}'),
+                    ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        source: /etc\n        target: /host-etc\n"),
+                    ("UNSUPPORTED_COMPOSE_SYNTAX", "services:\n  app: {image: alpine, privileged: true}\n"),
+                    ("UNSUPPORTED_COMPOSE_SYNTAX", "services:\n  app:\n    image: &a alpine\n"),
+                    ("UNSUPPORTED_COMPOSE_FIELD", "services:\n  app:\n    image: alpine\n    env_file: /etc/shadow\n"),
+                    ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
+                    ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
+                    ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - CAP_NET_ADMIN\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}'),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - $PR30_MISSING\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    security_opt:\n      - '${OPT:-seccomp:unconfined}'\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - '/nas/pool0/u10001/data/${ESCAPE:-../../../etc}:/data'\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      - GATEWAY_PROXY_TOKEN\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      GATEWAY_PROXY_TOKEN: null\n"),
+                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      HUB_SESSION_SECRET:\n"),
+                    ("INVALID_COMPOSE_YAML", "services:\n  app:\n    image: alpine\n    environment:\n      - '1BAD_KEY=value'\n"),
+                    ("SECURITY_OPT_DOWNGRADE_DENIED", "services:\n  app:\n    image: alpine\n    security_opt:\n      - systempaths=unconfined\n"),
+                    ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"),
+                    ("EXTERNAL_VOLUME_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - extdata:/data\nvolumes:\n  extdata:\n    external: true\n"),
+                    ("EXTERNAL_VOLUME_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - extdata:/data\nvolumes:\n  extdata:\n    name: miot_central_data\n"),
+                    ("INVALID_STACK_NAME", "name: other-project\nservices:\n  app:\n    image: alpine\n"),
+                ]
+                for expected_code, bad_yaml in unsafe_yamls:
+                    with self.assertRaises(SecurityBoundaryError, msg=expected_code) as ctx_yml:
+                        dk.deploy_compose_stack(stack_name="bad-stack", yaml_text=bad_yaml)
+                    self.assertEqual(ctx_yml.exception.code, expected_code)
+
+            with self.subTest("safe_capabilities_and_literal_env_pass"):
+                safe_env_yaml = (
+                    "services:\n  app:\n    image: alpine:3.20\n"
+                    "    cap_add:\n      - NET_BIND_SERVICE\n      - CAP_CHOWN\n"
+                    "    environment:\n      TZ: Asia/Shanghai\n      EMPTY_VAL: ''\n      WORKERS: 4\n      DEBUG: false\n      PRICE: $$100\n"
+                )
+                self.assertTrue(dk.deploy_compose_stack(stack_name="safe-cap-stack", yaml_text=safe_env_yaml)["ok"])
+
+            with self.subTest("named_volume_ownership_and_port_pull_error_classification"):
+                named_vol_yaml = "services:\n  app:\n    image: vaultwarden/server:1.32.0\n    volumes:\n      - appdata:/data\nvolumes:\n  appdata:\n"
+                existing_volumes["xmhub_vault-stack_appdata"] = {"Name": "xmhub_vault-stack_appdata", "Labels": {"com.docker.compose.project": "foreign-project"}, "Options": {}}
+                with self.assertRaises(SecurityBoundaryError) as ctx_unowned:
+                    dk.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)
+                self.assertEqual(ctx_unowned.exception.code, "UNOWNED_DOCKER_VOLUME")
+
+                existing_volumes.clear()
+                self.assertTrue(dk.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)["ok"])
+                saved_vault = json.loads((root / "dk-compose" / "vault-stack" / "compose.yaml").read_text(encoding="utf-8"))
+                self.assertEqual(saved_vault["volumes"]["appdata"]["name"], "xmhub_vault-stack_appdata")
+                existing_volumes["xmhub_vault-stack_appdata"] = {"Name": "xmhub_vault-stack_appdata", "Labels": saved_vault["volumes"]["appdata"]["labels"], "Options": {}}
+                self.assertTrue(dk.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)["ok"])
+
+                simulated_err["compose"] = "Error starting userland proxy: listen tcp4 0.0.0.0:8096: bind: address already in use"
+                with self.assertRaises(SecurityBoundaryError) as ctx_port:
+                    dk.deploy_compose_stack(stack_name="vault-stack", yaml_text=named_vol_yaml)
+                self.assertEqual(ctx_port.exception.code, "PORT_CONFLICT")
+                simulated_err["pull"] = "Get https://ghcr.io/v2/: net/http: TLS handshake timeout"
+                with self.assertRaises(SecurityBoundaryError) as ctx_to:
+                    dk.pull_image(image_ref="ghcr.io/immich-app/immich-server:release")
+                self.assertEqual(ctx_to.exception.code, "PULL_TIMEOUT")
+
+    def test_compose_per_stack_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            first_up_entered, release_first_up = threading.Event(), threading.Event()
+            executed_images: list[str] = []
+            rec_lock = threading.Lock()
+
+            def serial_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if "-f" in argv and "up" in argv:
+                    if not first_up_entered.is_set():
+                        first_up_entered.set()
+                        release_first_up.wait(timeout=5.0)
+                    doc = json.loads(Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8"))
+                    with rec_lock:
+                        executed_images.append(str(doc["services"]["app"]["image"]))
+                return 0, "", ""
+
+            dk_s = DockerCtlBackend(state_dir=root / "s-st", compose_dir=root / "s-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=serial_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            errs: list[Exception] = []
+            t1 = threading.Thread(target=lambda: self._capture_deploy(dk_s, "edge", "name: edge\nservices:\n  app:\n    image: alpine:3.20\n", errs))
+            t2 = threading.Thread(target=lambda: self._capture_deploy(dk_s, "edge", "name: edge\nservices:\n  app:\n    image: alpine:3.21\n", errs))
+            t1.start()
+            self.assertTrue(first_up_entered.wait(timeout=3.0))
+            t2.start()
+            time.sleep(0.08)
+            release_first_up.set()
+            t1.join(timeout=5.0); t2.join(timeout=5.0)
+            self.assertEqual((errs, executed_images), ([], ["alpine:3.20", "alpine:3.21"]))
+
+    def test_compose_candidate_commit_and_enospc_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            mode = ["ok"]
+            entered_new, release_new = threading.Event(), threading.Event()
+            invoked_files: list[Path] = []
+            cmp_dir = root / "rb-cmp"
+
+            def rb_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if "-f" in argv and "up" in argv:
+                    invoked_files.append(Path(argv[argv.index("-f") + 1]))
+                    if mode[0] == "fail_rc":
+                        return 1, "", "Bind for 0.0.0.0:8080 failed: port is already allocated"
+                    if mode[0] == "raise":
+                        raise RuntimeError("docker cli exploded")
+                    if mode[0] == "gate_fail":
+                        entered_new.set(); release_new.wait(timeout=4.0)
+                        return 1, "", "compose startup error"
+                return 0, "", ""
+
+            dk = DockerCtlBackend(state_dir=root / "rb-st", compose_dir=cmp_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=rb_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            y1 = "name: media\nservices:\n  app:\n    image: alpine:3.20\n"
+            y2 = "name: media\nservices:\n  app:\n    image: alpine:3.21\n"
+            y3 = "name: media\nservices:\n  app:\n    image: alpine:3.22\n"
+            dk.deploy_compose_stack(stack_name="media", yaml_text=y1)
+            v1_bytes = (cmp_dir / "media" / "compose.yaml").read_bytes()
+
+            mode[0] = "fail_rc"
+            with self.assertRaises(SecurityBoundaryError) as ctx_p:
+                dk.deploy_compose_stack(stack_name="media", yaml_text=y2)
+            self.assertEqual((ctx_p.exception.code, (cmp_dir / "media" / "compose.yaml").read_bytes()), ("PORT_CONFLICT", v1_bytes))
+
+            mode[0] = "raise"
+            with self.assertRaises(RuntimeError):
+                dk.deploy_compose_stack(stack_name="media", yaml_text=y2)
+            self.assertEqual((cmp_dir / "media" / "compose.yaml").read_bytes(), v1_bytes)
+
+            mode[0] = "gate_fail"
+            th = threading.Thread(target=lambda: self._capture_deploy(dk, "brand-new", "name: brand-new\nservices:\n  app:\n    image: alpine:3.20\n"))
+            th.start()
+            self.assertTrue(entered_new.wait(timeout=3.0))
+            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media"])
+            release_new.set(); th.join(timeout=4.0)
+            self.assertFalse((cmp_dir / "brand-new").exists())
+
+            mode[0] = "ok"
+            real_replace = os.replace
+            def fail_commit(src: Any, dst: Any) -> None:
+                if Path(dst).name == "compose.yaml":
+                    raise OSError(errno.ENOSPC, "disk full")
+                real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=fail_commit):
+                with self.assertRaises(SecurityBoundaryError) as ctx_cf1:
+                    dk.deploy_compose_stack(stack_name="fresh-fail", yaml_text="name: fresh-fail\nservices:\n  app:\n    image: alpine:3.20\n")
+            self.assertEqual((ctx_cf1.exception.code, [(u["name"], u["kind"]) for u in dk.list_unconfirmed_compose_deployments()]), ("COMPOSE_COMMIT_FAILED", [("fresh-fail", "create")]))
+            cand_b = (cmp_dir / "fresh-fail" / "compose.candidate.yaml").read_bytes()
+
+            mode[0] = "fail_rc"
+            with self.assertRaises(SecurityBoundaryError) as ctx_rf:
+                dk.deploy_compose_stack(stack_name="fresh-fail", yaml_text="name: fresh-fail\nservices:\n  app:\n    image: alpine:3.21\n")
+            self.assertEqual((ctx_rf.exception.code, invoked_files[-1].name.startswith(".compose.attempt."), invoked_files[-1].exists(), (cmp_dir / "fresh-fail" / "compose.candidate.yaml").read_bytes()), ("PORT_CONFLICT", True, False, cand_b))
+
+            mode[0] = "ok"
+            dk.deploy_compose_stack(stack_name="fresh-fail", yaml_text="name: fresh-fail\nservices:\n  app:\n    image: alpine:3.21\n")
+            self.assertEqual(dk.list_unconfirmed_compose_deployments(), [])
+
+            with mock.patch("os.replace", side_effect=fail_commit):
+                with self.assertRaises(SecurityBoundaryError):
+                    dk.deploy_compose_stack(stack_name="media", yaml_text=y2)
+            self.assertEqual(json.loads((cmp_dir / "media" / "compose.yaml").read_text(encoding="utf-8"))["services"]["app"]["image"], "alpine:3.20")
+            self.assertEqual(json.loads((cmp_dir / "media" / "compose.candidate.yaml").read_text(encoding="utf-8"))["services"]["app"]["image"], "alpine:3.21")
+            self.assertTrue(any(s.get("pendingUpdate") for s in dk.list_compose_stacks()))
+            dk.deploy_compose_stack(stack_name="media", yaml_text=y3)
+            self.assertEqual(dk.list_unconfirmed_compose_deployments(), [])
+
+    def test_compose_child_kill_mid_up_unconfirmed_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            kill_cmp, kill_st = root / "kill-cmp", root / "kill-st"
+            y1 = "name: media\nservices:\n  app:\n    image: alpine:3.20\n"
+            y2 = "name: media\nservices:\n  app:\n    image: alpine:3.21\n"
+            dk_k1 = DockerCtlBackend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_k1.deploy_compose_stack(stack_name="media", yaml_text=y1)
+            kv1_bytes = (kill_cmp / "media" / "compose.yaml").read_bytes()
+            worker_code = (
+                "import sys, time\nfrom pathlib import Path\nfrom hub.services.dockerctl_service import DockerCtlBackend\n"
+                "ready = Path(sys.argv[1])\n"
+                "def hang(argv, _t):\n"
+                "    if '-f' in argv and 'up' in argv:\n"
+                "        ready.write_text(argv[argv.index('-f') + 1], encoding='utf-8'); time.sleep(30)\n"
+                "    return 0, '', ''\n"
+                "DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang, native_compose_plugin_finder=lambda: '/usr/libexec/docker/cli-plugins/docker-compose').deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
+            )
+            for flag_name, sname, syml in (("up.flag", "media", y2), ("new.flag", "fresh", "name: fresh\nservices:\n  web:\n    image: nginx:1.27\n")):
+                flag_f = root / flag_name
+                proc = subprocess.Popen([sys.executable, "-c", worker_code, str(flag_f), str(kill_st), str(kill_cmp), str(pool_mount), sname, syml], cwd=str(REPO_ROOT))
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not flag_f.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(flag_f.is_file())
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill(); proc.wait(timeout=5.0)
+
+            dk_k2 = DockerCtlBackend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            self.assertEqual((kill_cmp / "media" / "compose.yaml").read_bytes(), kv1_bytes)
+            self.assertEqual([(u["name"], u["kind"]) for u in dk_k2.list_unconfirmed_compose_deployments()], [("fresh", "create"), ("media", "update")])
+            dk_k2.deploy_compose_stack(stack_name="media", yaml_text=y2)
+            self.assertFalse((kill_cmp / "media" / "compose.candidate.yaml").exists())
+
+    @staticmethod
+    def _capture_deploy(dk: DockerCtlBackend, name: str, yml: str, errs: list[Exception] | None = None) -> None:
+        try:
+            dk.deploy_compose_stack(stack_name=name, yaml_text=yml)
+        except Exception as exc:
+            if errs is not None:
+                errs.append(exc)
+
+    def test_compose_download_url_sha256_and_host_binary_validators(self) -> None:
+        self.assertEqual(TRUSTED_COMPOSE_ARM64_SHA256S, frozenset({DEFAULT_COMPOSE_ARM64_SHA256}))
+        with self.subTest("ssrf_and_sha256_normalization"):
+            for bad_url in (
+                "", "http://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64",
+                "file:///etc/passwd", "https://user:pass@github.com/file", "https://localhost/docker-compose",
+                "https://127.0.0.1/docker-compose", "https://169.254.169.254/latest/meta-data",
+                "https://10.0.0.5/docker-compose", "https://[::ffff:127.0.0.1]/docker-compose", "https://nas.local/docker-compose",
+            ):
+                with self.assertRaises(SecurityBoundaryError, msg=bad_url):
+                    validate_compose_download_url(bad_url, resolve_dns=False)
+            with self.assertRaises(SecurityBoundaryError) as ctx_dns:
+                validate_compose_download_url("https://mirror.example.com/compose", resolve_dns=True, dns_resolver=lambda h, p, *_: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", p))])
+            self.assertEqual(ctx_dns.exception.code, "SSRF_DOWNLOAD_DENIED")
+            clean_u, host, port, _req_p, pinned = validate_compose_download_url(DEFAULT_COMPOSE_ARM64_URL, resolve_dns=True, dns_resolver=lambda h, p, *_: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("140.82.112.4", p))])
+            self.assertEqual((clean_u, host, port, len(pinned)), (DEFAULT_COMPOSE_ARM64_URL, "github.com", 443, 1))
+            self.assertEqual(normalize_optional_sha256(f"sha256:{DEFAULT_COMPOSE_ARM64_SHA256.upper()}"), DEFAULT_COMPOSE_ARM64_SHA256)
+            self.assertIsNone(normalize_optional_sha256("   "))
+            with self.assertRaises(SecurityBoundaryError) as ctx_sha:
+                normalize_optional_sha256("not-a-valid-sha256")
+            self.assertEqual(ctx_sha.exception.code, "INVALID_SHA256")
+
+        with self.subTest("host_binary_ownership_and_symlink_chain_validation"):
+            def mk_stat(mode: int, uid: int = 0) -> os.stat_result:
+                return os.stat_result((mode, 1, 1, 1, uid, 0, 128, 0, 0, 0))
+
+            fake_fs: dict[str, tuple[str, os.stat_result]] = {
+                "/": ("/", mk_stat(stat.S_IFDIR | 0o755, 0)),
+                "/usr": ("/usr", mk_stat(stat.S_IFDIR | 0o755, 0)),
+                "/usr/bin": ("/usr/bin", mk_stat(stat.S_IFDIR | 0o755, 0)),
+                "/usr/bin/docker-compose": ("/usr/bin/docker-compose", mk_stat(stat.S_IFREG | 0o755, 0)),
+                "/bin": ("/usr/bin", mk_stat(stat.S_IFLNK | 0o777, 0)),
+                "/bin/docker-compose": ("/usr/bin/docker-compose", mk_stat(stat.S_IFLNK | 0o777, 0)),
+                "/tmp": ("/tmp", mk_stat(stat.S_IFDIR | 0o1777, 0)),
+                "/tmp/evil": ("/tmp/evil", mk_stat(stat.S_IFREG | 0o755, 0)),
+                "/usr/bin/sym": ("/tmp/evil", mk_stat(stat.S_IFLNK | 0o777, 0)),
+                "/usr/bin/nonroot": ("/usr/bin/nonroot", mk_stat(stat.S_IFREG | 0o755, 1000)),
+                "/usr/bin/writable": ("/usr/bin/writable", mk_stat(stat.S_IFREG | 0o775, 0)),
+                "/usr/bin/suid": ("/usr/bin/suid", mk_stat(stat.S_IFREG | 0o4755, 0)),
+            }
+            with (
+                mock.patch("hub.services.dockerctl_service.os.lstat", side_effect=lambda p, *_: fake_fs[str(p).replace("\\", "/")][1]),
+                mock.patch("hub.services.dockerctl_service.os.path.realpath", side_effect=lambda p, *_: fake_fs.get(str(p).replace("\\", "/"), (str(p), None))[0]),
+                mock.patch("hub.services.dockerctl_service.os.access", return_value=True),
+            ):
+                self.assertTrue(_is_trusted_host_compose_binary("/usr/bin/docker-compose", TRUSTED_EXTERNAL_COMPOSE_DIRS, enforce_posix_ownership=True))
+                self.assertTrue(_is_trusted_host_compose_binary("/bin/docker-compose", TRUSTED_EXTERNAL_COMPOSE_DIRS, enforce_posix_ownership=True))
+                for bad_p in ("/tmp/evil", "/usr/bin/sym", "/usr/bin/nonroot", "/usr/bin/writable", "/usr/bin/suid", "rel/compose"):
+                    self.assertFalse(_is_trusted_host_compose_binary(bad_p, TRUSTED_EXTERNAL_COMPOSE_DIRS, enforce_posix_ownership=True))
+                self.assertFalse(_is_trusted_host_compose_binary("/usr/bin/docker-compose", TRUSTED_EXTERNAL_COMPOSE_DIRS, exclude_dir=Path("/usr/bin"), enforce_posix_ownership=True))
+
+    def test_compose_engine_install_verify_tamper_and_http_lifecycle(self) -> None:
+        def make_elf(ei_class: int = 2, ei_data: int = 1, e_machine: int = 183) -> bytes:
+            hdr = bytearray(64)
+            hdr[0:4], hdr[4], hdr[5] = b"\x7fELF", ei_class, ei_data
+            hdr[18:20] = int(e_machine).to_bytes(2, "little" if ei_data == 1 else "big")
+            return bytes(hdr)
+
+        arm64_elf, x86_elf = make_elf(2, 1, 183), make_elf(2, 1, 62)
+        arm64_sha, x86_sha = hashlib.sha256(arm64_elf).hexdigest(), hashlib.sha256(x86_elf).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data" / "app").mkdir(parents=True)
+            compose_bin_dir, compose_dir = root / "plugin-bin", root / "dk-compose"
+
+            native_path: list[str | None] = [None]
+            native_ok, ext_path, smoke_rc = [False], [None], [0]
+            recorded_cmds: list[list[str]] = []
+            dl_calls = [0]
+            dl_payload: list[tuple[bytes, str | None]] = [(arm64_elf, None)]
+
+            def fake_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(argv))
+                if argv == ["/usr/libexec/docker/cli-plugins/docker-compose", "version"]:
+                    return (0, "Docker Compose version v2.29.7\n", "") if native_ok[0] else (125, "", "not found")
+                if len(argv) == 2 and argv[1] == "version":
+                    return (smoke_rc[0], "", "exec error") if smoke_rc[0] else (0, f"Docker Compose version {DEFAULT_COMPOSE_VERSION}\n", "")
+                return 0, "", ""
+
+            def fake_dl(url: str, dest_tmp: Path, max_bytes: int) -> tuple[str, int, str]:
+                dl_calls[0] += 1
+                payload, override = dl_payload[0]
+                dest_tmp.write_bytes(payload)
+                return override or hashlib.sha256(payload).hexdigest(), len(payload), url
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-st", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001",
+                cmd_runner=fake_runner, external_compose_which=lambda: ext_path[0], compose_downloader=fake_dl, http_long_op_wait_sec=5.0,
+                trusted_compose_sha256s={arm64_sha}, native_compose_plugin_finder=lambda: native_path[0],
+                trusted_host_compose_verifier=lambda p, _d, **_: str(p) in {"/data/docker/docker", "/usr/bin/docker-compose", "/usr/libexec/docker/cli-plugins/docker-compose"},
+            )
+            valid_yaml = "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/app:/app:ro\n"
+
+            with self.subTest("native_finder_bypasses_docker_config_and_missing_engine_fails_closed"):
+                self.assertEqual(DockerCtlBackend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
+                with mock.patch.dict("os.environ", {"HOME": "/tmp/evil-home", "DOCKER_CONFIG": "/tmp/custom-dcfg"}, clear=False):
+                    self.assertEqual(dk._default_find_trusted_native_compose_plugin(), "/usr/libexec/docker/cli-plugins/docker-compose")
+                self.assertEqual((dk.detect_compose_engine()["available"], recorded_cmds), (False, []))
+                with self.assertRaises(SecurityBoundaryError) as ctx_miss:
+                    dk.deploy_compose_stack(stack_name="demo", yaml_text=valid_yaml)
+                self.assertEqual(ctx_miss.exception.code, "COMPOSE_ENGINE_MISSING")
+
+            with self.subTest("sha256_untrusted_digest_elf_arch_and_smoke_gates"):
+                for pay, exp_c in (((x86_elf, None), "COMPOSE_SHA256_MISMATCH"), ((x86_elf, arm64_sha), "COMPOSE_SHA256_MISMATCH")):
+                    dl_payload[0] = pay
+                    with self.assertRaises(SecurityBoundaryError) as ctx_e:
+                        dk.install_compose_engine(source_mode="official")
+                    self.assertEqual(ctx_e.exception.code, exp_c)
+                with self.assertRaises(SecurityBoundaryError) as ctx_ut:
+                    dk.install_compose_engine(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha)
+                self.assertEqual((ctx_ut.exception.code, dl_calls[0]), ("COMPOSE_UNTRUSTED_DIGEST", 2))
+                with self.assertRaises(SecurityBoundaryError) as ctx_ut_op:
+                    dk.start_compose_engine_install_operation(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha, wait_timeout_sec=1.0)
+                self.assertEqual(ctx_ut_op.exception.code, "COMPOSE_UNTRUSTED_DIGEST")
+
+                dk_x86 = DockerCtlBackend(state_dir=root / "dk-x86", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_runner, compose_downloader=fake_dl, trusted_compose_sha256s={x86_sha})
+                dl_payload[0] = (x86_elf, None)
+                with self.assertRaises(SecurityBoundaryError) as ctx_arch:
+                    dk_x86.install_compose_engine(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha)
+                self.assertEqual(ctx_arch.exception.code, "COMPOSE_BINARY_INVALID_ARCH")
+                bad_f = root / "sh.bin"; bad_f.write_bytes(b"#!/bin/sh\n")
+                with self.assertRaises(SecurityBoundaryError):
+                    verify_elf64_aarch64_binary(bad_f)
+
+                dl_payload[0] = (arm64_elf, None)
+                smoke_rc[0] = 126
+                with self.assertRaises(SecurityBoundaryError) as ctx_smk:
+                    dk.install_compose_engine(source_mode="official")
+                self.assertEqual(ctx_smk.exception.code, "COMPOSE_ENGINE_SMOKE_FAILED")
+
+            with self.subTest("install_native_direct_exec_tamper_block_and_external_binary"):
+                smoke_rc[0] = 0
+                dl_payload[0] = (arm64_elf, None)
+                inst_r = dk.install_compose_engine(source_mode="official")
+                self.assertEqual((inst_r["composeEngine"]["source"], inst_r["composeEngine"]["managedTrusted"]), ("managed_binary", True))
+                managed_bin = compose_bin_dir / "docker-compose"
+                if os.name == "posix":
+                    self.assertEqual(managed_bin.stat().st_mode & 0o777, 0o755)
+                recorded_cmds.clear()
+                dk.deploy_compose_stack(stack_name="demo", yaml_text=valid_yaml)
+                self.assertEqual([c[0] for c in recorded_cmds if "-p" in c and "up" in c], [str(managed_bin)])
+
+                native_path[0], native_ok[0] = "/usr/libexec/docker/cli-plugins/docker-compose", True
+                recorded_cmds.clear()
+                nat_det = dk.detect_compose_engine()
+                self.assertEqual((nat_det["source"], nat_det["binaryPath"]), ("native_plugin", "/usr/libexec/docker/cli-plugins/docker-compose"))
+                dk.deploy_compose_stack(stack_name="demo-native", yaml_text=valid_yaml)
+                self.assertEqual([c[0] for c in recorded_cmds if "-p" in c and "up" in c], ["/usr/libexec/docker/cli-plugins/docker-compose"])
+                self.assertFalse(any(c[:2] == ["/data/docker/docker", "compose"] for c in recorded_cmds))
+                native_path[0], native_ok[0] = None, False
+
+                managed_bin.write_bytes(b"#!/bin/sh\ntampered\n")
+                recorded_cmds.clear()
+                self.assertFalse(dk.detect_compose_engine()["managedTrusted"])
+                with self.assertRaises(SecurityBoundaryError) as ctx_tamp:
+                    dk.deploy_compose_stack(stack_name="demo", yaml_text=valid_yaml)
+                self.assertEqual((ctx_tamp.exception.code, recorded_cmds), ("COMPOSE_ENGINE_UNTRUSTED", []))
+                self.assertTrue(dk.uninstall_compose_engine()["removed"])
+
+                ext_path[0] = "/tmp/docker-compose"
+                self.assertEqual(dk.detect_compose_engine()["source"], "missing")
+                ext_path[0] = "/usr/bin/docker-compose"
+                self.assertEqual(dk.detect_compose_engine()["source"], "external_binary")
+                ext_path[0] = None
+
+            with self.subTest("http_compose_engine_install_and_uninstall"):
+                ui_dir = root / "dk-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+                srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    toks = _bootstrap_http_tokens(srv.server_address[1])
+                    hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+                    self.assertEqual(_http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "custom", "url": "https://mirror.example.com/c", "sha256": x86_sha, "waitTimeoutSec": 5}, hdrs), (403, {"ok": False, "errorCode": "COMPOSE_UNTRUSTED_DIGEST", "error": mock.ANY}))
+                    st_i, b_i = _http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "custom", "url": "https://mirror.example.com/c", "sha256": arm64_sha, "waitTimeoutSec": 5}, hdrs)
+                    self.assertEqual((st_i, b_i["composeEngine"]["source"]), (200, "managed_binary"))
+                    st_u, b_u = _http_post_json(f"{toks['base']}/api/compose/engine/uninstall", {}, hdrs)
+                    self.assertEqual((st_u, b_u["composeEngine"]["source"]), (200, "missing"))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_image_timestamp_parsing_and_log_tail_128kib_cap(self) -> None:
+        ts_utc = _parse_iso_timestamp_ms("2026-11-02 02:20:30 +0000 UTC")
+        for s in ("2026-11-02 10:20:30 +0800 CST", "2026-11-02T02:20:30Z", "2026-11-02T10:20:30+08:00", "2026-11-01 21:20:30 -0500 EST"):
+            self.assertEqual(_parse_iso_timestamp_ms(s), ts_utc)
+        self.assertEqual(_parse_iso_timestamp_ms("not-a-timestamp"), 0)
+
+        tracemalloc.start()
+        try:
+            rc, out, err = _default_cmd_runner(
+                [sys.executable, "-c", "import sys; sys.stdout.write('A' * (3 * 1024 * 1024 - 8) + 'TAILMARK'); sys.stdout.flush()"],
+                10.0, max_stdout_bytes=128 * 1024, max_stderr_bytes=32 * 1024,
+            )
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((rc, err, out.endswith("TAILMARK")), (0, "", True))
+        self.assertLessEqual(len(out.encode("utf-8")), 128 * 1024)
+        self.assertLess(peak_bytes, 1024 * 1024)
+
+    def test_unmounted_pool_and_stats_timeout_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unmounted_stub = root / "unmounted-pool"
+            unmounted_stub.mkdir()
+            dk_unm = DockerCtlBackend(
+                state_dir=root / "unm-st", compose_dir=root / "unm-cmp", pool_mount=unmounted_stub, owner_id="u10001",
+                cmd_runner=lambda _a, _t: (0, "", ""), require_pool_mount=True, mount_checker=lambda _p: False,
+                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
+            )
+            with self.assertRaises(SecurityBoundaryError) as ctx_unm:
+                dk_unm.deploy_compose_stack(stack_name="media", yaml_text="name: media\nservices:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/app:/data\n")
+            self.assertEqual((ctx_unm.exception.code, ctx_unm.exception.status, list(unmounted_stub.iterdir())), ("DATA_POOL_NOT_READY", 503, []))
+
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            dk_to = DockerCtlBackend(
+                state_dir=root / "to-st", compose_dir=root / "to-cmp", pool_mount=pool_mount, owner_id="u10001",
+                cmd_runner=lambda cmd, _t: (0, json.dumps({"ID": "abc123456789", "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", "") if cmd[1] == "ps" else (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "timeout", 504)) if cmd[1] in ("stats", "inspect") else (0, "", ""),
+            )
+            try:
+                ctrs = dk_to.list_containers()
+                self.assertEqual((len(ctrs), ctrs[0]["restartPolicy"]), (1, "no"))
+            finally:
+                dk_to.close()
+
+    def test_async_compose_operations_pull_singleflight_and_overview_lite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            cmp_entered, cmp_release = threading.Event(), threading.Event()
+            pull_entered, pull_release = threading.Event(), threading.Event()
+            cmp_mode, pull_mode = ["slow_fail"], ["slow_ok"]
+
+            def op_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if "-f" in argv and "up" in argv:
+                    if cmp_mode[0] in ("slow_fail", "slow_ok"):
+                        cmp_entered.set(); cmp_release.wait(timeout=5.0)
+                        if cmp_mode[0] == "slow_fail":
+                            return 1, "", "Bind for 0.0.0.0:8080 failed: port is already allocated"
+                    return 0, "", ""
+                if len(argv) > 1 and argv[1] == "pull":
+                    if pull_mode[0] == "slow_ok":
+                        pull_entered.set(); pull_release.wait(timeout=5.0)
+                    return 0, "", ""
+                if len(argv) > 1 and argv[1] == "images":
+                    return 0, json.dumps({"ID": "sha256:" + "9" * 64, "Repository": "alpine", "Tag": "3.20", "Size": "7MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"}) + "\n", ""
+                return 0, "", ""
+
+            dk_op = DockerCtlBackend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            ui_dir = root / "op-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk_op, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                toks = _bootstrap_http_tokens(srv.server_address[1])
+                get_h = {"X-Dockerctl-Session": toks["sess"]}
+                post_h = {**get_h, "X-CSRF-Token": toks["csrf"]}
+
+                with self.subTest("async_slow_fail_nonblocking_overview_and_poll"):
+                    st_a, acc = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "slow-fail", "yaml": "name: slow-fail\nservices:\n  app:\n    image: alpine:3.20\n"}, post_h)
+                    self.assertEqual((st_a, acc["operationStatus"]), (202, "running"))
+                    self.assertTrue(cmp_entered.wait(timeout=2.0))
+                    t0 = time.monotonic()
+                    with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=2) as r_ov:
+                        ov_mid = json.loads(r_ov.read().decode("utf-8"))
+                    self.assertLess(time.monotonic() - t0, 1.0)
+                    self.assertEqual([u["name"] for u in ov_mid["unconfirmedComposeDeployments"]], ["slow-fail"])
+                    cmp_release.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/operations?id={acc['operationId']}", headers=get_h), timeout=2) as rp:
+                            op_res = json.loads(rp.read().decode("utf-8"))
+                        if op_res["operationStatus"] != "running":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual((op_res["operationStatus"], op_res["errorCode"]), ("failed", "PORT_CONFLICT"))
+
+                with self.subTest("pull_singleflight_429_and_lightweight_overview_operations"):
+                    st_p, _p_acc = _http_post_json(f"{toks['base']}/api/images/pull", {"image": "alpine:3.20"}, post_h)
+                    self.assertEqual(st_p, 202)
+                    self.assertTrue(pull_entered.wait(timeout=2.0))
+                    with self.assertRaises(SecurityBoundaryError) as ctx_pull:
+                        dk_op.pull_image(image_ref="jellyfin/jellyfin:10.9.11")
+                    self.assertEqual(ctx_pull.exception.code, "PULL_IN_PROGRESS")
+                    pull_release.set()
+
+                    dk_op.http_long_op_wait_sec = 5.0
+                    cmp_mode[0] = "fast"
+                    with mock.patch.object(dockerctl_service, "audit_and_rewrite_compose_yaml", wraps=dockerctl_service.audit_and_rewrite_compose_yaml) as spy:
+                        st_f, f_doc = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "lite", "yaml": "name: lite\nservices:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/Apps/lite:/data\n"}, post_h)
+                    self.assertEqual((st_f, spy.call_count, f_doc["stackName"]), (200, 1, "lite"))
+                    with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=2) as r_ov2:
+                        ov2 = json.loads(r_ov2.read().decode("utf-8"))
+                    with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/operations", headers=get_h), timeout=2) as r_ops:
+                        self.assertEqual(json.loads(r_ops.read().decode("utf-8"))["operations"], ov2["operations"])
+                    for item in ov2["operations"]:
+                        self.assertNotIn("result", item)
+                        self.assertNotIn("images", item)
+            finally:
+                cmp_release.set(); pull_release.set(); srv.shutdown(); srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

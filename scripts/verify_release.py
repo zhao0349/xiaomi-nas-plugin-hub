@@ -51,7 +51,6 @@ FORBIDDEN_NAMES = {
     "native-access.json",
     "lan-auth.json",
     "revoked-sessions.json",
-    "risk-freeze.json",
     "trusted-login-sources.json",
     "webdav-secrets.json",
     "cloudsync-state.json",

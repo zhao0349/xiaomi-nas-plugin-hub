@@ -529,6 +529,8 @@ export interface DockerComposeEngineStatus {
   source: DockerComposeEngineSource;
   version: string;
   managedInstalled: boolean;
+  managedTrusted?: boolean;
+  managedUntrustedReason?: string;
   canUninstallManaged: boolean;
   binaryPath: string;
   managedBinaryPath: string;
@@ -570,6 +572,12 @@ export function normalizeDockerComposeEnginePayload(
     source,
     version: String(obj.version ?? ''),
     managedInstalled: Boolean(obj.managedInstalled),
+    managedTrusted:
+      obj.managedTrusted !== undefined ? Boolean(obj.managedTrusted) : undefined,
+    managedUntrustedReason:
+      typeof obj.managedUntrustedReason === 'string'
+        ? obj.managedUntrustedReason
+        : '',
     canUninstallManaged:
       obj.canUninstallManaged !== undefined
         ? Boolean(obj.canUninstallManaged)

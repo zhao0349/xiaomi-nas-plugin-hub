@@ -1,0 +1,929 @@
+"""Consolidated Hub installer, signing, registry, catalog packaging, and cleanup tests."""
+
+from __future__ import annotations
+
+import contextlib
+import http.cookiejar
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import hub.installer as installer_mod
+from hub import cli as hub_cli
+from hub.installer import (
+    DEFAULT_HUB_RESTORE_TEMPLATE,
+    HUB_RESTORE_TEMPLATE_PATH,
+    HubError,
+    HubInstaller,
+    _link_or_copy_dir,
+)
+from hub.manifest import compare_semver, load_verified_catalog, validate_manifest
+from hub.registry import RegistryCoordinator, RegistryError
+from hub.server import HubWebServer
+from hub.signing import (
+    SignatureError,
+    ensure_signing_key,
+    validate_rel_posix_path,
+    extract_verified_bundle,
+)
+from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle
+from scripts.verify_release import FORBIDDEN_NAMES, VerificationError, verify_release_catalog
+from tests._helpers import (
+    REPO_ROOT,
+    build_sample_catalog,
+    create_fake_market_checkout,
+    create_fake_minas_checkout,
+    json_request,
+)
+
+M5C_PLUGIN_IDS = (
+    "dockerctl",
+    "pcbackup",
+    "webdav",
+    "qbittorrent",
+    "motrix",
+    "115sync",
+    "aliyundrivesync",
+)
+
+
+class HubInstallerTest(unittest.TestCase):
+    _shared_tmp: tempfile.TemporaryDirectory[str]
+    _minas_dir: Path
+    _market_dir: Path
+    _full_catalog_dir: Path
+    _full_pub_key: Path
+    _signing_key: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._shared_tmp = tempfile.TemporaryDirectory()
+        base = Path(cls._shared_tmp.name)
+        cls._minas_dir = create_fake_minas_checkout(base)
+        cls._market_dir = create_fake_market_checkout(base)
+        cls._signing_key = base / "keys" / "signing.pem"
+        cls._full_catalog_dir = base / "full-catalog"
+        build_catalog(
+            minas_dir=cls._minas_dir,
+            market_dir=cls._market_dir,
+            output_dir=cls._full_catalog_dir,
+            signing_key=cls._signing_key,
+            create_key=True,
+            allow_unverified_source=True,
+        )
+        cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._shared_tmp.cleanup()
+
+    def test_catalog_signature_tamper_and_bundle_zip_slip_guards(self) -> None:
+        with self.subTest("zip_slip_path_validation"):
+            for bad_member in (
+                r"..\..\evil.txt",
+                r"sub\..\..\evil.txt",
+                "C:evil.txt",
+                "C:/evil.txt",
+                "dir/file\x00.txt",
+                "dir/file\n.txt",
+                "/etc/passwd",
+                "../escape.txt",
+                "",
+            ):
+                with self.assertRaises(SignatureError, msg=bad_member):
+                    validate_rel_posix_path(bad_member)
+            self.assertEqual(validate_rel_posix_path("runtime/server.py").as_posix(), "runtime/server.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with self.subTest("detached_ed25519_tamper_detection"):
+                cat_dir, pub_key = build_sample_catalog(work)
+                loaded = load_verified_catalog(cat_dir, pub_key)
+                self.assertEqual(loaded["packages"][0]["id"], "demoapp")
+
+                (cat_dir / "catalog.json").write_text(
+                    (cat_dir / "catalog.json").read_text(encoding="utf-8").replace("0.1.0", "9.9.9"),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(SignatureError):
+                    load_verified_catalog(cat_dir, pub_key)
+
+            with self.subTest("forged_zip_bomb_and_posix_mode_extraction"):
+                bomb_zip = work / "forged.zip"
+                payload = b"A" * 16384
+                with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                    zf.writestr("runtime/data.bin", payload)
+                raw = bytearray(bomb_zip.read_bytes())
+                orig_le = struct.pack("<I", len(payload))
+                self.assertEqual(raw.count(orig_le), 2)
+                bomb_zip.write_bytes(bytes(raw).replace(orig_le, struct.pack("<I", 10)))
+                for max_b in (4096, 32768):
+                    with self.assertRaises(SignatureError):
+                        extract_verified_bundle(bomb_zip, work / f"stage-{max_b}", max_expanded_bytes=max_b)
+
+                ok_zip = work / "ok.zip"
+                with zipfile.ZipFile(ok_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zi = zipfile.ZipInfo("runtime/run.sh")
+                    zi.external_attr = (0o100755 & 0xFFFF) << 16
+                    zf.writestr(zi, b"#!/bin/sh\necho ok\n")
+                stage_ok = work / "stage-ok"
+                extract_verified_bundle(ok_zip, stage_ok, max_expanded_bytes=4096)
+                if os.name != "nt":
+                    self.assertEqual(os.stat(stage_ok / "runtime/run.sh").st_mode & 0o777, 0o755)
+
+    def test_registry_coordination_conflicts_symlinks_and_concurrent_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps({"baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "version": "2.0.0", "port": "9000"}}}),
+                encoding="utf-8",
+            )
+            coord = RegistryCoordinator(reg_path, nas_root / "run/lock/test.lock")
+            data = coord.load()
+
+            with self.subTest("conflicts_and_symlink_guards"):
+                for bad_manifest in (
+                    {"id": "x1", "pluginId": 1, "port": 19999},
+                    {"id": "x2", "pluginId": 12999, "port": 9000},
+                ):
+                    with self.assertRaises(RegistryError):
+                        coord.check_conflicts(data, bad_manifest["id"], bad_manifest["pluginId"], bad_manifest["port"])
+
+                target_f = work / "outside.txt"
+                target_f.write_text("secret", encoding="utf-8")
+                try:
+                    (work / "sym.lock").symlink_to(target_f)
+                    (work / "sym.list").symlink_to(target_f)
+                    can_symlink = True
+                except OSError:
+                    can_symlink = False
+                if can_symlink:
+                    with self.assertRaises(RegistryError):
+                        RegistryCoordinator(work / "real.list", work / "sym.lock").load()
+                    with self.assertRaises(RegistryError):
+                        RegistryCoordinator(work / "sym.list", work / "real.lock").restore_plugin_entry("demoapp", None)
+
+            with self.subTest("concurrent_writer_preserved_on_failed_install_and_upgrade"):
+                cat_dir, pub_key = build_sample_catalog(work, version="0.1.0")
+                inst = HubInstaller(cat_dir, pub_key, user_id="10001", root=nas_root, execute_system=False)
+
+                def _concurrent_nginx_fail(cmd: list[str]) -> None:
+                    if cmd == ["nginx", "-t"]:
+                        inst.registry.upsert_plugin({"id": "otherapp", "name": "并发插件", "version": "1.0", "pluginId": 13001, "port": 19301, "registry": {}}, "u10001")
+                        raise HubError("nginx -t failed")
+
+                with patch.object(inst, "_run_cmd", side_effect=_concurrent_nginx_fail):
+                    with self.assertRaises(HubError):
+                        inst.install("demoapp")
+                reg_fail = json.loads(reg_path.read_text(encoding="utf-8"))
+                self.assertIn("baidupan", reg_fail)
+                self.assertIn("otherapp", reg_fail)
+                self.assertNotIn("demoapp", reg_fail)
+
+                inst.install("demoapp")
+                cat_v2, pub_v2 = build_sample_catalog(work / "v2", version="0.2.0")
+                inst_v2 = HubInstaller(cat_v2, pub_v2, user_id="10001", root=nas_root, execute_system=False)
+                with patch("hub.installer.atomic_write_json", side_effect=OSError("disk full")):
+                    with self.assertRaises(HubError):
+                        inst_v2.install("demoapp")
+                self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8"))["demoapp"]["info"]["version"], "0.1.0")
+
+    def test_release_gate_ui_closures_tamper_and_secret_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_copy = work / "full-cat"
+            shutil.copytree(self._full_catalog_dir, cat_copy)
+
+            with self.subTest("ui_closures_and_release_gate"):
+                verified = verify_release_catalog(cat_copy, repo_root=REPO_ROOT)
+                self.assertEqual(verified["packageCount"], 8)
+                by_id = {p["id"]: p for p in json.loads((cat_copy / "catalog.json").read_text(encoding="utf-8"))["packages"]}
+                for pid in M5C_PLUGIN_IDS:
+                    with zipfile.ZipFile(cat_copy / by_id[pid]["bundle"]) as zf:
+                        names = set(zf.namelist())
+                    for rel in ("ui/index.html", "ui/styles.css", "ui/theme-init.js", f"ui/assets/{pid}.js"):
+                        self.assertIn(rel, names, f"{pid} missing {rel}")
+
+            with self.subTest("checksum_rogue_files_forbidden_names_and_private_key_scan"):
+                icon_f = cat_copy / "icons" / "devicemanager.png"
+                orig_icon = icon_f.read_bytes()
+                icon_f.write_bytes(orig_icon + b"x")
+                with self.assertRaisesRegex(VerificationError, "Checksum mismatch"):
+                    verify_release_catalog(cat_copy, repo_root=None)
+                icon_f.write_bytes(orig_icon)
+
+                for rogue_rel in ("bundles/verification.json", "icons/SHA256SUMS.txt"):
+                    rp = cat_copy / rogue_rel
+                    rp.write_text("stray", encoding="utf-8")
+                    with self.assertRaisesRegex(VerificationError, "SHA256SUMS.txt file list mismatch"):
+                        verify_release_catalog(cat_copy, repo_root=None)
+                    rp.unlink()
+
+                fake_repo = work / "fake-repo"
+                fake_repo.mkdir()
+                (fake_repo / "gateway-proxy-token").write_text("secret", encoding="utf-8")
+                with self.assertRaisesRegex(VerificationError, "forbidden file name"):
+                    verify_release_catalog(cat_copy, repo_root=fake_repo)
+                (fake_repo / "gateway-proxy-token").unlink()
+                (fake_repo / "leaked.txt").write_bytes(b"-----BEGIN " + b"EC PRIVATE KEY-----\nx\n")
+                with self.assertRaisesRegex(VerificationError, "private_key"):
+                    verify_release_catalog(cat_copy, repo_root=fake_repo)
+                self.assertIn("lan-auth.json", FORBIDDEN_NAMES)
+
+    def test_webdav_rclone_binary_verification_and_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            market_rclone = create_fake_market_checkout(work / "mkt-rc")
+            rc_cat = work / "rc-cat"
+            rc_key = work / "keys" / "rc.pem"
+            ensure_signing_key(rc_key, rc_cat / "repository-public.pem", create=True)
+            webdav_adapter = REPO_ROOT / "adapters" / "webdav"
+            with self.assertRaisesRegex(RuntimeError, "Missing verified Linux ARM64 rclone binary"):
+                build_plugin_bundle(adapter_dir=webdav_adapter, upstream_root=market_rclone, catalog_dir=rc_cat, signing_key=rc_key, allow_unverified_source=False, allow_missing_rclone=False)
+            rclone_bin = market_rclone / "projects/xiaomi-webdav-plugin/bin/rclone"
+            rclone_bin.parent.mkdir(parents=True, exist_ok=True)
+            rclone_bin.write_bytes(b"\x7fELF" + b"\x00" * 32)
+            with self.assertRaisesRegex(RuntimeError, "rclone binary SHA-256 mismatch"):
+                build_plugin_bundle(adapter_dir=webdav_adapter, upstream_root=market_rclone, catalog_dir=rc_cat, signing_key=rc_key, allow_unverified_source=False, allow_missing_rclone=False)
+            pkg_rc = build_plugin_bundle(adapter_dir=webdav_adapter, upstream_root=market_rclone, catalog_dir=rc_cat, signing_key=rc_key, allow_unverified_source=True)
+            with zipfile.ZipFile(rc_cat / pkg_rc["bundle"]) as zf:
+                self.assertEqual((zf.getinfo("runtime/bin/rclone").external_attr >> 16) & 0o777, 0o755)
+
+    def test_build_catalog_atomic_swap_and_interrupted_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "cat-ops"
+            out_dir.mkdir()
+            (out_dir / "README.txt").write_text("keep me", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Signing private key must reside outside"):
+                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=out_dir / "k.pem", create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager"])
+            ext_key = work / "keys" / "ops.pem"
+            with self.assertRaisesRegex(RuntimeError, "non-catalog entries"):
+                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager"])
+            self.assertEqual((out_dir / "README.txt").read_text(encoding="utf-8"), "keep me")
+            shutil.rmtree(out_dir)
+
+            build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager", "dockerctl"])
+            build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager"])
+            self.assertFalse((out_dir / "bundles/dockerctl-1.0.0-hub.2.bundle.zip").exists())
+
+            backup_dir = out_dir.parent / f".{out_dir.name}.catalog-backup"
+            real_rename, calls = os.rename, 0
+            def _ctrl_c(src: object, dst: object) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise KeyboardInterrupt("Ctrl+C")
+                real_rename(src, dst)
+            with patch("scripts.build_catalog.os.rename", side_effect=_ctrl_c):
+                with self.assertRaises(KeyboardInterrupt):
+                    build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager", "dockerctl"])
+            self.assertFalse(backup_dir.exists())
+            verify_release_catalog(out_dir, repo_root=None)
+
+            # SIGKILL orphan recovery before upstream check & ambiguous recovery refusal
+            real_rename(out_dir, backup_dir)
+            out_dir.mkdir()
+            with self.assertRaises(RuntimeError):
+                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=False, plugin_ids=["devicemanager"])
+            self.assertFalse(backup_dir.exists())
+            real_rename(out_dir, backup_dir)
+            out_dir.mkdir()
+            (out_dir / "catalog.json").write_text('{"corrupt":true}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
+                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager"])
+            self.assertTrue(backup_dir.is_dir())
+            verify_release_catalog(backup_dir, repo_root=None)
+
+    def test_semver_comparison_and_restore_template_sync(self) -> None:
+        self.assertEqual(compare_semver("1.0.0", "2.0.0"), -1)
+        self.assertEqual(compare_semver("0.2.0-rc5", "0.2.0"), -1)
+        self.assertEqual(compare_semver("1.0.0-rc10", "1.0.0-rc2"), -1)
+        self.assertEqual(compare_semver("1.0.0-rc1", "1.0.0-rc.1"), 1)
+        self.assertEqual(DEFAULT_HUB_RESTORE_TEMPLATE.strip(), HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8").strip())
+
+    def test_all_eight_plugins_install_coexist_catalog_status_boot_restore_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps({
+                    "baidupan": {"status": "running", "info": {"plugin": "baidupan", "name": "百度网盘", "id": 1, "port": "9000"}},
+                    "xunlei": {"status": "running", "info": {"plugin": "xunlei", "name": "迅雷下载", "id": 2, "port": "9001"}},
+                    "webdav": {"status": "running", "info": {"plugin": "webdav", "name": "WebDAV", "id": 11003, "version": "0.1.9", "port": "18120"}},
+                }),
+                encoding="utf-8",
+            )
+            persisted = [
+                nas_root / "data/plugin/xiaomi-device-manager/state/history.json",
+                nas_root / "data/backup/plugins/dockerctl/compose/p/docker-compose.yml",
+                nas_root / "data/backup/plugins/pcbackup/state/jobs.json",
+                nas_root / "data/backup/plugins/motrix/state/download-state.json",
+                nas_root / "data/plugin/motrix/engine-config/operator-token",
+                nas_root / "data/plugin/webdav/data/settings.json",
+            ]
+            for pf in persisted:
+                pf.parent.mkdir(parents=True, exist_ok=True)
+                pf.write_text('{"keep":true}\n', encoding="utf-8")
+
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            for pid in ("devicemanager", "dockerctl", "pcbackup"):
+                self.assertTrue(inst.install(pid)["ok"])
+
+            with self.subTest("catalog_status_six_states"):
+                dk_st = json.loads((inst.state_dir / "dockerctl.json").read_text(encoding="utf-8"))
+                dk_st["manifest"]["version"] = "0.9.0-hub.1"
+                (inst.state_dir / "dockerctl.json").write_text(json.dumps(dk_st), encoding="utf-8")
+                pcb_st = json.loads((inst.state_dir / "pcbackup.json").read_text(encoding="utf-8"))
+                pcb_st["manifest"]["version"] = "2.0.0"
+                (inst.state_dir / "pcbackup.json").write_text(json.dumps(pcb_st), encoding="utf-8")
+
+                status = inst.catalog_status()
+                self.assertEqual([c["id"] for c in status["categories"]], ["monitoring", "container", "backup", "download", "files"])
+                by_id = {p["id"]: p for p in status["packages"]}
+                self.assertEqual(by_id["devicemanager"]["status"], "installed")
+                self.assertEqual(by_id["dockerctl"]["status"], "update_available")
+                self.assertEqual(by_id["pcbackup"]["status"], "rollback_available")
+                self.assertEqual(by_id["webdav"]["status"], "external")
+                self.assertEqual(by_id["motrix"]["status"], "not_installed")
+                inst.registry.remove_plugin("devicemanager")
+                self.assertEqual(next(p for p in inst.catalog_status()["packages"] if p["id"] == "devicemanager")["status"], "entry_missing")
+            inst.install("devicemanager")
+
+            for pid in ALL_PLUGIN_IDS:
+                if pid in ("devicemanager", "dockerctl", "pcbackup", "aliyundrivesync"):
+                    continue
+                self.assertTrue(inst.install(pid)["ok"])
+
+            deployed_hub_cwd = nas_root / "data/plugin/plugin-hub/current"
+            subprocess.run(
+                [sys.executable, "-m", "hub.cli", "--catalog-dir", str(self._full_catalog_dir), "--public-key", str(self._full_pub_key), "--user-id", "u10001", "--root", str(nas_root), "--no-system", "install", "aliyundrivesync"],
+                cwd=deployed_hub_cwd, capture_output=True, text=True, check=True,
+            )
+            restore_unit = (nas_root / "etc/systemd/system/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
+            for svc in ("nginx.service", "xiaomi-dockerctl.service", "xiaomi-pcbackup.service", "motrix-web-proxy.service", "xiaomi-device-manager.service", "xiaomi-webdav.service", "xiaomi-qbittorrent.service", "xiaomi-115-sync.service", "xiaomi-aliyundrive-sync.service"):
+                self.assertIn(svc, restore_unit)
+
+            with self.subTest("hub_installer_preserves_hub_current_on_failure"):
+                hub_current = nas_root / "data/plugin/plugin-hub/current"
+                removed_paths: list[Path] = []
+                orig_rm = installer_mod._remove_path
+                with (
+                    patch.object(installer_mod, "HUB_PACKAGE_DIR", hub_current / "hub"),
+                    patch.object(installer_mod, "_remove_path", side_effect=lambda p: (removed_paths.append(p), orig_rm(p))[1]),
+                    patch.object(inst, "_run_cmd", side_effect=HubError("nginx fail")),
+                ):
+                    with self.assertRaises(HubError):
+                        inst.install("devicemanager")
+                self.assertNotIn(hub_current, removed_paths)
+                self.assertTrue((hub_current / "hub").is_dir())
+
+            with self.subTest("reboot_restore_cli_restores_all_eight"):
+                shutil.rmtree(nas_root / "home/u10001/plugin")
+                shutil.rmtree(nas_root / "data/plugin/www/u10001")
+                reg_path.write_text(json.dumps({"baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}}}), encoding="utf-8")
+                cli_res = subprocess.run(
+                    [sys.executable, "-m", "hub.cli", "--catalog-dir", str(self._full_catalog_dir), "--public-key", str(self._full_pub_key), "--user-id", "u10001", "--root", str(nas_root), "--no-system", "restore"],
+                    cwd=deployed_hub_cwd, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(json.loads(cli_res.stdout.strip())["restored"], sorted(ALL_PLUGIN_IDS))
+
+            with self.subTest("uninstall_all_eight_preserves_official_and_persisted"):
+                for pid in ALL_PLUGIN_IDS:
+                    inst.uninstall(pid)
+                self.assertIn("baidupan", json.loads(reg_path.read_text(encoding="utf-8")))
+                for pf in persisted:
+                    self.assertTrue(pf.is_file(), f"Missing persisted file: {pf}")
+
+    def test_115sync_offline_install_skips_pip_and_probes_unix_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmds_115: list[list[str]] = []
+            inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=Path(tmp) / "nas-115", execute_system=True)
+            with (
+                patch("hub.installer.subprocess.run", return_value=MagicMock(returncode=0, stdout="pip 24.0", stderr="")),
+                patch("hub.installer.urllib.request.urlopen", side_effect=OSError("offline")),
+                patch.object(inst_sys, "_run_cmd", side_effect=lambda c: cmds_115.append(c)),
+                patch.object(inst_sys, "_unit_query", return_value=False),
+                patch.object(inst_sys, "_wait_health", return_value=None),
+                patch.object(inst_sys, "_wait_unix_socket_health") as probe,
+            ):
+                self.assertTrue(inst_sys.install("115sync")["ok"])
+            self.assertEqual([c for c in cmds_115 if "pip" in c], [])
+            probe.assert_called_once()
+
+    def test_adapter_install_rollback_aborts_on_stop_failure(self) -> None:
+        for pid, service_name in (
+            ("dockerctl", "xiaomi-dockerctl.service"),
+            ("pcbackup", "xiaomi-pcbackup.service"),
+            ("motrix", "motrix-web-proxy.service"),
+        ):
+            with self.subTest(plugin=pid), tempfile.TemporaryDirectory() as tmp:
+                nas_root = Path(tmp) / "nas"
+                inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+                unit_path = nas_root / "etc/systemd/system" / service_name
+
+                def _fail_nginx(cmd: list[str]) -> None:
+                    if cmd == ["nginx", "-t"]:
+                        raise HubError("nginx fail")
+
+                with patch.object(inst, "_run_cmd", side_effect=_fail_nginx):
+                    with self.assertRaises(HubError):
+                        inst.install(pid)
+                self.assertFalse(unit_path.exists())
+
+                events: list[str] = []
+                orig_rm = installer_mod._remove_path
+                state_target = inst.state_dir / f"{pid}.json"
+                orig_atomic = installer_mod.atomic_write_json
+
+                def _spy_cmd(cmd: list[str], svc: str = service_name) -> None:
+                    if cmd == ["systemctl", "restart", svc]:
+                        events.append("start")
+                    elif cmd == ["systemctl", "stop", svc]:
+                        self.assertTrue(unit_path.exists())
+                        events.append("stop")
+
+                def _fail_state(p: Path, payload: Any, mode: int = 0o644) -> None:
+                    if p == state_target:
+                        events.append("state_fail")
+                        raise OSError("ENOSPC")
+                    orig_atomic(p, payload, mode=mode)
+
+                with (
+                    patch.object(inst, "_run_cmd", side_effect=_spy_cmd),
+                    patch.object(inst, "_unit_query", return_value=False),
+                    patch("hub.installer._remove_path", side_effect=lambda t: (events.append("rm_unit") if t == unit_path else None, orig_rm(t))[1]),
+                    patch("hub.installer.atomic_write_json", side_effect=_fail_state),
+                ):
+                    with self.assertRaises(HubError):
+                        inst.install(pid)
+                self.assertEqual(events[:4], ["start", "state_fail", "stop", "rm_unit"])
+                self.assertFalse(unit_path.exists())
+
+                def _fail_stop(cmd: list[str], svc: str = service_name) -> None:
+                    if cmd == ["systemctl", "stop", svc]:
+                        raise HubError("stop timed out")
+
+                with (
+                    patch.object(inst, "_run_cmd", side_effect=_fail_stop),
+                    patch("hub.installer.atomic_write_json", side_effect=_fail_state),
+                ):
+                    with self.assertRaisesRegex(HubError, "rollback was aborted"):
+                        inst.install(pid)
+                self.assertTrue(unit_path.is_file())
+
+    def test_manifest_validation_atomic_link_swap_and_fresh_rollback_disables_restore(self) -> None:
+        with self.assertRaises(SignatureError):
+            validate_manifest({
+                "schemaVersion": 1, "id": "demo", "name": "Demo", "version": "1.0.0", "pluginId": 1001, "port": 18888,
+                "paths": {"releaseRoot": "/data/plugin/demo", "uiKey": "demo", "iconName": "demo.icon"},
+                "service": "xiaomi-demo.service", "nginx": "xiaomi-demo.conf", "healthPath": "/healthz",
+                "requirements": "runtime/../outside.txt", "registry": {},
+            })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with self.subTest("atomic_link_or_copy_dir_cleans_temp_slots"):
+                slot = work / "slot/current"
+                ta, tb = work / "a", work / "b"
+                ta.mkdir(); tb.mkdir()
+                _link_or_copy_dir(ta, slot)
+                _link_or_copy_dir(tb, slot)
+                self.assertEqual([p.name for p in slot.parent.iterdir()], ["current"])
+
+            with self.subTest("fresh_install_rollback_disables_newly_enabled_restore_unit"):
+                fresh_root = work / "fresh-root"
+                (fresh_root / "etc/systemd/system").mkdir(parents=True)
+                (fresh_root / "etc/systemd/system/xiaomi-plugin-hub-restore.service").write_text("[Unit]\n", encoding="utf-8")
+                inst_rb = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=fresh_root, execute_system=True)
+                cmds: list[list[str]] = []
+                def _fail_restart(cmd: list[str]) -> None:
+                    cmds.append(list(cmd))
+                    if cmd[:2] == ["systemctl", "restart"]:
+                        raise HubError("restart fail")
+                with (
+                    patch.object(inst_rb, "_unit_query", return_value=False),
+                    patch.object(inst_rb, "_run_cmd", side_effect=_fail_restart),
+                    patch.object(inst_rb, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                ):
+                    with self.assertRaises(HubError):
+                        inst_rb.install("devicemanager")
+                self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
+
+    def test_uninstall_rejects_invalid_ids_manifest_mismatch_and_symlink_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.install("devicemanager")
+            dm_rel = nas_root / "data/plugin/xiaomi-device-manager/releases"
+            rel1 = list(dm_rel.iterdir())
+            time.sleep(0.01)
+            inst.install("devicemanager")
+            rel2 = list(dm_rel.iterdir())
+            self.assertEqual(len(rel2), 1)
+            self.assertNotEqual(rel1[0].name, rel2[0].name)
+
+            with self.subTest("invalid_ids_and_manifest_id_mismatch_rejected"):
+                for bad_id in ("../escape", "demo/app", "", "DEMOAPP"):
+                    with self.assertRaises(HubError):
+                        inst.uninstall(bad_id)
+
+                demo_state = json.loads((inst.state_dir / "devicemanager.json").read_text(encoding="utf-8"))
+                (inst.state_dir / "otherapp.json").write_text(json.dumps(demo_state), encoding="utf-8")
+                with self.assertRaisesRegex(HubError, "manifest id mismatch"):
+                    inst.uninstall("otherapp")
+
+            with self.subTest("symlink_release_dir_and_state_file_fail_closed"):
+                try:
+                    ext = work / "ext-rel"
+                    (ext / rel2[0].name).mkdir(parents=True)
+                    (ext / "keep.txt").write_text("keep", encoding="utf-8")
+                    shutil.rmtree(dm_rel)
+                    dm_rel.symlink_to(ext, target_is_directory=True)
+                    sym_state = inst.state_dir / "symapp.json"
+                    sym_state.symlink_to(inst.state_dir / "devicemanager.json")
+                    can_symlink = True
+                except OSError:
+                    can_symlink = False
+                if can_symlink:
+                    with self.assertRaisesRegex(HubError, "must not be a symlink"):
+                        inst.uninstall("devicemanager")
+                    with self.assertRaisesRegex(HubError, "not managed by Plugin Hub"):
+                        inst.uninstall("symapp")
+                    self.assertEqual((work / "ext-rel/keep.txt").read_text(encoding="utf-8"), "keep")
+
+    @staticmethod
+    def _seed_docker_clean_fixtures(root_dir: Path) -> None:
+        for rel, txt in (
+            ("data/backup/plugins/dockerctl/state/ui.json", '{"theme":"dark"}'),
+            ("data/backup/plugins/dockerctl/compose/app/c.yaml", "services: {}\n"),
+            ("data/plugin/dockerctl/bin/docker-compose", "#!/bin/sh\n"),
+        ):
+            p = root_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(txt, encoding="utf-8")
+
+    def test_clean_mode_tiers_sentinel_protection_and_symlink_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root = Path(tmp) / "nas-root"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
+
+            pool_file = nas_root / "nas/pool0/downloads/movie.mkv"
+            docker_vol = nas_root / "data/docker/volumes/myvol/data.txt"
+            official_state = nas_root / "data/plugin/baidupan/state/keep.txt"
+            for sentinel, txt in ((pool_file, "movie"), (docker_vol, "vol"), (official_state, "official")):
+                sentinel.parent.mkdir(parents=True, exist_ok=True)
+                sentinel.write_text(txt, encoding="utf-8")
+
+            with self.subTest("uninstall_clean_tiers_dockerctl"):
+                inst.install("dockerctl")
+                self._seed_docker_clean_fixtures(nas_root)
+                self.assertEqual(inst.uninstall("dockerctl")["cleanedPaths"], [])
+                self.assertTrue((nas_root / "data/backup/plugins/dockerctl/state/ui.json").is_file())
+
+                inst.install("dockerctl")
+                self.assertEqual(inst.uninstall("dockerctl", clean_mode="config")["cleanedPaths"], ["/data/backup/plugins/dockerctl/state"])
+                self.assertFalse((nas_root / "data/backup/plugins/dockerctl/state").exists())
+                self.assertTrue((nas_root / "data/backup/plugins/dockerctl/compose/app/c.yaml").is_file())
+                self.assertTrue((nas_root / "data/plugin/dockerctl/bin/docker-compose").is_file())
+
+                inst.install("dockerctl")
+                self._seed_docker_clean_fixtures(nas_root)
+                self.assertEqual(
+                    inst.uninstall("dockerctl", clean_mode="all")["cleanedPaths"],
+                    ["/data/backup/plugins/dockerctl/state", "/data/backup/plugins/dockerctl/compose", "/data/plugin/dockerctl/bin"],
+                )
+                self.assertFalse((nas_root / "data/plugin/dockerctl/bin").exists())
+
+            with self.subTest("motrix_qbittorrent_and_devicemanager_clean_targets"):
+                inst.install("motrix")
+                for rel in ("data/backup/plugins/motrix/state/t.json", "data/plugin/motrix/engine-config/aria2.conf"):
+                    p = nas_root / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("x", encoding="utf-8")
+                self.assertEqual(inst.uninstall("motrix", clean_mode="all")["cleanedPaths"], ["/data/backup/plugins/motrix/state", "/data/plugin/motrix/engine-config"])
+                self.assertEqual(inst._resolve_clean_targets("qbittorrent", "config"), ["/data/backup/plugins/qbittorrent/state", "/data/plugin/qbittorrent/engine-config"])
+
+                inst.install("devicemanager")
+                dm_cfg = nas_root / "data/plugin/xiaomi-device-manager/state/config.json"
+                dm_cfg.parent.mkdir(parents=True, exist_ok=True)
+                dm_cfg.write_text("{}", encoding="utf-8")
+                self.assertEqual(inst.uninstall("devicemanager", clean_mode="config")["cleanedPaths"], ["/data/plugin/xiaomi-device-manager/state"])
+
+            self.assertEqual(pool_file.read_text(encoding="utf-8"), "movie")
+            self.assertEqual(docker_vol.read_text(encoding="utf-8"), "vol")
+            self.assertEqual(official_state.read_text(encoding="utf-8"), "official")
+
+            inst.install("dockerctl")
+            self._seed_docker_clean_fixtures(nas_root)
+            with self.subTest("clean_install_rollback_restores_backed_up_config"):
+                inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=True)
+                cmds: list[list[str]] = []
+                def _fail_re(cmd: list[str]) -> None:
+                    cmds.append(list(cmd))
+                    if cmd[:2] == ["systemctl", "restart"]:
+                        raise HubError("restart fail")
+                with (
+                    patch.object(inst_sys, "_unit_query", return_value=False),
+                    patch.object(inst_sys, "_run_cmd", side_effect=_fail_re),
+                    patch.object(inst_sys, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                ):
+                    with self.assertRaisesRegex(HubError, "restart fail"):
+                        inst_sys.install("dockerctl", clean_mode="config")
+                self.assertLess(cmds.index(["systemctl", "stop", "xiaomi-dockerctl.service"]), cmds.index(["systemctl", "restart", "xiaomi-dockerctl.service"]))
+                self.assertEqual((nas_root / "data/backup/plugins/dockerctl/state/ui.json").read_text(encoding="utf-8"), '{"theme":"dark"}')
+
+            with self.subTest("invalid_clean_mode_paths_and_symlink_guards"):
+                with self.assertRaisesRegex(HubError, "Invalid cleanMode"):
+                    inst.uninstall("dockerctl", clean_mode="bogus")
+                for bad in ("rel/p", "/data/plugin/dockerctl/../etc", "/nas/pool0/downloads", "/data/docker/volumes", "/etc/passwd"):
+                    with self.assertRaises(HubError):
+                        inst._verify_safe_clean_target(bad)
+                orig_is_link = Path.is_symlink
+                target_st = nas_root / "data/backup/plugins/dockerctl/state"
+                with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s: True if s == target_st else orig_is_link(s)):
+                    with self.assertRaisesRegex(HubError, "Refusing symlink in clean target path"):
+                        inst.uninstall("dockerctl", clean_mode="config")
+                self.assertTrue((target_st / "ui.json").is_file())
+
+    def test_clean_mode_cli_flags_and_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root = Path(tmp) / "nas-root"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
+            inst.install("dockerctl")
+            self._seed_docker_clean_fixtures(nas_root)
+
+            base_argv = ["--catalog-dir", str(self._full_catalog_dir), "--public-key", str(self._full_pub_key), "--user-id", "u10001", "--root", str(nas_root), "--no-system"]
+            with self.assertRaises(SystemExit) as cm:
+                hub_cli.main([*base_argv, "install", "dockerctl", "--clean-config", "--clean-all"])
+            self.assertEqual(cm.exception.code, 2)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(hub_cli.main([*base_argv, "uninstall", "dockerctl", "--clean-all"]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["cleanMode"], "all")
+
+    def test_clean_mode_http_api_confirm_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            http_root = Path(tmp) / "http-nas"
+            srv = HubWebServer(("127.0.0.1", 0), installer=HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=http_root, execute_system=False), admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = http.cookiejar.CookieJar()
+                open_fn = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(opener)).open
+                _, auth, _ = json_request(open_fn, f"{base_url}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+
+                st, b, _ = json_request(open_fn, f"{base_url}/api/install", {"id": "dockerctl", "cleanMode": "config"}, headers=hdrs)
+                self.assertEqual((st, b.get("errorCode")), (409, "CLEAN_CONFIRM_REQUIRED"))
+                st, b, _ = json_request(open_fn, f"{base_url}/api/uninstall", {"id": "dockerctl", "cleanMode": "config", "confirmClean": "yes"}, headers=hdrs)
+                self.assertEqual((st, b.get("errorCode")), (400, "INVALID_REQUEST"))
+
+                self._seed_docker_clean_fixtures(http_root)
+                st, b, _ = json_request(open_fn, f"{base_url}/api/install", {"id": "dockerctl", "cleanMode": "config", "confirmClean": True}, headers=hdrs)
+                self.assertEqual((st, b["ok"], b["cleanMode"]), (200, True, "config"))
+                self.assertFalse((http_root / "data/backup/plugins/dockerctl/state").exists())
+                self.assertTrue((http_root / "data/backup/plugins/dockerctl/compose/app/c.yaml").is_file())
+
+                self._seed_docker_clean_fixtures(http_root)
+                st, b, _ = json_request(open_fn, f"{base_url}/api/uninstall", {"id": "dockerctl", "cleanMode": "all", "confirmClean": True}, headers=hdrs)
+                self.assertEqual((st, b["ok"], b["cleanMode"]), (200, True, "all"))
+                self.assertFalse((http_root / "data/plugin/dockerctl/bin").exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_download_clean_config_guards_against_existing_engine_container(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            container_present = [True]
+            inst = HubInstaller(
+                self._full_catalog_dir,
+                self._full_pub_key,
+                "u10001",
+                root=nas_root,
+                execute_system=False,
+                engine_container_checker=lambda pid: (
+                    container_present[0],
+                    f"检测到受管下载引擎容器 xiaomi-hub-{pid} 仍存在，请先卸载容器" if container_present[0] else "",
+                ),
+            )
+            inst.install("qbittorrent")
+            qb_state = nas_root / "data/backup/plugins/qbittorrent/state/qbittorrent-webui-credentials.json"
+            qb_conf = nas_root / "data/plugin/qbittorrent/engine-config/qBittorrent/qBittorrent.conf"
+            for p, content in ((qb_state, '{"password":"pw"}'), (qb_conf, "[Preferences]\n")):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            with self.subTest("install_and_uninstall_refuse_config_clean_while_container_exists"):
+                for op in ("install", "uninstall"):
+                    with self.assertRaises(HubError) as ctx:
+                        getattr(inst, op)("qbittorrent", clean_mode="config")
+                    self.assertEqual(ctx.exception.code, "ENGINE_CONTAINER_EXISTS")
+                self.assertEqual(qb_state.read_text(encoding="utf-8"), '{"password":"pw"}')
+                self.assertEqual(qb_conf.read_text(encoding="utf-8"), "[Preferences]\n")
+                self.assertTrue((nas_root / "etc/systemd/system/xiaomi-qbittorrent.service").is_file())
+
+            with self.subTest("default_none_mode_still_succeeds_and_clean_succeeds_after_container_removed"):
+                self.assertEqual(inst.install("qbittorrent", clean_mode="none")["ok"], True)
+                container_present[0] = False
+                res_un = inst.uninstall("qbittorrent", clean_mode="config")
+                self.assertEqual(res_un["cleanedPaths"], ["/data/backup/plugins/qbittorrent/state", "/data/plugin/qbittorrent/engine-config"])
+                self.assertFalse(qb_conf.exists())
+
+            with self.subTest("execute_system_docker_inspect_ps_volume_and_daemon_down_guards"):
+                sys_root = work / "sys-nas"
+                inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=sys_root, execute_system=True, docker_bin="/data/docker/docker")
+                mx_cfg = sys_root / "data/plugin/motrix/engine-config/aria2.conf"
+                mx_cfg.parent.mkdir(parents=True, exist_ok=True)
+                mx_cfg.write_text("rpc-secret=x\n", encoding="utf-8")
+
+                # 1) docker inspect rc=0 -> ENGINE_CONTAINER_EXISTS
+                with patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, "[{}]", "")):
+                    with self.assertRaises(HubError) as ctx_insp:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual(ctx_insp.exception.code, "ENGINE_CONTAINER_EXISTS")
+
+                # 2) docker inspect No such, docker ps --filter volume returns container -> ENGINE_CONTAINER_EXISTS
+                def _ps_hit(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1] == "inspect":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object: xiaomi-hub-motrix")
+                    self.assertIn("volume=/data/plugin/motrix/engine-config", cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "xiaomi-hub-motrix\n", "")
+
+                with patch("hub.installer.subprocess.run", side_effect=_ps_hit):
+                    with self.assertRaises(HubError) as ctx_ps:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual(ctx_ps.exception.code, "ENGINE_CONTAINER_EXISTS")
+
+                # 3) Docker daemon unavailable with existing engine-config -> fail-closed ENGINE_CONTAINER_CHECK_FAILED
+                with patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "Cannot connect to the Docker daemon")):
+                    with self.assertRaises(HubError) as ctx_df:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual((ctx_df.exception.code, ctx_df.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+
+                # 4) Missing docker binary or FileNotFoundError fail-closed with artifacts, allowed without artifacts
+                with patch.object(inst_sys, "_resolve_docker_bin", return_value=None):
+                    with self.assertRaises(HubError) as ctx_no_bin:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual((ctx_no_bin.exception.code, ctx_no_bin.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+                with patch("hub.installer.subprocess.run", side_effect=FileNotFoundError("docker")):
+                    with self.assertRaises(HubError) as ctx_fnf:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual((ctx_fnf.exception.code, ctx_fnf.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+
+                # 5) Second-stage docker ps timeout or non-zero exit code fail-closed with artifacts
+                def _ps_timeout(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1] == "inspect":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object: xiaomi-hub-motrix")
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+                def _ps_nonzero(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1] == "inspect":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object: xiaomi-hub-motrix")
+                    return subprocess.CompletedProcess(cmd, 1, "", "permission denied")
+
+                for side_fx in (_ps_timeout, _ps_nonzero):
+                    with patch("hub.installer.subprocess.run", side_effect=side_fx):
+                        with self.assertRaises(HubError) as ctx_ps2:
+                            inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                        self.assertEqual((ctx_ps2.exception.code, ctx_ps2.exception.status_code), ("ENGINE_CONTAINER_CHECK_FAILED", 409))
+
+                # Without engine-config or managed-engine.json, missing docker/failed ps does not block clean
+                inst_clean_empty = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "empty-dl-sys", execute_system=True, docker_bin="/data/docker/docker")
+                with patch.object(inst_clean_empty, "_resolve_docker_bin", return_value=None):
+                    inst_clean_empty._ensure_clean_targets_not_in_use("motrix", "config")
+
+            with self.subTest("post_stop_recheck_aborts_toctou_container_in_install_and_uninstall"):
+                toctou_root = work / "toctou-nas"
+                HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=toctou_root, execute_system=False).install("motrix")
+                mx_state = toctou_root / "data/backup/plugins/motrix/state/t.json"
+                mx_conf = toctou_root / "data/plugin/motrix/engine-config/aria2.conf"
+                for p, content in ((mx_state, '{"ok":true}'), (mx_conf, "rpc-secret=x\n")):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+
+                for initial_active in (True, False):
+                    container_appeared = [False]
+                    cmds: list[list[str]] = []
+                    active_state = [initial_active]
+
+                    def _spy_cmd(cmd: list[str]) -> None:
+                        cmds.append(list(cmd))
+                        if cmd == ["systemctl", "stop", "motrix-web-proxy.service"]:
+                            active_state[0] = False
+                            container_appeared[0] = True
+
+                    def _spy_query(subcmd: str, _unit: str) -> bool:
+                        return active_state[0] if subcmd == "is-active" else True
+
+                    inst_toctou = HubInstaller(
+                        self._full_catalog_dir,
+                        self._full_pub_key,
+                        "u10001",
+                        root=toctou_root,
+                        execute_system=True,
+                        engine_container_checker=lambda pid: (
+                            container_appeared[0],
+                            f"检测到受管下载引擎容器 xiaomi-hub-{pid} 仍存在" if container_appeared[0] else "",
+                        ),
+                    )
+                    with (
+                        patch.object(inst_toctou, "_run_cmd", side_effect=_spy_cmd),
+                        patch.object(inst_toctou, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
+                        patch.object(inst_toctou, "_unit_query", side_effect=_spy_query),
+                    ):
+                        with self.assertRaises(HubError) as ctx_un:
+                            inst_toctou.uninstall("motrix", clean_mode="config")
+                    self.assertEqual((ctx_un.exception.code, ctx_un.exception.status_code), ("ENGINE_CONTAINER_EXISTS", 409))
+                    self.assertNotIn(["systemctl", "disable", "--now", "motrix-web-proxy.service"], cmds)
+                    if initial_active:
+                        self.assertIn(["systemctl", "restart", "motrix-web-proxy.service"], cmds)
+                    else:
+                        self.assertNotIn(["systemctl", "restart", "motrix-web-proxy.service"], cmds)
+                    self.assertTrue((toctou_root / "etc/systemd/system/motrix-web-proxy.service").is_file())
+                    self.assertEqual(mx_state.read_text(encoding="utf-8"), '{"ok":true}')
+                    self.assertEqual(mx_conf.read_text(encoding="utf-8"), "rpc-secret=x\n")
+
+                # install(..., clean_mode="config") post-stop recheck aborts & rolls back service
+                install_appeared = [False]
+                install_cmds: list[list[str]] = []
+
+                def _spy_install_cmd(cmd: list[str]) -> None:
+                    install_cmds.append(list(cmd))
+                    if cmd == ["systemctl", "stop", "motrix-web-proxy.service"]:
+                        install_appeared[0] = True
+
+                inst_race = HubInstaller(
+                    self._full_catalog_dir,
+                    self._full_pub_key,
+                    "u10001",
+                    root=toctou_root,
+                    execute_system=True,
+                    engine_container_checker=lambda pid: (
+                        install_appeared[0],
+                        f"检测到受管下载引擎容器 xiaomi-hub-{pid} 仍存在" if install_appeared[0] else "",
+                    ),
+                )
+                with (
+                    patch.object(inst_race, "_run_cmd", side_effect=_spy_install_cmd),
+                    patch.object(inst_race, "_run_cmd_best_effort", side_effect=lambda c: install_cmds.append(list(c))),
+                    patch.object(inst_race, "_unit_query", side_effect=lambda sub, _u: sub == "is-enabled"),
+                ):
+                    with self.assertRaises(HubError) as ctx_in:
+                        inst_race.install("motrix", clean_mode="config")
+                self.assertEqual((ctx_in.exception.code, ctx_in.exception.status_code), ("ENGINE_CONTAINER_EXISTS", 409))
+                self.assertIn(["systemctl", "restart", "motrix-web-proxy.service"], install_cmds)
+                self.assertEqual(mx_state.read_text(encoding="utf-8"), '{"ok":true}')
+                self.assertEqual(mx_conf.read_text(encoding="utf-8"), "rpc-secret=x\n")
+
+            with self.subTest("http_api_returns_409_engine_container_exists"):
+                http_root = work / "http-dl-nas"
+                container_present[0] = True
+                dl_inst = HubInstaller(
+                    self._full_catalog_dir,
+                    self._full_pub_key,
+                    "u10001",
+                    root=http_root,
+                    execute_system=False,
+                    engine_container_checker=lambda pid: (True, f"容器 xiaomi-hub-{pid} 仍存在"),
+                )
+                dl_inst.install("qbittorrent")
+                srv = HubWebServer(("127.0.0.1", 0), installer=dl_inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                    opener = http.cookiejar.CookieJar()
+                    open_fn = __import__("urllib.request").request.build_opener(__import__("urllib.request").request.HTTPCookieProcessor(opener)).open
+                    _, auth, _ = json_request(open_fn, f"{base_url}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                    hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+                    for ep in ("/api/uninstall", "/api/install"):
+                        st, b, _ = json_request(open_fn, f"{base_url}{ep}", {"id": "qbittorrent", "cleanMode": "config", "confirmClean": True}, headers=hdrs)
+                        self.assertEqual((st, b.get("errorCode")), (409, "ENGINE_CONTAINER_EXISTS"))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

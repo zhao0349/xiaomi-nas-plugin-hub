@@ -222,3 +222,87 @@ export function filterCatalogPackages(
     );
   });
 }
+
+export type PluginCleanMode = 'none' | 'config' | 'all';
+
+export interface UninstallCleanOption {
+  mode: PluginCleanMode;
+  label: string;
+  description: string;
+  destructive: boolean;
+}
+
+export interface PluginMutationPayload {
+  id: string;
+  cleanMode?: Exclude<PluginCleanMode, 'none'>;
+  confirmClean?: true;
+}
+
+export function getUninstallCleanOptions(pluginId: string): UninstallCleanOption[] {
+  const options: UninstallCleanOption[] = [
+    {
+      mode: 'none',
+      label: '仅卸载程序（保留全部配置与状态）',
+      description: '仅停止服务并移除程序目录、systemd 单元与反代配置；保留插件配置与数据。',
+      destructive: false,
+    },
+    {
+      mode: 'config',
+      label:
+        pluginId === 'motrix' || pluginId === 'qbittorrent'
+          ? '同时清理配置、状态与引擎配置'
+          : '同时清理配置与运行状态',
+      description:
+        pluginId === 'devicemanager'
+          ? '额外清除 /data/plugin/xiaomi-device-manager/state；不修改硬盘休眠、UPS 或官方应用。'
+          : pluginId === 'motrix' || pluginId === 'qbittorrent'
+            ? `额外清除持久状态与 /data/plugin/${pluginId}/engine-config；不删除 /nas/pool0 用户文件。`
+            : pluginId === 'dockerctl'
+              ? '额外清除 /data/backup/plugins/dockerctl/state；保留 Compose 工程目录与现有容器/卷。'
+              : `额外清除 /data/backup/plugins/${pluginId}/state；不删除 /nas/pool0 中的用户文件。`,
+      destructive: true,
+    },
+  ];
+
+  if (pluginId === 'dockerctl') {
+    options.push({
+      mode: 'all',
+      label: '彻底清理插件可控目录（含 Compose 工程与受管二进制）',
+      description:
+        '额外清除 /data/backup/plugins/dockerctl/compose 与 /data/plugin/dockerctl/bin；仍保留现有 Docker 容器、镜像与存储卷。',
+      destructive: true,
+    });
+  }
+
+  return options;
+}
+
+export function buildPluginMutationPayload(
+  pluginId: string,
+  cleanMode: PluginCleanMode = 'none',
+): PluginMutationPayload {
+  if (cleanMode === 'none') {
+    return { id: pluginId };
+  }
+  return {
+    id: pluginId,
+    cleanMode,
+    confirmClean: true,
+  };
+}
+
+export function formatUninstallSuccessToast(
+  pluginName: string,
+  cleanMode: PluginCleanMode = 'none',
+): string {
+  switch (cleanMode) {
+    case 'none':
+      return `${pluginName} 已卸载（用户数据与持久状态已保留）`;
+    case 'config':
+      return `${pluginName} 已卸载并清理配置与运行状态（/nas/pool0 用户数据已保留）`;
+    case 'all':
+      return `${pluginName} 已彻底卸载并清理受管目录（容器与 /nas/pool0 数据未删除）`;
+    default:
+      return assertNever(cleanMode);
+  }
+}

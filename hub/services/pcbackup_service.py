@@ -372,7 +372,6 @@ class PcBackupBackend:
     def _load_state(self) -> dict[str, Any]:
         loaded = self._read_bounded_json(self.state_file, default=None)
         jobs_out: list[dict[str, Any]] = []
-        migrated_legacy = False
 
         if isinstance(loaded, dict) and isinstance(loaded.get("jobs"), list):
             for raw_job in loaded["jobs"]:
@@ -380,41 +379,14 @@ class PcBackupBackend:
                     continue
                 job_copy = dict(raw_job)
                 jid = str(job_copy["id"])
-                inline_manifest = job_copy.pop("committedManifest", None)
-                m_file = self._manifest_file(jid)
-                if isinstance(inline_manifest, dict) and inline_manifest and not m_file.exists() and not m_file.is_symlink():
-                    self._write_bounded_json(m_file, inline_manifest)
-                    self._manifests[jid] = inline_manifest
-                    migrated_legacy = True
-                else:
-                    disk_m = self._read_bounded_json(m_file, default={})
-                    self._manifests[jid] = disk_m if isinstance(disk_m, dict) else {}
+                disk_m = self._read_bounded_json(self._manifest_file(jid), default={})
+                self._manifests[jid] = disk_m if isinstance(disk_m, dict) else {}
                 disk_tombs = self._read_bounded_json(self._tombstones_file(jid), default={})
                 self._tombstones[jid] = self._normalize_tombstones_doc(disk_tombs)
-                job_copy.pop("tombstonedPaths", None)
                 jobs_out.append(job_copy)
-
-            legacy_sessions = loaded.get("sessions")
-            if isinstance(legacy_sessions, dict) and legacy_sessions:
-                for sid, sdata in legacy_sessions.items():
-                    if isinstance(sdata, dict) and SAFE_STATE_ID_RE.fullmatch(str(sid)):
-                        offsets = dict(sdata.get("uploadedOffsets") or {})
-                        commit_keys_set = set(self._COMMIT_JOURNAL_KEYS)
-                        plan_doc = {
-                            k: v for k, v in sdata.items() if k != "uploadedOffsets" and k not in commit_keys_set
-                        }
-                        self._write_bounded_json(self._session_plan_file(sid), plan_doc)
-                        self._write_bounded_json(self._session_offsets_file(sid), offsets)
-                        if any(k in sdata for k in self._COMMIT_JOURNAL_KEYS):
-                            self._write_commit_journal_json(
-                                self._session_commit_file(sid),
-                                self._extract_session_commit_doc(sdata),
-                            )
-                        migrated_legacy = True
 
         # Load active split sessions from `sessions/`
         jobs_by_id = {str(j["id"]): j for j in jobs_out}
-        commit_keys_set = set(self._COMMIT_JOURNAL_KEYS)
         orphan_staging_targets: dict[str, str] = {}
         for plan_path in sorted(self.sessions_dir.glob("*-plan.json")):
             sid = plan_path.name[: -len("-plan.json")]
@@ -456,13 +428,6 @@ class PcBackupBackend:
             if isinstance(commit_doc, dict):
                 for ck, cv in self._extract_session_commit_doc(commit_doc).items():
                     plan_doc[ck] = cv
-            elif any(k in plan_doc for k in self._COMMIT_JOURNAL_KEYS):
-                extracted = self._extract_session_commit_doc(plan_doc)
-                self._write_commit_journal_json(commit_path, extracted)
-                stripped_plan = {
-                    k: v for k, v in plan_doc.items() if k != "uploadedOffsets" and k not in commit_keys_set
-                }
-                self._write_bounded_json(plan_path, stripped_plan)
             self._sessions[sid] = plan_doc
             flushed_sum = sum(int(v) for v in offsets_clean.values() if isinstance(v, int))
             self._session_flush_meta[sid] = (flushed_sum, float(self.wall_clock()))
@@ -506,14 +471,11 @@ class PcBackupBackend:
                 pending_cleanup.append(orphan_sid)
             pending_targets.setdefault(orphan_sid, orphan_tp)
 
-        state_obj: dict[str, Any] = {
+        return {
             "jobs": jobs_out,
             "pendingStagingCleanup": pending_cleanup,
             "pendingStagingTargets": pending_targets,
         }
-        if migrated_legacy:
-            self._write_bounded_json(self.state_file, state_obj)
-        return state_obj
 
     @staticmethod
     def _normalize_tombstones_doc(raw: Any) -> dict[str, Any]:
@@ -2920,7 +2882,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             )
             return
         if sub_path == "/api/directories/mkdir":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"parentPath", "name"})
             parent = self._opt_str(body, "parentPath") or self.pb_server.backend.sandbox.default_logical_root
@@ -2938,7 +2900,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             )
             return
         if sub_path == "/api/jobs":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
                 max_bytes=8192,
@@ -2953,7 +2915,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
             return
         if sub_path == "/api/jobs/plan":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=10 * 1024 * 1024, allowed_keys={"jobId", "files"})
             files = body.get("files")
@@ -2966,7 +2928,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/chunk":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             if not self.pb_server._chunk_decode_slots.acquire(timeout=10.0):
                 self._drain_small_request_body()
@@ -3005,7 +2967,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/commit":
-            if not self._require_auth(mutate=True, risk_weight=2):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "sessionId"})
             res = self.pb_server.backend.commit_incremental_sync(
@@ -3015,23 +2977,11 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/action":
-            if not self._require_auth(mutate=True, risk_weight=0):
+            if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "action"})
             job_id_val = self._opt_str(body, "jobId")
             action_val = self._opt_str(body, "action")
-            if action_val == "delete":
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=5,
-                    destructive=True,
-                )
-            else:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=self._source_fingerprint(),
-                    weight=3,
-                    destructive=False,
-                )
             res = self.pb_server.backend.mutate_job(
                 job_id=job_id_val,
                 action=action_val,

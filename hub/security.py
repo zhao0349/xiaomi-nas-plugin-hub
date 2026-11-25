@@ -4,16 +4,12 @@ Implements the enforceable engineering controls from docs/SECURITY_ARCHITECTURE.
 - Descriptor-verified regular file I/O (O_NOFOLLOW + fstat) and 0600 atomic JSON persistence.
 - Owner-scoped external data pool sandbox (/nas/pool0/<owner>/data) blocking system partition and firmware backup directory access.
 - Domain-separated HMAC session signing, bounded/persistent revocation, and entry-bound sessions.
-- Monotonic-clock sliding-window login rate limiting and graduated weighted risk control
-  (cooldown for burst anomalies; rare 0600 lockfile circuit-breaker only on cross-source destructive attacks).
-- User-controlled optional TOTP MFA (UAC principle: unconfigured = informed allow without feature hostage;
-  configured = strict step-up and anti-silent-downgrade protection).
+- Monotonic-clock sliding-window login rate limiting and PBKDF2 credential verification.
 - Reusable ZeroTrustPluginHTTPServer / ZeroTrustPluginRequestHandler with health_only TCP isolation.
 """
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import hashlib
 import hmac
@@ -27,7 +23,6 @@ import signal
 import socket
 import socketserver
 import stat
-import struct
 import threading
 import time
 from http import HTTPStatus
@@ -1054,7 +1049,7 @@ class DataPoolSandbox:
 
 
 # ============================================================================
-# 3. Monotonic Rate Limiter, Bounded Revocation & Graduated Risk Control
+# 3. Monotonic Rate Limiter & Bounded Session Revocation
 # ============================================================================
 
 
@@ -1408,11 +1403,6 @@ def _extract_token_epoch(token: str) -> int:
         return 0
     body = token.rsplit(".", 1)[0]
     parts = body.split(".")
-    if len(parts) == 6:
-        try:
-            return int(parts[4])
-        except ValueError:
-            return 0
     if len(parts) == 5 and parts[3].isdigit():
         return int(parts[3])
     return 0
@@ -1437,7 +1427,6 @@ class BoundedRevocationStore:
         self._lock = threading.Lock()
         self._entries: dict[str, int] = {}
         self._epoch: int = 0
-        self._loaded_file_epoch: int = 0
         self._corrupted = False
         self._load()
 
@@ -1447,20 +1436,6 @@ class BoundedRevocationStore:
             return int(self._epoch_provider())
         with self._lock:
             return self._epoch
-
-    @property
-    def legacy_loaded_epoch(self) -> int:
-        with self._lock:
-            return self._loaded_file_epoch
-
-    def clear_legacy_file_epoch(self) -> None:
-        with self._lock:
-            if self._loaded_file_epoch <= 0 or self._corrupted:
-                return
-            self._loaded_file_epoch = 0
-            if self._epoch_provider is not None:
-                self._epoch = 0
-            self._persist_locked()
 
     @staticmethod
     def _digest(token: str) -> str:
@@ -1489,12 +1464,10 @@ class BoundedRevocationStore:
                 if exp >= now:
                     loaded_entries[k] = exp
             self._entries = loaded_entries
-            self._loaded_file_epoch = loaded_epoch
             self._epoch = 0 if self._epoch_provider is not None else loaded_epoch
         except Exception:
             self._entries.clear()
             self._epoch = 0
-            self._loaded_file_epoch = 0
             self._corrupted = True
 
     def _persist_locked(self) -> None:
@@ -1574,192 +1547,13 @@ class BoundedRevocationStore:
             return digest in self._entries
 
 
-class GraduatedRiskController:
-    """Authenticated-owner-only graduated risk scorer (Axiom 2 §3 & Dimension 2 §3).
-
-    - Read-only queries have weight 0 (never penalize owner browsing/polling across IPs/browsers).
-    - Tier 1 (Routine burst): high-risk mutations exceeding `cooldown_score_threshold` within
-      `window_sec` trigger a short automatic cooldown (`cooldown_sec`, HTTP 429) without root lock.
-    - Tier 2 (Extreme attack OOB circuit breaker): ONLY when concurrent destructive bursts come
-      from >= 2 distinct client source fingerprints within `window_sec`, score >= `freeze_score_threshold`,
-      AND >= `min_auth_anomalies` CSRF/step-up failures occur, write `0600` `risk-freeze.json`
-      (`{"suspended": true}`) to freeze destructive mutations while keeping read-only telemetry
-      and background safety state machines (UPS/backup) running uninterrupted. Owner clears by
-      deleting `risk-freeze.json` or setting `"suspended": false` via root SSH.
-    """
-
-    def __init__(
-        self,
-        freeze_file: Path | None = None,
-        window_sec: float = 60.0,
-        extreme_window_sec: float | None = None,
-        cooldown_score_threshold: int = 60,
-        cooldown_sec: float = 30.0,
-        freeze_score_threshold: int = 100,
-        min_auth_anomalies: int = 3,
-        clock: Callable[[], float] = time.monotonic,
-        wall_clock: Callable[[], float] = time.time,
-    ) -> None:
-        self.freeze_file = freeze_file
-        self.window_sec = window_sec
-        self.extreme_window_sec = (
-            float(extreme_window_sec)
-            if extreme_window_sec is not None
-            else max(float(window_sec), float(cooldown_sec) * 3.0)
-        )
-        self.cooldown_score_threshold = cooldown_score_threshold
-        self.cooldown_sec = cooldown_sec
-        self.freeze_score_threshold = freeze_score_threshold
-        self.min_auth_anomalies = min_auth_anomalies
-        self.clock = clock
-        self.wall_clock = wall_clock
-        self._lock = threading.Lock()
-        self._events: list[tuple[float, str, int]] = []
-        self._extreme_events: list[tuple[float, str, int]] = []
-        self._anomalies: list[tuple[float, str]] = []
-        self._cooldown_until: float = 0.0
-
-    def _is_suspended_locked(self) -> bool:
-        if self.freeze_file is None:
-            return False
-        try:
-            if not self.freeze_file.exists() and not self.freeze_file.is_symlink():
-                return False
-            data = read_private_json(self.freeze_file, default=None)
-            if not isinstance(data, dict) or type(data.get("suspended")) is not bool:
-                return True
-            return data["suspended"] is True
-        except Exception:
-            return True
-
-    def is_suspended(self) -> bool:
-        with self._lock:
-            return self._is_suspended_locked()
-
-    def record_authenticated_anomaly(self, source_fingerprint: str) -> None:
-        now = self.clock()
-        src = (source_fingerprint or "unknown")[:128]
-        with self._lock:
-            self._anomalies = [
-                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
-            ]
-            self._anomalies.append((now, src))
-
-    def evaluate_and_record(
-        self,
-        *,
-        source_fingerprint: str,
-        weight: int,
-        destructive: bool = False,
-    ) -> None:
-        """Evaluate authenticated owner operation risk; raises SecurityBoundaryError on block."""
-        if weight <= 0:
-            return
-        now = self.clock()
-        src = (source_fingerprint or "unknown")[:128]
-        with self._lock:
-            if destructive and self._is_suspended_locked():
-                raise SecurityBoundaryError(
-                    "RISK_CIRCUIT_BREAKER_SUSPENDED",
-                    "检测到极端跨源高频破坏风险，高危变更已熔断保护；只读监控不受影响，机主可通过宿主机 root SSH 将 risk-freeze.json 中 suspended 设为 false 解封",
-                    int(HTTPStatus.LOCKED),
-                )
-
-            self._anomalies = [
-                (ts, s) for ts, s in self._anomalies if (now - ts) <= self.extreme_window_sec
-            ]
-            trigger_freeze = False
-            if destructive:
-                self._extreme_events = [
-                    (ts, s, w)
-                    for ts, s, w in self._extreme_events
-                    if (now - ts) <= self.extreme_window_sec
-                ]
-                self._extreme_events.append((now, src, weight))
-                extreme_score = sum(w for _, _, w in self._extreme_events)
-                distinct_sources = {s for _, s, w in self._extreme_events if w >= 5}
-                if (
-                    self.freeze_file is not None
-                    and extreme_score >= self.freeze_score_threshold
-                    and len(distinct_sources) >= 2
-                    and len(self._anomalies) >= self.min_auth_anomalies
-                ):
-                    trigger_freeze = True
-
-            if trigger_freeze and self.freeze_file is not None:
-                atomic_write_private_json(
-                    self.freeze_file,
-                    {
-                        "suspended": True,
-                        "triggeredAt": int(self.wall_clock()),
-                        "reason": "concurrent_cross_source_destructive_burst_with_anomalies",
-                    },
-                    mode=0o600,
-                )
-                self._events.clear()
-                self._extreme_events.clear()
-                self._anomalies.clear()
-                self._cooldown_until = 0.0
-                raise SecurityBoundaryError(
-                    "RISK_CIRCUIT_BREAKER_SUSPENDED",
-                    "检测到极端跨源高频破坏特征，已落盘安全熔断锁；机主可通过 root SSH 重置 risk-freeze.json 解封",
-                    int(HTTPStatus.LOCKED),
-                )
-
-            if self._cooldown_until > now:
-                rem = max(1, int(self._cooldown_until - now + 0.999))
-                raise SecurityBoundaryError(
-                    "RISK_COOLDOWN_ACTIVE",
-                    f"高频敏感操作触发短时安全冷却，请等待 {rem} 秒后自动恢复",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
-
-            self._events = [
-                (ts, s, w) for ts, s, w in self._events if (now - ts) <= self.window_sec
-            ]
-            self._events.append((now, src, weight))
-            cooldown_score = sum(w for _, _, w in self._events)
-            if cooldown_score >= self.cooldown_score_threshold:
-                self._cooldown_until = now + self.cooldown_sec
-                self._events.clear()
-                rem = max(1, int(self.cooldown_sec))
-                raise SecurityBoundaryError(
-                    "RISK_COOLDOWN_ACTIVE",
-                    f"短时高频变更触发安全冷却，将在 {rem} 秒后自动恢复",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
-
-
 # ============================================================================
-# 4. User-Controlled Security Trade-Off & Optional TOTP MFA (UAC Principle)
+# 4. LAN Password Authentication & Session Epoch Manager
 # ============================================================================
-
-
-def generate_totp_secret_base32(num_bytes: int = 20) -> str:
-    return base64.b32encode(secrets.token_bytes(num_bytes)).decode("ascii").rstrip("=")
-
-
-def compute_totp_code(secret_b32: str, for_time: int | None = None, step_sec: int = 30) -> str:
-    normalized = secret_b32.strip().upper().replace(" ", "")
-    padding = "=" * ((8 - (len(normalized) % 8)) % 8)
-    key = base64.b32decode(normalized + padding, casefold=True)
-    ts = int(time.time()) if for_time is None else int(for_time)
-    counter = ts // step_sec
-    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
-    return f"{code_int:06d}"
 
 
 class LanAuthManager:
-    """Separates session HMAC signing keys from LAN credentials and enforces UAC-style optional MFA.
-
-    - Unconfigured MFA (`totpEnabled == False`): owner chooses convenience; step-up and full LAN
-      management succeed with password/bootstrap credential confirmation (never holding features hostage).
-    - Configured MFA (`totpEnabled == True`): strict anti-silent-downgrade; sensitive step-up actions,
-      disabling TOTP, or replacing credentials MUST supply a valid un-replayed TOTP code. A password-only
-      session can NEVER silently turn off or downgrade an enabled TOTP configuration.
-    """
+    """Separates session HMAC signing keys from LAN credentials and manages password & sessionEpoch."""
 
     PBKDF2_ITERATIONS = 200_000
     MAX_CONCURRENT_PBKDF2 = 2
@@ -1792,17 +1586,13 @@ class LanAuthManager:
         default_state: dict[str, Any] = {
             "passwordHashHex": None,
             "passwordSaltHex": None,
-            "totpEnabled": False,
-            "totpSecretB32": None,
-            "pendingTotpSecretB32": None,
-            "lastUsedTotpStep": None,
             "sessionEpoch": 0,
         }
         if self.auth_file is None or (not self.auth_file.exists() and not self.auth_file.is_symlink()):
             return default_state
 
         corrupted_msg = (
-            "已存在的认证安全配置文件损坏或格式非法，系统已拒绝回退至初始口令或静默关闭 MFA；"
+            "已存在的认证安全配置文件损坏或格式非法，系统已拒绝回退至初始口令；"
             "请通过宿主机 root 检查、从备份恢复或显式重置 lan-auth.json"
         )
         try:
@@ -1812,12 +1602,14 @@ class LanAuthManager:
             required_keys = {
                 "passwordHashHex",
                 "passwordSaltHex",
-                "totpEnabled",
-                "totpSecretB32",
-                "lastUsedTotpStep",
             }
-            if not required_keys.issubset(loaded.keys()):
-                raise ValueError("auth config missing required schema fields")
+            allowed_keys = {
+                "passwordHashHex",
+                "passwordSaltHex",
+                "sessionEpoch",
+            }
+            if not required_keys.issubset(loaded.keys()) or not set(loaded.keys()).issubset(allowed_keys):
+                raise ValueError("auth config schema mismatch")
 
             pw_hash = loaded["passwordHashHex"]
             pw_salt = loaded["passwordSaltHex"]
@@ -1829,22 +1621,6 @@ class LanAuthManager:
                 if len(bytes.fromhex(pw_hash)) < 32 or len(bytes.fromhex(pw_salt)) < 16:
                     raise ValueError("password hash/salt shorter than minimum")
 
-            totp_on = loaded.get("totpEnabled")
-            if type(totp_on) is not bool:
-                raise ValueError("totpEnabled must be a boolean")
-
-            totp_sec = loaded.get("totpSecretB32")
-            if totp_on:
-                if not isinstance(totp_sec, str) or not totp_sec.strip():
-                    raise ValueError("totpEnabled is true without totpSecretB32")
-                compute_totp_code(totp_sec, for_time=0)
-            elif totp_sec is not None and not isinstance(totp_sec, str):
-                raise ValueError("invalid totpSecretB32 type")
-
-            last_step = loaded.get("lastUsedTotpStep")
-            if last_step is not None and (type(last_step) is not int or last_step < 0):
-                raise ValueError("invalid lastUsedTotpStep")
-
             session_epoch = loaded.get("sessionEpoch", 0)
             if type(session_epoch) is not int or session_epoch < 0:
                 raise ValueError("invalid sessionEpoch")
@@ -1852,9 +1628,6 @@ class LanAuthManager:
             merged = dict(default_state)
             merged["passwordHashHex"] = pw_hash
             merged["passwordSaltHex"] = pw_salt
-            merged["totpEnabled"] = totp_on
-            merged["totpSecretB32"] = totp_sec
-            merged["lastUsedTotpStep"] = last_step
             merged["sessionEpoch"] = session_epoch
             return merged
         except Exception:
@@ -1867,9 +1640,6 @@ class LanAuthManager:
         to_save = {
             "passwordHashHex": self._state.get("passwordHashHex"),
             "passwordSaltHex": self._state.get("passwordSaltHex"),
-            "totpEnabled": bool(self._state.get("totpEnabled")),
-            "totpSecretB32": self._state.get("totpSecretB32"),
-            "lastUsedTotpStep": self._state.get("lastUsedTotpStep"),
             "sessionEpoch": int(self._state.get("sessionEpoch", 0)),
         }
         try:
@@ -1923,48 +1693,12 @@ class LanAuthManager:
             self._state.get("passwordSaltHex"),
         )
 
-    def _match_totp_step_locked(
-        self,
-        secret_b32: str,
-        code: str,
-        *,
-        enforce_last_step: bool = True,
-    ) -> int | None:
-        cleaned = (code or "").strip()
-        if not re.fullmatch(r"[0-9]{6}", cleaned):
-            return None
-        now = int(self.wall_clock())
-        current_step = now // 30
-        last_step = self._state.get("lastUsedTotpStep")
-        effective_last_step = last_step
-        if enforce_last_step and isinstance(last_step, int) and last_step > current_step + 1:
-            # Wall clock jumped forward during a prior login and was later corrected;
-            # ignore the future watermark here so _verify_totp_locked heals it to matched_step.
-            effective_last_step = None
-        for delta in (0, -1, 1):
-            step = current_step + delta
-            if enforce_last_step and isinstance(effective_last_step, int) and step <= effective_last_step:
-                continue
-            expected = compute_totp_code(secret_b32, for_time=step * 30)
-            if secrets.compare_digest(expected, cleaned):
-                return step
-        return None
-
-    def _verify_totp_locked(self, secret_b32: str, code: str) -> bool:
-        matched_step = self._match_totp_step_locked(secret_b32, code, enforce_last_step=True)
-        if matched_step is None:
-            return False
-        prev_state = dict(self._state)
-        self._state["lastUsedTotpStep"] = matched_step
-        self._persist_locked(prev_state)
-        return True
-
-    def session_guard_snapshot(self) -> tuple[bool, bool, int]:
-        """Return `(corrupted, totp_enabled, session_epoch)` atomically for session verification."""
+    def session_guard_snapshot(self) -> tuple[bool, int]:
+        """Return `(corrupted, session_epoch)` atomically for session verification."""
         with self._lock:
             if self._corrupted_reason:
-                return True, True, int(self._state.get("sessionEpoch", 0))
-            return False, bool(self._state.get("totpEnabled")), int(self._state.get("sessionEpoch", 0))
+                return True, int(self._state.get("sessionEpoch", 0))
+            return False, int(self._state.get("sessionEpoch", 0))
 
     @property
     def session_epoch(self) -> int:
@@ -1981,108 +1715,45 @@ class LanAuthManager:
             self._persist_locked(prev_state)
             return next_epoch
 
-    def ensure_min_session_epoch(self, min_epoch: int) -> int:
-        """Raise sessionEpoch at least to `min_epoch` (used to reconcile legacy revocation __epoch__)."""
-        with self._lock:
-            if self._corrupted_reason is not None:
-                return int(self._state.get("sessionEpoch", 0))
-            cur_epoch = int(self._state.get("sessionEpoch", 0))
-            target_epoch = int(min_epoch)
-            if target_epoch > cur_epoch:
-                prev_state = dict(self._state)
-                self._state["sessionEpoch"] = target_epoch
-                self._persist_locked(prev_state)
-                return target_epoch
-            return cur_epoch
-
     def public_status(self) -> dict[str, Any]:
         with self._lock:
             if self._corrupted_reason:
                 return {
                     "customPasswordConfigured": False,
-                    "totpEnabled": True,
                     "corrupted": True,
-                    "securityPosture": "corrupted_fail_closed",
                     "error": self._corrupted_reason,
                 }
-            totp_on = bool(self._state.get("totpEnabled"))
             has_custom_pw = bool(self._state.get("passwordHashHex"))
         return {
             "customPasswordConfigured": has_custom_pw,
-            "totpEnabled": totp_on,
-            "securityPosture": "totp_enforced" if totp_on else "password_only_informed_choice",
         }
 
-    def authenticate_login(self, candidate_secret: str, totp_code: str | None = None) -> tuple[bool, str, str]:
-        """Verify primary LAN credential (+ TOTP when enabled). Returns `(ok, aal, error_code)`."""
+    def authenticate_login(self, candidate_secret: str) -> tuple[bool, str]:
+        """Verify primary LAN credential. Returns `(ok, error_code)`."""
         with self._lock:
             if self._corrupted_reason:
-                return False, "none", "AUTH_CONFIG_CORRUPTED"
+                return False, "AUTH_CONFIG_CORRUPTED"
             pw_hash = self._state.get("passwordHashHex")
             pw_salt = self._state.get("passwordSaltHex")
             snap_epoch = int(self._state.get("sessionEpoch", 0))
         if not self._verify_password_material(candidate_secret, pw_hash, pw_salt):
-            return False, "none", "INVALID_CREDENTIALS"
+            return False, "INVALID_CREDENTIALS"
         with self._lock:
             if self._corrupted_reason:
-                return False, "none", "AUTH_CONFIG_CORRUPTED"
+                return False, "AUTH_CONFIG_CORRUPTED"
             if (
                 self._state.get("passwordHashHex") != pw_hash
                 or self._state.get("passwordSaltHex") != pw_salt
                 or int(self._state.get("sessionEpoch", 0)) != snap_epoch
             ):
-                return False, "none", "INVALID_CREDENTIALS"
-            if self._state.get("totpEnabled"):
-                secret_b32 = self._state.get("totpSecretB32")
-                if not isinstance(secret_b32, str) or not totp_code:
-                    return False, "none", "MFA_TOTP_REQUIRED"
-                try:
-                    verified = self._verify_totp_locked(secret_b32, totp_code)
-                except SecurityBoundaryError as exc:
-                    return False, "none", exc.code
-                if not verified:
-                    return False, "none", "INVALID_TOTP_CODE"
-                return True, "aal2", ""
-            return True, "aal1", ""
-
-    def verify_step_up(
-        self,
-        *,
-        candidate_secret: str | None = None,
-        totp_code: str | None = None,
-        trusted_app_owner: bool = False,
-    ) -> dict[str, Any]:
-        """Verify step-up confirmation respecting the owner's UAC-style MFA choice."""
-        with self._lock:
-            self._ensure_healthy_locked()
-            totp_enabled = bool(self._state.get("totpEnabled"))
-            if totp_enabled:
-                secret_b32 = str(self._state.get("totpSecretB32") or "")
-                if not totp_code or not self._verify_totp_locked(secret_b32, totp_code):
-                    raise SecurityBoundaryError(
-                        "MFA_STEP_UP_REQUIRED",
-                        "已启用 TOTP 强化保护，执行此敏感操作需提供有效的 6 位动态验证码",
-                        int(HTTPStatus.FORBIDDEN),
-                    )
-                return {"verified": True, "assurance": "aal2"}
-
-            # MFA not enabled by owner choice: never hold functionality hostage!
-            if trusted_app_owner:
-                return {"verified": True, "assurance": "aal1_app_owner"}
-            if candidate_secret and self._verify_password_locked(candidate_secret):
-                return {"verified": True, "assurance": "aal1_password_confirmed"}
-            raise SecurityBoundaryError(
-                "STEP_UP_CONFIRMATION_REQUIRED",
-                "请确认管理口令以执行此敏感操作",
-                int(HTTPStatus.FORBIDDEN),
-            )
+                return False, "INVALID_CREDENTIALS"
+            return True, ""
 
     def set_custom_password(
         self,
         *,
         current_secret: str,
         new_password: str,
-        totp_code: str | None = None,
     ) -> None:
         if not isinstance(new_password, str) or len(new_password.strip()) < 12:
             raise SecurityBoundaryError(
@@ -2098,98 +1769,11 @@ class LanAuthManager:
                     "当前管理口令验证未通过",
                     int(HTTPStatus.UNAUTHORIZED),
                 )
-            if self._state.get("totpEnabled"):
-                secret_b32 = str(self._state.get("totpSecretB32") or "")
-                if not totp_code or not self._verify_totp_locked(secret_b32, totp_code):
-                    raise SecurityBoundaryError(
-                        "MFA_STEP_UP_REQUIRED",
-                        "已启用 TOTP 保护，修改管理口令必须同时验证当前 TOTP 动态码",
-                        int(HTTPStatus.FORBIDDEN),
-                    )
             salt = secrets.token_bytes(16)
             digest = self._derive_pbkdf2_bounded(new_password, salt)
             prev_state = dict(self._state)
             self._state["passwordSaltHex"] = salt.hex()
             self._state["passwordHashHex"] = digest
-            self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
-            self._persist_locked(prev_state)
-
-    def begin_totp_enrollment(self, *, current_secret: str, totp_code: str | None = None) -> str:
-        """Generate an in-memory candidate TOTP secret; does NOT overwrite active MFA until verified."""
-        with self._lock:
-            self._ensure_healthy_locked()
-            if not self._verify_password_locked(current_secret):
-                raise SecurityBoundaryError(
-                    "INVALID_CREDENTIALS",
-                    "当前管理口令验证未通过",
-                    int(HTTPStatus.UNAUTHORIZED),
-                )
-            if self._state.get("totpEnabled"):
-                active_b32 = str(self._state.get("totpSecretB32") or "")
-                if not totp_code or not self._verify_totp_locked(active_b32, totp_code):
-                    raise SecurityBoundaryError(
-                        "MFA_STEP_UP_REQUIRED",
-                        "替换已启用的 TOTP 凭据前，必须先通过当前生效的 TOTP 动态码验证",
-                        int(HTTPStatus.FORBIDDEN),
-                    )
-            candidate = generate_totp_secret_base32()
-            self._state["pendingTotpSecretB32"] = candidate
-            return candidate
-
-    def confirm_totp_enrollment(self, *, code: str) -> None:
-        with self._lock:
-            self._ensure_healthy_locked()
-            pending = self._state.get("pendingTotpSecretB32")
-            if not isinstance(pending, str) or not pending:
-                raise SecurityBoundaryError(
-                    "NO_PENDING_TOTP",
-                    "当前没有待确认的 TOTP 绑定会话",
-                    int(HTTPStatus.BAD_REQUEST),
-                )
-            matched_step = self._match_totp_step_locked(pending, code, enforce_last_step=False)
-            if matched_step is None:
-                raise SecurityBoundaryError(
-                    "INVALID_TOTP_CODE",
-                    "TOTP 动态验证码核验未通过，原安全设置保持不变",
-                    int(HTTPStatus.BAD_REQUEST),
-                )
-            prev_state = dict(self._state)
-            prev_last = prev_state.get("lastUsedTotpStep")
-            current_step = int(self.wall_clock()) // 30
-            self._state["totpSecretB32"] = pending
-            self._state["pendingTotpSecretB32"] = None
-            self._state["totpEnabled"] = True
-            self._state["lastUsedTotpStep"] = (
-                max(prev_last, matched_step)
-                if isinstance(prev_last, int) and prev_last <= current_step + 1
-                else matched_step
-            )
-            self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
-            self._persist_locked(prev_state)
-
-    def disable_totp(self, *, current_secret: str, totp_code: str) -> None:
-        """Disable TOTP ONLY after verifying both password and current active TOTP (anti-silent-downgrade)."""
-        with self._lock:
-            self._ensure_healthy_locked()
-            if not self._state.get("totpEnabled"):
-                return
-            if not self._verify_password_locked(current_secret):
-                raise SecurityBoundaryError(
-                    "INVALID_CREDENTIALS",
-                    "当前管理口令验证未通过",
-                    int(HTTPStatus.UNAUTHORIZED),
-                )
-            active_b32 = str(self._state.get("totpSecretB32") or "")
-            if not totp_code or not self._verify_totp_locked(active_b32, totp_code):
-                raise SecurityBoundaryError(
-                    "MFA_STEP_UP_REQUIRED",
-                    "禁止静默关闭已启用的 TOTP 保护：必须提供当前有效的 6 位 TOTP 动态码（若遗失请通过宿主机 root SSH 重置）",
-                    int(HTTPStatus.FORBIDDEN),
-                )
-            prev_state = dict(self._state)
-            self._state["totpEnabled"] = False
-            self._state["totpSecretB32"] = None
-            self._state["pendingTotpSecretB32"] = None
             self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
             self._persist_locked(prev_state)
 
@@ -2513,16 +2097,12 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         if health_only:
             self.secret_key = b""
             self.revocations = BoundedRevocationStore(max_entries=0, backing_file=None)
-            self.risk_controller = GraduatedRiskController(freeze_file=None)
         else:
             raw_key = load_or_create_plugin_secret(self.state_dir / "session.key")
             self.secret_key = derive_domain_key(raw_key, f"plugin-session:{self.plugin_id}")
             self.revocations = BoundedRevocationStore(
                 max_entries=512,
                 backing_file=self.state_dir / "revoked-sessions.json",
-            )
-            self.risk_controller = GraduatedRiskController(
-                freeze_file=self.state_dir / "risk-freeze.json",
             )
 
         if isinstance(address, (str, Path)):
@@ -2807,11 +2387,11 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return "lan_panel"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
-    def _issue_session(self, aal: str = "aal1") -> tuple[str, str]:
+    def _issue_session(self) -> tuple[str, str]:
         expires = int(time.time()) + self.zt_server.session_ttl_sec
         channel = self._current_entrypoint_channel()
         rev_epoch = self.zt_server.revocations.epoch
-        body = f"{expires}.{self.zt_server.user_id}.{channel}.{aal}.{rev_epoch}.{secrets.token_urlsafe(24)}"
+        body = f"{expires}.{self.zt_server.user_id}.{channel}.{rev_epoch}.{secrets.token_urlsafe(24)}"
         token = f"{body}.{self._sign_text(body)}"
         csrf = self._sign_text(f"csrf:{token}")
         return token, csrf
@@ -2945,9 +2525,9 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         try:
             body, sig = token.rsplit(".", 1)
             parts = body.split(".")
-            if len(parts) != 6:
+            if len(parts) != 5:
                 return None
-            expires_str, token_user, channel, aal, epoch_str, _nonce = parts
+            expires_str, token_user, channel, epoch_str, _nonce = parts
             expires = int(expires_str)
             token_epoch = int(epoch_str)
         except (ValueError, TypeError):
@@ -2967,7 +2547,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             "csrf": self._sign_text(f"csrf:{token}"),
             "expires": expires,
             "channel": channel,
-            "aal": aal,
         }
 
     def _check_same_origin_mutation_headers(self) -> bool:
@@ -2994,17 +2573,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return forwarded
         return self.address_string()
 
-    def _source_fingerprint(self) -> str:
-        ip = self._effective_client_ip()
-        ua = self.headers.get("User-Agent", "").strip()[:48]
-        return f"{ip}|{ua}"
-
     def _require_auth(
         self,
         *,
         mutate: bool = False,
-        risk_weight: int | None = None,
-        destructive: bool = False,
     ) -> dict[str, Any] | None:
         if self.zt_server.health_only:
             if mutate:
@@ -3038,10 +2610,8 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
 
-        src_fp = self._source_fingerprint()
         if mutate:
             if not self._check_same_origin_mutation_headers():
-                self.zt_server.risk_controller.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -3053,7 +2623,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 str(sess["csrf"]).encode("utf-8"),
                 provided_csrf.encode("utf-8"),
             ):
-                self.zt_server.risk_controller.record_authenticated_anomaly(src_fp)
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -3061,26 +2630,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
 
-        effective_weight = (
-            max(0, int(risk_weight))
-            if risk_weight is not None
-            else (5 if destructive else (1 if mutate else 0))
-        )
-        if effective_weight > 0:
-            try:
-                self.zt_server.risk_controller.evaluate_and_record(
-                    source_fingerprint=src_fp,
-                    weight=effective_weight,
-                    destructive=destructive,
-                )
-            except SecurityBoundaryError as exc:
-                if mutate:
-                    self._drain_small_request_body()
-                self._send_json(
-                    exc.status,
-                    {"ok": False, "errorCode": exc.code, "error": exc.message},
-                )
-                return None
         return sess
 
     def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
