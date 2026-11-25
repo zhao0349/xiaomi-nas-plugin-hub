@@ -17,7 +17,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 from .manifest import (
     CATEGORY_LABELS,
@@ -199,6 +199,24 @@ WantedBy=multi-user.target
 
 class HubError(RuntimeError):
     """Raised when a hub install, uninstall, or restore operation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+MANAGED_DOWNLOAD_ENGINE_CONTAINERS: dict[str, str] = {
+    "qbittorrent": "xiaomi-hub-qbittorrent",
+    "motrix": "xiaomi-hub-motrix",
+}
+DEFAULT_DOCKER_BIN = "/data/docker/docker"
 
 
 def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:
@@ -396,6 +414,8 @@ class HubInstaller:
         user_id: str,
         root: Path = Path("/"),
         execute_system: bool = True,
+        docker_bin: str | None = None,
+        engine_container_checker: Callable[[str], tuple[bool, str]] | None = None,
     ) -> None:
         if not USER_ID_RE.fullmatch(user_id):
             raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
@@ -405,6 +425,8 @@ class HubInstaller:
         self.uid_num = self.user_id.lstrip("u")
         self.root = root.resolve()
         self.execute_system = execute_system
+        self.docker_bin = docker_bin
+        self._engine_container_checker = engine_container_checker
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
@@ -490,6 +512,112 @@ class HubInstaller:
                     f"Clean target parent escaped managed root: {posix_path}"
                 ) from exc
         return host_path
+
+    def _resolve_docker_bin(self) -> str | None:
+        if self.docker_bin:
+            return self.docker_bin
+        host_default = self._host(DEFAULT_DOCKER_BIN)
+        if host_default.exists():
+            return str(host_default)
+        if Path(DEFAULT_DOCKER_BIN).exists():
+            return DEFAULT_DOCKER_BIN
+        return shutil.which("docker")
+
+    def _has_download_engine_artifacts(self, plugin_id: str) -> bool:
+        engine_cfg = self._host(f"/data/plugin/{plugin_id}/engine-config")
+        managed_meta = self._host(f"/data/backup/plugins/{plugin_id}/state/managed-engine.json")
+        return (
+            engine_cfg.exists()
+            or engine_cfg.is_symlink()
+            or managed_meta.exists()
+            or managed_meta.is_symlink()
+        )
+
+    def _check_download_engine_container_exists(self, plugin_id: str) -> tuple[bool, str]:
+        if self._engine_container_checker is not None:
+            return self._engine_container_checker(plugin_id)
+        if not self.execute_system:
+            return False, ""
+        cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS.get(plugin_id)
+        if not cname:
+            return False, ""
+        docker_exe = self._resolve_docker_bin()
+        if not docker_exe:
+            return False, ""
+        try:
+            inspect_res = subprocess.run(
+                [docker_exe, "inspect", cname],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except FileNotFoundError:
+            return False, ""
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            if self._has_download_engine_artifacts(plugin_id):
+                raise HubError(
+                    f"无法确认下载引擎容器 {cname} 状态（{exc}），已拒绝清理配置以防破坏存量容器挂载",
+                    code="ENGINE_CONTAINER_CHECK_FAILED",
+                    status_code=409,
+                ) from exc
+            return False, ""
+        if inspect_res.returncode == 0:
+            return (
+                True,
+                f"检测到受管下载引擎容器 {cname} 仍存在，请先在插件内卸载受管下载引擎容器后再执行配置清理",
+            )
+        err_text = (inspect_res.stderr or inspect_res.stdout or "").lower()
+        if "no such" not in err_text:
+            if self._has_download_engine_artifacts(plugin_id):
+                raise HubError(
+                    f"无法确认下载引擎容器 {cname} 状态（Docker 守护进程不可用），已拒绝清理配置以防破坏存量容器挂载",
+                    code="ENGINE_CONTAINER_CHECK_FAILED",
+                    status_code=409,
+                )
+            return False, ""
+
+        mount_posix = f"/data/plugin/{plugin_id}/engine-config"
+        try:
+            ps_res = subprocess.run(
+                [
+                    docker_exe,
+                    "ps",
+                    "-a",
+                    "--filter",
+                    f"volume={mount_posix}",
+                    "--format",
+                    "{{.Names}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return False, ""
+        if ps_res.returncode == 0:
+            mounted = [line.strip() for line in ps_res.stdout.splitlines() if line.strip()]
+            if mounted:
+                joined = ", ".join(mounted[:3])
+                return (
+                    True,
+                    f"检测到容器（{joined}）仍在挂载 {mount_posix}，请先在插件内卸载相关容器后再执行配置清理",
+                )
+        return False, ""
+
+    def _ensure_clean_targets_not_in_use(self, plugin_id: str, clean_mode: str) -> None:
+        if clean_mode == "none" or plugin_id not in MANAGED_DOWNLOAD_ENGINE_CONTAINERS:
+            return
+        in_use, detail = self._check_download_engine_container_exists(plugin_id)
+        if in_use:
+            cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS[plugin_id]
+            raise HubError(
+                detail
+                or f"检测到受管下载引擎容器 {cname} 仍存在，请先在插件内卸载受管下载引擎容器后再执行配置清理",
+                code="ENGINE_CONTAINER_EXISTS",
+                status_code=409,
+            )
 
     def _run_cmd(self, cmd: list[str]) -> None:
         if not self.execute_system:
@@ -1020,6 +1148,8 @@ class HubInstaller:
                 else None
             )
 
+            self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
+
             release_root = self._host(manifest["paths"]["releaseRoot"])
             release_dir = release_root / "releases" / f"{manifest['version']}-{op_id}"
             current_link = release_root / "current"
@@ -1297,6 +1427,7 @@ class HubInstaller:
             (posix_p, self._verify_safe_clean_target(posix_p))
             for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
         ]
+        self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
 
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
 

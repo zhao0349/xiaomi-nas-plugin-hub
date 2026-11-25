@@ -1536,7 +1536,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, res)
         except HubError as exc:
             detail = str(exc)
-            if (
+            if exc.code in ("ENGINE_CONTAINER_EXISTS", "ENGINE_CONTAINER_CHECK_FAILED"):
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"ok": False, "errorCode": exc.code, "error": detail},
+                )
+            elif (
                 "Invalid plugin id" in detail
                 or "Package not found in catalog" in detail
                 or "is not managed by Plugin Hub" in detail

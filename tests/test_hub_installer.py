@@ -700,6 +700,103 @@ class HubInstallerTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_download_clean_config_guards_against_existing_engine_container(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-root"
+            container_present = [True]
+            inst = HubInstaller(
+                self._full_catalog_dir,
+                self._full_pub_key,
+                "u10001",
+                root=nas_root,
+                execute_system=False,
+                engine_container_checker=lambda pid: (
+                    container_present[0],
+                    f"检测到受管下载引擎容器 xiaomi-hub-{pid} 仍存在，请先卸载容器" if container_present[0] else "",
+                ),
+            )
+            inst.install("qbittorrent")
+            qb_state = nas_root / "data/backup/plugins/qbittorrent/state/qbittorrent-webui-credentials.json"
+            qb_conf = nas_root / "data/plugin/qbittorrent/engine-config/qBittorrent/qBittorrent.conf"
+            for p, content in ((qb_state, '{"password":"pw"}'), (qb_conf, "[Preferences]\n")):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            with self.subTest("install_and_uninstall_refuse_config_clean_while_container_exists"):
+                for op in ("install", "uninstall"):
+                    with self.assertRaises(HubError) as ctx:
+                        getattr(inst, op)("qbittorrent", clean_mode="config")
+                    self.assertEqual(ctx.exception.code, "ENGINE_CONTAINER_EXISTS")
+                self.assertEqual(qb_state.read_text(encoding="utf-8"), '{"password":"pw"}')
+                self.assertEqual(qb_conf.read_text(encoding="utf-8"), "[Preferences]\n")
+                self.assertTrue((nas_root / "etc/systemd/system/xiaomi-qbittorrent.service").is_file())
+
+            with self.subTest("default_none_mode_still_succeeds_and_clean_succeeds_after_container_removed"):
+                self.assertEqual(inst.install("qbittorrent", clean_mode="none")["ok"], True)
+                container_present[0] = False
+                res_un = inst.uninstall("qbittorrent", clean_mode="config")
+                self.assertEqual(res_un["cleanedPaths"], ["/data/backup/plugins/qbittorrent/state", "/data/plugin/qbittorrent/engine-config"])
+                self.assertFalse(qb_conf.exists())
+
+            with self.subTest("execute_system_docker_inspect_ps_volume_and_daemon_down_guards"):
+                sys_root = work / "sys-nas"
+                inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=sys_root, execute_system=True, docker_bin="/data/docker/docker")
+                mx_cfg = sys_root / "data/plugin/motrix/engine-config/aria2.conf"
+                mx_cfg.parent.mkdir(parents=True, exist_ok=True)
+                mx_cfg.write_text("rpc-secret=x\n", encoding="utf-8")
+
+                # 1) docker inspect rc=0 -> ENGINE_CONTAINER_EXISTS
+                with patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 0, "[{}]", "")):
+                    with self.assertRaises(HubError) as ctx_insp:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual(ctx_insp.exception.code, "ENGINE_CONTAINER_EXISTS")
+
+                # 2) docker inspect No such, docker ps --filter volume returns container -> ENGINE_CONTAINER_EXISTS
+                def _ps_hit(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                    if cmd[1] == "inspect":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object: xiaomi-hub-motrix")
+                    self.assertIn("volume=/data/plugin/motrix/engine-config", cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "xiaomi-hub-motrix\n", "")
+
+                with patch("hub.installer.subprocess.run", side_effect=_ps_hit):
+                    with self.assertRaises(HubError) as ctx_ps:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual(ctx_ps.exception.code, "ENGINE_CONTAINER_EXISTS")
+
+                # 3) Docker daemon unavailable with existing engine-config -> fail-closed ENGINE_CONTAINER_CHECK_FAILED
+                with patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "Cannot connect to the Docker daemon")):
+                    with self.assertRaises(HubError) as ctx_df:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual(ctx_df.exception.code, "ENGINE_CONTAINER_CHECK_FAILED")
+
+            with self.subTest("http_api_returns_409_engine_container_exists"):
+                http_root = work / "http-dl-nas"
+                container_present[0] = True
+                dl_inst = HubInstaller(
+                    self._full_catalog_dir,
+                    self._full_pub_key,
+                    "u10001",
+                    root=http_root,
+                    execute_system=False,
+                    engine_container_checker=lambda pid: (True, f"容器 xiaomi-hub-{pid} 仍存在"),
+                )
+                dl_inst.install("qbittorrent")
+                srv = HubWebServer(("127.0.0.1", 0), installer=dl_inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                    opener = http.cookiejar.CookieJar()
+                    open_fn = __import__("urllib.request").request.build_opener(__import__("urllib.request").request.HTTPCookieProcessor(opener)).open
+                    _, auth, _ = json_request(open_fn, f"{base_url}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                    hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+                    for ep in ("/api/uninstall", "/api/install"):
+                        st, b, _ = json_request(open_fn, f"{base_url}{ep}", {"id": "qbittorrent", "cleanMode": "config", "confirmClean": True}, headers=hdrs)
+                        self.assertEqual((st, b.get("errorCode")), (409, "ENGINE_CONTAINER_EXISTS"))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
