@@ -6,6 +6,7 @@ import base64
 import errno
 import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
@@ -148,55 +149,61 @@ def _connect_stub(backend: CloudSyncBackend, gw: StubCloudGateway, *, app_id: st
 
 
 class CloudSyncBackendTest(unittest.TestCase):
-    def test_app_id_verify_qr_routes_pkce_persistence_and_stale_poll_discard(self) -> None:
+    def test_app_id_verify_and_stale_poll_discard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
-
-            # 1. App ID verify-before-save preserves saved config on failure & stale poll discarded on concurrent App ID switch / refresh
             gw = StubCloudGateway()
             entered = threading.Event()
             release = threading.Event()
             b = CloudSyncBackend(provider_id="115sync", state_dir=root / "app-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw, start_workers=False)
             try:
-                with self.assertRaises(SecurityBoundaryError) as ctx_bad:
-                    b.verify_and_save_app_id("bad-app")
-                self.assertEqual(ctx_bad.exception.code, "invalid_app_id")
-                self.assertEqual(b.get_status()["phase"], "unconfigured")
+                with self.subTest("invalid_app_id_preserves_unconfigured_state"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_bad:
+                        b.verify_and_save_app_id("bad-app")
+                    self.assertEqual(ctx_bad.exception.code, "invalid_app_id")
+                    self.assertEqual(b.get_status()["phase"], "unconfigured")
 
                 _connect_stub(b, gw, app_id="115-open-884210", account_id="a1", access_token="t1")
-                # 1a. Refreshing QR mid-poll discards stale poll and preserves active account a1
-                b.start_qr_session()
                 gw.poll_device_auth = lambda *_a: (entered.set(), release.wait(timeout=3.0), {"status": "authorized", "accountId": "stale-a", "accountName": "Stale", "accessToken": "stale-t"})[2]  # type: ignore[method-assign]
-                poll_out: list[dict[str, Any]] = []
-                t_poll = threading.Thread(target=lambda: poll_out.append(b.poll_qr_session()), daemon=True)
-                t_poll.start()
-                self.assertTrue(entered.wait(timeout=3.0))
-                b.start_qr_session()
-                release.set()
-                t_poll.join(timeout=3.0)
-                self.assertEqual((poll_out[0]["pollStatus"], b.get_status()["activeAccount"]["accountId"]), ("stale", "a1"))
-                # 1b. Switching App ID resets savedAppId & clears activeAccount while discarding in-flight stale poll
-                entered.clear(); release.clear(); poll_out.clear()
-                t_poll2 = threading.Thread(target=lambda: poll_out.append(b.poll_qr_session()), daemon=True)
-                t_poll2.start()
-                self.assertTrue(entered.wait(timeout=3.0))
-                b.verify_and_save_app_id("115-open-999111")
-                release.set()
-                t_poll2.join(timeout=3.0)
-                self.assertEqual((poll_out[0]["pollStatus"], b.get_status()["savedAppId"], b.get_status()["activeAccount"]), ("stale", "115-open-999111", None))
+
+                with self.subTest("qr_refresh_discards_stale_poll_and_preserves_active_account"):
+                    b.start_qr_session()
+                    poll_out: list[dict[str, Any]] = []
+                    t_poll = threading.Thread(target=lambda: poll_out.append(b.poll_qr_session()), daemon=True)
+                    t_poll.start()
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    b.start_qr_session()
+                    release.set()
+                    t_poll.join(timeout=3.0)
+                    self.assertEqual((poll_out[0]["pollStatus"], b.get_status()["activeAccount"]["accountId"]), ("stale", "a1"))
+
+                with self.subTest("app_id_switch_resets_saved_app_id_and_discards_stale_poll"):
+                    entered.clear(); release.clear()
+                    poll_out2: list[dict[str, Any]] = []
+                    t_poll2 = threading.Thread(target=lambda: poll_out2.append(b.poll_qr_session()), daemon=True)
+                    t_poll2.start()
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    b.verify_and_save_app_id("115-open-999111")
+                    release.set()
+                    t_poll2.join(timeout=3.0)
+                    self.assertEqual((poll_out2[0]["pollStatus"], b.get_status()["savedAppId"], b.get_status()["activeAccount"]), ("stale", "115-open-999111", None))
             finally:
                 release.set()
                 b.close()
 
-            # 2. _qr_115_meta capped at 64 entries
-            gw_meta = RealHttpCloudProviderGateway(timeout_sec=2.0)
-            for idx in range(70):
-                gw_meta.seed_qr_session_meta(f"tok-{idx}", {"qrTime": str(1000 + idx), "qrSign": f"sig-{idx}"})
-            self.assertEqual((len(gw_meta._qr_115_meta), "tok-0" in gw_meta._qr_115_meta, "tok-69" in gw_meta._qr_115_meta), (64, False, True))
+    def test_qr_115_meta_lru_cap(self) -> None:
+        gw_meta = RealHttpCloudProviderGateway(timeout_sec=2.0)
+        for idx in range(70):
+            gw_meta.seed_qr_session_meta(f"tok-{idx}", {"qrTime": str(1000 + idx), "qrSign": f"sig-{idx}"})
+        self.assertEqual((len(gw_meta._qr_115_meta), "tok-0" in gw_meta._qr_115_meta, "tok-69" in gw_meta._qr_115_meta), (64, False, True))
 
-            # 3. Real HTTP 115 + AliyunDrive QR status routes, 40101017 envelope, PKCE code_verifier persistence across restart
+    def test_real_http_qr_routes_and_pkce_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
             state: dict[str, Any] = {
                 "m115": "waiting_scan",
                 "tok115": "biz_error_200",
@@ -283,56 +290,56 @@ class CloudSyncBackendTest(unittest.TestCase):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
-                # 115 status 0 / 1 / expired -> 40101017 fail closed -> restart preserves PKCE code_verifier
-                st_115 = root / "pkce-115"
-                b115 = CloudSyncBackend(provider_id="115sync", state_dir=st_115, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), start_workers=False)
-                try:
-                    pub = b115.verify_and_save_app_id("115-strict-app")
-                    self.assertNotIn("codeVerifier", json.dumps(pub))
-                    self.assertEqual((b115.poll_qr_session()["pollStatus"], state["ex_calls"], state["queries"][-1]["uid"]), ("pending", 0, "u115-uid-1"))
-                    state["m115"] = "scanned"
-                    self.assertEqual((b115.poll_qr_session()["pollStatus"], state["ex_calls"]), ("pending", 0))
-                    state["m115"] = "expired"
-                    r_exp = b115.poll_qr_session()
-                    self.assertEqual((r_exp["pollStatus"], r_exp["qrExpired"], state["ex_calls"]), ("expired", True, 0))
-                    b115.start_qr_session()
-                    state["m115"], state["tok115"] = "confirmed", "biz_error_200"
-                    with self.assertRaises(SecurityBoundaryError) as ctx_401:
-                        b115.poll_qr_session()
-                    self.assertEqual((ctx_401.exception.code, state["ex_calls"]), ("auth_expired", 1))
-                finally:
-                    b115.close()
+                with self.subTest("115sync_qr_routes_40101017_and_pkce_restart"):
+                    st_115 = root / "pkce-115"
+                    b115 = CloudSyncBackend(provider_id="115sync", state_dir=st_115, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), start_workers=False)
+                    try:
+                        pub = b115.verify_and_save_app_id("115-strict-app")
+                        self.assertNotIn("codeVerifier", json.dumps(pub))
+                        self.assertEqual((b115.poll_qr_session()["pollStatus"], state["ex_calls"], state["queries"][-1]["uid"]), ("pending", 0, "u115-uid-1"))
+                        state["m115"] = "scanned"
+                        self.assertEqual((b115.poll_qr_session()["pollStatus"], state["ex_calls"]), ("pending", 0))
+                        state["m115"] = "expired"
+                        r_exp = b115.poll_qr_session()
+                        self.assertEqual((r_exp["pollStatus"], r_exp["qrExpired"], state["ex_calls"]), ("expired", True, 0))
+                        b115.start_qr_session()
+                        state["m115"], state["tok115"] = "confirmed", "biz_error_200"
+                        with self.assertRaises(SecurityBoundaryError) as ctx_401:
+                            b115.poll_qr_session()
+                        self.assertEqual((ctx_401.exception.code, state["ex_calls"]), ("auth_expired", 1))
+                    finally:
+                        b115.close()
 
-                state["tok115"] = "ok"
-                b115_r = CloudSyncBackend(provider_id="115sync", state_dir=st_115, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), start_workers=False)
-                try:
-                    r_ok = b115_r.poll_qr_session()
-                    self.assertEqual((r_ok["pollStatus"], r_ok["activeAccount"]["accountId"]), ("authorized", "u115-strict"))
-                    self.assertIsNone(json.loads((st_115 / "cloudsync-state.json").read_text(encoding="utf-8"))["pendingQr"])
-                finally:
-                    b115_r.close()
+                    state["tok115"] = "ok"
+                    b115_r = CloudSyncBackend(provider_id="115sync", state_dir=st_115, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), start_workers=False)
+                    try:
+                        r_ok = b115_r.poll_qr_session()
+                        self.assertEqual((r_ok["pollStatus"], r_ok["activeAccount"]["accountId"]), ("authorized", "u115-strict"))
+                        self.assertIsNone(json.loads((st_115 / "cloudsync-state.json").read_text(encoding="utf-8"))["pendingQr"])
+                    finally:
+                        b115_r.close()
 
-                # AliyunDrive status WaitLogin -> ScanSuccess -> QRCodeExpired -> restart + LoginSuccess PKCE exchange
-                st_ali = root / "pkce-ali"
-                bali = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=st_ali, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u}), start_workers=False)
-                try:
-                    bali.verify_and_save_app_id("ali-strict-app")
-                    self.assertEqual(bali.poll_qr_session()["pollStatus"], "pending")
-                    state["mali"] = "ScanSuccess"
-                    self.assertEqual(bali.poll_qr_session()["pollStatus"], "pending")
-                    state["mali"] = "QRCodeExpired"
-                    self.assertEqual(bali.poll_qr_session()["pollStatus"], "expired")
-                    pub_a = bali.start_qr_session()
-                    self.assertNotIn("codeVerifier", json.dumps(pub_a))
-                finally:
-                    bali.close()
+                with self.subTest("aliyundrivesync_qr_routes_and_pkce_restart"):
+                    st_ali = root / "pkce-ali"
+                    bali = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=st_ali, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u}), start_workers=False)
+                    try:
+                        bali.verify_and_save_app_id("ali-strict-app")
+                        self.assertEqual(bali.poll_qr_session()["pollStatus"], "pending")
+                        state["mali"] = "ScanSuccess"
+                        self.assertEqual(bali.poll_qr_session()["pollStatus"], "pending")
+                        state["mali"] = "QRCodeExpired"
+                        self.assertEqual(bali.poll_qr_session()["pollStatus"], "expired")
+                        pub_a = bali.start_qr_session()
+                        self.assertNotIn("codeVerifier", json.dumps(pub_a))
+                    finally:
+                        bali.close()
 
-                state["mali"] = "LoginSuccess"
-                bali_r = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=st_ali, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u}), start_workers=False)
-                try:
-                    self.assertEqual(bali_r.poll_qr_session()["activeAccount"]["accountId"], "ali-u1")
-                finally:
-                    bali_r.close()
+                    state["mali"] = "LoginSuccess"
+                    bali_r = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=st_ali, pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u}), start_workers=False)
+                    try:
+                        self.assertEqual(bali_r.poll_qr_session()["activeAccount"]["accountId"], "ali-u1")
+                    finally:
+                        bali_r.close()
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -347,7 +354,6 @@ class CloudSyncBackendTest(unittest.TestCase):
             ui_dir = root / "cs-ui"
             ui_dir.mkdir()
             (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
-
             blocked: set[Path] = set()
 
             def guarded_rm(p: Path) -> None:
@@ -367,14 +373,14 @@ class CloudSyncBackendTest(unittest.TestCase):
                 ep_a = _connect_stub(b, gw, account_id="acct-A", account_name="A", access_token="tok-a")["sessionEpoch"]
                 t_a = b.create_task(name="A-Task", direction="upload", nas_path="/nas/pool0/u10001/data/PhotosA", cloud_path="/CloudA", schedule="manual", expected_account_id="acct-A", expected_session_epoch=ep_a)
 
-                # Non-boolean wipeLocalData rejected on backend & HTTP without wiping tasks
-                with self.assertRaises(SecurityBoundaryError) as ctx_bool:
-                    b.logout_active_account(wipe_local_data="false")  # type: ignore[arg-type]
-                self.assertEqual(ctx_bool.exception.code, "INVALID_BOOLEAN")
-                st_nb, b_nb = post("/api/auth/logout", {"wipeLocalData": "true", "expectedAccountId": "acct-A", "expectedSessionEpoch": ep_a})
-                self.assertEqual((st_nb, b_nb["errorCode"], len(b.get_status()["tasks"])), (400, "INVALID_BOOLEAN", 1))
+                with self.subTest("reject_non_boolean_wipe_local_data"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_bool:
+                        b.logout_active_account(wipe_local_data="false")  # type: ignore[arg-type]
+                    self.assertEqual(ctx_bool.exception.code, "INVALID_BOOLEAN")
+                    st_nb, b_nb = post("/api/auth/logout", {"wipeLocalData": "true", "expectedAccountId": "acct-A", "expectedSessionEpoch": ep_a})
+                    self.assertEqual((st_nb, b_nb["errorCode"], len(b.get_status()["tasks"])), (400, "INVALID_BOOLEAN", 1))
 
-                # Concurrent QR switch A -> B inside lifecycle lock rejects stale create_task for A with 409 ACCOUNT_CHANGED
+                # Concurrent QR switch A -> B fences stale create_task for A
                 b.mutate_task(task_id=t_a["id"], action="run_now")
                 b.start_qr_session()
                 gw.next_poll_result = {"status": "authorized", "accountId": "acct-B", "accountName": "B", "accessToken": "tok-b", "refreshToken": "ref-b"}
@@ -397,20 +403,20 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertFalse((data_root / "NoDirB").exists())
 
                 ep_b = b.get_status()["sessionEpoch"]
-                self.assertEqual(b.get_status()["tasks"], [])  # isolated from A
-                # Same-account rescan advances sessionEpoch; HTTP /api/tasks, /action, /logout, /unbind enforce expected*
+                self.assertEqual(b.get_status()["tasks"], [])
                 b.start_qr_session()
                 ep_b2 = b.poll_qr_session()["sessionEpoch"]
                 self.assertGreater(ep_b2, ep_b)
-                for p_ep, payload, exp_s, exp_c in (
-                    ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X1", "cloudPath": "/B", "schedule": "6h", "expectedSessionEpoch": ep_b2}, 400, "MISSING_EXPECTED_ACCOUNT"),
-                    ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X2", "cloudPath": "/B", "schedule": "6h", "expectedAccountId": "acct-B"}, 400, "MISSING_EXPECTED_SESSION_EPOCH"),
-                    ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X3", "cloudPath": "/B", "schedule": "6h", "expectedAccountId": "acct-A", "expectedSessionEpoch": ep_a}, 409, "ACCOUNT_CHANGED"),
-                    ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X4", "cloudPath": "/B", "schedule": "6h", "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b}, 409, "ACCOUNT_SESSION_CHANGED"),
-                ):
-                    self.assertEqual(post(p_ep, payload)[0:2:1][0], exp_s)
-                    self.assertEqual(post(p_ep, payload)[1]["errorCode"], exp_c)
-                self.assertFalse(any((data_root / d).exists() for d in ("X1", "X2", "X3", "X4")))
+
+                with self.subTest("http_epoch_and_account_fencing"):
+                    for p_ep, payload, exp_s, exp_c in (
+                        ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X1", "cloudPath": "/B", "schedule": "6h", "expectedSessionEpoch": ep_b2}, 400, "MISSING_EXPECTED_ACCOUNT"),
+                        ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X2", "cloudPath": "/B", "schedule": "6h", "expectedAccountId": "acct-B"}, 400, "MISSING_EXPECTED_SESSION_EPOCH"),
+                        ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X3", "cloudPath": "/B", "schedule": "6h", "expectedAccountId": "acct-A", "expectedSessionEpoch": ep_a}, 409, "ACCOUNT_CHANGED"),
+                        ("/api/tasks", {"name": "x", "direction": "download", "nasPath": "/nas/pool0/u10001/data/X4", "cloudPath": "/B", "schedule": "6h", "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b}, 409, "ACCOUNT_SESSION_CHANGED"),
+                    ):
+                        self.assertEqual((post(p_ep, payload)[0], post(p_ep, payload)[1]["errorCode"]), (exp_s, exp_c))
+                    self.assertFalse(any((data_root / d).exists() for d in ("X1", "X2", "X3", "X4")))
 
                 s_ok, d_ok = post("/api/tasks", {"name": "B-OK", "direction": "upload", "nasPath": "/nas/pool0/u10001/data/PhotosB", "cloudPath": "/B", "schedule": "manual", "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b2})
                 self.assertEqual((s_ok, d_ok["task"]["accountId"]), (200, "acct-B"))
@@ -418,36 +424,40 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(post("/api/tasks/action", {"taskId": tid_b, "action": "pause", "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b})[1]["errorCode"], "ACCOUNT_SESSION_CHANGED")
                 self.assertEqual(post("/api/auth/unbind", {"wipeLocalData": False, "expectedAccountId": "acct-A", "expectedSessionEpoch": ep_a})[1]["errorCode"], "ACCOUNT_CHANGED")
 
-                # cleanup_incomplete locks mutate/create AND chains updated sessionEpoch for continue_cleanup -> nested wipe / level-1 fallback
-                nested_dir = b._account_work_dir("acct-B") / "partials" / "nested-dir"
-                nested_dir.mkdir(parents=True)
-                p_part = b.create_tracked_partial_artifact(task_id=tid_b, filename="chunk.bin", content=b"part")
-                blocked.add(p_part)
-                with mock.patch.object(b, "_wait_for_account_io_quiescence_locked", return_value=False):
-                    st_q, body_q = post("/api/auth/logout", {"wipeLocalData": True, "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b2})
-                self.assertEqual((st_q, body_q["logoutFailure"], body_q["sessionEpoch"]), (409, "cleanup_incomplete", ep_b2 + 1))
+                with self.subTest("cleanup_incomplete_locks_and_continues_wipe"):
+                    nested_dir = b._account_work_dir("acct-B") / "partials" / "nested-dir"
+                    nested_dir.mkdir(parents=True)
+                    p_part = b.create_tracked_partial_artifact(task_id=tid_b, filename="chunk.bin", content=b"part")
+                    blocked.add(p_part)
+                    with mock.patch.object(b, "_wait_for_account_io_quiescence_locked", return_value=False):
+                        st_q, body_q = post("/api/auth/logout", {"wipeLocalData": True, "expectedAccountId": "acct-B", "expectedSessionEpoch": ep_b2})
+                    self.assertEqual((st_q, body_q["logoutFailure"], body_q["sessionEpoch"]), (409, "cleanup_incomplete", ep_b2 + 1))
 
-                for act in ("pause", "resume", "run_now", "delete"):
-                    self.assertEqual(post("/api/tasks/action", {"taskId": tid_b, "action": act, "expectedAccountId": "acct-B", "expectedSessionEpoch": body_q["sessionEpoch"]})[1]["errorCode"], "CLEANUP_INCOMPLETE_LOCKED")
-                st_a, body_a = post("/api/auth/logout", {"actionType": "continue_cleanup", "expectedAccountId": "acct-B", "expectedSessionEpoch": body_q["sessionEpoch"]})
-                self.assertEqual((st_a, body_a["sessionEpoch"]), (409, ep_b2 + 2))
+                    for act in ("pause", "resume", "run_now", "delete"):
+                        self.assertEqual(post("/api/tasks/action", {"taskId": tid_b, "action": act, "expectedAccountId": "acct-B", "expectedSessionEpoch": body_q["sessionEpoch"]})[1]["errorCode"], "CLEANUP_INCOMPLETE_LOCKED")
+                    st_a, body_a = post("/api/auth/logout", {"actionType": "continue_cleanup", "expectedAccountId": "acct-B", "expectedSessionEpoch": body_q["sessionEpoch"]})
+                    self.assertEqual((st_a, body_a["sessionEpoch"]), (409, ep_b2 + 2))
 
-                # Level-1 fallback clears lock & lets relogin resume, while wipe clears nested dirs
-                blocked.clear()
-                st_c, body_c = post("/api/auth/logout", {"actionType": "continue_cleanup", "expectedAccountId": "acct-B", "expectedSessionEpoch": body_a["sessionEpoch"]})
-                self.assertEqual((st_c, body_c["ok"], body_c["activeAccount"], p_part.exists(), nested_dir.exists()), (200, True, None, False, False))
+                    blocked.clear()
+                    st_c, body_c = post("/api/auth/logout", {"actionType": "continue_cleanup", "expectedAccountId": "acct-B", "expectedSessionEpoch": body_a["sessionEpoch"]})
+                    self.assertEqual((st_c, body_c["ok"], body_c["activeAccount"], p_part.exists(), nested_dir.exists()), (200, True, None, False, False))
 
-                # Reconnect acct-A still has its paused task
-                b.start_qr_session()
-                gw.next_poll_result = {"status": "authorized", "accountId": "acct-A", "accountName": "A", "accessToken": "tok-a2"}
-                b.poll_qr_session()
-                self.assertEqual([t["id"] for t in b.get_status()["tasks"]], [t_a["id"]])
+                    b.start_qr_session()
+                    gw.next_poll_result = {"status": "authorized", "accountId": "acct-A", "accountName": "A", "accessToken": "tok-a2"}
+                    b.poll_qr_session()
+                    self.assertEqual([t["id"] for t in b.get_status()["tasks"]], [t_a["id"]])
             finally:
                 srv.shutdown()
                 srv.server_close()
                 b.close()
 
-            # create_task serialized under lifecycle_lock: if logout succeeds while create waits, rejects ACCOUNT_NOT_CONNECTED
+    def test_create_task_serialized_with_logout_quiescence_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "PhotosA").mkdir(parents=True)
+            (data_root / "PhotosB").mkdir(parents=True)
             entered_io, rel_io, q_ent = threading.Event(), threading.Event(), threading.Event()
             gw2 = StubCloudGateway()
 
@@ -483,12 +493,195 @@ class CloudSyncBackendTest(unittest.TestCase):
                 rel_io.set()
                 b2.close()
 
-    def test_real_115_and_aliyundrive_resumable_upload_download_json_xml_and_spaces(self) -> None:
+    def test_logout_wipe_races_midflight_transfers_leave_zero_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            docs_host = pool_mount / "u10001" / "data" / "Documents"
+            photos_host = pool_mount / "u10001" / "data" / "Photos"
+            docs_host.mkdir(parents=True)
+            photos_host.mkdir(parents=True)
+            blob = b"R" * 65536 + b"S" * 34464
+            blob_sha1 = hashlib.sha1(blob).hexdigest()
+
+            mode_holder = ["block_pre_headers"]
+            pre_headers_entered = threading.Event()
+            pre_headers_release = threading.Event()
+            mid_stream_entered = threading.Event()
+            mid_stream_release = threading.Event()
+            upload_put_entered = threading.Event()
+            upload_put_release = threading.Event()
+            worker_finished_request = threading.Event()
+            srv_url_ref: list[str] = [""]
+
+            class WipeRaceAlipanHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/oauth/qrcode/race-sid-1/status":
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "race-code-1"})
+                        return
+                    if parsed.path == "/oss-race/download/file-race-1":
+                        try:
+                            if mode_holder[0] == "block_pre_headers":
+                                pre_headers_entered.set()
+                                pre_headers_release.wait(timeout=5.0)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.end_headers()
+                                self.wfile.write(blob)
+                                self.wfile.flush()
+                                return
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(blob)))
+                            self.end_headers()
+                            self.wfile.write(blob[:65536])
+                            self.wfile.flush()
+                            mid_stream_entered.set()
+                            mid_stream_release.wait(timeout=5.0)
+                            try:
+                                self.wfile.write(blob[65536:])
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        finally:
+                            worker_finished_request.set()
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > 0:
+                        self.rfile.read(length)
+                    try:
+                        upload_put_entered.set()
+                        upload_put_release.wait(timeout=5.0)
+                        self.send_response(200)
+                        self.send_header("ETag", '"etag-race-1"')
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    finally:
+                        worker_finished_request.set()
+
+                def do_POST(self) -> None:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        _send_json_resp(self, 200, {"sid": "race-sid-1", "qrCodeUrl": "https://example.com/qr", "expires_in": 300})
+                    elif self.path == "/oauth/access_token":
+                        _send_json_resp(self, 200, {"access_token": "race-tok-1", "refresh_token": "race-ref-1", "expires_in": 7200})
+                    elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "race-acct-1", "nick_name": "竞态测试", "default_drive_id": "drv-race"})
+                    elif self.path == "/adrive/v1.0/openFile/get_by_path":
+                        _send_json_resp(self, 200, {"file_id": "fld-race-docs", "type": "folder", "name": "Docs"})
+                    elif self.path == "/adrive/v1.0/openFile/list":
+                        _send_json_resp(self, 200, {"items": [{"file_id": "file-race-1", "parent_file_id": "fld-race-docs", "name": "delayed-stream.bin", "type": "file", "size": len(blob), "content_hash": blob_sha1, "content_hash_name": "sha1"}], "next_marker": ""})
+                    elif self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        _send_json_resp(self, 200, {"url": f"{srv_url_ref[0]}/oss-race/download/file-race-1"})
+                    elif self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            _send_json_resp(self, 200, {"file_id": "fld-race-up", "type": "folder"})
+                        else:
+                            parts = [{"part_number": p["part_number"], "upload_url": f"{srv_url_ref[0]}/oss-race/upload/up-race-1/{p['part_number']}"} for p in body.get("part_info_list") or []]
+                            _send_json_resp(self, 200, {"file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": parts})
+                    else:
+                        _send_json_resp(self, 404, {"code": "NotFound"})
+
+            race_srv = ThreadingHTTPServer(("127.0.0.1", 0), WipeRaceAlipanHandler)
+            srv_url_ref[0] = f"http://127.0.0.1:{race_srv.server_address[1]}"
+            threading.Thread(target=race_srv.serve_forever, daemon=True).start()
+
+            def _new_backend(sub_name: str) -> tuple[CloudSyncBackend, Path]:
+                st_d = root / sub_name
+                b = CloudSyncBackend(
+                    provider_id="aliyundrivesync",
+                    state_dir=st_d,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=RealHttpCloudProviderGateway(timeout_sec=5.0, api_base_overrides={"aliyundrivesync": srv_url_ref[0]}, upload_part_bytes=65536),
+                    start_workers=True,
+                    scheduler_poll_sec=0.5,
+                )
+                b.verify_and_save_app_id("ali-race-app-01")
+                b.poll_qr_session()
+                return b, st_d
+
+            try:
+                with self.subTest("download_blocked_pre_headers"):
+                    b_a, _ = _new_backend("race-st-a")
+                    try:
+                        mode_holder[0] = "block_pre_headers"
+                        pre_headers_entered.clear(); pre_headers_release.clear(); worker_finished_request.clear()
+                        ta = b_a.create_task(name="PreHdrRace", direction="download", nas_path="/nas/pool0/u10001/data/Documents", cloud_path="/Race/Docs", schedule="manual")
+                        b_a.mutate_task(task_id=ta["id"], action="run_now")
+                        self.assertTrue(pre_headers_entered.wait(timeout=3.0))
+                        res_a = b_a.logout_active_account(wipe_local_data=True)
+                        self.assertEqual((res_a["ok"], res_a["phase"]), (True, "qr_connecting"))
+                        pre_headers_release.set()
+                        self.assertTrue(worker_finished_request.wait(timeout=3.0))
+                        time.sleep(0.06)
+                        self.assertEqual(list(pool_mount.rglob("*.part")), [])
+                        self.assertFalse((docs_host / "delayed-stream.bin").exists())
+                    finally:
+                        pre_headers_release.set()
+                        b_a.close()
+
+                with self.subTest("download_mid_stream_part_open"):
+                    b_b, _ = _new_backend("race-st-b")
+                    try:
+                        mode_holder[0] = "block_mid_stream"
+                        mid_stream_entered.clear(); mid_stream_release.clear(); worker_finished_request.clear()
+                        tb = b_b.create_task(name="MidStreamRace", direction="download", nas_path="/nas/pool0/u10001/data/Documents", cloud_path="/Race/Docs", schedule="manual")
+                        b_b.mutate_task(task_id=tb["id"], action="run_now")
+                        self.assertTrue(mid_stream_entered.wait(timeout=3.0))
+                        self.assertTrue(_wait_until(lambda: len(list(docs_host.glob(".*.part"))) == 1, 2.0))
+                        res_b = b_b.logout_active_account(wipe_local_data=True)
+                        self.assertTrue(res_b["ok"])
+                        self.assertEqual(list(pool_mount.rglob("*.part")), [])
+                        self.assertFalse((docs_host / "delayed-stream.bin").exists())
+                        mid_stream_release.set()
+                        self.assertTrue(worker_finished_request.wait(timeout=3.0))
+                        time.sleep(0.06)
+                        self.assertEqual(list(pool_mount.rglob("*.part")), [])
+                    finally:
+                        mid_stream_release.set()
+                        b_b.close()
+
+                with self.subTest("upload_put_in_flight"):
+                    (photos_host / "race-upload.bin").write_bytes(b"U" * 90000)
+                    b_c, st_c = _new_backend("race-st-c")
+                    try:
+                        upload_put_entered.clear(); upload_put_release.clear(); worker_finished_request.clear()
+                        tc = b_c.create_task(name="UploadPutRace", direction="upload", nas_path="/nas/pool0/u10001/data/Photos", cloud_path="/Race/Uploads", schedule="manual")
+                        b_c.mutate_task(task_id=tc["id"], action="run_now")
+                        self.assertTrue(upload_put_entered.wait(timeout=3.0))
+                        res_c = b_c.logout_active_account(wipe_local_data=True)
+                        self.assertTrue(res_c["ok"])
+                        upload_put_release.set()
+                        self.assertTrue(worker_finished_request.wait(timeout=3.0))
+                        time.sleep(0.06)
+                        self.assertEqual(list(st_c.rglob("*.upload-session.json")), [])
+                        self.assertEqual(list(st_c.rglob("checkpoints.json")), [])
+                    finally:
+                        upload_put_release.set()
+                        b_c.close()
+            finally:
+                pre_headers_release.set()
+                mid_stream_release.set()
+                upload_put_release.set()
+                race_srv.shutdown()
+                race_srv.server_close()
+
+    def test_normalize_cloud_remote_path_spaces_and_whitespace_rejection(self) -> None:
         self.assertEqual((normalize_cloud_remote_path("/Photos "), normalize_cloud_remote_path("/ Photos/Sub ")), ("/Photos ", "/ Photos/Sub "))
         with self.assertRaises(SecurityBoundaryError) as ctx_ws:
             normalize_cloud_remote_path("/   ")
         self.assertEqual(ctx_ws.exception.code, "INVALID_CLOUD_PATH")
 
+    def test_real_115_and_aliyundrive_resumable_upload_download_json_xml_and_spaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
@@ -503,8 +696,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "url": "",
                 "xml_bodies": [],
                 "bad_int": False,
-                "ali_mode": "cjk",  # "cjk" | "json" | "autorename" | "spaces" | "dup" | "bad_entry"
-                "115_mode": "normal",  # "normal" | "spaces" | "dup" | "fld_vs_file" | "bad_count" | "trunc" | "empty_zero" | "bad_entry"
+                "ali_mode": "cjk",
+                "115_mode": "normal",
                 "115_count": 2,
                 "bad_item": {},
                 "remote_files": [],
@@ -515,15 +708,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "mid_rel": threading.Event(),
                 "range_by_fid": {},
             }
-            blobs = {
-                "fid-chunjie": chunjie_b,
-                "fid-yuandan": yuandan_b,
-                "fid-slash": slash_b,
-                "fid-under": under_b,
-                "fid-json": json_doc,
-                "lead": lead_b,
-                "plain": plain_b,
-            }
+            blobs = {"fid-chunjie": chunjie_b, "fid-yuandan": yuandan_b, "fid-slash": slash_b, "fid-under": under_b, "fid-json": json_doc, "lead": lead_b, "plain": plain_b}
 
             class CombinedCloudHandler(BaseHTTPRequestHandler):
                 def log_message(self, *_a: Any) -> None:
@@ -535,17 +720,13 @@ class CloudSyncBackendTest(unittest.TestCase):
                         uid = self.path.rsplit("/", 1)[-1]
                         if uid in st["pending_up"]:
                             st["pending_up"][uid]["buf"].extend(data)
-                    self.send_response(200)
-                    self.send_header("ETag", '"etag&<1>"')
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self.send_response(200); self.send_header("ETag", '"etag&<1>"'); self.send_header("Content-Length", "0"); self.end_headers()
 
                 def do_GET(self) -> None:
                     p = urllib.parse.urlsplit(self.path)
                     qs = urllib.parse.parse_qs(p.query)
                     if p.path == "/oauth/qrcode/ali-s/status":
-                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-c"})
-                        return
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-c"}); return
                     if p.path.startswith("/cdn/"):
                         fid = p.path.rsplit("/", 1)[-1]
                         blob = blobs[fid]
@@ -561,29 +742,19 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.end_headers()
                         if fid == "fid-chunjie" and st["pause_cj"]:
                             st["pause_cj"] = False
-                            self.wfile.write(pay[:65536])
-                            self.wfile.flush()
-                            st["mid_ent"].set()
-                            st["mid_rel"].wait(timeout=5.0)
-                            return
-                        self.wfile.write(pay)
-                        return
+                            self.wfile.write(pay[:65536]); self.wfile.flush()
+                            st["mid_ent"].set(); st["mid_rel"].wait(timeout=5.0); return
+                        self.wfile.write(pay); return
                     if p.path == "/open/upload/get_token":
-                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"endpoint": st["url"], "AccessKeyId": "ak", "AccessKeySecret": "sk", "SecurityToken": "sts"}})
-                        return
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"endpoint": st["url"], "AccessKeyId": "ak", "AccessKeySecret": "sk", "SecurityToken": "sts"}}); return
                     if p.path == "/open/ufile/files":
                         if st["bad_int"]:
-                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": "not-an-int", "data": []})
-                            return
-                        cid = (qs.get("cid") or ["0"])[0]
-                        off = int((qs.get("offset") or ["0"])[0])
-                        m = st["115_mode"]
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": "not-an-int", "data": []}); return
+                        cid, off, m = (qs.get("cid") or ["0"])[0], int((qs.get("offset") or ["0"])[0]), st["115_mode"]
                         if cid == "0":
-                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 1, "data": [{"fn": "Root", "fc": "0", "fid": "cid-r"}]})
-                            return
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 1, "data": [{"fn": "Root", "fc": "0", "fid": "cid-r"}]}); return
                         if cid == "d1":
-                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 0, "data": []})
-                            return
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 0, "data": []}); return
                         if m == "spaces":
                             items = [{"fn": " report.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": hashlib.sha1(lead_b).hexdigest()}, {"fn": "report.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 4, "sha1": hashlib.sha1(plain_b).hexdigest()}]
                         elif m == "dup":
@@ -591,41 +762,33 @@ class CloudSyncBackendTest(unittest.TestCase):
                         elif m == "fld_vs_file":
                             items = [{"fn": "docs", "fc": "0", "fid": "d1"}, {"fn": "docs", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 4, "sha1": hashlib.sha1(lead_b).hexdigest()}]
                         elif m in ("bad_count", "empty_zero"):
-                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": st["115_count"], "data": []})
-                            return
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": st["115_count"], "data": []}); return
                         elif m == "trunc":
-                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 3, "data": ([{"fn": "a.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 10}, {"fn": "b.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 10}] if off == 0 else [])})
-                            return
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "count": 3, "data": ([{"fn": "a.txt", "fc": "1", "fid": "f1", "pc": "pc1", "fs": 10}, {"fn": "b.txt", "fc": "1", "fid": "f2", "pc": "pc2", "fs": 10}] if off == 0 else [])}); return
                         elif m == "bad_entry":
                             items = [st["bad_item"]]
                         else:
                             items = [{"fid": "cid-1", "fn": "Up", "fc": "0"}]
-                        _send_json_resp(self, 200, {"state": True, "code": 0, "count": len(items), "data": items})
-                        return
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "count": len(items), "data": items}); return
                     _send_json_resp(self, 404, {"code": "NotFound"})
 
                 def do_POST(self) -> None:
                     raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                     if self.path.startswith("/open/upload/init"):
-                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"status": 1, "bucket": "bkt", "object": "obj/test.bin", "pick_code": "pc-1", "callback": {"callback": "{}", "callback_var": "{}"}}})
-                        return
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"status": 1, "bucket": "bkt", "object": "obj/test.bin", "pick_code": "pc-1", "callback": {"callback": "{}", "callback_var": "{}"}}}); return
                     if "uploads" in self.path:
                         xml = b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
-                        self.send_response(200); self.send_header("Content-Type", "application/xml"); self.send_header("Content-Length", str(len(xml))); self.end_headers(); self.wfile.write(xml)
-                        return
+                        self.send_response(200); self.send_header("Content-Type", "application/xml"); self.send_header("Content-Length", str(len(xml))); self.end_headers(); self.wfile.write(xml); return
                     if "uploadId=up-1" in self.path:
                         st["xml_bodies"].append(raw)
-                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "fid-1"}})
-                        return
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "fid-1"}}); return
                     if self.path == "/open/folder/get_info":
-                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-r"}})
-                        return
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-r"}}); return
                     if self.path == "/open/ufile/downurl":
                         suf = "lead" if "pc1" in raw.decode("utf-8") else "plain"
                         fid = "f1" if suf == "lead" else "f2"
                         sh = hashlib.sha1(lead_b if suf == "lead" else plain_b).hexdigest()
-                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {fid: {"url": f"{st['url']}/cdn/{suf}", "sha1": sh}}})
-                        return
+                        _send_json_resp(self, 200, {"state": True, "code": 0, "data": {fid: {"url": f"{st['url']}/cdn/{suf}", "sha1": sh}}}); return
                     body = json.loads(raw.decode("utf-8") or "{}")
                     if self.path == "/oauth/authorize/qrcode":
                         _send_json_resp(self, 200, {"sid": "ali-s", "qrCodeUrl": "https://openapi.alipan.com/qr/s", "expires_in": 300})
@@ -636,8 +799,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     elif self.path == "/adrive/v1.0/openFile/get_by_path":
                         _send_json_resp(self, 200, {"file_id": "ali-root", "type": "folder"})
                     elif self.path == "/adrive/v1.0/openFile/list":
-                        pid = body.get("parent_file_id")
-                        m = st["ali_mode"]
+                        pid, m = body.get("parent_file_id"), st["ali_mode"]
                         if m == "cjk":
                             if pid == "ali-root":
                                 _send_json_resp(self, 200, {"items": list(st["cjk_items"]), "next_marker": ""})
@@ -661,8 +823,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         _send_json_resp(self, 200, {"url": f"{st['url']}/cdn/{suf}"})
                     elif self.path == "/adrive/v1.0/openFile/create":
                         if body.get("type") == "folder":
-                            _send_json_resp(self, 200, {"file_id": "dir-sync", "file_name": body.get("name")})
-                            return
+                            _send_json_resp(self, 200, {"file_id": "dir-sync", "file_name": body.get("name")}); return
                         req_n = str(body.get("name") or "notes.txt")
                         exist = {f["name"] for f in st["remote_files"]}
                         act_n = req_n
@@ -690,124 +851,124 @@ class CloudSyncBackendTest(unittest.TestCase):
                 a115 = Open115TransferAdapter(api_base=st["url"], timeout_sec=4.0, part_bytes=65536, map_http_error=RealHttpCloudProviderGateway._map_http_error)
                 aali = AliyunDriveOpenTransferAdapter(api_base=st["url"], timeout_sec=4.0, part_bytes=65536, map_http_error=RealHttpCloudProviderGateway._map_http_error)
 
-                # 1. 115 multipart OSS XML ETag escaping & bad int provider_error
-                up_src = root / "up-115"; up_src.mkdir(); (up_src / "test.bin").write_bytes(b"PAYLOAD-123")
-                led115 = root / "led-115"; led115.mkdir()
-                self.assertTrue(a115.execute_upload(access_token="t", host_nas_dir=up_src, cloud_path="/Up", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=lambda k: led115 / f"{k}.json")["completed"])
-                self.assertIn(b"&amp;&lt;1&gt;", st["xml_bodies"][0])
-                self.assertEqual(ET.fromstring(st["xml_bodies"][0]).findtext("./Part/ETag"), '"etag&<1>"')
-                st["bad_int"] = True
-                with self.assertRaises(CloudProviderError) as ctx_bi:
-                    a115._list_children("t", "cid-r")
-                self.assertEqual(ctx_bi.exception.reason, "provider_error")
-                st["bad_int"] = False
+                with self.subTest("115_xml_etag_escape_and_bad_int_guard"):
+                    up_src = root / "up-115"; up_src.mkdir(); (up_src / "test.bin").write_bytes(b"PAYLOAD-123")
+                    led115 = root / "led-115"; led115.mkdir()
+                    self.assertTrue(a115.execute_upload(access_token="t", host_nas_dir=up_src, cloud_path="/Up", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=lambda k: led115 / f"{k}.json")["completed"])
+                    self.assertIn(b"&amp;&lt;1&gt;", st["xml_bodies"][0])
+                    self.assertEqual(ET.fromstring(st["xml_bodies"][0]).findtext("./Part/ETag"), '"etag&<1>"')
+                    st["bad_int"] = True
+                    with self.assertRaises(CloudProviderError) as ctx_bi:
+                        a115._list_children("t", "cid-r")
+                    self.assertEqual(ctx_bi.exception.reason, "provider_error")
+                    st["bad_int"] = False
 
-                # 2. AliyunDrive CJK digest isolation, unledgered `.part` truncation & draft.json download
-                bali = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "cjk-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw)
-                try:
-                    bali.verify_and_save_app_id("cjk-app-1"); bali.poll_qr_session()
-                    t_cjk = bali.create_task(name="中文防碰撞", direction="download", nas_path="/nas/pool0/u10001/data/DocsCJK", cloud_path="/Festival", schedule="manual")
-                    p_s = bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="a/b.bin", content=b"1", in_nas_dir=True)
-                    p_u = bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="a_b.bin", content=b"2", in_nas_dir=True)
-                    self.assertNotEqual(p_s, p_u); p_s.unlink(); p_u.unlink()
-                    bali.mutate_task(task_id=t_cjk["id"], action="run_now")
-                    self.assertTrue(st["mid_ent"].wait(timeout=4.0))
-                    docs_cjk = pool_mount / "u10001" / "data" / "DocsCJK"
-                    self.assertTrue(_wait_until(lambda: any(p.is_file() and p.stat().st_size >= 65536 for p in docs_cjk.glob(".*.part")), 2.5))
-                    bali.mutate_task(task_id=t_cjk["id"], action="pause")
-                    time.sleep(0.1); st["mid_rel"].set(); time.sleep(0.05)
-                    bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="元旦.bin", content=b"Z" * 65536, in_nas_dir=True)
-                    st["cjk_items"] = [
-                        {"file_id": "fid-yuandan", "name": "元旦.bin", "type": "file", "size": len(yuandan_b), "content_hash_name": "crc64", "content_hash": "99"},
-                        {"file_id": "fid-chunjie", "name": "春节.bin", "type": "file", "size": len(chunjie_b), "content_hash_name": "crc64", "content_hash": "12"},
-                        {"file_id": "fld-sub-a", "name": "a", "type": "folder"},
-                        {"file_id": "fid-under", "name": "a_b.bin", "type": "file", "size": len(under_b)},
-                    ]
-                    bali.mutate_task(task_id=t_cjk["id"], action="resume")
-                    self.assertTrue(_wait_until(lambda: next(t for t in bali.get_status()["tasks"] if t["id"] == t_cjk["id"])["serverConfirmedCompleted"], 5.0))
-                    self.assertEqual((st["range_by_fid"]["fid-yuandan"], (docs_cjk / "元旦.bin").read_bytes()), ([""], yuandan_b))
-                    self.assertIn("bytes=65536-", st["range_by_fid"]["fid-chunjie"])
-                    self.assertEqual(((docs_cjk / "春节.bin").read_bytes(), (docs_cjk / "a" / "b.bin").read_bytes(), (docs_cjk / "a_b.bin").read_bytes()), (chunjie_b, slash_b, under_b))
+                with self.subTest("alipan_cjk_partial_isolation_and_draft_json"):
+                    st["ali_mode"] = "cjk"
+                    bali = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "cjk-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw)
+                    try:
+                        bali.verify_and_save_app_id("cjk-app-1"); bali.poll_qr_session()
+                        t_cjk = bali.create_task(name="中文防碰撞", direction="download", nas_path="/nas/pool0/u10001/data/DocsCJK", cloud_path="/Festival", schedule="manual")
+                        p_s = bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="a/b.bin", content=b"1", in_nas_dir=True)
+                        p_u = bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="a_b.bin", content=b"2", in_nas_dir=True)
+                        self.assertNotEqual(p_s, p_u); p_s.unlink(); p_u.unlink()
+                        bali.mutate_task(task_id=t_cjk["id"], action="run_now")
+                        self.assertTrue(st["mid_ent"].wait(timeout=4.0))
+                        docs_cjk = pool_mount / "u10001" / "data" / "DocsCJK"
+                        self.assertTrue(_wait_until(lambda: any(p.is_file() and p.stat().st_size >= 65536 for p in docs_cjk.glob(".*.part")), 2.5))
+                        bali.mutate_task(task_id=t_cjk["id"], action="pause")
+                        time.sleep(0.1); st["mid_rel"].set(); time.sleep(0.05)
+                        bali.create_tracked_partial_artifact(task_id=t_cjk["id"], filename="元旦.bin", content=b"Z" * 65536, in_nas_dir=True)
+                        st["cjk_items"] = [
+                            {"file_id": "fid-yuandan", "name": "元旦.bin", "type": "file", "size": len(yuandan_b), "content_hash_name": "crc64", "content_hash": "99"},
+                            {"file_id": "fid-chunjie", "name": "春节.bin", "type": "file", "size": len(chunjie_b), "content_hash_name": "crc64", "content_hash": "12"},
+                            {"file_id": "fld-sub-a", "name": "a", "type": "folder"},
+                            {"file_id": "fid-under", "name": "a_b.bin", "type": "file", "size": len(under_b)},
+                        ]
+                        bali.mutate_task(task_id=t_cjk["id"], action="resume")
+                        self.assertTrue(_wait_until(lambda: next(t for t in bali.get_status()["tasks"] if t["id"] == t_cjk["id"])["serverConfirmedCompleted"], 5.0))
+                        self.assertEqual((st["range_by_fid"]["fid-yuandan"], (docs_cjk / "元旦.bin").read_bytes()), ([""], yuandan_b))
+                        self.assertIn("bytes=65536-", st["range_by_fid"]["fid-chunjie"])
+                        self.assertEqual(((docs_cjk / "春节.bin").read_bytes(), (docs_cjk / "a" / "b.bin").read_bytes(), (docs_cjk / "a_b.bin").read_bytes()), (chunjie_b, slash_b, under_b))
 
-                    st["ali_mode"] = "json"
-                    t_js = bali.create_task(name="JSON", direction="download", nas_path="/nas/pool0/u10001/data/DocsJSON", cloud_path="/Cfg", schedule="manual")
-                    bali.mutate_task(task_id=t_js["id"], action="run_now")
-                    self.assertTrue(_wait_until(lambda: next(t for t in bali.get_status()["tasks"] if t["id"] == t_js["id"])["serverConfirmedCompleted"], 4.0))
-                    self.assertEqual((pool_mount / "u10001" / "data" / "DocsJSON" / "draft.json").read_bytes(), json_doc)
-                finally:
-                    st["mid_rel"].set()
-                    bali.close()
+                        st["ali_mode"] = "json"
+                        t_js = bali.create_task(name="JSON", direction="download", nas_path="/nas/pool0/u10001/data/DocsJSON", cloud_path="/Cfg", schedule="manual")
+                        bali.mutate_task(task_id=t_js["id"], action="run_now")
+                        self.assertTrue(_wait_until(lambda: next(t for t in bali.get_status()["tasks"] if t["id"] == t_js["id"])["serverConfirmedCompleted"], 4.0))
+                        self.assertEqual((pool_mount / "u10001" / "data" / "DocsJSON" / "draft.json").read_bytes(), json_doc)
+                    finally:
+                        st["mid_rel"].set()
+                        bali.close()
 
-                # 3. AliyunDrive auto_rename file_id matching without duplicate reuploads
-                st["ali_mode"] = "autorename"
-                st_ar = root / "ali-ar-st"; st_ar.mkdir()
-                note_f = pool_mount / "u10001" / "data" / "AutoRenameDocs" / "notes.txt"
-                run_ar = lambda: gw.execute_resumable_sync(provider_id="aliyundrivesync", app_id="a", access_token="ali-t", direction="upload", host_nas_dir=note_f.parent, cloud_path="/Sync", resume_offset_bytes=0, partial_file_factory=lambda n: st_ar / n, progress_callback=lambda *_: True, upload_state_factory=lambda k: st_ar / f"{k}.json")
-                run_ar()
-                self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt"])
-                note_f.write_bytes(b"v2-notes-updated"); run_ar(); run_ar(); run_ar()
-                self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt", "notes (1).txt"])
-                st["remote_files"][:] = [f for f in st["remote_files"] if f["file_id"] != "fid-2"]
-                run_ar()
-                self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt", "notes (1).txt"])
+                with self.subTest("alipan_auto_rename_file_id_dedup"):
+                    st["ali_mode"] = "autorename"
+                    st_ar = root / "ali-ar-st"; st_ar.mkdir()
+                    note_f = pool_mount / "u10001" / "data" / "AutoRenameDocs" / "notes.txt"
+                    run_ar = lambda: gw.execute_resumable_sync(provider_id="aliyundrivesync", app_id="a", access_token="ali-t", direction="upload", host_nas_dir=note_f.parent, cloud_path="/Sync", resume_offset_bytes=0, partial_file_factory=lambda n: st_ar / n, progress_callback=lambda *_: True, upload_state_factory=lambda k: st_ar / f"{k}.json")
+                    run_ar()
+                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt"])
+                    note_f.write_bytes(b"v2-notes-updated"); run_ar(); run_ar(); run_ar()
+                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt", "notes (1).txt"])
+                    st["remote_files"][:] = [f for f in st["remote_files"] if f["file_id"] != "fid-2"]
+                    run_ar()
+                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt", "notes (1).txt"])
 
-                # 4. Spaces preservation + CLOUD_PATH_CONFLICT + 115 premature empty page / trunc + missing/unknown fc/type ledger preservation
-                st["115_mode"], st["ali_mode"] = "spaces", "spaces"
-                for idx, (adp, tok) in enumerate(((a115, "t115"), (aali, "tali"))):
-                    d_dst, p_dst = root / f"sp-d-{idx}", root / f"sp-p-{idx}"
-                    d_dst.mkdir(); p_dst.mkdir()
-                    res_sp = adp.execute_download(access_token=tok, host_nas_dir=d_dst, cloud_path="/Docs", resume_offset_bytes=0, partial_file_factory=lambda r, pd=p_dst: pd / (hashlib.sha1(r.encode()).hexdigest()[:12] + ".part"), progress_callback=lambda *_: True, upload_state_factory=lambda k, pd=p_dst: pd / f"{hashlib.sha1(k.encode()).hexdigest()[:12]}.json")
-                    self.assertEqual((res_sp, (d_dst / " report.txt").read_bytes(), (d_dst / "report.txt").read_bytes()), ({"completed": True, "transferredBytes": 8}, lead_b, plain_b))
+                with self.subTest("spaces_path_conflict_and_ledger_preservation"):
+                    st["115_mode"], st["ali_mode"] = "spaces", "spaces"
+                    for idx, (adp, tok) in enumerate(((a115, "t115"), (aali, "tali"))):
+                        d_dst, p_dst = root / f"sp-d-{idx}", root / f"sp-p-{idx}"
+                        d_dst.mkdir(); p_dst.mkdir()
+                        res_sp = adp.execute_download(access_token=tok, host_nas_dir=d_dst, cloud_path="/Docs", resume_offset_bytes=0, partial_file_factory=lambda r, pd=p_dst: pd / (hashlib.sha1(r.encode()).hexdigest()[:12] + ".part"), progress_callback=lambda *_: True, upload_state_factory=lambda k, pd=p_dst: pd / f"{hashlib.sha1(k.encode()).hexdigest()[:12]}.json")
+                        self.assertEqual((res_sp, (d_dst / " report.txt").read_bytes(), (d_dst / "report.txt").read_bytes()), ({"completed": True, "transferredBytes": 8}, lead_b, plain_b))
 
-                for m115 in ("dup", "fld_vs_file"):
-                    st["115_mode"] = m115
-                    with self.assertRaises(SecurityBoundaryError) as ctx_c:
-                        a115.execute_download(access_token="t115", host_nas_dir=root / "sp-d-0", cloud_path="/Docs", resume_offset_bytes=0, partial_file_factory=lambda r: root / "sp-p-0" / f"{r}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k: root / "sp-p-0" / f"{k}.j")
-                    self.assertEqual(ctx_c.exception.code, "CLOUD_PATH_CONFLICT")
-                st["ali_mode"] = "dup"
-                with self.assertRaises(SecurityBoundaryError) as ctx_ac:
-                    aali.execute_download(access_token="tali", host_nas_dir=root / "sp-d-1", cloud_path="/Docs", resume_offset_bytes=0, partial_file_factory=lambda r: root / "sp-p-1" / f"{r}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k: root / "sp-p-1" / f"{k}.j")
-                self.assertEqual(ctx_ac.exception.code, "CLOUD_PATH_CONFLICT")
+                    for m115 in ("dup", "fld_vs_file"):
+                        st["115_mode"] = m115
+                        with self.assertRaises(SecurityBoundaryError) as ctx_c:
+                            a115.execute_download(access_token="t115", host_nas_dir=root / "sp-d-0", cloud_path="/Docs", resume_offset_bytes=0, partial_file_factory=lambda r: root / "sp-p-0" / f"{r}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k: root / "sp-p-0" / f"{k}.j")
+                        self.assertEqual(ctx_c.exception.code, "CLOUD_PATH_CONFLICT")
+                    st["ali_mode"] = "dup"
+                    with self.assertRaises(SecurityBoundaryError) as ctx_ac:
+                        aali.execute_download(access_token="tali", host_nas_dir=root / "sp-d-1", cloud_path="/Docs", resume_offset_bytes=0, partial_file_factory=lambda r: root / "sp-p-1" / f"{r}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k: root / "sp-p-1" / f"{k}.j")
+                    self.assertEqual(ctx_ac.exception.code, "CLOUD_PATH_CONFLICT")
 
-                # Premature empty page, truncation, unknown entry types preserve production ledger; count=0 cleans ledger
-                guard = TransferIoGuard()
-                led_g = root / "led-guard"; led_g.mkdir()
-                fac_g = lambda k: led_g / f"{k}.json"
-                exp_comp = {"keep.txt": {"size": 4, "sha1": "a" * 40}}
-                self.assertTrue(guard.save_transfer_ledger({"direction": "download", "completedFiles": exp_comp}, upload_state_factory=fac_g))
-                empty_dst = root / "empty-dst"; empty_dst.mkdir()
+                    guard = TransferIoGuard()
+                    led_g = root / "led-guard"; led_g.mkdir()
+                    fac_g = lambda k: led_g / f"{k}.json"
+                    exp_comp = {"keep.txt": {"size": 4, "sha1": "a" * 40}}
+                    self.assertTrue(guard.save_transfer_ledger({"direction": "download", "completedFiles": exp_comp}, upload_state_factory=fac_g))
+                    empty_dst = root / "empty-dst"; empty_dst.mkdir()
 
-                st["115_mode"] = "bad_count"
-                for bad_c in (2, None, "", "0.5", -1, True):
-                    st["115_count"] = bad_c
-                    with self.assertRaises(CloudProviderError) as ctx_bc:
-                        a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard)
-                    self.assertEqual((ctx_bc.exception.reason, guard.read_transfer_ledger(upload_state_factory=fac_g).get("completedFiles")), ("provider_error", exp_comp))
-                st["115_mode"] = "trunc"
-                with self.assertRaises(CloudProviderError):
-                    a115._list_children("t115", "cid-r")
-
-                st["115_mode"] = "bad_entry"
-                for bad_115 in ({"fn": "d.txt", "fid": "f1", "pc": "p1", "fs": 10}, {"fn": "d.txt", "fc": "2", "fid": "f1", "pc": "p1", "fs": 10}, {"fn": "d.txt", "fc": True, "fid": "f1", "pc": "p1", "fs": 10}):
-                    st["bad_item"] = bad_115
+                    st["115_mode"] = "bad_count"
+                    for bad_c in (2, None, "", "0.5", -1, True):
+                        st["115_count"] = bad_c
+                        with self.assertRaises(CloudProviderError) as ctx_bc:
+                            a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard)
+                        self.assertEqual((ctx_bc.exception.reason, guard.read_transfer_ledger(upload_state_factory=fac_g).get("completedFiles")), ("provider_error", exp_comp))
+                    st["115_mode"] = "trunc"
                     with self.assertRaises(CloudProviderError):
-                        a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard)
-                    self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g).get("completedFiles"), exp_comp)
-                st["ali_mode"] = "bad_entry"
-                for bad_ali in ({"name": "d.txt", "file_id": "a1", "size": 10}, {"name": "d.txt", "file_id": "a1", "type": "symlink", "size": 10}, "not-a-dict"):
-                    st["bad_item"] = bad_ali
-                    with self.assertRaises(CloudProviderError):
-                        aali.execute_download(access_token="tali", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard)
-                    self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g).get("completedFiles"), exp_comp)
+                        a115._list_children("t115", "cid-r")
 
-                st["115_mode"], st["115_count"] = "empty_zero", "0"
-                self.assertEqual(a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard), {"completed": True, "transferredBytes": 0})
-                self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g), {})
+                    st["115_mode"] = "bad_entry"
+                    for bad_115 in ({"fn": "d.txt", "fid": "f1", "pc": "p1", "fs": 10}, {"fn": "d.txt", "fc": "2", "fid": "f1", "pc": "p1", "fs": 10}, {"fn": "d.txt", "fc": True, "fid": "f1", "pc": "p1", "fs": 10}):
+                        st["bad_item"] = bad_115
+                        with self.assertRaises(CloudProviderError):
+                            a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard)
+                        self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g).get("completedFiles"), exp_comp)
+                    st["ali_mode"] = "bad_entry"
+                    for bad_ali in ({"name": "d.txt", "file_id": "a1", "size": 10}, {"name": "d.txt", "file_id": "a1", "type": "symlink", "size": 10}, "not-a-dict"):
+                        st["bad_item"] = bad_ali
+                        with self.assertRaises(CloudProviderError):
+                            aali.execute_download(access_token="tali", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard)
+                        self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g).get("completedFiles"), exp_comp)
+
+                    st["115_mode"], st["115_count"] = "empty_zero", "0"
+                    self.assertEqual(a115.execute_download(access_token="t115", host_nas_dir=empty_dst, cloud_path="/Root", resume_offset_bytes=0, progress_callback=lambda *_: True, upload_state_factory=fac_g, partial_file_factory=lambda k: root / f"{k}.part", io_guard=guard), {"completed": True, "transferredBytes": 0})
+                    self.assertEqual(guard.read_transfer_ledger(upload_state_factory=fac_g), {})
             finally:
                 srv.shutdown()
                 srv.server_close()
 
-    def test_token_auto_refresh_rotation_concurrency_and_persist_failure_survival(self) -> None:
+    def test_token_auto_refresh_and_concurrent_single_use_serialization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
@@ -899,51 +1060,55 @@ class CloudSyncBackendTest(unittest.TestCase):
             srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                # 1. 115 auto-refresh on expired access_token -> revoked refresh -> auth_expired stops scheduler
-                b115 = CloudSyncBackend(provider_id="115sync", state_dir=root / "r115", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.04)
-                try:
-                    b115.verify_and_save_app_id("115-r"); b115.poll_qr_session()
-                    t115 = b115.create_task(name="R115", direction="upload", nas_path="/nas/pool0/u10001/data/Documents", cloud_path="/R115", schedule="1h")
-                    s["acc115"] = "expired-v1"
-                    now_sec[0] += 3601.0
-                    self.assertTrue(_wait_until(lambda: next(t for t in b115.get_status()["tasks"] if t["id"] == t115["id"])["serverConfirmedCompleted"], 4.0))
-                    self.assertEqual((b115.get_status()["phase"], s["calls115"]), ("connected", ["115-r1"]))
-                    s["allow115"], s["acc115"] = False, "revoked"
-                    st_rev = b115.check_connection_health()
-                    self.assertEqual((st_rev["phase"], st_rev["exceptionType"], b115.tick_scheduler()), ("exception", "auth_expired", []))
-                finally:
-                    b115.close()
+                with self.subTest("115_auto_refresh_and_revoked_scheduler_stop"):
+                    b115 = CloudSyncBackend(provider_id="115sync", state_dir=root / "r115", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.04)
+                    try:
+                        b115.verify_and_save_app_id("115-r"); b115.poll_qr_session()
+                        t115 = b115.create_task(name="R115", direction="upload", nas_path="/nas/pool0/u10001/data/Documents", cloud_path="/R115", schedule="1h")
+                        s["acc115"] = "expired-v1"
+                        now_sec[0] += 3601.0
+                        self.assertTrue(_wait_until(lambda: next(t for t in b115.get_status()["tasks"] if t["id"] == t115["id"])["serverConfirmedCompleted"], 4.0))
+                        self.assertEqual((b115.get_status()["phase"], s["calls115"]), ("connected", ["115-r1"]))
+                        s["allow115"], s["acc115"] = False, "revoked"
+                        st_rev = b115.check_connection_health()
+                        self.assertEqual((st_rev["phase"], st_rev["exceptionType"], b115.tick_scheduler()), ("exception", "auth_expired", []))
+                    finally:
+                        b115.close()
 
-                # 2. AliyunDrive: outage -> network_unreachable + auto-retry; then concurrent health + worker single-use refresh serialization
-                s["use_gate"], s["ali_outage"] = True, True
-                bali = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "rali", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.05)
-                try:
-                    bali.verify_and_save_app_id("ali-r"); bali.poll_qr_session()
-                    ta = bali.create_task(name="RAli", direction="upload", nas_path="/nas/pool0/u10001/data/Documents", cloud_path="/RAli", schedule="1h")
-                    s["accali"] = "invalidated-ali"
-                    st_o = bali.check_connection_health()
-                    self.assertEqual((st_o["phase"], st_o["exceptionType"], len(s["ali_calls"])), ("exception", "network_unreachable", 1))
-                    s["ali_outage"] = False
-                    s["ali_calls"].clear()
-                    # Concurrent worker run + check_connection_health race for single-use refresh_token
-                    h_res: list[dict[str, Any]] = []
-                    now_sec[0] += 3601.0
-                    th_h = threading.Thread(target=lambda: h_res.append(bali.check_connection_health()), daemon=True)
-                    self.assertTrue(s["gate_ent"].wait(timeout=3.0))
-                    th_h.start()
-                    time.sleep(0.08)
-                    s["gate_rel"].set()
-                    th_h.join(timeout=4.0)
-                    self.assertTrue(_wait_until(lambda: next(t for t in bali.get_status()["tasks"] if t["id"] == ta["id"])["serverConfirmedCompleted"], 4.0))
-                    self.assertEqual((s["ali_calls"], bali.get_status()["exceptionType"], h_res[0]["exceptionType"]), (["ali-r1"], None, None))
-                finally:
-                    s["gate_rel"].set()
-                    bali.close()
+                with self.subTest("alipan_outage_recovery_and_concurrent_refresh_serialization"):
+                    s["use_gate"], s["ali_outage"] = True, True
+                    bali = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "rali", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.05)
+                    try:
+                        bali.verify_and_save_app_id("ali-r"); bali.poll_qr_session()
+                        ta = bali.create_task(name="RAli", direction="upload", nas_path="/nas/pool0/u10001/data/Documents", cloud_path="/RAli", schedule="1h")
+                        s["accali"] = "invalidated-ali"
+                        st_o = bali.check_connection_health()
+                        self.assertEqual((st_o["phase"], st_o["exceptionType"], len(s["ali_calls"])), ("exception", "network_unreachable", 1))
+                        s["ali_outage"] = False
+                        s["ali_calls"].clear()
+                        h_res: list[dict[str, Any]] = []
+                        now_sec[0] += 3601.0
+                        th_h = threading.Thread(target=lambda: h_res.append(bali.check_connection_health()), daemon=True)
+                        self.assertTrue(s["gate_ent"].wait(timeout=3.0))
+                        th_h.start()
+                        time.sleep(0.08)
+                        s["gate_rel"].set()
+                        th_h.join(timeout=4.0)
+                        self.assertTrue(_wait_until(lambda: next(t for t in bali.get_status()["tasks"] if t["id"] == ta["id"])["serverConfirmedCompleted"], 4.0))
+                        self.assertEqual((s["ali_calls"], bali.get_status()["exceptionType"], h_res[0]["exceptionType"]), (["ali-r1"], None, None))
+                    finally:
+                        s["gate_rel"].set()
+                        bali.close()
             finally:
                 srv.shutdown()
                 srv.server_close()
 
-            # 3. Single-use rotating refresh persists pending token on disk full without re-consuming old refresh token
+    def test_rotating_refresh_token_persist_failure_survival(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "Documents").mkdir(parents=True)
+            now_sec = [1_795_300_000.0]
             st_rot = root / "rot-st"
             fail_wr, valid_acc = [False], {"acc-1"}
             rot_map = {"ref-1": ("acc-2", "ref-2"), "ref-2": ("acc-3", "ref-3")}
@@ -1003,14 +1168,10 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 br2.close()
 
-    def test_pool_staging_coalesced_progress_flushes_and_graceful_pause_close(self) -> None:
+    def test_open_part_writer_fifo_closes_fd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data" / "BigDownloads").mkdir(parents=True)
-
-            # 1. open_part_writer O_RDWR, fd-close on fdopen/fstat error & FIFO SYMLINK_FORBIDDEN
-            save_root = pool_mount / "u10001" / "data" / "BigDownloads"
+            save_root = Path(tmp) / "nas" / "pool0" / "u10001" / "data" / "BigDownloads"
+            save_root.mkdir(parents=True)
             guard = TransferIoGuard()
             with guard.open_part_writer(save_root / "c.part", save_root / "c.bin", save_root=save_root, rel_posix="c.bin") as pfh:
                 assert pfh is not None
@@ -1027,7 +1188,11 @@ class CloudSyncBackendTest(unittest.TestCase):
                         pass
                 self.assertEqual((ctx_fifo.exception.code, closed_f), ("SYMLINK_FORBIDDEN", opened_f))
 
-            # 2. M5d pool staging (`in_nas_dir=False` lands in `.xiaomi-plugin-hub-staging/<owner>`), 80x 64KiB ticks <=2 persists, wipe cleans pool partial
+    def test_pool_staging_coalesced_progress_and_wipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
             flash_st = root / "data-emmc" / "115-state"
             gw_m5d = StubCloudGateway()
             bm = CloudSyncBackend(provider_id="115sync", state_dir=flash_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw_m5d, start_workers=False)
@@ -1050,7 +1215,11 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 bm.close()
 
-            # 3. 4 MiB coalesced HTTP CDN download + mid-transfer pause/Range resume + close() dirty flush
+    def test_cdn_download_coalesced_flush_range_resume_and_close_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data" / "BigDownloads").mkdir(parents=True)
             p4m = (b"4MIB-" * ((4 * 1024 * 1024) // 5 + 1))[: 4 * 1024 * 1024]
             p2m = (b"2MIB-" * ((2 * 1024 * 1024) // 5 + 1))[: 2 * 1024 * 1024]
             act_f = {"name": "big4m.bin", "pay": p4m, "sha1": hashlib.sha1(p4m).hexdigest().upper()}
@@ -1100,50 +1269,51 @@ class CloudSyncBackendTest(unittest.TestCase):
             try:
                 with mock.patch.object(gw_h, "verify_and_start_device_auth", return_value={"qrCodeToken": "q", "qrUrl": "https://115.example/q", "expiresInSec": 180}), mock.patch.object(gw_h, "poll_device_auth", return_value={"status": "authorized", "accountId": "115-big", "accountName": "Big", "accessToken": "tok"}):
                     b.verify_and_save_app_id("115-open-884210"); b.poll_qr_session()
-                t4m = b.create_task(name="4MiB", direction="download", nas_path="/nas/pool0/u10001/data/BigDownloads", cloud_path="/CloudBig", schedule="manual")
-                p_cnts, pr_cnts, pr_pers = [0], [0], [0]
-                op, ou = b._persist_locked, b.update_worker_progress
-                with mock.patch.object(b, "_persist_locked", side_effect=lambda: (p_cnts.__setitem__(0, p_cnts[0] + 1), op())[1]), mock.patch.object(b, "update_worker_progress", side_effect=lambda **kw: (pr_cnts.__setitem__(0, pr_cnts[0] + 1), pr_pers.__setitem__(0, pr_pers[0] + (1 if kw.get("persist", True) else 0)), ou(**kw))[2]):
-                    b.mutate_task(task_id=t4m["id"], action="run_now")
-                    self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == t4m["id"])["serverConfirmedCompleted"], 8.0))
-                self.assertGreaterEqual(pr_cnts[0], 64); self.assertLessEqual(pr_pers[0], 4); self.assertLessEqual(p_cnts[0], 12)
-                self.assertEqual((pool_mount / "u10001" / "data" / "BigDownloads" / "big4m.bin").read_bytes(), p4m)
 
-                # Mid-transfer pause & Range resume
-                act_f = {"name": "big2m_p.bin", "pay": p2m, "sha1": hashlib.sha1(p2m).hexdigest().upper()}
-                mode[0] = "pause_mid"; mid_ent.clear(); rel_st.clear(); ranges.clear()
-                tp = b.create_task(name="2MiB-P", direction="download", nas_path="/nas/pool0/u10001/data/BigDownloads", cloud_path="/CP", schedule="manual")
-                b.mutate_task(task_id=tp["id"], action="run_now")
-                self.assertTrue(mid_ent.wait(timeout=4.0))
-                self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == tp["id"])["checkpointOffsetBytes"] >= 512 * 1024, 3.0))
-                b.mutate_task(task_id=tp["id"], action="pause"); rel_st.set()
-                pv = next(t for t in b.get_status()["tasks"] if t["id"] == tp["id"])
-                self.assertEqual(pv["status"], "paused")
-                mode[0] = "fast"; b.mutate_task(task_id=tp["id"], action="resume")
-                self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == tp["id"])["serverConfirmedCompleted"], 8.0))
-                self.assertTrue(any(pv["checkpointOffsetBytes"] <= int(r.split("=")[1].split("-")[0]) < len(p2m) for r in ranges if r.startswith("bytes=")))
+                with self.subTest("4mib_download_coalesces_progress_persists"):
+                    t4m = b.create_task(name="4MiB", direction="download", nas_path="/nas/pool0/u10001/data/BigDownloads", cloud_path="/CloudBig", schedule="manual")
+                    p_cnts, pr_cnts, pr_pers = [0], [0], [0]
+                    op, ou = b._persist_locked, b.update_worker_progress
+                    with mock.patch.object(b, "_persist_locked", side_effect=lambda: (p_cnts.__setitem__(0, p_cnts[0] + 1), op())[1]), mock.patch.object(b, "update_worker_progress", side_effect=lambda **kw: (pr_cnts.__setitem__(0, pr_cnts[0] + 1), pr_pers.__setitem__(0, pr_pers[0] + (1 if kw.get("persist", True) else 0)), ou(**kw))[2]):
+                        b.mutate_task(task_id=t4m["id"], action="run_now")
+                        self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == t4m["id"])["serverConfirmedCompleted"], 8.0))
+                    self.assertGreaterEqual(pr_cnts[0], 64); self.assertLessEqual(pr_pers[0], 4); self.assertLessEqual(p_cnts[0], 12)
+                    self.assertEqual((pool_mount / "u10001" / "data" / "BigDownloads" / "big4m.bin").read_bytes(), p4m)
 
-                # Graceful close() flushes dirty checkpoint to disk
-                act_f = {"name": "big2m_c.bin", "pay": p2m, "sha1": hashlib.sha1(p2m).hexdigest().upper()}
-                mode[0] = "close_mid"; mid_ent.clear(); rel_st.clear()
-                tc = b.create_task(name="2MiB-C", direction="download", nas_path="/nas/pool0/u10001/data/BigDownloads", cloud_path="/CC", schedule="manual")
-                b.mutate_task(task_id=tc["id"], action="run_now")
-                self.assertTrue(mid_ent.wait(timeout=4.0))
-                self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == tc["id"])["checkpointOffsetBytes"] >= 512 * 1024, 3.0))
-                rel_st.set(); b.close()
-                br = CloudSyncBackend(provider_id="115sync", state_dir=co_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw_h, start_workers=False)
-                try:
-                    rt = next(t for t in br.get_status()["tasks"] if t["id"] == tc["id"])
-                    self.assertEqual(rt["status"], "paused"); self.assertGreaterEqual(rt["checkpointOffsetBytes"], 512 * 1024)
-                finally:
-                    br.close()
+                with self.subTest("mid_transfer_pause_and_range_resume"):
+                    act_f = {"name": "big2m_p.bin", "pay": p2m, "sha1": hashlib.sha1(p2m).hexdigest().upper()}
+                    mode[0] = "pause_mid"; mid_ent.clear(); rel_st.clear(); ranges.clear()
+                    tp = b.create_task(name="2MiB-P", direction="download", nas_path="/nas/pool0/u10001/data/BigDownloads", cloud_path="/CP", schedule="manual")
+                    b.mutate_task(task_id=tp["id"], action="run_now")
+                    self.assertTrue(mid_ent.wait(timeout=4.0))
+                    self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == tp["id"])["checkpointOffsetBytes"] >= 512 * 1024, 3.0))
+                    b.mutate_task(task_id=tp["id"], action="pause"); rel_st.set()
+                    pv = next(t for t in b.get_status()["tasks"] if t["id"] == tp["id"])
+                    self.assertEqual(pv["status"], "paused")
+                    mode[0] = "fast"; b.mutate_task(task_id=tp["id"], action="resume")
+                    self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == tp["id"])["serverConfirmedCompleted"], 8.0))
+                    self.assertTrue(any(pv["checkpointOffsetBytes"] <= int(r.split("=")[1].split("-")[0]) < len(p2m) for r in ranges if r.startswith("bytes=")))
+
+                with self.subTest("graceful_close_flushes_dirty_checkpoint"):
+                    act_f = {"name": "big2m_c.bin", "pay": p2m, "sha1": hashlib.sha1(p2m).hexdigest().upper()}
+                    mode[0] = "close_mid"; mid_ent.clear(); rel_st.clear()
+                    tc = b.create_task(name="2MiB-C", direction="download", nas_path="/nas/pool0/u10001/data/BigDownloads", cloud_path="/CC", schedule="manual")
+                    b.mutate_task(task_id=tc["id"], action="run_now")
+                    self.assertTrue(mid_ent.wait(timeout=4.0))
+                    self.assertTrue(_wait_until(lambda: next(t for t in b.get_status()["tasks"] if t["id"] == tc["id"])["checkpointOffsetBytes"] >= 512 * 1024, 3.0))
+                    rel_st.set(); b.close()
+                    br = CloudSyncBackend(provider_id="115sync", state_dir=co_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw_h, start_workers=False)
+                    try:
+                        rt = next(t for t in br.get_status()["tasks"] if t["id"] == tc["id"])
+                        self.assertEqual(rt["status"], "paused"); self.assertGreaterEqual(rt["checkpointOffsetBytes"], 512 * 1024)
+                    finally:
+                        br.close()
             finally:
                 rel_st.set(); b.close(); srv.shutdown(); srv.server_close()
 
-    def test_large_over_1mib_sharded_transfer_ledger_and_directory_mutation_reconcile(self) -> None:
+    def test_sharded_transfer_ledger_over_1mib_and_size_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. TransferIoGuard >1.2 MiB sharded ledger & symmetric FILE_TOO_LARGE write gate
             led_dir = root / "direct-ledger"; led_dir.mkdir()
             fac = lambda k: led_dir / f"task-lg-{k}.upload-session.json"
             guard = TransferIoGuard()
@@ -1162,7 +1332,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                 sg.save_transfer_ledger({"direction": "upload", "completedFiles": photos}, upload_state_factory=sf)
             self.assertEqual((ctx_fl.exception.code, sg.read_transfer_ledger(upload_state_factory=sf)["completedFiles"]), ("FILE_TOO_LARGE", valid_sm))
 
-            # 2. End-to-end >1.1 MiB v1 -> v2 16-shard migration across restart + pause/insert-head + resume
+    def test_large_over_1mib_sharded_migration_and_sha1_resume_revalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             sub1, sub2 = "Autumn_Archive_Series", "FullFrame_RAW_Seq"
             album = pool_mount / "u10001" / "data" / "LargeAlbum" / sub1 / sub2
@@ -1183,8 +1355,6 @@ class CloudSyncBackendTest(unittest.TestCase):
             up_names, up_blobs, up_bufs, up_n, up_p = [], {}, {}, {}, {}
             lg_by_p: dict[str, list[dict[str, Any]]] = {long_fld: remote_items}
             tail_ent, tail_rel, block_tail, seq, srv_u = threading.Event(), threading.Event(), [True], [0], [""]
-
-            # Also serve dual-provider download resume SHA1 revalidation (`115sync` + `aliyundrivesync`) on same server!
             dl_f1, dl_f2, fail_dl2 = b"GOOD_001", b"GOOD_002", [True]
             dl_s1, dl_s2 = hashlib.sha1(dl_f1).hexdigest(), hashlib.sha1(dl_f2).hexdigest()
 
@@ -1260,61 +1430,59 @@ class CloudSyncBackendTest(unittest.TestCase):
             lg_st = root / "lg-ali-st"
             gw = RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u[0], "115sync": srv_u[0]})
             try:
-                b1 = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw, start_workers=False)
-                try:
-                    b1.verify_and_save_app_id("lg-app-1"); b1.poll_qr_session()
-                    t_lg = b1.create_task(name="Over1MiB", direction="upload", nas_path="/nas/pool0/u10001/data/LargeAlbum", cloud_path="/AliB", schedule="manual")
-                    p_dir = lg_st / "accounts" / b1._account_storage_slug("lg-owner") / "partials"
-                    p_dir.mkdir(parents=True, exist_ok=True)
-                    raw_1m = (json.dumps({"direction": "upload", "completedFiles": pre_map, "partialFiles": []}) + "\n").encode("utf-8")
-                    self.assertGreater(len(raw_1m), 1_100_000)
-                    atomic_write_private_bytes(p_dir / f"{t_lg['id']}-__transfer_ledger__.upload-session.json", raw_1m, mode=0o600)
-                    b1.update_worker_progress(worker_epoch=b1.current_epoch(), account_id="lg-owner", task_id=t_lg["id"], percent=99, offset_bytes=n_files * len(pay))
-                    b1.mutate_task(task_id=t_lg["id"], action="pause")
-                finally:
-                    b1.close()
+                with self.subTest("v1_to_v2_16_shard_migration_and_head_insert"):
+                    b1 = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw, start_workers=False)
+                    try:
+                        b1.verify_and_save_app_id("lg-app-1"); b1.poll_qr_session()
+                        t_lg = b1.create_task(name="Over1MiB", direction="upload", nas_path="/nas/pool0/u10001/data/LargeAlbum", cloud_path="/AliB", schedule="manual")
+                        p_dir = lg_st / "accounts" / b1._account_storage_slug("lg-owner") / "partials"
+                        p_dir.mkdir(parents=True, exist_ok=True)
+                        raw_1m = (json.dumps({"direction": "upload", "completedFiles": pre_map, "partialFiles": []}) + "\n").encode("utf-8")
+                        self.assertGreater(len(raw_1m), 1_100_000)
+                        atomic_write_private_bytes(p_dir / f"{t_lg['id']}-__transfer_ledger__.upload-session.json", raw_1m, mode=0o600)
+                        b1.update_worker_progress(worker_epoch=b1.current_epoch(), account_id="lg-owner", task_id=t_lg["id"], percent=99, offset_bytes=n_files * len(pay))
+                        b1.mutate_task(task_id=t_lg["id"], action="pause")
+                    finally:
+                        b1.close()
 
-                (pool_mount / "u10001" / "data" / "LargeAlbum" / "00-head.arw").write_bytes(head_pay)
-                b2 = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw)
-                try:
-                    b2.mutate_task(task_id=t_lg["id"], action="resume")
-                    self.assertTrue(tail_ent.wait(timeout=8.0))
-                    self.assertEqual(up_names, ["00-head.arw"])
-                    shards = list(p_dir.glob(f"{t_lg['id']}-__transfer_ledger*.upload-session.json"))
-                    self.assertEqual(len(shards), 17)
-                    self.assertGreater(sum(p.stat().st_size for p in shards), 1_100_000)
-                    b2.mutate_task(task_id=t_lg["id"], action="pause"); tail_rel.set(); time.sleep(0.1)
-                    b2.mutate_task(task_id=t_lg["id"], action="resume")
-                    self.assertTrue(_wait_until(lambda: next(t for t in b2.get_status()["tasks"] if t["id"] == t_lg["id"])["serverConfirmedCompleted"], 8.0))
-                    self.assertEqual((up_names, up_blobs["00-head.arw"], up_blobs["zzz-tail.arw"], list(lg_st.rglob("*.upload-session.json"))), (["00-head.arw", "zzz-tail.arw"], head_pay, tail_pay, []))
-                finally:
-                    tail_rel.set(); b2.close()
+                    (pool_mount / "u10001" / "data" / "LargeAlbum" / "00-head.arw").write_bytes(head_pay)
+                    b2 = CloudSyncBackend(provider_id="aliyundrivesync", state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw)
+                    try:
+                        b2.mutate_task(task_id=t_lg["id"], action="resume")
+                        self.assertTrue(tail_ent.wait(timeout=8.0))
+                        self.assertEqual(up_names, ["00-head.arw"])
+                        shards = list(p_dir.glob(f"{t_lg['id']}-__transfer_ledger*.upload-session.json"))
+                        self.assertEqual(len(shards), 17)
+                        self.assertGreater(sum(p.stat().st_size for p in shards), 1_100_000)
+                        b2.mutate_task(task_id=t_lg["id"], action="pause"); tail_rel.set(); time.sleep(0.1)
+                        b2.mutate_task(task_id=t_lg["id"], action="resume")
+                        self.assertTrue(_wait_until(lambda: next(t for t in b2.get_status()["tasks"] if t["id"] == t_lg["id"])["serverConfirmedCompleted"], 8.0))
+                        self.assertEqual((up_names, up_blobs["00-head.arw"], up_blobs["zzz-tail.arw"], list(lg_st.rglob("*.upload-session.json"))), (["00-head.arw", "zzz-tail.arw"], head_pay, tail_pay, []))
+                    finally:
+                        tail_rel.set(); b2.close()
 
-                # Download resume local SHA1 corruption revalidation on 115 + AliyunDrive
                 for prov in ("115sync", "aliyundrivesync"):
-                    dd, sd = root / f"{prov}-dd", root / f"{prov}-sd"
-                    dd.mkdir(); sd.mkdir()
-                    fail_dl2[0] = True
-                    with self.assertRaises(CloudProviderError):
-                        gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=0, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")
-                    (dd / "a.bin").write_bytes(b"CORRUPT!")
-                    fail_dl2[0] = False
-                    self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")["completed"])
-                    self.assertEqual(((dd / "a.bin").read_bytes(), (dd / "b.bin").read_bytes()), (dl_f1, dl_f2))
+                    with self.subTest("sha1_corrupt_resume_revalidation", provider=prov):
+                        dd, sd = root / f"{prov}-dd", root / f"{prov}-sd"
+                        dd.mkdir(); sd.mkdir()
+                        fail_dl2[0] = True
+                        with self.assertRaises(CloudProviderError):
+                            gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=0, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")
+                        (dd / "a.bin").write_bytes(b"CORRUPT!")
+                        fail_dl2[0] = False
+                        self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")["completed"])
+                        self.assertEqual(((dd / "a.bin").read_bytes(), (dd / "b.bin").read_bytes()), (dl_f1, dl_f2))
             finally:
                 tail_rel.set(); srv.shutdown(); srv.server_close()
 
-    def test_scheduler_recovery_source_vanish_offline_pool_and_persist_rollbacks(self) -> None:
+    def test_restart_recovers_zombie_transfers_and_ticks_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             data_root = pool_mount / "u10001" / "data"
-            for d in ("Photos", "Docs", "Downloads", "SyncB", "SyncC"):
+            for d in ("Photos", "Docs", "Downloads"):
                 (data_root / d).mkdir(parents=True)
             (data_root / "Photos" / "keep.jpg").write_bytes(b"img-1")
-            (data_root / "Photos" / "ephem.txt").write_bytes(b"ephem")
-
-            # 1. Restart recovers zombie transferring/confirming -> paused; 15m/1h scheduler tick resumes & completes
             now_s = [1_795_100_000.0]
             res_offs: list[int] = []
 
@@ -1338,8 +1506,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 b1.close()
 
-            gw2 = RecGw()
-            b2 = CloudSyncBackend(provider_id="115sync", state_dir=st_rec, pool_mount=pool_mount, owner_id="u10001", gateway=gw2, wall_clock=lambda: now_s[0], start_workers=True, scheduler_poll_sec=0.05)
+            b2 = CloudSyncBackend(provider_id="115sync", state_dir=st_rec, pool_mount=pool_mount, owner_id="u10001", gateway=RecGw(), wall_clock=lambda: now_s[0], start_workers=True, scheduler_poll_sec=0.05)
             try:
                 boot_m = {t["id"]: t for t in b2.get_status()["tasks"]}
                 self.assertEqual((boot_m[t_inf["id"]]["status"], boot_m[t_inf["id"]]["checkpointOffsetBytes"], boot_m[t_cnf["id"]]["status"], boot_m[t_cnf["id"]]["checkpointOffsetBytes"], boot_m[t_cnf["id"]]["serverConfirmedCompleted"]), ("paused", 65536, "paused", 131072, False))
@@ -1349,11 +1516,15 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 b2.close()
 
-            # 2. Source missing / renamed / mid-run vanishing file, offline pool deferral + TASK_IO_BUSY + persist & switch ENOSPC rollbacks
+    def test_source_missing_task_io_busy_and_offline_pool_cleanup_deferral(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "Docs").mkdir(parents=True)
             mounted = [True]
             gw_real = RealHttpCloudProviderGateway(timeout_sec=2.0)
-            st_off = root / "off-st"
-            bo = CloudSyncBackend(provider_id="115sync", state_dir=st_off, pool_mount=pool_mount, owner_id="u10001", gateway=gw_real, require_pool_ready=True, require_pool_mount=True, mount_checker=lambda _p: mounted[0], start_workers=False)
+            bo = CloudSyncBackend(provider_id="115sync", state_dir=root / "off-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw_real, require_pool_ready=True, require_pool_mount=True, mount_checker=lambda _p: mounted[0], start_workers=False)
             try:
                 with mock.patch.object(gw_real, "verify_and_start_device_auth", return_value={"qrCodeToken": "qo", "qrUrl": "https://115.example/qo", "expiresInSec": 180}), mock.patch.object(gw_real, "poll_device_auth", return_value={"status": "authorized", "accountId": "a-off", "accountName": "Off", "accessToken": "to"}):
                     bo.verify_and_save_app_id("115-open-884210"); bo.poll_qr_session()
@@ -1382,49 +1553,57 @@ class CloudSyncBackendTest(unittest.TestCase):
             finally:
                 bo.close()
 
-            # 3. Vanish mid-run + run_now/resume/tick/delete persist rollbacks + sibling isolation + QR switch ENOSPC rollback
+    def test_vanishing_source_persist_rollbacks_and_qr_switch_enospc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            data_root = pool_mount / "u10001" / "data"
+            (data_root / "Photos").mkdir(parents=True)
+            (data_root / "SyncC").mkdir(parents=True)
             gw_v = StubCloudGateway()
-            bv = CloudSyncBackend(provider_id="115sync", state_dir=root / "van-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw_v, wall_clock=lambda: now_s[0], start_workers=False, scheduler_poll_sec=60.0)
+            bv = CloudSyncBackend(provider_id="115sync", state_dir=root / "van-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw_v, start_workers=False, scheduler_poll_sec=60.0)
             try:
                 _connect_stub(bv, gw_v, account_id="a-van")
                 t_v = bv.create_task(name="Van", direction="upload", nas_path="/nas/pool0/u10001/data/Photos", cloud_path="/Van", schedule="6h")
                 t_c = bv.create_task(name="Sib", direction="download", nas_path="/nas/pool0/u10001/data/SyncC", cloud_path="/Sib", schedule="manual")
-                bv.mutate_task(task_id=t_v["id"], action="run_now")
-                job_v = bv._job_queue.pop(0)
-                moved = data_root / "PhotosMoved"
-                (data_root / "Photos").rename(moved)
-                bv._execute_transfer_job(*job_v)
-                self.assertEqual(next(t for t in bv.get_status()["tasks"] if t["id"] == t_v["id"])["status"], "paused")
-                self.assertFalse((data_root / "Photos").exists())
-                moved.rename(data_root / "Photos")
 
-                # run_now / tick / delete persist failure rollbacks + sibling job not re-queued
-                with mock.patch.object(bv, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
-                    with self.assertRaises(OSError):
-                        bv.mutate_task(task_id=t_v["id"], action="run_now")
-                    self.assertEqual(bv._job_queue, [])
-                bv.mutate_task(task_id=t_v["id"], action="run_now")
-                bv.mutate_task(task_id=t_c["id"], action="run_now")
-                with mock.patch.object(bv, "_wait_for_task_io_quiescence_locked", side_effect=lambda *_a, **_k: bv._job_queue.__setitem__(slice(None), [j for j in bv._job_queue if j[2] != t_c["id"]]) or True), mock.patch.object(bv, "_persist_locked", side_effect=OSError("full")):
-                    with self.assertRaises(OSError):
-                        bv.mutate_task(task_id=t_v["id"], action="delete")
-                with bv._lock:
-                    self.assertTrue(any(j[2] == t_v["id"] for j in bv._job_queue))
-                    self.assertFalse(any(j[2] == t_c["id"] for j in bv._job_queue))
+                with self.subTest("vanishing_source_dir_pauses_task_without_recreating_dir"):
+                    bv.mutate_task(task_id=t_v["id"], action="run_now")
+                    job_v = bv._job_queue.pop(0)
+                    moved = data_root / "PhotosMoved"
+                    (data_root / "Photos").rename(moved)
+                    bv._execute_transfer_job(*job_v)
+                    self.assertEqual(next(t for t in bv.get_status()["tasks"] if t["id"] == t_v["id"])["status"], "paused")
+                    self.assertFalse((data_root / "Photos").exists())
+                    moved.rename(data_root / "Photos")
 
-                # QR account switch ENOSPC in _account_work_dir rolls back old account session & queue
-                bv.start_qr_session()
-                gw_v.next_poll_result = {"status": "authorized", "accountId": "a-new-fail", "accountName": "B", "accessToken": "tb"}
-                orig_wd = bv._account_work_dir
-                with mock.patch.object(bv, "_account_work_dir", side_effect=lambda aid: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")) if aid == "a-new-fail" else orig_wd(aid)):
-                    with self.assertRaises(OSError):
-                        bv.poll_qr_session()
-                self.assertEqual(bv._state["activeAccountId"], "a-van")
-                self.assertFalse((root / "van-st" / "accounts" / bv._account_storage_slug("a-new-fail")).exists())
+                with self.subTest("run_now_and_delete_persist_rollbacks_preserve_sibling_queue"):
+                    with mock.patch.object(bv, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
+                        with self.assertRaises(OSError):
+                            bv.mutate_task(task_id=t_v["id"], action="run_now")
+                        self.assertEqual(bv._job_queue, [])
+                    bv.mutate_task(task_id=t_v["id"], action="run_now")
+                    bv.mutate_task(task_id=t_c["id"], action="run_now")
+                    with mock.patch.object(bv, "_wait_for_task_io_quiescence_locked", side_effect=lambda *_a, **_k: bv._job_queue.__setitem__(slice(None), [j for j in bv._job_queue if j[2] != t_c["id"]]) or True), mock.patch.object(bv, "_persist_locked", side_effect=OSError("full")):
+                        with self.assertRaises(OSError):
+                            bv.mutate_task(task_id=t_v["id"], action="delete")
+                    with bv._lock:
+                        self.assertTrue(any(j[2] == t_v["id"] for j in bv._job_queue))
+                        self.assertFalse(any(j[2] == t_c["id"] for j in bv._job_queue))
+
+                with self.subTest("qr_switch_enospc_rolls_back_active_account"):
+                    bv.start_qr_session()
+                    gw_v.next_poll_result = {"status": "authorized", "accountId": "a-new-fail", "accountName": "B", "accessToken": "tb"}
+                    orig_wd = bv._account_work_dir
+                    with mock.patch.object(bv, "_account_work_dir", side_effect=lambda aid: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")) if aid == "a-new-fail" else orig_wd(aid)):
+                        with self.assertRaises(OSError):
+                            bv.poll_qr_session()
+                    self.assertEqual(bv._state["activeAccountId"], "a-van")
+                    self.assertFalse((root / "van-st" / "accounts" / bv._account_storage_slug("a-new-fail")).exists())
             finally:
                 bv.close()
 
-    def test_http_server_health_sandbox_boundary_spaces_and_cli_defaults(self) -> None:
+    def test_http_server_health_sandbox_and_boundary_spaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
@@ -1440,44 +1619,47 @@ class CloudSyncBackendTest(unittest.TestCase):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 _base, hdrs, post = _http_client(srv)
-                # Sandbox escape rejected on HTTP
                 _connect_stub(b, gw)
-                t_lead = b.create_task(name="Lead", direction="upload", nas_path="/nas/pool0/u10001/data/ Photos", cloud_path="/Lead", schedule="manual")
-                self.assertEqual(t_lead["nasPath"], "/nas/pool0/u10001/data/ Photos")
 
-                st_sys, d_sys = post("/api/tasks", {"name": "Sys", "direction": "download", "nasPath": "/etc/passwd", "cloudPath": "/E", "schedule": "manual", "expectedAccountId": "acct-1", "expectedSessionEpoch": b.get_status()["sessionEpoch"]})
-                st_esc, d_esc = post("/api/tasks", {"name": "Esc", "direction": "download", "nasPath": "/nas/pool0/u10002/data/Other", "cloudPath": "/E", "schedule": "manual", "expectedAccountId": "acct-1", "expectedSessionEpoch": b.get_status()["sessionEpoch"]})
-                self.assertEqual((st_sys, d_sys["errorCode"], st_esc, d_esc["errorCode"]), (403, "SYSTEM_PARTITION_DENIED", 403, "CROSS_OWNER_POOL_DENIED"))
+                with self.subTest("sandbox_guards_and_leading_space_task"):
+                    t_lead = b.create_task(name="Lead", direction="upload", nas_path="/nas/pool0/u10001/data/ Photos", cloud_path="/Lead", schedule="manual")
+                    self.assertEqual(t_lead["nasPath"], "/nas/pool0/u10001/data/ Photos")
+                    st_sys, d_sys = post("/api/tasks", {"name": "Sys", "direction": "download", "nasPath": "/etc/passwd", "cloudPath": "/E", "schedule": "manual", "expectedAccountId": "acct-1", "expectedSessionEpoch": b.get_status()["sessionEpoch"]})
+                    st_esc, d_esc = post("/api/tasks", {"name": "Esc", "direction": "download", "nasPath": "/nas/pool0/u10002/data/Other", "cloudPath": "/E", "schedule": "manual", "expectedAccountId": "acct-1", "expectedSessionEpoch": b.get_status()["sessionEpoch"]})
+                    self.assertEqual((st_sys, d_sys["errorCode"], st_esc, d_esc["errorCode"]), (403, "SYSTEM_PARTITION_DENIED", 403, "CROSS_OWNER_POOL_DENIED"))
 
-                # Invalid field type & invalid Content-Length & mkdir boundary spaces
-                self.assertEqual(post("/api/appid/verify", {"appId": 999})[1]["errorCode"], "INVALID_FIELD_TYPE")
-                conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
-                try:
-                    conn.putrequest("POST", "/plugin/u10001/115sync/api/auth/logout", skip_host=True, skip_accept_encoding=True)
-                    conn.putheader("Host", f"127.0.0.1:{srv.server_address[1]}")
-                    for hk, hv in hdrs.items():
-                        conn.putheader(hk, hv)
-                    conn.putheader("Content-Length", "bad-int")
-                    conn.endheaders()
-                    rr = conn.getresponse()
-                    self.assertEqual((rr.status, json.loads(rr.read().decode("utf-8"))["errorCode"]), (400, "INVALID_CONTENT_LENGTH"))
-                finally:
-                    conn.close()
+                with self.subTest("invalid_field_type_and_content_length"):
+                    self.assertEqual(post("/api/appid/verify", {"appId": 999})[1]["errorCode"], "INVALID_FIELD_TYPE")
+                    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+                    try:
+                        conn.putrequest("POST", "/plugin/u10001/115sync/api/auth/logout", skip_host=True, skip_accept_encoding=True)
+                        conn.putheader("Host", f"127.0.0.1:{srv.server_address[1]}")
+                        for hk, hv in hdrs.items():
+                            conn.putheader(hk, hv)
+                        conn.putheader("Content-Length", "bad-int")
+                        conn.endheaders()
+                        rr = conn.getresponse()
+                        self.assertEqual((rr.status, json.loads(rr.read().decode("utf-8"))["errorCode"]), (400, "INVALID_CONTENT_LENGTH"))
+                    finally:
+                        conn.close()
 
-                st_mk, d_mk = post("/api/directories/mkdir", {"parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"})
-                self.assertEqual((st_mk, d_mk["path"]), (200, "/nas/pool0/u10001/data/ Photos/ Sub"))
-                self.assertIn("/nas/pool0/u10001/data/ Photos/ Sub", d_mk["directories"])
-
-                # Health probe maps network_error -> network_unreachable exception state
-                gw.health_error = "network_error"
-                st_h, d_h = post("/api/auth/health-check", {})
-                self.assertEqual((st_h, d_h["phase"], d_h["exceptionType"]), (200, "exception", "network_unreachable"))
+                with self.subTest("mkdir_boundary_spaces_and_health_probe"):
+                    st_mk, d_mk = post("/api/directories/mkdir", {"parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"})
+                    self.assertEqual((st_mk, d_mk["path"]), (200, "/nas/pool0/u10001/data/ Photos/ Sub"))
+                    self.assertIn("/nas/pool0/u10001/data/ Photos/ Sub", d_mk["directories"])
+                    gw.health_error = "network_error"
+                    st_h, d_h = post("/api/auth/health-check", {})
+                    self.assertEqual((st_h, d_h["phase"], d_h["exceptionType"]), (200, "exception", "network_unreachable"))
             finally:
                 srv.shutdown()
                 srv.server_close()
                 b.close()
 
-            # run_cloudsync_cli defaults --ui-dir to /data/plugin/115-sync/current/ui & ignores whitespace PORT/STATIC_DIR
+    def test_run_cloudsync_cli_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
             captured_ui: list[Path] = []
 
             class StopSrv:
@@ -1492,30 +1674,31 @@ class CloudSyncBackendTest(unittest.TestCase):
                 rc = run_cloudsync_cli(provider_id="115sync", default_port=18121, default_socket=str(root / "115.sock"), argv=["--dev", "--state-dir", str(root / "cli-st"), "--pool-mount", str(pool_mount)])
             self.assertEqual((rc, captured_ui[0].as_posix()), (0, "/data/plugin/115-sync/current/ui"))
 
-    def test_ssrf_dns_rebinding_pinning_proxy_ignore_and_control_plane_redirect_guards(self) -> None:
-        # 1. URL / OSS validator / Redirect handler / _parse_provider_int
-        for bad_u in ("http://127.0.0.1/a", "http://127.0.0.1:2375/c", "https://localhost/a", "http://[::1]/a", "http://169.254.169.254/latest", "http://10.0.0.1/a", "http://192.168.1.1/a", "http://172.16.0.5/a", "http://[::ffff:127.0.0.1]/a", "http://[64:ff9b:1::7f00:1]/a", "http://[64:ff9b:1::a9fe:a9fe]/a", "http://0177.0.0.1/a", "http://2130706433/a", "https://user:pass@93.184.216.34/a"):
-            with self.assertRaises(CloudProviderError, msg=bad_u):
-                _validate_provider_transfer_url(bad_u, context="ssrf")
-        with mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.10.0.5", 443))]):
-            with self.assertRaises(CloudProviderError):
-                _validate_provider_transfer_url("https://cdn.example.com/f", context="dns_ssrf")
-        for kw in ({"endpoint": "http://169.254.169.254", "bucket": "bkt"}, {"endpoint": "http://[::1/bad", "bucket": "bkt"}, {"endpoint": "ftp://oss.example.com", "bucket": "bkt"}, {"endpoint": "https://93.184.216.34", "bucket": "bad/bkt"}):
-            with self.assertRaises(CloudProviderError):
-                _build_oss_v1_url_and_headers(object_key="o", subresource="", method="PUT", access_key_id="ak", access_key_secret="sk", security_token="st", **kw)  # type: ignore[arg-type]
-        for bad_v in (True, "abc", "", None):
-            with self.assertRaises(CloudProviderError):
-                _parse_provider_int(bad_v, field_name="count")
-        with self.assertRaises(CloudProviderError):
-            _HttpHttpsOnlyRedirectHandler().redirect_request(urllib.request.Request("https://93.184.216.34/dl"), None, 302, "Found", {}, "http://169.254.169.254/meta")  # type: ignore[arg-type]
+    def test_transfer_url_oss_validators_and_error_mapper(self) -> None:
+        with self.subTest("transfer_url_and_dns_ssrf_guards"):
+            for bad_u in ("http://127.0.0.1/a", "http://127.0.0.1:2375/c", "https://localhost/a", "http://[::1]/a", "http://169.254.169.254/latest", "http://10.0.0.1/a", "http://192.168.1.1/a", "http://172.16.0.5/a", "http://[::ffff:127.0.0.1]/a", "http://[64:ff9b:1::7f00:1]/a", "http://[64:ff9b:1::a9fe:a9fe]/a", "http://0177.0.0.1/a", "http://2130706433/a", "https://user:pass@93.184.216.34/a"):
+                with self.assertRaises(CloudProviderError, msg=bad_u):
+                    _validate_provider_transfer_url(bad_u, context="ssrf")
+            with mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.10.0.5", 443))]):
+                with self.assertRaises(CloudProviderError):
+                    _validate_provider_transfer_url("https://cdn.example.com/f", context="dns_ssrf")
 
-        # 2. _map_storage_http_error closes open HTTPError and survives closed HTTPError
-        import io
-        fp = io.BytesIO(b"<Error><Code>NoSuchUpload</Code></Error>")
-        err_open = urllib.error.HTTPError("https://93.184.216.34/x", 404, "Not Found", {}, fp)  # type: ignore[arg-type]
-        self.assertEqual((_map_storage_http_error(err_open, allow_not_found=True).reason, fp.closed, _map_storage_http_error(err_open, allow_not_found=True).reason, RealHttpCloudProviderGateway._map_http_error(err_open).reason), ("not_found", True, "not_found", "network_error"))
+        with self.subTest("oss_builder_int_parser_and_redirect_handler"):
+            for kw in ({"endpoint": "http://169.254.169.254", "bucket": "bkt"}, {"endpoint": "http://[::1/bad", "bucket": "bkt"}, {"endpoint": "ftp://oss.example.com", "bucket": "bkt"}, {"endpoint": "https://93.184.216.34", "bucket": "bad/bkt"}):
+                with self.assertRaises(CloudProviderError):
+                    _build_oss_v1_url_and_headers(object_key="o", subresource="", method="PUT", access_key_id="ak", access_key_secret="sk", security_token="st", **kw)  # type: ignore[arg-type]
+            for bad_v in (True, "abc", "", None):
+                with self.assertRaises(CloudProviderError):
+                    _parse_provider_int(bad_v, field_name="count")
+            with self.assertRaises(CloudProviderError):
+                _HttpHttpsOnlyRedirectHandler().redirect_request(urllib.request.Request("https://93.184.216.34/dl"), None, 302, "Found", {}, "http://169.254.169.254/meta")  # type: ignore[arg-type]
 
-        # 3. Single-lookup DNS pinning + Host preservation on direct & 302 hop2 + DNS rebinding + HTTP_PROXY bypass block
+        with self.subTest("map_storage_http_error_closes_open_and_survives_closed_fp"):
+            fp = io.BytesIO(b"<Error><Code>NoSuchUpload</Code></Error>")
+            err_open = urllib.error.HTTPError("https://93.184.216.34/x", 404, "Not Found", {}, fp)  # type: ignore[arg-type]
+            self.assertEqual((_map_storage_http_error(err_open, allow_not_found=True).reason, fp.closed, _map_storage_http_error(err_open, allow_not_found=True).reason, RealHttpCloudProviderGateway._map_http_error(err_open).reason), ("not_found", True, "not_found", "network_error"))
+
+    def test_dns_pinning_redirect_and_proxy_bypass_guards(self) -> None:
         class FakeSock:
             def __init__(self, resp: bytes | None, addrs: list[Any], sent: list[bytes]) -> None:
                 self._resp, self._addrs, self._sent = resp, addrs, sent
@@ -1527,47 +1710,48 @@ class CloudSyncBackendTest(unittest.TestCase):
             def makefile(self, m: str, _b: Any = None) -> io.BytesIO: return io.BytesIO(self._resp or b"") if "r" in m else io.BytesIO()
             def close(self) -> None: return
 
-        addrs, sent, dns_hosts = [], [], []
-        pay_pin = b"pinned-ok"
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (dns_hosts.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if len(dns_hosts) == 1 else "127.0.0.1", p))])[1]),
-            mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(f"HTTP/1.1 200 OK\r\nContent-Length: {len(pay_pin)}\r\n\r\n".encode("ascii") + pay_pin, addrs, sent)),
-        ):
-            dest = Path(tmp) / "p.bin"
-            self.assertIsNone(_stream_download_with_range_and_verify(dl_url="http://cdn.rebind.example/f", dl_headers={}, save_root=Path(tmp), rel_posix="p.bin", dest_file=dest, part_path=Path(tmp) / "p.part", expected_size=len(pay_pin), expected_sha1_lower=hashlib.sha1(pay_pin).hexdigest(), local_start=0, global_cursor=0, total_bytes=len(pay_pin), timeout_sec=2.0, progress_callback=lambda *_: True, map_http_error=RealHttpCloudProviderGateway._map_http_error))
-            self.assertEqual((dest.read_bytes(), dns_hosts, addrs), (pay_pin, ["cdn.rebind.example"], [("93.184.216.34", 80)]))
-            self.assertIn(b"Host: cdn.rebind.example\r\n", b"".join(sent))
+        with self.subTest("single_lookup_dns_pinning_prevents_rebinding"):
+            addrs, sent, dns_hosts = [], [], []
+            pay_pin = b"pinned-ok"
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (dns_hosts.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if len(dns_hosts) == 1 else "127.0.0.1", p))])[1]),
+                mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(f"HTTP/1.1 200 OK\r\nContent-Length: {len(pay_pin)}\r\n\r\n".encode("ascii") + pay_pin, addrs, sent)),
+            ):
+                dest = Path(tmp) / "p.bin"
+                self.assertIsNone(_stream_download_with_range_and_verify(dl_url="http://cdn.rebind.example/f", dl_headers={}, save_root=Path(tmp), rel_posix="p.bin", dest_file=dest, part_path=Path(tmp) / "p.part", expected_size=len(pay_pin), expected_sha1_lower=hashlib.sha1(pay_pin).hexdigest(), local_start=0, global_cursor=0, total_bytes=len(pay_pin), timeout_sec=2.0, progress_callback=lambda *_: True, map_http_error=RealHttpCloudProviderGateway._map_http_error))
+                self.assertEqual((dest.read_bytes(), dns_hosts, addrs), (pay_pin, ["cdn.rebind.example"], [("93.184.216.34", 80)]))
+                self.assertIn(b"Host: cdn.rebind.example\r\n", b"".join(sent))
 
-        # 302 redirect pins hop2 DNS without 2nd DNS call; redirect to private IP aborts before connect; HTTP_PROXY ignored; global urlopen bypass impossible
-        rd_dns, rd_addrs, rd_sent = [], [], []
-        sq = iter([b"HTTP/1.1 302 Found\r\nLocation: http://hop2.example/fin\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhop2"])
-        with (
-            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (rd_dns.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if h == "hop1.example" else "93.184.216.35", p))])[1]),
-            mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(next(sq), rd_addrs, rd_sent)),
-        ):
-            with _urlopen_transfer(urllib.request.Request("http://hop1.example/s"), timeout=2.0) as rh:
-                self.assertEqual(rh.read(), b"hop2")
-        self.assertEqual((rd_dns, rd_addrs), (["hop1.example", "hop2.example"], [("93.184.216.34", 80), ("93.184.216.35", 80)]))
-        self.assertIn(b"Host: hop2.example\r\n", rd_sent[1])
+        with self.subTest("redirect_pins_hop2_and_blocks_proxy_or_scheme_bypass"):
+            rd_dns, rd_addrs, rd_sent = [], [], []
+            sq = iter([b"HTTP/1.1 302 Found\r\nLocation: http://hop2.example/fin\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhop2"])
+            with (
+                mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (rd_dns.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if h == "hop1.example" else "93.184.216.35", p))])[1]),
+                mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(next(sq), rd_addrs, rd_sent)),
+            ):
+                with _urlopen_transfer(urllib.request.Request("http://hop1.example/s"), timeout=2.0) as rh:
+                    self.assertEqual(rh.read(), b"hop2")
+            self.assertEqual((rd_dns, rd_addrs), (["hop1.example", "hop2.example"], [("93.184.216.34", 80), ("93.184.216.35", 80)]))
+            self.assertIn(b"Host: hop2.example\r\n", rd_sent[1])
 
-        px_addrs: list[Any] = []
-        with (
-            mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "http_proxy": "http://127.0.0.1:8888"}),
-            mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]),
-            mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", px_addrs, [])),
-        ):
-            with _urlopen_transfer(urllib.request.Request("http://direct.example/ok"), timeout=2.0, opener=_build_transfer_opener()) as rn:
-                self.assertEqual((rn.read(), px_addrs), (b"ok", [("93.184.216.34", 80)]))
+            px_addrs: list[Any] = []
+            with (
+                mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "http_proxy": "http://127.0.0.1:8888"}),
+                mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]),
+                mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", px_addrs, [])),
+            ):
+                with _urlopen_transfer(urllib.request.Request("http://direct.example/ok"), timeout=2.0, opener=_build_transfer_opener()) as rn:
+                    self.assertEqual((rn.read(), px_addrs), (b"ok", [("93.184.216.34", 80)]))
 
-        u_calls: list[str] = []
-        with mock.patch("hub.services.cloudsync_service.urllib.request.urlopen", side_effect=lambda r, **_k: u_calls.append(r.full_url)):
-            for bad_r in ("file:///etc/passwd", "http://127.0.0.1:9/s"):
-                with self.assertRaises(CloudProviderError):
-                    _urlopen_transfer(urllib.request.Request(bad_r), timeout=2.0)
-        self.assertEqual(u_calls, [])
+            u_calls: list[str] = []
+            with mock.patch("hub.services.cloudsync_service.urllib.request.urlopen", side_effect=lambda r, **_k: u_calls.append(r.full_url)):
+                for bad_r in ("file:///etc/passwd", "http://127.0.0.1:9/s"):
+                    with self.assertRaises(CloudProviderError):
+                        _urlopen_transfer(urllib.request.Request(bad_r), timeout=2.0)
+            self.assertEqual(u_calls, [])
 
-        # 4. Control plane & transfer 302 redirect to another loopback port blocked cleanly
+    def test_control_plane_redirect_ssrf_blocked(self) -> None:
         hits: list[str] = []
 
         class SecretH(BaseHTTPRequestHandler):
