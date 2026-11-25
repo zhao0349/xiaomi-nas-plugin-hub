@@ -281,8 +281,9 @@ class DeviceManagerBackendTest(unittest.TestCase):
             ups3.tick()
             self.assertEqual(len(shutdown_calls), 2)
 
-            # Secondary confirmation at t=300 seeing ADAPTER resets timer instead of shutting down
-            shutdown_calls.clear()
+    def test_ups_secondary_confirmation_aborts_shutdown_when_adapter_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shutdown_calls: list[float] = []
             seq = ["UPS", "UPS", "ADAPTER"]
             c_sec = FakeClock(boottime=1000.0)
             ups_confirm = dm.UpsMonitor(
@@ -291,7 +292,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 clock=c_sec,
                 wall_clock=c_sec.wall,
                 boot_id_reader=lambda: "b-confirm",
-                shutdown_executor=fake_shutdown,
+                shutdown_executor=lambda: shutdown_calls.append(c_sec.boottime),
             )
             ups_confirm.set_policy(True)
             ups_confirm.tick()
@@ -299,7 +300,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertFalse(ups_confirm.tick()["timer"]["active"])
             self.assertEqual(shutdown_calls, [])
 
-    def test_http_plugin_routes_auth_csrf_origin_and_ui_contracts(self) -> None:
+    def test_static_ui_systemd_and_nginx_contracts(self) -> None:
         ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
         index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
         self.assertIn('name="dm-ui-engine" content="react-hyperglass"', index_html)
@@ -313,12 +314,13 @@ class DeviceManagerBackendTest(unittest.TestCase):
         self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
         self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
 
+    def test_health_only_server_and_corrupt_session_key_fail_closed(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool0", cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"))
             backend.sample_live_snapshot()
 
-            # 1. health_only skips creating session.key & rejects /index.html
             h_srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, health_only=True)
             h_port = h_srv.server_address[1]
             threading.Thread(target=h_srv.serve_forever, daemon=True).start()
@@ -334,13 +336,18 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 h_srv.shutdown()
                 h_srv.server_close()
 
-            # Corrupt/symlinked session.key fail closed
             corrupt_k = root / "bad.key"
             corrupt_k.write_bytes(b"short")
             with self.assertRaises(OSError):
                 dm.DeviceManagerHTTPServer._load_or_create_secret(corrupt_k)
 
-            # 2. Main Unix/TCP server routes, mTLS, CSRF, stale clientSeq 409, Origin checks, 302 redirect, MIME
+    def test_main_http_routes_mtls_csrf_stale_seq_origin_and_mime_fallback(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool0", cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"))
+            backend.sample_live_snapshot()
+
             if hasattr(socket, "AF_UNIX"):
                 sock_path = root / "run" / "xiaomi-device-manager" / "http.sock"
                 server: dm.DeviceManagerHTTPServer = dm.DeviceManagerUnixHTTPServer(sock_path, backend=backend, ui_dir=ui_dir, dev=False, socket_group=os.getegid())
@@ -403,7 +410,12 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
-            # 3. Non-trailing-slash 302 + LAN panel strict Origin + malformed URL/Cookie
+    def test_lan_proxy_trailing_slash_redirect_and_strict_origin_rejection(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool0", cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"))
+            backend.sample_live_snapshot()
             lan_srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, user_id="u10001", trusted_proxy=True, cgi_proxy_token="dm-lan-tok")
             lport = lan_srv.server_address[1]
             threading.Thread(target=lan_srv.serve_forever, daemon=True).start()

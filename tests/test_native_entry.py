@@ -19,9 +19,8 @@ from unittest.mock import patch
 
 import hub.installer as installer_mod
 from adapters.devicemanager.runtime.server import DeviceManagerRequestHandler
-from hub.installer import HubError, HubInstaller
+from hub.installer import HubInstaller
 from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main, install, main as native_entry_main, page_request, render_nginx, withdraw
-from hub.registry import atomic_write_json
 from hub.security import load_native_access_and_proxy_token
 from hub.server import HubRequestHandler
 from scripts.build_catalog import build_catalog
@@ -131,141 +130,141 @@ class NativeEntryTest(unittest.TestCase):
         access = {"user_id": "u10001", "allowed_users": ["u10001"]}
         with tempfile.TemporaryDirectory() as tmp, patch("hub.native_entry.UnixConnection") as conn:
             state_dir = Path(tmp)
-
-            # 1. Non-whitelisted account blocked before opening upstream socket
-            st403, _, _ = page_request(
-                {
-                    "USER": "u10002",
-                    "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10001",
-                    "HTTP_COOKIE": "xiaomi_plugin_hub_session=owner-token",
-                    "REQUEST_URI": "/plugin/10001/pluginhub/index.html",
-                },
-                io.BytesIO(),
-                access,
-                state_dir,
-            )
-            self.assertEqual(st403, 403)
-            conn.assert_not_called()
-
-            # 2. Requires explicit firstPartySocketBridge=True before forwarding to plugin socket
             _write_bridge_state(state_dir, "pcbackup", socket_bridge=False)
-            st404, _, _ = page_request(
-                {"USER": "u10001", "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/status", "REQUEST_METHOD": "GET"},
-                io.BytesIO(),
-                access,
-                state_dir,
-            )
-            self.assertEqual(st404, 404)
-            conn.assert_not_called()
-
-            # 3. Non-trailing-slash 302 redirect preserves safe query and strips control chars
             _write_bridge_state(state_dir, "devicemanager", socket_bridge=True)
             _write_bridge_state(state_dir, "webdav", socket_bridge=True)
-            for uri, qs, expected in (
-                ("/plugin/10001/pluginhub?channel=stable", "", "/plugin/10001/pluginhub/?channel=stable"),
-                ("/plugin/10001/pluginhub", "tab=1&x=\x1b[31m&extra=drop", "/plugin/10001/pluginhub/?tab=1"),
-                ("/plugin/10001/pluginhub/apps/devicemanager?tab=ups", "", "/plugin/10001/pluginhub/apps/devicemanager/?tab=ups"),
-            ):
-                st, hdrs, body = page_request(
-                    {"USER": "u10001", "REQUEST_URI": uri, **({"QUERY_STRING": qs} if qs else {}), "REQUEST_METHOD": "GET"},
+
+            with self.subTest("non_whitelisted_user_blocked"):
+                st403, _, _ = page_request(
+                    {
+                        "USER": "u10002",
+                        "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10001",
+                        "HTTP_COOKIE": "xiaomi_plugin_hub_session=owner-token",
+                        "REQUEST_URI": "/plugin/10001/pluginhub/index.html",
+                    },
                     io.BytesIO(),
                     access,
                     state_dir,
                 )
-                self.assertEqual(st, 302)
-                self.assertEqual(dict(hdrs)["Location"], expected)
-                self.assertEqual(body, b"")
+                self.assertEqual(st403, 403)
+                conn.assert_not_called()
 
-            # 4. Hub POST strips spoofed client headers & forwards verified account + proxy token + CSRF
+            with self.subTest("requires_first_party_socket_bridge"):
+                st404, _, _ = page_request(
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/status", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(),
+                    access,
+                    state_dir,
+                )
+                self.assertEqual(st404, 404)
+                conn.assert_not_called()
+
+            with self.subTest("trailing_slash_redirect_sanitizes_query"):
+                for uri, qs, expected in (
+                    ("/plugin/10001/pluginhub?channel=stable", "", "/plugin/10001/pluginhub/?channel=stable"),
+                    ("/plugin/10001/pluginhub", "tab=1&x=\x1b[31m&extra=drop", "/plugin/10001/pluginhub/?tab=1"),
+                    ("/plugin/10001/pluginhub/apps/devicemanager?tab=ups", "", "/plugin/10001/pluginhub/apps/devicemanager/?tab=ups"),
+                ):
+                    st, hdrs, body = page_request(
+                        {"USER": "u10001", "REQUEST_URI": uri, **({"QUERY_STRING": qs} if qs else {}), "REQUEST_METHOD": "GET"},
+                        io.BytesIO(),
+                        access,
+                        state_dir,
+                    )
+                    self.assertEqual(st, 302)
+                    self.assertEqual(dict(hdrs)["Location"], expected)
+                    self.assertEqual(body, b"")
+
             resp = conn.return_value.getresponse.return_value
-            resp.status = 200
-            resp.getheaders.return_value = [("Content-Type", "application/json")]
-            resp.read.return_value = b"{}"
-            st, _, _ = page_request(
-                {
-                    "USER": "u10001",
-                    "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10002",
-                    "HTTP_X_CSRF_TOKEN": "csrf",
-                    "HTTP_X_HUB_SESSION": "session",
-                    "REQUEST_URI": "/plugin/10001/pluginhub/api/install",
-                    "REQUEST_METHOD": "POST",
-                    "CONTENT_LENGTH": "2",
-                },
-                io.BytesIO(b"{}"),
-                access,
-                proxy_token="gw-shared-secret-token-2026",
-            )
-            self.assertEqual(st, 200)
-            m, p, b, h = conn.return_value.request.call_args.args
-            self.assertEqual((m, p, b), ("POST", "/plugin/u10001/pluginhub/api/install", b"{}"))
-            self.assertEqual(h["X-Xiaomi-Authenticated-User"], "u10001")
-            self.assertEqual(h["X-Xiaomi-Proxy-Token"], "gw-shared-secret-token-2026")
-            self.assertEqual(h["X-CSRF-Token"], "csrf")
-            self.assertNotIn("X-Xiaomi-Client-DN", h)
-            self.assertEqual(conn.call_args.kwargs["timeout"], 85)
+            with self.subTest("hub_post_strips_spoofed_headers_and_forwards_proxy_token"):
+                resp.status = 200
+                resp.getheaders.return_value = [("Content-Type", "application/json")]
+                resp.read.return_value = b"{}"
+                st, _, _ = page_request(
+                    {
+                        "USER": "u10001",
+                        "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10002",
+                        "HTTP_X_CSRF_TOKEN": "csrf",
+                        "HTTP_X_HUB_SESSION": "session",
+                        "REQUEST_URI": "/plugin/10001/pluginhub/api/install",
+                        "REQUEST_METHOD": "POST",
+                        "CONTENT_LENGTH": "2",
+                    },
+                    io.BytesIO(b"{}"),
+                    access,
+                    proxy_token="gw-shared-secret-token-2026",
+                )
+                self.assertEqual(st, 200)
+                m, p, b, h = conn.return_value.request.call_args.args
+                self.assertEqual((m, p, b), ("POST", "/plugin/u10001/pluginhub/api/install", b"{}"))
+                self.assertEqual(h["X-Xiaomi-Authenticated-User"], "u10001")
+                self.assertEqual(h["X-Xiaomi-Proxy-Token"], "gw-shared-secret-token-2026")
+                self.assertEqual(h["X-CSRF-Token"], "csrf")
+                self.assertNotIn("X-Xiaomi-Client-DN", h)
+                self.assertEqual(conn.call_args.kwargs["timeout"], 85)
 
-            # 5. Child bridge isolates X-DeviceManager-Session, rewrites HTML base prefix & Set-Cookie Path, and forwards Location/Retry-After
-            resp.status = 302
-            resp.getheaders.return_value = [
-                ("Content-Type", "text/html"),
-                ("Set-Cookie", "dm=token; Path=/plugin/u10001/devicemanager/"),
-                ("Location", "/plugin/u10001/devicemanager/?tab=1"),
-                ("Retry-After", "12"),
-            ]
-            resp.read.return_value = b'<meta content="__COMMUNITY_BASE_PATH__">'
-            st_c, hdrs_c, body_c = page_request(
-                {
-                    "USER": "10001",
-                    "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/index.html",
-                    "HTTP_X_HUB_SESSION": "parent-session",
-                    "HTTP_X_DEVICEMANAGER_SESSION": "child-session",
-                    "HTTP_COOKIE": "bad=1; $Port; xiaomi_plugin_hub_session=parent; xiaomi_devicemanager_session=child; token=nas-token",
-                },
-                io.BytesIO(),
-                access,
-                state_dir,
-            )
-            self.assertEqual(st_c, 302)
-            self.assertIn(b"/plugin/10001/pluginhub/apps/devicemanager", body_c)
-            hdr_dict = dict(hdrs_c)
-            self.assertIn("Path=/plugin/10001/pluginhub/apps/devicemanager/", hdr_dict["Set-Cookie"])
-            self.assertEqual(hdr_dict["Location"], "/plugin/10001/pluginhub/apps/devicemanager/?tab=1")
-            self.assertEqual(hdr_dict["Retry-After"], "12")
-            c_args = conn.return_value.request.call_args.args
-            self.assertEqual(c_args[3]["X-DeviceManager-Session"], "child-session")
-            self.assertNotIn("X-Hub-Session", c_args[3])
-            self.assertEqual(c_args[3]["Cookie"], "xiaomi_devicemanager_session=child")
-            self.assertEqual(conn.call_args.kwargs["socket_path"], "/run/xiaomi-device-manager/http.sock")
+            with self.subTest("child_bridge_isolates_session_cookie_and_rewrites_html"):
+                resp.status = 302
+                resp.getheaders.return_value = [
+                    ("Content-Type", "text/html"),
+                    ("Set-Cookie", "dm=token; Path=/plugin/u10001/devicemanager/"),
+                    ("Location", "/plugin/u10001/devicemanager/?tab=1"),
+                    ("Retry-After", "12"),
+                ]
+                resp.read.return_value = b'<meta content="__COMMUNITY_BASE_PATH__">'
+                st_c, hdrs_c, body_c = page_request(
+                    {
+                        "USER": "10001",
+                        "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/index.html",
+                        "HTTP_X_HUB_SESSION": "parent-session",
+                        "HTTP_X_DEVICEMANAGER_SESSION": "child-session",
+                        "HTTP_COOKIE": "bad=1; $Port; xiaomi_plugin_hub_session=parent; xiaomi_devicemanager_session=child; token=nas-token",
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir,
+                )
+                self.assertEqual(st_c, 302)
+                self.assertIn(b"/plugin/10001/pluginhub/apps/devicemanager", body_c)
+                hdr_dict = dict(hdrs_c)
+                self.assertIn("Path=/plugin/10001/pluginhub/apps/devicemanager/", hdr_dict["Set-Cookie"])
+                self.assertEqual(hdr_dict["Location"], "/plugin/10001/pluginhub/apps/devicemanager/?tab=1")
+                self.assertEqual(hdr_dict["Retry-After"], "12")
+                c_args = conn.return_value.request.call_args.args
+                self.assertEqual(c_args[3]["X-DeviceManager-Session"], "child-session")
+                self.assertNotIn("X-Hub-Session", c_args[3])
+                self.assertEqual(c_args[3]["Cookie"], "xiaomi_devicemanager_session=child")
+                self.assertEqual(conn.call_args.kwargs["socket_path"], "/run/xiaomi-device-manager/http.sock")
 
-            # 6. JS assets containing placeholder remain unmutated; allowed business query params strip firmware tokens
-            resp.status = 200
-            resp.getheaders.return_value = [("Content-Type", "application/javascript; charset=utf-8")]
-            js_payload = b'const sentinel = "__COMMUNITY_BASE_PATH__";'
-            resp.read.return_value = js_payload
-            _, _, body_js = page_request(
-                {"USER": "u10001", "REQUEST_METHOD": "GET", "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/assets/devicemanager.js"},
-                io.BytesIO(),
-                access,
-                state_dir,
-            )
-            self.assertEqual(body_js, js_payload)
+            with self.subTest("js_assets_unmutated_and_business_query_strips_firmware_tokens"):
+                resp.status = 200
+                resp.getheaders.return_value = [("Content-Type", "application/javascript; charset=utf-8")]
+                js_payload = b'const sentinel = "__COMMUNITY_BASE_PATH__";'
+                resp.read.return_value = js_payload
+                _, _, body_js = page_request(
+                    {"USER": "u10001", "REQUEST_METHOD": "GET", "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/assets/devicemanager.js"},
+                    io.BytesIO(),
+                    access,
+                    state_dir,
+                )
+                self.assertEqual(body_js, js_payload)
 
-            resp.getheaders.return_value = [("Content-Type", "application/json")]
-            resp.read.return_value = b'{"ok":true}'
-            st_q, _, _ = page_request(
-                {
-                    "USER": "u10001",
-                    "REQUEST_URI": "/plugin/10001/pluginhub/apps/webdav/api/directories?target=remote&connectionId=c1&parent=%2FBackup&token=fw-sec&stok=luci-sec",
-                    "REQUEST_METHOD": "GET",
-                },
-                io.BytesIO(),
-                access,
-                state_dir,
-            )
-            self.assertEqual(st_q, 200)
-            forwarded_uri = conn.return_value.request.call_args.args[1]
-            self.assertEqual(forwarded_uri, "/plugin/u10001/webdav/api/directories?target=remote&connectionId=c1&parent=%2FBackup")
-            self.assertEqual(_sanitize_forwarded_query("v=20261118&tab=overview&evil=a\nb&ignored=1"), "v=20261118&tab=overview")
+                resp.getheaders.return_value = [("Content-Type", "application/json")]
+                resp.read.return_value = b'{"ok":true}'
+                st_q, _, _ = page_request(
+                    {
+                        "USER": "u10001",
+                        "REQUEST_URI": "/plugin/10001/pluginhub/apps/webdav/api/directories?target=remote&connectionId=c1&parent=%2FBackup&token=fw-sec&stok=luci-sec",
+                        "REQUEST_METHOD": "GET",
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir,
+                )
+                self.assertEqual(st_q, 200)
+                forwarded_uri = conn.return_value.request.call_args.args[1]
+                self.assertEqual(forwarded_uri, "/plugin/u10001/webdav/api/directories?target=remote&connectionId=c1&parent=%2FBackup")
+                self.assertEqual(_sanitize_forwarded_query("v=20261118&tab=overview&evil=a\nb&ignored=1"), "v=20261118&tab=overview")
 
     def test_route_body_limits_and_dockerctl_timeout_alignment(self) -> None:
         hub_conf = (REPO_ROOT / "adapters" / "hub-store" / "xiaomi-plugin-hub.conf").read_text(encoding="utf-8")
@@ -316,7 +315,7 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertEqual(conn.call_args.kwargs["timeout"], timeout_s)
 
-    def test_gateway_origin_framing_cgi_and_stderr_redaction(self) -> None:
+    def test_gateway_origin_framing_and_stderr_redaction(self) -> None:
         access = {"user_id": "u10001", "allowed_users": ["u10001"]}
         with tempfile.TemporaryDirectory() as tmp, patch("hub.native_entry.UnixConnection") as conn:
             root = Path(tmp)
@@ -326,65 +325,69 @@ class NativeEntryTest(unittest.TestCase):
             dm_tok.parent.mkdir(parents=True, exist_ok=True)
             dm_tok.write_text("dm-plugin-proxy-token-secret-2026\n", encoding="utf-8")
 
-            # Malformed URI / framing / GET body -> 400; unsafe Origin -> 403 + zero-secret stderr
-            for bad_env, body, expected_status in (
-                ({"REQUEST_METHOD": "GET", "REQUEST_URI": "http://[::1/bad"}, b"", 400),
-                ({"REQUEST_METHOD": "GET", "REQUEST_URI": "/plugin/10001/pluginhub/api/status", "CONTENT_LENGTH": "2"}, b"{}", 400),
-                ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "+2"}, b"{}", 400),
-                ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "HTTP_TRANSFER_ENCODING": "chunked"}, b"0\r\n\r\n", 400),
-                ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "10"}, b"short", 400),
-                ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": "https://evil.example", "HTTP_SEC_FETCH_SITE": "cross-site"}, b"{}", 403),
-                ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": "http://[::1"}, b"{}", 403),
-            ):
-                st, _, _ = page_request({"USER": "u10001", **bad_env}, io.BytesIO(body), access, state_dir)
-                self.assertEqual(st, expected_status, msg=bad_env)
+            with self.subTest("malformed_uri_framing_and_unsafe_origin_400_403"):
+                for bad_env, body, expected_status in (
+                    ({"REQUEST_METHOD": "GET", "REQUEST_URI": "http://[::1/bad"}, b"", 400),
+                    ({"REQUEST_METHOD": "GET", "REQUEST_URI": "/plugin/10001/pluginhub/api/status", "CONTENT_LENGTH": "2"}, b"{}", 400),
+                    ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "+2"}, b"{}", 400),
+                    ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "HTTP_TRANSFER_ENCODING": "chunked"}, b"0\r\n\r\n", 400),
+                    ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "10"}, b"short", 400),
+                    ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": "https://evil.example", "HTTP_SEC_FETCH_SITE": "cross-site"}, b"{}", 403),
+                    ({"REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": "http://[::1"}, b"{}", 403),
+                ):
+                    st, _, _ = page_request({"USER": "u10001", **bad_env}, io.BytesIO(body), access, state_dir)
+                    self.assertEqual(st, expected_status, msg=bad_env)
 
-            err_buf = io.StringIO()
-            with patch("sys.stderr", err_buf):
-                st_log, _, _ = page_request(
-                    {
-                        "USER": "u10001",
-                        "REQUEST_METHOD": "POST",
-                        "REQUEST_URI": "/plugin/10001/pluginhub/api/install",
-                        "CONTENT_LENGTH": "2",
-                        "HTTP_HOST": "192.168.31.10:8443",
-                        "HTTP_ORIGIN": "https://evil.example/tok?secret=123",
-                        "HTTP_X_HUB_SESSION": "super-secret-session",
-                    },
-                    io.BytesIO(b"{}"),
-                    access,
-                    state_dir,
-                )
-            self.assertEqual(st_log, 403)
-            self.assertNotIn("super-secret-session", err_buf.getvalue())
-            self.assertNotIn("secret=123", err_buf.getvalue())
+            with self.subTest("stderr_redacts_session_and_query_secrets"):
+                err_buf = io.StringIO()
+                with patch("sys.stderr", err_buf):
+                    st_log, _, _ = page_request(
+                        {
+                            "USER": "u10001",
+                            "REQUEST_METHOD": "POST",
+                            "REQUEST_URI": "/plugin/10001/pluginhub/api/install",
+                            "CONTENT_LENGTH": "2",
+                            "HTTP_HOST": "192.168.31.10:8443",
+                            "HTTP_ORIGIN": "https://evil.example/tok?secret=123",
+                            "HTTP_X_HUB_SESSION": "super-secret-session",
+                        },
+                        io.BytesIO(b"{}"),
+                        access,
+                        state_dir,
+                    )
+                self.assertEqual(st_log, 403)
+                self.assertNotIn("super-secret-session", err_buf.getvalue())
+                self.assertNotIn("secret=123", err_buf.getvalue())
 
-            # app_proxy allows file:// & null; lan_direct rejects them fail-closed
-            resp = conn.return_value.getresponse.return_value
-            resp.status = 200
-            resp.getheaders.return_value = [("Content-Type", "application/json")]
-            resp.read.return_value = b'{"ok":true}'
-            for origin in ("file://", "null"):
-                st_app, _, _ = page_request(
-                    {"USER": "u10001", "REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": origin, "HTTP_SEC_FETCH_SITE": "cross-site"},
-                    io.BytesIO(b"{}"),
-                    access,
-                    state_dir,
-                )
-                self.assertEqual(st_app, 200)
-                st_lan, _, body_lan = page_request(
-                    {"USER": "u10001", "REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/api/ups/policy", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": origin, "HTTP_SEC_FETCH_SITE": "cross-site"},
-                    io.BytesIO(b"{}"),
-                    access,
-                    state_dir,
-                    nas_root=root,
-                    lan_market_prefix="/plugin/10001/pluginhub",
-                    proxy_token="hub-proxy-tok",
-                )
-                self.assertEqual(st_lan, 403)
-                self.assertEqual(json.loads(body_lan.decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
+            with self.subTest("app_proxy_allows_file_null_while_lan_direct_denies"):
+                resp = conn.return_value.getresponse.return_value
+                resp.status = 200
+                resp.getheaders.return_value = [("Content-Type", "application/json")]
+                resp.read.return_value = b'{"ok":true}'
+                for origin in ("file://", "null"):
+                    st_app, _, _ = page_request(
+                        {"USER": "u10001", "REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/api/install", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": origin, "HTTP_SEC_FETCH_SITE": "cross-site"},
+                        io.BytesIO(b"{}"),
+                        access,
+                        state_dir,
+                    )
+                    self.assertEqual(st_app, 200)
+                    st_lan, _, body_lan = page_request(
+                        {"USER": "u10001", "REQUEST_METHOD": "POST", "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/api/ups/policy", "CONTENT_LENGTH": "2", "HTTP_HOST": "192.168.31.10:8443", "HTTP_ORIGIN": origin, "HTTP_SEC_FETCH_SITE": "cross-site"},
+                        io.BytesIO(b"{}"),
+                        access,
+                        state_dir,
+                        nas_root=root,
+                        lan_market_prefix="/plugin/10001/pluginhub",
+                        proxy_token="hub-proxy-tok",
+                    )
+                    self.assertEqual(st_lan, 403)
+                    self.assertEqual(json.loads(body_lan.decode("utf-8"))["errorCode"], "CROSS_ORIGIN_DENIED")
 
-            # cgi_main fails closed (503) on missing token, non-dict access, symlinked access, or corrupted token; strips CRLF headers
+    def test_cgi_main_fail_closed_crlf_strip_and_gateway_token_validation(self) -> None:
+        access = {"user_id": "u10001", "allowed_users": ["u10001"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             acc_file = root / "native-access.json"
             tok_file = root / "gateway-proxy-token"
             acc_file.write_text("[]", encoding="utf-8")
@@ -438,7 +441,7 @@ class NativeEntryTest(unittest.TestCase):
 
         subprocess.run(["node", "tests/hub_bridge.cjs"], check=True, capture_output=True, text=True)
 
-    def test_per_plugin_gateway_token_isolation_and_vendor_packaging(self) -> None:
+    def test_per_plugin_gateway_token_isolation_and_fail_closed_missing_token(self) -> None:
         for pid in ("115sync", "aliyundrivesync", "dockerctl", "motrix", "pcbackup", "qbittorrent", "webdav"):
             srv_src = (REPO_ROOT / "adapters" / pid / "runtime" / "server.py").read_text(encoding="utf-8")
             self.assertNotIn("plugin-hub/", srv_src, msg=pid)
@@ -477,17 +480,15 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(st_ok, 200)
             self.assertEqual(conn.return_value.request.call_args.args[3]["X-Xiaomi-Proxy-Token"], dm_token)
 
-            # Cross-token rejection between Hub and DeviceManager handlers
             dm_h = object.__new__(DeviceManagerRequestHandler)
             dm_h.path = "/plugin/u10001/devicemanager/api/live"
             dm_h.server = SimpleNamespace(user_id="u10001", uid_num="10001", admin_users={"u10001"}, dev=False, trusted_proxy=True, proxy_token=None, cgi_proxy_token=dm_token)
             dm_h.headers = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": hub_token}
             self.assertTrue(dm_h._has_conflicting_client_identity())
 
-            # Missing plugin token fails closed with 503 PLUGIN_GATEWAY_TOKEN_MISSING (never falls back to Hub token)
             (dm_base / "gateway-proxy-token").unlink()
             (dm_base / "native-access.json").unlink()
-            st_miss, hdrs_miss, body_miss = page_request(
+            st_miss, _, body_miss = page_request(
                 {"USER": "u10001", "REQUEST_URI": "/plugin/10001/pluginhub/apps/devicemanager/api/status", "REQUEST_METHOD": "GET"},
                 io.BytesIO(), access, state_dir=hub_base / "state", proxy_token=hub_token,
             )
@@ -495,7 +496,10 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(json.loads(body_miss.decode("utf-8"))["errorCode"], "PLUGIN_GATEWAY_TOKEN_MISSING")
             self.assertIn("PLUGIN_GATEWAY_TOKEN_MISSING", (REPO_ROOT / "hub/web/app.js").read_text(encoding="utf-8"))
 
-            # VendorModules packages standalone _vendor/hub/... runnable without PYTHONPATH
+    def test_vendor_modules_standalone_packaging_and_release_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            signing_key = work / "keys" / "repo.pem"
             adapter_copy = work / "dockerctl-vendored"
             shutil.copytree(REPO_ROOT / "adapters" / "dockerctl", adapter_copy)
             spec = json.loads((adapter_copy / "spec.json").read_text(encoding="utf-8"))
@@ -511,7 +515,7 @@ class NativeEntryTest(unittest.TestCase):
             adapters_v = work / "adapters_v"
             shutil.copytree(adapter_copy, adapters_v / "dockerctl")
             v_cat = work / "vcat"
-            v_info = build_catalog(minas_dir=work, output_dir=v_cat, signing_key=signing_key, allow_unverified_source=True, adapters_root=adapters_v, plugin_ids=["dockerctl"])
+            v_info = build_catalog(minas_dir=work, output_dir=v_cat, signing_key=signing_key, create_key=True, allow_unverified_source=True, adapters_root=adapters_v, plugin_ids=["dockerctl"])
             self.assertTrue(verify_release_catalog(v_cat, repo_root=None)["ok"])
             extract_v = work / "extracted-v"
             with zipfile.ZipFile(v_cat / v_info["catalog"]["packages"][0]["bundle"]) as zf:
@@ -526,7 +530,7 @@ class NativeEntryTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, "missing runtime/_vendor/hub/security.py"):
                 verify_release_catalog(inc_cat, repo_root=None)
 
-    def test_deploy_restore_runtime_write_ahead_boot_units_and_nat_replay(self) -> None:
+    def test_boot_unit_contracts_and_restore_write_ahead_recovery(self) -> None:
         hub_unit = (REPO_ROOT / "adapters/hub-store/xiaomi-plugin-hub.service").read_text(encoding="utf-8")
         restore_unit = (REPO_ROOT / "adapters/hub-restore/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
         for text in (hub_unit, restore_unit):
@@ -567,8 +571,6 @@ class NativeEntryTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Write-ahead ENOSPC preserves token absent; once writable, restart failure retains pendingBridgeRestart until restart succeeds
-            real_write_json = installer_mod.atomic_write_json
             with (
                 patch.object(installer_mod, "atomic_write_json", side_effect=OSError(28, "ENOSPC")),
                 patch("hub.installer.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as mock_enospc,
@@ -592,15 +594,23 @@ class NativeEntryTest(unittest.TestCase):
             self.assertNotIn("pendingBridgeRestart", json.loads(state_file.read_text(encoding="utf-8")))
             self.assertIn(["systemctl", "restart", "xiaomi-device-manager.service"], [c.args[0] for c in mock_ok.call_args_list])
 
-            # Corrupt state file isolated without halting healthy restores
             (inst.state_dir / "bad.json").write_text("{corrupt", encoding="utf-8")
             with patch("hub.installer.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
                 res_partial = inst.restore_managed()
             self.assertFalse(res_partial["ok"])
             self.assertEqual(res_partial["restored"], ["devicemanager"])
-            (inst.state_dir / "bad.json").unlink()
 
-            # Opt-in docker0 NAT replay applies ONLY valid RFC1918 CIDRs and ignores failures / non-RFC1918
+    def test_restore_managed_opt_in_docker0_nat_replay_rfc1918_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_root = root / "nas"
+            catalog = root / "catalog"
+            catalog.mkdir()
+            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            (catalog / "repository-public.pem").write_text("dummy", encoding="utf-8")
+            install("u10001", nas_root, catalog)
+            inst = HubInstaller(catalog_dir=catalog, public_key=catalog / "repository-public.pem", user_id="u10001", root=nas_root, execute_system=True)
+
             nat_state = nas_root / "data/plugin/xiaomi-docker-bridge-nat.json"
             nat_state.write_text(json.dumps({"enabled": True, "docker0Cidr": "172.17.0.0/16"}), encoding="utf-8")
             def _nat_runner(cmd, **_kw):

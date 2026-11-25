@@ -294,7 +294,7 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     assert.equal(timeouts.size, 0);
   });
 
-  it('prevents stale GET overwrite, reconciles timed-out POST, prevents false 409 success toasts, and rotates clientId across remounts', async () => {
+  it('prevents stale GET overwrite and reconciles timed-out POST into unconfirmed banner', async () => {
     const stateBox: { live: LiveSnapshotPayload | null } = {
       live: { ok: true, ups: { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 } },
     };
@@ -384,12 +384,15 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     ctrl.stop();
     assert.equal(liveQueue[lLen - 2].sig?.aborted, true);
     assert.equal(liveQueue[lLen - 1].sig?.aborted, true);
+  });
 
-    // 4. Distinct per-mount clientId across reused sessionToken & HTTP 409 applied=false forces reconcile without success toast
+  it('rotates per-mount clientId across reused sessions and suppresses false success toast on 409', async () => {
+    const stateBox: { live: LiveSnapshotPayload | null } = {
+      live: { ok: true, ups: { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 } },
+    };
     const seqs = new Map<string, number>();
     let srvPolicy = false;
     const toasts: string[] = [];
-    const chErrors: Array<string | null> = [];
     const sharedFetch = (async (url: string, init?: RequestInit) => {
       if (url.endsWith('/api/ups/policy') && init?.method === 'POST') {
         const b = JSON.parse(String(init.body)) as { enabled: boolean; clientId: string; clientSeq: number };
@@ -418,15 +421,17 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     const c409 = createDeviceManagerRuntimeController({
       basePath: '/plugin/10001/devicemanager', sessionToken: 'reused', csrfToken: 'c', clientId: 'stale-cid', fetchImpl: sharedFetch,
       setIntervalImpl: () => 1, clearIntervalImpl: () => {}, onLiveUpdate: (u) => { stateBox.live = u(stateBox.live); }, onDetailsUpdate: () => {},
-      onToast: (m) => toasts.push(m), onChannelError: (m) => chErrors.push(m),
+      onToast: (m) => toasts.push(m), onChannelError: () => {},
     });
     await c409.toggleUpsPolicy(true);
     const recent = toasts.slice(t0);
     assert.equal(recent.some((m) => m.includes('已开启')), false);
     assert.equal(recent.some((m) => m.includes('忽略过期的乱序 UPS 策略请求')), true);
     c409.stop();
+  });
 
-    // Channel error 503 -> 200 clears error
+  it('reports channel error on 503 and clears error upon 200 recovery', async () => {
+    const chErrors: Array<string | null> = [];
     let failCh = true;
     const ec = createDeviceManagerRuntimeController({
       basePath: '/plugin/10001/devicemanager', sessionToken: 's', csrfToken: 'c', setIntervalImpl: () => 1, clearIntervalImpl: () => {},

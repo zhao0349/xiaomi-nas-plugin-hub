@@ -20,13 +20,11 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-import adapters.devicemanager.runtime.server as dm_server
 from hub.installer import HubInstaller
 from hub.native_entry import MANAGED_APP_BRIDGES, page_request
 from hub.security import (
@@ -63,7 +61,6 @@ from scripts.build_catalog import build_catalog
 from tests._helpers import (
     FakeClock,
     REPO_ROOT,
-    UnixHTTPHandler,
     create_fake_market_checkout,
     create_fake_minas_checkout,
     json_request,
@@ -185,7 +182,7 @@ class HubServerTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._shared_tmp.cleanup()
 
-    def test_data_pool_sandbox_paths_spaces_symlinks_and_private_json_io(self) -> None:
+    def test_data_pool_sandbox_paths_spaces_mount_readiness_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool = root / "nas/pool0"
@@ -230,7 +227,19 @@ class HubServerTest(unittest.TestCase):
                 sandbox.require_existing_host_dir("/nas/pool0/u10001/data/RenamedAway")
             self.assertEqual((ctx_s.exception.code, ctx_s.exception.status), ("SOURCE_DIR_MISSING", 409))
 
-            # Descriptor-safe private JSON I/O + corrupted JSON fail-closed
+            outside = root / "outside"
+            outside.mkdir()
+            try:
+                (pool / "u10001/data/SymDir").symlink_to(outside, target_is_directory=True)
+                can_symlink = True
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                self.assertNotIn("/nas/pool0/u10001/data/SymDir", sandbox.list_directories())
+
+    def test_private_json_io_permissions_corrupted_fail_closed_and_symlink_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             cfg = root / "priv/config.json"
             atomic_write_private_json(cfg, {"ok": True})
             self.assertEqual(json.loads(read_regular_file_bytes(cfg).decode("utf-8")), {"ok": True})
@@ -244,28 +253,20 @@ class HubServerTest(unittest.TestCase):
                     read_private_json(bf)
                 self.assertEqual(ctx_j.exception.code, "CORRUPTED_STATE_JSON")
 
-            outside = root / "outside"
-            outside.mkdir()
+            sym_file = root / "priv/sym.json"
             try:
-                (pool / "u10001/data/SymDir").symlink_to(outside, target_is_directory=True)
-                sym_file = root / "priv/sym.json"
                 sym_file.symlink_to(cfg)
                 can_symlink = True
             except OSError:
                 can_symlink = False
             if can_symlink:
-                self.assertNotIn("/nas/pool0/u10001/data/SymDir", sandbox.list_directories())
                 with self.assertRaises(SecurityBoundaryError):
-                    read_regular_file_bytes(root / "priv/sym.json")
+                    read_regular_file_bytes(sym_file)
 
-    def test_lan_auth_persistence_strict_schema_spaces_and_revocation(self) -> None:
+    def test_lan_auth_custom_password_persistence_spaces_and_pbkdf2_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            clock = FakeClock(boottime=600.0)
             boot_secret = "bootstrap-secret-token-long-enough"
-
-            # 1. Strict 3-key schema, custom password persistence across HubWebServer restarts, and PBKDF2 cap
-            nas_root = root / "nas"
+            nas_root = Path(tmp) / "nas"
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
             srv1 = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret=boot_secret, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
             try:
@@ -283,7 +284,6 @@ class HubServerTest(unittest.TestCase):
                 self.assertTrue(srv2.lan_auth.authenticate_login("  OwnerPass#2026!  ")[0])
                 self.assertTrue(srv2.revocation_store.is_revoked("rev-jti-1"))
 
-                # Bounded PBKDF2 CPU semaphore caps concurrency
                 active, peak, lock = 0, 0, threading.Lock()
                 orig_pbkdf2 = hashlib.pbkdf2_hmac
                 def _tracked(*a: Any, **kw: Any) -> bytes:
@@ -307,8 +307,13 @@ class HubServerTest(unittest.TestCase):
             finally:
                 srv2.server_close()
 
-            # 2. Unexpected extra keys, incomplete keys, or truncated lan-auth.json fail closed (AUTH_CONFIG_CORRUPTED)
-            auth_f = inst2.security_state_dir / "lan-auth.json"
+    def test_lan_auth_strict_three_key_schema_and_corrupted_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock(boottime=600.0)
+            boot_secret = "bootstrap-secret-token-long-enough"
+            auth_f = Path(tmp) / "lan-auth.json"
+            init_mgr = LanAuthManager(auth_f, bootstrap_secret=boot_secret, wall_clock=clock.wall)
+            init_mgr.set_custom_password(current_secret=boot_secret, new_password="  OwnerPass#2026!  ")
             extra_doc = json.loads(auth_f.read_text(encoding="utf-8"))
             extra_doc["unexpectedLegacyField"] = True
             for bad_doc in (
@@ -321,8 +326,10 @@ class HubServerTest(unittest.TestCase):
                 mgr = LanAuthManager(auth_f, bootstrap_secret=boot_secret, wall_clock=clock.wall)
                 self.assertEqual(mgr.authenticate_login("  OwnerPass#2026!  "), (False, "AUTH_CONFIG_CORRUPTED"))
 
-            # 3. BoundedRevocationStore overflow bumps epoch & persist failure raises 503
-            store = BoundedRevocationStore(max_entries=3, backing_file=root / "rev.json", wall_clock=clock.wall)
+    def test_bounded_revocation_store_overflow_epoch_and_persist_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock(boottime=600.0)
+            store = BoundedRevocationStore(max_entries=3, backing_file=Path(tmp) / "rev.json", wall_clock=clock.wall)
             for idx in range(4):
                 store.revoke(f"t-{idx}", 2_000_000_000 + idx)
             self.assertEqual(store.epoch, 1)
@@ -331,21 +338,21 @@ class HubServerTest(unittest.TestCase):
                     store.revoke("t-fail", 2_000_000_100)
                 self.assertEqual((ctx_r.exception.code, ctx_r.exception.status), ("REVOCATION_PERSIST_FAILED", 503))
 
-    def test_health_isolation_rate_limiter_and_zero_trust_server(self) -> None:
+    def test_health_only_hub_server_isolates_api_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas", execute_system=False)
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
             health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False, health_only=True)
             threading.Thread(target=health_hub.serve_forever, daemon=True).start()
             try:
-                hb = f"http://127.0.0.1:{health_hub.server_address[1]}"
                 self.assertEqual(_raw_http_get(health_hub.server_address[1], "/healthz", []), 200)
                 self.assertEqual(_raw_http_get(health_hub.server_address[1], "/api/catalog", []), 403)
             finally:
                 health_hub.shutdown()
                 health_hub.server_close()
 
-            # ZeroTrustPluginHTTPServer: strict allowed_keys, malformed URL/Cookie/%00/empty Host, 503 SERVER_BUSY
+    def test_zero_trust_server_concurrency_503_and_malformed_http_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
             zt_ui = work / "zt-ui"
             zt_ui.mkdir()
             (zt_ui / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
@@ -361,7 +368,6 @@ class HubServerTest(unittest.TestCase):
             threading.Thread(target=zt_srv.serve_forever, daemon=True).start()
             try:
                 port = zt_srv.server_address[1]
-                # Saturation -> 503 SERVER_BUSY
                 ws = [threading.Thread(target=_raw_http_get, args=(port, "/plugin/10001/gate/api/hold", []), daemon=True) for _ in range(2)]
                 for w in ws:
                     w.start()
@@ -372,7 +378,6 @@ class HubServerTest(unittest.TestCase):
                     w.join(timeout=3.0)
                 self.assertEqual(_raw_http_get(port, "/healthz", []), 200)
 
-                # Malformed URL 400, %00 static 404, CookieError 401, empty Host POST 403
                 with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
                     sock.sendall(f"GET http://[::1/bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
                     r = http.client.HTTPResponse(sock)
@@ -385,7 +390,9 @@ class HubServerTest(unittest.TestCase):
                 zt_srv.shutdown()
                 zt_srv.server_close()
 
-            # LoginRateLimiter excludes AUTH_CONFIG_CORRUPTED & ignores spoofed X-Real-IP on direct LAN
+    def test_login_rate_limiter_ignores_corrupted_503_and_spoofed_real_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
             secret = "bootstrap-secret-token-limiter-2026"
             lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret=secret, dev=False, trusted_proxy=False)
             lan_srv.login_limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, clock=FakeClock(1000.0))
@@ -407,20 +414,19 @@ class HubServerTest(unittest.TestCase):
                 lan_srv.shutdown()
                 lan_srv.server_close()
 
-    def test_hub_web_server_proxy_mtls_lan_login_csrf_and_origin_enforcement(self) -> None:
-        # 1. rejected POST drains request body before response
+    def test_rejected_hub_post_drains_body_and_tcp_cli_disables_trusted_proxy(self) -> None:
         for reason, expected in (("identity", 403), ("session", 401), ("csrf", 403)):
-            h = object.__new__(HubRequestHandler)
-            h.path, h.headers = "/plugin/u10001/pluginhub/api/install", {"Content-Length": "2"}
-            h.rfile = Mock()
-            h.rfile.read.return_value = b"{}"
-            h._has_conflicting_client_identity = Mock(return_value=reason == "identity")
-            h._verify_session = Mock(return_value={"csrf": "exp"} if reason == "csrf" else None)
-            h._send_json = Mock(side_effect=lambda *_: h.rfile.read.assert_called_once_with(2))
-            h.do_POST()
-            self.assertEqual(h._send_json.call_args.args[0], expected)
+            with self.subTest(reason=reason):
+                h = object.__new__(HubRequestHandler)
+                h.path, h.headers = "/plugin/u10001/pluginhub/api/install", {"Content-Length": "2"}
+                h.rfile = Mock()
+                h.rfile.read.return_value = b"{}"
+                h._has_conflicting_client_identity = Mock(return_value=reason == "identity")
+                h._verify_session = Mock(return_value={"csrf": "exp"} if reason == "csrf" else None)
+                h._send_json = Mock(side_effect=lambda *_: h.rfile.read.assert_called_once_with(2))
+                h.do_POST()
+                self.assertEqual(h._send_json.call_args.args[0], expected)
 
-        # 2. TCP CLI fallback across all 4 services keeps trusted_proxy=False
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ui_dir, pool_dir = root / "ui", root / "pool0"
@@ -437,20 +443,22 @@ class HubServerTest(unittest.TestCase):
                 (download_service, "DownloadHTTPServer", lambda: download_service.run_download_cli("qbittorrent", 19305, "/run/qb.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "qb"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
                 (cloudsync_service, "CloudSyncHTTPServer", lambda: cloudsync_service.run_cloudsync_cli("115sync", 19306, "/run/115.sock", ["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "115"), "--pool-mount", str(pool_dir), "--native-access-file", str(na_file), "--proxy-token-file", str(pt_file)])),
             ):
-                captured: list[Any] = []
-                orig_cls = getattr(mod, cls_name)
-                class _Cap(orig_cls):
-                    def serve_forever(self, poll_interval: float = 0.5) -> None:
-                        captured.append(self)
-                        raise KeyboardInterrupt
-                with patch.object(mod, cls_name, _Cap), patch("os.path.ismount", return_value=True):
-                    self.assertEqual(runner(), 0)
-                self.assertFalse(captured[0].trusted_proxy)
-                self.assertIsNone(captured[0].cgi_proxy_token)
-                captured[0].server_close()
+                with self.subTest(service=cls_name):
+                    captured: list[Any] = []
+                    orig_cls = getattr(mod, cls_name)
+                    class _Cap(orig_cls):
+                        def serve_forever(self, poll_interval: float = 0.5) -> None:
+                            captured.append(self)
+                            raise KeyboardInterrupt
+                    with patch.object(mod, cls_name, _Cap), patch("os.path.ismount", return_value=True):
+                        self.assertEqual(runner(), 0)
+                    self.assertFalse(captured[0].trusted_proxy)
+                    self.assertIsNone(captured[0].cgi_proxy_token)
+                    captured[0].server_close()
 
-            # 3. Direct LAN login/logout, CSRF, app_proxy vs lan_direct Origin, and mTLS Unix/TCP HubWebServer
-            nas_root = root / "nas-root"
+    def test_hub_web_server_lan_login_csrf_revocation_and_app_proxy_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root = Path(tmp) / "nas-root"
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
             secret = "lan-secret-token-999-long"
             lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"}, admin_secret=secret)
@@ -458,41 +466,46 @@ class HubServerTest(unittest.TestCase):
             threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
             threading.Thread(target=app_srv.serve_forever, daemon=True).start()
             try:
-                lbase = f"http://127.0.0.1:{lan_srv.server_address[1]}/plugin/u10001/pluginhub"
-                open_fn = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/catalog")[0], 401)
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10002", "token": secret})[0], 403)
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret}, headers={"Origin": "file://", "Sec-Fetch-Site": "cross-site"})[0], 403)
-                st_l, auth, l_hdrs = json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret})
-                self.assertEqual(st_l, 200)
-                self.assertIn("; Secure", l_hdrs.get("Set-Cookie", ""))
-                hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)[0], 200)
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/uninstall", {"id": "devicemanager"}, headers=hdrs)[0], 200)
-                lan_srv.revocation_store.revoke("1.u10001.exp", 1)
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/logout", {}, headers=hdrs)[0], 200)
-                self.assertTrue(lan_srv.revocation_store.is_revoked(auth["sessionToken"]))
-                self.assertEqual(json_request(open_fn, f"{lbase}/api/catalog", headers={"X-Hub-Session": auth["sessionToken"]})[0], 401)
+                with self.subTest("lan_login_csrf_install_uninstall_and_logout_revocation"):
+                    lbase = f"http://127.0.0.1:{lan_srv.server_address[1]}/plugin/u10001/pluginhub"
+                    open_fn = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/catalog")[0], 401)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10002", "token": secret})[0], 403)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret}, headers={"Origin": "file://", "Sec-Fetch-Site": "cross-site"})[0], 403)
+                    st_l, auth, l_hdrs = json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret})
+                    self.assertEqual(st_l, 200)
+                    self.assertIn("; Secure", l_hdrs.get("Set-Cookie", ""))
+                    hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)[0], 200)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/uninstall", {"id": "devicemanager"}, headers=hdrs)[0], 200)
+                    lan_srv.revocation_store.revoke("1.u10001.exp", 1)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/logout", {}, headers=hdrs)[0], 200)
+                    self.assertTrue(lan_srv.revocation_store.is_revoked(auth["sessionToken"]))
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/catalog", headers={"X-Hub-Session": auth["sessionToken"]})[0], 401)
 
-                # app_proxy channel permits file:// Origin with CSRF while spoofed/duplicate LAN proxy tokens on DockerCtl are rejected
-                ahport = app_srv.server_address[1]
-                conn = http.client.HTTPConnection("127.0.0.1", ahport, timeout=5)
-                try:
-                    app_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "hub-cgi-tok"}
-                    conn.request("GET", "/plugin/10001/pluginhub/index.html", headers=app_hdrs)
-                    ah_html = conn.getresponse().read().decode("utf-8")
-                    ah_csrf = re.search(r'name="csrf-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
-                    ah_sess = re.search(r'name="session-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
-                    conn.request("POST", "/plugin/10001/pluginhub/api/auth/logout", body=b"{}", headers={**app_hdrs, "Host": f"127.0.0.1:{ahport}", "Origin": "file://", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Hub-Session": ah_sess, "X-CSRF-Token": ah_csrf})
-                    self.assertEqual(conn.getresponse().status, 200)
-                finally:
-                    conn.close()
+                with self.subTest("app_proxy_permits_file_origin_with_csrf"):
+                    ahport = app_srv.server_address[1]
+                    conn = http.client.HTTPConnection("127.0.0.1", ahport, timeout=5)
+                    try:
+                        app_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "hub-cgi-tok"}
+                        conn.request("GET", "/plugin/10001/pluginhub/index.html", headers=app_hdrs)
+                        ah_html = conn.getresponse().read().decode("utf-8")
+                        ah_csrf = re.search(r'name="csrf-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
+                        ah_sess = re.search(r'name="session-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
+                        conn.request("POST", "/plugin/10001/pluginhub/api/auth/logout", body=b"{}", headers={**app_hdrs, "Host": f"127.0.0.1:{ahport}", "Origin": "file://", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Hub-Session": ah_sess, "X-CSRF-Token": ah_csrf})
+                        self.assertEqual(conn.getresponse().status, 200)
+                    finally:
+                        conn.close()
             finally:
                 lan_srv.shutdown(); lan_srv.server_close()
                 app_srv.shutdown(); app_srv.server_close()
 
-            # Spoofed or duplicate X-Xiaomi-LAN-Proxy-Token headers rejected
+    def test_dockerctl_lan_proxy_token_rejects_spoofed_and_duplicate_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_dir = root / "pool0"
+            (pool_dir / "u10001/data").mkdir(parents=True)
             dk_srv = DockerCtlHTTPServer(
                 ("127.0.0.1", 0),
                 backend=DockerCtlBackend(state_dir=root / "dk-s", compose_dir=root / "dk-c", pool_mount=pool_dir, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), require_pool_ready=False),
@@ -629,64 +642,66 @@ class HubServerTest(unittest.TestCase):
             pool_mount = work / "pool"
             (pool_mount / "u10001/data/Photos").mkdir(parents=True, exist_ok=True)
             cloud_gw = _LoopbackCloudGateway()
-            servers = [
-                ("dockerctl", DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", "")), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
-                ("pcbackup", PcBackupHTTPServer(("127.0.0.1", 0), backend=PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
-                ("webdav", WebdavHTTPServer(("127.0.0.1", 0), backend=WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Webdav-Session", "/api/status", "/api/tasks"),
-                ("qbittorrent", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
-                ("motrix", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
-                ("115sync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-115sync-Session", "/api/status", "/api/appid/verify"),
-                ("aliyundrivesync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
-            ]
-            for _, s, _, _, _ in servers:
-                threading.Thread(target=s.serve_forever, daemon=True).start()
-            try:
-                mtls = {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}
-                for pid, s, sess_hdr, read_ep, write_ep in servers:
-                    p = s.server_address[1]
-                    base = f"http://127.0.0.1:{p}/plugin/u10001/{pid}"
-                    with urllib.request.urlopen(urllib.request.Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
-                        self.assertIn("script-src 'self'", r.headers.get("Content-Security-Policy", ""))
-                        html = r.read().decode("utf-8")
-                    csrf = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
-                    sess = re.search(r'name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
-                    st_r, doc_r, _ = json_request(urllib.request.urlopen, f"{base}{read_ep}", headers={**mtls, sess_hdr: sess})
-                    self.assertEqual((st_r, doc_r["ok"]), (200, True))
-                    self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess})[0], 403)
-                    self.assertIn(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess, "X-CSRF-Token": csrf})[0], (200, 400))
-            finally:
-                for _, s, _, _, _ in servers:
-                    s.shutdown(); s.server_close()
 
-            # On POSIX CI, also exercise real subprocess services through Hub CGI + LAN cookie proxy
+            with self.subTest("in_process_7_plugins_ui_closures"):
+                servers = [
+                    ("dockerctl", DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", "")), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
+                    ("pcbackup", PcBackupHTTPServer(("127.0.0.1", 0), backend=PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
+                    ("webdav", WebdavHTTPServer(("127.0.0.1", 0), backend=WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Webdav-Session", "/api/status", "/api/tasks"),
+                    ("qbittorrent", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
+                    ("motrix", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
+                    ("115sync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-115sync-Session", "/api/status", "/api/appid/verify"),
+                    ("aliyundrivesync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
+                ]
+                for _, s, _, _, _ in servers:
+                    threading.Thread(target=s.serve_forever, daemon=True).start()
+                try:
+                    mtls = {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}
+                    for pid, s, sess_hdr, read_ep, write_ep in servers:
+                        p = s.server_address[1]
+                        base = f"http://127.0.0.1:{p}/plugin/u10001/{pid}"
+                        with urllib.request.urlopen(urllib.request.Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
+                            self.assertIn("script-src 'self'", r.headers.get("Content-Security-Policy", ""))
+                            html = r.read().decode("utf-8")
+                        csrf = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                        sess = re.search(r'name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                        st_r, doc_r, _ = json_request(urllib.request.urlopen, f"{base}{read_ep}", headers={**mtls, sess_hdr: sess})
+                        self.assertEqual((st_r, doc_r["ok"]), (200, True))
+                        self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess})[0], 403)
+                        self.assertIn(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess, "X-CSRF-Token": csrf})[0], (200, 400))
+                finally:
+                    for _, s, _, _, _ in servers:
+                        s.shutdown(); s.server_close()
+
             if os.name == "posix":
-                reads = {"dockerctl": "catalog", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
-                writes = {"dockerctl": "containers/action", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
-                inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=work / "nas", execute_system=False)
-                access = {"user_id": "u10001", "allowed_users": ["u10001"]}
-                inst.hub_root.mkdir(parents=True, exist_ok=True)
-                (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
-                with HubWebServer(("127.0.0.1", 0), inst, "test-owner-password") as market:
-                    threading.Thread(target=market.serve_forever, daemon=True).start()
-                    try:
-                        mport = market.server_address[1]
-                        _, _, lhdrs = json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}/api/auth/login", {"userId": "u10001", "token": "test-owner-password"})
-                        hub_cookie = lhdrs["Set-Cookie"].split(";", 1)[0]
-                        for pid, read in reads.items():
-                            inst.install(pid)
-                            with _installed_service(inst, work, pid):
-                                app = f"/plugin/u10001/pluginhub/apps/{pid}"
-                                st_c, _, _ = page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{read}"}, io.BytesIO(), access, inst.state_dir, nas_root=inst.root)
-                                self.assertEqual(st_c, 200)
-                                self.assertEqual(_raw_http_get(mport, f"{app}/index.html", []), 401)
-                                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{mport}{app}/index.html", headers={"Cookie": hub_cookie}), timeout=5) as r_app:
-                                    l_html = r_app.read().decode("utf-8")
-                                    c_cookie = f"{hub_cookie}; {r_app.headers['Set-Cookie'].split(';', 1)[0]}"
-                                    c_csrf = re.search(r'name="csrf-token" content="([^"]+)"', l_html).group(1)  # type: ignore[union-attr]
-                                self.assertIn(json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}{app}/api/{writes[pid]}", {}, headers={"Cookie": c_cookie, "X-CSRF-Token": c_csrf})[0], (200, 400))
-                                self.assertEqual(page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{writes[pid]}", "REQUEST_METHOD": "POST", "HTTP_COOKIE": c_cookie, "HTTP_X_CSRF_TOKEN": c_csrf, "CONTENT_LENGTH": "2"}, io.BytesIO(b"{}"), access, inst.state_dir, nas_root=inst.root)[0], 401)
-                    finally:
-                        market.shutdown()
+                with self.subTest("posix_installed_services_cgi_and_lan_cookie_proxy"):
+                    reads = {"dockerctl": "catalog", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
+                    writes = {"dockerctl": "containers/action", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
+                    inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=work / "nas", execute_system=False)
+                    access = {"user_id": "u10001", "allowed_users": ["u10001"]}
+                    inst.hub_root.mkdir(parents=True, exist_ok=True)
+                    (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
+                    with HubWebServer(("127.0.0.1", 0), inst, "test-owner-password") as market:
+                        threading.Thread(target=market.serve_forever, daemon=True).start()
+                        try:
+                            mport = market.server_address[1]
+                            _, _, lhdrs = json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}/api/auth/login", {"userId": "u10001", "token": "test-owner-password"})
+                            hub_cookie = lhdrs["Set-Cookie"].split(";", 1)[0]
+                            for pid, read in reads.items():
+                                inst.install(pid)
+                                with _installed_service(inst, work, pid):
+                                    app = f"/plugin/u10001/pluginhub/apps/{pid}"
+                                    st_c, _, _ = page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{read}"}, io.BytesIO(), access, inst.state_dir, nas_root=inst.root)
+                                    self.assertEqual(st_c, 200)
+                                    self.assertEqual(_raw_http_get(mport, f"{app}/index.html", []), 401)
+                                    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{mport}{app}/index.html", headers={"Cookie": hub_cookie}), timeout=5) as r_app:
+                                        l_html = r_app.read().decode("utf-8")
+                                        c_cookie = f"{hub_cookie}; {r_app.headers['Set-Cookie'].split(';', 1)[0]}"
+                                        c_csrf = re.search(r'name="csrf-token" content="([^"]+)"', l_html).group(1)  # type: ignore[union-attr]
+                                    self.assertIn(json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}{app}/api/{writes[pid]}", {}, headers={"Cookie": c_cookie, "X-CSRF-Token": c_csrf})[0], (200, 400))
+                                    self.assertEqual(page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{writes[pid]}", "REQUEST_METHOD": "POST", "HTTP_COOKIE": c_cookie, "HTTP_X_CSRF_TOKEN": c_csrf, "CONTENT_LENGTH": "2"}, io.BytesIO(b"{}"), access, inst.state_dir, nas_root=inst.root)[0], 401)
+                        finally:
+                            market.shutdown()
 
 
 if __name__ == "__main__":
