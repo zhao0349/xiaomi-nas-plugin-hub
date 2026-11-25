@@ -141,8 +141,6 @@ class MarketPluginsTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            (nas_root / "data/motrix-server/data").mkdir(parents=True, exist_ok=True)
-            (nas_root / "data/motrix-server/data/operator-token").write_text("tok_123\n", encoding="utf-8")
 
             # Seed persistent user data for devicemanager (state/) and the 4 market plugins
             persisted_files = [

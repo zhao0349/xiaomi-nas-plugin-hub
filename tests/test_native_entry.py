@@ -189,7 +189,7 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(body, b'')
             connection.assert_not_called()
 
-    def test_legacy_installation_requires_first_party_socket_bridge_flag_before_routing(self):
+    def test_installation_requires_explicit_first_party_socket_bridge_flag_before_routing(self):
         with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as connection:
             state_dir = Path(tmp)
             # A previously installed upstream `pcbackup` bundle without `firstPartySocketBridge: true` MUST return 404
@@ -1487,7 +1487,7 @@ class NativeEntryTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, 'forbidden hub coupling path'):
                 verify_release_catalog(bad_cat, repo_root=None)
 
-    def test_pr30_r2_n3_legacy_unit_and_token_migration_on_restore_and_structured_503(self):
+    def test_pr30_r2_n3_token_provisioning_on_restore_and_structured_503(self):
         from hub.installer import HubInstaller
         from scripts.build_catalog import build_catalog
         from tests.test_motrix_adapter import _create_fake_minas_checkout
@@ -1524,16 +1524,8 @@ class NativeEntryTest(unittest.TestCase):
             )
             inst_prep.install('devicemanager')
 
-            # Simulate legacy upgrade state: systemd unit still references plugin-hub/native-access.json and plugin token is absent
+            # Simulate missing plugin gateway token & native-access.json
             dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
-            unit_path = nas_root / 'etc' / 'systemd' / 'system' / 'xiaomi-device-manager.service'
-            unit_path.write_text(
-                unit_path.read_text(encoding='utf-8').replace(
-                    '/data/plugin/xiaomi-device-manager/native-access.json',
-                    '/data/plugin/plugin-hub/native-access.json',
-                ),
-                encoding='utf-8',
-            )
             (dm_base / 'gateway-proxy-token').unlink()
             (dm_base / 'native-access.json').unlink()
 
@@ -1556,7 +1548,7 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(payload_miss['errorCode'], 'PLUGIN_GATEWAY_TOKEN_MISSING')
             self.assertIn('PLUGIN_GATEWAY_TOKEN_MISSING', (REPO_ROOT / 'hub' / 'web' / 'app.js').read_text(encoding='utf-8'))
 
-            # 2. restore_managed(execute_system=True) rewrites legacy unit, provisions plugin token, reloads daemon, and restarts service
+            # 2. restore_managed(execute_system=True) provisions plugin token and restarts service
             inst_exec = HubInstaller(
                 catalog_dir=cat_dir,
                 public_key=cat_dir / 'repository-public.pem',
@@ -1570,30 +1562,8 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(res, {'ok': True, 'restored': ['devicemanager']})
             self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
             self.assertTrue((dm_base / 'native-access.json').is_file())
-            self.assertIn(
-                'Environment=NATIVE_ACCESS_FILE=/data/plugin/xiaomi-device-manager/native-access.json',
-                unit_path.read_text(encoding='utf-8'),
-            )
-            self.assertNotIn('/data/plugin/plugin-hub/native-access.json', unit_path.read_text(encoding='utf-8'))
             cmds = [call.args[0] for call in mock_run.call_args_list]
-            self.assertIn(['systemctl', 'daemon-reload'], cmds)
             self.assertIn(['systemctl', 'restart', 'xiaomi-device-manager.service'], cmds)
-
-            # 3. Hub upgrade (native_entry.install) also migrates installed plugin unit & missing token cleanly
-            unit_path.write_text(
-                unit_path.read_text(encoding='utf-8').replace(
-                    '/data/plugin/xiaomi-device-manager/native-access.json',
-                    '/data/plugin/plugin-hub/native-access.json',
-                ),
-                encoding='utf-8',
-            )
-            (dm_base / 'gateway-proxy-token').unlink()
-            install('u10001', nas_root, cat_dir)
-            self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
-            self.assertIn(
-                'Environment=NATIVE_ACCESS_FILE=/data/plugin/xiaomi-device-manager/native-access.json',
-                unit_path.read_text(encoding='utf-8'),
-            )
 
     def test_bridge_preserves_asset_cache_buster_and_rejects_control_char_tokens(self) -> None:
         from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main
@@ -1647,105 +1617,7 @@ class NativeEntryTest(unittest.TestCase):
             install('u10001', nas_root, cat_dir)
             self.assertTrue(_is_valid_gateway_token(hub_tok_file.read_text(encoding='utf-8').strip()))
 
-    def test_pre_pr30_devicemanager_state_migrates_seamlessly(self) -> None:
-        from hub.installer import HubInstaller
-        from scripts.build_catalog import build_catalog
-        from tests.test_motrix_adapter import _create_fake_minas_checkout
-
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            minas = _create_fake_minas_checkout(work / 'minas')
-            cat_dir = work / 'catalog'
-            signing_key = work / 'keys' / 'repo.pem'
-            build_catalog(
-                minas_dir=minas,
-                output_dir=cat_dir,
-                signing_key=signing_key,
-                create_key=True,
-                allow_unverified_source=True,
-                plugin_ids=['devicemanager'],
-            )
-            nas_root = work / 'nas-root'
-            (nas_root / 'data' / 'plugin').mkdir(parents=True)
-            install('u10001', nas_root, cat_dir)
-            hub_base = nas_root / 'data' / 'plugin' / 'plugin-hub'
-            hub_token = (hub_base / 'gateway-proxy-token').read_text(encoding='utf-8').strip()
-
-            inst_prep = HubInstaller(
-                catalog_dir=cat_dir,
-                public_key=cat_dir / 'repository-public.pem',
-                user_id='u10001',
-                root=nas_root,
-                execute_system=False,
-            )
-            inst_prep.install('devicemanager')
-
-            # Simulate pre-PR#30 state/devicemanager.json lacking explicit firstPartySocketBridge key
-            state_file = hub_base / 'state' / 'devicemanager.json'
-            state_doc = json.loads(state_file.read_text(encoding='utf-8'))
-            state_doc['manifest'].pop('firstPartySocketBridge', None)
-            state_file.write_text(json.dumps(state_doc, indent=2), encoding='utf-8')
-            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
-            unit_path = nas_root / 'etc' / 'systemd' / 'system' / 'xiaomi-device-manager.service'
-            unit_path.write_text(
-                unit_path.read_text(encoding='utf-8').replace(
-                    '/data/plugin/xiaomi-device-manager/native-access.json',
-                    '/data/plugin/plugin-hub/native-access.json',
-                ),
-                encoding='utf-8',
-            )
-            (dm_base / 'gateway-proxy-token').unlink()
-            (dm_base / 'native-access.json').unlink()
-
-            # 1. catalog_status() keeps devicemanager bridged entryUrl even with pre-PR#30 state
-            cat_stat = inst_prep.catalog_status()
-            dm_pkg = [p for p in cat_stat['packages'] if p['id'] == 'devicemanager'][0]
-            self.assertEqual(dm_pkg['entryUrl'], '/plugin/10001/pluginhub/apps/devicemanager/index.html#/')
-
-            # 2. restore_managed() backfills firstPartySocketBridge, migrates unit & token, and restarts service
-            inst_exec = HubInstaller(
-                catalog_dir=cat_dir,
-                public_key=cat_dir / 'repository-public.pem',
-                user_id='u10001',
-                root=nas_root,
-                execute_system=True,
-            )
-            with patch('hub.installer.subprocess.run') as mock_run:
-                mock_run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
-                res = inst_exec.restore_managed()
-            self.assertEqual(res, {'ok': True, 'restored': ['devicemanager']})
-            reloaded = json.loads(state_file.read_text(encoding='utf-8'))
-            self.assertIs(reloaded['manifest'].get('firstPartySocketBridge'), True)
-            self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
-            cmds = [call.args[0] for call in mock_run.call_args_list]
-            self.assertIn(['systemctl', 'restart', 'xiaomi-device-manager.service'], cmds)
-
-            # 3. page_request routes to devicemanager even before state backfill
-            state_doc2 = json.loads(state_file.read_text(encoding='utf-8'))
-            state_doc2['manifest'].pop('firstPartySocketBridge', None)
-            state_file.write_text(json.dumps(state_doc2, indent=2), encoding='utf-8')
-            access = {'user_id': 'u10001', 'allowed_users': ['u10001']}
-            with patch('hub.native_entry.UnixConnection') as mock_conn:
-                r = mock_conn.return_value.getresponse.return_value
-                r.status = 200
-                r.getheaders.return_value = [('Content-Type', 'application/json')]
-                r.read.return_value = b'{"ok":true}'
-                st, _, body = page_request(
-                    {
-                        'USER': 'u10001',
-                        'REQUEST_URI': '/plugin/10001/pluginhub/apps/devicemanager/api/status',
-                        'REQUEST_METHOD': 'GET',
-                    },
-                    io.BytesIO(),
-                    access,
-                    state_dir=hub_base / 'state',
-                    proxy_token=hub_token,
-                )
-            self.assertEqual(st, 200)
-            self.assertEqual(body, b'{"ok":true}')
-
-
-    def test_restore_managed_reports_systemctl_failures_and_preserves_pending_migration_retries(self) -> None:
+    def test_restore_managed_reports_systemctl_failures_and_preserves_pending_restart_retries(self) -> None:
         from hub.installer import HubInstaller
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1757,19 +1629,7 @@ class NativeEntryTest(unittest.TestCase):
             state_dir = nas_root / 'data' / 'plugin' / 'plugin-hub' / 'state'
             state_dir.mkdir(parents=True, exist_ok=True)
             dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
-            (dm_base / 'current' / 'config').mkdir(parents=True, exist_ok=True)
-            unit_dir = nas_root / 'etc' / 'systemd' / 'system'
-            unit_dir.mkdir(parents=True, exist_ok=True)
-            legacy_unit = (
-                '[Service]\n'
-                'Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json\n'
-                'ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n'
-            )
-            unit_path = unit_dir / 'xiaomi-device-manager.service'
-            unit_path.write_text(legacy_unit, encoding='utf-8')
-            (dm_base / 'current' / 'config' / 'xiaomi-device-manager.service').write_text(
-                legacy_unit, encoding='utf-8'
-            )
+            dm_base.mkdir(parents=True, exist_ok=True)
             manifest = {
                 'schemaVersion': 1,
                 'id': 'devicemanager',
@@ -1802,54 +1662,36 @@ class NativeEntryTest(unittest.TestCase):
                 execute_system=True,
             )
 
-            # 1. Fail daemon-reload on attempt 1 -> must NOT report restored; unit is rewritten but retry flags remain persisted
+            # 1. Fail restart on attempt 1 after token provision -> must NOT report restored; retry flag stays persisted
             with patch('hub.installer.subprocess.run') as mock_run:
-                mock_run.return_value = SimpleNamespace(returncode=1, stdout='', stderr='dbus unavailable')
+                mock_run.return_value = SimpleNamespace(returncode=1, stdout='', stderr='restart failed')
                 res1 = inst.restore_managed()
             self.assertFalse(res1['ok'])
             self.assertEqual(res1['restored'], [])
             self.assertEqual(len(res1['failed']), 1)
-            self.assertIn('daemon-reload', res1['failed'][0]['error'])
+            self.assertIn('restart', res1['failed'][0]['error'])
             cmds1 = [c.args[0] for c in mock_run.call_args_list]
-            self.assertEqual(cmds1, [['systemctl', 'daemon-reload']])
+            self.assertEqual(cmds1, [['systemctl', 'restart', 'xiaomi-device-manager.service']])
+            self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
 
-            # 2. Attempt 2: daemon-reload succeeds, restart fails -> must still call daemon-reload & restart, and report failed
-            def _reload_ok_restart_fail(cmd, **_kwargs):
-                if cmd == ['systemctl', 'daemon-reload']:
-                    return SimpleNamespace(returncode=0, stdout='', stderr='')
-                return SimpleNamespace(returncode=1, stdout='', stderr='restart failed')
-
-            with patch('hub.installer.subprocess.run', side_effect=_reload_ok_restart_fail) as mock_run2:
+            # 2. Attempt 2: restart succeeds -> clears pendingBridgeRestart flag
+            with patch('hub.installer.subprocess.run') as mock_run2:
+                mock_run2.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
                 res2 = inst.restore_managed()
-            self.assertFalse(res2['ok'])
-            self.assertEqual(res2['restored'], [])
-            self.assertEqual(len(res2['failed']), 1)
-            self.assertIn('restart', res2['failed'][0]['error'])
+            self.assertEqual(res2, {'ok': True, 'restored': ['devicemanager']})
             cmds2 = [c.args[0] for c in mock_run2.call_args_list]
-            self.assertEqual(
-                cmds2,
-                [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'xiaomi-device-manager.service']],
-            )
+            self.assertEqual(cmds2, [['systemctl', 'restart', 'xiaomi-device-manager.service']])
 
-            # 3. Attempt 3: restart succeeds -> only restart needed now (reload already cleared), then clears restart flag
+            # 3. Steady-state attempt 3: uses --no-block start, and surfaces failure if start fails
             with patch('hub.installer.subprocess.run') as mock_run3:
-                mock_run3.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
+                mock_run3.return_value = SimpleNamespace(returncode=1, stdout='', stderr='start failed')
                 res3 = inst.restore_managed()
-            self.assertEqual(res3, {'ok': True, 'restored': ['devicemanager']})
+            self.assertFalse(res3['ok'])
+            self.assertEqual(res3['restored'], [])
             cmds3 = [c.args[0] for c in mock_run3.call_args_list]
-            self.assertEqual(cmds3, [['systemctl', 'restart', 'xiaomi-device-manager.service']])
+            self.assertEqual(cmds3, [['systemctl', '--no-block', 'start', 'xiaomi-device-manager.service']])
 
-            # 4. Steady-state attempt 4: uses --no-block start, and surfaces failure if start fails
-            with patch('hub.installer.subprocess.run') as mock_run4:
-                mock_run4.return_value = SimpleNamespace(returncode=1, stdout='', stderr='start failed')
-                res4 = inst.restore_managed()
-            self.assertFalse(res4['ok'])
-            self.assertEqual(res4['restored'], [])
-            cmds4 = [c.args[0] for c in mock_run4.call_args_list]
-            self.assertEqual(cmds4, [['systemctl', '--no-block', 'start', 'xiaomi-device-manager.service']])
-
-
-    def test_restore_managed_and_bridge_migration_write_ahead_before_mutating_unit_or_token(self) -> None:
+    def test_restore_managed_token_provision_write_ahead_before_mutating_token(self) -> None:
         import hub.installer as installer_mod
         from hub.installer import HubInstaller
 
@@ -1862,16 +1704,7 @@ class NativeEntryTest(unittest.TestCase):
             state_dir = nas_root / 'data' / 'plugin' / 'plugin-hub' / 'state'
             state_dir.mkdir(parents=True, exist_ok=True)
             dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
-            (dm_base / 'current' / 'config').mkdir(parents=True, exist_ok=True)
-            unit_dir = nas_root / 'etc' / 'systemd' / 'system'
-            unit_dir.mkdir(parents=True, exist_ok=True)
-            legacy_unit = (
-                '[Service]\n'
-                'Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json\n'
-                'ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n'
-            )
-            unit_path = unit_dir / 'xiaomi-device-manager.service'
-            unit_path.write_text(legacy_unit, encoding='utf-8')
+            dm_base.mkdir(parents=True, exist_ok=True)
             manifest = {
                 'schemaVersion': 1,
                 'id': 'devicemanager',
@@ -1911,14 +1744,7 @@ class NativeEntryTest(unittest.TestCase):
                     raise OSError(28, 'No space left on device')
                 return real_write_json(path, data, mode=mode)
 
-            # 1. migrate_installed_gateway_bridges() fails ENOSPC -> unit & token MUST remain untouched
-            with patch.object(installer_mod, 'atomic_write_json', side_effect=_fail_state_enospc):
-                migrated = inst.migrate_installed_gateway_bridges()
-            self.assertEqual(migrated, [])
-            self.assertEqual(unit_path.read_text(encoding='utf-8'), legacy_unit)
-            self.assertFalse((dm_base / 'gateway-proxy-token').exists())
-
-            # 2. restore_managed() fails ENOSPC while persisting pending flags -> unit & token MUST remain untouched
+            # 1. restore_managed() fails ENOSPC while persisting pendingBridgeRestart -> token MUST remain absent
             with (
                 patch.object(installer_mod, 'atomic_write_json', side_effect=_fail_state_enospc),
                 patch('hub.installer.subprocess.run') as mock_run_fail,
@@ -1927,149 +1753,17 @@ class NativeEntryTest(unittest.TestCase):
             self.assertFalse(res_fail['ok'])
             self.assertEqual(res_fail['restored'], [])
             self.assertEqual(mock_run_fail.call_count, 0)
-            self.assertEqual(unit_path.read_text(encoding='utf-8'), legacy_unit)
             self.assertFalse((dm_base / 'gateway-proxy-token').exists())
 
-            # 3. Once writable again, restore_managed() persists flags, migrates unit/token, and runs daemon-reload + restart
+            # 2. Once writable again, restore_managed() persists flag, provisions token, runs restart, and clears flag
             with patch('hub.installer.subprocess.run') as mock_run_ok:
                 mock_run_ok.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
                 res_ok = inst.restore_managed()
             self.assertEqual(res_ok, {'ok': True, 'restored': ['devicemanager']})
             cmds = [c.args[0] for c in mock_run_ok.call_args_list]
-            self.assertEqual(
-                cmds,
-                [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'xiaomi-device-manager.service']],
-            )
-            self.assertNotIn('/data/plugin/plugin-hub/native-access.json', unit_path.read_text(encoding='utf-8'))
+            self.assertEqual(cmds, [['systemctl', 'restart', 'xiaomi-device-manager.service']])
             self.assertTrue((dm_base / 'gateway-proxy-token').is_file())
             final_state = json.loads(state_file.read_text(encoding='utf-8'))
-            self.assertNotIn('pendingBridgeDaemonReload', final_state)
-            self.assertNotIn('pendingBridgeRestart', final_state)
-
-
-    def test_migrate_legacy_bridge_unit_atomic_write_preserves_unit_on_enospc(self) -> None:
-        import errno
-        import os
-        import stat
-        import hub.installer as installer_mod
-        from hub.installer import HubInstaller
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            nas_root = root / 'nas'
-            cat_dir = root / 'catalog'
-            cat_dir.mkdir(parents=True, exist_ok=True)
-            (cat_dir / 'repository-public.pem').write_text('dummy', encoding='utf-8')
-            state_dir = nas_root / 'data' / 'plugin' / 'plugin-hub' / 'state'
-            state_dir.mkdir(parents=True, exist_ok=True)
-            dm_base = nas_root / 'data' / 'plugin' / 'xiaomi-device-manager'
-            cached_cfg_dir = dm_base / 'current' / 'config'
-            cached_cfg_dir.mkdir(parents=True, exist_ok=True)
-            unit_dir = nas_root / 'etc' / 'systemd' / 'system'
-            unit_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(unit_dir, 0o755)
-            legacy_unit = (
-                '[Service]\n'
-                'Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json\n'
-                'ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py\n'
-            )
-            cached_unit = cached_cfg_dir / 'xiaomi-device-manager.service'
-            cached_unit.write_bytes(legacy_unit.encode('utf-8'))
-            unit_path = unit_dir / 'xiaomi-device-manager.service'
-            unit_path.write_bytes(legacy_unit.encode('utf-8'))
-            manifest = {
-                'schemaVersion': 1,
-                'id': 'devicemanager',
-                'name': 'Device Manager',
-                'version': '1.0.0',
-                'pluginId': 9001,
-                'port': 18991,
-                'service': 'xiaomi-device-manager.service',
-                'nginx': 'xiaomi-device-manager.conf',
-                'healthPath': '/api/health',
-                'firstPartySocketBridge': True,
-                'paths': {
-                    'releaseRoot': '/data/plugin/xiaomi-device-manager',
-                    'uiKey': 'devicemanager',
-                    'iconName': 'devicemanager.icon',
-                },
-                'registry': {'info': {'name': 'Device Manager', 'version': '1.0.0'}},
-            }
-            state_file = state_dir / 'devicemanager.json'
-            state_file.write_text(
-                json.dumps({'managed': True, 'userId': 'u10001', 'manifest': manifest}),
-                encoding='utf-8',
-            )
-
-            inst = HubInstaller(
-                catalog_dir=cat_dir,
-                public_key=cat_dir / 'repository-public.pem',
-                user_id='u10001',
-                root=nas_root,
-                execute_system=True,
-            )
-
-            real_os_open = os.open
-            real_os_write = os.write
-            tracked_tmp_fds: set[int] = set()
-            norm_unit_dir = os.path.normcase(str(unit_dir.resolve()))
-
-            def _tracking_open(path_arg: object, flags: int, *args: object, **kwargs: object) -> int:
-                fd = real_os_open(path_arg, flags, *args, **kwargs)
-                path_str = os.fspath(path_arg)
-                if isinstance(path_str, str) and path_str.endswith('.tmp'):
-                    parent_norm = os.path.normcase(str(Path(path_str).parent.resolve()))
-                    if parent_norm == norm_unit_dir:
-                        tracked_tmp_fds.add(fd)
-                return fd
-
-            def _enospc_on_unit_tmp_write(fd: int, data: object) -> int:
-                if fd in tracked_tmp_fds:
-                    tracked_tmp_fds.discard(fd)
-                    raise OSError(errno.ENOSPC, 'No space left on device')
-                return real_os_write(fd, data)
-
-            # 1. ENOSPC mid-write on service_target temp file MUST NOT truncate the installed unit
-            #    and MUST clean up temp files and fail restore_managed without restarting.
-            with (
-                patch.object(installer_mod.os, 'open', side_effect=_tracking_open),
-                patch.object(installer_mod.os, 'write', side_effect=_enospc_on_unit_tmp_write),
-                patch('hub.installer.subprocess.run') as mock_run_fail,
-            ):
-                res_fail = inst.restore_managed()
-            self.assertFalse(res_fail['ok'])
-            self.assertEqual(res_fail['restored'], [])
-            self.assertEqual(mock_run_fail.call_count, 0)
-            self.assertEqual(unit_path.read_bytes(), legacy_unit.encode('utf-8'))
-            self.assertEqual([p.name for p in unit_dir.iterdir()], ['xiaomi-device-manager.service'])
-            if os.name != 'nt':
-                self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
-            mid_state = json.loads(state_file.read_text(encoding='utf-8'))
-            self.assertTrue(mid_state.get('pendingBridgeDaemonReload'))
-            self.assertTrue(mid_state.get('pendingBridgeRestart'))
-
-            # 2. Once disk space recovers, retry MUST detect intact legacy unit, migrate atomically,
-            #    preserve LF bytes + 0644 unit / 0755 parent permissions on POSIX, reload/restart systemd, and clear flags.
-            with patch('hub.installer.subprocess.run') as mock_run_ok:
-                mock_run_ok.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
-                res_ok = inst.restore_managed()
-            self.assertEqual(res_ok, {'ok': True, 'restored': ['devicemanager']})
-            cmds = [c.args[0] for c in mock_run_ok.call_args_list]
-            self.assertEqual(
-                cmds,
-                [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'xiaomi-device-manager.service']],
-            )
-            migrated_bytes = unit_path.read_bytes()
-            self.assertNotIn(b'\r\n', migrated_bytes)
-            migrated_text = migrated_bytes.decode('utf-8')
-            self.assertNotIn('/data/plugin/plugin-hub/native-access.json', migrated_text)
-            self.assertIn('/data/plugin/xiaomi-device-manager/native-access.json', migrated_text)
-            if os.name != 'nt':
-                self.assertEqual(stat.S_IMODE(unit_path.stat().st_mode), 0o644)
-                self.assertEqual(stat.S_IMODE(unit_dir.stat().st_mode), 0o755)
-            self.assertEqual([p.name for p in unit_dir.iterdir()], ['xiaomi-device-manager.service'])
-            final_state = json.loads(state_file.read_text(encoding='utf-8'))
-            self.assertNotIn('pendingBridgeDaemonReload', final_state)
             self.assertNotIn('pendingBridgeRestart', final_state)
 
     def test_atomic_write_file_bytes_uses_o_binary_and_preserves_lf_bytes(self) -> None:

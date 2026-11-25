@@ -1543,8 +1543,7 @@ class PcBackupBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             pool_mount.mkdir(parents=True)
 
-            # 1. Split `-commit.json` survives `-plan.json` + commit journal > MAX_STATE_JSON_BYTES,
-            #    AND legacy inline commit fields in `-plan.json` migrate cleanly on restart!
+            # 1. Split `-commit.json` survives `-plan.json` + commit journal > MAX_STATE_JSON_BYTES!
             state_1 = root / "split-commit-state"
             b1 = PcBackupBackend(state_dir=state_1, pool_mount=pool_mount, owner_id="u10001")
             job1 = b1.create_job(
@@ -1665,14 +1664,13 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertFalse(b1_reloaded._session_offsets_file(sid_del).exists())
             self.assertFalse(b1_reloaded._session_commit_file(sid_del).exists())
 
-            # 2. Legacy `-plan.json` with inline `commitStarted` migrates cleanly to `-commit.json` on restart,
-            #    AND `_reconcile_interrupted_commit_locked` MUST NOT restore `file_tombs` for a moved/replaced `.del`!
-            state_2 = root / "legacy-reconcile-tomb-state"
+            # 2. Split `-commit.json` survives restart AND `_reconcile_interrupted_commit_locked` MUST NOT restore `file_tombs` for a moved/replaced `.del`!
+            state_2 = root / "reconcile-tomb-state"
             b2 = PcBackupBackend(state_dir=state_2, pool_mount=pool_mount, owner_id="u10001")
             job2 = b2.create_job(
-                pc_name="Legacy-Tomb-Check-PC",
-                source_path=r"C:\LegacyTomb",
-                nas_target_path="/nas/pool0/u10001/data/LegacyTomb",
+                pc_name="Tomb-Check-PC",
+                source_path=r"C:\Tomb",
+                nas_target_path="/nas/pool0/u10001/data/TombCheck",
             )
             alpha = b"alpha-v1"
             beta = b"beta-v1"
@@ -1710,15 +1708,9 @@ class PcBackupBackendTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     b2.commit_incremental_sync(job_id=job2["id"], session_id=sid2)
 
-            # Simulate legacy inline `-plan.json` (move `-commit.json` fields into `-plan.json` and remove `-commit.json`),
-            # AND replace `alpha.txt.del` on NAS with a completely independent user file before restart!
-            target_2 = pool_mount / "u10001" / "data" / "LegacyTomb"
+            # Replace `alpha.txt.del` on NAS with a completely independent user file before restart
+            target_2 = pool_mount / "u10001" / "data" / "TombCheck"
             (target_2 / "alpha.txt.del").write_bytes(b"user-created-independent-del-archive")
-            commit_data = json.loads(b2._session_commit_file(sid2).read_text(encoding="utf-8"))
-            plan_data = json.loads(b2._session_plan_file(sid2).read_text(encoding="utf-8"))
-            plan_data.update(commit_data)
-            b2._session_plan_file(sid2).write_text(json.dumps(plan_data), encoding="utf-8")
-            b2._session_commit_file(sid2).unlink()
 
             b2_restarted = PcBackupBackend(state_dir=state_2, pool_mount=pool_mount, owner_id="u10001")
             self.assertTrue(b2_restarted._session_commit_file(sid2).exists())
@@ -2855,7 +2847,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertTrue(stray_dangling.is_symlink())
                 self.assertEqual(stray_target.read_text(encoding="utf-8"), '{"keep":true}')
 
-            # 2. Dangling symlink at manifests/<jid>.json with legacy committedManifest fails closed with NON_REGULAR_FILE
+            # 2. Dangling symlink at manifests/<jid>.json fails closed with NON_REGULAR_FILE
             if can_symlink:
                 st_dang = root / "pb-dangling-manifest"
                 (st_dang / "manifests").mkdir(parents=True)
@@ -2871,7 +2863,6 @@ class PcBackupBackendTest(unittest.TestCase):
                                 "pcName": "PC",
                                 "sourcePath": "C:/Backup",
                                 "nasTargetPath": "/nas/pool0/u10001/data/Backup",
-                                "committedManifest": {"a.txt": {"size": 1, "sha256": "0" * 64}},
                             }
                         ]
                     },

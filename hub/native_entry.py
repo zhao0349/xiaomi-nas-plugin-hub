@@ -464,10 +464,7 @@ def page_request(
         manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
         if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
             return 404, [], b'Plugin is not installed'
-        # Transitional compatibility for pre-PR#30 devicemanager state files; removable in 1.0.0-hub.6+.
-        bridge_active = manifest.get('firstPartySocketBridge') is True or (
-            app_id == 'devicemanager' and manifest.get('firstPartySocketBridge') is not False
-        )
+        bridge_active = manifest.get('firstPartySocketBridge') is True
         if not bridge_active:
             return 404, [], b'Plugin native socket bridge is not active'
         paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
@@ -795,16 +792,6 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
         os.chmod(icon, 0o644)
     except OSError:
         pass
-    if (base / 'state').is_dir():
-        from .installer import HubInstaller
-
-        HubInstaller(
-            catalog_dir=catalog_dst,
-            public_key=catalog_dst / 'repository-public.pem',
-            user_id=user_id,
-            root=root,
-            execute_system=False,
-        ).migrate_installed_gateway_bridges()
 
 
 def main() -> None:

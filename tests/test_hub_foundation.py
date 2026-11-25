@@ -585,7 +585,6 @@ class HubFoundationTest(unittest.TestCase):
                 patch.object(inst_fresh, "_unit_query", return_value=False),
                 patch.object(inst_fresh, "_run_cmd", side_effect=fake_run_cmd),
                 patch.object(inst_fresh, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
-                patch.object(inst_fresh, "_detect_nas_ip", return_value="127.0.0.1"),
             ):
                 with self.assertRaises(HubError):
                     inst_fresh.install("devicemanager")
@@ -687,7 +686,6 @@ class HubFoundationTest(unittest.TestCase):
                 patch.object(inst_rb, "_unit_query", return_value=False),
                 patch.object(inst_rb, "_run_cmd", side_effect=fake_run_cmd),
                 patch.object(inst_rb, "_run_cmd_best_effort", side_effect=lambda c: cmds.append(list(c))),
-                patch.object(inst_rb, "_detect_nas_ip", return_value="127.0.0.1"),
             ):
                 with self.assertRaises(HubError):
                     inst_rb.install("devicemanager")

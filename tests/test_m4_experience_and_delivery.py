@@ -25,7 +25,7 @@ from hub.server import HubRequestHandler, HubUnixWebServer, HubWebServer, prepar
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests.test_market_plugins import _create_fake_market_checkout
-from tests.test_motrix_adapter import _create_fake_minas_checkout, _legacy_adapters
+from tests.test_motrix_adapter import _create_fake_minas_checkout
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -594,7 +594,6 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                 key_file = work / "keys" / "signing.pem"
                 build_catalog(
                     minas_dir=minas,
-                    adapters_root=_legacy_adapters(work),
                     output_dir=catalog_dir,
                     signing_key=key_file,
                     create_key=True,
@@ -704,60 +703,22 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                     installed_unit = nas_root / "etc/systemd/system/xiaomi-device-manager.service"
                     motrix_unit = nas_root / "etc/systemd/system/motrix-web-proxy.service"
                     installed_state = nas_root / "data/plugin/plugin-hub/state/devicemanager.json"
-                    ws_ticket_file = nas_root / "data/backup/plugins/motrix/ws-ticket"
-                    operator_token_file = nas_root / "data/motrix-server/data/operator-token"
+                    motrix_state = nas_root / "data/plugin/plugin-hub/state/motrix.json"
+                    motrix_token_file = nas_root / "data/plugin/motrix/gateway-proxy-token"
                     motrix_nginx = nas_root / "etc/nginx/conf.d/luci/xiaomi-motrix.conf"
-                    motrix_launcher = nas_root / "data/plugin/motrix/current/launch_web_proxy.py"
 
                     self.assertEqual(stat.S_IMODE(installed_unit.stat().st_mode), 0o644)
                     self.assertEqual(stat.S_IMODE(motrix_unit.stat().st_mode), 0o644)
                     self.assertEqual(stat.S_IMODE(installed_state.parent.stat().st_mode), 0o700)
                     self.assertEqual(stat.S_IMODE(installed_state.stat().st_mode), 0o600)
-                    self.assertEqual(stat.S_IMODE(ws_ticket_file.parent.stat().st_mode), 0o750)
-                    self.assertEqual(stat.S_IMODE(ws_ticket_file.stat().st_mode), 0o640)
-                    self.assertEqual(stat.S_IMODE(motrix_nginx.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(motrix_state.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(motrix_token_file.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(motrix_nginx.stat().st_mode), 0o644)
 
-                    ws_ticket = ws_ticket_file.read_text(encoding="ascii").strip()
-                    operator_token = operator_token_file.read_text(encoding="utf-8").strip()
                     motrix_unit_text = motrix_unit.read_text(encoding="utf-8")
-                    self.assertNotIn(ws_ticket, motrix_unit_text)
-                    self.assertNotIn(operator_token, motrix_unit_text)
-                    self.assertIn("--ticket-file /data/backup/plugins/motrix/ws-ticket", motrix_unit_text)
-
-                    launcher_env = dict(os.environ, HUB_TEST_DUMP_PROXY_ARGV="1")
-                    launcher_kwargs: dict[str, Any] = {}
-                    if os.geteuid() == 0:
-                        launcher_kwargs = {"user": 10001, "group": 10001, "extra_groups": []}
-                    launcher_proc = subprocess.run(
-                        [
-                            sys.executable,
-                            str(motrix_launcher),
-                            "--unix-socket",
-                            "/run/motrix-web-proxy/proxy.sock",
-                            "--prefix-base",
-                            "/plugin/10001/motrix/api",
-                            "--ticket-file",
-                            str(ws_ticket_file),
-                            "--public-origin",
-                            "http://127.0.0.1:8080",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                        env=launcher_env,
-                        **launcher_kwargs,
-                    )
-                    self.assertEqual(
-                        json.loads(launcher_proc.stdout.strip()),
-                        [
-                            "--unix-socket",
-                            "/run/motrix-web-proxy/proxy.sock",
-                            "--prefix",
-                            f"/plugin/10001/motrix/api/{ws_ticket}",
-                            "--public-origin",
-                            "http://127.0.0.1:8080",
-                        ],
-                    )
+                    motrix_tok = motrix_token_file.read_text(encoding="utf-8").strip()
+                    self.assertNotIn(motrix_tok, motrix_unit_text)
+                    self.assertIn("--unix-socket /run/xiaomi-motrix/http.sock", motrix_unit_text)
 
                     if os.geteuid() == 0:
                         import pwd
@@ -766,48 +727,10 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                         self.assertEqual(motrix_unit.stat().st_gid, 0)
                         self.assertEqual(installed_state.parent.stat().st_gid, 0)
                         self.assertEqual(installed_state.stat().st_gid, 0)
-                        self.assertEqual(ws_ticket_file.parent.stat().st_uid, 0)
-                        self.assertEqual(ws_ticket_file.parent.stat().st_gid, 10001)
-                        self.assertEqual(ws_ticket_file.stat().st_uid, 0)
-                        self.assertEqual(ws_ticket_file.stat().st_gid, 10001)
+                        self.assertEqual(motrix_token_file.stat().st_gid, 0)
 
-                        # Verify Motrix service identity (10001:10001) can read ws-ticket but CANNOT modify, unlink, or replace it
-                        svc_read = subprocess.run(
-                            [
-                                sys.executable,
-                                "-c",
-                                "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text().strip())",
-                                str(ws_ticket_file),
-                            ],
-                            capture_output=True,
-                            text=True,
-                            check=True,
-                            user=10001,
-                            group=10001,
-                            extra_groups=[],
-                        )
-                        self.assertEqual(svc_read.stdout.strip(), ws_ticket)
-
-                        for tamper_code in (
-                            "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('tamper')",
-                            "import pathlib, sys; pathlib.Path(sys.argv[1]).unlink()",
-                            "import pathlib, sys; (pathlib.Path(sys.argv[1]).parent / 'injected').write_text('x')",
-                            "import os, pathlib, sys; os.symlink('/etc/passwd', pathlib.Path(sys.argv[1]).parent / 'evil.lnk')",
-                        ):
-                            svc_tamper = subprocess.run(
-                                [sys.executable, "-c", tamper_code, str(ws_ticket_file)],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                                user=10001,
-                                group=10001,
-                                extra_groups=[],
-                            )
-                            self.assertNotEqual(svc_tamper.returncode, 0)
-                            self.assertIn("PermissionError", svc_tamper.stderr)
-
-                        # Verify www-data cannot read secret ticket/nginx files
-                        for secret_path in (ws_ticket_file, motrix_nginx):
+                        # Verify www-data cannot read secret gateway tokens or state files
+                        for secret_path in (motrix_token_file, motrix_state):
                             read_attempt = subprocess.run(
                                 [
                                     sys.executable,
@@ -830,6 +753,7 @@ class M4ExperienceAndDeliveryTest(unittest.TestCase):
                             installed_unit,
                             motrix_unit,
                             installed_state,
+                            motrix_state,
                             installed_state.parent / "injected.json",
                         ):
                             write_attempt = subprocess.run(

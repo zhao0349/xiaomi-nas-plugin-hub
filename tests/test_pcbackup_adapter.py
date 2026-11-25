@@ -1,4 +1,4 @@
-"""Offline verification for M2b pcbackup package builder, one-time state migration, and boot recovery."""
+"""Offline verification for first-party pcbackup package builder, lifecycle rollback, and boot recovery."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def _create_fake_minas_checkout(base: Path) -> Path:
 
 
 class PcbackupAdapterTest(unittest.TestCase):
-    def test_pcbackup_migrates_legacy_etc_once_and_preserves_state_across_upgrades_and_uninstall(self) -> None:
+    def test_pcbackup_preserves_state_across_upgrades_restore_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -80,21 +80,11 @@ class PcbackupAdapterTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Seed legacy pcbackup service, restore unit, and /home/u10001/plugin/pcbackup/etc state
-            legacy_restore_unit = nas_root / "etc/systemd/system/pcbackup-restore.service"
-            legacy_service_unit = nas_root / "etc/systemd/system/pcbackup.service"
-            legacy_restore_sh = nas_root / "data/backup/plugins/pcbackup/restore.sh"
-            legacy_restore_unit.parent.mkdir(parents=True, exist_ok=True)
-            legacy_restore_sh.parent.mkdir(parents=True, exist_ok=True)
-            legacy_restore_unit.write_text("[Unit]\nDescription=legacy pcbackup restore\n", encoding="utf-8")
-            legacy_service_unit.write_text("[Unit]\nDescription=legacy pcbackup\n", encoding="utf-8")
-            legacy_restore_sh.write_text("#!/bin/sh\necho legacy restore\n", encoding="utf-8")
-
-            legacy_etc = nas_root / "home/u10001/plugin/pcbackup/etc"
-            (legacy_etc / "jobs" / "job-1").mkdir(parents=True, exist_ok=True)
-            (legacy_etc / "jobs.json").write_text('[{"id":"job-1","name":"Docs"}]\n', encoding="utf-8")
-            (legacy_etc / "history.json").write_text('[{"id":"run-1","status":"done"}]\n', encoding="utf-8")
-            (legacy_etc / "jobs" / "job-1" / "pending-run.json").write_text('{"run_id":"r1","uploaded":12}\n', encoding="utf-8")
+            state_dir = nas_root / "data/backup/plugins/pcbackup/state"
+            (state_dir / "jobs" / "job-1").mkdir(parents=True, exist_ok=True)
+            (state_dir / "jobs.json").write_text('[{"id":"job-1","name":"Docs"}]\n', encoding="utf-8")
+            (state_dir / "history.json").write_text('[{"id":"run-1","status":"done"}]\n', encoding="utf-8")
+            (state_dir / "jobs" / "job-1" / "pending-run.json").write_text('{"run_id":"r1","uploaded":12}\n', encoding="utf-8")
 
             pub_key = catalog_dir / "repository-public.pem"
             installer = HubInstaller(
@@ -110,10 +100,7 @@ class PcbackupAdapterTest(unittest.TestCase):
             res = installer.install("pcbackup")
             self.assertTrue(res["ok"])
             self.assertEqual(res["version"], "1.6.4-hub.2")
-            self.assertTrue(res["legacyMigration"]["disarmed"])
-            self.assertIn("migratedState", res["legacyMigration"])
 
-            state_dir = nas_root / "data/backup/plugins/pcbackup/state"
             self.assertEqual(
                 json.loads((state_dir / "jobs.json").read_text(encoding="utf-8")),
                 [{"id": "job-1", "name": "Docs"}],
@@ -122,8 +109,6 @@ class PcbackupAdapterTest(unittest.TestCase):
                 json.loads((state_dir / "jobs" / "job-1" / "pending-run.json").read_text(encoding="utf-8")),
                 {"run_id": "r1", "uploaded": 12},
             )
-            # Legacy etc is retained as backup
-            self.assertTrue((legacy_etc / "jobs.json").is_file())
 
             # Verify systemd and nginx configuration
             systemd_unit = (nas_root / "etc/systemd/system/xiaomi-pcbackup.service").read_text(encoding="utf-8")
@@ -134,17 +119,13 @@ class PcbackupAdapterTest(unittest.TestCase):
             self.assertIn("client_max_body_size 12m;", nginx_conf)
             self.assertIn("proxy_pass http://unix:/run/xiaomi-pcbackup/http.sock;", nginx_conf)
 
-            # Mutate /data/backup/plugins/pcbackup/state to simulate newer backup progress, then reinstall/upgrade
+            # Mutate state to simulate backup progress, then reinstall/upgrade
             (state_dir / "jobs.json").write_text(
                 '[{"id":"job-1","name":"Docs"},{"id":"job-2","name":"Photos"}]\n',
                 encoding="utf-8",
             )
             installer.install("pcbackup")
-            self.assertEqual(
-                len(json.loads((state_dir / "jobs.json").read_text(encoding="utf-8"))),
-                2,
-                "Existing /data/backup/plugins/pcbackup/state must never be overwritten by legacy etc on upgrade",
-            )
+            self.assertEqual(len(json.loads((state_dir / "jobs.json").read_text(encoding="utf-8"))), 2)
 
             # Simulate NAS reboot and run deployed restore CLI
             shutil.rmtree(nas_root / "home/u10001/plugin")
@@ -179,7 +160,7 @@ class PcbackupAdapterTest(unittest.TestCase):
             restore_res = json.loads(cli_proc.stdout.strip())
             self.assertEqual(restore_res["restored"], ["devicemanager", "dockerctl", "pcbackup"])
 
-            # Uninstall pcbackup: program & registry entry removed, /data/backup/plugins/pcbackup/state preserved
+            # Default uninstall pcbackup: program & registry entry removed, state preserved
             installer.uninstall("pcbackup")
             reg_after_uninstall = json.loads(reg_path.read_text(encoding="utf-8"))
             self.assertNotIn("pcbackup", reg_after_uninstall)
@@ -187,7 +168,7 @@ class PcbackupAdapterTest(unittest.TestCase):
             self.assertIn("dockerctl", reg_after_uninstall)
             self.assertEqual(len(json.loads((state_dir / "jobs.json").read_text(encoding="utf-8"))), 2)
 
-    def test_failed_first_pcbackup_install_rolls_back_migrated_state_and_legacy_service(self) -> None:
+    def test_failed_pcbackup_install_rolls_back_and_aborts_on_stop_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             minas = _create_fake_minas_checkout(work)
@@ -203,13 +184,10 @@ class PcbackupAdapterTest(unittest.TestCase):
             )
 
             nas_root = work / "nas-root"
-            legacy_service_unit = nas_root / "etc/systemd/system/pcbackup.service"
-            legacy_service_unit.parent.mkdir(parents=True, exist_ok=True)
-            legacy_service_unit.write_text("[Unit]\nDescription=legacy pcbackup\n", encoding="utf-8")
-
-            legacy_etc = nas_root / "home/u10001/plugin/pcbackup/etc"
-            legacy_etc.mkdir(parents=True, exist_ok=True)
-            (legacy_etc / "jobs.json").write_text('[{"id":"job-1"}]\n', encoding="utf-8")
+            state_dir = nas_root / "data/backup/plugins/pcbackup/state"
+            (state_dir / "jobs" / "job-1").mkdir(parents=True, exist_ok=True)
+            (state_dir / "jobs.json").write_text('[{"id":"job-1"}]\n', encoding="utf-8")
+            checkpoint_file = state_dir / "jobs" / "job-1" / "pending-run.json"
 
             installer = HubInstaller(
                 catalog_dir=catalog_dir,
@@ -219,6 +197,7 @@ class PcbackupAdapterTest(unittest.TestCase):
                 execute_system=False,
             )
 
+            # Case 1: Pre-start failure (nginx -t) rolls back unit cleanly
             def fail_on_nginx(cmd: list[str]) -> None:
                 if cmd == ["nginx", "-t"]:
                     raise HubError("nginx config test failed")
@@ -227,48 +206,17 @@ class PcbackupAdapterTest(unittest.TestCase):
                 with self.assertRaises(HubError):
                     installer.install("pcbackup")
 
-            self.assertTrue(legacy_service_unit.is_file())
-            self.assertTrue((legacy_etc / "jobs.json").is_file())
-            self.assertFalse((nas_root / "data/backup/plugins/pcbackup/state").exists())
+            self.assertFalse((nas_root / "etc/systemd/system/xiaomi-pcbackup.service").exists())
+            self.assertTrue((state_dir / "jobs.json").is_file())
 
-    def test_post_start_failure_stops_new_service_first_and_preserves_migrated_pcbackup_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            minas = _create_fake_minas_checkout(work)
-            catalog_dir = work / "catalog"
-            key_file = work / "keys" / "signing.pem"
-            build_catalog(
-                minas_dir=minas,
-                output_dir=catalog_dir,
-                signing_key=key_file,
-                create_key=True,
-                allow_unverified_source=True,
-                plugin_ids=["pcbackup"],
-            )
-
-            nas_root = work / "nas-root"
-            legacy_etc = nas_root / "home/u10001/plugin/pcbackup/etc"
-            (legacy_etc / "jobs" / "job-1").mkdir(parents=True, exist_ok=True)
-            (legacy_etc / "jobs.json").write_text('[{"id":"job-1"}]\n', encoding="utf-8")
-
-            installer = HubInstaller(
-                catalog_dir=catalog_dir,
-                public_key=catalog_dir / "repository-public.pem",
-                user_id="u10001",
-                root=nas_root,
-                execute_system=False,
-            )
-
+            # Case 2: Post-start failure stops new service BEFORE touching program files and preserves checkpoints
             events: list[str] = []
-            state_dir = nas_root / "data/backup/plugins/pcbackup/state"
-            checkpoint_file = state_dir / "jobs" / "job-1" / "pending-run.json"
             service_unit_path = nas_root / "etc/systemd/system/xiaomi-pcbackup.service"
             orig_remove_path = installer_mod._remove_path
 
             def spy_run_cmd(cmd: list[str]) -> None:
                 if cmd == ["systemctl", "restart", "xiaomi-pcbackup.service"]:
                     events.append("start_new_service")
-                    # Simulate new pcbackup backend writing a resume checkpoint after starting
                     checkpoint_file.write_text('{"run_id":"r-new","uploaded":99}\n', encoding="utf-8")
                 elif cmd == ["systemctl", "stop", "xiaomi-pcbackup.service"]:
                     self.assertTrue(service_unit_path.exists())
@@ -307,7 +255,6 @@ class PcbackupAdapterTest(unittest.TestCase):
                     "remove_service_unit",
                 ],
             )
-            # Latest migrated state and post-start checkpoint MUST be preserved
             self.assertTrue((state_dir / "jobs.json").is_file())
             self.assertEqual(
                 json.loads(checkpoint_file.read_text(encoding="utf-8")),
@@ -315,34 +262,21 @@ class PcbackupAdapterTest(unittest.TestCase):
             )
             self.assertFalse(service_unit_path.exists())
 
-            # Case 2: If stopping the new service fails (or remains active),
-            # destructive program rollback and legacy unit restoration MUST NOT execute.
-            legacy_service_unit = nas_root / "etc/systemd/system/pcbackup.service"
-            legacy_service_unit.parent.mkdir(parents=True, exist_ok=True)
-            legacy_service_unit.write_text("[Unit]\nDescription=legacy pcbackup\n", encoding="utf-8")
-            restored_legacy_units: list[str] = []
-
+            # Case 3: If stopping the new service fails, destructive rollback aborts
             def fail_on_stop_cmd(cmd: list[str]) -> None:
                 if cmd == ["systemctl", "stop", "xiaomi-pcbackup.service"]:
                     raise HubError("systemctl failed: stop timed out")
 
             with (
                 patch.object(installer, "_run_cmd", side_effect=fail_on_stop_cmd),
-                patch.object(
-                    installer,
-                    "_restore_legacy_unit_state",
-                    side_effect=lambda u, en, ac: restored_legacy_units.append(u),
-                ),
                 patch("hub.installer.atomic_write_json", side_effect=fail_on_state_write),
             ):
                 with self.assertRaises(HubError) as ctx:
                     installer.install("pcbackup")
 
             self.assertIn("rollback was aborted", str(ctx.exception))
-            self.assertEqual(restored_legacy_units, [])
             self.assertTrue(service_unit_path.is_file())
             self.assertTrue((nas_root / "data/plugin/pcbackup/current/server.py").is_file())
-            self.assertFalse(legacy_service_unit.exists())
             self.assertTrue(checkpoint_file.is_file())
 
 
