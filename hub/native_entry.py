@@ -29,6 +29,7 @@ HUB_CLEAN_SECURITY_FILES = (
     'trusted-login-sources.json',
     'risk-freeze.json',
 )
+HUB_SESSION_SIGNING_KEY_FILE = 'session-signing.key'
 SOCKET = '/run/xiaomi-plugin-hub/http.sock'
 API_NAMES = ('plugin_list', 'plugin_control', 'get_app_list', 'get_open_history')
 SOURCE = Path(__file__).resolve().parents[1]
@@ -809,7 +810,7 @@ def main() -> None:
     parser.add_argument(
         '--clean-security',
         action='store_true',
-        help='With --withdraw, remove Hub auth/revocation/legacy risk files while keeping tls/',
+        help='With --withdraw, remove Hub auth/revocation/legacy risk files and session-signing.key while keeping admin-token and tls/',
     )
     args = parser.parse_args()
     if args.clean_security and not args.withdraw:
@@ -822,8 +823,54 @@ def main() -> None:
     install(args.user_id, args.root, args.catalog)
 
 
+def _assert_clean_security_targets_safe(root: Path) -> tuple[Path, Path]:
+    if root.is_symlink():
+        raise RuntimeError('Refusing symlink in managed root while cleaning Hub security state')
+    base_dir = root
+    for part in BASE.parts[1:]:
+        base_dir = base_dir / part
+        if base_dir.is_symlink():
+            raise RuntimeError(f'Refusing symlink in Hub base path: {base_dir}')
+    resolved_root = root.resolve()
+    if base_dir.exists():
+        try:
+            base_dir.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'Hub base path escaped managed root: {base_dir}') from exc
+    signing_key = base_dir / HUB_SESSION_SIGNING_KEY_FILE
+    if signing_key.is_symlink():
+        raise RuntimeError(f'Refusing symlink in Hub session signing key: {signing_key}')
+    if signing_key.exists():
+        try:
+            signing_key.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'Hub session signing key escaped managed root: {signing_key}') from exc
+    sec_dir = base_dir / 'security'
+    if sec_dir.is_symlink():
+        raise RuntimeError(f'Refusing symlink in Hub security state path: {sec_dir}')
+    if sec_dir.exists():
+        try:
+            sec_dir.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'Hub security state path escaped managed root: {sec_dir}') from exc
+        for fname in HUB_CLEAN_SECURITY_FILES:
+            target = sec_dir / fname
+            if target.is_symlink():
+                raise RuntimeError(f'Refusing symlink in Hub security file: {target}')
+            if target.exists():
+                try:
+                    target.resolve().relative_to(resolved_root)
+                except ValueError as exc:
+                    raise RuntimeError(f'Hub security file escaped managed root: {target}') from exc
+    return signing_key, sec_dir
+
+
 def withdraw(root: Path, *, clean_security: bool = False) -> None:
     # Stop/disable the service before this step, then reload systemd and Nginx.
+    security_targets: tuple[Path, Path] | None = None
+    if clean_security:
+        security_targets = _assert_clean_security_targets_safe(root)
+
     for name in (
         '/etc/systemd/system/xiaomi-plugin-hub.service',
         '/etc/cron.d/xiaomi-plugin-hub-restore',
@@ -834,26 +881,12 @@ def withdraw(root: Path, *, clean_security: bool = False) -> None:
         str(BASE / 'native-access.json'), str(BASE / 'native-entry.json'),
     ):
         (root / name.lstrip('/')).unlink(missing_ok=True)
-    if clean_security:
-        cur = root
-        if cur.is_symlink():
-            raise RuntimeError('Refusing symlink in managed root while cleaning Hub security state')
-        for part in (*BASE.parts[1:], 'security'):
-            cur = cur / part
-            if cur.is_symlink():
-                raise RuntimeError(f'Refusing symlink in Hub security state path: {cur}')
-        if cur.exists():
-            resolved_root = root.resolve()
-            try:
-                cur.resolve().relative_to(resolved_root)
-            except ValueError as exc:
-                raise RuntimeError(f'Hub security state path escaped managed root: {cur}') from exc
+    if security_targets is not None:
+        signing_key, sec_dir = security_targets
+        signing_key.unlink(missing_ok=True)
+        if sec_dir.exists():
             for fname in HUB_CLEAN_SECURITY_FILES:
-                target = cur / fname
-                if target.is_symlink():
-                    raise RuntimeError(f'Refusing symlink in Hub security file: {target}')
-            for fname in HUB_CLEAN_SECURITY_FILES:
-                (cur / fname).unlink(missing_ok=True)
+                (sec_dir / fname).unlink(missing_ok=True)
     state_dir = root / str(BASE / 'state').lstrip('/')
     if not state_dir.is_dir() or not any(state_dir.glob('*.json')):
         (root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service').unlink(missing_ok=True)

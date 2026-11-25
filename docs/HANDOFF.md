@@ -8,7 +8,7 @@
 - **当前阶段**：P0（等待 PR #35 审阅合流及机主授权后的 RP05 全新洁净真机部署与长期自用验证，见 `docs/ROADMAP.md`）
 - **基线验证边界**：
   - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
-  - **离线 / CI 验证（本次 PR #35 重构）**：已移除动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容与旧版迁移接管代码（仅保留单机主口令认证与 `lan-auth.json` 严格三键 schema）；完成 `dockerctl` 原生 Compose 已校验绝对二进制路径直调与 `miot_central` 重启显式确认；实现安装/卸载默认保留与两档可控清理（CLI `--clean-config` / `--clean-all`、API `confirmClean=true` 门禁、下载插件清理配置前受管引擎容器存在性阻断 `409 ENGINE_CONTAINER_EXISTS` 及前端卸载确认弹窗选项）；为 `hub/native_entry.py --withdraw` 补充开发期洁净重装选配 `--clean-security` 参数（默认仍保留安全配置，详见 `docs/DEPLOYMENT.md`）；完成全仓测试瘦身、云同步传输中退出清理并发回归补齐及前后端测试粒度细化，并通过本地单测、构建门禁及 Linux CI 验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
+  - **离线 / CI 验证（本次 PR #35 重构）**：已移除动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容与旧版迁移接管代码（仅保留单机主口令认证与 `lan-auth.json` 严格三键 schema）；完成 `dockerctl` 原生 Compose 已校验绝对二进制路径直调与 `miot_central` 重启显式确认；实现安装/卸载默认保留与两档可控清理（CLI `--clean-config` / `--clean-all`、API `confirmClean=true` 门禁、下载插件清理配置前与停服后双重校验受管引擎容器存在性并在检查失败时 fail-closed 返回 `409 ENGINE_CONTAINER_EXISTS` / `ENGINE_CONTAINER_CHECK_FAILED`，及前端卸载确认弹窗选项）；为 `hub/native_entry.py --withdraw` 补充开发期洁净重装选配 `--clean-security` 参数（默认仍保留安全配置；启用时在删除前预检路径并在撤下后清理 `session-signing.key` 与 `security/` 4 项状态 JSON 使旧会话失效，保留 `admin-token` 与 `tls/`，详见 `docs/DEPLOYMENT.md`）；完成全仓测试瘦身、云同步传输中退出清理并发回归补齐及前后端测试粒度细化，并通过本地单测、构建门禁及 Linux CI 验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
 
 ## 2. 正在推进的任务
 

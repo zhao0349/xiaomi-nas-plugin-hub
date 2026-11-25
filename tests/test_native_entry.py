@@ -11,7 +11,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,11 +23,11 @@ import hub.installer as installer_mod
 from adapters.devicemanager.runtime.server import DeviceManagerRequestHandler
 from hub.installer import HubInstaller
 from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main, install, main as native_entry_main, page_request, render_nginx, withdraw
-from hub.security import load_native_access_and_proxy_token
-from hub.server import HubRequestHandler
+from hub.security import load_native_access_and_proxy_token, load_or_create_plugin_secret
+from hub.server import HubRequestHandler, HubWebServer
 from scripts.build_catalog import build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
-from tests._helpers import REPO_ROOT, create_fake_minas_checkout
+from tests._helpers import REPO_ROOT, build_sample_catalog, create_fake_minas_checkout, json_request
 
 
 def _write_bridge_state(state_dir: Path, plugin_id: str, socket_bridge: bool = True) -> None:
@@ -94,37 +96,124 @@ class NativeEntryTest(unittest.TestCase):
     def test_withdraw_clean_security_opt_in_and_symlink_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            sec_dir = root / "data/plugin/plugin-hub/security"
-            tls_dir = sec_dir / "tls"
+            hub_base = root / "data/plugin/plugin-hub"
+            sec_dir = hub_base / "security"
+            tls_dir = hub_base / "tls"
+            sec_dir.mkdir(parents=True)
             tls_dir.mkdir(parents=True)
             tls_cert = tls_dir / "lan-cert.pem"
             tls_cert.write_text("CERT", encoding="utf-8")
+            admin_tok = hub_base / "admin-token"
+            admin_tok.write_text("admin-bootstrap-token-keep-me", encoding="utf-8")
+            signing_key_file = hub_base / "session-signing.key"
+            signing_key_file.write_bytes(b"k" * 32)
             sec_names = ("lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
             for name in sec_names:
                 (sec_dir / name).write_text("{}", encoding="utf-8")
 
-            # Default withdraw keeps security files untouched; --clean-security requires --withdraw
-            withdraw(root)
-            for name in sec_names:
-                self.assertTrue((sec_dir / name).is_file())
-            with self.assertRaises(SystemExit) as cm:
-                with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--clean-security"]):
+            nginx_conf = root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"
+            svc_unit = root / "etc/systemd/system/xiaomi-plugin-hub.service"
+            for entry_f in (nginx_conf, svc_unit):
+                entry_f.parent.mkdir(parents=True, exist_ok=True)
+                entry_f.write_text("entry\n", encoding="utf-8")
+
+            with self.subTest("default_withdraw_keeps_security_and_clean_requires_withdraw"):
+                withdraw(root)
+                self.assertFalse(nginx_conf.exists())
+                for name in sec_names:
+                    self.assertTrue((sec_dir / name).is_file())
+                self.assertTrue(signing_key_file.is_file())
+                self.assertTrue(admin_tok.is_file())
+                with self.assertRaises(SystemExit) as cm:
+                    with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--clean-security"]):
+                        native_entry_main()
+                self.assertEqual(cm.exception.code, 2)
+
+            with self.subTest("preflight_symlink_guard_aborts_before_unlinking_entry_files"):
+                orig_is_symlink = Path.is_symlink
+                for bad_target in (sec_dir, signing_key_file):
+                    for entry_f in (nginx_conf, svc_unit):
+                        entry_f.write_text("entry\n", encoding="utf-8")
+                    with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s, t=bad_target: True if s == t else orig_is_symlink(s)):
+                        with self.assertRaisesRegex(RuntimeError, "Refusing symlink"):
+                            withdraw(root, clean_security=True)
+                    self.assertTrue(nginx_conf.is_file())
+                    self.assertTrue(svc_unit.is_file())
+                    self.assertTrue((sec_dir / "lan-auth.json").is_file())
+                    self.assertTrue(signing_key_file.is_file())
+
+            with self.subTest("opt_in_clean_security_removes_signing_key_and_json_while_keeping_admin_and_tls"):
+                with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--withdraw", "--clean-security"]):
                     native_entry_main()
-            self.assertEqual(cm.exception.code, 2)
+                for name in sec_names:
+                    self.assertFalse((sec_dir / name).exists())
+                self.assertFalse(signing_key_file.exists())
+                self.assertFalse(nginx_conf.exists())
+                self.assertFalse(svc_unit.exists())
+                self.assertEqual(admin_tok.read_text(encoding="utf-8"), "admin-bootstrap-token-keep-me")
+                self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
 
-            # Symlink guard refuses deletion of security files
-            orig_is_symlink = Path.is_symlink
-            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s: True if s == sec_dir else orig_is_symlink(s)):
-                with self.assertRaisesRegex(RuntimeError, "Refusing symlink"):
-                    withdraw(root, clean_security=True)
-            self.assertTrue((sec_dir / "lan-auth.json").is_file())
+            with self.subTest("clean_security_reinstall_invalidates_prior_revoked_and_active_sessions"):
+                cat_dir, pub_key = build_sample_catalog(root / "cat")
+                reinstall_root = root / "reinstall"
+                (reinstall_root / "data/plugin").mkdir(parents=True)
+                install("u10001", reinstall_root, cat_dir)
+                hub2 = reinstall_root / "data/plugin/plugin-hub"
+                tls2 = hub2 / "tls"
+                tls2.mkdir(parents=True)
+                (tls2 / "lan-cert.pem").write_text("CERT-2", encoding="utf-8")
+                admin_secret = (hub2 / "admin-token").read_text(encoding="utf-8").strip()
+                old_signing_key = load_or_create_plugin_secret(hub2 / "session-signing.key")
 
-            # Opt-in --withdraw --clean-security removes security JSON files while keeping tls/
-            with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--withdraw", "--clean-security"]):
-                native_entry_main()
-            for name in sec_names:
-                self.assertFalse((sec_dir / name).exists())
-            self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
+                srv1 = HubWebServer(
+                    ("127.0.0.1", 0),
+                    installer=HubInstaller(cat_dir, pub_key, "u10001", root=reinstall_root, execute_system=False),
+                    admin_secret=admin_secret,
+                    dev=False,
+                    trusted_proxy=False,
+                    session_signing_key=old_signing_key,
+                )
+                threading.Thread(target=srv1.serve_forever, daemon=True).start()
+                try:
+                    base1 = f"http://127.0.0.1:{srv1.server_address[1]}/plugin/u10001/pluginhub"
+                    _, a_rev, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "token": admin_secret})
+                    _, a_act, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "token": admin_secret})
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base1}/api/catalog", headers={"X-Hub-Session": a_act["sessionToken"]})[0], 200)
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base1}/api/auth/logout", {}, headers={"X-Hub-Session": a_rev["sessionToken"], "X-CSRF-Token": a_rev["csrfToken"]})[0], 200)
+                finally:
+                    srv1.shutdown()
+                    srv1.server_close()
+
+                withdraw(reinstall_root, clean_security=True)
+                self.assertFalse((hub2 / "session-signing.key").exists())
+                self.assertFalse((hub2 / "security/revoked-sessions.json").exists())
+                self.assertEqual((hub2 / "admin-token").read_text(encoding="utf-8").strip(), admin_secret)
+                self.assertEqual((tls2 / "lan-cert.pem").read_text(encoding="utf-8"), "CERT-2")
+
+                install("u10001", reinstall_root, cat_dir)
+                new_signing_key = load_or_create_plugin_secret(hub2 / "session-signing.key")
+                self.assertNotEqual(new_signing_key, old_signing_key)
+                self.assertEqual((hub2 / "admin-token").read_text(encoding="utf-8").strip(), admin_secret)
+
+                srv2 = HubWebServer(
+                    ("127.0.0.1", 0),
+                    installer=HubInstaller(cat_dir, pub_key, "u10001", root=reinstall_root, execute_system=False),
+                    admin_secret=admin_secret,
+                    dev=False,
+                    trusted_proxy=False,
+                    session_signing_key=new_signing_key,
+                )
+                threading.Thread(target=srv2.serve_forever, daemon=True).start()
+                try:
+                    base2 = f"http://127.0.0.1:{srv2.server_address[1]}/plugin/u10001/pluginhub"
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_rev["sessionToken"]})[0], 401)
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_act["sessionToken"]})[0], 401)
+                    st_l, a_new, _ = json_request(urllib.request.urlopen, f"{base2}/api/auth/login", {"userId": "u10001", "token": admin_secret})
+                    self.assertEqual(st_l, 200)
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_new["sessionToken"]})[0], 200)
+                finally:
+                    srv2.shutdown()
+                    srv2.server_close()
 
     def test_bridge_routing_auth_session_isolation_and_query_sanitization(self) -> None:
         access = {"user_id": "u10001", "allowed_users": ["u10001"]}
