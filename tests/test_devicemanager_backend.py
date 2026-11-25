@@ -1,0 +1,558 @@
+"""Unit tests for the unified Device Manager monitoring backend, UPS monitor, and HTTP server."""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from email.message import Message
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, urlopen
+
+from tests._helpers import FakeClock, REPO_ROOT, UnixHTTPHandler
+
+SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
+
+
+def _load_dm_module():
+    spec = importlib.util.spec_from_file_location("devicemanager_server", SERVER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["devicemanager_server"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+dm = _load_dm_module()
+
+
+class DeviceManagerBackendTest(unittest.TestCase):
+    def test_rejected_post_reads_request_body_once_before_response(self) -> None:
+        for reason, status in (("identity", 403), ("session", 401), ("csrf", 403)):
+            with self.subTest(reason=reason):
+                handler = object.__new__(dm.DeviceManagerRequestHandler)
+                handler.path = "/plugin/u10001/devicemanager/api/ups/policy"
+                handler.headers = {"Content-Length": "2"}
+                handler.rfile = Mock()
+                handler.rfile.read.return_value = b"{}"
+                handler._has_conflicting_client_identity = Mock(return_value=reason == "identity")
+                handler._verify_session = Mock(
+                    return_value={"csrf": "expected"} if reason == "csrf" else None
+                )
+                handler._send_json = Mock(
+                    side_effect=lambda *_: handler.rfile.read.assert_called_once_with(2)
+                )
+                handler.do_POST()
+                handler.rfile.read.assert_called_once_with(2)
+                self.assertEqual(handler._send_json.call_args.args[0], status)
+
+    def test_counters_sensors_swap_and_history_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc, sys_root, state_dir, pool = root / "proc", root / "sys", root / "state", root / "nas/pool0"
+            proc.mkdir(parents=True)
+            sys_root.mkdir(parents=True)
+            pool.mkdir(parents=True)
+            clock = FakeClock(boottime=500.0, walltime=1700000000.0)
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=state_dir,
+                proc_root=proc,
+                sys_root=sys_root,
+                pool_mount=root / "missing-pool",
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", "missing"),
+                statvfs_reader=lambda p: None,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-alpha",
+                shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            missing_snap = backend.sample_live_snapshot()
+            self.assertIsNone(missing_snap["cpu"]["percent"])
+            self.assertEqual(missing_snap["cpu"]["source"], "unavailable")
+            self.assertFalse(missing_snap["sensors"]["available"])
+            self.assertEqual(backend.get_history()["points"], [])
+
+            (proc / "loadavg").write_text("1.25 0.80 0.45 2/200 1001\n", encoding="utf-8")
+            (proc / "uptime").write_text("3661.8 7000.0\n", encoding="utf-8")
+            (proc / "meminfo").write_text(
+                "MemTotal: 8000000 kB\nMemFree: 2000000 kB\nMemAvailable: 6000000 kB\nSwapTotal: 2000000 kB\nSwapFree: 1500000 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "stat").write_text("cpu  1000 0 500 8500 0 0 0 0 0 0\n", encoding="utf-8")
+            for iface, state in (("eth0", "up"), ("eth1", "down"), ("docker0", "up"), ("lo", "up")):
+                d = sys_root / "class/net" / iface
+                d.mkdir(parents=True)
+                (d / "operstate").write_text(f"{state}\n", encoding="utf-8")
+            (proc / "net").mkdir(parents=True)
+            (proc / "net/dev").write_text(
+                "Inter-|\n face |\n    lo: 999 1 0 0 0 0 0 0 999 1\ndocker0: 888 1 0 0 0 0 0 0 888 1\n"
+                "  eth0: 100000 10 0 0 0 0 0 0 50000 10\n  eth1: 500000 10 0 0 0 0 0 0 500000 10\n",
+                encoding="utf-8",
+            )
+            for bname in ("sda", "sda1", "nvme0n1", "loop0"):
+                (sys_root / "block" / bname).mkdir(parents=True)
+            (proc / "diskstats").write_text(
+                "   8 0 sda 10 0 100 5 20 0 200 5 0 5 10\n   8 1 sda1 10 0 9999 5 20 0 9999 5 0 5 10\n 259 0 nvme0n1 10 0 300 5 20 0 400 5 0 5 10\n",
+                encoding="utf-8",
+            )
+            hw0 = sys_root / "class/hwmon/hwmon0"
+            hw0.mkdir(parents=True)
+            (hw0 / "name").write_text("coretemp\n", encoding="utf-8")
+            (hw0 / "temp1_label").write_text("Package id 0\n", encoding="utf-8")
+            (hw0 / "temp1_input").write_text("48000\n", encoding="utf-8")
+            (hw0 / "fan1_input").write_text("1450\n", encoding="utf-8")
+            hw1 = sys_root / "class/hwmon/hwmon1"
+            hw1.mkdir(parents=True)
+            (hw1 / "name").write_text("drivetemp\n", encoding="utf-8")
+            (hw1 / "temp1_input").write_text("56500\n", encoding="utf-8")
+
+            backend.pool_mount = pool
+            backend.statvfs_reader = lambda p: (1000 * 1024 * 1024, 400 * 1024 * 1024)
+            backend.sample_live_snapshot()
+
+            clock.advance(2.0)
+            (proc / "stat").write_text("cpu  1040 0 510 8650 0 0 0 0 0 0\n", encoding="utf-8")
+            (proc / "net/dev").write_text(
+                "Inter-|\n face |\n  eth0: 120000 10 0 0 0 0 0 0 60000 10\n", encoding="utf-8"
+            )
+            (proc / "diskstats").write_text(
+                "   8 0 sda 10 0 140 5 20 0 220 5 0 5 10\n 259 0 nvme0n1 10 0 360 5 20 0 480 5 0 5 10\n",
+                encoding="utf-8",
+            )
+
+            snap = backend.sample_live_snapshot()
+            self.assertEqual(snap["cpu"]["percent"], 25.0)
+            self.assertEqual(snap["memory"]["percent"], 25.0)
+            self.assertEqual(snap["memory"]["swapPercent"], 25.0)
+            self.assertEqual(snap["storage"]["percent"], 60.0)
+            self.assertEqual(snap["network"]["rxBps"], 10000)
+            self.assertEqual(snap["diskIo"]["readBps"], 25600)
+            self.assertEqual(snap["sensors"]["summary"]["maxCelsius"], 56.5)
+            self.assertEqual(snap["sensors"]["summary"]["sensorLabel"], "硬盘1")
+            self.assertEqual(snap["sensors"]["fans"][0]["rpm"], 1450)
+
+            backend.record_history_point(snap)
+            reloaded = dm.DeviceMonitorBackend(state_dir=state_dir, proc_root=proc, sys_root=sys_root, pool_mount=pool, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: "boot-alpha")
+            self.assertEqual(reloaded.get_history()["points"][0]["cpuPercent"], 25.0)
+            self.assertIsNone(dm.read_sensors(root / "empty-sys")["summary"]["maxCelsius"])
+
+    def test_smart_standby_docker_stats_and_single_flight_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            recorded_cmds: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                if cmd[0] == "lsblk":
+                    return (
+                        0,
+                        json.dumps({"blockdevices": [
+                            {"name": "sda", "type": "disk", "size": 4000787030016, "model": "WD40EFZX", "serial": "WD-111", "rota": True},
+                            {"name": "sdb", "type": "disk", "size": 4000787030016, "model": "ST4000VN008", "serial": "ST-222", "rota": True},
+                            {"name": "sda1", "type": "part", "size": 1000000},
+                        ]}),
+                        "",
+                    )
+                if "smartctl" in cmd[0]:
+                    if cmd[-1] == "/dev/sda":
+                        return (0, json.dumps({"model_name": "WDC", "temperature": {"current": 36}, "smart_status": {"passed": True}, "power_on_time": {"hours": 1280}, "ata_smart_attributes": {"table": [{"id": 199, "raw": {"value": 2}}]}}), "")
+                    return (2, json.dumps({"power_mode": "STANDBY"}), "")
+                if cmd[:2] == ["/data/docker/docker", "ps"]:
+                    return (0, "\n".join([
+                        json.dumps({"ID": "c1", "Names": "/helper,/miot_central", "Image": "xiaomi/miot:1.0", "State": "running", "Status": "Up 2h"}),
+                        json.dumps({"ID": "c2", "Names": "qbittorrent", "Image": "qb:latest", "State": "exited", "Status": "Exited"}),
+                    ]), "")
+                if cmd[:2] == ["/data/docker/docker", "stats"]:
+                    return (0, json.dumps({"Name": "miot_central", "CPUPerc": "3.20%", "MemPerc": "4.50%", "MemUsage": "120MiB / 8GiB"}), "")
+                if cmd[:2] == ["/data/docker/docker", "version"]:
+                    return (0, "24.0.7\n", "")
+                return (1, "", "")
+
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: "boot-beta")
+            # 6 concurrent callers hit get_details() at once -> single-flight coalesces into 1 command batch
+            results: list[dict[str, Any]] = []
+            threads = [threading.Thread(target=lambda: results.append(backend.get_details()), daemon=True) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(len(results), 6)
+            smart_calls = [c for c in recorded_cmds if "smartctl" in c[0]]
+            self.assertEqual(len(smart_calls), 2)
+            for c in smart_calls:
+                self.assertIn("standby,0", c)
+            self.assertEqual(len([c for c in recorded_cmds if c[:2] == ["/data/docker/docker", "ps"]]), 1)
+
+            sda, sdb = results[0]["drives"]["items"]
+            self.assertEqual((sda["smartPassed"], sda["crcErrors"], sdb["standby"], sdb["smartPassed"]), (True, 2, True, None))
+
+            docker_info = results[0]["docker"]
+            c_run = next(c for c in docker_info["containers"] if c["id"] == "c1")
+            c_exit = next(c for c in docker_info["containers"] if c["id"] == "c2")
+            self.assertTrue(c_run["system"])
+            self.assertEqual(c_run["stats"]["cpuPercent"], "3.20%")
+            self.assertIsNone(c_exit["stats"])
+
+            # Call 4s later hits both 300s drive cache and 10s docker cache with zero new commands
+            before_cnt = len(recorded_cmds)
+            clock.advance(4.0)
+            backend.get_details()
+            self.assertEqual(len(recorded_cmds), before_cnt)
+
+    def test_ups_policy_300s_boot_id_persist_rollback_and_client_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            clock = FakeClock(boottime=100.0, walltime=1700000000.0)
+            uci_state: dict[str, str | None] = {"state": "UPS", "health": "HEALTH"}
+            current_boot = ["boot-1"]
+            shutdown_calls: list[float] = []
+            fail_shutdown = [False]
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                if cmd[:3] == ["uci", "-q", "get"] and cmd[3] == "system.ups.state":
+                    v = uci_state["state"]
+                    return (0, f"{v}\n", "") if v is not None else (1, "", "not found")
+                if cmd[:3] == ["uci", "-q", "get"] and cmd[3] == "system.ups.health":
+                    v = uci_state["health"]
+                    return (0, f"{v}\n", "") if v is not None else (1, "", "not found")
+                return (1, "", "")
+
+            def fake_shutdown() -> None:
+                shutdown_calls.append(clock.boottime)
+                if fail_shutdown[0]:
+                    raise RuntimeError("poweroff failed")
+
+            ups = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
+            # Default OFF: 500s on UPS never shuts down
+            clock.advance(500.0)
+            self.assertFalse(ups.tick()["policyEnabled"])
+            self.assertEqual(shutdown_calls, [])
+
+            # Persist failure must not mutate memory policyEnabled
+            with patch.object(dm, "_atomic_write_json", side_effect=OSError("ROFS")):
+                with self.assertRaises(OSError):
+                    ups.set_policy(True, client_id="c1", client_seq=1)
+            self.assertFalse(ups.snapshot()["policyEnabled"])
+
+            # clientSeq out-of-order rejection & multi-client isolation
+            self.assertTrue(ups.set_policy(True, client_id="c1", client_seq=2)["applied"])
+            self.assertFalse(ups.set_policy(False, client_id="c1", client_seq=1)["applied"])
+            self.assertTrue(ups.snapshot()["policyEnabled"])
+
+            # Same-boot restart preserves remaining timer; ADAPTER/None resets; boot_id change resets
+            self.assertTrue(ups.tick()["timer"]["active"])
+            clock.advance(180.0)
+            ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
+            self.assertEqual(ups2.tick()["timer"]["remainingSec"], 120)
+
+            uci_state["state"] = "ADAPTER"
+            self.assertFalse(ups2.tick()["timer"]["active"])
+            uci_state["state"] = "UPS"
+            ups2.tick()
+            current_boot[0] = "boot-2"
+            clock.boottime = 50.0
+            ups3 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
+            self.assertEqual(ups3.tick()["timer"]["elapsedSec"], 0)
+
+            # Continuous 300s shutdown + 30s retry throttle on shutdown failure
+            fail_shutdown[0] = True
+            clock.advance(300.0)
+            ups3.tick()
+            self.assertEqual(len(shutdown_calls), 1)
+            clock.advance(15.0)
+            ups3.tick()
+            self.assertEqual(len(shutdown_calls), 1)
+            fail_shutdown[0] = False
+            clock.advance(15.0)
+            ups3.tick()
+            self.assertEqual(len(shutdown_calls), 2)
+
+            # Secondary confirmation at t=300 seeing ADAPTER resets timer instead of shutting down
+            shutdown_calls.clear()
+            seq = ["UPS", "UPS", "ADAPTER"]
+            c_sec = FakeClock(boottime=1000.0)
+            ups_confirm = dm.UpsMonitor(
+                state_dir=Path(tmp) / "confirm",
+                cmd_runner=lambda cmd, timeout=5.0: (0, f"{seq.pop(0) if seq else 'UPS'}\n", "") if cmd[3] == "system.ups.state" else (0, "GOOD\n", ""),
+                clock=c_sec,
+                wall_clock=c_sec.wall,
+                boot_id_reader=lambda: "b-confirm",
+                shutdown_executor=fake_shutdown,
+            )
+            ups_confirm.set_policy(True)
+            ups_confirm.tick()
+            c_sec.advance(300.0)
+            self.assertFalse(ups_confirm.tick()["timer"]["active"])
+            self.assertEqual(shutdown_calls, [])
+
+    def test_http_plugin_routes_auth_csrf_origin_and_ui_contracts(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('name="dm-ui-engine" content="react-hyperglass"', index_html)
+        self.assertIn("./assets/devicemanager.js", index_html)
+        self.assertNotIn("app.js", index_html)
+        self.assertNotIn("standalone.js", index_html)
+        self.assertIn("@media (max-width: 768px)", (ui_dir / "styles.css").read_text(encoding="utf-8"))
+        service_unit = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.service").read_text(encoding="utf-8")
+        nginx_conf = (REPO_ROOT / "adapters/devicemanager/xiaomi-device-manager.conf").read_text(encoding="utf-8")
+        self.assertNotIn("Group=www-data", service_unit)
+        self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
+        self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool0", cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"))
+            backend.sample_live_snapshot()
+
+            # 1. health_only skips creating session.key & rejects /index.html
+            h_srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, health_only=True)
+            h_port = h_srv.server_address[1]
+            threading.Thread(target=h_srv.serve_forever, daemon=True).start()
+            try:
+                self.assertEqual(h_srv.secret_key, b"")
+                with urlopen(f"http://127.0.0.1:{h_port}/plugin/u10001/devicemanager/healthz", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                with self.assertRaises(HTTPError) as ctx_forged:
+                    urlopen(Request(f"http://127.0.0.1:{h_port}/plugin/u10001/devicemanager/index.html", headers={"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"}), timeout=5)
+                self.assertEqual(ctx_forged.exception.code, 403)
+                ctx_forged.exception.close()
+            finally:
+                h_srv.shutdown()
+                h_srv.server_close()
+
+            # Corrupt/symlinked session.key fail closed
+            corrupt_k = root / "bad.key"
+            corrupt_k.write_bytes(b"short")
+            with self.assertRaises(OSError):
+                dm.DeviceManagerHTTPServer._load_or_create_secret(corrupt_k)
+
+            # 2. Main Unix/TCP server routes, mTLS, CSRF, stale clientSeq 409, Origin checks, 302 redirect, MIME
+            if hasattr(socket, "AF_UNIX"):
+                sock_path = root / "run" / "xiaomi-device-manager" / "http.sock"
+                server: dm.DeviceManagerHTTPServer = dm.DeviceManagerUnixHTTPServer(sock_path, backend=backend, ui_dir=ui_dir, dev=False, socket_group=os.getegid())
+                host_base, open_url = "http://localhost", build_opener(UnixHTTPHandler(sock_path)).open
+            else:
+                server = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, trusted_proxy=True)
+                host_base, open_url = f"http://127.0.0.1:{server.server_address[1]}", urlopen
+
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                base = f"{host_base}/plugin/u10001/devicemanager"
+                with open_url(f"{base}/healthz", timeout=5) as r:
+                    self.assertNotIn("cpu", json.loads(r.read().decode("utf-8")))
+
+                for bad_url, bad_hdrs, expected in (
+                    (f"{base}/api/live", {}, 401),
+                    (f"{base}/index.html", {"X-Real-IP": "127.0.0.1"}, 401),
+                    (f"{base}/index.html", {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10002.phone"}, 403),
+                    (f"{base}/index.html", {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client,OU=guest"}, 403),
+                    (f"{host_base}/plugin/u10002/devicemanager/index.html", {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"}, 403),
+                ):
+                    with self.assertRaises(HTTPError) as ctx:
+                        open_url(Request(bad_url, headers=bad_hdrs), timeout=5)
+                    self.assertEqual(ctx.exception.code, expected)
+                    ctx.exception.close()
+
+                mtls = {"X-Real-IP": "192.168.31.88", "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"}
+                with open_url(Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                    self.assertIn("xiaomi_devicemanager_session=", r.headers.get("Set-Cookie", ""))
+                csrf_tok = re.search(r'<meta name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                sess_tok = re.search(r'<meta name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+
+                with open_url(Request(f"{base}/api/live", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+
+                with self.assertRaises(HTTPError) as ctx_post:
+                    open_url(Request(f"{base}/api/ups/policy", data=b"{}", headers={"X-DeviceManager-Session": sess_tok, "X-CSRF-Token": "bad"}, method="POST"), timeout=5)
+                self.assertEqual(ctx_post.exception.code, 403)
+                ctx_post.exception.close()
+
+                with open_url(Request(f"{base}/api/ups/policy", data=json.dumps({"enabled": True, "clientId": "c1", "clientSeq": 2}).encode("utf-8"), headers={"Content-Type": "application/json", "X-DeviceManager-Session": sess_tok, "X-CSRF-Token": csrf_tok}, method="POST"), timeout=5) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["applied"])
+
+                with self.assertRaises(HTTPError) as ctx_409:
+                    open_url(Request(f"{base}/api/ups/policy", data=json.dumps({"enabled": False, "clientId": "c1", "clientSeq": 1}).encode("utf-8"), headers={"Content-Type": "application/json", "X-DeviceManager-Session": sess_tok, "X-CSRF-Token": csrf_tok}, method="POST"), timeout=5)
+                self.assertEqual(ctx_409.exception.code, 409)
+                ctx_409.exception.close()
+
+                # app_proxy permits file:// Origin with valid CSRF
+                with open_url(Request(f"{base}/api/ups/policy", data=json.dumps({"enabled": False}).encode("utf-8"), headers={**mtls, "Origin": "file://", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-DeviceManager-Session": sess_tok, "X-CSRF-Token": csrf_tok}, method="POST"), timeout=5) as r_app:
+                    self.assertTrue(json.loads(r_app.read().decode("utf-8"))["ok"])
+
+                # Static MIME fallback keeps JS/CSS explicit under nosniff
+                with patch.object(dm.mimetypes, "guess_type", return_value=(None, None)):
+                    with open_url(Request(f"{base}/styles.css"), timeout=5) as r_css:
+                        self.assertEqual(r_css.headers.get("Content-Type"), "text/css; charset=utf-8")
+                        self.assertEqual(r_css.headers.get("X-Content-Type-Options"), "nosniff")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # 3. Non-trailing-slash 302 + LAN panel strict Origin + malformed URL/Cookie
+            lan_srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, user_id="u10001", trusted_proxy=True, cgi_proxy_token="dm-lan-tok")
+            lport = lan_srv.server_address[1]
+            threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
+            try:
+                lan_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-LAN-Proxy-Token": "dm-lan-tok"}
+                conn = http.client.HTTPConnection("127.0.0.1", lport, timeout=5)
+                try:
+                    conn.request("GET", "/plugin/10001/devicemanager?tab=ups", headers=lan_hdrs)
+                    r302 = conn.getresponse()
+                    r302.read()
+                    self.assertEqual((r302.status, r302.getheader("Location")), (302, "/plugin/10001/devicemanager/?tab=ups"))
+
+                    conn.request("GET", "/plugin/10001/devicemanager/index.html", headers=lan_hdrs)
+                    lhtml = conn.getresponse().read().decode("utf-8")
+                    l_csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', lhtml).group(1)  # type: ignore[union-attr]
+                    l_sess = re.search(r'<meta name="session-token" content="([^"]+)"', lhtml).group(1)  # type: ignore[union-attr]
+
+                    conn.request("POST", "/plugin/10001/devicemanager/api/ups/policy", body=b"{}", headers={**lan_hdrs, "Origin": "file://", "X-DeviceManager-Session": l_sess, "X-CSRF-Token": l_csrf})
+                    r_origin = conn.getresponse()
+                    r_origin.read()
+                    self.assertEqual(r_origin.status, 403)
+                finally:
+                    conn.close()
+            finally:
+                lan_srv.shutdown()
+                lan_srv.server_close()
+
+    def test_proxy_token_binding_and_cgi_token_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", pool_mount=root / "pool0", cmd_runner=lambda cmd, timeout=5.0: (1, "", ""))
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+
+            # Dual-channel Unix semantics: cgi_proxy_token + proxy_token=None
+            srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, user_id="u10001", admin_users={"u10001"}, trusted_proxy=True, proxy_token=None, cgi_proxy_token="dm-cgi-tok")
+            try:
+                base_h = dm.DeviceManagerRequestHandler.__new__(dm.DeviceManagerRequestHandler)
+                base_h.server, base_h.path, base_h.headers = srv, "/plugin/10001/devicemanager/api/live", Message()
+                app_tok, _ = base_h._issue_session()
+                for hdrs, expected_proxy, expected_sess in (
+                    ({"X-Xiaomi-Authenticated-User": "u10001", "X-DeviceManager-Session": app_tok}, False, False),
+                    ({"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "wrong", "X-DeviceManager-Session": app_tok}, False, False),
+                    ({"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "dm-cgi-tok", "X-DeviceManager-Session": app_tok}, True, True),
+                    ({"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client", "X-DeviceManager-Session": app_tok}, True, True),
+                ):
+                    h = dm.DeviceManagerRequestHandler.__new__(dm.DeviceManagerRequestHandler)
+                    h.server, h.path = srv, "/plugin/10001/devicemanager/api/live"
+                    msg = Message()
+                    for k, v in hdrs.items():
+                        msg[k] = v
+                    h.headers = msg
+                    self.assertEqual(h._is_trusted_proxy(), expected_proxy, msg=hdrs)
+                    self.assertEqual(h._verify_session() is not None, expected_sess, msg=hdrs)
+            finally:
+                srv.server_close()
+
+            # Optional NATIVE_ACCESS_FILE missing still boots cleanly without requiring account header
+            captured: list[dm.DeviceManagerHTTPServer] = []
+            class _CapturingDM(dm.DeviceManagerHTTPServer):
+                def serve_forever(self, poll_interval: float = 0.5) -> None:
+                    captured.append(self)
+                    raise KeyboardInterrupt
+            with patch.dict("os.environ", {"NATIVE_ACCESS_FILE": str(root / "missing-na.json")}, clear=False), patch.object(dm, "DeviceManagerHTTPServer", _CapturingDM):
+                rc = dm.main(["--host", "127.0.0.1", "--port", "0", "--unix-socket", "", "--user-id", "u10001", "--ui-dir", str(ui_dir), "--state-dir", str(root / "s2"), "--pool-mount", str(root / "pool0")])
+            self.assertEqual(rc, 0)
+            self.assertFalse(captured[0].require_account_header)
+            captured[0].server_close()
+
+    def test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            os.chmod(work, 0o755)
+            shared_run = work / "run"
+            shared_run.mkdir(parents=True, exist_ok=True)
+            os.chmod(shared_run, 0o755)
+
+            real_chmod = os.chmod
+            chmod_targets: list[Path] = []
+            def _record_chmod(target: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+                chmod_targets.append(Path(target))
+                real_chmod(target, mode, *args, **kwargs)
+
+            with patch.object(dm.os, "chmod", side_effect=_record_chmod):
+                dm.prepare_unix_socket_path(shared_run / "new-dm-dir" / "http.sock")
+            self.assertNotIn(shared_run, chmod_targets)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(shared_run.stat().st_mode), 0o755)
+
+            regular_file = shared_run / "important.conf"
+            regular_file.write_text("do-not-delete\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                dm.prepare_unix_socket_path(regular_file)
+            self.assertEqual(regular_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
+            if hasattr(socket, "AF_UNIX"):
+                import grp
+                ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+                state_dir = work / "state"
+                backend = dm.DeviceMonitorBackend(
+                    state_dir=state_dir,
+                    pool_mount=work / "pool0",
+                    cmd_runner=lambda cmd, timeout=5.0: (
+                        (0, "UPS\n", "") if cmd == ["uci", "-q", "get", "system.ups.state"] else (1, "", "offline")
+                    ),
+                    shutdown_executor=lambda: self.fail("must not poweroff"),
+                )
+                backend.ups.set_policy(True)
+                backend.ups.tick()
+                backend.record_history_point()
+                target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
+                expected_gid = dm.resolve_socket_gid(target_group)
+                proxy_sock = shared_run / "dm-proxy" / "http.sock"
+                srv = dm.DeviceManagerUnixHTTPServer(proxy_sock, backend=backend, ui_dir=ui_dir, dev=False, socket_group=target_group)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    self.assertEqual(stat.S_IMODE(proxy_sock.stat().st_mode), 0o660)
+                    self.assertEqual(proxy_sock.stat().st_gid, expected_gid)
+                    self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+                    for name in ("config.json", "ups-timer.json", "history.json", "session.key"):
+                        self.assertEqual(stat.S_IMODE((state_dir / name).stat().st_mode), 0o600)
+
+                    probe_code = (
+                        "import http.client, socket, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5); s.connect(sys.argv[1])\n"
+                        "c = http.client.HTTPConnection('localhost', timeout=5); c.sock = s\n"
+                        "c.request('GET', '/plugin/u10001/devicemanager/index.html', headers={'X-Xiaomi-Client-Verify':'SUCCESS','X-Xiaomi-Client-DN':'CN=nas.10001.client'})\n"
+                        "print(c.getresponse().status)\n"
+                    )
+                    kw: dict[str, Any] = {"user": "www-data", "group": "www-data", "extra_groups": []} if os.geteuid() == 0 else {}
+                    proc = subprocess.run([sys.executable, "-c", probe_code, str(proxy_sock)], capture_output=True, text=True, check=True, **kw)
+                    self.assertEqual(proc.stdout.strip(), "200")
+                    if os.geteuid() == 0:
+                        import pwd
+                        for name in ("config.json", "ups-timer.json", "history.json", "session.key"):
+                            tamper_p = subprocess.run(
+                                [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).unlink()", str(state_dir / name)],
+                                capture_output=True, text=True, check=False, user="www-data", group="www-data", extra_groups=[],
+                            )
+                            self.assertNotEqual(tamper_p.returncode, 0)
+                            self.assertIn("PermissionError", tamper_p.stderr)
+                        nb = pwd.getpwnam("nobody")
+                        fail_p = subprocess.run([sys.executable, "-c", probe_code, str(proxy_sock)], capture_output=True, text=True, check=False, user=nb.pw_uid, group=nb.pw_gid, extra_groups=[])
+                        self.assertNotEqual(fail_p.returncode, 0)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
