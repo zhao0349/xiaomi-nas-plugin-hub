@@ -399,18 +399,6 @@ class HubWebServer(ThreadingHTTPServer):
                 on_overflow=lambda: self.lan_auth.bump_session_epoch(),
                 epoch_provider=lambda: self.lan_auth.session_epoch,
             )
-            if self.revocation_store.legacy_loaded_epoch > 0:
-                try:
-                    self.lan_auth.ensure_min_session_epoch(
-                        self.revocation_store.legacy_loaded_epoch
-                    )
-                    self.revocation_store.clear_legacy_file_epoch()
-                except SecurityBoundaryError:
-                    if not (
-                        self.lan_auth.session_guard_snapshot()[0]
-                        or getattr(self.revocation_store, "_corrupted", False)
-                    ):
-                        raise
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")

@@ -545,19 +545,16 @@ class SecurityBaselineTest(unittest.TestCase):
                 # Revoked token survives restart
                 self.assertTrue(srv2.revocation_store.is_revoked("revoked-jti-001"))
 
-                # Legacy lan-auth.json containing deprecated TOTP fields upgrades seamlessly without breaking login
+                # Strict schema fails closed when unexpected extra keys appear in lan-auth.json
                 auth_file = installer2.security_state_dir / "lan-auth.json"
-                legacy_data = json.loads(auth_file.read_text(encoding="utf-8"))
-                legacy_data.update({
-                    "totpEnabled": True,
-                    "totpSecretB32": "JBSWY3DPEHPK3PXP",
-                    "lastUsedTotpStep": 100,
-                })
-                atomic_write_private_json(auth_file, legacy_data, mode=0o600)
-                mgr_legacy = LanAuthManager(auth_file, bootstrap_secret=bootstrap_secret)
-                ok_leg, err_leg = mgr_legacy.authenticate_login("NewCustomOwnerPass#2026!")
-                self.assertTrue(ok_leg)
-                self.assertEqual(err_leg, "")
+                extra_data = json.loads(auth_file.read_text(encoding="utf-8"))
+                extra_data["unexpectedLegacyField"] = True
+                atomic_write_private_json(auth_file, extra_data, mode=0o600)
+                mgr_extra = LanAuthManager(auth_file, bootstrap_secret=bootstrap_secret)
+                self.assertTrue(mgr_extra.public_status().get("corrupted"))
+                ok_extra, err_extra = mgr_extra.authenticate_login("NewCustomOwnerPass#2026!")
+                self.assertFalse(ok_extra)
+                self.assertEqual(err_extra, "AUTH_CONFIG_CORRUPTED")
             finally:
                 srv2.server_close()
 
@@ -1383,8 +1380,8 @@ class SecurityBaselineTest(unittest.TestCase):
                         exc.close()
                         return exc.code, body
 
-                # 1. Deprecated extra fields such as `totpCode` are strictly rejected (400)
-                st_extra, _ = post_login({"userId": "u10001", "token": boot_secret, "totpCode": "123456"})
+                # 1. Unexpected extra fields on login are strictly rejected (400)
+                st_extra, _ = post_login({"userId": "u10001", "token": boot_secret, "extraField": "unexpected"})
                 self.assertEqual(st_extra, 400)
 
                 # 2. Repeated AUTH_CONFIG_CORRUPTED MUST NOT trip rate limit
@@ -2085,7 +2082,7 @@ class SecurityBaselineTest(unittest.TestCase):
             self.assertEqual(ctx_key.exception.code, "CORRUPTED_SECRET_KEY")
             self.assertEqual(trunc_key.read_bytes(), b"short")
 
-            # 2. LanAuthManager sessionEpoch enforcement, password rate limiting, & removed TOTP endpoints -> 404
+            # 2. LanAuthManager sessionEpoch enforcement and password rate limiting
             minas = _create_fake_minas_checkout(root)
             cat_dir = root / "hub-cat"
             build_catalog(
@@ -2164,19 +2161,6 @@ class SecurityBaselineTest(unittest.TestCase):
                         )
                     self.assertEqual(ctx_old.exception.code, 401)
                     ctx_old.exception.close()
-
-                # Deprecated TOTP endpoints are completely removed (404)
-                for dead_ep, payload in (
-                    ("/api/auth/totp/setup", {"currentToken": "UpdatedOwnerPass#2026"}),
-                    ("/api/auth/totp/confirm", {"totpCode": "123456"}),
-                    ("/api/auth/totp/disable", {"currentToken": "UpdatedOwnerPass#2026", "totpCode": "123456"}),
-                ):
-                    st_dead, _ = call_api(
-                        dead_ep,
-                        payload,
-                        {"X-Hub-Session": tok_after_pw, "X-CSRF-Token": csrf_after_pw},
-                    )
-                    self.assertEqual(st_dead, 404, msg=dead_ep)
 
                 # Brute-force wrong currentToken on /api/auth/password triggers 429 LOGIN_RATE_LIMITED
                 for _ in range(3):
@@ -3068,15 +3052,14 @@ class SecurityBaselineTest(unittest.TestCase):
             finally:
                 srv2.server_close()
 
-    def test_pr30_r2_n1_single_epoch_source_reset_recovery_and_overflow_rollback(self) -> None:
-        import http.client
+    def test_pr30_r2_n1_single_epoch_source_overflow_rollback(self) -> None:
         import json
         import tempfile
         import threading
         import unittest.mock
         import urllib.request
         from hub.installer import HubInstaller
-        from hub.security import SecurityBoundaryError, atomic_write_private_json
+        from hub.security import SecurityBoundaryError
         from hub.server import HubWebServer
         from scripts.build_catalog import build_catalog
 
@@ -3104,82 +3087,6 @@ class SecurityBaselineTest(unittest.TestCase):
             boot_secret = "init-boot-secret-2026-long"
             signing_mat = b"fixed-signing-key-for-n1-test!!"
 
-            # 1. Legacy revoked-sessions.json carrying __epoch__=3 while lan-auth.json is freshly reset (0):
-            #    HubWebServer reconciles lan_auth epoch to 3, strips __epoch__, and both LAN & app_proxy pass /api/status.
-            rev_file = inst.security_state_dir / "revoked-sessions.json"
-            inst.security_state_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_private_json(rev_file, {"__epoch__": 3}, mode=0o600)
-
-            srv = HubWebServer(
-                ("127.0.0.1", 0),
-                installer=inst,
-                admin_secret=boot_secret,
-                dev=False,
-                trusted_proxy=True,
-                proxy_token="gw-n1-token-2026-long",
-                session_signing_key=signing_mat,
-            )
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            try:
-                self.assertEqual(srv.lan_auth.session_epoch, 3)
-                self.assertEqual(srv.revocation_store.epoch, 3)
-                rev_disk = json.loads(rev_file.read_text(encoding="utf-8"))
-                self.assertNotIn("__epoch__", rev_disk)
-
-                port = srv.server_address[1]
-                # Issue app_proxy token and verify /api/status -> 200
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                try:
-                    conn.request(
-                        "GET",
-                        "/plugin/u10001/pluginhub/index.html",
-                        headers={
-                            "X-Xiaomi-Proxy-Token": "gw-n1-token-2026-long",
-                            "X-Xiaomi-Client-Verify": "SUCCESS",
-                            "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
-                        },
-                    )
-                    html = conn.getresponse().read().decode("utf-8")
-                finally:
-                    conn.close()
-                app_tok = html.split('name="session-token" content="')[1].split('"')[0]
-                with urllib.request.urlopen(
-                    urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/status",
-                        headers={
-                            "X-Xiaomi-Proxy-Token": "gw-n1-token-2026-long",
-                            "X-Xiaomi-Client-Verify": "SUCCESS",
-                            "X-Xiaomi-Client-DN": "CN=nas.10001.mobile",
-                            "X-Hub-Session": app_tok,
-                        },
-                    ),
-                    timeout=5,
-                ) as r_app_st:
-                    self.assertEqual(r_app_st.status, 200)
-
-                # Login via LAN and verify /api/status -> 200
-                req_login = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/auth/login",
-                    data=json.dumps({"userId": "u10001", "token": boot_secret}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_login, timeout=5) as r_lan:
-                    lan_tok = json.loads(r_lan.read().decode("utf-8"))["sessionToken"]
-                with urllib.request.urlopen(
-                    urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/status",
-                        headers={"X-Hub-Session": lan_tok},
-                    ),
-                    timeout=5,
-                ) as r_lan_st:
-                    self.assertEqual(r_lan_st.status, 200)
-            finally:
-                srv.shutdown()
-                srv.server_close()
-
-            # Deleting lan-auth.json now resets sessionEpoch cleanly to 0 with no competing __epoch__
-            (inst.security_state_dir / "lan-auth.json").unlink()
             srv_reset = HubWebServer(
                 ("127.0.0.1", 0),
                 installer=inst,
@@ -3195,7 +3102,7 @@ class SecurityBaselineTest(unittest.TestCase):
                 self.assertEqual(srv_reset.revocation_store.epoch, 0)
                 rport = srv_reset.server_address[1]
 
-                # 2. Seed 1,023 entries, revoke the 1,024th via API, then simulate bump_session_epoch failing on 1,025th
+                # Seed 1,023 entries, revoke the 1,024th via API, then simulate bump_session_epoch failing on 1,025th
                 future_exp = int(srv_reset.revocation_store.wall_clock()) + 86400
                 first_tok = f"{future_exp}.u10001.app_proxy.0.nonce0.sig"
                 with srv_reset.revocation_store._lock:

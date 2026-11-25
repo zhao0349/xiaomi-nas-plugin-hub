@@ -1427,7 +1427,6 @@ class BoundedRevocationStore:
         self._lock = threading.Lock()
         self._entries: dict[str, int] = {}
         self._epoch: int = 0
-        self._loaded_file_epoch: int = 0
         self._corrupted = False
         self._load()
 
@@ -1437,20 +1436,6 @@ class BoundedRevocationStore:
             return int(self._epoch_provider())
         with self._lock:
             return self._epoch
-
-    @property
-    def legacy_loaded_epoch(self) -> int:
-        with self._lock:
-            return self._loaded_file_epoch
-
-    def clear_legacy_file_epoch(self) -> None:
-        with self._lock:
-            if self._loaded_file_epoch <= 0 or self._corrupted:
-                return
-            self._loaded_file_epoch = 0
-            if self._epoch_provider is not None:
-                self._epoch = 0
-            self._persist_locked()
 
     @staticmethod
     def _digest(token: str) -> str:
@@ -1479,12 +1464,10 @@ class BoundedRevocationStore:
                 if exp >= now:
                     loaded_entries[k] = exp
             self._entries = loaded_entries
-            self._loaded_file_epoch = loaded_epoch
             self._epoch = 0 if self._epoch_provider is not None else loaded_epoch
         except Exception:
             self._entries.clear()
             self._epoch = 0
-            self._loaded_file_epoch = 0
             self._corrupted = True
 
     def _persist_locked(self) -> None:
@@ -1620,8 +1603,13 @@ class LanAuthManager:
                 "passwordHashHex",
                 "passwordSaltHex",
             }
-            if not required_keys.issubset(loaded.keys()):
-                raise ValueError("auth config missing required schema fields")
+            allowed_keys = {
+                "passwordHashHex",
+                "passwordSaltHex",
+                "sessionEpoch",
+            }
+            if not required_keys.issubset(loaded.keys()) or not set(loaded.keys()).issubset(allowed_keys):
+                raise ValueError("auth config schema mismatch")
 
             pw_hash = loaded["passwordHashHex"]
             pw_salt = loaded["passwordSaltHex"]
@@ -1726,20 +1714,6 @@ class LanAuthManager:
             self._state["sessionEpoch"] = next_epoch
             self._persist_locked(prev_state)
             return next_epoch
-
-    def ensure_min_session_epoch(self, min_epoch: int) -> int:
-        """Raise sessionEpoch at least to `min_epoch` (used to reconcile legacy revocation __epoch__)."""
-        with self._lock:
-            if self._corrupted_reason is not None:
-                return int(self._state.get("sessionEpoch", 0))
-            cur_epoch = int(self._state.get("sessionEpoch", 0))
-            target_epoch = int(min_epoch)
-            if target_epoch > cur_epoch:
-                prev_state = dict(self._state)
-                self._state["sessionEpoch"] = target_epoch
-                self._persist_locked(prev_state)
-                return target_epoch
-            return cur_epoch
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
