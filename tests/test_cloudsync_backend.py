@@ -609,6 +609,18 @@ class CloudSyncBackendTest(unittest.TestCase):
                 b.poll_qr_session()
                 return b, st_d
 
+            def _worker_idle(b: CloudSyncBackend) -> bool:
+                with b._lock:
+                    return b._active_job is None and not b._active_io_handles
+
+            def _assert_wiped_and_idle(b: CloudSyncBackend) -> None:
+                self.assertTrue(_wait_until(lambda: _worker_idle(b), 3.0))
+                self.assertEqual(b.get_status()["tasks"], [])
+                persisted = json.loads(b.state_file.read_text(encoding="utf-8"))
+                self.assertIsNone(persisted["activeAccountId"])
+                self.assertEqual(persisted["accounts"]["race-acct-1"]["tasks"], [])
+                self.assertEqual(persisted["accounts"]["race-acct-1"]["checkpoints"], {})
+
             try:
                 with self.subTest("download_blocked_pre_headers"):
                     b_a, _ = _new_backend("race-st-a")
@@ -622,7 +634,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.assertEqual((res_a["ok"], res_a["phase"]), (True, "qr_connecting"))
                         pre_headers_release.set()
                         self.assertTrue(worker_finished_request.wait(timeout=3.0))
-                        time.sleep(0.06)
+                        _assert_wiped_and_idle(b_a)
                         self.assertEqual(list(pool_mount.rglob("*.part")), [])
                         self.assertFalse((docs_host / "delayed-stream.bin").exists())
                     finally:
@@ -644,7 +656,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.assertFalse((docs_host / "delayed-stream.bin").exists())
                         mid_stream_release.set()
                         self.assertTrue(worker_finished_request.wait(timeout=3.0))
-                        time.sleep(0.06)
+                        _assert_wiped_and_idle(b_b)
                         self.assertEqual(list(pool_mount.rglob("*.part")), [])
                     finally:
                         mid_stream_release.set()
@@ -662,7 +674,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         self.assertTrue(res_c["ok"])
                         upload_put_release.set()
                         self.assertTrue(worker_finished_request.wait(timeout=3.0))
-                        time.sleep(0.06)
+                        _assert_wiped_and_idle(b_c)
                         self.assertEqual(list(st_c.rglob("*.upload-session.json")), [])
                         self.assertEqual(list(st_c.rglob("checkpoints.json")), [])
                     finally:
