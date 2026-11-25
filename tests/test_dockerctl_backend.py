@@ -207,7 +207,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             existing_volumes: dict[str, dict[str, object]] = {}
 
             def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
-                verb = argv[1]
+                verb = "compose" if ("-f" in argv and "up" in argv) else argv[1]
                 if verb in simulated_err:
                     return 1, "", simulated_err[verb]
                 if verb == "volume" and len(argv) >= 5 and argv[2] == "inspect":
@@ -337,11 +337,11 @@ class DockerCtlBackendTest(unittest.TestCase):
             rec_lock = threading.Lock()
 
             def serial_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
-                if len(argv) >= 5 and argv[1] == "compose" and argv[2] == "-f":
+                if "-f" in argv and "up" in argv:
                     if not first_up_entered.is_set():
                         first_up_entered.set()
                         release_first_up.wait(timeout=5.0)
-                    doc = json.loads(Path(argv[3]).read_text(encoding="utf-8"))
+                    doc = json.loads(Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8"))
                     with rec_lock:
                         executed_images.append(str(doc["services"]["app"]["image"]))
                 return 0, "", ""
@@ -366,8 +366,8 @@ class DockerCtlBackendTest(unittest.TestCase):
             cmp_dir = root / "rb-cmp"
 
             def rb_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
-                if len(argv) >= 5 and argv[1] == "compose" and argv[2] == "-f":
-                    invoked_files.append(Path(argv[3]))
+                if "-f" in argv and "up" in argv:
+                    invoked_files.append(Path(argv[argv.index("-f") + 1]))
                     if mode[0] == "fail_rc":
                         return 1, "", "Bind for 0.0.0.0:8080 failed: port is already allocated"
                     if mode[0] == "raise":
@@ -451,8 +451,8 @@ class DockerCtlBackendTest(unittest.TestCase):
                 "import sys, time\nfrom pathlib import Path\nfrom hub.services.dockerctl_service import DockerCtlBackend\n"
                 "ready = Path(sys.argv[1])\n"
                 "def hang(argv, _t):\n"
-                "    if len(argv) >= 5 and argv[1] == 'compose' and argv[2] == '-f':\n"
-                "        ready.write_text(argv[3], encoding='utf-8'); time.sleep(30)\n"
+                "    if '-f' in argv and 'up' in argv:\n"
+                "        ready.write_text(argv[argv.index('-f') + 1], encoding='utf-8'); time.sleep(30)\n"
                 "    return 0, '', ''\n"
                 "DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang, native_compose_plugin_finder=lambda: '/usr/libexec/docker/cli-plugins/docker-compose').deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
             )
@@ -561,7 +561,7 @@ class DockerCtlBackendTest(unittest.TestCase):
 
             def fake_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
                 recorded_cmds.append(list(argv))
-                if argv[:3] == ["/data/docker/docker", "compose", "version"]:
+                if argv == ["/usr/libexec/docker/cli-plugins/docker-compose", "version"]:
                     return (0, "Docker Compose version v2.29.7\n", "") if native_ok[0] else (125, "", "not found")
                 if len(argv) == 2 and argv[1] == "version":
                     return (smoke_rc[0], "", "exec error") if smoke_rc[0] else (0, f"Docker Compose version {DEFAULT_COMPOSE_VERSION}\n", "")
@@ -581,16 +581,9 @@ class DockerCtlBackendTest(unittest.TestCase):
             )
             self.assertEqual(DockerCtlBackend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
 
-            # User-level plugin shadowing disables native plugin detection
-            shadow_paths: set[str] = set()
-            with (
-                mock.patch.dict("os.environ", {"HOME": "/home/nasuser", "DOCKER_CONFIG": "/tmp/custom-dcfg"}, clear=False),
-                mock.patch("hub.services.dockerctl_service.os.path.lexists", side_effect=lambda p: str(p) in shadow_paths),
-            ):
+            # Native plugin finder resolves trusted system binary directly without being hijacked by DOCKER_CONFIG / HOME
+            with mock.patch.dict("os.environ", {"HOME": "/tmp/evil-home", "DOCKER_CONFIG": "/tmp/custom-dcfg"}, clear=False):
                 self.assertEqual(dk._default_find_trusted_native_compose_plugin(), "/usr/libexec/docker/cli-plugins/docker-compose")
-                for sp in ("/home/nasuser/.docker/cli-plugins/docker-compose", "/tmp/custom-dcfg/cli-plugins/docker-compose", "/root/.docker/cli-plugins/docker-compose"):
-                    shadow_paths.clear(); shadow_paths.add(sp)
-                    self.assertIsNone(dk._default_find_trusted_native_compose_plugin())
 
             # Missing engine fail-closed without executing docker commands
             self.assertEqual((dk.detect_compose_engine()["available"], recorded_cmds), (False, []))
@@ -639,7 +632,12 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual([c[0] for c in recorded_cmds if "-p" in c and "up" in c], [str(managed_bin)])
 
             native_path[0], native_ok[0] = "/usr/libexec/docker/cli-plugins/docker-compose", True
-            self.assertEqual(dk.detect_compose_engine()["source"], "native_plugin")
+            recorded_cmds.clear()
+            nat_det = dk.detect_compose_engine()
+            self.assertEqual((nat_det["source"], nat_det["binaryPath"]), ("native_plugin", "/usr/libexec/docker/cli-plugins/docker-compose"))
+            dk.deploy_compose_stack(stack_name="demo-native", yaml_text=valid_yaml)
+            self.assertEqual([c[0] for c in recorded_cmds if "-p" in c and "up" in c], ["/usr/libexec/docker/cli-plugins/docker-compose"])
+            self.assertFalse(any(c[:2] == ["/data/docker/docker", "compose"] for c in recorded_cmds))
             native_path[0], native_ok[0] = None, False
 
             managed_bin.write_bytes(b"#!/bin/sh\ntampered\n")
@@ -732,7 +730,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             cmp_mode, pull_mode = ["slow_fail"], ["slow_ok"]
 
             def op_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
-                if len(argv) >= 5 and argv[1] == "compose" and argv[2] == "-f":
+                if "-f" in argv and "up" in argv:
                     if cmp_mode[0] in ("slow_fail", "slow_ok"):
                         cmp_entered.set(); cmp_release.wait(timeout=5.0)
                         if cmp_mode[0] == "slow_fail":

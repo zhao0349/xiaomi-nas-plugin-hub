@@ -2907,22 +2907,6 @@ class DockerCtlBackend:
             exclude_dir=self.compose_bin_dir,
         ):
             return None
-        sanitized_env = _sanitized_docker_subprocess_env()
-        shadow_candidates: list[str] = []
-        docker_cfg = sanitized_env.get("DOCKER_CONFIG", "").strip()
-        if docker_cfg:
-            shadow_candidates.append(posixpath.join(docker_cfg, "cli-plugins", "docker-compose"))
-        home_dir = sanitized_env.get("HOME", "").strip()
-        if home_dir:
-            shadow_candidates.append(posixpath.join(home_dir, ".docker", "cli-plugins", "docker-compose"))
-        shadow_candidates.append("/root/.docker/cli-plugins/docker-compose")
-        for shadow in shadow_candidates:
-            if os.path.lexists(shadow) and not self._trusted_host_compose_verifier(
-                shadow,
-                TRUSTED_NATIVE_COMPOSE_PLUGIN_DIRS,
-                exclude_dir=self.compose_bin_dir,
-            ):
-                return None
         for plugin_dir in TRUSTED_NATIVE_COMPOSE_PLUGIN_DIRS:
             candidate = posixpath.join(plugin_dir, "docker-compose")
             if self._trusted_host_compose_verifier(
@@ -3001,15 +2985,16 @@ class DockerCtlBackend:
             base_payload["managedSha256"] = managed_actual_sha
 
         native_err = ""
-        if self._native_compose_plugin_finder():
-            rc, out, native_err = self.cmd_runner([self.docker_bin, "compose", "version"], 10.0)
+        native_bin = (self._native_compose_plugin_finder() or "").strip()
+        if native_bin:
+            rc, out, native_err = self.cmd_runner([native_bin, "version"], 10.0)
             if rc == 0:
                 payload = dict(base_payload)
                 payload["available"] = True
                 payload["source"] = "native_plugin"
                 payload["version"] = _parse_compose_version_output(out)
-                payload["binaryPath"] = f"{self.docker_bin} compose"
-                return payload, [self.docker_bin, "compose"], ""
+                payload["binaryPath"] = native_bin
+                return payload, [native_bin], ""
 
         if managed_installed and managed_trusted:
             m_rc, m_out, _ = self.cmd_runner([str(managed_bin), "version"], 10.0)
