@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""Headless Chromium UI smoke walkthrough & basic a11y/geometry audit harness across 4 client modes."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hub.installer import HubInstaller
+from hub.manifest import CATEGORY_LABELS
+from hub.registry import atomic_write_json
+from hub.server import HubWebServer
+from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
+
+SVG_ICON_TEMPLATE = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">'
+    '<rect x="4" y="4" width="40" height="40" rx="12" fill="#1664FF" fill-opacity="0.14"/>'
+    '<rect x="12" y="12" width="24" height="24" rx="7" stroke="#1664FF" stroke-width="2.4"/>'
+    '<circle cx="24" cy="24" r="4.5" fill="#0EA5E9"/></svg>'
+)
+
+_NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
+def _load_devicemanager_module() -> Any:
+    spec = importlib.util.spec_from_file_location("ui_smoke_dm_server", REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["ui_smoke_dm_server"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def find_chromium_binary() -> str:
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "msedge", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for cand in (
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    raise RuntimeError("No Chromium/Chrome/Edge executable found on this machine")
+
+
+class CDPClient:
+    def __init__(self, ws_url: str, timeout: float = 30.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        host, port = parsed.hostname or "127.0.0.1", parsed.port or 80
+        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        self._sock.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+        )
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket handshake closed unexpectedly")
+            buf += chunk
+        hdr, self._rx_buf = buf.split(b"\r\n\r\n", 1)
+        expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest())
+        if b" 101 " not in hdr.splitlines()[0] or expected not in hdr:
+            raise RuntimeError("CDP WebSocket handshake invalid")
+        self._next_id = 0
+        self.console_errors: list[str] = []
+        self.page_errors: list[str] = []
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._rx_buf) < n:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket closed mid-frame")
+            self._rx_buf += chunk
+        out, self._rx_buf = self._rx_buf[:n], self._rx_buf[n:]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        ln = len(payload)
+        if ln < 126:
+            hdr.append(0x80 | ln)
+        elif ln < 65536:
+            hdr.append(0x80 | 126); hdr.extend(struct.pack("!H", ln))
+        else:
+            hdr.append(0x80 | 127); hdr.extend(struct.pack("!Q", ln))
+        hdr.extend(mask)
+        self._sock.sendall(bytes(hdr) + bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+
+    def _recv_message(self) -> dict[str, Any]:
+        frags = bytearray()
+        while True:
+            b0, b1 = self._recv_exact(2)
+            fin, op, masked, ln = bool(b0 & 0x80), b0 & 0x0F, bool(b1 & 0x80), b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", self._recv_exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", self._recv_exact(8))[0]
+            mk = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(ln)
+            if masked:
+                data = bytes(b ^ mk[i & 3] for i, b in enumerate(data))
+            if op == 0x8:
+                raise RuntimeError("CDP WebSocket closed by browser")
+            if op == 0x9:
+                self._send_frame(0xA, data); continue
+            if op == 0xA:
+                continue
+            frags.extend(data)
+            if fin:
+                return json.loads(frags.decode("utf-8"))
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._next_id += 1
+        rid = self._next_id
+        self._send_frame(0x1, json.dumps({"id": rid, "method": method, "params": params or {}}).encode("utf-8"))
+        while True:
+            inc = self._recv_message()
+            if inc.get("id") == rid:
+                if "error" in inc:
+                    raise RuntimeError(f"CDP {method} failed: {inc['error']}")
+                return inc.get("result", {})
+            ev, ep = inc.get("method", ""), inc.get("params", {})
+            if ev == "Runtime.exceptionThrown":
+                self.page_errors.append(str(ep.get("exceptionDetails", {}).get("text") or ep.get("exceptionDetails")))
+            elif ev == "Runtime.consoleAPICalled" and ep.get("type") == "error":
+                self.console_errors.append(" ".join(str(a.get("value") or a.get("description") or "") for a in ep.get("args", [])))
+
+    def eval_js(self, expr: str, await_promise: bool = True) -> Any:
+        res = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": await_promise})
+        if "exceptionDetails" in res:
+            raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
+        return res.get("result", {}).get("value")
+
+    def screenshot(self, out_path: Path, full_page: bool = False) -> None:
+        params: dict[str, Any] = {"format": "png"}
+        if full_page:
+            self.eval_js("window.scrollTo(0, 0); for (const r of [document, document.getElementById('managedPluginView')?.shadowRoot]) { const tb = r?.querySelector?.('.hg-topbar'); if (tb) { tb.dataset.prevPos = tb.style.position || ''; tb.style.position = 'relative'; } }")
+            cs = self.call("Page.getLayoutMetrics").get("cssContentSize") or {}
+            params["clip"] = {"x": 0, "y": 0, "width": max(320, int(cs.get("width", 1280))), "height": min(4200, max(480, int(cs.get("height", 800)))), "scale": 1}
+            params["captureBeyondViewport"] = True
+        try:
+            res = self.call("Page.captureScreenshot", params)
+        finally:
+            if full_page:
+                self.eval_js("for (const r of [document, document.getElementById('managedPluginView')?.shadowRoot]) { const tb = r?.querySelector?.('.hg-topbar'); if (tb) tb.style.position = tb.dataset.prevPos || ''; }")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(base64.b64decode(res["data"]))
+
+
+def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, str]:
+    priv_pem, pub_pem = root / "keys" / "repo-private.pem", root / "keys" / "repo-public.pem"
+    ensure_signing_key(priv_pem, pub_pem, create=True)
+    catalog_dir = root / "catalog"
+    (catalog_dir / "icons").mkdir(parents=True, exist_ok=True)
+    (catalog_dir / "packages").mkdir(parents=True, exist_ok=True)
+
+    plugins = [
+        ("devicemanager", "设备管家", "monitoring", "1.0.0-hub.1", 11001, 18080, "系统遥测、24h 趋势与 UPS 守护"),
+        ("dockerctl", "Docker 容器管理", "container", "1.0.0-hub.1", 11003, 9302, "容器启停、镜像排序与 Compose 编排"),
+        ("pcbackup", "PC 增量备份", "backup", "1.6.5-hub.1", 11004, 9303, "电脑文件夹分片断点增量备份"),
+        ("qbittorrent", "qBittorrent 下载器", "download", "4.6.5-hub.1", 11005, 9304, "BT / 磁力种子高速下载与限速"),
+        ("motrix", "Motrix 全能下载", "download", "0.3.30-hub.1", 11006, 18000, "HTTP / BT 多线程下载"),
+        ("webdav", "WebDAV 文件桥接", "files", "1.1.0-hub.1", 11007, 9305, "HTTPS 文件共享与双向定时同步"),
+        ("115sync", "115 网盘同步", "backup", "1.2.0-hub.1", 11008, 9306, "App ID 先验后存与按账号隔离同步"),
+        ("aliyundrivesync", "阿里云盘同步", "backup", "1.2.0-hub.1", 11009, 9307, "OpenAPI 扫码登录与目录增量同步"),
+    ]
+    pkg_entries: list[dict[str, Any]] = []
+    manifests: dict[str, dict[str, Any]] = {}
+    for pid, name, cat, ver, app_id, port, summary in plugins:
+        icon_rel = f"icons/{pid}.svg"
+        (catalog_dir / icon_rel).write_text(SVG_ICON_TEMPLATE, encoding="utf-8")
+        st = root / "staging" / pid
+        for sub in ("runtime", "ui", "icon", "config"):
+            (st / sub).mkdir(parents=True, exist_ok=True)
+        (st / "runtime" / "server.py").write_text("# stub\n", encoding="utf-8")
+        (st / "ui" / "index.html").write_text("<!doctype html><title>stub</title>", encoding="utf-8")
+        (st / "icon" / f"{pid}.icon").write_text(SVG_ICON_TEMPLATE, encoding="utf-8")
+        (st / "config" / f"xiaomi-{pid}.service").write_text("[Unit]\nDescription=stub\n", encoding="utf-8")
+        (st / "config" / f"xiaomi-{pid}.conf").write_text("# stub\n", encoding="utf-8")
+        man = {"schemaVersion": 1, "id": pid, "name": name, "version": ver, "pluginId": app_id, "port": port, "firstPartySocketBridge": True, "paths": {"releaseRoot": f"/data/plugin/xiaomi-{pid}", "uiKey": pid, "iconName": f"{pid}.icon"}, "service": f"xiaomi-{pid}.service", "nginx": f"xiaomi-{pid}.conf", "healthPath": "/healthz", "registry": {"status": "running", "info": {"id": app_id, "name": name, "version": ver}, "frontend": {"title": name, "url": f"/plugin/{{uid}}/{pid}/"}}}
+        manifests[pid] = man
+        (st / "manifest.json").write_text(json.dumps(man, ensure_ascii=False), encoding="utf-8")
+        zip_rel = f"packages/{pid}-{ver}.zip"
+        zp = catalog_dir / zip_rel
+        pack_deterministic_zip(st, zp)
+        sign_detached(zp, priv_pem, catalog_dir / f"{zip_rel}.sig")
+        pkg_entries.append({"id": pid, "name": name, "version": ver, "pluginId": app_id, "port": port, "category": cat, "summary": summary, "firstPartySocketBridge": True, "bundle": zip_rel, "signature": f"{zip_rel}.sig", "sha256": sha256_digest(zp), "size": zp.stat().st_size, "icon": icon_rel})
+
+    cat_file = catalog_dir / "catalog.json"
+    cat_file.write_text(json.dumps({"schemaVersion": 1, "name": "Xiaomi NAS Plugin Hub", "generatedAt": "2026-11-13T00:00:00Z", "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()], "packages": pkg_entries}, ensure_ascii=False), encoding="utf-8")
+    sign_detached(cat_file, priv_pem, catalog_dir / "catalog.json.sig")
+
+    nas_root = root / "nas_root"
+    state_dir = nas_root / "data/plugin/plugin-hub/state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(nas_root / "data/plugin/u10001.list", {
+        "xunlei": {"status": "running", "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
+        "baidunetdisk": {"status": "running", "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
+        "devicemanager": {"status": "running", "info": {"id": 11001, "name": "设备管家", "version": "1.0.0-hub.1"}},
+        "dockerctl": {"status": "running", "info": {"id": 11003, "name": "Docker 容器管理", "version": "1.0.0-hub.1"}},
+        "pcbackup": {"status": "running", "info": {"id": 11004, "name": "PC 增量备份", "version": "1.6.4-hub.1"}},
+        "qbittorrent": {"status": "running", "info": {"id": 11005, "name": "qBittorrent 下载器", "version": "4.6.6-test.1"}},
+        "motrix": {"status": "running", "info": {"id": 11006, "name": "Motrix 全能下载", "version": "0.3.30"}},
+    })
+    for pid, ver in (("devicemanager", "1.0.0-hub.1"), ("dockerctl", "1.0.0-hub.1"), ("pcbackup", "1.6.4-hub.1"), ("qbittorrent", "4.6.6-test.1"), ("webdav", "1.1.0-hub.1")):
+        m = json.loads(json.dumps(manifests[pid])); m["version"] = ver
+        atomic_write_json(state_dir / f"{pid}.json", {"id": pid, "managed": True, "userId": "u10001", "version": ver, "manifest": m})
+    return HubInstaller(catalog_dir=catalog_dir, public_key=pub_pem, user_id="u10001", root=nas_root, execute_system=False), "ui-smoke-admin-secret-token"
+
+
+class MockDeviceMonitorBackend:
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
+        state_dir.mkdir(parents=True, exist_ok=True)
+        self.emergency_ups, self.policy_enabled = False, True
+        now_ms = int(time.time() * 1000)
+        self.points = [{"at": now_ms - (59 - i) * 60_000, "cpuPercent": round(18.0 + (i % 12) * 3.8, 1), "memoryPercent": round(46.5 + (i % 9) * 1.7, 1), "storagePercent": 78.9, "maxTempCelsius": round(47.0 + (i % 8) * 1.4, 1), "networkBps": 16_700_000 + i * 430_000, "diskIoBps": 47_500_000 if i % 5 == 0 else 1_840_000} for i in range(60)]
+
+    def get_live_snapshot(self) -> dict[str, Any]:
+        ups = {"available": True, "state": "UPS" if self.emergency_ups else "ADAPTER", "health": "HEALTH", "policyEnabled": self.policy_enabled, "shutdownAfterSec": 300, "timer": {"active": bool(self.emergency_ups and self.policy_enabled), "elapsedSec": 118 if (self.emergency_ups and self.policy_enabled) else 0, "remainingSec": 182 if (self.emergency_ups and self.policy_enabled) else None, "startedAt": "14:26:08" if self.emergency_ups else None, "bootId": "rp05-boot-01"}}
+        return {
+            "ok": True, "sampledAtMs": int(time.time() * 1000), "updatedAt": "14:28:06", "hostname": "Xiaomi-NAS-RP05", "kernel": "6.6.35-yocto-standard aarch64", "uptimeSec": 412_980,
+            "cpu": {"percent": 26.4, "cores": 4, "load": {"load1": 0.68, "load5": 0.54, "load15": 0.41}, "source": "proc_stat"},
+            "memory": {"totalBytes": 4_005_056_512, "usedBytes": 1_892_679_680, "availableBytes": 2_112_376_832, "percent": 47.3, "swapTotalBytes": 0, "swapUsedBytes": 0},
+            "storage": {"mount": "/nas/pool0", "available": True, "totalBytes": 8_001_563_222_016, "usedBytes": 6_313_233_382_170, "freeBytes": 1_688_329_839_846, "percent": 78.9},
+            "network": {"interfaces": ["eth0"], "rxBps": 42_865_152, "txBps": 11_403_264, "unit": "B/s", "source": "proc_net_dev"},
+            "diskIo": {"devices": ["sda", "sdb"], "readBps": 68_157_440, "writeBps": 31_457_280, "unit": "B/s", "source": "proc_diskstats"},
+            "sensors": {"temperatures": [{"id": "soc_thermal", "label": "Cortex-A55 SoC 核心", "celsius": 52.4}, {"id": "board_ntc", "label": "主板供电区 NTC", "celsius": 46.8}], "fans": [{"id": "pwm_fan0", "label": "系统主散热风扇", "rpm": 1480}], "summary": {"maxCelsius": 52.4, "avgCelsius": 49.6, "fanCount": 1}},
+            "ups": ups,
+        }
+
+    def get_details(self) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        return {
+            "ok": True, "sampledAtMs": now_ms, "history": {"intervalSec": 60, "maxPoints": 1440, "points": self.points},
+            "drives": {"available": True, "cachedAtMs": now_ms - 18_000, "ttlSec": 300, "standbyProtected": True, "items": [
+                {"device": "/dev/sda", "model": "WDC WD40EFZX-68AWUN0", "serial": "WD-WX42D91****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": False, "smartAvailable": True, "smartPassed": True, "temperatureCelsius": 37.0, "powerOnHours": 6420, "reallocatedSectors": 0, "pendingSectors": 0, "offlineUncorrectable": 0, "crcErrors": 0},
+                {"device": "/dev/sdb", "model": "ST4000VN006-3CW104", "serial": "ZW618K****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": True, "smartAvailable": False, "smartPassed": None, "temperatureCelsius": None, "powerOnHours": None, "reallocatedSectors": None, "pendingSectors": None, "offlineUncorrectable": None, "crcErrors": None},
+            ]},
+            "docker": {"available": True, "serviceActive": True, "version": "26.1.4", "cachedAtMs": now_ms - 3_000, "statsTtlSec": 10, "counts": {"total": 2, "running": 1, "exited": 1, "other": 0}, "containers": [
+                {"id": "8f21c0ffee01", "name": "miot_central", "image": "registry.mi.com/nas/miot-central:2.4.1", "state": "running", "status": "Up 4 days", "ports": "host-net", "system": True, "stats": {"cpuPercent": "1.8%", "memoryUsage": "92.0MiB / 3.73GiB", "memoryPercent": "2.4%", "networkIo": "128MB / 64MB", "blockIo": "14MB / 3MB", "pids": "24"}},
+                {"id": "7c11dead0034", "name": "qbittorrent-nox", "image": "linuxserver/qbittorrent:4.6.5", "state": "exited", "status": "Exited (0) 5h ago", "ports": "", "system": False, "stats": None},
+            ]},
+        }
+
+    def set_ups_policy(self, enabled: bool, **_kw: Any) -> dict[str, Any]:
+        self.policy_enabled = bool(enabled)
+        return {"ok": True, "applied": True, "ups": self.get_live_snapshot()["ups"]}
+
+
+class WalkthroughDownloadDriver:
+    def __init__(self) -> None:
+        self._seq, self._by_gid = 0, {}
+
+    def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
+        self._seq += 1; gid = f"walk-gid-{self._seq}"; self._by_gid[gid] = (host_save_dir, task_name); return gid
+
+    def apply_action(self, _g: str, _a: str) -> None: return None
+    def apply_speed_limits(self, _d: int, _u: int) -> None: return None
+
+    def query_task_completion(self, gid: str) -> dict[str, Any]:
+        d, name = self._by_gid[gid]
+        return {"status": "downloading", "downloadedBytes": 420_000_000, "totalBytes": 1_280_000_000, "downloadSpeedBytes": 28_500_000, "uploadSpeedBytes": 1_800_000, "engineCompleted": False, "files": [{"path": str(d / name), "size": 420_000_000}]}
+
+
+class WalkthroughCloudGateway:
+    def __init__(self, provider_id: str) -> None:
+        self.provider_id, self.next_poll_result, self._seq = provider_id, {"status": "pending"}, 0
+
+    def verify_and_start_device_auth(self, provider_id: str, app_id: str) -> dict[str, Any]:
+        if not app_id or "invalid" in app_id:
+            raise CloudProviderError("invalid_app_id", "此 App ID 不可用")
+        self._seq += 1
+        qr = f"https://qrcode.115.com/scan/{app_id}-{self._seq}" if provider_id == "115sync" else f"https://openapi.alipan.com/qr/{app_id}-{self._seq}"
+        return {"qrCodeToken": f"{provider_id}-walk-tok-{self._seq}", "qrUrl": qr, "expiresInSec": 300}
+
+    def poll_device_auth(self, *_a: Any) -> dict[str, Any]: return dict(self.next_poll_result)
+    def probe_account_health(self, *_a: Any) -> dict[str, Any]: return {"ok": True}
+
+
+class AppGatewayHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_a: Any) -> None: return
+
+    def _proxy(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        norm = re.sub(r"^/[A-Za-z]:(?=/plugin/)", "", parsed.path)
+        q = f"?{parsed.query}" if parsed.query else ""
+        names = "|".join(re.escape(k) for k in self.server.plugin_ports)  # type: ignore[attr-defined]
+        m_app = re.fullmatch(rf"(/plugin/(?:u?10001)/(?:pluginhub/apps/({names})|({names})))(/.*)?", norm)
+        m_hub = re.fullmatch(r"(/plugin/(?:u?10001)/pluginhub)(/.*)?", norm)
+        if m_app:
+            pub, pid, sub, port, bk = m_app.group(1), m_app.group(2) or m_app.group(3), m_app.group(4) or "/", self.server.plugin_ports[m_app.group(2) or m_app.group(3)], f"/plugin/u10001/{m_app.group(2) or m_app.group(3)}"  # type: ignore[attr-defined]
+        elif m_hub:
+            pub, sub, port, bk = m_hub.group(1), m_hub.group(2) or "/", self.server.hub_port, "/plugin/u10001/pluginhub"  # type: ignore[attr-defined]
+        else:
+            self.send_response(404); self.end_headers(); self.wfile.write(b"Not found"); return
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        fwd = {"Host": self.headers.get("Host", "127.0.0.1"), "X-Xiaomi-Proxy-Token": self.server.proxy_token, "X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}  # type: ignore[attr-defined]
+        for h in ("Cookie", "Content-Type", "Accept", "X-CSRF-Token", "X-Hub-Session", "X-DeviceManager-Session", "X-Dockerctl-Session", "X-Pcbackup-Session", "X-Webdav-Session", "X-Qbittorrent-Session", "X-Motrix-Session", "X-115sync-Session", "X-Aliyundrivesync-Session", "Origin", "Sec-Fetch-Site"):
+            if self.headers.get(h):
+                fwd[h] = self.headers[h]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            conn.request(self.command, bk + sub + q, body, fwd)
+            resp = conn.getresponse(); rbody = resp.read()
+            if (resp.getheader("Content-Type") or "").lower().startswith("text/html"):
+                rbody = rbody.replace(b"__COMMUNITY_BASE_PATH__", pub.encode("utf-8")).replace(b"__PLUGIN_MARKET_PATH__", b"/plugin/10001/pluginhub/")
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                kl = k.lower()
+                if kl in ("content-length", "transfer-encoding", "server", "date"): continue
+                if kl == "set-cookie":
+                    v = re.sub(r";\s*Secure\b", "", v.replace(f"Path={bk}/", f"Path={pub}/"), flags=re.IGNORECASE)
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(rbody))); self.end_headers(); self.wfile.write(rbody)
+        finally:
+            conn.close()
+
+    def do_GET(self) -> None: self._proxy()
+    def do_POST(self) -> None: self._proxy()
+
+
+class AppGatewayServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, hub_port: int, plugin_ports: dict[str, int], proxy_token: str) -> None:
+        self.hub_port, self.plugin_ports, self.proxy_token = hub_port, dict(plugin_ports), proxy_token
+        super().__init__(("127.0.0.1", 0), AppGatewayHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+AUDIT_PROBE_JS = r"""
+(() => {
+  const parseRgba = (s) => { const m = (s || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i); return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : [0,0,0,0]; };
+  const blend = (fg, bg) => { const a = fg[3] + bg[3] * (1 - fg[3]); return a <= 0 ? [255,255,255,0] : [(fg[0]*fg[3]+bg[0]*bg[3]*(1-fg[3]))/a, (fg[1]*fg[3]+bg[1]*bg[3]*(1-fg[3]))/a, (fg[2]*fg[3]+bg[2]*bg[3]*(1-fg[3]))/a, a]; };
+  const lum = (rgb) => { const c = rgb.slice(0,3).map((v)=>{const s=v/255;return s<=0.03928?s/12.92:Math.pow((s+0.055)/1.055,2.4);}); return 0.2126*c[0]+0.7152*c[1]+0.0722*c[2]; };
+  const contrastRatio = (c1, c2) => (Math.max(lum(c1), lum(c2)) + 0.05) / (Math.min(lum(c1), lum(c2)) + 0.05);
+  const effectiveBg = (el) => {
+    const layers = []; let cur = el;
+    while (cur && cur.nodeType === 1) { const bg = parseRgba(getComputedStyle(cur).backgroundColor); if (bg[3] > 0) layers.push(bg); if (bg[3] >= 0.999) break; cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null; }
+    const rootBg = parseRgba(getComputedStyle((el.ownerDocument && el.ownerDocument.body) || document.body).backgroundColor);
+    let acc = rootBg[3] > 0 ? rootBg : [242,245,249,1];
+    for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
+    return acc;
+  };
+  const isBoxRendered = (el) => {
+    if (!el || el.hidden) return false; let cur = el;
+    while (cur && cur.nodeType === 1) { if (cur.hidden) return false; const st = getComputedStyle(cur); if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false; cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null; }
+    const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  };
+  const isVisible = (el) => Boolean(isBoxRendered(el) && !el.closest('[aria-hidden="true"]'));
+  const roots = [document];
+  const mpv = document.getElementById('managedPluginView');
+  if (mpv && mpv.shadowRoot && !mpv.hidden) { roots.push(mpv.shadowRoot); }
+  const hasAccName = (el, rDoc) => {
+    if (el.getAttribute('aria-label')?.trim()) return true;
+    const lb = el.getAttribute('aria-labelledby')?.trim();
+    if (lb && (rDoc.getElementById ? rDoc.getElementById(lb) : document.getElementById(lb))?.textContent?.trim()) return true;
+    if (el.id && (rDoc.querySelector(`label[for="${CSS.escape(el.id)}"]`) || document.querySelector(`label[for="${CSS.escape(el.id)}"]`))?.textContent?.trim()) return true;
+    return Boolean(el.closest('label')?.textContent?.trim() || (el.tagName === 'BUTTON' && el.textContent?.trim()) || el.getAttribute('title')?.trim());
+  };
+  const unlabeledControls = [], clippedButtons = [], contrastWarnings = []; const innerChecks = {};
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('button, input:not([type="hidden"]), select, textarea')) {
+      if (!isVisible(el)) continue;
+      if (!hasAccName(el, root)) unlabeledControls.push({ tag: el.tagName.toLowerCase(), id: el.id || '', className: el.className || '' });
+      if (el.tagName === 'BUTTON' && getComputedStyle(el).overflowX === 'hidden' && el.scrollWidth > el.clientWidth + 2) clippedButtons.push({ text: el.textContent?.trim().slice(0, 40) });
+    }
+    for (const dlg of root.querySelectorAll('[role="dialog"]')) { if (isVisible(dlg) && dlg.getAttribute('aria-modal') !== 'true') unlabeledControls.push({ tag: 'dialog-missing-aria-modal' }); }
+    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label']) {
+      const n = root.querySelector(sel); if (!n || !isVisible(n)) continue;
+      const bg = effectiveBg(n), fg = blend(parseRgba(getComputedStyle(n).color), bg), fs = parseFloat(getComputedStyle(n).fontSize || '14');
+      const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
+      if (ratio < minRatio) contrastWarnings.push({ selector: sel, ratio, minRatio });
+    }
+    const si = root.querySelector('.hg-search-input'), sc = root.querySelector('.hg-search-clear');
+    if (si && sc && isBoxRendered(si) && isBoxRendered(sc)) {
+      const ir = si.getBoundingClientRect(), cr = sc.getBoundingClientRect();
+      innerChecks.searchClearInside = { withinHorizontalBounds: cr.left >= ir.left && cr.right <= ir.right + 1, withinVerticalBounds: cr.top >= ir.top - 1 && cr.bottom <= ir.bottom + 1, centerDeltaY: Number(Math.abs((ir.top + ir.height / 2) - (cr.top + cr.height / 2)).toFixed(2)) };
+    }
+    const ut = root.querySelector('.hg-ups-slider');
+    if (ut && isBoxRendered(ut)) {
+      const tr = ut.getBoundingClientRect(), bs = getComputedStyle(ut, '::before');
+      const tw = parseFloat(bs.width || '0'), th = parseFloat(bs.height || '0'), tl = parseFloat(bs.left || '0'), tt = parseFloat(bs.top || '0');
+      innerChecks.upsToggle = { trackWidth: Number(tr.width.toFixed(1)), trackHeight: Number(tr.height.toFixed(1)), thumbFitsTrack: tw > 0 && th > 0 && tl >= 0 && tt >= 0 && tw <= tr.width && th <= tr.height };
+    }
+    const wv = root.querySelector('.hg-wheel-viewport'), wl = root.querySelector('.hg-wheel-lens'), wc = root.querySelector('.hg-wheel-row.is-center');
+    if (wv && wl && wc && isBoxRendered(wv) && isBoxRendered(wl) && isBoxRendered(wc)) {
+      const vr = wv.getBoundingClientRect(), lr = wl.getBoundingClientRect(), ir = wc.getBoundingClientRect();
+      innerChecks.wheelLensAlignment = { rowCount: wv.querySelectorAll('.hg-wheel-row').length, lensHeight: Number(lr.height.toFixed(1)), itemHeight: Number(ir.height.toFixed(1)), deltaY: Number(Math.abs((lr.top + lr.height/2) - (ir.top + ir.height/2)).toFixed(2)), lensInsideViewport: lr.top >= vr.top - 1 && lr.bottom <= vr.bottom + 1 };
+    }
+    const qf = root.querySelector('.hg-qr-quiet-box');
+    if (qf && isBoxRendered(qf)) innerChecks.qrFrameBg = getComputedStyle(qf).backgroundColor;
+    const cw = root.querySelector('.hg-chart-recessed-well'), cs = root.querySelector('.hg-chart-svg'), cr = root.querySelector('.hg-chart-readout'), csh = root.querySelector('.hg-chart-shell');
+    if (cw && isBoxRendered(cw)) {
+      const wr = cw.getBoundingClientRect(), sr = cs && isBoxRendered(cs) ? cs.getBoundingClientRect() : null, rr = cr && isBoxRendered(cr) ? cr.getBoundingClientRect() : null, sh = csh && isBoxRendered(csh) ? csh.getBoundingClientRect() : wr;
+      innerChecks.chartWell = { width: Math.round(wr.width), height: Math.round(wr.height), svgFitsHorizontally: Boolean(sr && sr.left >= wr.left - 1 && sr.right <= wr.right + 1), readoutFitsHorizontally: Boolean(rr && rr.left >= sh.left - 1 && rr.right <= sh.right + 1) };
+    }
+  }
+  return { htmlLang: document.documentElement.lang, innerWidth: window.innerWidth, scrollWidth: document.documentElement.scrollWidth, horizontalOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth), unlabeledControls, clippedButtons, contrastWarnings, innerChecks };
+})()
+"""
+
+
+def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
+    by_name = {str(c.get("name") or ""): c for c in captures if isinstance(c, dict)}
+    failures: list[str] = []
+
+    def get_inner(screen: str) -> dict[str, Any] | None:
+        cap = by_name.get(screen)
+        if not isinstance(cap, dict):
+            failures.append(f"{screen}: capture missing"); return None
+        inner = cap.get("audit", {}).get("innerChecks") if isinstance(cap.get("audit"), dict) else None
+        if not isinstance(inner, dict):
+            failures.append(f"{screen}: innerChecks missing"); return None
+        return inner
+
+    if (s_in := get_inner("01_pc_app_hub_light")) is not None:
+        sc = s_in.get("searchClearInside")
+        if not isinstance(sc, dict):
+            failures.append("01_pc_app_hub_light: missing searchClearInside probe")
+        elif not sc.get("withinHorizontalBounds") or not sc.get("withinVerticalBounds") or float(sc.get("centerDeltaY", 999)) > 4.0:
+            failures.append(f"01_pc_app_hub_light: invalid searchClearInside ({sc})")
+
+    for dm in ("03_pc_app_shadow_dm_normal_light", "04_pc_app_shadow_dm_ups_emergency_dark", "07_mobile_app_390_dm_ups_dark"):
+        if (di := get_inner(dm)) is None:
+            continue
+        ups, cw = di.get("upsToggle"), di.get("chartWell")
+        if not isinstance(ups, dict) or float(ups.get("trackWidth", 0)) <= 0 or float(ups.get("trackHeight", 0)) <= 0 or not ups.get("thumbFitsTrack"):
+            failures.append(f"{dm}: invalid upsToggle ({ups})")
+        if not isinstance(cw, dict) or int(cw.get("width", 0)) <= 0 or int(cw.get("height", 0)) <= 0 or not cw.get("svgFitsHorizontally") or not cw.get("readoutFitsHorizontally"):
+            failures.append(f"{dm}: invalid chartWell ({cw})")
+
+    if (qi := get_inner("12_desktop_chromium_cloudsync_qr_dark")) is not None:
+        if qi.get("qrFrameBg") != "rgb(255, 255, 255)":
+            failures.append(f"12_desktop_chromium_cloudsync_qr_dark: expected qrFrameBg rgb(255, 255, 255), got {qi.get('qrFrameBg')!r}")
+
+    if (wi := get_inner("13_mobile_chromium_wheel_picker_light")) is not None:
+        w = wi.get("wheelLensAlignment")
+        if not isinstance(w, dict):
+            failures.append("13_mobile_chromium_wheel_picker_light: missing wheelLensAlignment probe")
+        else:
+            dy = w.get("deltaY")
+            if int(w.get("rowCount", 0)) != 5 or float(w.get("lensHeight", 0)) <= 0 or float(w.get("itemHeight", 0)) <= 0 or not w.get("lensInsideViewport"):
+                failures.append(f"13_mobile_chromium_wheel_picker_light: invalid wheel geometry ({w})")
+            elif not isinstance(dy, (int, float)) or float(dy) > 2.0:
+                failures.append(f"13_mobile_chromium_wheel_picker_light: wheel deltaY {dy!r} > 2.0px ({w})")
+    return failures
+
+
+def run_walkthrough(output_dir: Path) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
+    with tempfile.TemporaryDirectory(prefix="ui-smoke-") as tmp:
+        root = Path(tmp)
+        installer, admin_token = build_walkthrough_fixture(root)
+        proxy_tok = "ui-smoke-proxy-secret"
+        pool_mount = root / "pool"
+        for d in ("Photos", "MediaLibrary", "WorkArchive", "Documents"):
+            (pool_mount / "u10001" / "data" / d).mkdir(parents=True, exist_ok=True)
+
+        kw_proxy = {"user_id": "u10001", "admin_users": {"u10001", "10001"}, "dev": False, "trusted_proxy": True, "proxy_token": proxy_tok, "require_account_header": True}
+        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret=admin_token, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
+        hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret=admin_token, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=False, state_dir=root / "h_lan")
+        dm_b = MockDeviceMonitorBackend(root / "dm_st")
+        dm_srv = dm_mod.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=dm_b, ui_dir=REPO_ROOT / "adapters" / "devicemanager" / "ui", **kw_proxy)
+
+        def fake_dk(argv: list[str], _t: float) -> tuple[int, str, str]:
+            v = argv[1] if len(argv) > 1 else ""
+            if v == "ps":
+                return 0, json.dumps({"ID": "99aa", "Names": "miot_central", "Image": "mi:2.4", "State": "running", "Status": "Up", "Ports": "host"}) + "\n" + json.dumps({"ID": "1122", "Names": "jellyfin-hw", "Image": "jellyfin:10", "State": "running", "Status": "Up", "Ports": "8096"}) + "\n", ""
+            if v == "stats":
+                return 0, json.dumps({"Name": "miot_central", "CPUPerc": "0.8%", "MemUsage": "84MiB / 3.7GiB"}) + "\n", ""
+            if v == "inspect":
+                return 0, "99aa|always\n1122|unless-stopped\n", ""
+            if v == "images":
+                return 0, json.dumps({"ID": "sha256:aa", "Repository": "jellyfin/jellyfin", "Tag": "10", "Size": "1GB", "CreatedAt": "2026-11-05 10:00:00 +0000 UTC"}) + "\n", ""
+            return 0, "", ""
+
+        dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
+        pcb_b = PcBackupBackend(state_dir=root / "pcb_s", pool_mount=pool_mount, owner_id="u10001")
+        pcb_b.create_job(pc_name="Studio", source_path=r"D:\Workspace", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
+        pcb_srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", **kw_proxy)
+        wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=lambda _b, a, **_k: (0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""))
+        wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
+        wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
+        wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
+        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
+        qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+        qb_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb_b, ui_dir=REPO_ROOT / "adapters" / "qbittorrent" / "ui", **kw_proxy)
+        mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
+        mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui", **kw_proxy)
+        gw_115 = WalkthroughCloudGateway("115sync")
+        c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui", **kw_proxy)
+        ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui", **kw_proxy)
+        gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port}, proxy_token=proxy_tok)
+
+        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, gw_srv]
+        for s in servers:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+
+        proc: subprocess.Popen[bytes] | None = None
+        ws_url = ""
+        for idx in range(2):
+            prof = root / f"chrome-prof-{idx}"; prof.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.Popen([chrome_bin, "--headless=new", "--remote-debugging-port=0", "--remote-allow-origins=*", f"--user-data-dir={prof}", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-dev-shm-usage", "--password-store=basic", "--use-mock-keychain", "--disable-sync", "--disable-extensions", "--disable-gpu", "--no-sandbox", "--hide-scrollbars", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            port_f, dl, cdp_p = prof / "DevToolsActivePort", time.time() + 45.0, None
+            while time.time() < dl and proc.poll() is None:
+                if cdp_p is None and port_f.is_file():
+                    lines = port_f.read_text(encoding="utf-8").splitlines()
+                    cdp_p = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
+                if cdp_p is not None:
+                    try:
+                        with _NO_PROXY_OPEN(f"http://127.0.0.1:{cdp_p}/json/list", timeout=2.0) as r:
+                            pts = [t for t in json.loads(r.read().decode("utf-8")) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                            if pts:
+                                ws_url = str(pts[0]["webSocketDebuggerUrl"]); break
+                    except Exception:
+                        pass
+                time.sleep(0.2)
+            if ws_url:
+                break
+            proc.terminate(); proc.wait(timeout=5)
+        if not ws_url or proc is None:
+            for s in servers: s.shutdown(); s.server_close()
+            raise RuntimeError("Timed out waiting for headless Chromium CDP target")
+
+        captures: list[dict[str, Any]] = []
+        cdp: CDPClient | None = None
+        try:
+            cdp = CDPClient(ws_url)
+            cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
+            gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
+
+            def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
+                nonlocal cur_w; cur_w = w
+                cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": dpr, "mobile": mob, "screenWidth": w, "screenHeight": h})
+                cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5} if mob else {"enabled": False})
+                cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+
+            def set_theme(t: str) -> None:
+                cdp.eval_js(f"(()=>{{try{{localStorage.setItem('xiaomi_nas_ui_theme',{json.dumps(t)})}}catch(e){{}}document.documentElement.setAttribute('data-theme',{json.dumps(t)});window.dispatchEvent(new CustomEvent('hg-theme-change',{{detail:{{mode:{json.dumps(t)}}}}}));const mpv=document.getElementById('managedPluginView');if(mpv){{mpv.setAttribute('data-theme',{json.dumps(t)});mpv.shadowRoot?.querySelector('.dm-shell')?.setAttribute('data-theme',{json.dumps(t)});}}}})()")
+                time.sleep(0.18)
+
+            def wait_u(pred: str, sec: float = 12.0) -> bool:
+                dl = time.time() + sec
+                while time.time() < dl:
+                    if cdp.eval_js(pred): return True
+                    time.sleep(0.12)
+                raise TimeoutError(f"Walkthrough timed out waiting for: {pred}")
+
+            def nav(url: str, sel: str = ".hg-topbar") -> None:
+                cdp.call("Page.navigate", {"url": url})
+                wait_u(f"document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(sel)}))")
+                time.sleep(0.22)
+
+            def snap(name: str, env_id: str, full: bool = False) -> None:
+                p = output_dir / f"{name}.png"
+                cdp.screenshot(p, full_page=full)
+                pr = cdp.eval_js(AUDIT_PROBE_JS)
+                pr["requestedWidth"] = cur_w
+                pr["horizontalOverflowPx"] = max(int(pr["horizontalOverflowPx"]), max(0, int(pr["innerWidth"]) - cur_w))
+                captures.append({"name": name, "environment": env_id, "screenshot": str(p), "audit": pr})
+
+            def esc() -> None:
+                for t in ("keyDown", "keyUp"): cdp.call("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.15)
+
+            app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
+
+            # ENV 1: PC Xiaomi App (/C:/plugin/... + 20px host font + Shadow DOM)
+            set_env(1280, 800, 1.25, False, "light")
+            nav(f"http://127.0.0.1:{gw_p}/C:/plugin/10001/pluginhub/index.html", "#pluginGrid")
+            cdp.eval_js("document.documentElement.style.fontSize = '20px';"); set_theme("light")
+            cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
+            snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
+            cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
+            cdp.eval_js("document.getElementById('hg-uninstall-trigger-dockerctl')?.click()"); time.sleep(0.2)
+            snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
+
+            dm_b.emergency_ups = False
+            cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"devicemanager\"] .hg-btn-open-main')?.click()")
+            wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('#drivesList')?.textContent.includes('WDC'))")
+            set_theme("light")
+            cdp.eval_js("(()=>{const s=document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-svg');if(s){const r=s.getBoundingClientRect();s.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.right-4,clientY:r.top+r.height/2}));}})()")
+            time.sleep(0.18)
+            snap("03_pc_app_shadow_dm_normal_light", "pc_xiaomi_app", full=True)
+
+            dm_b.emergency_ups = True
+            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()"); time.sleep(0.3)
+            set_theme("dark")
+            snap("04_pc_app_shadow_dm_ups_emergency_dark", "pc_xiaomi_app", full=True)
+            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('returnToMarket')?.click()")
+            wait_u("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 5.0)
+
+            set_theme("light")
+            cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"dockerctl\"] .hg-btn-open-main')?.click()")
+            inline_ok = wait_u("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame') && document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]'))")
+            single_topbar = bool(inline_ok and cdp.eval_js("Boolean(document.getElementById('managedPluginView')?.shadowRoot && !document.getElementById('managedPluginView').shadowRoot.querySelector('.managed-plugin-bar') && document.getElementById('managedPluginView').shadowRoot.querySelector('[data-return-to-market]'))"))
+            snap("05_pc_app_inline_dockerctl_light", "pc_xiaomi_app")
+            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-return-to-market]')?.click()")
+            return_closed = wait_u("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 6.0)
+
+            # ENV 2: Mobile Xiaomi App WebView
+            set_env(360, 780, 3.0, True, "light")
+            nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/index.html", "#pluginGrid"); set_theme("light")
+            snap("06_mobile_app_360_hub_light", "mobile_xiaomi_app", full=True)
+
+            set_env(390, 844, 3.0, True, "dark")
+            nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark"); time.sleep(0.25)
+            snap("07_mobile_app_390_dm_ups_dark", "mobile_xiaomi_app", full=True)
+
+            # ENV 3: Desktop Chromium LAN Direct + Standalone Workbenches
+            set_env(1440, 900, 1.0, False, "light")
+            nav(f"http://127.0.0.1:{lan_p}/", ".hg-lan-auth-card"); set_theme("light")
+            cdp.eval_js("document.documentElement.classList.add('no-backdrop-blur');")
+            snap("08_desktop_chromium_lan_login_light", "desktop_chromium")
+            cdp.eval_js("document.documentElement.classList.remove('no-backdrop-blur');")
+            cdp.eval_js("(()=>{const u=document.getElementById('lan-user-id');if(u){u.focus();u.select();}})()")
+            cdp.call("Input.insertText", {"text": "u10001"})
+            cdp.eval_js("document.getElementById('lan-admin-token')?.focus()"); cdp.call("Input.insertText", {"text": admin_token})
+            cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
+            wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
+
+            nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
+            snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
+
+            nav(app_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']"); set_theme("light")
+            cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
+            cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-dialog\"] [role=\"option\"]'))", 6.0)
+            snap("10_desktop_chromium_webdav_nested_modal_light", "desktop_chromium"); esc()
+            nested_escape = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"))
+
+            nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
+            snap("11_desktop_chromium_download_dark", "desktop_chromium", full=True)
+
+            nav(app_url("115sync"), "[data-testid='cloudsync-appid-input']"); set_theme("dark")
+            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-appid-input\"]')?.focus()"); cdp.call("Input.insertText", {"text": "115-open-884210"})
+            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-verify-continue-btn\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"cloudsync-qr-quiet-box\"] svg path'))", 6.0)
+            snap("12_desktop_chromium_cloudsync_qr_dark", "desktop_chromium", full=True)
+            gw_115.next_poll_result = {"status": "authorized", "accountId": "115-acct", "accountName": "主账号", "accessToken": "wt-tok", "refreshToken": "wt-ref"}
+            cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-qr-poll-btn\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"cloudsync-connected-badge\"]'))", 6.0)
+            cdp.eval_js("document.getElementById('cloudsync-open-logout-modal-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"cloudsync-logout-wipe-checkbox\"]'))", 5.0)
+
+            # ENV 4: Mobile Chromium (Wheel Picker + Mobile PCBackup)
+            set_env(390, 844, 3.0, True, "light")
+            nav(app_url("dockerctl"), "[data-testid='docker-tab-images']"); set_theme("light")
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-images\"]')?.click()"); time.sleep(0.18)
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-trigger\"]')?.click()"); time.sleep(0.22)
+            snap("13_mobile_chromium_wheel_picker_light", "mobile_chromium")
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-cancel\"]')?.click()")
+
+            nav(app_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card"); set_theme("light")
+            snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
+
+            summary = {"generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "chromeBinary": chrome_bin, "captureCount": len(captures), "iframeSingleTopbarVerified": single_topbar, "iframeM5cReturnClosed": bool(return_closed), "nestedEscapeSingleLayerDismissal": nested_escape, "consoleErrors": cdp.console_errors, "pageErrors": cdp.page_errors, "innerCheckFailures": validate_expected_inner_checks(captures), "captures": captures}
+            (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            return summary
+        finally:
+            if cdp is not None: cdp.close()
+            proc.terminate()
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: proc.kill()
+            for s in servers: s.shutdown(); s.server_close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=Path(tempfile.gettempdir()) / "ui-smoke-screenshots")
+    parser.add_argument("--strict", action="store_true")
+    args = parser.parse_args()
+    summary = run_walkthrough(args.output_dir)
+    ov = sum(1 for c in summary["captures"] if c["audit"]["horizontalOverflowPx"] > 0)
+    un = sum(len(c["audit"]["unlabeledControls"]) for c in summary["captures"])
+    cl = sum(len(c["audit"]["clippedButtons"]) for c in summary["captures"])
+    cw = sum(len(c["audit"]["contrastWarnings"]) for c in summary["captures"])
+    in_fail = list(summary.get("innerCheckFailures") or [])
+    print(json.dumps({"captureCount": summary["captureCount"], "iframeSingleTopbarVerified": summary["iframeSingleTopbarVerified"], "iframeM5cReturnClosed": summary["iframeM5cReturnClosed"], "nestedEscapeSingleLayerDismissal": summary["nestedEscapeSingleLayerDismissal"], "consoleErrorCount": len(summary["consoleErrors"]), "pageErrorCount": len(summary["pageErrors"]), "overflowScreens": ov, "unlabeledControlInstances": un, "clippedButtonInstances": cl, "contrastWarningInstances": cw, "innerCheckFailureCount": len(in_fail), "innerCheckFailures": in_fail, "summaryFile": str(args.output_dir / "summary.json")}, ensure_ascii=False, indent=2))
+    if args.strict and (not summary["iframeSingleTopbarVerified"] or not summary["iframeM5cReturnClosed"] or not summary["nestedEscapeSingleLayerDismissal"] or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

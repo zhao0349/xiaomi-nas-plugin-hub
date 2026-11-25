@@ -4,11 +4,11 @@
 
 ## 1. 当前基线与状态
 
-- **代码基线**：`main`（截至 PR #32 / #33 / #34 已合并）；当前特性分支 `refactor/p0-security-slimming-and-compose-trust`（PR #35）已完成 P0 安全瘦身、`dockerctl` 信任链路收敛、开发期零兼容清理与两档受控清理能力改造。
+- **代码基线**：`main`（截至 PR #32 / #33 / #34 已合并）；当前特性分支 `refactor/p0-security-slimming-and-compose-trust`（PR #35）已完成 P0 安全瘦身、`dockerctl` 信任链路收敛、开发期零兼容清理、两档受控清理能力改造及全仓测试组件化瘦身（清理多轮审计堆砌用例并合并精简至 10 个核心 Python 测试模块与 5 个前端单测文件及 `scripts/ui_smoke_walkthrough.py`）。
 - **当前阶段**：P0（等待 PR #35 审阅合流及机主授权后的 RP05 全新洁净真机部署与长期自用验证，见 `docs/ROADMAP.md`）
 - **基线验证边界**：
   - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
-  - **离线 / CI 验证（本次 PR #35 重构）**：已移除动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容与旧版迁移接管代码（仅保留单机主口令认证与 `lan-auth.json` 严格三键 schema）；完成 `dockerctl` Compose 二进制全链路信任收敛与 `miot_central` 重启显式确认；实现安装/卸载默认保留与两档可控清理（CLI `--clean-config` / `--clean-all`、API `confirmClean=true` 门禁及前端卸载确认弹窗选项），并通过本地单测与构建门禁验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
+  - **离线 / CI 验证（本次 PR #35 重构）**：已移除动态风险评分、持久化 root SSH 熔断、额外多因素认证（MFA）/Passkey/AAL2/Step-up 及开发期历史兼容与旧版迁移接管代码（仅保留单机主口令认证与 `lan-auth.json` 严格三键 schema）；完成 `dockerctl` Compose 二进制全链路信任收敛与 `miot_central` 重启显式确认；实现安装/卸载默认保留与两档可控清理（CLI `--clean-config` / `--clean-all`、API `confirmClean=true` 门禁及前端卸载确认弹窗选项）；完成测试套件与 UI 巡检脚本瘦身，并通过本地单测、构建门禁及 Linux CI 验证；**瘦身后新版本尚未在 RP05 真机部署或实机验收**。
 
 ## 2. 正在推进的任务
 
