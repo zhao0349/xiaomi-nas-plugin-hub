@@ -117,10 +117,21 @@ jobs:
           }
           JSON
 
+          PUB_FP=$(tr -d '[:space:]' < "${WORK_DIR}/catalog/repository-public.sha256")
+          sh scripts/deploy.sh preflight --root "${NAS_ROOT}" --json
+          sh scripts/deploy.sh install \
+            --user-id u10001 \
+            --catalog "${WORK_DIR}/catalog" \
+            --public-key-sha256 "${PUB_FP}" \
+            --root "${NAS_ROOT}" \
+            --json
+          test -s "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem"
+          test -x "${NAS_ROOT}/data/plugin/plugin-hub/current/scripts/deploy.sh"
+
           for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
             python3 -m hub.cli \
-              --catalog-dir "${WORK_DIR}/catalog" \
-              --public-key "${WORK_DIR}/catalog/repository-public.pem" \
+              --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
+              --public-key "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem" \
               --user-id u10001 \
               --root "${NAS_ROOT}" \
               --no-system \
@@ -135,18 +146,12 @@ jobs:
             test -s "${plugin_root}/native-access.json"
           done
 
-          # Simulate reboot wipe of volatile paths and run deployed hub.cli restore
+          # Simulate reboot wipe of volatile paths and run deployed repair entrypoint
           rm -rf "${NAS_ROOT}/home/u10001/plugin" "${NAS_ROOT}/data/plugin/www/u10001"
-          (
-            cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
-            python3 -m hub.cli \
-              --catalog-dir "${WORK_DIR}/catalog" \
-              --public-key "${WORK_DIR}/catalog/repository-public.pem" \
-              --user-id u10001 \
-              --root "${NAS_ROOT}" \
-              --no-system \
-              restore
-          )
+          sh "${NAS_ROOT}/data/plugin/plugin-hub/current/scripts/deploy.sh" repair \
+            --user-id u10001 \
+            --root "${NAS_ROOT}" \
+            --json
 
           for ui_key in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
             test -f "${NAS_ROOT}/data/plugin/www/u10001/${ui_key}/index.html"
@@ -154,10 +159,19 @@ jobs:
           done
 
           python3 -m hub.cli \
-            --catalog-dir "${WORK_DIR}/catalog" \
-            --public-key "${WORK_DIR}/catalog/repository-public.pem" \
+            --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
+            --public-key "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem" \
             --user-id u10001 \
             --root "${NAS_ROOT}" \
             --no-system \
             status > "${WORK_DIR}/status.json"
           python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 8 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"
+
+          python3 -m hub.cli \
+            --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
+            --public-key "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem" \
+            --user-id u10001 \
+            --root "${NAS_ROOT}" \
+            --no-system \
+            diagnostics --output "${WORK_DIR}/diagnostics.json"
+          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 1; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert len(d["plugins"]["packages"]) == 8' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
