@@ -6,6 +6,7 @@ import {
   acceptChannelResponse,
   canStartChannelPoll,
   completeChannelRequest,
+  computeChartPopoverLayout,
   createPollingSequenceTracker,
   deriveChartGeometry,
   deriveDockerContainerModel,
@@ -17,6 +18,8 @@ import {
   findNearestPointByX,
   invalidateChannelInFlight,
   issueChannelRequest,
+  mapClientXToChartX,
+  reconcileActiveInspectionPoint,
   reconcileSelectedPoint,
   shouldReportChannelError,
   type HistoryPoint,
@@ -218,6 +221,35 @@ describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', ()
     );
     assert.equal(nonFinite.plottedPoints.length, 2);
     assert.doesNotMatch(nonFinite.linePath, /NaN|Infinity/);
+
+    // Inspection popover returns null when dismissed and clamps inside dynamic chart bounds
+    assert.equal(reconcileActiveInspectionPoint(g2.plottedPoints, null, null), null);
+    assert.equal(reconcileActiveInspectionPoint(g2.plottedPoints, pts[1].at, null)?.value, 34.0);
+    assert.equal(reconcileActiveInspectionPoint(g2.plottedPoints, null, pts[2].at)?.value, 22.1);
+
+    const ctmMapped = mapClientXToChartX(
+      520,
+      {
+        getScreenCTM: () => ({
+          inverse: () => ({ a: 1, e: -120 }),
+        }),
+      },
+      null,
+      760,
+    );
+    assert.equal(ctmMapped, 400);
+
+    const rectMapped = mapClientXToChartX(310, null, { left: 100, width: 420 }, 840);
+    assert.equal(rectMapped, 420);
+
+    assert.deepEqual(
+      computeChartPopoverLayout({ dotX: 20, dotY: 16, chartWidth: 600, chartHeight: 230 }),
+      { leftPx: 6, topPx: 28, placement: 'below' },
+    );
+    assert.deepEqual(
+      computeChartPopoverLayout({ dotX: 590, dotY: 150, chartWidth: 600, chartHeight: 230 }),
+      { leftPx: 430, topPx: 74, placement: 'above' },
+    );
   });
 });
 
