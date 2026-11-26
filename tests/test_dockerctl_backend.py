@@ -1032,12 +1032,80 @@ class DockerCtlBackendTest(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
-                # Out-of-sandbox paths are NEVER auto-mkdir'd; data pool path WAS created; AST preserved privileged features
+                # Out-of-sandbox paths are NEVER auto-mkdir'd; data pool path WAS created; AST preserved privileged features & locked create_host_path=False
                 self.assertTrue((data_root / "Apps" / "portainer").is_dir())
                 deployed_doc = json.loads((cmp_dir / "host-app" / "compose.yaml").read_text(encoding="utf-8"))
                 self.assertTrue(deployed_doc["services"]["portainer"]["privileged"])
                 self.assertEqual(deployed_doc["services"]["portainer"]["network_mode"], "host")
                 self.assertEqual(deployed_doc["volumes"]["ext_shared"], {"external": True})
+                portainer_vols = deployed_doc["services"]["portainer"]["volumes"]
+                self.assertIn(
+                    {"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock", "bind": {"create_host_path": False}},
+                    portainer_vols,
+                )
+                self.assertIn(
+                    {"type": "bind", "source": out_of_sandbox_posix, "target": "/host-custom", "read_only": False, "bind": {"propagation": "rslave", "create_host_path": False}},
+                    portainer_vols,
+                )
+
+                # Short/long bind syntax preserves selinux & consistency while locking create_host_path=False and rejecting nocopy/create_host_path=True
+                bind_opt_findings: list[dict[str, Any]] = []
+                rewritten_bind = json.loads(
+                    dockerctl_service.audit_and_rewrite_compose_yaml(
+                        "services:\n"
+                        "  app:\n"
+                        "    image: alpine:3.20\n"
+                        "    volumes:\n"
+                        f"      - {out_of_sandbox_posix}/short:/short:ro,z,delegated\n"
+                        "      - type: bind\n"
+                        f"        source: {out_of_sandbox_posix}/long\n"
+                        "        target: /long\n"
+                        "        consistency: cached\n"
+                        "        bind:\n"
+                        "          selinux: Z\n"
+                        "          propagation: private\n",
+                        dk.sandbox,
+                        stack_name="bind-opts",
+                        create_host_dirs=False,
+                        allow_host_privilege=True,
+                        out_host_privilege_findings=bind_opt_findings,
+                    )
+                )
+                self.assertEqual(
+                    rewritten_bind["services"]["app"]["volumes"],
+                    [
+                        {
+                            "type": "bind",
+                            "source": f"{out_of_sandbox_posix}/short",
+                            "target": "/short",
+                            "read_only": True,
+                            "consistency": "delegated",
+                            "bind": {"selinux": "z", "create_host_path": False},
+                        },
+                        {
+                            "type": "bind",
+                            "source": f"{out_of_sandbox_posix}/long",
+                            "target": "/long",
+                            "consistency": "cached",
+                            "bind": {"propagation": "private", "selinux": "Z", "create_host_path": False},
+                        },
+                    ],
+                )
+                for bad_bind_yml in (
+                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - {out_of_sandbox_posix}:/bad:nocopy\n",
+                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        bind:\n          create_host_path: true\n",
+                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        bind:\n          selinux: invalid\n",
+                    f"services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: {out_of_sandbox_posix}\n        target: /bad\n        consistency: invalid\n",
+                ):
+                    with self.assertRaises(SecurityBoundaryError) as ctx_bad_bind:
+                        dockerctl_service.audit_and_rewrite_compose_yaml(
+                            bad_bind_yml,
+                            dk.sandbox,
+                            stack_name="bad-bind",
+                            create_host_dirs=False,
+                            allow_host_privilege=True,
+                        )
+                    self.assertEqual(ctx_bad_bind.exception.code, "INVALID_VOLUME_SPEC")
 
             with self.subTest("permanent_hard_red_lines_remain_blocked_even_under_enabled"):
                 try:

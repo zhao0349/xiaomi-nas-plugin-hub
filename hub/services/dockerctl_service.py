@@ -1479,6 +1479,60 @@ def _assert_no_control_chars(node: Any, *, field_name: str) -> None:
             _assert_no_control_chars(v, field_name=f"{field_name}.{k}")
 
 
+def _parse_short_bind_mode_tokens(
+    mode_tokens: list[str],
+) -> tuple[bool | None, dict[str, Any], str | None]:
+    read_only_opt: bool | None = None
+    bind_opt: dict[str, Any] = {"create_host_path": False}
+    consistency_opt: str | None = None
+    for tok in mode_tokens:
+        if tok == "nocopy":
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "宿主机绑定挂载不支持 nocopy 选项（仅适用于命名卷）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if tok in ("ro", "rw"):
+            val = tok == "ro"
+            if read_only_opt is not None and read_only_opt != val:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "卷挂载模式不能同时指定 ro 与 rw",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            read_only_opt = val
+            continue
+        if tok in ("rprivate", "private", "rshared", "shared", "rslave", "slave"):
+            prev_prop = bind_opt.get("propagation")
+            if prev_prop is not None and prev_prop != tok:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "卷挂载模式不能同时指定多个冲突的 propagation 选项",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            bind_opt["propagation"] = tok
+            continue
+        if tok in ("z", "Z"):
+            prev_sel = bind_opt.get("selinux")
+            if prev_sel is not None and prev_sel != tok:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "卷挂载模式不能同时指定 z 与 Z SELinux 选项",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            bind_opt["selinux"] = tok
+            continue
+        if tok in ("cached", "delegated", "consistent"):
+            if consistency_opt is not None and consistency_opt != tok:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "卷挂载模式不能同时指定多个冲突的 consistency 选项",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            consistency_opt = tok
+    return read_only_opt, bind_opt, consistency_opt
+
+
 def _audit_and_rewrite_service_volume(
     vol_entry: Any,
     declared_named_volumes: set[str],
@@ -1543,6 +1597,13 @@ def _audit_and_rewrite_service_volume(
         if NAMED_VOLUME_RE.fullmatch(src_spec) and src_spec in declared_named_volumes:
             return f"{src_spec}:{dst_spec}{mode_suffix}"
 
+        if "nocopy" in mode_tokens:
+            raise SecurityBoundaryError(
+                "INVALID_VOLUME_SPEC",
+                "宿主机绑定挂载不支持 nocopy 选项（仅适用于命名卷）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
         unescaped_src = _unescape_compose_dollars(src_spec)
         try:
             norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(unescaped_src)
@@ -1557,6 +1618,17 @@ def _audit_and_rewrite_service_volume(
                     "SYSTEM_MOUNT_DENIED",
                     f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
                 ) from exc
+            read_only_opt, bind_opt, consistency_opt = _parse_short_bind_mode_tokens(mode_tokens)
+            out_host_bind: dict[str, Any] = {
+                "type": "bind",
+                "source": _escape_compose_dollars(norm_host),
+                "target": dst_spec,
+                "bind": bind_opt,
+            }
+            if read_only_opt is not None:
+                out_host_bind["read_only"] = read_only_opt
+            if consistency_opt is not None:
+                out_host_bind["consistency"] = consistency_opt
             if findings is not None:
                 findings.add(
                     "host_bind_mounts",
@@ -1567,7 +1639,7 @@ def _audit_and_rewrite_service_volume(
                         owner_id=sandbox.owner_id,
                     ),
                 )
-            return f"{_escape_compose_dollars(norm_host)}:{dst_spec}{mode_suffix}"
+            return out_host_bind
 
         pending_host_dirs.append(norm_logical)
         return f"{_escape_compose_dollars(host_resolved.as_posix())}:{dst_spec}{mode_suffix}"
@@ -1600,11 +1672,31 @@ def _audit_and_rewrite_service_volume(
                 "容器内挂载 target 必须以 / 开头",
                 int(HTTPStatus.BAD_REQUEST),
             )
+        consistency_val: str | None = None
+        if allow_host_privilege and "consistency" in vol_entry and vol_entry["consistency"] is not None:
+            raw_cons = vol_entry["consistency"]
+            if not isinstance(raw_cons, str) or raw_cons.strip().lower() not in (
+                "consistent",
+                "cached",
+                "delegated",
+            ):
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "volumes[].consistency 仅支持 consistent、cached 或 delegated",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            consistency_val = raw_cons.strip().lower()
         if v_type == "tmpfs":
             if "source" in vol_entry and vol_entry["source"] not in (None, ""):
                 raise SecurityBoundaryError(
                     "INVALID_VOLUME_SPEC",
                     "tmpfs 挂载不允许指定宿主机 source",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if consistency_val is not None:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "tmpfs 挂载不支持 consistency 属性",
                     int(HTTPStatus.BAD_REQUEST),
                 )
             out_tmpfs: dict[str, Any] = {"type": "tmpfs", "target": target}
@@ -1629,6 +1721,8 @@ def _audit_and_rewrite_service_volume(
                     vol_entry["read_only"],
                     field_name="volumes[].read_only",
                 )
+            if consistency_val is not None:
+                out_v["consistency"] = consistency_val
             if allow_host_privilege and isinstance(vol_entry.get("volume"), dict):
                 _assert_no_control_chars(vol_entry["volume"], field_name="volumes[].volume")
                 out_v["volume"] = dict(vol_entry["volume"])
@@ -1656,6 +1750,11 @@ def _audit_and_rewrite_service_volume(
                     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes[].bind.propagation 非法", int(HTTPStatus.BAD_REQUEST))
                 clean_bind_opt["propagation"] = prop
                 bind_tokens.append(prop)
+            if "selinux" in raw_bind_opt and raw_bind_opt["selinux"] is not None:
+                raw_sel = raw_bind_opt["selinux"]
+                if not isinstance(raw_sel, str) or raw_sel.strip() not in ("z", "Z"):
+                    raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes[].bind.selinux 仅允许 z 或 Z", int(HTTPStatus.BAD_REQUEST))
+                clean_bind_opt["selinux"] = raw_sel.strip()
             if "create_host_path" in raw_bind_opt:
                 clean_bind_opt["create_host_path"] = _parse_strict_yaml_bool(
                     raw_bind_opt["create_host_path"],
@@ -1676,18 +1775,27 @@ def _audit_and_rewrite_service_volume(
                     "SYSTEM_MOUNT_DENIED",
                     f"禁止挂载机主外挂数据池之外的宿主机路径: {exc.message}",
                 ) from exc
+            if clean_bind_opt is not None and clean_bind_opt.get("create_host_path") is True:
+                raise SecurityBoundaryError(
+                    "INVALID_VOLUME_SPEC",
+                    "数据池之外的宿主机挂载禁止启用 bind.create_host_path=true，请先在宿主机手动准备目标路径",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            bind_out = dict(clean_bind_opt) if clean_bind_opt is not None else {}
+            bind_out["create_host_path"] = False
             out_host_bind: dict[str, Any] = {
                 "type": "bind",
                 "source": _escape_compose_dollars(norm_host),
                 "target": target,
+                "bind": bind_out,
             }
             if "read_only" in vol_entry:
                 out_host_bind["read_only"] = _parse_strict_yaml_bool(
                     vol_entry["read_only"],
                     field_name="volumes[].read_only",
                 )
-            if clean_bind_opt is not None:
-                out_host_bind["bind"] = clean_bind_opt
+            if consistency_val is not None:
+                out_host_bind["consistency"] = consistency_val
             if findings is not None:
                 ro_tag = ":ro" if out_host_bind.get("read_only") else ""
                 findings.add(
@@ -1714,6 +1822,8 @@ def _audit_and_rewrite_service_volume(
             )
         if clean_bind_opt is not None:
             out_bind["bind"] = clean_bind_opt
+        if consistency_val is not None:
+            out_bind["consistency"] = consistency_val
         return out_bind
 
     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes 条目必须为字符串或映射对象", int(HTTPStatus.BAD_REQUEST))
