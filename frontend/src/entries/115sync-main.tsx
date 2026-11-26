@@ -5,7 +5,6 @@ mountStandaloneWorkbench(
   {
     pluginId: '115sync',
     label: '115 云备份',
-    subtitle: 'App ID 先验后存 · 扫码静区 · 账号隔离 · 双级原地退出确认',
     icon: 'plugin-backup',
     port: 18115,
   },

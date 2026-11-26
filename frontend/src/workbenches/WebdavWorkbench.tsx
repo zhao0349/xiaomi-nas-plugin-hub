@@ -605,9 +605,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
             </span>
             <div>
               <h3 className="hg-dm-panel-title">WebDAV 文件桥与双向同步任务</h3>
-              <p className="hg-dm-panel-kicker">
-                提供本地 HTTPS WebDAV 挂载点与远端 WebDAV 存储节点双向定时同步
-              </p>
             </div>
           </div>
 

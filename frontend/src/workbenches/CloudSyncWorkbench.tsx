@@ -775,9 +775,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
-                  <p className="hg-dm-panel-kicker">
-                    配置 {providerMeta.providerName} 开放平台 App ID（先验证、后落盘，验证失败绝不覆盖原配置）
-                  </p>
                 </div>
               </div>
 
@@ -935,9 +932,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <h3 className="hg-dm-panel-title" data-testid="cloudsync-connect-heading">
                     {providerMeta.connectHeading}
                   </h3>
-                  <p className="hg-dm-panel-kicker hg-tabular-nums">
-                    当前使用 App ID：{state.savedAppId}
-                  </p>
+                  <div className="hg-status-chip hg-tabular-nums" style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    当前 App ID：{state.savedAppId}
+                  </div>
                 </div>
               </div>
 
@@ -1153,10 +1150,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
-                  <p className="hg-dm-panel-kicker hg-tabular-nums" data-testid="cloudsync-active-account-name">
+                  <div
+                    className="hg-status-chip hg-tabular-nums"
+                    style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)' }}
+                    data-testid="cloudsync-active-account-name"
+                  >
                     当前账号：{state.activeAccount.accountName} · 容量 {state.activeAccount.quotaUsedText} /{' '}
                     {state.activeAccount.quotaTotalText} · App ID: {state.savedAppId}
-                  </p>
+                  </div>
                 </div>
               </div>
 
@@ -1295,7 +1296,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     <div>
                       <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
                       {exc.accountName ? (
-                        <p className="hg-dm-panel-kicker">关联账号：{exc.accountName}</p>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                          关联账号：{exc.accountName}
+                        </div>
                       ) : null}
                     </div>
                   </div>
@@ -1350,9 +1353,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             </span>
             <div>
               <h3 className="hg-dm-panel-title">同步任务列表</h3>
-              <p className="hg-dm-panel-kicker">
-                按当前登录网盘账号 (`account_id`) 严格隔离展示，绝不跨账号混显任务记录
-              </p>
             </div>
           </div>
         </div>

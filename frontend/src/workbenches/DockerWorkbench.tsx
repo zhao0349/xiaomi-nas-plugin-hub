@@ -1583,10 +1583,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </div>
               {hostPrivPanelOpen ? (
                 <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
-                  <p className="hg-dm-panel-kicker">
+                  <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
                     开启后将放宽 privileged、宿主机网络/命名空间 (host network/pid/ipc)、设备节点 (devices)、内核能力 (cap_add)、数据池外路径挂载，以及非官方摘要自定义 Compose 二进制的安装与执行；高影响操作仍须二次确认，/data/docker、/nas/pool0/*/bak 与 miot_central 停删红线始终保留。
                   </p>
-                  <p className="hg-dm-panel-kicker">
+                  <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
                     信任边界：一旦赋予等效宿主机 root 的容器能力（如 Docker Socket 或 privileged），容器进程本身可绕过管理接口；撤销仅恢复普通编排门禁与禁用非官方 Compose，不会自动停止既有容器。
                   </p>
                   <div className="hg-wb-actions">
@@ -1674,17 +1674,34 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                                 ? 'Compose 引擎 · 受管二进制未通过可信摘要校验（已禁止执行）'
                                 : `Compose 引擎 · 未安装（推荐在线安装官方 ARM64 ${composeEngine.defaultRelease.version}）`}
                   </h4>
-                  <p className="hg-dm-panel-kicker">
-                    {executionMode === 'demo'
-                      ? '仓库零捆绑二进制；真实设备将按「原生插件 → 受管路径 → 外部二进制」顺序探测并支持按需在线安装。'
-                      : composeEngine?.available
-                        ? `当前生效路径：${composeEngine.binaryPath}${composeEngine.managedDigestTrustSource ? ` · 摘要来源：${formatDigestTrustLabel(composeEngine.managedDigestTrustSource)}` : ''} · 卸载受管引擎时将完整保留既有编排栈与 YAML 配置。`
-                        : composeEngine?.managedInstalled &&
-                            composeEngine.managedTrusted === false
-                          ? composeEngine.managedUntrustedReason ||
-                            '当前受管 Compose 二进制未匹配官方可信 SHA-256，已禁止探测与执行；请重新安装官方版本或卸载受管引擎。'
-                          : `默认官方源锁定 ${composeEngine?.defaultRelease.version ?? 'v2.40.3'}（适配 Docker 20.10.17 / Engine API 1.41），后台异步拉取并校验 SHA-256 与 ELF64 ARM64 头，绝不修改 /data/docker。`}
-                  </p>
+                  {executionMode === 'live' && composeEngine ? (
+                    <div
+                      className="hg-status-strip"
+                      style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
+                    >
+                      {composeEngine.available ? (
+                        <>
+                          <span className="hg-status-chip hg-tabular-nums">
+                            路径：{composeEngine.binaryPath}
+                          </span>
+                          {composeEngine.managedDigestTrustSource ? (
+                            <span className="hg-status-chip">
+                              摘要来源：{formatDigestTrustLabel(composeEngine.managedDigestTrustSource)}
+                            </span>
+                          ) : null}
+                        </>
+                      ) : composeEngine.managedInstalled && composeEngine.managedTrusted === false ? (
+                        <span className="hg-status-chip" style={{ color: 'var(--status-danger-text)' }}>
+                          {composeEngine.managedUntrustedReason ||
+                            '当前受管 Compose 二进制未匹配官方可信 SHA-256，已禁止执行。'}
+                        </span>
+                      ) : (
+                        <span className="hg-status-chip hg-tabular-nums">
+                          目标版本：{composeEngine.defaultRelease.version}（ARM64）
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
                 </div>
                 <div className="hg-wb-actions">
                   <button
@@ -1782,9 +1799,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                         ? `${composeStackName.trim()} · docker-compose.yml`
                         : 'Compose 编排配置 · docker-compose.yml'}
                   </h4>
-                  <p className="hg-dm-panel-kicker">
-                    内嵌高对比度凹陷代码视口 (--surface-recessed)，支持一键校验与热更新
-                  </p>
                 </div>
                 <div className="hg-wb-actions">
                   <button

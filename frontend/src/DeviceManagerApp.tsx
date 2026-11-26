@@ -27,6 +27,8 @@ import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { InteractiveChart } from './components/InteractiveChart';
 import { ProgressBar } from './components/ProgressBar';
 import { ThemeProvider, ThemeSwitch, useTheme } from './components/ThemeProvider';
+import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
+import { detectFrontendHostChannel } from './lib/navigation';
 
 export interface LiveSnapshotPayload {
   ok?: boolean;
@@ -827,6 +829,10 @@ export const DeviceManagerWorkbench: React.FC<{
   }, []);
 
   // Dual-Channel Polling Lifecycle (2s /api/live, 15s /api/details) + visibilitychange pause
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const hostChannel = useMemo(() => detectFrontendHostChannel(), []);
+  useDesktopScrollViewport(hostChannel, shellRef);
+
   useEffect(() => {
     const ctrl = createDeviceManagerRuntimeController({
       basePath,
@@ -1033,9 +1039,6 @@ export const DeviceManagerWorkbench: React.FC<{
           </span>
           <div>
             <h2 className="hg-dm-panel-title">UPS 断电保护（连续 5 分钟自动安全关机）</h2>
-            <p className="hg-dm-panel-kicker">
-              三维正交状态解耦：供电来源 (ADAPTER / UPS) · 硬件健康 (HEALTH / UNHEALTH) · 自动关机策略
-            </p>
           </div>
         </div>
         <span
@@ -1132,10 +1135,13 @@ export const DeviceManagerWorkbench: React.FC<{
 
   return (
     <div
+      ref={shellRef}
       className="hg-app-shell hg-dm-workbench"
       data-page-hidden={pageHidden ? 'true' : 'false'}
+      data-host-channel={hostChannel}
+      data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
     >
-      {/* Top Bar (3-Zone Contract: Brand + Return — Host & Freshness Summary — Theme + Refresh) */}
+      {/* Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
           <div className="hg-brand-zone">
@@ -1159,20 +1165,6 @@ export const DeviceManagerWorkbench: React.FC<{
             <div>
               <h1 className="hg-brand-title">小米 NAS 设备管家</h1>
             </div>
-          </div>
-
-          <div id="hostMeta" className="hg-topbar-meta tabular-nums" aria-live="polite">
-            <span>主机 {live?.hostname || 'Xiaomi-NAS'}</span>
-            <span className="hg-topbar-kernel-detail">
-              <span className="hg-topbar-sep" aria-hidden="true">·</span>
-              <span>内核 {live?.kernel || 'Linux'}</span>
-            </span>
-            <span className="hg-topbar-sep" aria-hidden="true">·</span>
-            <span>已运行 {formatUptimeZh(live?.uptimeSec)}</span>
-            <span className="hg-topbar-sep" aria-hidden="true">·</span>
-            <span id="updatedAtBadge" className="hg-dm-freshness-tag" style={{ flexShrink: 0 }}>
-              {live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
-            </span>
           </div>
 
           <div className="hg-topbar-actions">
@@ -1202,6 +1194,20 @@ export const DeviceManagerWorkbench: React.FC<{
             <span>{channelError}</span>
           </div>
         )}
+        <section
+          id="hostMeta"
+          className="hg-status-strip hg-dm-status-strip tabular-nums"
+          aria-label="设备运行状态"
+          aria-live="polite"
+          data-testid="dm-status-strip"
+        >
+          <span className="hg-status-chip">主机：{live?.hostname || 'Xiaomi-NAS'}</span>
+          <span className="hg-status-chip">内核：{live?.kernel || 'Linux'}</span>
+          <span className="hg-status-chip">已运行：{formatUptimeZh(live?.uptimeSec)}</span>
+          <span id="updatedAtBadge" className="hg-dm-freshness-tag">
+            {live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
+          </span>
+        </section>
         {/* Dynamic Top-Promotion: Render UPS Panel ABOVE overview grid when on battery or UNHEALTH */}
         {upsModel.promotedToTop && renderUpsSection('top-promoted')}
 
@@ -1334,9 +1340,6 @@ export const DeviceManagerWorkbench: React.FC<{
               </span>
               <div>
                 <h2 className="hg-dm-panel-title">24 小时历史趋势</h2>
-                <p className="hg-dm-panel-kicker">
-                  内嵌高对比度凹槽画布 · 支持鼠标悬停十字准星与触控点击锁定采样点
-                </p>
               </div>
             </div>
             <span id="historyMeta" className="hg-dm-cache-tag tabular-nums">
@@ -1362,9 +1365,6 @@ export const DeviceManagerWorkbench: React.FC<{
               </span>
               <div>
                 <h2 className="hg-dm-panel-title">物理硬盘与 SMART 健康（休眠保护）</h2>
-                <p className="hg-dm-panel-kicker">
-                  使用 smartctl -n standby,0 采样，严格保护处于低功耗待机休眠中的机械硬盘
-                </p>
               </div>
             </div>
             <span id="drivesMeta" className="hg-dm-cache-tag tabular-nums">
@@ -1454,9 +1454,6 @@ export const DeviceManagerWorkbench: React.FC<{
               </span>
               <div>
                 <h2 className="hg-dm-panel-title">硬件温度与风扇转速</h2>
-                <p className="hg-dm-panel-kicker">
-                  实时读取 sysfs thermal_zone 与 hwmon 传感器通道
-                </p>
               </div>
             </div>
             <span id="sensorBadge" className="hg-dm-cache-tag tabular-nums">
@@ -1533,9 +1530,6 @@ export const DeviceManagerWorkbench: React.FC<{
               </span>
               <div>
                 <h2 className="hg-dm-panel-title">Docker 容器状态与资源占用</h2>
-                <p className="hg-dm-panel-kicker">
-                  只读展示容器运行状态与实时资源开销，自动识别受保护的 miot_central 系统核心容器
-                </p>
               </div>
             </div>
             <span id="dockerMeta" className="hg-dm-cache-tag tabular-nums">

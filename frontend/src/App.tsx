@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildHubResourceUrl,
   buildLanLoginPayload,
+  detectFrontendHostChannel,
   detectRuntimeCapabilities,
+  formatHostChannelLabel,
   resolveHubBasePrefix,
   resolveLanLogoutOutcome,
 } from './lib/navigation';
@@ -30,6 +32,7 @@ import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard, type PluginCardBusyAction } from './components/PluginCard';
+import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
 import {
   buildDiagnosticsEndpoint,
   createPreviewDiagnosticsReport,
@@ -163,6 +166,9 @@ const HubStoreScreen: React.FC = () => {
   );
 
   const capabilities = useMemo(() => detectRuntimeCapabilities(), []);
+  const hostChannel = useMemo(() => detectFrontendHostChannel(), []);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  useDesktopScrollViewport(hostChannel, shellRef);
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') {
@@ -907,8 +913,13 @@ const HubStoreScreen: React.FC = () => {
   );
 
   return (
-    <div className="hg-app-shell">
-      {/* Sticky Top Bar (3-Zone Contract: Brand Wordmark — Metadata Summary — Theme & Refresh Actions) */}
+    <div
+      ref={shellRef}
+      className="hg-app-shell"
+      data-host-channel={hostChannel}
+      data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
+    >
+      {/* Sticky Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
           {/* Zone 1: Brand Wordmark */}
@@ -919,21 +930,7 @@ const HubStoreScreen: React.FC = () => {
             <h1 className="hg-brand-title">小米 NAS 社区插件中心</h1>
           </div>
 
-          {/* Zone 2: Clean Inline Status Summary (Unboxed Typography) */}
-          <div className="hg-topbar-meta" aria-live="polite">
-            <span className="tabular-nums">
-              已安装 {installedCount} / {catalog.packages.length} 款插件
-            </span>
-            <span className="hg-topbar-sep" aria-hidden="true">·</span>
-            <span>ECDSA P-256 签名校验</span>
-            <span className="hg-topbar-sep" aria-hidden="true">·</span>
-            <span>
-              {capabilities.entryMode === 'app-embedded' ? '小米客户端容器' : '局域网直连视图'}
-              {isPreview ? '（只读预览）' : ''}
-            </span>
-          </div>
-
-          {/* Zone 3: Refresh Action + Compact ··· Overflow Menu (ThemeSwitch, Diagnostics, LAN Logout) */}
+          {/* Zone 2: Refresh Action + Compact ··· Overflow Menu (ThemeSwitch, Diagnostics, LAN Logout) */}
           <div className="hg-topbar-actions">
             <button
               id="refreshBtn"
@@ -1038,6 +1035,22 @@ const HubStoreScreen: React.FC = () => {
                 : '未检测到其它已安装官方应用（官方应用安装与更新完全独立保留）'}
             </span>
           </div>
+        </section>
+
+        <section
+          className="hg-status-strip"
+          aria-label="插件中心运行状态"
+          aria-live="polite"
+          data-testid="hub-status-strip"
+        >
+          <span className="hg-status-chip hg-tabular-nums">
+            已安装 {installedCount} / {catalog.packages.length} 款插件
+          </span>
+          <span className="hg-status-chip">当前通道：{formatHostChannelLabel(hostChannel)}</span>
+          {capabilities.entryMode === 'lan-direct' && !requiresLanLogin ? (
+            <span className="hg-status-chip">已通过管理员会话认证</span>
+          ) : null}
+          {isPreview ? <span className="hg-status-chip">只读预览模式</span> : null}
         </section>
 
         {/* Direct LAN Authentication Form when accessed without App CGI session */}

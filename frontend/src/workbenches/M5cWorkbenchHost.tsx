@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
 import { ThemeSwitch } from '../components/ThemeProvider';
+import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
+import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
 import {
   resolveInitialWorkbenchExecutionMode,
   type ManagedM5cPluginId,
@@ -15,7 +17,6 @@ import { WebdavWorkbench } from './WebdavWorkbench';
 export interface M5cPluginWorkbenchMeta {
   id: ManagedM5cPluginId;
   label: string;
-  subtitle: string;
   icon: HyperGlassIconName;
   port: number;
 }
@@ -24,49 +25,42 @@ export const M5C_PLUGIN_METADATA: readonly M5cPluginWorkbenchMeta[] = [
   {
     id: 'dockerctl',
     label: 'Docker 容器管理',
-    subtitle: '容器生命周期 · 镜像排序 · Compose 编排与日志审计',
     icon: 'docker-box',
     port: 9302,
   },
   {
     id: 'pcbackup',
     label: 'PC 增量备份',
-    subtitle: '跨端源目录防呆 · 增量快照 · Type B 完成确认进度条',
     icon: 'pc-sync',
     port: 9303,
   },
   {
     id: 'webdav',
     label: 'WebDAV 同步',
-    subtitle: '多连接配置 · 同步方向动态路径对调 · 双层弹窗目录树',
     icon: 'webdav-lock',
     port: 18120,
   },
   {
     id: 'qbittorrent',
     label: 'qBittorrent 下载',
-    subtitle: 'BT/PT 磁力种子队列 · 1-Tap 状态筛选 · 步进限速控制',
     icon: 'plugin-download',
     port: 18122,
   },
   {
     id: 'motrix',
     label: 'Motrix 下载',
-    subtitle: 'Aria2 多线程 RPC · HyperGlass 双主题桥接 · 分片校验',
     icon: 'plugin-download',
     port: 18123,
   },
   {
     id: '115sync',
     label: '115 云备份',
-    subtitle: 'App ID 先验后存 · 扫码静区 · 账号隔离 · 双级原地退出确认',
     icon: 'plugin-backup',
     port: 18115,
   },
   {
     id: 'aliyundrivesync',
     label: '阿里云盘备份',
-    subtitle: 'App ID 先验后存 · 扫码静区 · 账号隔离 · 异常分流恢复',
     icon: 'plugin-backup',
     port: 18117,
   },
@@ -99,16 +93,23 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
     }
   }, [initialExecutionMode, isHubPreview]);
 
+  const hostChannel = useMemo(() => detectFrontendHostChannel(), []);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  useDesktopScrollViewport(hostChannel, shellRef);
+
   const currentMeta =
     M5C_PLUGIN_METADATA.find((item) => item.id === activePluginId) ?? M5C_PLUGIN_METADATA[0];
 
   return (
     <div
+      ref={shellRef}
       className="hg-app-shell"
+      data-host-channel={hostChannel}
+      data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
       data-testid="m5c-workbench-host"
       data-execution-mode={executionMode}
     >
-      {/* Sticky Topbar matching HyperGlass 3-Zone Contract */}
+      {/* Sticky Topbar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
           <div className="hg-brand-zone">
@@ -133,20 +134,6 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
             </h1>
           </div>
 
-          <div className="hg-topbar-meta">
-            <span>{currentMeta.subtitle}</span>
-            <span className="hg-topbar-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="hg-tabular-nums">受管端口 {currentMeta.port}</span>
-            <span className="hg-topbar-sep" aria-hidden="true">
-              ·
-            </span>
-            <span data-testid="m5c-topbar-mode-label">
-              {executionMode === 'demo' ? '交互演示沙箱（非真实设备状态）' : '真实设备模式'}
-            </span>
-          </div>
-
           <div className="hg-topbar-actions">
             <ThemeSwitch />
           </div>
@@ -154,6 +141,13 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
       </header>
 
       <main className="hg-main">
+        <div className="hg-status-strip" role="status" data-testid="workbench-status-strip">
+          <span className="hg-status-chip hg-tabular-nums">受管端口：{currentMeta.port}</span>
+          <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
+          <span className="hg-status-chip" data-testid="m5c-topbar-mode-label">
+            {executionMode === 'demo' ? '交互演示沙箱' : '真实设备模式'}
+          </span>
+        </div>
         {/* Explicit Runtime Mode Boundary Banner (PR #29 Review Item 1) */}
         <div
           className={executionMode === 'demo' ? 'hg-modal-danger-box' : 'hg-modal-info-box'}

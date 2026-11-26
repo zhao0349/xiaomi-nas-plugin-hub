@@ -861,11 +861,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <h3 className="hg-dm-panel-title">
                 {isQb ? 'qBittorrent 极速下载工作台' : 'Motrix 多协议下载工作台'}
               </h3>
-              <p className="hg-dm-panel-kicker">
-                {isQb
-                  ? 'BT / PT 磁力与种子任务队列管理 · 支持分片哈希完成确认与全局速率步进控制'
-                  : 'Aria2 多线程 RPC 引擎 · HTTP / FTP / BT / 磁力链高速下载与 HyperGlass 主题桥接'}
-              </p>
             </div>
           </div>
 
@@ -921,24 +916,28 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                           ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
                           : '受管下载引擎 · 尚未部署受管容器'}
               </h4>
-              <p className="hg-dm-panel-kicker">
-                {executionMode === 'demo'
-                  ? `仓库零捆绑镜像；默认官方 ARM64 镜像 ${isQb ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474' : 'ghcr.io/agalwood/motrix-server:2.0.0-beta.40'}，严格最小权限、回环绑定且绝不挂载 bak/。`
-                  : engineSnapshot
-                    ? [
-                        `/data 可用空间 ${engineSnapshot.diskSpace.freeMiB} MiB（门槛 ≥ ${engineSnapshot.diskSpace.minRequiredMiB} MiB）`,
-                        engineSnapshot.bridgeNat.docker0Cidr
-                          ? `docker0 网段 ${engineSnapshot.bridgeNat.docker0Cidr}`
-                          : 'docker0 网段未探测',
-                        engineSnapshot.bridgeNat.masqueradeRuleActive
-                          ? '出网 NAT 已生效'
-                          : engineSnapshot.bridgeNat.natNeeded
-                            ? '出网 NAT 未开启（daemon iptables=false，需显式授权）'
-                            : '出网 NAT 未配置',
-                        `FORWARD=${engineSnapshot.bridgeNat.forwardPolicy}`,
-                      ].join(' · ')
-                    : '将在后台异步拉取镜像，严禁特权容器与 bak 目录挂载，卸载时完整保留已下载文件与配置目录。'}
-              </p>
+              {executionMode === 'live' && engineSnapshot ? (
+                <div
+                  className="hg-status-strip hg-tabular-nums"
+                  style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
+                >
+                  <span className="hg-status-chip">
+                    /data 可用 {engineSnapshot.diskSpace.freeMiB} MiB（要求 ≥ {engineSnapshot.diskSpace.minRequiredMiB} MiB）
+                  </span>
+                  <span className="hg-status-chip">
+                    {engineSnapshot.bridgeNat.docker0Cidr
+                      ? `docker0：${engineSnapshot.bridgeNat.docker0Cidr}`
+                      : 'docker0 未探测'}
+                  </span>
+                  <span className="hg-status-chip">
+                    {engineSnapshot.bridgeNat.masqueradeRuleActive
+                      ? '出网 NAT：已开启'
+                      : engineSnapshot.bridgeNat.natNeeded
+                        ? '出网 NAT：未开启（需授权）'
+                        : '出网 NAT：未配置'}
+                  </span>
+                </div>
+              ) : null}
             </div>
             <div className="hg-wb-actions">
               <button

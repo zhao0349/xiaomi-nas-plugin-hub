@@ -292,3 +292,33 @@ export function resolveLanLogoutOutcome(params: {
       : `服务端未能确认退出登录（HTTP ${status || '异常'}），请重试`,
   };
 }
+
+/**
+ * Computes bounded scroll viewport height for Xiaomi desktop `micro-app` containers
+ * so inner `.hg-app-shell` owns scrolling reliably without relying on document scroll.
+ */
+export function computeDesktopScrollViewportHeight(
+  viewportHeight: number,
+  topOffsetPx: number,
+  minHeightPx = 320,
+): number {
+  const safeMin = Number.isFinite(minHeightPx) ? Math.max(0, Math.round(minHeightPx)) : 320;
+  const safeViewport = Number.isFinite(viewportHeight) ? viewportHeight : 0;
+  if (safeViewport <= 0) {
+    return safeMin;
+  }
+  const safeOffset = Number.isFinite(topOffsetPx) ? Math.max(0, topOffsetPx) : 0;
+  return Math.max(safeMin, Math.round(safeViewport - safeOffset));
+}
+
+export function formatHostChannelLabel(channel: FrontendHostChannel): string {
+  switch (channel) {
+    case 'desktop_micro_app':
+      return '小米桌面客户端';
+    case 'mobile_app_webview':
+      return '小米手机端';
+    case 'lan_browser':
+    default:
+      return '局域网直连';
+  }
+}

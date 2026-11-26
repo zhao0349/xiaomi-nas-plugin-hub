@@ -528,9 +528,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               <h3 className="hg-dm-panel-title" data-testid="pcbackup-step1-title">
                 {PC_BACKUP_STEP_1_TITLE}
               </h3>
-              <p className="hg-dm-panel-kicker">
-                明确区分「这台电脑上的源目录」与「小米 NAS 目标存储路径」，杜绝跨端歧义
-              </p>
             </div>
           </div>
           <span className="hg-dm-status-pill hg-pill-system">支持断点续传与增量快照</span>
@@ -700,9 +697,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
             </span>
             <div>
               <h3 className="hg-dm-panel-title">增量备份任务与差异摘要</h3>
-              <p className="hg-dm-panel-kicker">
-                Type B 任务完成型进度条：传输中与 100% 校验确认阶段保持小米科技蓝，服务端确认完成后转为翡翠绿
-              </p>
             </div>
           </div>
           {executionMode === 'live' ? (

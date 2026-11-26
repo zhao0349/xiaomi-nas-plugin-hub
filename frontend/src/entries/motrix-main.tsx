@@ -5,7 +5,6 @@ mountStandaloneWorkbench(
   {
     pluginId: 'motrix',
     label: 'Motrix 下载',
-    subtitle: 'Aria2 多线程 RPC · HyperGlass 双主题桥接 · 分片校验',
     icon: 'plugin-download',
     port: 18123,
   },

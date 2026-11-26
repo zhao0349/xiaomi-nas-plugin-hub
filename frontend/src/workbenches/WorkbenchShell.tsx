@@ -1,8 +1,9 @@
-import React, { StrictMode, useState } from 'react';
+import React, { StrictMode, useMemo, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider';
-import { detectFrontendHostChannel } from '../lib/navigation';
+import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
+import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
 import {
   type ManagedM5cPluginId,
   resolveInitialWorkbenchExecutionMode,
@@ -17,7 +18,7 @@ import {
 export interface StandaloneWorkbenchMeta {
   pluginId: ManagedM5cPluginId;
   label: string;
-  subtitle: string;
+  subtitle?: string;
   icon: HyperGlassIconName;
   port: number;
 }
@@ -49,12 +50,16 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   themeTarget,
   children,
 }) => {
+  const hostChannel = useMemo(() => detectFrontendHostChannel(), []);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  useDesktopScrollViewport(hostChannel, shellRef);
+
   const isInlineFrame =
     typeof window !== 'undefined' && Boolean(window.frameElement?.classList?.contains('managed-plugin-frame'));
   const hideStandaloneDesktopReturn =
     typeof onReturn !== 'function' &&
     !isInlineFrame &&
-    detectFrontendHostChannel() === 'desktop_micro_app';
+    hostChannel === 'desktop_micro_app';
 
   const handleReturnToMarket = () => {
     if (typeof onReturn === 'function') {
@@ -82,7 +87,10 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   return (
     <ThemeProvider themeTarget={themeTarget}>
       <div
+        ref={shellRef}
         className="hg-app-shell"
+        data-host-channel={hostChannel}
+        data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
         data-testid={`standalone-workbench-${meta.pluginId}`}
         data-execution-mode={executionMode}
       >
@@ -112,24 +120,6 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               </h1>
             </div>
 
-            <div className="hg-topbar-meta">
-              <span>{meta.subtitle}</span>
-              <span className="hg-topbar-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="hg-tabular-nums">受管端口 {meta.port}</span>
-              {executionMode === 'demo' ? (
-                <>
-                  <span className="hg-topbar-sep" aria-hidden="true">
-                    ·
-                  </span>
-                  <span data-testid="m5c-topbar-mode-label">
-                    交互演示沙箱（非真实设备状态）
-                  </span>
-                </>
-              ) : null}
-            </div>
-
             <div className="hg-topbar-actions">
               <ThemeSwitch />
             </div>
@@ -137,6 +127,15 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         </header>
 
         <main className="hg-main">
+          <div className="hg-status-strip" role="status" data-testid="workbench-status-strip">
+            <span className="hg-status-chip hg-tabular-nums">受管端口：{meta.port}</span>
+            <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
+            {executionMode === 'demo' ? (
+              <span className="hg-status-chip" data-testid="m5c-topbar-mode-label">
+                交互演示沙箱
+              </span>
+            ) : null}
+          </div>
           {executionMode === 'demo' ? (
             <div
               className="hg-modal-danger-box"

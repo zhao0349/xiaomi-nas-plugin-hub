@@ -8,6 +8,8 @@ import {
   detectFrontendHostChannel,
   detectHostEnvironment,
   detectRuntimeCapabilities,
+  computeDesktopScrollViewportHeight,
+  formatHostChannelLabel,
 } from './navigation';
 
 test('resolveHubBasePrefix prefers valid injected /plugin/ prefix and strips trailing slash', () => {
@@ -171,4 +173,15 @@ test('detectFrontendHostChannel distinguishes desktop_micro_app, mobile_app_webv
     }),
     'lan_browser',
   );
+});
+
+test('computeDesktopScrollViewportHeight bounds desktop micro-app scrollport cleanly', () => {
+  assert.equal(computeDesktopScrollViewportHeight(900, 0), 900);
+  assert.equal(computeDesktopScrollViewportHeight(900, 52.4), 848);
+  assert.equal(computeDesktopScrollViewportHeight(900, -18), 900);
+  assert.equal(computeDesktopScrollViewportHeight(360, 120), 320);
+  assert.equal(computeDesktopScrollViewportHeight(0, 0), 320);
+  assert.equal(formatHostChannelLabel('desktop_micro_app'), '小米桌面客户端');
+  assert.equal(formatHostChannelLabel('mobile_app_webview'), '小米手机端');
+  assert.equal(formatHostChannelLabel('lan_browser'), '局域网直连');
 });
