@@ -625,6 +625,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
+            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
             cdp.eval_js("document.getElementById('hg-uninstall-trigger-dockerctl')?.click()"); time.sleep(0.2)
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
 

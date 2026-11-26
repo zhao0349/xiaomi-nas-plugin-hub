@@ -129,6 +129,28 @@ function escapeRegExp(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export function readMicroAppPublicPath(): string {
+  try {
+    const g = globalThis as { __MICRO_APP_PUBLIC_PATH__?: unknown };
+    if (typeof g.__MICRO_APP_PUBLIC_PATH__ === 'string' && g.__MICRO_APP_PUBLIC_PATH__.trim()) {
+      return g.__MICRO_APP_PUBLIC_PATH__.trim();
+    }
+  } catch {
+    // Ignore restricted global lookup
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const w = window as unknown as { __MICRO_APP_PUBLIC_PATH__?: unknown };
+      if (typeof w.__MICRO_APP_PUBLIC_PATH__ === 'string' && w.__MICRO_APP_PUBLIC_PATH__.trim()) {
+        return w.__MICRO_APP_PUBLIC_PATH__.trim();
+      }
+    } catch {
+      // Ignore sandbox getter errors
+    }
+  }
+  return '';
+}
+
 export function resolveWorkbenchRuntimeContext(
   pluginId: ManagedM5cPluginId,
   doc?: Document | null,
@@ -161,7 +183,7 @@ export function resolveWorkbenchRuntimeContext(
     if (cleanPath) {
       const pidEsc = escapeRegExp(pluginId);
       const routeRe = new RegExp(
-        `^(\\/plugin\\/[^/]+\\/pluginhub\\/apps\\/${pidEsc}|\\/plugin\\/[^/]+\\/${pidEsc}|\\/apps\\/${pidEsc}|\\/${pidEsc})(?:\\/|$)`,
+        `^(\\/plugin\\/[^/]+\\/pluginhub\\/apps\\/${pidEsc}|\\/plugin\\/[^/]+\\/xmhub_${pidEsc}|\\/plugin\\/[^/]+\\/${pidEsc}|\\/apps\\/${pidEsc}|\\/${pidEsc})(?:\\/|$)`,
         'i',
       );
       const match = cleanPath.match(routeRe);
@@ -186,6 +208,7 @@ export function resolveWorkbenchRuntimeContext(
     }
   }
 
+  const safeAssetBase = normalizeSafeAssetBase(readMicroAppPublicPath());
   return {
     pluginId,
     basePath,
@@ -193,6 +216,7 @@ export function resolveWorkbenchRuntimeContext(
     sessionToken: readMetaTag(targetDoc, 'session-token'),
     csrfToken: readMetaTag(targetDoc, 'csrf-token'),
     sessionHeaderName: PLUGIN_SESSION_HEADER_MAP[pluginId],
+    ...(safeAssetBase ? { assetBase: safeAssetBase } : {}),
   };
 }
 

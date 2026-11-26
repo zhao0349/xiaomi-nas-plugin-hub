@@ -25,6 +25,61 @@ export interface OfficialAppItem {
   port?: string | number;
 }
 
+export interface PluginManagedContainerInfo {
+  present: boolean;
+  name: string;
+  state?: string;
+  status?: string;
+  sizeText?: string;
+  note?: string;
+  unavailable?: boolean;
+}
+
+export interface PluginStorageInfo {
+  totalBytes: number;
+  appBytes: number;
+  dataBytes: number;
+  cacheBytes: number;
+  truncated: boolean;
+  appPaths: string[];
+  dataPaths: string[];
+  cachePaths: string[];
+  externalUserDataExcluded: boolean;
+  externalUserDataNote: string;
+  managedContainer: PluginManagedContainerInfo | null;
+}
+
+export interface PluginInfoDetail {
+  id: string;
+  name: string;
+  version: string;
+  installedVersion: string | null;
+  category: PluginCategoryId | string;
+  categoryLabel: string;
+  summary: string;
+  icon: string;
+  status: PluginLifecycleStatus;
+  statusLabel: string;
+  managed: boolean;
+  channel?: string;
+  installedAt: number | null;
+  installSource: string;
+  signatureVerified: boolean;
+  port: number | string;
+  service: string | null;
+  serviceStatus: string;
+  unixSocket: string | null;
+  nativeProjected: boolean;
+  nativeProjectionAvailable: boolean;
+  nativeProjectionKey: string | null;
+  nativeProjectionUrl: string | null;
+  installDir: string | null;
+  dataDirs: string[];
+  externalUserDataNote: string;
+  canClearCache: boolean;
+  storage: PluginStorageInfo | null;
+}
+
 export interface CatalogPackage {
   id: string;
   name: string;
@@ -40,6 +95,10 @@ export interface CatalogPackage {
   icon: string;
   channel?: string;
   entryUrl: string | null;
+  installedAt?: number | null;
+  nativeProjected?: boolean;
+  nativeProjectionKey?: string | null;
+  nativeProjectionAvailable?: boolean;
 }
 
 export interface CatalogPayload {
@@ -65,6 +124,7 @@ export type FooterActionConfig =
       layout: 'managed-active';
       openLabel: string;
       canOpen: boolean;
+      moreMenuLabel: string;
       uninstallLabel: string;
     }
   | {
@@ -120,6 +180,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           layout: 'managed-active',
           openLabel: '打开插件',
           canOpen: Boolean(pkg.entryUrl),
+          moreMenuLabel: '更多操作',
           uninstallLabel: '卸载',
         },
       };
@@ -139,6 +200,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           layout: 'managed-active',
           openLabel: '打开插件',
           canOpen: Boolean(pkg.entryUrl),
+          moreMenuLabel: '更多操作',
           uninstallLabel: '卸载',
         },
       };
@@ -158,6 +220,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           layout: 'managed-active',
           openLabel: '打开插件',
           canOpen: Boolean(pkg.entryUrl),
+          moreMenuLabel: '更多操作',
           uninstallLabel: '卸载',
         },
       };
@@ -191,6 +254,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           layout: 'managed-active',
           openLabel: '入口不可用',
           canOpen: false,
+          moreMenuLabel: '更多操作',
           uninstallLabel: '卸载',
         },
       };
@@ -304,5 +368,33 @@ export function formatUninstallSuccessToast(
       return `${pluginName} 已彻底卸载并清理受管目录（容器与 /nas/pool0 数据未删除）`;
     default:
       return assertNever(cleanMode);
+  }
+}
+
+export function formatStorageBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = bytes / 1024;
+  let unitIdx = 0;
+  while (val >= 1024 && unitIdx < units.length - 1) {
+    val /= 1024;
+    unitIdx += 1;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[unitIdx]}`;
+}
+
+export function formatInstalledTime(epochSec?: number | null): string {
+  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
+    return '未记录';
+  }
+  try {
+    return new Date(epochSec * 1000).toLocaleString('zh-CN', { hour12: false });
+  } catch {
+    return '未记录';
   }
 }
