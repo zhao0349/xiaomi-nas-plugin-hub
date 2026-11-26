@@ -5,11 +5,26 @@ local nixio = require 'nixio'
 local common = require 'luci.function.NasCommon'
 local access = {user_id = 'u10001', allowed_users = {'u10001'}}
 local descriptor = json.parse(assert(io.open(arg[2])):read('*a'))
+local projections = arg[3] and json.parse(assert(io.open(arg[3])):read('*a')) or {
+    xmhub_dockerctl = {
+        status = 'running', install = true, enable = true, upgrade = false,
+        icon = '/icon/dockerctl.icon',
+        frontend = {
+            title = 'Docker 控制台', type = 'url', permission = {'admin'}, dev_type = {1, 2, 3, 4},
+            url = {{dev_type = {1, 2, 3, 4}, url = '/index.html#/'}}, sortid = 11102, widget = {},
+        },
+        info = {
+            plugin = 'xmhub_dockerctl', name = 'Docker 控制台', id = 11102, version = '1.0.0-hub.2',
+            system = false, port = '9302', type = 'standard', ext = {admin = true},
+        },
+    },
+}
 local open = io.open
 io.open = function(path, mode)
     local value
     if path == '/data/plugin/plugin-hub/native-access.json' then value = access end
     if path == '/data/plugin/plugin-hub/native-entry.json' then value = descriptor end
+    if path == '/data/plugin/plugin-hub/native-projections.json' then value = projections end
     if value then return {read = function() return json.stringify(value) end, close = function() end} end
     return open(path, mode)
 end
@@ -30,37 +45,50 @@ io.open = open
 local plugins = require 'luci.function.NasPluginCenter'
 nixio.setenv('USER', 'u10001'); nixio.setenv('MIUID', '10001'); nixio.setenv('DEV_TYPE', '1')
 local list = plugins.plugin_list(nil, true, nil)
-assert(list.code == 0 and list.data.pluginhub and list.data.official)
+assert(list.code == 0 and list.data.pluginhub and list.data.xmhub_dockerctl and list.data.official)
 assert(list.data.pluginhub.frontend.url == 'https://localhost:443/plugin/10001/pluginhub/index.html#/')
-assert(list.data.pluginhub.removable == false)
-assert(plugins.plugin_list(true, nil, nil).data.pluginhub == nil)
-assert(plugins.plugin_list(nil, false, nil).data.pluginhub == nil)
+assert(list.data.xmhub_dockerctl.frontend.url == 'https://localhost:443/plugin/10001/xmhub_dockerctl/index.html#/')
+assert(list.data.pluginhub.removable == false and list.data.xmhub_dockerctl.removable == false)
+local sys_only = plugins.plugin_list(true, nil, nil)
+assert(sys_only.data.pluginhub == nil and sys_only.data.xmhub_dockerctl == nil)
+local uninstalled_only = plugins.plugin_list(nil, false, nil)
+assert(uninstalled_only.data.pluginhub == nil and uninstalled_only.data.xmhub_dockerctl == nil)
 local before = calls
 local detail = plugins.plugin_control('info', 'pluginhub')
 assert(detail.code == 0 and detail.data.info.plugin == 'pluginhub' and calls == before)
 assert(detail.data.frontend.url == list.data.pluginhub.frontend.url)
+local proj_detail = plugins.plugin_control('info', 'xmhub_dockerctl')
+assert(proj_detail.code == 0 and proj_detail.data.info.plugin == 'xmhub_dockerctl' and calls == before)
+assert(proj_detail.data.frontend.url == list.data.xmhub_dockerctl.frontend.url)
 assert(plugins.plugin_control('uninstall', 'pluginhub').code == 2102 and calls == before)
+assert(plugins.plugin_control('uninstall', 'xmhub_dockerctl').code == 2102 and calls == before)
 local apps = plugins._get_plugin_list()
-local found = false
+local found_hub, found_proj = false, false
 for _, app in ipairs(apps) do
-    if app.plugin == 'pluginhub' then found = app.installed and not app.removable end
+    if app.plugin == 'pluginhub' then found_hub = app.installed and not app.removable end
+    if app.plugin == 'xmhub_dockerctl' then found_proj = app.installed and not app.removable end
 end
-assert(found)
+assert(found_hub and found_proj)
 for _, dev in ipairs({'2', '3', '4'}) do
     nixio.setenv('DEV_TYPE', dev)
-    local desktop_count = 0
+    local desktop_hub, desktop_proj = 0, 0
     for _, app in ipairs(plugins._get_plugin_list()) do
-        if app.plugin == 'pluginhub' and not app.removable then desktop_count = desktop_count + 1 end
+        if app.plugin == 'pluginhub' and not app.removable then desktop_hub = desktop_hub + 1 end
+        if app.plugin == 'xmhub_dockerctl' and not app.removable then desktop_proj = desktop_proj + 1 end
     end
     local market = plugins.plugin_list(false, nil, nil)
-    if market.data.pluginhub.install then desktop_count = desktop_count + 1 end
-    assert(desktop_count == 1, 'desktop app and plugin feeds must render one Hub')
-    assert(market.data.pluginhub.removable == false)
+    if market.data.pluginhub.install then desktop_hub = desktop_hub + 1 end
+    if market.data.xmhub_dockerctl.install then desktop_proj = desktop_proj + 1 end
+    assert(desktop_hub == 1 and desktop_proj == 1, 'desktop app and plugin feeds must render one Hub and one projected app')
+    assert(market.data.pluginhub.removable == false and market.data.xmhub_dockerctl.removable == false)
     assert(plugins.plugin_control('uninstall', 'pluginhub').code == 2102)
+    assert(plugins.plugin_control('uninstall', 'xmhub_dockerctl').code == 2102)
 end
 nixio.setenv('USER', 'u10002'); nixio.setenv('MIUID', '10002')
-assert(plugins.plugin_list(nil, nil, nil).data.pluginhub == nil)
+local other_list = plugins.plugin_list(nil, nil, nil)
+assert(other_list.data.pluginhub == nil and other_list.data.xmhub_dockerctl == nil)
 assert(plugins.plugin_control('info', 'pluginhub').code == 2100)
+assert(plugins.plugin_control('info', 'xmhub_dockerctl').code == 2100)
 before = calls
 plugins.plugin_control('update')
 assert(calls == before + 1)

@@ -14,7 +14,7 @@ import stat
 import sys
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Mapping
+from typing import Any, BinaryIO, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .registry import atomic_write_json
@@ -138,6 +138,84 @@ MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
     '115sync': '/data/plugin/115-sync',
     'aliyundrivesync': '/data/plugin/aliyundrive-sync',
 }
+
+NATIVE_PROJECTION_PREFIX = 'xmhub_'
+NATIVE_PROJECTION_FILE = Path(BASE / 'native-projections.json')
+MANAGED_APP_PROJECTION_KEYS: dict[str, str] = {
+    app_id: f'{NATIVE_PROJECTION_PREFIX}{app_id}' for app_id in MANAGED_APP_BRIDGES
+}
+PROJECTION_KEY_TO_APP_ID: dict[str, str] = {
+    proj_key: app_id for app_id, proj_key in MANAGED_APP_PROJECTION_KEYS.items()
+}
+MANAGED_APP_PROJECTION_IDS: dict[str, int] = {
+    'devicemanager': 11101,
+    'dockerctl': 11102,
+    'pcbackup': 11103,
+    'motrix': 11104,
+    'webdav': 11105,
+    'qbittorrent': 11106,
+    '115sync': 11107,
+    'aliyundrivesync': 11108,
+}
+
+
+def plugin_projection_key(app_id: str) -> str | None:
+    return MANAGED_APP_PROJECTION_KEYS.get((app_id or '').strip())
+
+
+def build_plugin_projection_descriptor(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    app_id = str(manifest.get('id') or '').strip()
+    proj_key = MANAGED_APP_PROJECTION_KEYS.get(app_id)
+    proj_id = MANAGED_APP_PROJECTION_IDS.get(app_id)
+    if not proj_key or proj_id is None:
+        raise ValueError(f'Unsupported first-party projection plugin id: {app_id!r}')
+    name = str(manifest.get('name') or app_id).strip()[:40] or app_id
+    version = str(manifest.get('version') or '1.0.0').strip()[:40] or '1.0.0'
+    paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), Mapping) else {}
+    icon_name = str(paths_obj.get('iconName') or f'{app_id}.icon').strip() or f'{app_id}.icon'
+    port_raw = manifest.get('port')
+    port_str = str(port_raw) if isinstance(port_raw, int) and not isinstance(port_raw, bool) else '0'
+    reg_obj = manifest.get('registry') if isinstance(manifest.get('registry'), Mapping) else {}
+    reg_info = reg_obj.get('info') if isinstance(reg_obj.get('info'), Mapping) else {}
+    reg_frontend = reg_obj.get('frontend') if isinstance(reg_obj.get('frontend'), Mapping) else {}
+    desc_text = str(
+        manifest.get('summary') or reg_info.get('desc') or reg_frontend.get('desc') or name
+    ).strip()
+    raw_tags = reg_info.get('tags') if isinstance(reg_info.get('tags'), list) else []
+    tags = [str(t).strip()[:32] for t in raw_tags if isinstance(t, str) and t.strip()]
+    if 'community' not in tags:
+        tags.append('community')
+    return {
+        'status': 'running',
+        'install': True,
+        'enable': True,
+        'upgrade': False,
+        'icon': f'/icon/{icon_name}',
+        'frontend': {
+            'title': name,
+            'desc': desc_text[:120],
+            'type': 'url',
+            'permission': ['admin'],
+            'dev_type': [1, 2, 3, 4],
+            'url': [{'dev_type': [1, 2, 3, 4], 'url': '/index.html#/'}],
+            'sortid': proj_id,
+            'widget': [],
+        },
+        'info': {
+            'plugin': proj_key,
+            'name': name,
+            'id': proj_id,
+            'version': version,
+            'tags': tags,
+            'desc': desc_text[:200],
+            'developer': 'Xiaomi NAS Plugin Hub',
+            'publisher': 'community',
+            'system': False,
+            'port': port_str,
+            'type': 'standard',
+            'ext': {'admin': True},
+        },
+    }
 
 
 def _resolve_plugin_proxy_token_file(
@@ -321,7 +399,8 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param NAS_SET_USER "0";
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
-    blocks.append(f'''location ~ ^/plugin/(?:u?{user_id[1:]})/pluginhub(?:/.*)?$ {{
+    keys_alt = '|'.join(('pluginhub', *MANAGED_APP_PROJECTION_KEYS.values()))
+    blocks.append(f'''location ~ ^/plugin/(?:u?{user_id[1:]})/(?:{keys_alt})(?:/.*)?$ {{
     include /etc/nginx/fastcgi_params;
     fastcgi_param SCRIPT_FILENAME {runtime}/native-page.cgi;
     fastcgi_param NAS_AUTH_METHOD "3";
@@ -382,6 +461,105 @@ def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | Non
     return None
 
 
+def _gateway_token_missing_response() -> tuple[int, list, bytes]:
+    return (
+        503,
+        [('Content-Type', 'application/json; charset=utf-8')],
+        json.dumps(
+            {
+                'ok': False,
+                'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
+                'error': '插件网关凭证未就绪，请更新或重装该插件',
+            },
+            ensure_ascii=False,
+        ).encode('utf-8'),
+    )
+
+
+def _load_bridged_app_runtime(
+    app_id: str,
+    owner_u: str,
+    state_dir: Path,
+    access: dict,
+    *,
+    proxy_token: str | None = None,
+    nas_root: Path | None = None,
+    lan_market_prefix: str | None = None,
+    require_projected: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, tuple[int, list, bytes] | None]:
+    state_file = state_dir / f'{app_id}.json'
+    if state_file.is_symlink() or not state_file.is_file():
+        return None, None, (404, [], b'Plugin is not installed')
+    try:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+            | getattr(os, 'O_NONBLOCK', 0)
+            | getattr(os, 'O_BINARY', 0)
+        )
+        fd = os.open(state_file, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                return None, None, (404, [], b'Plugin is not installed')
+            chunks: list[bytes] = []
+            remaining = 1024 * 1024 + 1
+            while remaining > 0:
+                buf = os.read(fd, min(65536, remaining))
+                if not buf:
+                    break
+                chunks.append(buf)
+                remaining -= len(buf)
+            raw_state = b''.join(chunks)
+        finally:
+            os.close(fd)
+        if len(raw_state) > 1024 * 1024:
+            return None, None, (404, [], b'Plugin is not installed')
+        state = json.loads(raw_state.decode('utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, None, (404, [], b'Plugin is not installed')
+    if not isinstance(state, dict):
+        return None, None, (404, [], b'Plugin is not installed')
+    manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
+    if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
+        return None, None, (404, [], b'Plugin is not installed')
+    if manifest.get('firstPartySocketBridge') is not True:
+        return None, None, (404, [], b'Plugin native socket bridge is not active')
+    if require_projected and state.get('nativeProjected') is not True:
+        return None, None, (404, [], b'Plugin native entry is not projected')
+    paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
+    raw_rel_root = paths_obj.get('releaseRoot')
+    effective_release_root = (
+        str(raw_rel_root)
+        if isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root)
+        else MANAGED_APP_RELEASE_ROOTS.get(app_id, f'/data/plugin/{app_id}')
+    )
+    plugin_tok_file = _resolve_plugin_proxy_token_file(
+        state_dir,
+        effective_release_root,
+        nas_root=nas_root,
+    )
+    hub_proxy_tok = (
+        proxy_token if proxy_token is not None else str(access.get('proxy_token') or '')
+    ).strip()
+    app_proxy_token: str | None = None
+    if plugin_tok_file is not None and (plugin_tok_file.exists() or plugin_tok_file.is_symlink()):
+        try:
+            plugin_tok = read_regular_file_bytes(plugin_tok_file, max_bytes=4096).decode('utf-8').strip()
+        except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+            return None, None, _gateway_token_missing_response()
+        if not _is_valid_gateway_token(plugin_tok) or (
+            hub_proxy_tok
+            and secrets.compare_digest(plugin_tok.encode('utf-8'), hub_proxy_tok.encode('utf-8'))
+        ):
+            return None, None, _gateway_token_missing_response()
+        app_proxy_token = plugin_tok
+    elif hub_proxy_tok or lan_market_prefix is not None:
+        return None, None, _gateway_token_missing_response()
+    return manifest, app_proxy_token, None
+
+
 def page_request(
     env: Mapping[str, str],
     stream: BinaryIO,
@@ -412,129 +590,70 @@ def page_request(
     owner = str(access['user_id'])
     owner_u = _norm_uid(owner)
     owner_num = owner_u.lstrip('u')
-    match = re.fullmatch(r'/plugin/(?:' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/pluginhub(/.*)?', path)
+    proj_alt = '|'.join(re.escape(k) for k in MANAGED_APP_PROJECTION_KEYS.values())
+    match = re.fullmatch(
+        r'(/plugin/(' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/(pluginhub|' + proj_alt + r'))(/.*)?',
+        path,
+    )
     if not match:
         return 404, [], b'Not found'
-    subpath = match[1] or '/'
-    public_prefix = path[:len(path) - len(match[1])] if match[1] else path
+    base_match = match[1]
+    matched_uid = match[2]
+    entry_key = match[3]
+    subpath = match[4] or '/'
+    public_prefix = base_match
     if lan_market_prefix is not None:
-        if not subpath.startswith('/apps/'):
+        if entry_key != 'pluginhub' or not subpath.startswith('/apps/'):
             return 404, [], b'Not found'
         public_prefix = lan_market_prefix
-    market_prefix = public_prefix
+    market_prefix = public_prefix if entry_key == 'pluginhub' else f'/plugin/{matched_uid}/pluginhub'
     backend_prefix = f'/plugin/{owner_u}/pluginhub'
     socket_path = SOCKET
     session_header = ('HTTP_X_HUB_SESSION', 'X-Hub-Session')
     cookie_name = 'xiaomi_plugin_hub_session'
     app_id: str | None = None
+    app_manifest: dict[str, Any] | None = None
     app_proxy_token: str | None = None
-    if subpath.startswith('/apps/'):
+    is_direct_projection = entry_key != 'pluginhub'
+    if is_direct_projection:
+        app_id = PROJECTION_KEY_TO_APP_ID.get(entry_key)
+        if not app_id or app_id not in MANAGED_APP_BRIDGES:
+            return 404, [], b'Not found'
+        ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
+        app_manifest, app_proxy_token, err_resp = _load_bridged_app_runtime(
+            app_id,
+            owner_u,
+            state_dir,
+            access,
+            proxy_token=proxy_token,
+            nas_root=nas_root,
+            lan_market_prefix=lan_market_prefix,
+            require_projected=True,
+        )
+        if err_resp is not None or app_manifest is None:
+            return err_resp or (404, [], b'Plugin is not installed')
+        backend_prefix = f'/plugin/{owner_u}/{ui_key}'
+        socket_path = app_sock
+        session_header = app_hdr
+        cookie_name = app_cookie
+    elif subpath.startswith('/apps/'):
         child = re.fullmatch(r'/apps/([a-z0-9-]+)(/.*)?', subpath)
         if not child or child[1] not in MANAGED_APP_BRIDGES:
             return 404, [], b'Not found'
         app_id = child[1]
         ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
-        state_file = state_dir / f'{app_id}.json'
-        if state_file.is_symlink() or not state_file.is_file():
-            return 404, [], b'Plugin is not installed'
-        try:
-            flags = (
-                os.O_RDONLY
-                | getattr(os, 'O_NOFOLLOW', 0)
-                | getattr(os, 'O_CLOEXEC', 0)
-                | getattr(os, 'O_NONBLOCK', 0)
-                | getattr(os, 'O_BINARY', 0)
-            )
-            fd = os.open(state_file, flags)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
-                    return 404, [], b'Plugin is not installed'
-                chunks: list[bytes] = []
-                remaining = 1024 * 1024 + 1
-                while remaining > 0:
-                    buf = os.read(fd, min(65536, remaining))
-                    if not buf:
-                        break
-                    chunks.append(buf)
-                    remaining -= len(buf)
-                raw_state = b''.join(chunks)
-            finally:
-                os.close(fd)
-            if len(raw_state) > 1024 * 1024:
-                return 404, [], b'Plugin is not installed'
-            state = json.loads(raw_state.decode('utf-8'))
-        except (OSError, UnicodeDecodeError, ValueError):
-            return 404, [], b'Plugin is not installed'
-        if not isinstance(state, dict):
-            return 404, [], b'Plugin is not installed'
-        manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
-        if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
-            return 404, [], b'Plugin is not installed'
-        bridge_active = manifest.get('firstPartySocketBridge') is True
-        if not bridge_active:
-            return 404, [], b'Plugin native socket bridge is not active'
-        paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
-        raw_rel_root = paths_obj.get('releaseRoot')
-        effective_release_root = (
-            str(raw_rel_root)
-            if isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root)
-            else MANAGED_APP_RELEASE_ROOTS.get(app_id, f'/data/plugin/{app_id}')
-        )
-        plugin_tok_file = _resolve_plugin_proxy_token_file(
+        app_manifest, app_proxy_token, err_resp = _load_bridged_app_runtime(
+            app_id,
+            owner_u,
             state_dir,
-            effective_release_root,
+            access,
+            proxy_token=proxy_token,
             nas_root=nas_root,
+            lan_market_prefix=lan_market_prefix,
+            require_projected=False,
         )
-        hub_proxy_tok = (
-            proxy_token if proxy_token is not None else str(access.get('proxy_token') or '')
-        ).strip()
-        if plugin_tok_file is not None and (plugin_tok_file.exists() or plugin_tok_file.is_symlink()):
-            try:
-                plugin_tok = read_regular_file_bytes(plugin_tok_file, max_bytes=4096).decode('utf-8').strip()
-            except (OSError, UnicodeDecodeError, SecurityBoundaryError):
-                return (
-                    503,
-                    [('Content-Type', 'application/json; charset=utf-8')],
-                    json.dumps(
-                        {
-                            'ok': False,
-                            'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
-                            'error': '插件网关凭证未就绪，请更新或重装该插件',
-                        },
-                        ensure_ascii=False,
-                    ).encode('utf-8'),
-                )
-            if not _is_valid_gateway_token(plugin_tok) or (
-                hub_proxy_tok
-                and secrets.compare_digest(plugin_tok.encode("utf-8"), hub_proxy_tok.encode("utf-8"))
-            ):
-                return (
-                    503,
-                    [('Content-Type', 'application/json; charset=utf-8')],
-                    json.dumps(
-                        {
-                            'ok': False,
-                            'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
-                            'error': '插件网关凭证未就绪，请更新或重装该插件',
-                        },
-                        ensure_ascii=False,
-                    ).encode('utf-8'),
-                )
-            app_proxy_token = plugin_tok
-        elif hub_proxy_tok or lan_market_prefix is not None:
-            return (
-                503,
-                [('Content-Type', 'application/json; charset=utf-8')],
-                json.dumps(
-                    {
-                        'ok': False,
-                        'errorCode': 'PLUGIN_GATEWAY_TOKEN_MISSING',
-                        'error': '插件网关凭证未就绪，请更新或重装该插件',
-                    },
-                    ensure_ascii=False,
-                ).encode('utf-8'),
-            )
+        if err_resp is not None or app_manifest is None:
+            return err_resp or (404, [], b'Plugin is not installed')
         public_prefix += f'/apps/{app_id}'
         backend_prefix = f'/plugin/{owner_u}/{ui_key}'
         subpath = child[2] or '/'
@@ -548,6 +667,12 @@ def page_request(
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
+    if is_direct_projection and subpath == '/config' and method == 'GET' and app_manifest is not None:
+        cfg_body = json.dumps(
+            build_plugin_projection_descriptor(app_manifest)['frontend'],
+            ensure_ascii=False,
+        ).encode('utf-8')
+        return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
     if (env.get('HTTP_TRANSFER_ENCODING') or '').strip():
         return 400, [], b'Transfer-Encoding not supported'
     raw_len = (env.get('CONTENT_LENGTH') or '').strip()
@@ -736,6 +861,11 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
     atomic_write_json(base / 'native-entry.json', entry_descriptor(), mode=0o644)
+    proj_file = base / 'native-projections.json'
+    if proj_file.is_symlink():
+        raise RuntimeError(f'Refusing symlink native projections file: {proj_file}')
+    if not proj_file.exists():
+        atomic_write_json(proj_file, {}, mode=0o644)
     atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'], mode=0o644)
     for name in ('native-api.cgi', 'native-page.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
@@ -878,7 +1008,9 @@ def withdraw(root: Path, *, clean_security: bool = False) -> None:
         '/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf',
         '/data/plugin/www/icon/pluginhub.svg',
         '/data/plugin/www/icon/pluginhub.icon',
-        str(BASE / 'native-access.json'), str(BASE / 'native-entry.json'),
+        str(BASE / 'native-access.json'),
+        str(BASE / 'native-entry.json'),
+        str(BASE / 'native-projections.json'),
     ):
         (root / name.lstrip('/')).unlink(missing_ok=True)
     if security_targets is not None:

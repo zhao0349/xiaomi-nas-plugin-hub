@@ -23,6 +23,20 @@ end
 -- Load while CGI still runs as root, before LuCI may switch to the caller UID.
 local access = read_json('/data/plugin/plugin-hub/native-access.json')
 local descriptor = read_json('/data/plugin/plugin-hub/native-entry.json')
+local raw_projections = read_json('/data/plugin/plugin-hub/native-projections.json')
+
+local managed_entries = {}
+if type(descriptor) == 'table' then
+    managed_entries['pluginhub'] = descriptor
+end
+if type(raw_projections) == 'table' then
+    for key, entry in pairs(raw_projections) do
+        if type(key) == 'string' and key:match('^xmhub_[a-z0-9-]+$') and type(entry) == 'table' and type(entry.info) == 'table' and entry.info.plugin == key then
+            managed_entries[key] = entry
+        end
+    end
+end
+
 common.waitExec = function(executable, ...)
     local args = {...}
     local user = nixio.getenv('USER')
@@ -34,38 +48,53 @@ common.waitExec = function(executable, ...)
     end
     local command = executable == 'plugincenter' and args[1] == '-u'
     local is_list = command and #args == 3 and args[3] == 'list'
-    local is_info = command and #args == 5 and args[3] == '-p' and args[4] == 'pluginhub' and args[5] == 'info'
-    local entry = owner and allowed and (is_list or is_info) and descriptor
-    if entry and is_info then
-        return 'exited', 0, json.stringify({code = 0, data = entry})
+    local is_info = command and #args == 5 and args[3] == '-p' and args[5] == 'info'
+    local has_managed = next(managed_entries) ~= nil
+    if owner and allowed and is_info then
+        local info_entry = managed_entries[args[4]]
+        if info_entry then
+            return 'exited', 0, json.stringify({code = 0, data = info_entry})
+        end
     end
     local status, code, output = original(executable, ...)
-    if entry and is_list and code == 0 then
+    if owner and allowed and has_managed and is_list and code == 0 then
         local result = json.parse(output)
         if result and result.code == 0 and type(result.data) == 'table' then
-            result.data.pluginhub = entry
+            for key, entry in pairs(managed_entries) do
+                if result.data[key] == nil then
+                    result.data[key] = entry
+                end
+            end
             output = json.stringify(result)
         end
     end
     return status, code, output
 end
 
--- The synthetic entry is withdrawn by this project, not firmware uninstall.
+-- The synthetic entries are withdrawn or unpinned by this project, not firmware uninstall.
 local plugins = require 'luci.function.NasPluginCenter'
 for _, name in ipairs({'plugin_list', 'plugin_control', '_get_plugin_list'}) do
     local handler = plugins[name]
     plugins[name] = function(...)
         local args = {...}
-        if name == 'plugin_control' and args[2] == 'pluginhub' and args[1] ~= 'info' then
+        if name == 'plugin_control' and managed_entries[args[2]] and args[1] ~= 'info' then
             return {code = 2102}
         end
         local result = handler(...)
         if type(result) == 'table' then
-            if result.data and result.data.pluginhub then result.data.pluginhub.removable = false end
-            if result.data and result.data.info and result.data.info.plugin == 'pluginhub' then result.data.removable = false end
+            if type(result.data) == 'table' then
+                for key, _ in pairs(managed_entries) do
+                    if result.data[key] then
+                        result.data[key].removable = false
+                    end
+                end
+                if type(result.data.info) == 'table' and managed_entries[result.data.info.plugin] then
+                    result.data.removable = false
+                end
+            end
             if name == '_get_plugin_list' then
                 for _, app in ipairs(result) do
-                    if app.plugin == 'pluginhub' then
+                    if managed_entries[app.plugin] then
                         -- Desktop concatenates non-removable get_app_list apps with
                         -- plugin_list entries. Classify this feed as a plugin to avoid
                         -- rendering it twice; plugin_control still rejects uninstall.
