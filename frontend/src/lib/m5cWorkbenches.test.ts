@@ -42,10 +42,12 @@ import {
   isTopTransientModalLayer,
   mergeDirectoryOptions,
   normalizeDockerComposeEnginePayload,
+  normalizeDockerHostPrivilegePayload,
   normalizeDockerOverviewPayload,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
+  parseHostPrivilegeConfirmPayload,
   PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
   PC_BACKUP_COMPANION_TOKEN_HEADER,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
@@ -150,16 +152,61 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
 
   const untrusted = normalizeDockerComposeEnginePayload({
     available: false, source: 'missing', version: '', managedInstalled: true, managedTrusted: false,
+    managedDigestTrustSource: 'host_privileged_recorded_sha256', managedRequiresHostPrivilege: true,
     managedUntrustedReason: '受管 Compose 二进制 SHA-256 未匹配官方可信摘要', canUninstallManaged: true, binaryPath: '', managedBinaryPath: '/data/plugin/dockerctl/bin/docker-compose',
   });
   assert.equal(untrusted?.managedTrusted, false);
   assert.equal(untrusted?.canUninstallManaged, true);
+  assert.equal(untrusted?.managedDigestTrustSource, 'host_privileged_recorded_sha256');
+  assert.equal(untrusted?.managedRequiresHostPrivilege, true);
+
+  const hpDisabled = normalizeDockerHostPrivilegePayload({ state: 'DISABLED', enabled: false });
+  const hpPending = normalizeDockerHostPrivilegePayload({
+    state: 'PENDING',
+    enabled: false,
+    pendingCode: 'ABCD1234',
+    pendingRemainingSec: 590,
+    sshApproveCommand: 'python3 /data/plugin/dockerctl/current/server.py host-privilege approve --code ABCD1234',
+  });
+  const hpEnabled = normalizeDockerHostPrivilegePayload({
+    state: 'ENABLED',
+    enabled: true,
+    enabledVia: 'ssh_approve',
+    expiresAtMs: null,
+    sshRevokeCommand: 'python3 /data/plugin/dockerctl/current/server.py host-privilege revoke',
+  });
+  assert.equal(hpDisabled?.state, 'DISABLED');
+  assert.equal(hpPending?.pendingCode, 'ABCD1234');
+  assert.equal(hpEnabled?.enabled, true);
+
+  const parsedConfirm = parseHostPrivilegeConfirmPayload(
+    {
+      errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED',
+      actionKind: 'compose_engine_install',
+      error: '需要确认自定义 Compose 二进制',
+      actualSha256: 'a'.repeat(64),
+      digestTrustSource: 'host_privileged_recorded_sha256',
+      findings: [{ category: 'custom_compose_binary', title: '自定义二进制', summary: '仅防篡改', items: ['url'], highRisk: true }],
+    },
+    'compose_engine_install',
+  );
+  assert.equal(parsedConfirm?.actionKind, 'compose_engine_install');
+  assert.equal(parsedConfirm?.actualSha256, 'a'.repeat(64));
+  assert.equal(parsedConfirm?.findings.length, 1);
 
   const liveEmpty = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live' }));
   assert.ok(liveEmpty.includes('data-testid="docker-live-empty-state"'));
   assert.ok(!liveEmpty.includes('jellyfin-hw'));
+  assert.ok(!liveEmpty.includes('data-testid="docker-host-privilege-banner"'));
   assert.equal(resolveDockerContainersEmptyState('live', true).state, 'verified_empty');
-  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [] } })).includes('0 / 0'));
+  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('0 / 0'));
+  assert.ok(!renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('data-testid="docker-host-privilege-banner"'));
+  const pendingHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpPending } }));
+  assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-banner"'));
+  assert.ok(pendingHtml.includes('ABCD1234'));
+  const enabledHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpEnabled } }));
+  assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-banner"'));
+  assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-revoke-btn"'));
   assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: clamped })).includes('data-testid="docker-unconfirmed-compose-banner"'));
   assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'demo' })).includes('data-testid="docker-container-row-miot_central"'));
 
