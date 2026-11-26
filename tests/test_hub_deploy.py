@@ -511,6 +511,9 @@ class HubDeployTest(unittest.TestCase):
             outside.mkdir()
             (root / "data").mkdir(parents=True)
             (root / "data/plugin").symlink_to(outside)
+            with self.assertRaises(deploy_mod.DeployError) as safe_exc:
+                deploy_mod._safe_target(root.resolve(), "/data/plugin/plugin-hub")
+            self.assertEqual(safe_exc.exception.code, "UNSAFE_SYMLINK")
             with self.assertRaises(deploy_mod.DeployError) as exc_ctx:
                 deploy_mod.deploy_install(
                     user_id="u10001",
@@ -518,7 +521,8 @@ class HubDeployTest(unittest.TestCase):
                     root=root,
                     public_key_sha256=self._fp_v1,
                 )
-            self.assertEqual(exc_ctx.exception.code, "UNSAFE_SYMLINK")
+            self.assertIn(exc_ctx.exception.code, ("PREFLIGHT_FAILED", "UNSAFE_SYMLINK"))
+            self.assertIn("Refusing symlink", str(exc_ctx.exception))
 
 
 if __name__ == "__main__":

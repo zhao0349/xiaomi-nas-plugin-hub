@@ -7,7 +7,8 @@ import json
 import os
 from pathlib import Path
 
-from .installer import HubError, HubInstaller
+from .diagnostics import collect_diagnostics
+from .installer import HubError, HubInstaller, _atomic_write_file_bytes
 from .registry import RegistryError
 from .security import SecurityBoundaryError
 from .signing import SignatureError
@@ -74,6 +75,19 @@ def main(argv: list[str] | None = None) -> int:
     proj_dis = proj_sub.add_parser("disable")
     proj_dis.add_argument("package_id")
 
+    diag_p = sub.add_parser("diagnostics")
+    diag_p.add_argument(
+        "--include-logs",
+        action="store_true",
+        help="Include bounded, sanitized error/warning logs from managed units (default off)",
+    )
+    diag_p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output file path (refuses symlinks, writes mode 0600)",
+    )
+
     args = parser.parse_args(argv)
     clean_mode = (
         "all"
@@ -81,6 +95,39 @@ def main(argv: list[str] | None = None) -> int:
         else ("config" if getattr(args, "clean_config", False) else "none")
     )
     try:
+        if args.command == "diagnostics":
+            report = collect_diagnostics(
+                root=args.root,
+                catalog_dir=args.catalog_dir,
+                public_key=args.public_key,
+                user_id=args.user_id,
+                execute_system=not args.no_system,
+                include_logs=bool(args.include_logs),
+            )
+            payload_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+            if args.output is not None:
+                out_path: Path = args.output
+                if out_path.is_symlink() or out_path.parent.is_symlink():
+                    raise HubError(f"Refusing symlink diagnostics output path: {out_path}")
+                payload_bytes = payload_text.encode("utf-8")
+                _atomic_write_file_bytes(out_path, payload_bytes, mode=0o600)
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "output": str(out_path),
+                            "bytes": len(payload_bytes),
+                            "includeLogs": bool(args.include_logs),
+                            "truncated": bool(report.get("truncated")),
+                            "schemaVersion": report.get("schemaVersion"),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(payload_text, end="")
+            return 0
+
         installer = HubInstaller(
             catalog_dir=args.catalog_dir,
             public_key=args.public_key,
