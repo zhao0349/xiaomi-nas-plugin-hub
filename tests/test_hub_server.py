@@ -703,6 +703,37 @@ class HubServerTest(unittest.TestCase):
                         finally:
                             market.shutdown()
 
+    def test_hub_http_native_projection_plugin_info_and_clear_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.install("dockerctl")
+            pc_dir = nas_root / "data/backup/plugins/dockerctl/state/cache"
+            pc_dir.mkdir(parents=True, exist_ok=True)
+            (pc_dir / "c.tmp").write_bytes(b"Z" * 256)
+
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
+                _, auth, _ = json_request(opener, f"{base}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+
+                st_i, b_i, _ = json_request(opener, f"{base}/api/plugin/info?id=dockerctl", headers={"X-Hub-Session": auth["sessionToken"]})
+                self.assertEqual((st_i, b_i["ok"], b_i["plugin"]["storage"]["cacheBytes"]), (200, True, 256))
+
+                self.assertEqual(json_request(opener, f"{base}/api/native-projection", {"id": "dockerctl", "enabled": True}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
+                st_p, b_p, _ = json_request(opener, f"{base}/api/native-projection", {"id": "dockerctl", "enabled": True}, headers=hdrs)
+                self.assertEqual((st_p, b_p["nativeProjected"], b_p["nativeProjectionKey"]), (200, True, "xmhub_dockerctl"))
+
+                st_c, b_c, _ = json_request(opener, f"{base}/api/plugin/clear-cache", {"id": "dockerctl"}, headers=hdrs)
+                self.assertEqual((st_c, b_c["freedBytes"], b_c["plugin"]["storage"]["cacheBytes"]), (200, 256, 0))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

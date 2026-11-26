@@ -24,7 +24,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .installer import HubError, HubInstaller
 from .signing import find_openssl
@@ -1130,6 +1130,25 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         },
                     )
                 return
+            if req_path == "/api/plugin/info":
+                session = self._require_auth(mutate=False)
+                if not session:
+                    return
+                raw_ids = parse_qs(parsed_raw.query).get("id") or []
+                pkg_id = raw_ids[0].strip() if raw_ids else ""
+                try:
+                    market_prefix = base_prefix if session["channel"] == "lan_direct" else None
+                    info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "preview": self.hub_server.dev, "plugin": info},
+                    )
+                except HubError as exc:
+                    self._send_json(
+                        exc.status_code or HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "errorCode": exc.code or "PLUGIN_INFO_FAILED", "error": str(exc)},
+                    )
+                return
 
             if req_path.startswith("/catalog/icons/"):
                 target = self._resolve_static(
@@ -1479,7 +1498,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
                 self.hub_server.login_concurrency_guard.release()
             return
-        if req_path not in ("/api/install", "/api/uninstall"):
+        if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
@@ -1487,28 +1506,50 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         if self.hub_server.dev:
             self._drain_small_request_body()
-            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行安装或卸载"})
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行宿主机变更操作"})
             return
         try:
-            body = self._read_strict_json_dict(
-                max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean"}
-            )
-            if not isinstance(body.get("id"), str):
-                raise HubError("Request body must provide string field 'id'")
-            pkg_id = body["id"].strip()
-            clean_mode = body.get("cleanMode", "none")
-            if not isinstance(clean_mode, str) or clean_mode not in ("none", "config", "all"):
-                raise HubError("Request body field 'cleanMode' must be none, config, or all")
-            confirm_clean = body.get("confirmClean", False)
-            if not isinstance(confirm_clean, bool):
-                raise HubError("Request body field 'confirmClean' must be a boolean")
+            if req_path in ("/api/install", "/api/uninstall"):
+                body = self._read_strict_json_dict(
+                    max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean"}
+                )
+                if not isinstance(body.get("id"), str):
+                    raise HubError("Request body must provide string field 'id'")
+                pkg_id = body["id"].strip()
+                clean_mode = body.get("cleanMode", "none")
+                if not isinstance(clean_mode, str) or clean_mode not in ("none", "config", "all"):
+                    raise HubError("Request body field 'cleanMode' must be none, config, or all")
+                confirm_clean = body.get("confirmClean", False)
+                if not isinstance(confirm_clean, bool):
+                    raise HubError("Request body field 'confirmClean' must be a boolean")
+                proj_enabled = False
+            elif req_path == "/api/native-projection":
+                body = self._read_strict_json_dict(
+                    max_bytes=2048, allowed_keys={"id", "enabled"}
+                )
+                if not isinstance(body.get("id"), str):
+                    raise HubError("Request body must provide string field 'id'")
+                pkg_id = body["id"].strip()
+                if type(body.get("enabled")) is not bool:
+                    raise HubError("Request body field 'enabled' must be a boolean")
+                proj_enabled = body["enabled"]
+                clean_mode = "none"
+                confirm_clean = False
+            else:
+                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"id"})
+                if not isinstance(body.get("id"), str):
+                    raise HubError("Request body must provide string field 'id'")
+                pkg_id = body["id"].strip()
+                clean_mode = "none"
+                confirm_clean = False
+                proj_enabled = False
         except HubError:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "errorCode": "INVALID_REQUEST", "error": "插件请求参数无效"},
             )
             return
-        if clean_mode != "none" and confirm_clean is not True:
+        if req_path in ("/api/install", "/api/uninstall") and clean_mode != "none" and confirm_clean is not True:
             self._send_json(
                 HTTPStatus.CONFLICT,
                 {
@@ -1529,16 +1570,28 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             try:
                 if req_path == "/api/install":
                     res = self.hub_server.installer.install(pkg_id, clean_mode=clean_mode)
-                else:
+                elif req_path == "/api/uninstall":
                     res = self.hub_server.installer.uninstall(pkg_id, clean_mode=clean_mode)
+                elif req_path == "/api/native-projection":
+                    res = self.hub_server.installer.set_native_projection(pkg_id, enabled=proj_enabled)
+                else:
+                    res = self.hub_server.installer.clear_plugin_cache(pkg_id)
             finally:
                 MUTATION_LOCK.release()
             self._send_json(HTTPStatus.OK, res)
         except HubError as exc:
             detail = str(exc)
-            if exc.code in ("ENGINE_CONTAINER_EXISTS", "ENGINE_CONTAINER_CHECK_FAILED"):
+            if exc.code in (
+                "ENGINE_CONTAINER_EXISTS",
+                "ENGINE_CONTAINER_CHECK_FAILED",
+                "PLUGIN_NOT_INSTALLED",
+                "PLUGIN_NOT_FOUND",
+                "NATIVE_PROJECTION_UNSUPPORTED",
+                "PLUGIN_NOT_MANAGED",
+                "INVALID_PLUGIN_ID",
+            ):
                 self._send_json(
-                    HTTPStatus.CONFLICT,
+                    exc.status_code or HTTPStatus.BAD_REQUEST,
                     {"ok": False, "errorCode": exc.code, "error": detail},
                 )
             elif (

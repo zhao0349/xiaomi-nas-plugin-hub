@@ -924,6 +924,134 @@ class HubInstallerTest(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_native_projection_lifecycle_plugin_info_storage_and_clear_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas"
+            (nas_root / "nas/pool0/u10001/data/huge-cloud").mkdir(parents=True)
+            # Large pool file must NEVER be counted in plugin storage breakdown
+            (nas_root / "nas/pool0/u10001/data/huge-cloud/movie.bin").write_bytes(b"X" * 5_000_000)
+
+            inst = HubInstaller(
+                self._full_catalog_dir,
+                self._full_pub_key,
+                "u10001",
+                root=nas_root,
+                execute_system=False,
+                container_storage_inspector=lambda pid: (
+                    {
+                        "present": True,
+                        "name": f"xiaomi-hub-{pid}",
+                        "state": "running",
+                        "status": "Up 2 hours",
+                        "sizeText": "18.4MB (virtual 210MB)",
+                        "note": "该受管下载引擎容器归属本插件管理",
+                    }
+                    if pid == "qbittorrent"
+                    else None
+                ),
+            )
+            inst.install("dockerctl")
+            inst.install("qbittorrent")
+
+            with self.subTest("default_unprojected_toggle_upgrade_restore_and_uninstall"):
+                self.assertEqual(json.loads(inst.native_projections_file.read_text(encoding="utf-8")), {})
+                dk_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+                self.assertEqual((dk_pkg["nativeProjected"], dk_pkg["nativeProjectionAvailable"], dk_pkg["nativeProjectionKey"]), (False, True, None))
+
+                res_pin = inst.set_native_projection("dockerctl", enabled=True)
+                self.assertEqual((res_pin["nativeProjected"], res_pin["nativeProjectionKey"]), (True, "xmhub_dockerctl"))
+                proj_doc = json.loads(inst.native_projections_file.read_text(encoding="utf-8"))
+                self.assertIn("xmhub_dockerctl", proj_doc)
+                self.assertEqual(proj_doc["xmhub_dockerctl"]["icon"], "/icon/dockerctl.icon")
+
+                # Normal upgrade keeps nativeProjected=True
+                inst.install("dockerctl", clean_mode="none")
+                dk_after_upg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+                self.assertTrue(dk_after_upg["nativeProjected"])
+                self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
+
+                # Simulate reboot icon loss and restore_managed regeneration
+                icon_file = nas_root / "data/plugin/www/icon/dockerctl.icon"
+                icon_file.unlink()
+                inst.native_projections_file.write_text("{}", encoding="utf-8")
+                self.assertTrue(inst.restore_managed()["ok"])
+                self.assertTrue(icon_file.is_file())
+                self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
+
+                # CLI projection & info
+                cli_list = io.StringIO()
+                with patch("sys.stdout", cli_list):
+                    rc_l = hub_cli.main([
+                        "--catalog-dir", str(self._full_catalog_dir),
+                        "--public-key", str(self._full_pub_key),
+                        "--user-id", "u10001", "--root", str(nas_root), "--no-system",
+                        "projection", "list",
+                    ])
+                self.assertEqual(rc_l, 0)
+                self.assertTrue(json.loads(cli_list.getvalue())["projections"]["dockerctl"]["nativeProjected"])
+                rc_dis = hub_cli.main([
+                    "--catalog-dir", str(self._full_catalog_dir),
+                    "--public-key", str(self._full_pub_key),
+                    "--user-id", "u10001", "--root", str(nas_root), "--no-system",
+                    "projection", "disable", "dockerctl",
+                ])
+                self.assertEqual(rc_dis, 0)
+                self.assertEqual(json.loads(inst.native_projections_file.read_text(encoding="utf-8")), {})
+
+                inst.set_native_projection("dockerctl", enabled=True)
+                inst.install("dockerctl", clean_mode="config")
+                self.assertEqual(json.loads(inst.native_projections_file.read_text(encoding="utf-8")), {})
+
+                inst.set_native_projection("dockerctl", enabled=True)
+                inst.uninstall("dockerctl")
+                self.assertEqual(json.loads(inst.native_projections_file.read_text(encoding="utf-8")), {})
+
+            with self.subTest("android_style_storage_breakdown_clear_cache_and_external_isolation"):
+                inst.install("dockerctl")
+                dk_rel_cache = next((nas_root / "data/plugin/dockerctl/releases").iterdir()) / "runtime/__pycache__"
+                dk_rel_cache.mkdir(parents=True, exist_ok=True)
+                (dk_rel_cache / "srv.pyc").write_bytes(b"C" * 1234)
+                dk_state_dir = nas_root / "data/backup/plugins/dockerctl/state"
+                (dk_state_dir / "cache").mkdir(parents=True, exist_ok=True)
+                (dk_state_dir / "cache/probe.bin").write_bytes(b"P" * 500)
+                (dk_state_dir / "transient.tmp").write_bytes(b"T" * 200)
+                (dk_state_dir / "settings.json").write_bytes(b"{}" * 50)
+                dk_cmp = nas_root / "data/backup/plugins/dockerctl/compose/demo"
+                dk_cmp.mkdir(parents=True, exist_ok=True)
+                (dk_cmp / "compose.yaml").write_bytes(b"Y" * 300)
+
+                dk_info = inst.plugin_info("dockerctl")
+                self.assertIsNone(dk_info["storage"]["managedContainer"])
+                self.assertEqual(dk_info["storage"]["cacheBytes"], 1234 + 500 + 200)
+                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 300)
+                self.assertGreater(dk_info["storage"]["appBytes"], 0)
+                self.assertLess(dk_info["storage"]["totalBytes"], 5_000_000)
+
+                cleared = inst.clear_plugin_cache("dockerctl")
+                self.assertEqual((cleared["ok"], cleared["freedBytes"]), (True, 1934))
+                self.assertEqual(cleared["plugin"]["storage"]["cacheBytes"], 0)
+                self.assertTrue((dk_state_dir / "settings.json").is_file())
+                self.assertTrue((dk_cmp / "compose.yaml").is_file())
+                self.assertTrue((inst.ui_cache_dir / "dockerctl/index.html").is_file())
+
+                qb_info = inst.plugin_info("qbittorrent")
+                self.assertTrue(qb_info["storage"]["managedContainer"]["present"])
+                self.assertEqual(qb_info["storage"]["managedContainer"]["name"], "xiaomi-hub-qbittorrent")
+
+                # External plugin read-only behavior
+                reg_doc = inst.registry.load()
+                reg_doc["webdav"] = {"status": "running", "info": {"plugin": "webdav", "name": "External WebDAV", "version": "0.1.0"}}
+                inst.registry.registry_path.write_text(json.dumps(reg_doc), encoding="utf-8")
+                wd_info = inst.plugin_info("webdav")
+                self.assertEqual((wd_info["status"], wd_info["managed"], wd_info["storage"], wd_info["canClearCache"]), ("external", False, None, False))
+                with self.assertRaises(HubError) as ctx_ext:
+                    inst.clear_plugin_cache("webdav")
+                self.assertEqual(ctx_ext.exception.code, "PLUGIN_NOT_MANAGED")
+                with self.assertRaises(HubError) as ctx_proj:
+                    inst.set_native_projection("webdav", enabled=True)
+                self.assertEqual(ctx_proj.exception.code, "PLUGIN_NOT_INSTALLED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("inventory")
     sub.add_parser("status")
 
+    info_p = sub.add_parser("info")
+    info_p.add_argument("package_id")
+
+    proj_p = sub.add_parser("projection")
+    proj_sub = proj_p.add_subparsers(dest="projection_action", required=True)
+    proj_sub.add_parser("list")
+    proj_en = proj_sub.add_parser("enable")
+    proj_en.add_argument("package_id")
+    proj_dis = proj_sub.add_parser("disable")
+    proj_dis.add_argument("package_id")
+
     args = parser.parse_args(argv)
     clean_mode = (
         "all"
@@ -85,6 +96,16 @@ def main(argv: list[str] | None = None) -> int:
             result = installer.restore_managed()
         elif args.command == "status":
             result = {"ok": True, "catalog": installer.catalog_status()}
+        elif args.command == "info":
+            result = {"ok": True, "plugin": installer.plugin_info(args.package_id)}
+        elif args.command == "projection":
+            if args.projection_action == "list":
+                result = {"ok": True, "projections": installer.list_native_projections()}
+            else:
+                result = installer.set_native_projection(
+                    args.package_id,
+                    enabled=(args.projection_action == "enable"),
+                )
         else:
             result = {"ok": True, "inventory": installer.inventory()}
     except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:

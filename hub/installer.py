@@ -27,6 +27,11 @@ from .manifest import (
     load_verified_catalog,
     validate_manifest,
 )
+from .native_entry import (
+    MANAGED_APP_BRIDGES,
+    build_plugin_projection_descriptor,
+    plugin_projection_key,
+)
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
@@ -416,6 +421,7 @@ class HubInstaller:
         execute_system: bool = True,
         docker_bin: str | None = None,
         engine_container_checker: Callable[[str], tuple[bool, str]] | None = None,
+        container_storage_inspector: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         if not USER_ID_RE.fullmatch(user_id):
             raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
@@ -427,12 +433,14 @@ class HubInstaller:
         self.execute_system = execute_system
         self.docker_bin = docker_bin
         self._engine_container_checker = engine_container_checker
+        self._container_storage_inspector = container_storage_inspector
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
         self.security_state_dir = self.hub_root / "security"
         self.ui_cache_dir = self.hub_root / "ui-cache"
+        self.native_projections_file = self.hub_root / "native-projections.json"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.security_state_dir.mkdir(parents=True, exist_ok=True)
         self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1180,6 +1188,28 @@ class HubInstaller:
             if will_update_hub_current:
                 tracked["hub_current"] = hub_current
             had_existing: dict[str, bool] = {}
+            prev_native_projected = False
+            if (
+                clean_mode == "none"
+                and state_file.is_file()
+                and not state_file.is_symlink()
+            ):
+                try:
+                    prev_state = self._read_state_file(state_file)
+                    prev_uid = str(prev_state.get("userId") or "").strip()
+                    norm_prev_uid = (
+                        prev_uid
+                        if prev_uid.startswith("u")
+                        else (f"u{prev_uid}" if prev_uid else "")
+                    )
+                    if (
+                        prev_state.get("managed") is True
+                        and norm_prev_uid == self.user_id
+                        and prev_state.get("nativeProjected") is True
+                    ):
+                        prev_native_projected = True
+                except Exception:
+                    prev_native_projected = False
             for key, path in tracked.items():
                 had_existing[key] = path.exists() or path.is_symlink()
                 if had_existing[key]:
@@ -1280,8 +1310,10 @@ class HubInstaller:
                     "userId": self.user_id,
                     "manifest": manifest,
                     "release": str(release_dir),
+                    "nativeProjected": prev_native_projected,
                 }
                 atomic_write_json(state_file, state_payload, mode=0o600)
+                self.sync_native_projections()
                 # Prune superseded release directories now that the new release is active and recorded.
                 releases_root = release_root / "releases"
                 if releases_root.is_dir():
@@ -1363,6 +1395,10 @@ class HubInstaller:
                     _remove_path(gw_path)
                 if registry_modified:
                     self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
+                try:
+                    self.sync_native_projections()
+                except Exception:
+                    pass
                 if self.execute_system:
                     self._run_cmd_best_effort(["systemctl", "daemon-reload"])
                     self._run_cmd_best_effort(["nginx", "-t"])
@@ -1379,6 +1415,7 @@ class HubInstaller:
                 "version": manifest["version"],
                 "cleanMode": clean_mode,
                 "cleanedPaths": cleaned_posix,
+                "nativeProjected": prev_native_projected,
             }
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1475,6 +1512,7 @@ class HubInstaller:
         else:
             self.registry.remove_plugin(manifest["id"])
         _remove_path(state_file)
+        self.sync_native_projections()
 
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
@@ -1522,6 +1560,7 @@ class HubInstaller:
                     _replace_tree_or_file(ui_cache, ui_target)
                 if ui_target.is_dir() and not www_link.exists():
                     _link_or_copy_dir(ui_target, www_link)
+                self._ensure_plugin_icon_present(manifest)
 
                 self._publish_plugin(manifest)
                 state_dirty = False
@@ -1591,6 +1630,10 @@ class HubInstaller:
                 )
         if self.execute_system:
             self._replay_persisted_bridge_nat()
+        try:
+            self.sync_native_projections()
+        except Exception as exc:
+            failed.append({"stateFile": "native-projections.json", "error": str(exc)})
         res: dict[str, Any] = {"ok": not failed, "restored": restored}
         if failed:
             res["failed"] = failed
@@ -1651,16 +1694,537 @@ class HubInstaller:
         except OSError as exc:
             print(f"[plugin-hub] bridge NAT replay error ({type(exc).__name__}); continuing restore", file=sys.stderr)
 
-    def installed(self) -> dict[str, str]:
-        out: dict[str, str] = {}
+    def _ensure_plugin_icon_present(self, manifest: dict[str, Any]) -> None:
+        paths_obj = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}
+        icon_name = str(paths_obj.get("iconName") or "").strip()
+        plugin_id = str(manifest.get("id") or "").strip()
+        if not icon_name or not plugin_id:
+            return
+        icon_target = self._host(f"/data/plugin/www/icon/{icon_name}")
+        if icon_target.is_symlink() or icon_target.exists():
+            return
+        fallback_icon = self.catalog_dir / "icons" / f"{plugin_id}.png"
+        if not fallback_icon.is_file() or fallback_icon.is_symlink():
+            return
+        _mkdir_traversable(icon_target.parent, 0o755)
+        shutil.copyfile(fallback_icon, icon_target)
+        try:
+            os.chmod(icon_target, 0o644)
+        except OSError:
+            pass
+
+    def _load_valid_managed_states(self) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+        states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        if not self.state_dir.is_dir():
+            return states
         for state_file in sorted(self.state_dir.glob("*.json")):
             try:
                 state = self._read_state_file(state_file)
+                if state.get("managed") is not True:
+                    continue
+                raw_uid = str(state.get("userId") or "").strip()
+                norm_uid = (
+                    raw_uid
+                    if raw_uid.startswith("u")
+                    else (f"u{raw_uid}" if raw_uid else "")
+                )
+                if norm_uid != self.user_id:
+                    continue
                 manifest = validate_manifest(state.get("manifest"))
-                out[manifest["id"]] = manifest["version"]
+                if manifest["id"] != state_file.stem:
+                    continue
+                states[manifest["id"]] = (state, manifest)
             except Exception:
                 continue
+        return states
+
+    def sync_native_projections(self) -> dict[str, Any]:
+        """Materialize active first-party plugin projection descriptors to native-projections.json."""
+        if self.native_projections_file.is_symlink():
+            raise HubError(f"Refusing symlink native projections file: {self.native_projections_file}")
+        projections: dict[str, Any] = {}
+        for plugin_id, (state, manifest) in self._load_valid_managed_states().items():
+            if not _is_first_party_socket_bridge(manifest):
+                continue
+            if state.get("nativeProjected") is not True:
+                continue
+            proj_key = plugin_projection_key(plugin_id)
+            if not proj_key:
+                continue
+            self._ensure_plugin_icon_present(manifest)
+            projections[proj_key] = build_plugin_projection_descriptor(manifest)
+        _mkdir_traversable(self.hub_root, 0o755)
+        atomic_write_json(self.native_projections_file, projections, mode=0o644)
+        return projections
+
+    def list_native_projections(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for plugin_id, (state, manifest) in self._load_valid_managed_states().items():
+            proj_key = plugin_projection_key(plugin_id)
+            supported = bool(proj_key and _is_first_party_socket_bridge(manifest))
+            projected = bool(supported and state.get("nativeProjected") is True)
+            out[plugin_id] = {
+                "id": plugin_id,
+                "name": manifest["name"],
+                "supported": supported,
+                "nativeProjected": projected,
+                "nativeProjectionKey": proj_key if projected else None,
+                "nativeProjectionUrl": (
+                    f"/plugin/{self.uid_num}/{proj_key}/index.html#/"
+                    if projected and proj_key
+                    else None
+                ),
+            }
         return out
+
+    def set_native_projection(self, package_id: str, *, enabled: bool) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
+        if not isinstance(enabled, bool):
+            raise HubError("enabled must be a boolean", code="INVALID_REQUEST", status_code=400)
+        state_file = self.state_dir / f"{package_id}.json"
+        if state_file.is_symlink() or not state_file.is_file():
+            raise HubError(
+                f"插件 {package_id} 尚未通过社区插件中心安装",
+                code="PLUGIN_NOT_INSTALLED",
+                status_code=404,
+            )
+        try:
+            state = self._read_state_file(state_file)
+            manifest = validate_manifest(state.get("manifest"))
+        except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError, SignatureError) as exc:
+            raise HubError(
+                f"插件 {package_id} 状态元数据异常: {exc}",
+                code="PLUGIN_STATE_INVALID",
+                status_code=400,
+            ) from exc
+        raw_uid = str(state.get("userId") or "").strip()
+        norm_uid = raw_uid if raw_uid.startswith("u") else (f"u{raw_uid}" if raw_uid else "")
+        if state.get("managed") is not True or norm_uid != self.user_id or manifest["id"] != package_id:
+            raise HubError(
+                f"插件 {package_id} 尚未受当前用户托管",
+                code="PLUGIN_NOT_INSTALLED",
+                status_code=404,
+            )
+        proj_key = plugin_projection_key(package_id)
+        if not proj_key or not _is_first_party_socket_bridge(manifest):
+            raise HubError(
+                f"插件 {package_id} 暂不支持独立原生入口投影",
+                code="NATIVE_PROJECTION_UNSUPPORTED",
+                status_code=400,
+            )
+        state["nativeProjected"] = enabled
+        atomic_write_json(state_file, state, mode=0o600)
+        if enabled:
+            self._ensure_plugin_icon_present(manifest)
+        self.sync_native_projections()
+        return {
+            "ok": True,
+            "id": package_id,
+            "nativeProjected": enabled,
+            "nativeProjectionKey": proj_key if enabled else None,
+            "nativeProjectionUrl": (
+                f"/plugin/{self.uid_num}/{proj_key}/index.html#/"
+                if enabled
+                else None
+            ),
+        }
+
+    @staticmethod
+    def _measure_safe_tree(
+        path: Path,
+        *,
+        exclude_names: set[str] | frozenset[str] = frozenset(),
+        exclude_suffixes: tuple[str, ...] = (),
+        max_entries: int = 8000,
+        max_depth: int = 12,
+    ) -> tuple[int, bool]:
+        """Bounded non-symlink disk size measurement without touching external storage pools."""
+        if path.is_symlink() or not path.exists():
+            return 0, False
+        try:
+            st = path.lstat()
+        except OSError:
+            return 0, False
+        if stat.S_ISREG(st.st_mode):
+            if exclude_suffixes and path.name.endswith(exclude_suffixes):
+                return 0, False
+            return int(st.st_size), False
+        if not stat.S_ISDIR(st.st_mode):
+            return 0, False
+
+        total = 0
+        seen = 0
+        truncated = False
+        stack: list[tuple[Path, int]] = [(path, 0)]
+        while stack:
+            cur_dir, depth = stack.pop()
+            if depth >= max_depth:
+                truncated = True
+                continue
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        seen += 1
+                        if seen > max_entries:
+                            truncated = True
+                            return total, truncated
+                        if entry.name in exclude_names:
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((Path(entry.path), depth + 1))
+                            elif entry.is_file(follow_symlinks=False):
+                                if exclude_suffixes and entry.name.endswith(exclude_suffixes):
+                                    continue
+                                total += int(entry.stat(follow_symlinks=False).st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return total, truncated
+
+    @staticmethod
+    def _plugin_state_posix(plugin_id: str) -> str:
+        if plugin_id == "devicemanager":
+            return "/data/plugin/xiaomi-device-manager/state"
+        return f"/data/backup/plugins/{plugin_id}/state"
+
+    def _find_plugin_cache_targets(
+        self,
+        manifest: dict[str, Any],
+    ) -> list[tuple[str, Path, bool]]:
+        """Locate cleanable cache paths strictly inside owned plugin directories."""
+        plugin_id = manifest["id"]
+        release_posix = manifest["paths"]["releaseRoot"]
+        release_root = self._host(release_posix)
+        targets: list[tuple[str, Path, bool]] = []
+
+        if not release_root.is_symlink() and release_root.is_dir():
+            stack: list[tuple[str, Path, int]] = [(release_posix, release_root, 0)]
+            seen = 0
+            while stack:
+                cur_posix, cur_dir, depth = stack.pop()
+                if depth >= 10:
+                    continue
+                try:
+                    with os.scandir(cur_dir) as it:
+                        for entry in it:
+                            seen += 1
+                            if seen > 8000:
+                                stack.clear()
+                                break
+                            try:
+                                if entry.is_symlink():
+                                    continue
+                                if entry.is_dir(follow_symlinks=False):
+                                    child_posix = f"{cur_posix}/{entry.name}"
+                                    child_path = Path(entry.path)
+                                    if entry.name == "__pycache__":
+                                        targets.append((child_posix, child_path, True))
+                                    else:
+                                        stack.append((child_posix, child_path, depth + 1))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+        state_posix = self._plugin_state_posix(plugin_id)
+        state_dir = self._host(state_posix)
+        if not state_dir.is_symlink() and state_dir.is_dir():
+            cache_sub = state_dir / "cache"
+            if not cache_sub.is_symlink() and cache_sub.is_dir():
+                targets.append((f"{state_posix}/cache", cache_sub, True))
+            try:
+                with os.scandir(state_dir) as it:
+                    for entry in it:
+                        try:
+                            if (
+                                not entry.is_symlink()
+                                and entry.is_file(follow_symlinks=False)
+                                and entry.name.endswith(".tmp")
+                            ):
+                                targets.append((f"{state_posix}/{entry.name}", Path(entry.path), False))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        return targets
+
+    def _inspect_managed_container_storage(self, plugin_id: str) -> dict[str, Any] | None:
+        cname = MANAGED_DOWNLOAD_ENGINE_CONTAINERS.get(plugin_id)
+        if not cname:
+            return None
+        if self._container_storage_inspector is not None:
+            return self._container_storage_inspector(plugin_id)
+        if not self.execute_system:
+            return {"present": False, "name": cname, "unavailable": True}
+        docker_exe = self._resolve_docker_bin()
+        if not docker_exe:
+            return {"present": False, "name": cname, "unavailable": True}
+        try:
+            proc = subprocess.run(
+                [
+                    docker_exe,
+                    "ps",
+                    "-a",
+                    "--size",
+                    "--filter",
+                    f"name=^/{cname}$",
+                    "--format",
+                    "{{json .}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return {"present": False, "name": cname, "unavailable": True}
+        if proc.returncode != 0:
+            return {"present": False, "name": cname, "unavailable": True}
+        for line in proc.stdout.splitlines():
+            cleaned = line.strip()
+            if not cleaned:
+                continue
+            try:
+                row = json.loads(cleaned)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                return {
+                    "present": True,
+                    "name": str(row.get("Names") or cname),
+                    "state": str(row.get("State") or "unknown"),
+                    "status": str(row.get("Status") or ""),
+                    "sizeText": str(row.get("Size") or ""),
+                    "note": "该受管下载引擎容器归属本插件管理；如需彻底清理配置，须先在插件内卸载此容器。",
+                }
+        return {"present": False, "name": cname}
+
+    def _inspect_service_status(self, unit_name: str) -> str:
+        if not self.execute_system:
+            return "unknown"
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", unit_name],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return "unknown"
+        val = (res.stdout or res.stderr or "").strip().splitlines()
+        return val[0].strip() if val else ("active" if res.returncode == 0 else "inactive")
+
+    def _build_managed_storage_breakdown(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        plugin_id = manifest["id"]
+        release_posix = manifest["paths"]["releaseRoot"]
+        state_posix = self._plugin_state_posix(plugin_id)
+        icon_posix = f"/data/plugin/www/icon/{manifest['paths']['iconName']}"
+        ui_cache_posix = f"/data/plugin/plugin-hub/ui-cache/{plugin_id}"
+
+        app_specs: list[tuple[str, Path]] = [
+            (f"{release_posix}/releases", self._host(release_posix) / "releases"),
+            (ui_cache_posix, self.ui_cache_dir / plugin_id),
+            (icon_posix, self._host(icon_posix)),
+        ]
+        if plugin_id == "dockerctl":
+            app_specs.append(("/data/plugin/dockerctl/bin", self._host("/data/plugin/dockerctl/bin")))
+
+        app_bytes = 0
+        truncated = False
+        app_paths: list[str] = []
+        for posix_p, host_p in app_specs:
+            if not host_p.is_symlink() and host_p.exists():
+                app_paths.append(posix_p)
+            sz, trunc = self._measure_safe_tree(host_p, exclude_names={"__pycache__"})
+            app_bytes += sz
+            truncated = truncated or trunc
+
+        data_specs: list[tuple[str, Path, bool]] = [
+            (state_posix, self._host(state_posix), True),
+        ]
+        if plugin_id in ("motrix", "qbittorrent"):
+            eng_posix = f"/data/plugin/{plugin_id}/engine-config"
+            data_specs.append((eng_posix, self._host(eng_posix), False))
+        if plugin_id == "dockerctl":
+            cmp_posix = "/data/backup/plugins/dockerctl/compose"
+            data_specs.append((cmp_posix, self._host(cmp_posix), False))
+
+        data_bytes = 0
+        data_paths: list[str] = []
+        for posix_p, host_p, exclude_cache in data_specs:
+            if not host_p.is_symlink() and host_p.exists():
+                data_paths.append(posix_p)
+            sz, trunc = self._measure_safe_tree(
+                host_p,
+                exclude_names={"cache"} if exclude_cache else frozenset(),
+                exclude_suffixes=(".tmp",) if exclude_cache else (),
+            )
+            data_bytes += sz
+            truncated = truncated or trunc
+
+        cache_targets = self._find_plugin_cache_targets(manifest)
+        cache_bytes = 0
+        cache_paths: list[str] = []
+        for posix_p, host_p, _is_dir in cache_targets:
+            cache_paths.append(posix_p)
+            sz, trunc = self._measure_safe_tree(host_p)
+            cache_bytes += sz
+            truncated = truncated or trunc
+
+        return {
+            "totalBytes": app_bytes + data_bytes + cache_bytes,
+            "appBytes": app_bytes,
+            "dataBytes": data_bytes,
+            "cacheBytes": cache_bytes,
+            "truncated": truncated,
+            "appPaths": app_paths,
+            "dataPaths": data_paths,
+            "cachePaths": cache_paths,
+            "externalUserDataExcluded": True,
+            "externalUserDataNote": "存储在 /nas/pool0 数据池的用户业务文件（云盘同步、下载、备份）及用户自建 Docker 容器不计入此插件存储，卸载亦不删除。",
+            "managedContainer": self._inspect_managed_container_storage(plugin_id),
+        }
+
+    def plugin_info(
+        self,
+        package_id: str,
+        *,
+        market_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
+        cat = self.catalog_status(market_prefix=market_prefix)
+        pkg = next((p for p in cat["packages"] if p["id"] == package_id), None)
+        if pkg is None:
+            raise HubError(f"未在目录中找到插件 {package_id}", code="PLUGIN_NOT_FOUND", status_code=404)
+
+        states = self._load_valid_managed_states()
+        if pkg["managed"] and package_id in states:
+            state, manifest = states[package_id]
+            proj_key = plugin_projection_key(package_id)
+            projected = bool(
+                pkg.get("nativeProjectionAvailable") and state.get("nativeProjected") is True
+            )
+            sock_entry = MANAGED_APP_BRIDGES.get(package_id)
+            service_unit = manifest["service"]
+            storage = self._build_managed_storage_breakdown(manifest)
+            return {
+                "id": package_id,
+                "name": pkg["name"],
+                "version": pkg["version"],
+                "installedVersion": pkg["installedVersion"],
+                "category": pkg["category"],
+                "categoryLabel": pkg["categoryLabel"],
+                "summary": pkg.get("summary", ""),
+                "icon": pkg.get("icon", ""),
+                "status": pkg["status"],
+                "statusLabel": pkg["statusLabel"],
+                "managed": True,
+                "channel": pkg.get("channel"),
+                "installedAt": state.get("installedAt") if isinstance(state.get("installedAt"), int) else None,
+                "installSource": "社区插件中心（已验签）",
+                "signatureVerified": True,
+                "port": pkg["port"],
+                "service": service_unit,
+                "serviceStatus": self._inspect_service_status(service_unit),
+                "unixSocket": sock_entry[1] if sock_entry else None,
+                "nativeProjected": projected,
+                "nativeProjectionAvailable": bool(pkg.get("nativeProjectionAvailable")),
+                "nativeProjectionKey": proj_key if projected else None,
+                "nativeProjectionUrl": (
+                    f"/plugin/{self.uid_num}/{proj_key}/index.html#/"
+                    if projected and proj_key
+                    else None
+                ),
+                "installDir": manifest["paths"]["releaseRoot"],
+                "dataDirs": storage["dataPaths"] or [self._plugin_state_posix(package_id)],
+                "externalUserDataNote": storage["externalUserDataNote"],
+                "canClearCache": True,
+                "storage": storage,
+            }
+
+        is_external = pkg["status"] == "external"
+        return {
+            "id": package_id,
+            "name": pkg["name"],
+            "version": pkg["version"],
+            "installedVersion": pkg["installedVersion"],
+            "category": pkg["category"],
+            "categoryLabel": pkg["categoryLabel"],
+            "summary": pkg.get("summary", ""),
+            "icon": pkg.get("icon", ""),
+            "status": pkg["status"],
+            "statusLabel": pkg["statusLabel"],
+            "managed": False,
+            "channel": pkg.get("channel"),
+            "installedAt": None,
+            "installSource": "外部渠道安装（只读）" if is_external else "尚未安装（社区签名仓库）",
+            "signatureVerified": not is_external,
+            "port": pkg["port"],
+            "service": None,
+            "serviceStatus": "external" if is_external else "not_installed",
+            "unixSocket": None,
+            "nativeProjected": False,
+            "nativeProjectionAvailable": False,
+            "nativeProjectionKey": None,
+            "nativeProjectionUrl": None,
+            "installDir": None,
+            "dataDirs": [],
+            "externalUserDataNote": (
+                "该插件由外部渠道安装（非本中心托管），仅提供只读信息与安全入口，不统计占用或执行清理/升级。"
+                if is_external
+                else "该插件尚未安装；下载与用户数据将与程序目录隔离存放。"
+            ),
+            "canClearCache": False,
+            "storage": None,
+        }
+
+    def clear_plugin_cache(self, package_id: str) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
+        states = self._load_valid_managed_states()
+        if package_id not in states:
+            raise HubError(
+                f"插件 {package_id} 未由社区插件中心托管安装，无法清理缓存",
+                code="PLUGIN_NOT_MANAGED",
+                status_code=400,
+            )
+        _, manifest = states[package_id]
+        targets = self._find_plugin_cache_targets(manifest)
+        verified_targets: list[tuple[str, Path, bool, int]] = []
+        for posix_p, host_p, is_dir in targets:
+            safe_host = self._verify_safe_clean_target(posix_p)
+            sz, _ = self._measure_safe_tree(safe_host)
+            verified_targets.append((posix_p, safe_host, is_dir, sz))
+
+        freed = 0
+        removed_posix: list[str] = []
+        for posix_p, safe_host, _is_dir, sz in verified_targets:
+            if safe_host.is_symlink() or not safe_host.exists():
+                continue
+            _remove_path(safe_host)
+            freed += sz
+            removed_posix.append(posix_p)
+
+        return {
+            "ok": True,
+            "id": package_id,
+            "freedBytes": freed,
+            "removedPaths": removed_posix,
+            "plugin": self.plugin_info(package_id),
+        }
+
+    def installed(self) -> dict[str, str]:
+        return {
+            plugin_id: manifest["version"]
+            for plugin_id, (_state, manifest) in self._load_valid_managed_states().items()
+        }
 
     def inventory(self) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
@@ -1686,6 +2250,7 @@ class HubInstaller:
 
         inv = self.inventory()
         reg = self.registry.load()
+        managed_states = self._load_valid_managed_states()
         catalog_ids: set[str] = set()
         enriched: list[dict[str, Any]] = []
 
@@ -1700,16 +2265,9 @@ class HubInstaller:
             ui_key = str(pkg.get("uiKey") or pkg_id)
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
+            state_entry = managed_states.get(pkg_id)
+            bridge_active = _is_first_party_socket_bridge(state_entry[1]) if state_entry else _is_first_party_socket_bridge(raw_pkg)
             if self.community_only or market_prefix is not None:
-                bridge_active = _is_first_party_socket_bridge(raw_pkg)
-                st_file = self.state_dir / f"{pkg_id}.json"
-                if st_file.is_file() and not st_file.is_symlink():
-                    try:
-                        st_doc = self._read_state_file(st_file)
-                        if isinstance(st_doc.get("manifest"), dict):
-                            bridge_active = _is_first_party_socket_bridge(st_doc["manifest"])
-                    except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
-                        bridge_active = False
                 if bridge_active:
                     prefix = market_prefix if market_prefix is not None else f"/plugin/{self.uid_num}/pluginhub"
                     pkg["entryUrl"] = f"{prefix}/apps/{pkg_id}/index.html#/"
@@ -1748,6 +2306,21 @@ class HubInstaller:
                 else:
                     pkg["status"] = "rollback_available"
                     pkg["statusLabel"] = "可回退"
+
+            proj_key = plugin_projection_key(pkg_id)
+            proj_available = bool(
+                pkg["managed"]
+                and state_entry is not None
+                and bridge_active
+                and bool(proj_key)
+                and pkg["status"] != "entry_missing"
+            )
+            proj_enabled = bool(proj_available and state_entry is not None and state_entry[0].get("nativeProjected") is True)
+            raw_inst_at = state_entry[0].get("installedAt") if state_entry else None
+            pkg["installedAt"] = raw_inst_at if isinstance(raw_inst_at, int) and not isinstance(raw_inst_at, bool) else None
+            pkg["nativeProjectionAvailable"] = proj_available
+            pkg["nativeProjected"] = proj_enabled
+            pkg["nativeProjectionKey"] = proj_key if proj_enabled else None
 
             enriched.append(pkg)
 
