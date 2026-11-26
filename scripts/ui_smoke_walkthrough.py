@@ -506,7 +506,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         installer, admin_token = build_walkthrough_fixture(root)
         proxy_tok = "ui-smoke-proxy-secret"
         pool_mount = root / "pool"
-        for d in ("Photos", "MediaLibrary", "WorkArchive", "Documents"):
+        for d in ("Photos", "Photos/2026", "MediaLibrary", "WorkArchive", "Documents"):
             (pool_mount / "u10001" / "data" / d).mkdir(parents=True, exist_ok=True)
 
         kw_proxy = {"user_id": "u10001", "admin_users": {"u10001", "10001"}, "dev": False, "trusted_proxy": True, "proxy_token": proxy_tok, "require_account_header": True}
@@ -622,9 +622,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             set_env(1280, 800, 1.25, False, "light")
             nav(f"http://127.0.0.1:{gw_p}/C:/plugin/10001/pluginhub/index.html", "#pluginGrid")
             cdp.eval_js("document.documentElement.style.fontSize = '20px';"); set_theme("light")
+            desktop_micro_app_scroll_ok = bool(cdp.eval_js("(()=>{const sc=document.querySelector('[data-host-channel=\"desktop_micro_app\"][data-hg-scroll-container=\"true\"]');if(!sc)return false;const ov=getComputedStyle(sc).overflowY;return (ov==='auto'||ov==='scroll') && sc.clientHeight <= window.innerHeight + 2;})()"))
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
+            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
+            hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='');})()"))
+            cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
+            diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            diag_check_ok = bool(diag_open_ok and cdp.eval_js("(()=>{const inp=document.getElementById('hg-diag-include-logs');const box=inp?.parentElement?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();return r.width>=16 && r.height>=16;})()"))
+            hub_more_menu_ok = bool(hub_menu_theme_ok and diag_check_ok)
+            esc()
             cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
             cdp.eval_js("document.getElementById('hg-uninstall-trigger-dockerctl')?.click()"); time.sleep(0.2)
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
@@ -636,6 +644,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("(()=>{const s=document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-svg');if(s){const r=s.getBoundingClientRect();s.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.right-4,clientY:r.top+r.height/2}));}})()")
             time.sleep(0.18)
             snap("03_pc_app_shadow_dm_normal_light", "pc_xiaomi_app", full=True)
+            popover_shown_ok = bool(cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const pop=sr?.querySelector('.hg-chart-popover');const well=sr?.querySelector('.hg-chart-recessed-well');if(!sr||!pop||!well||sr.querySelector('.hg-chart-unpin-btn'))return false;const pr=pop.getBoundingClientRect(),wr=well.getBoundingClientRect();return pr.width>20&&pr.height>20&&pr.left>=wr.left-2&&pr.right<=wr.right+2;})()"))
+            cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;const out=sr?.querySelector('.hg-dm-panel-title');if(out){out.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,composed:true}));out.dispatchEvent(new MouseEvent('click',{bubbles:true}));}})()")
+            time.sleep(0.12)
+            popover_dismissed_ok = bool(cdp.eval_js("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))"))
+            chart_popover_ok = bool(popover_shown_ok and popover_dismissed_ok)
 
             dm_b.emergency_ups = True
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()"); time.sleep(0.3)
@@ -672,6 +685,12 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('lan-admin-token')?.focus()"); cdp.call("Input.insertText", {"text": admin_token})
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
+            topbar_left_before = float(cdp.eval_js("document.querySelector('.hg-topbar-inner')?.getBoundingClientRect().left ?? -1"))
+            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.12)
+            cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            modal_blur_and_jitter_ok = bool(cdp.eval_js(f"(()=>{{const bd=document.querySelector('.hg-modal-backdrop');const tb=document.querySelector('.hg-topbar-inner');if(!bd||!tb)return false;const cs=getComputedStyle(bd);const bf=(cs.backdropFilter||cs.webkitBackdropFilter||'');const leftAfter=tb.getBoundingClientRect().left;return bf.includes('blur(') && Math.abs(leftAfter-({topbar_left_before!r}))<=0.5;}})()"))
+            esc()
 
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
             snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
@@ -680,12 +699,26 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-dialog\"] [role=\"option\"]'))", 6.0)
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]'))", 6.0)
+            # If opened in a child folder, navigate up to root first; confirm Up button hides at root, 1-level listing only, then drill into Photos/2026 and back up
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]'))"):
+                cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.click()")
+                wait_u("Boolean(!document.querySelector('[data-testid=\"folder-browser-up-btn\"]') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]'))", 5.0)
+            fb_root_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && !document.querySelector('[data-testid=\"folder-browser-up-btn\"]') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]') && !document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos/2026\"]'))"))
+            cdp.eval_js("document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos/2026\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.click()")
+            wait_u("Boolean(!document.querySelector('[data-testid=\"folder-browser-up-btn\"]'))", 5.0)
+            folder_hierarchy_ok = bool(fb_root_ok)
             snap("10_desktop_chromium_webdav_nested_modal_light", "desktop_chromium"); esc()
             nested_escape = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"))
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             snap("11_desktop_chromium_download_dark", "desktop_chromium", full=True)
+            cdp.eval_js("document.querySelector('[data-testid=\"download-nat-open-modal-btn\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"download-nat-uac-checkbox\"]'))", 5.0)
+            download_nat_checkbox_ok = bool(cdp.eval_js("(()=>{const inp=document.querySelector('[data-testid=\"download-nat-uac-checkbox\"]');const box=inp?.closest('label')?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();const cs=getComputedStyle(box);return r.width>=16 && r.height>=16 && cs.display!=='none' && cs.visibility!=='hidden';})()"))
+            esc()
 
             nav(app_url("115sync"), "[data-testid='cloudsync-appid-input']"); set_theme("dark")
             cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-appid-input\"]')?.focus()"); cdp.call("Input.insertText", {"text": "115-open-884210"})
@@ -708,8 +741,27 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card"); set_theme("light")
             snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
+            pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-wip-banner\"]') && !(document.body.innerText||'').includes('免填'))"))
 
-            summary = {"generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "chromeBinary": chrome_bin, "captureCount": len(captures), "iframeSingleTopbarVerified": single_topbar, "iframeM5cReturnClosed": bool(return_closed), "nestedEscapeSingleLayerDismissal": nested_escape, "consoleErrors": cdp.console_errors, "pageErrors": cdp.page_errors, "innerCheckFailures": validate_expected_inner_checks(captures), "captures": captures}
+            summary = {
+                "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "chromeBinary": chrome_bin,
+                "captureCount": len(captures),
+                "iframeSingleTopbarVerified": single_topbar,
+                "iframeM5cReturnClosed": bool(return_closed),
+                "nestedEscapeSingleLayerDismissal": nested_escape,
+                "hubMoreMenuVerified": hub_more_menu_ok,
+                "desktopMicroAppScrollVerified": desktop_micro_app_scroll_ok,
+                "chartPopoverVerified": chart_popover_ok,
+                "modalBlurAndZeroJitterVerified": modal_blur_and_jitter_ok,
+                "folderBrowserHierarchyVerified": folder_hierarchy_ok,
+                "downloadNatCheckboxVerified": download_nat_checkbox_ok,
+                "pcbackupWipBannerVerified": pcbackup_wip_banner_ok,
+                "consoleErrors": cdp.console_errors,
+                "pageErrors": cdp.page_errors,
+                "innerCheckFailures": validate_expected_inner_checks(captures),
+                "captures": captures,
+            }
             (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             return summary
         finally:
@@ -731,8 +783,41 @@ def main() -> int:
     cl = sum(len(c["audit"]["clippedButtons"]) for c in summary["captures"])
     cw = sum(len(c["audit"]["contrastWarnings"]) for c in summary["captures"])
     in_fail = list(summary.get("innerCheckFailures") or [])
-    print(json.dumps({"captureCount": summary["captureCount"], "iframeSingleTopbarVerified": summary["iframeSingleTopbarVerified"], "iframeM5cReturnClosed": summary["iframeM5cReturnClosed"], "nestedEscapeSingleLayerDismissal": summary["nestedEscapeSingleLayerDismissal"], "consoleErrorCount": len(summary["consoleErrors"]), "pageErrorCount": len(summary["pageErrors"]), "overflowScreens": ov, "unlabeledControlInstances": un, "clippedButtonInstances": cl, "contrastWarningInstances": cw, "innerCheckFailureCount": len(in_fail), "innerCheckFailures": in_fail, "summaryFile": str(args.output_dir / "summary.json")}, ensure_ascii=False, indent=2))
-    if args.strict and (not summary["iframeSingleTopbarVerified"] or not summary["iframeM5cReturnClosed"] or not summary["nestedEscapeSingleLayerDismissal"] or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
+    print(json.dumps({
+        "captureCount": summary["captureCount"],
+        "iframeSingleTopbarVerified": summary["iframeSingleTopbarVerified"],
+        "iframeM5cReturnClosed": summary["iframeM5cReturnClosed"],
+        "nestedEscapeSingleLayerDismissal": summary["nestedEscapeSingleLayerDismissal"],
+        "hubMoreMenuVerified": summary["hubMoreMenuVerified"],
+        "desktopMicroAppScrollVerified": summary["desktopMicroAppScrollVerified"],
+        "chartPopoverVerified": summary["chartPopoverVerified"],
+        "modalBlurAndZeroJitterVerified": summary["modalBlurAndZeroJitterVerified"],
+        "folderBrowserHierarchyVerified": summary["folderBrowserHierarchyVerified"],
+        "downloadNatCheckboxVerified": summary["downloadNatCheckboxVerified"],
+        "pcbackupWipBannerVerified": summary["pcbackupWipBannerVerified"],
+        "consoleErrorCount": len(summary["consoleErrors"]),
+        "pageErrorCount": len(summary["pageErrors"]),
+        "overflowScreens": ov,
+        "unlabeledControlInstances": un,
+        "clippedButtonInstances": cl,
+        "contrastWarningInstances": cw,
+        "innerCheckFailureCount": len(in_fail),
+        "innerCheckFailures": in_fail,
+        "summaryFile": str(args.output_dir / "summary.json"),
+    }, ensure_ascii=False, indent=2))
+    strict_flags = (
+        summary["iframeSingleTopbarVerified"],
+        summary["iframeM5cReturnClosed"],
+        summary["nestedEscapeSingleLayerDismissal"],
+        summary["hubMoreMenuVerified"],
+        summary["desktopMicroAppScrollVerified"],
+        summary["chartPopoverVerified"],
+        summary["modalBlurAndZeroJitterVerified"],
+        summary["folderBrowserHierarchyVerified"],
+        summary["downloadNatCheckboxVerified"],
+        summary["pcbackupWipBannerVerified"],
+    )
+    if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
         return 1
     return 0
 
