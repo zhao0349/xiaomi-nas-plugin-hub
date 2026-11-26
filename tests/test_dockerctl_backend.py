@@ -18,6 +18,7 @@ import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from http import HTTPStatus
 from pathlib import Path
@@ -819,6 +820,13 @@ class DockerCtlBackendTest(unittest.TestCase):
             hp_file = st_dir / "host-privilege.json"
             hp_file.write_text("{corrupt-json", encoding="utf-8")
             self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+            hp_file.write_text('{"state":"ENABLED","enabledVia":"ssh_enable"}', encoding="utf-8")
+            hp_file.chmod(0o600)
+            self.assertFalse(dk.is_host_privilege_enabled())
+            if os.name == "posix":
+                dk.host_privilege.enable_cli()
+                hp_file.chmod(0o644)
+                self.assertFalse(dk.is_host_privilege_enabled())
             hp_file.unlink()
             try:
                 hp_file.symlink_to(root / "outside.json")
@@ -910,6 +918,20 @@ class DockerCtlBackendTest(unittest.TestCase):
             now_sec[0] += 7201
             self.assertEqual((dk.get_host_privilege_status()["state"], dk.is_host_privilege_enabled()), ("DISABLED", False))
 
+            pending_code = store.request_pending()["pendingCode"]
+            start_approve = threading.Barrier(2)
+
+            def approve_once(client: HostPrivilegeStore) -> str:
+                start_approve.wait(timeout=5)
+                try:
+                    return client.approve_cli(pending_code)["state"]
+                except SecurityBoundaryError as exc:
+                    return exc.code
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                outcomes = list(workers.map(approve_once, (store, dk.host_privilege)))
+            self.assertCountEqual(outcomes, ["ENABLED", "HOST_PRIVILEGE_NOT_PENDING"])
+
     def test_unified_compose_auditor_host_privilege_and_permanent_red_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -923,6 +945,8 @@ class DockerCtlBackendTest(unittest.TestCase):
 
             def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
                 recorded_cmds.append(list(argv))
+                if argv[1:3] == ["ps", "-a"]:
+                    return 0, json.dumps({"ID": "ab" * 32, "Names": "miot_central,system-alias"}), ""
                 if len(argv) >= 5 and argv[1:4] == ["volume", "inspect", "--format"]:
                     vid = argv[-1]
                     if vid in existing_volumes:
@@ -1116,6 +1140,9 @@ class DockerCtlBackendTest(unittest.TestCase):
                     has_sym = False
 
                 red_cases: list[tuple[str, str]] = [
+                    ("INVALID_COMPOSE_YAML", "services:\n  app:\n    image: alpine:3.20\n    privileged: typo\n"),
+                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    pid: container:system-alias\n"),
+                    ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    volumes_from:\n      - container:abababababab:ro\n"),
                     ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    container_name: miot_central\n"),
                     ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    network_mode: container:miot_central\n"),
                     ("PROTECTED_CONTAINER", "services:\n  app:\n    image: alpine:3.20\n    volumes_from:\n      - container:miot_central:ro\n"),
@@ -1139,6 +1166,21 @@ class DockerCtlBackendTest(unittest.TestCase):
                     self.assertEqual(ctx_red.exception.code, exp_code)
 
             with self.subTest("enabled_preserves_plain_volume_ownership_and_parent_dir_warnings"):
+                findings: list[dict[str, Any]] = []
+                pending_dirs: list[str] = []
+                path = "/nas/pool0/u10001/data/preexisting"
+                mounts = [
+                    f"{path}:/a:Z",
+                    {"type": "bind", "source": path + "-manual", "target": "/b",
+                     "bind": {"propagation": "rshared", "create_host_path": False}},
+                ]
+                audit_and_rewrite_compose_yaml(
+                    json.dumps({"services": {"app": {"image": "alpine", "volumes": mounts}}}),
+                    dk.sandbox, allow_host_privilege=True, create_host_dirs=False,
+                    out_pending_dirs=pending_dirs, out_host_privilege_findings=findings,
+                )
+                self.assertEqual(pending_dirs, [path])
+                self.assertEqual(findings[0]["items"], [f"app: {path} -> /a:Z", f"app: {path}-manual -> /b:rshared"])
                 existing_volumes["xmhub_plain-vol_appdata"] = {
                     "Labels": {"io.xiaomi.pluginhub.managed": "true", "io.xiaomi.pluginhub.stack": "other-stack", "io.xiaomi.pluginhub.owner": "u10001"},
                     "Options": {},
@@ -1156,6 +1198,13 @@ class DockerCtlBackendTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError) as ctx_unowned_en:
                     dk.deploy_compose_stack(stack_name="plain-vol", yaml_text=plain_vol_yaml)
                 self.assertEqual(ctx_unowned_en.exception.code, "UNOWNED_DOCKER_VOLUME")
+
+                volume = existing_volumes["xmhub_plain-vol_appdata"]
+                volume["Labels"]["io.xiaomi.pluginhub.stack"] = "plain-vol"
+                volume["Driver"] = "other-driver"
+                with self.assertRaises(SecurityBoundaryError) as ctx_driver:
+                    dk.deploy_compose_stack(stack_name="plain-vol", yaml_text=plain_vol_yaml)
+                self.assertEqual(ctx_driver.exception.code, "SYSTEM_MOUNT_DENIED")
 
                 existing_volumes["ext_bak_vol"] = {"Labels": {}, "Options": {"device": "/nas/pool0/u10001/bak"}}
                 ext_bak_yaml = (
@@ -1307,6 +1356,9 @@ class DockerCtlBackendTest(unittest.TestCase):
                 (ctx_c3.exception.extra["digestTrustSource"], ctx_c3.exception.extra["actualSha256"], smoke_calls),
                 ("host_privileged_recorded_sha256", cust_sha, []),
             )
+            with self.assertRaises(SecurityBoundaryError) as wrong_official:
+                dk.install_compose_engine(source_mode="official")
+            self.assertEqual((wrong_official.exception.code, smoke_calls), ("COMPOSE_SHA256_MISMATCH", []))
 
             # Verify async operation polling (waitTimeoutSec=0) preserves 409 actualSha256 & findings without running smoke
             st_async, acc_async = dk.start_compose_engine_install_operation(source_mode="custom", custom_url=cust_url, expected_sha256="", wait_timeout_sec=0.0)
@@ -1358,8 +1410,19 @@ class DockerCtlBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-            # Revoke host privilege -> binary remains on disk, immediately blocked with COMPOSE_ENGINE_UNTRUSTED
-            dk.revoke_host_privilege()
+            # A normal stack still requires a live grant when its selected engine is non-official.
+            def revoke_during_probe(argv: list[str], timeout: float) -> tuple[int, str, str]:
+                if argv[1:] == ["version"]:
+                    dk.revoke_host_privilege()
+                return runner(argv, timeout)
+
+            with mock.patch.object(dk, "cmd_runner", side_effect=revoke_during_probe):
+                with self.assertRaises(SecurityBoundaryError) as during_probe:
+                    dk.deploy_compose_stack(stack_name="revoked-mid-probe", yaml_text=normal_yaml)
+            self.assertEqual((during_probe.exception.code, deploy_cmds), ("COMPOSE_ENGINE_UNTRUSTED", []))
+            self.assertFalse((cmp_dir / "revoked-mid-probe").exists())
+
+            # Revoked binary remains on disk and is excluded from subsequent probes.
             smoke_calls.clear(); deploy_cmds.clear()
             det_rev = dk.detect_compose_engine()
             self.assertEqual(

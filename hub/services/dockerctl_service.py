@@ -39,9 +39,10 @@ import sys
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager, nullcontext
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping
+from typing import Any, Callable, Collection, Iterator, Mapping
 
 from ..security import (
     DataPoolSandbox,
@@ -379,6 +380,7 @@ COMPOSE_DIGEST_TRUST_SOURCES = (
     "host_privileged_recorded_sha256",
 )
 _PROTECTED_BACKUP_LOGICAL_RE = re.compile(r"^/nas/pool0/[^/]+/bak(?:/.*)?$")
+HOST_AFFECTING_BIND_MODES = frozenset({"shared", "rshared", "slave", "rslave", "z", "Z"})
 
 ALLOWED_COMPOSE_TOP_KEYS = {"name", "version", "services", "volumes", "networks"}
 DENIED_SERVICE_SECURITY_KEYS = {
@@ -562,7 +564,7 @@ class HostPrivilegeStore:
                 return {"state": "DISABLED"}
             if os.name == "posix":
                 allowed_uids = {0, os.geteuid()}
-                if lst.st_uid not in allowed_uids or (lst.st_mode & 0o022) != 0:
+                if lst.st_uid not in allowed_uids or stat.S_IMODE(lst.st_mode) != 0o600:
                     return {"state": "DISABLED"}
             raw_bytes = read_regular_file_bytes(self.state_file, max_bytes=65536)
             parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -573,6 +575,21 @@ class HostPrivilegeStore:
     def _write_record(self, record: dict[str, Any]) -> dict[str, Any]:
         atomic_write_private_json(self.state_file, record, mode=0o600)
         return self.get_status()
+
+    @contextmanager
+    def _locked_update(self) -> Iterator[None]:
+        # The SSH CLI and HTTP worker must serialize the whole read/modify/write transition.
+        ensure_private_dir(self.state_dir, mode=0o700)
+        lock_path = self.state_dir / ".host-privilege.lock"
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock_file:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            yield
 
     def get_status(self) -> dict[str, Any]:
         now_ms = int(self.wall_clock() * 1000)
@@ -603,10 +620,10 @@ class HostPrivilegeStore:
             cand_exp = raw.get("expiresAtMs")
             cand_enabled_at = raw.get("enabledAtMs")
             cand_via = str(raw.get("enabledVia") or "").strip()
-            exp_ok = cand_exp is None or (type(cand_exp) is int and now_ms < cand_exp)
-            if exp_ok and cand_via in ("ssh_approve", "ssh_enable"):
+            exp_ok = "expiresAtMs" in raw and (cand_exp is None or (type(cand_exp) is int and now_ms < cand_exp))
+            if exp_ok and type(cand_enabled_at) is int and cand_via in ("ssh_approve", "ssh_enable"):
                 state = "ENABLED"
-                enabled_at = cand_enabled_at if type(cand_enabled_at) is int else None
+                enabled_at = cand_enabled_at
                 expires_at = cand_exp if type(cand_exp) is int else None
                 enabled_via = cand_via
 
@@ -634,26 +651,27 @@ class HostPrivilegeStore:
         return bool(self.get_status()["enabled"])
 
     def request_pending(self) -> dict[str, Any]:
-        cur = self.get_status()
-        if cur["enabled"]:
-            raise SecurityBoundaryError(
-                "HOST_PRIVILEGE_ALREADY_ENABLED",
-                "宿主级权限模式当前已开启，无需重复申请",
-                int(HTTPStatus.CONFLICT),
-            )
-        now_ms = int(self.wall_clock() * 1000)
-        code = secrets.token_hex(4).upper()
-        record = {
-            "state": "PENDING",
-            "pendingCode": code,
-            "pendingCreatedAtMs": now_ms,
-            "pendingExpiresAtMs": now_ms + HOST_PRIVILEGE_PENDING_TTL_SEC * 1000,
-            "enabledAtMs": None,
-            "expiresAtMs": None,
-            "enabledVia": None,
-            "updatedAtMs": now_ms,
-        }
-        return self._write_record(record)
+        with self._locked_update():
+            cur = self.get_status()
+            if cur["enabled"]:
+                raise SecurityBoundaryError(
+                    "HOST_PRIVILEGE_ALREADY_ENABLED",
+                    "宿主级权限模式当前已开启，无需重复申请",
+                    int(HTTPStatus.CONFLICT),
+                )
+            now_ms = int(self.wall_clock() * 1000)
+            code = secrets.token_hex(4).upper()
+            record = {
+                "state": "PENDING",
+                "pendingCode": code,
+                "pendingCreatedAtMs": now_ms,
+                "pendingExpiresAtMs": now_ms + HOST_PRIVILEGE_PENDING_TTL_SEC * 1000,
+                "enabledAtMs": None,
+                "expiresAtMs": None,
+                "enabledVia": None,
+                "updatedAtMs": now_ms,
+            }
+            return self._write_record(record)
 
     def revoke(self) -> dict[str, Any]:
         now_ms = int(self.wall_clock() * 1000)
@@ -667,38 +685,40 @@ class HostPrivilegeStore:
             "enabledVia": None,
             "updatedAtMs": now_ms,
         }
-        return self._write_record(record)
+        with self._locked_update():
+            return self._write_record(record)
 
     def approve_cli(self, code: str, *, ttl_hours: float | int | None = None) -> dict[str, Any]:
         self._require_root_for_cli()
-        cur = self.get_status()
-        if cur["state"] != "PENDING" or not cur["pendingCode"]:
-            raise SecurityBoundaryError(
-                "HOST_PRIVILEGE_NOT_PENDING",
-                "当前没有未过期的宿主级授权申请（请先在网页端点击申请，或直接使用 enable 命令开启）",
-                int(HTTPStatus.CONFLICT),
-            )
-        provided = re.sub(r"[\s-]+", "", str(code or "")).upper()
-        actual = str(cur["pendingCode"]).upper()
-        if not provided or not hmac.compare_digest(actual, provided):
-            raise SecurityBoundaryError(
-                "HOST_PRIVILEGE_CODE_MISMATCH",
-                "授权验证码不匹配，请核对网页端显示的最新验证码",
-                int(HTTPStatus.FORBIDDEN),
-            )
-        now_ms = int(self.wall_clock() * 1000)
-        exp_ms = self._normalize_ttl_hours(ttl_hours, now_ms=now_ms)
-        record = {
-            "state": "ENABLED",
-            "pendingCode": "",
-            "pendingCreatedAtMs": None,
-            "pendingExpiresAtMs": None,
-            "enabledAtMs": now_ms,
-            "expiresAtMs": exp_ms,
-            "enabledVia": "ssh_approve",
-            "updatedAtMs": now_ms,
-        }
-        return self._write_record(record)
+        with self._locked_update():
+            cur = self.get_status()
+            if cur["state"] != "PENDING" or not cur["pendingCode"]:
+                raise SecurityBoundaryError(
+                    "HOST_PRIVILEGE_NOT_PENDING",
+                    "当前没有未过期的宿主级授权申请（请先在网页端点击申请，或直接使用 enable 命令开启）",
+                    int(HTTPStatus.CONFLICT),
+                )
+            provided = re.sub(r"[\s-]+", "", str(code or "")).upper()
+            actual = str(cur["pendingCode"]).upper()
+            if not HOST_PRIVILEGE_CODE_RE.fullmatch(provided) or not hmac.compare_digest(actual, provided):
+                raise SecurityBoundaryError(
+                    "HOST_PRIVILEGE_CODE_MISMATCH",
+                    "授权验证码不匹配，请核对网页端显示的最新验证码",
+                    int(HTTPStatus.FORBIDDEN),
+                )
+            now_ms = int(self.wall_clock() * 1000)
+            exp_ms = self._normalize_ttl_hours(ttl_hours, now_ms=now_ms)
+            record = {
+                "state": "ENABLED",
+                "pendingCode": "",
+                "pendingCreatedAtMs": None,
+                "pendingExpiresAtMs": None,
+                "enabledAtMs": now_ms,
+                "expiresAtMs": exp_ms,
+                "enabledVia": "ssh_approve",
+                "updatedAtMs": now_ms,
+            }
+            return self._write_record(record)
 
     def enable_cli(self, *, ttl_hours: float | int | None = None) -> dict[str, Any]:
         self._require_root_for_cli()
@@ -714,7 +734,8 @@ class HostPrivilegeStore:
             "enabledVia": "ssh_enable",
             "updatedAtMs": now_ms,
         }
-        return self._write_record(record)
+        with self._locked_update():
+            return self._write_record(record)
 
     def revoke_cli(self) -> dict[str, Any]:
         self._require_root_for_cli()
@@ -1142,14 +1163,6 @@ def parse_compose_document(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-def _is_yaml_truthy(val: Any) -> bool:
-    if val is True:
-        return True
-    if isinstance(val, str) and val.strip().lower() in ("true", "yes", "on", "1"):
-        return True
-    return False
-
-
 def _parse_strict_yaml_bool(val: Any, *, field_name: str) -> bool:
     if isinstance(val, bool):
         return val
@@ -1251,8 +1264,8 @@ _FINDING_CATEGORY_META: dict[str, tuple[str, str]] = {
         "授予非常规 Linux Capabilities、放宽 seccomp/AppArmor/no-new-privileges，或调整 sysctls/附加组。",
     ),
     "host_bind_mounts": (
-        "数据池外宿主机路径挂载",
-        "挂载 /nas/pool0/<owner>/data 之外的宿主机路径；不会自动创建宿主机目录，挂载 Docker Socket 或系统目录可直接控制宿主机。",
+        "宿主机路径与挂载选项",
+        "数据池外的路径必须事先存在。挂载传播或 SELinux 重标记也可能影响宿主机上的挂载与文件访问。",
     ),
     "external_resources": (
         "外部非受管资源与扩展网络",
@@ -1321,8 +1334,7 @@ def _is_protected_posix_path(norm_posix: str) -> bool:
     return bool(_PROTECTED_BACKUP_LOGICAL_RE.fullmatch(cleaned))
 
 
-def _resolve_posix_like_path(cand: Path) -> str:
-    resolved = cand.resolve(strict=False)
+def _resolved_posix_path(resolved: Path) -> str:
     res_posix = resolved.as_posix()
     if os.name == "nt":
         res_posix = re.sub(r"^[A-Za-z]:", "", res_posix)
@@ -1382,8 +1394,8 @@ def _assert_not_protected_host_path(
     for cand in cand_paths:
         try:
             resolved = cand.resolve(strict=False)
-        except OSError:
-            continue
+        except (OSError, RuntimeError) as exc:
+            raise SecurityBoundaryError(invalid_code, "无法核实宿主机挂载路径", invalid_status) from exc
         for p_root in pool_roots:
             try:
                 rel = resolved.relative_to(p_root)
@@ -1395,7 +1407,7 @@ def _assert_not_protected_host_path(
                     )
             except ValueError:
                 pass
-        res_posix = _resolve_posix_like_path(cand)
+        res_posix = _resolved_posix_path(resolved)
         if _is_protected_posix_path(res_posix):
             raise SecurityBoundaryError(
                 "PROTECTED_HOST_PATH_DENIED",
@@ -1411,7 +1423,7 @@ def _is_high_risk_host_mount(
     mode_tokens: Collection[str] = (),
     owner_id: str = "",
 ) -> bool:
-    if any(tok in ("shared", "rshared", "slave", "rslave") for tok in mode_tokens):
+    if HOST_AFFECTING_BIND_MODES.intersection(mode_tokens):
         return True
     low = norm_path.lower()
     if low in (
@@ -1656,6 +1668,8 @@ def _audit_and_rewrite_service_volume(
             return out_host_bind
 
         pending_host_dirs.append(norm_logical)
+        if findings is not None and HOST_AFFECTING_BIND_MODES.intersection(mode_tokens):
+            findings.add("host_bind_mounts", f"{svc_name}: {norm_logical} -> {dst_spec}{mode_suffix}", high_risk=True)
         return f"{_escape_compose_dollars(host_resolved.as_posix())}:{dst_spec}{mode_suffix}"
 
     if isinstance(vol_entry, dict):
@@ -1769,6 +1783,7 @@ def _audit_and_rewrite_service_volume(
                 if not isinstance(raw_sel, str) or raw_sel.strip() not in ("z", "Z"):
                     raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "volumes[].bind.selinux 仅允许 z 或 Z", int(HTTPStatus.BAD_REQUEST))
                 clean_bind_opt["selinux"] = raw_sel.strip()
+                bind_tokens.append(raw_sel.strip())
             if "create_host_path" in raw_bind_opt:
                 clean_bind_opt["create_host_path"] = _parse_strict_yaml_bool(
                     raw_bind_opt["create_host_path"],
@@ -1811,11 +1826,12 @@ def _audit_and_rewrite_service_volume(
             if consistency_val is not None:
                 out_host_bind["consistency"] = consistency_val
             if findings is not None:
-                ro_tag = ":ro" if out_host_bind.get("read_only") else ""
+                options = (["ro"] if out_host_bind.get("read_only") else []) + bind_tokens
+                mode_tag = ":" + ",".join(options) if options else ""
                 note = _protected_parent_exposure_note(norm_host)
                 findings.add(
                     "host_bind_mounts",
-                    f"{svc_name}: {norm_host} -> {target}{ro_tag}{note}",
+                    f"{svc_name}: {norm_host} -> {target}{mode_tag}{note}",
                     high_risk=_is_high_risk_host_mount(
                         norm_host,
                         mode_tokens=bind_tokens,
@@ -1824,7 +1840,10 @@ def _audit_and_rewrite_service_volume(
                 )
             return out_host_bind
 
-        pending_host_dirs.append(norm_logical)
+        if clean_bind_opt is None or clean_bind_opt.get("create_host_path") is not False:
+            pending_host_dirs.append(norm_logical)
+        if findings is not None and HOST_AFFECTING_BIND_MODES.intersection(bind_tokens):
+            findings.add("host_bind_mounts", f"{svc_name}: {norm_logical} -> {target}:{','.join(bind_tokens)}", high_risk=True)
         out_bind: dict[str, Any] = {
             "type": "bind",
             "source": _escape_compose_dollars(host_resolved.as_posix()),
@@ -2123,6 +2142,7 @@ def _audit_compose_top_volumes(
                         clean_v_cfg["driver_opts"] = clean_drv_opts
                     else:
                         _assert_no_control_chars(drv_opts, field_name=f"volumes.{v_name}.driver_opts")
+                        findings.add("external_resources", f"volumes.{v_name}: driver_opts 未指定数据池 device")
                         clean_v_cfg["driver_opts"] = dict(drv_opts)
 
             raw_labels = v_cfg.get("labels")
@@ -2271,14 +2291,14 @@ def _audit_service_host_privilege_fields(
     sandbox: DataPoolSandbox,
     allow_host_privilege: bool,
     findings: _HostPrivilegeFindingsCollector,
+    container_refs: list[str],
 ) -> tuple[bool | None, list[str] | None, list[str] | None]:
     priv_enabled: bool | None = None
     if "privileged" in svc_cfg and svc_cfg.get("privileged") is not None:
         priv_val = svc_cfg.get("privileged")
-        is_explicit_false = priv_val is False or (
-            isinstance(priv_val, str) and priv_val.strip().lower() in ("false", "no", "off", "0")
-        )
-        if not is_explicit_false or _is_yaml_truthy(priv_val):
+        if isinstance(priv_val, str) and priv_val.strip() in ("0", "1"):
+            priv_val = priv_val.strip() == "1"
+        if _parse_strict_yaml_bool(priv_val, field_name=f"{svc_name}.privileged"):
             if not allow_host_privilege:
                 raise SecurityBoundaryError(
                     "PRIVILEGED_CONTAINER_DENIED",
@@ -2307,6 +2327,7 @@ def _audit_service_host_privilege_fields(
                 raise SecurityBoundaryError("INVALID_COMPOSE_YAML", f"{svc_name}.{ns_key} 不能为空", int(HTTPStatus.BAD_REQUEST))
             if ns_val.startswith("container:"):
                 target_ctr = ns_val.split(":", 1)[1].strip()
+                container_refs.append(target_ctr)
                 if is_protected_container_name(target_ctr):
                     raise SecurityBoundaryError(
                         "PROTECTED_CONTAINER",
@@ -2329,8 +2350,10 @@ def _audit_service_host_privilege_fields(
             if not isinstance(dev_entry, str) or not dev_entry.strip():
                 raise SecurityBoundaryError("INVALID_COMPOSE_YAML", f"{svc_name}.devices 条目必须为非空字符串", int(HTTPStatus.BAD_REQUEST))
             _assert_no_control_chars(dev_entry, field_name=f"services.{svc_name}.devices")
-            host_dev_part = dev_entry.strip().split(":", 1)[0]
+            host_dev_part = _unescape_compose_dollars(dev_entry.strip().split(":", 1)[0])
             _assert_not_protected_host_path(host_dev_part, sandbox, allow_host_privilege=True)
+            if ".." in host_dev_part.split("/"):
+                raise SecurityBoundaryError("INVALID_VOLUME_SPEC", "设备源路径不能包含 .. 段", int(HTTPStatus.BAD_REQUEST))
             findings.add("host_devices", f"{svc_name}: {dev_entry.strip()}", high_risk=True)
 
     if "volumes_from" in svc_cfg:
@@ -2347,6 +2370,8 @@ def _audit_service_host_privilege_fields(
                 raise SecurityBoundaryError("INVALID_COMPOSE_YAML", f"{svc_name}.volumes_from 条目非法", int(HTTPStatus.BAD_REQUEST))
             _assert_no_control_chars(vf_item, field_name=f"services.{svc_name}.volumes_from")
             ref_ctr = vf_item.strip().removeprefix("container:").split(":", 1)[0]
+            if vf_item.strip().startswith("container:"):
+                container_refs.append(ref_ctr)
             if is_protected_container_name(ref_ctr):
                 raise SecurityBoundaryError("PROTECTED_CONTAINER", "禁止通过 volumes_from 继承 miot_central 挂载卷")
             findings.add("external_resources", f"{svc_name}: volumes_from {vf_item.strip()}", high_risk=True)
@@ -2435,6 +2460,7 @@ def audit_and_rewrite_compose_yaml(
     out_pending_dirs: list[str] | None = None,
     allow_host_privilege: bool = False,
     out_host_privilege_findings: list[dict[str, Any]] | None = None,
+    targets_include_protected_container: Callable[[list[str]], bool] | None = None,
 ) -> str:
     """Parse Compose YAML/JSON into an AST, enforce host boundaries, and emit canonical JSON."""
     doc = parse_compose_document(yaml_text)
@@ -2495,6 +2521,7 @@ def audit_and_rewrite_compose_yaml(
         )
 
     clean_services: dict[str, Any] = {}
+    container_refs: list[str] = []
     for svc_name, svc_cfg in services.items():
         if not CONTAINER_ID_OR_NAME_RE.fullmatch(str(svc_name)) or not isinstance(svc_cfg, dict):
             raise SecurityBoundaryError(
@@ -2509,6 +2536,7 @@ def audit_and_rewrite_compose_yaml(
             sandbox=sandbox,
             allow_host_privilege=allow_host_privilege,
             findings=findings,
+            container_refs=container_refs,
         )
 
         # Strict service-level key allowlist (always blocks env_file, build, runtime, cgroup_parent, etc.)
@@ -2751,6 +2779,9 @@ def audit_and_rewrite_compose_yaml(
             ]
 
         clean_services[svc_name] = clean_svc
+
+    if container_refs and targets_include_protected_container and targets_include_protected_container(container_refs):
+        raise SecurityBoundaryError("PROTECTED_CONTAINER", "禁止引用受保护系统容器的命名空间或挂载卷")
 
     if out_pending_dirs is not None:
         out_pending_dirs.extend(pending_host_dirs)
@@ -3441,6 +3472,8 @@ class DockerCtlBackend:
         self._lock = threading.RLock()
         self._pull_semaphore = threading.BoundedSemaphore(1)
         self._compose_engine_lock = threading.Lock()
+        # Status probes may use the installed binary while a download or deployment runs.
+        self._managed_probe_lock = threading.Lock()
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
@@ -4099,6 +4132,14 @@ class DockerCtlBackend:
         )
 
     def _probe_compose_engine(self) -> tuple[dict[str, Any], list[str] | None, str]:
+        with self._managed_probe_lock:
+            return self._probe_installed_engines()
+
+    def _probe_installed_engines(self) -> tuple[dict[str, Any], list[str] | None, str]:
+        native_bin = (self._native_compose_plugin_finder() or "").strip()
+        native_rc, native_out, native_err = -1, "", ""
+        if native_bin:
+            native_rc, native_out, native_err = self.cmd_runner([native_bin, "version"], 10.0)
         managed_bin = self._managed_compose_bin_path()
         managed_installed = self._is_managed_compose_regular_file()
         meta = self._load_compose_engine_meta() if managed_installed else None
@@ -4139,17 +4180,13 @@ class DockerCtlBackend:
         if managed_actual_sha:
             base_payload["managedSha256"] = managed_actual_sha
 
-        native_err = ""
-        native_bin = (self._native_compose_plugin_finder() or "").strip()
-        if native_bin:
-            rc, out, native_err = self.cmd_runner([native_bin, "version"], 10.0)
-            if rc == 0:
-                payload = dict(base_payload)
-                payload["available"] = True
-                payload["source"] = "native_plugin"
-                payload["version"] = _parse_compose_version_output(out)
-                payload["binaryPath"] = native_bin
-                return payload, [native_bin], ""
+        if native_bin and native_rc == 0:
+            payload = dict(base_payload)
+            payload["available"] = True
+            payload["source"] = "native_plugin"
+            payload["version"] = _parse_compose_version_output(native_out)
+            payload["binaryPath"] = native_bin
+            return payload, [native_bin], ""
 
         if managed_installed and managed_trusted:
             m_rc, m_out, _ = self.cmd_runner([str(managed_bin), "version"], 10.0)
@@ -4371,7 +4408,7 @@ class DockerCtlBackend:
                     )
                 digest_trust_source = "host_privileged_user_sha256"
             else:
-                if not self.is_host_privilege_enabled():
+                if mode == "official" or not self.is_host_privilege_enabled():
                     raise SecurityBoundaryError(
                         "COMPOSE_SHA256_MISMATCH",
                         "下载的 Compose 二进制未通过官方可信 SHA-256 校验，已中止安装并清理临时文件",
@@ -4415,39 +4452,40 @@ class DockerCtlBackend:
                     int(HTTPStatus.UNPROCESSABLE_ENTITY),
                 )
 
-            if digest_trust_source != "official_trusted" and not self.is_host_privilege_enabled():
-                raise SecurityBoundaryError(
-                    "HOST_PRIVILEGE_REQUIRED",
-                    "宿主级权限模式已在落盘前关闭或撤销，已中止写入非官方 Compose 二进制",
-                    int(HTTPStatus.FORBIDDEN),
-                )
+            with self._managed_probe_lock:
+                if digest_trust_source != "official_trusted" and not self.is_host_privilege_enabled():
+                    raise SecurityBoundaryError(
+                        "HOST_PRIVILEGE_REQUIRED",
+                        "宿主级权限模式已在落盘前关闭或撤销，已中止写入非官方 Compose 二进制",
+                        int(HTTPStatus.FORBIDDEN),
+                    )
 
-            if managed_bin.is_symlink():
-                raise SecurityBoundaryError(
-                    "SYMLINK_FORBIDDEN",
-                    "受管 Compose 目标文件不能为符号链接",
-                    int(HTTPStatus.BAD_REQUEST),
+                if managed_bin.is_symlink():
+                    raise SecurityBoundaryError(
+                        "SYMLINK_FORBIDDEN",
+                        "受管 Compose 目标文件不能为符号链接",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                os.replace(tmp_bin, managed_bin)
+                tmp_bin = None
+                installed_ver = _parse_compose_version_output(smoke_out) or (
+                    DEFAULT_COMPOSE_VERSION if mode == "official" else ""
                 )
-            os.replace(tmp_bin, managed_bin)
-            tmp_bin = None
-            installed_ver = _parse_compose_version_output(smoke_out) or (
-                DEFAULT_COMPOSE_VERSION if mode == "official" else ""
-            )
-            atomic_write_private_json(
-                self.compose_meta_file,
-                {
-                    "sourceMode": mode,
-                    "url": target_url,
-                    "finalUrl": final_url,
-                    "sha256": on_disk_sha,
-                    "digestTrustSource": digest_trust_source,
-                    "bytes": int(downloaded_bytes),
-                    "version": installed_ver,
-                    "binaryPath": str(managed_bin),
-                    "installedAtMs": int(self.wall_clock() * 1000),
-                },
-                mode=0o600,
-            )
+                atomic_write_private_json(
+                    self.compose_meta_file,
+                    {
+                        "sourceMode": mode,
+                        "url": target_url,
+                        "finalUrl": final_url,
+                        "sha256": on_disk_sha,
+                        "digestTrustSource": digest_trust_source,
+                        "bytes": int(downloaded_bytes),
+                        "version": installed_ver,
+                        "binaryPath": str(managed_bin),
+                        "installedAtMs": int(self.wall_clock() * 1000),
+                    },
+                    mode=0o600,
+                )
             engine_status = self.detect_compose_engine()
             res = {
                 "ok": True,
@@ -4534,9 +4572,10 @@ class DockerCtlBackend:
                     "当前不存在由本面板受管的 Compose 二进制文件（系统/原生引擎不可通过此处卸载）",
                     int(HTTPStatus.CONFLICT),
                 )
-            managed_bin.unlink()
-            if not self.compose_meta_file.is_symlink():
-                self.compose_meta_file.unlink(missing_ok=True)
+            with self._managed_probe_lock:
+                managed_bin.unlink()
+                if not self.compose_meta_file.is_symlink():
+                    self.compose_meta_file.unlink(missing_ok=True)
             return {
                 "ok": True,
                 "removed": True,
@@ -4799,8 +4838,13 @@ class DockerCtlBackend:
         if not isinstance(raw_dev, str) or not raw_dev.strip():
             return True
         try:
-            self.sandbox.normalize_logical_and_host_path(_unescape_compose_dollars(raw_dev))
-        except SecurityBoundaryError:
+            # The auditor already rewrote an ordinary device to its physical data-pool path.
+            device = Path(_unescape_compose_dollars(raw_dev))
+            relative = device.relative_to(self.sandbox.data_root)
+            self.sandbox.normalize_logical_and_host_path(
+                (Path(self.sandbox.default_logical_root) / relative).as_posix()
+            )
+        except (ValueError, SecurityBoundaryError):
             return True
         return False
 
@@ -4872,6 +4916,11 @@ class DockerCtlBackend:
                         allow_host_privilege=True,
                     )
                 continue
+            if vol_info.get("Driver", "local") != "local" or set(opts) - {"type", "o", "device"}:
+                raise SecurityBoundaryError(
+                    "SYSTEM_MOUNT_DENIED",
+                    f"已有命名卷 {vol_name} 的驱动或挂载选项超出普通模式范围",
+                )
             if opts:
                 opt_type = opts.get("type")
                 if opt_type is not None and (
@@ -4983,6 +5032,7 @@ class DockerCtlBackend:
             out_pending_dirs=pending_host_dirs,
             allow_host_privilege=allow_priv,
             out_host_privilege_findings=findings,
+            targets_include_protected_container=self._targets_include_protected_container,
         )
         if findings and not confirm_host_privilege:
             raise self._build_compose_confirm_error(stack_name=stack_name, findings=findings)
@@ -5144,16 +5194,22 @@ class DockerCtlBackend:
                                 "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
                                 int(HTTPStatus.CONFLICT),
                             )
-                        if host_priv_findings and not self.is_host_privilege_enabled():
-                            raise SecurityBoundaryError(
-                                "HOST_PRIVILEGE_REQUIRED",
-                                "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
-                                int(HTTPStatus.FORBIDDEN),
+                        managed_engine = engine_payload["source"] == "managed_binary"
+                        with self._compose_engine_lock if managed_engine else nullcontext():
+                            if managed_engine:
+                                trusted, _, reason, _, _ = self._verify_managed_compose_binary()
+                                if not trusted:
+                                    raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
+                            if host_priv_findings and not self.is_host_privilege_enabled():
+                                raise SecurityBoundaryError(
+                                    "HOST_PRIVILEGE_REQUIRED",
+                                    "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
+                                    int(HTTPStatus.FORBIDDEN),
+                                )
+                            rc, _, err = self.cmd_runner(
+                                [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
+                                180.0,
                             )
-                        rc, _, err = self.cmd_runner(
-                            [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
-                            180.0,
-                        )
                         if rc != 0:
                             raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
                         with self._get_stack_meta_lock(cleaned_stack):

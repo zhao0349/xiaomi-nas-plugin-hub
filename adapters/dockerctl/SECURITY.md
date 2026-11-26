@@ -46,7 +46,7 @@
 2. **禁止直接触碰或代管受保护系统与备份路径（规范化真实路径校验）**：
    - 项目不得修改 `/data/docker` 固件原厂分区，也不得枚举、写入或允许 Compose 直接挂载 `/data/docker`（及子路径）与 `/nas/pool0/*/bak`（及子路径）；路径校验同时检查规范化 POSIX 逻辑路径（覆盖 `/nas/pool0/10001/bak`、`..` 等别名）与宿主机 `realpath`/`resolve` 真实路径（拦截指向受保护目录的符号链接），违规一律返回 `403 PROTECTED_HOST_PATH_DENIED`。
    - 对宿主级模式允许的数据池外普通宿主机路径，**严禁代用户自动 `mkdir`**，且审计器会将其统一改写为长语法对象并强制锁定 `bind.create_host_path: false`（同时拒绝显式配置 `bind.create_host_path: true`），防止容器引擎在数据池外自动建目录。
-3. **保护原厂数据池权限结构**：自动创建的常规绑定目录锚定于 `/nas/pool0/<owner>/data` 既有属主、属组与权限结构。
+3. **保护原厂数据池权限结构**：自动创建的常规绑定目录锚定于 `/nas/pool0/<owner>/data` 既有属主、属组与权限结构。数据池内的绑定挂载也遵守显式的 `bind.create_host_path: false`。会传播挂载事件或更改宿主文件 SELinux 标签的选项须由机主确认。
 4. **CLI 执行与环境变量隔离**：调用 Docker / Compose CLI 全程采用参数数组执行（禁止 shell 拼接），并剥离宿主机与服务进程中的敏感环境变量与 `DOCKER_CLI_PLUGINS_EXTRA_DIRS`。
 
 ### 2.2 普通编排模式的容器隔离基线（当前已实现）
