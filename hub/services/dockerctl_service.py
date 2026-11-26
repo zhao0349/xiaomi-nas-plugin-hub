@@ -4071,6 +4071,7 @@ class DockerCtlBackend:
         sha256: str,
         trust_source: str,
         final_url: str | None = None,
+        previous_confirmed_sha256: str | None = None,
     ) -> HostPrivilegeConfirmationRequired:
         is_user_sha = trust_source == "host_privileged_user_sha256"
         items = [
@@ -4082,6 +4083,10 @@ class DockerCtlBackend:
                 else "信任级别: host_privileged_recorded_sha256（自动记录落盘指纹防篡改，不验证发布者真实性）"
             ),
         ]
+        if not is_user_sha and previous_confirmed_sha256:
+            items.append(
+                f"注意：本次重新下载得到的实测摘要与此前确认值 ({previous_confirmed_sha256}) 不一致，已中止执行并要求重新确认"
+            )
         title = (
             "安装非官方摘要的自定义 Compose 二进制（用户提供 SHA-256）"
             if is_user_sha
@@ -4096,6 +4101,8 @@ class DockerCtlBackend:
             extra["requestedSha256"] = sha256
         else:
             extra["actualSha256"] = sha256
+            if previous_confirmed_sha256:
+                extra["previousConfirmedSha256"] = previous_confirmed_sha256
             if final_url:
                 extra["finalUrl"] = final_url
         return HostPrivilegeConfirmationRequired(
@@ -4121,7 +4128,8 @@ class DockerCtlBackend:
         custom_url: str,
         expected_sha256: str,
         confirm_host_privilege: bool,
-    ) -> tuple[str, str, str | None]:
+        confirmed_sha256: str = "",
+    ) -> tuple[str, str, str | None, str | None]:
         mode = (source_mode or "official").strip().lower()
         if mode not in ("official", "custom"):
             raise SecurityBoundaryError(
@@ -4130,10 +4138,11 @@ class DockerCtlBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
         if mode == "official":
-            return mode, DEFAULT_COMPOSE_ARM64_URL, None
+            return mode, DEFAULT_COMPOSE_ARM64_URL, None, None
         target_url = (custom_url or "").strip()
         validate_compose_download_url(target_url, resolve_dns=False)
         requested_sha256 = normalize_optional_sha256(expected_sha256)
+        norm_confirmed_sha = normalize_optional_sha256(confirmed_sha256)
         if requested_sha256 is not None and requested_sha256.lower() not in self._trusted_compose_sha256s:
             if not self.is_host_privilege_enabled():
                 raise SecurityBoundaryError(
@@ -4147,7 +4156,7 @@ class DockerCtlBackend:
                     sha256=requested_sha256.lower(),
                     trust_source="host_privileged_user_sha256",
                 )
-        return mode, target_url, requested_sha256
+        return mode, target_url, requested_sha256, norm_confirmed_sha
 
     def install_compose_engine(
         self,
@@ -4156,13 +4165,15 @@ class DockerCtlBackend:
         custom_url: str = "",
         expected_sha256: str = "",
         confirm_host_privilege: bool = False,
+        confirmed_sha256: str = "",
         _operation_id: str | None = None,
     ) -> dict[str, Any]:
-        mode, target_url, requested_sha256 = self._validate_compose_install_request(
+        mode, target_url, requested_sha256, norm_confirmed_sha = self._validate_compose_install_request(
             source_mode=source_mode,
             custom_url=custom_url,
             expected_sha256=expected_sha256,
             confirm_host_privilege=confirm_host_privilege,
+            confirmed_sha256=confirmed_sha256,
         )
 
         owns_op = _operation_id is None
@@ -4241,12 +4252,21 @@ class DockerCtlBackend:
                         int(HTTPStatus.BAD_REQUEST),
                     )
                 verify_elf64_aarch64_binary(tmp_bin)
-                if not confirm_host_privilege:
+                if (
+                    not confirm_host_privilege
+                    or norm_confirmed_sha is None
+                    or not hmac.compare_digest(on_disk_sha, norm_confirmed_sha)
+                ):
                     raise self._build_compose_engine_confirm_error(
                         url=target_url,
                         sha256=on_disk_sha,
                         trust_source="host_privileged_recorded_sha256",
                         final_url=final_url,
+                        previous_confirmed_sha256=(
+                            norm_confirmed_sha
+                            if (confirm_host_privilege and norm_confirmed_sha is not None)
+                            else None
+                        ),
                     )
                 digest_trust_source = "host_privileged_recorded_sha256"
 
@@ -4336,13 +4356,15 @@ class DockerCtlBackend:
         custom_url: str = "",
         expected_sha256: str = "",
         confirm_host_privilege: bool = False,
+        confirmed_sha256: str = "",
         wait_timeout_sec: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        mode, _, _ = self._validate_compose_install_request(
+        mode, _, _, _ = self._validate_compose_install_request(
             source_mode=source_mode,
             custom_url=custom_url,
             expected_sha256=expected_sha256,
             confirm_host_privilege=confirm_host_privilege,
+            confirmed_sha256=confirmed_sha256,
         )
         return self._run_tracked_operation(
             kind="compose_engine_install",
@@ -4353,6 +4375,7 @@ class DockerCtlBackend:
                 custom_url=custom_url,
                 expected_sha256=expected_sha256,
                 confirm_host_privilege=confirm_host_privilege,
+                confirmed_sha256=confirmed_sha256,
                 _operation_id=op_id,
             ),
         )
@@ -5305,7 +5328,14 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(
                 max_bytes=8192,
-                allowed_keys={"sourceMode", "url", "sha256", "waitTimeoutSec", "confirmHostPrivilege"},
+                allowed_keys={
+                    "sourceMode",
+                    "url",
+                    "sha256",
+                    "confirmedSha256",
+                    "waitTimeoutSec",
+                    "confirmHostPrivilege",
+                },
             )
             wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
             confirm_hp = self._opt_bool(body, "confirmHostPrivilege", default=False)
@@ -5315,6 +5345,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                     custom_url=self._req_str(body, "url", default=""),
                     expected_sha256=self._req_str(body, "sha256", default=""),
                     confirm_host_privilege=confirm_hp,
+                    confirmed_sha256=self._req_str(body, "confirmedSha256", default=""),
                     wait_timeout_sec=wait_sec,
                 )
             except HostPrivilegeConfirmationRequired as exc:

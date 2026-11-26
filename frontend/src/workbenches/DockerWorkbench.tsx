@@ -927,7 +927,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handleInstallComposeEngine = async (
     sourceMode: 'official' | 'custom',
-    opts?: { confirmHostPrivilege?: boolean; urlOverride?: string; shaOverride?: string },
+    opts?: {
+      confirmHostPrivilege?: boolean;
+      urlOverride?: string;
+      shaOverride?: string;
+      confirmedShaOverride?: string;
+    },
   ) => {
     const defaultVer = composeEngine?.defaultRelease.version || 'v2.40.3';
     const actionLabel =
@@ -951,10 +956,28 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     const trimmedUrl = (opts?.urlOverride ?? composeCustomUrl).trim();
     const trimmedSha = (opts?.shaOverride ?? composeCustomSha256).trim();
+    const trimmedConfirmedSha = (opts?.confirmedShaOverride ?? '').trim();
     if (sourceMode === 'custom' && !trimmedUrl.toLowerCase().startsWith('https://')) {
       setStatusNotice('自定义下载源必须以 https:// 开头');
       return;
     }
+    const maybeOpenConfirmModal = (rawPayload: unknown): boolean => {
+      const confirmPayload = parseHostPrivilegeConfirmPayload(rawPayload, 'compose_engine_install');
+      if (!confirmPayload || sourceMode !== 'custom') {
+        return false;
+      }
+      setHostPrivConfirm({
+        payload: confirmPayload,
+        customUrl: trimmedUrl,
+        customSha256: trimmedSha,
+      });
+      setStatusNotice(
+        opts?.confirmHostPrivilege
+          ? '重新下载的自定义 Compose 二进制摘要与此前确认值不一致，请核对最新摘要后重新确认'
+          : '自定义 Compose 二进制不属于官方可信摘要，请核对弹窗详情并确认后继续',
+      );
+      return true;
+    };
     setMutationBusy(true);
     setStatusNotice(
       sourceMode === 'official'
@@ -973,18 +996,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         sourceMode,
         url: sourceMode === 'custom' ? trimmedUrl : '',
         sha256: sourceMode === 'custom' ? trimmedSha : '',
+        confirmedSha256: sourceMode === 'custom' ? trimmedConfirmedSha : '',
         confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
         waitTimeoutSec: 3,
       });
       if (!res.ok || !res.data) {
-        const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, 'compose_engine_install');
-        if (confirmPayload && sourceMode === 'custom' && !opts?.confirmHostPrivilege) {
-          setHostPrivConfirm({
-            payload: confirmPayload,
-            customUrl: trimmedUrl,
-            customSha256: trimmedSha,
-          });
-          setStatusNotice('自定义 Compose 二进制不属于官方可信摘要，请核对弹窗详情并确认后继续');
+        if (maybeOpenConfirmModal(res.data)) {
           return;
         }
         setStatusNotice(res.error || '受管 Compose 引擎安装失败');
@@ -993,14 +1010,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
         const opRes = await pollDockerOperation(ctx, res.data.operationId);
         if (!opRes.ok) {
-          const confirmPayload = parseHostPrivilegeConfirmPayload(opRes.raw, 'compose_engine_install');
-          if (confirmPayload && sourceMode === 'custom' && !opts?.confirmHostPrivilege) {
-            setHostPrivConfirm({
-              payload: confirmPayload,
-              customUrl: trimmedUrl,
-              customSha256: trimmedSha,
-            });
-            setStatusNotice('自定义 Compose 二进制不属于官方可信摘要，请核对弹窗详情并确认后继续');
+          if (maybeOpenConfirmModal(opRes.raw)) {
             return;
           }
           setStatusNotice(opRes.error || '受管 Compose 引擎安装未完成');
@@ -1032,10 +1042,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setHostPrivConfirm(null);
     restoreHostPrivConfirmFocus();
     if (current.payload.actionKind === 'compose_engine_install') {
+      const isRecorded = current.payload.digestTrustSource === 'host_privileged_recorded_sha256';
       await handleInstallComposeEngine('custom', {
         confirmHostPrivilege: true,
-        urlOverride: current.customUrl ?? current.payload.url,
-        shaOverride: current.customSha256 ?? current.payload.requestedSha256 ?? '',
+        urlOverride: current.customUrl || current.payload.url,
+        shaOverride: isRecorded ? '' : (current.customSha256 || current.payload.requestedSha256 || ''),
+        confirmedShaOverride: isRecorded ? (current.payload.actualSha256 || '') : '',
       });
       return;
     }

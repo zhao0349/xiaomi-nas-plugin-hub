@@ -1105,6 +1105,11 @@ class DockerCtlBackendTest(unittest.TestCase):
         cust_elf = bytes(hdr_cust)
         cust_sha = hashlib.sha256(cust_elf).hexdigest()
 
+        hdr_cust2 = bytearray(hdr_cust)
+        hdr_cust2[62] = 0x99
+        cust_elf_2 = bytes(hdr_cust2)
+        cust_sha_2 = hashlib.sha256(cust_elf_2).hexdigest()
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
@@ -1194,8 +1199,44 @@ class DockerCtlBackendTest(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual((op_async["operationStatus"], op_async["errorCode"], op_async["actualSha256"], op_async["digestTrustSource"], smoke_calls), ("failed", "HOST_PRIVILEGE_CONFIRM_REQUIRED", cust_sha, "host_privileged_recorded_sha256", []))
 
-            r_t3 = dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="", confirm_host_privilege=True)
-            self.assertEqual((r_t3["digestTrustSource"], r_t3["sha256"], r_t3["composeEngine"]["available"]), ("host_privileged_recorded_sha256", cust_sha, True))
+            # Recorded confirmHostPrivilege=True without confirmed_sha256 OR with mutated upstream bytes (TOCTOU) must reject with 409 and 0 smoke calls
+            with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_no_bind:
+                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="", confirm_host_privilege=True)
+            self.assertEqual((ctx_no_bind.exception.status, ctx_no_bind.exception.extra["actualSha256"], smoke_calls), (409, cust_sha, []))
+
+            dl_bytes[0] = cust_elf_2
+            with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_toctou:
+                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="", confirm_host_privilege=True, confirmed_sha256=cust_sha)
+            self.assertEqual(
+                (
+                    ctx_toctou.exception.status,
+                    ctx_toctou.exception.extra["digestTrustSource"],
+                    ctx_toctou.exception.extra["actualSha256"],
+                    ctx_toctou.exception.extra["previousConfirmedSha256"],
+                    smoke_calls,
+                ),
+                (409, "host_privileged_recorded_sha256", cust_sha_2, cust_sha, []),
+            )
+
+            # Matching confirmedSha256 via HTTP succeeds and locks recorded SHA-256
+            dl_bytes[0] = cust_elf
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                toks = _bootstrap_http_tokens(srv.server_address[1])
+                hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+                st_rec, b_rec = _http_post_json(
+                    f"{toks['base']}/api/compose/engine/install",
+                    {"sourceMode": "custom", "url": cust_url, "sha256": "", "confirmedSha256": cust_sha, "confirmHostPrivilege": True, "waitTimeoutSec": 5},
+                    hdrs,
+                )
+                self.assertEqual((st_rec, b_rec["digestTrustSource"], b_rec["sha256"], b_rec["composeEngine"]["available"]), (200, "host_privileged_recorded_sha256", cust_sha, True))
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
             # Revoke host privilege -> binary remains on disk, immediately blocked with COMPOSE_ENGINE_UNTRUSTED
             dk.revoke_host_privilege()

@@ -78,10 +78,10 @@
 | --- | --- | --- | --- |
 | 官方默认源 / 自定义镜像源（匹配官方可信摘要） | `official_trusted` | 普通编排模式 | 以项目预先锁定的官方 SHA-256 建立完整性与来源信任；无需宿主级二次确认 |
 | 自定义 HTTPS 源（用户提供非官方 64 位 SHA-256） | `host_privileged_user_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` | 下载前拦截：仅校验下载一致性，不能独立证明发布者可信 |
-| 自定义 HTTPS 源（用户留空 SHA-256，实际非官方） | `host_privileged_recorded_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` | 下载后计算实测落盘 SHA-256 并经 `409` 返回 `actualSha256` 供确认后记录防篡改；确认前绝不执行 `version` 冒烟 |
+| 自定义 HTTPS 源（用户留空 SHA-256，实际非官方） | `host_privileged_recorded_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` + `confirmedSha256` | 首次下载后计算实测摘要并经 `409` 返回 `actualSha256` 供确认；二次请求重下载必须携带并匹配 `confirmedSha256` 才记录防篡改，绝不在未绑定确认前执行 `version` 冒烟 |
 
 - **信任校验覆盖完整执行链路**：
-  - 安装期执行顺序硬门禁：非官方二进制在确认宿主机实时状态为 `ENABLED` 且携带 `confirmHostPrivilege: true` 前，**严禁执行任何目标二进制命令（含 `version` 冒烟）**；实际落盘置换前须再次复核 `ENABLED`。
+  - 安装期执行顺序硬门禁：非官方二进制在确认宿主机实时状态为 `ENABLED`、携带 `confirmHostPrivilege: true` 且（对 `host_privileged_recorded_sha256`）重下载实测 SHA-256 与请求携带的 `confirmedSha256` 一致前，**严禁执行任何目标二进制命令（含 `version` 冒烟）**；若重下载摘要发生变化则拒绝执行并重新返回 `409` 要求核对最新 `actualSha256`；实际落盘置换前须再次复核 `ENABLED`。
   - 探测与执行期实时落盘核验：`_verify_managed_compose_binary` 每次实时计算磁盘二进制 SHA-256，决不在不匹配时自动回写覆盖 `compose-engine-meta.json`。非官方来源二进制仅在 `host-privilege.json` 实时处于 `ENABLED` 且与元数据记录完全一致时才允许执行；一旦撤销回 `DISABLED`，立即拒绝探测与执行（`403 COMPOSE_ENGINE_UNTRUSTED`），同时保留磁盘文件以便重新开启后恢复或由机主手动卸载。
   - 原生与外部路径安全：宿主机原生 Compose 插件与外部已安装的 Compose 引擎均须通过 root 属主、非组/全局可写的系统路径校验，且原生分支直接按已校验的绝对路径 `[native_bin, ...]` 执行，绕过 Docker CLI 插件发现机制并剥离环境变量 `DOCKER_CLI_PLUGINS_EXTRA_DIRS`。
 - **验证状态边界**：P0 普通模式收口与 P1 宿主级模式（含三档摘要信任）均已完成代码实现、离线单元测试、HTTP 集成测试及前端构建门禁验证；**真实设备上的完整实机验收（含 RP05 回归）尚待机主授权后执行**。
