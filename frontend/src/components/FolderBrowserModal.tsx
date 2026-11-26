@@ -308,7 +308,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         {onBrowseDirectory && currentDir.trim() ? (
           <button
             type="button"
-            className="hg-btn hg-btn-sm hg-btn-ghost"
+            className="hg-btn hg-btn-sm"
             disabled={loadingDirectories}
             onClick={() => void onBrowseDirectory(currentDir)}
             data-testid="folder-browser-refresh-btn"

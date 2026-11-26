@@ -240,8 +240,9 @@ def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, str]:
     state_dir = nas_root / "data/plugin/plugin-hub/state"
     state_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(nas_root / "data/plugin/u10001.list", {
-        "xunlei": {"status": "running", "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
-        "baidunetdisk": {"status": "running", "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
+        "xunlei": {"status": "running", "install": True, "enable": True, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
+        "baidunetdisk": {"status": "running", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
+        "uninstalled_official": {"status": "not_installed", "install": False, "info": {"id": 1003, "name": "未装官方插件", "version": "1.0.0"}},
         "devicemanager": {"status": "running", "info": {"id": 11001, "name": "设备管家", "version": "1.0.0-hub.1"}},
         "dockerctl": {"status": "running", "info": {"id": 11003, "name": "Docker 容器管理", "version": "1.0.0-hub.1"}},
         "pcbackup": {"status": "running", "info": {"id": 11004, "name": "PC 增量备份", "version": "1.6.4-hub.1"}},
@@ -417,7 +418,7 @@ AUDIT_PROBE_JS = r"""
       if (el.tagName === 'BUTTON' && getComputedStyle(el).overflowX === 'hidden' && el.scrollWidth > el.clientWidth + 2) clippedButtons.push({ text: el.textContent?.trim().slice(0, 40) });
     }
     for (const dlg of root.querySelectorAll('[role="dialog"]')) { if (isVisible(dlg) && dlg.getAttribute('aria-modal') !== 'true') unlabeledControls.push({ tag: 'dialog-missing-aria-modal' }); }
-    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label']) {
+    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill']) {
       const n = root.querySelector(sel); if (!n || !isVisible(n)) continue;
       const bg = effectiveBg(n), fg = blend(parseRgba(getComputedStyle(n).color), bg), fs = parseFloat(getComputedStyle(n).fontSize || '14');
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
@@ -623,11 +624,40 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(f"http://127.0.0.1:{gw_p}/C:/plugin/10001/pluginhub/index.html", "#pluginGrid")
             cdp.eval_js("document.documentElement.style.fontSize = '20px';"); set_theme("light")
             desktop_micro_app_scroll_ok = bool(cdp.eval_js("(()=>{const sc=document.querySelector('[data-host-channel=\"desktop_micro_app\"][data-hg-scroll-container=\"true\"]');if(!sc)return false;const ov=getComputedStyle(sc).overflowY;return (ov==='auto'||ov==='scroll') && sc.clientHeight <= window.innerHeight + 2;})()"))
+
+            # Verify official app monitor normal state (+2 popover + hidden uninstalled app)
+            official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');if(!btn||(btn.textContent||'').trim()!=='+2')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
+            time.sleep(0.12)
+            official_popover_ok = bool(official_normal_ok and cdp.eval_js("(()=>{const pop=document.querySelector('[data-testid=\"official-apps-normal-popover\"]');if(!pop)return false;const txt=pop.textContent||'';return txt.includes('迅雷下载') && txt.includes('百度网盘');})()"))
+            esc()
+            official_popover_closed = bool(official_popover_ok and cdp.eval_js("!document.querySelector('[data-testid=\"official-apps-normal-popover\"]')"))
+
+            # Verify Hub category segmented sliding thumb moves on tab switch, then restore 'all'
+            hub_slider_before = cdp.eval_js("(()=>{const th=document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb');const tabs=[...document.querySelectorAll('.hg-toolbar-row .hg-segmented [role=\"tab\"]')];if(!th||tabs.length<2)return null;const t0=th.getBoundingClientRect().left;tabs[1].click();return {w:th.getBoundingClientRect().width,t0};})()")
+            time.sleep(0.45)
+            hub_slider_moved = cdp.eval_js("(()=>{const th=document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb');const tabs=[...document.querySelectorAll('.hg-toolbar-row .hg-segmented [role=\"tab\"]')];if(!th||!tabs.length)return null;const t1=th.getBoundingClientRect().left;tabs[0].click();return t1;})()")
+            time.sleep(0.45)
+            hub_slider_ok = bool(isinstance(hub_slider_before, dict) and float(hub_slider_before.get("w", 0)) > 20 and isinstance(hub_slider_moved, (int, float)) and float(hub_slider_moved) > float(hub_slider_before.get("t0", 0)) + 20)
+
+            # Mutate official registry so baidunetdisk is stopped -> alert banner + deeper crimson pill, then restore
+            reg_raw = json.loads(installer.registry.registry_path.read_text(encoding="utf-8"))
+            reg_raw["baidunetdisk"]["status"] = "stopped"
+            atomic_write_json(installer.registry.registry_path, reg_raw)
+            cdp.eval_js("document.getElementById('refreshBtn')?.click()")
+            alert_seen = wait_u("Boolean(document.querySelector('.hg-coexistence-bar.is-alert [data-testid=\"official-app-abnormal-baidunetdisk\"]'))", 5.0)
+            official_alert_ok = bool(alert_seen and cdp.eval_js("(()=>{const bar=document.querySelector('.hg-coexistence-bar.is-alert');const ab=document.querySelector('[data-testid=\"official-app-abnormal-baidunetdisk\"]');const norm=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');return Boolean(bar && ab && (ab.textContent||'').includes('异常：百度网盘') && norm && (norm.textContent||'').trim()==='+1');})()"))
+            snap("01a_pc_app_hub_official_alert_light", "pc_xiaomi_app")
+            reg_raw["baidunetdisk"]["status"] = "running"
+            atomic_write_json(installer.registry.registry_path, reg_raw)
+            cdp.eval_js("document.getElementById('refreshBtn')?.click()")
+            wait_u("Boolean(!document.querySelector('.hg-coexistence-bar.is-alert') && document.querySelector('[data-testid=\"official-apps-normal-trigger\"]')?.textContent?.trim()==='+2')", 5.0)
+            official_monitor_ok = bool(official_popover_closed and official_alert_ok)
+
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
-            hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='');})()"))
+            hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
             diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
             diag_check_ok = bool(diag_open_ok and cdp.eval_js("(()=>{const inp=document.getElementById('hg-diag-include-logs');const box=inp?.parentElement?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();return r.width>=16 && r.height>=16;})()"))
@@ -694,10 +724,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
             snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
+            dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
+            time.sleep(0.45)
+            dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))
 
             nav(app_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']"); set_theme("light")
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
+            wd_slider_ok = bool(cdp.eval_js("(()=>{const seg=document.querySelector('[data-testid=\"webdav-direction-segmented\"]');const th=seg?.querySelector('.hg-sliding-thumb');const dl=seg?.querySelector('[data-testid=\"webdav-direction-download\"]');if(!seg||!th||!dl)return false;dl.click();return th.getBoundingClientRect().width>30;})()"))
+            time.sleep(0.42)
+            wd_slider_moved = bool(wd_slider_ok and cdp.eval_js("(()=>{const th=document.querySelector('[data-testid=\"webdav-direction-segmented\"] .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d('));})()"))
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-direction-upload\"]')?.click()")
+            time.sleep(0.35)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]'))", 6.0)
             # If opened in a child folder, navigate up to root first; confirm Up button hides at root, 1-level listing only, then drill into Photos/2026 and back up
@@ -715,6 +753,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             snap("11_desktop_chromium_download_dark", "desktop_chromium", full=True)
+            dl_dark_btn_ok = bool(cdp.eval_js("(()=>{const bs=[...document.querySelectorAll('.hg-btn')];const th=document.querySelector('[data-testid=\"download-status-segmented\"] .hg-sliding-thumb');return Boolean(bs.length>0 && bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';}) && th && th.getBoundingClientRect().width>20);})()"))
+            glass_buttons_ok = bool(dk_btn_and_slider_ok and dl_dark_btn_ok)
+            spring_slider_ok = bool(hub_slider_ok and dk_slider_moved and wd_slider_moved)
             cdp.eval_js("document.querySelector('[data-testid=\"download-nat-open-modal-btn\"]')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"download-nat-uac-checkbox\"]'))", 5.0)
             download_nat_checkbox_ok = bool(cdp.eval_js("(()=>{const inp=document.querySelector('[data-testid=\"download-nat-uac-checkbox\"]');const box=inp?.closest('label')?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();const cs=getComputedStyle(box);return r.width>=16 && r.height>=16 && cs.display!=='none' && cs.visibility!=='hidden';})()"))
@@ -757,6 +798,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "folderBrowserHierarchyVerified": folder_hierarchy_ok,
                 "downloadNatCheckboxVerified": download_nat_checkbox_ok,
                 "pcbackupWipBannerVerified": pcbackup_wip_banner_ok,
+                "glassButtonsVerified": glass_buttons_ok,
+                "springSliderVerified": spring_slider_ok,
+                "officialMonitorVerified": official_monitor_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
                 "innerCheckFailures": validate_expected_inner_checks(captures),
@@ -795,6 +839,9 @@ def main() -> int:
         "folderBrowserHierarchyVerified": summary["folderBrowserHierarchyVerified"],
         "downloadNatCheckboxVerified": summary["downloadNatCheckboxVerified"],
         "pcbackupWipBannerVerified": summary["pcbackupWipBannerVerified"],
+        "glassButtonsVerified": summary["glassButtonsVerified"],
+        "springSliderVerified": summary["springSliderVerified"],
+        "officialMonitorVerified": summary["officialMonitorVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
         "overflowScreens": ov,
@@ -816,6 +863,9 @@ def main() -> int:
         summary["folderBrowserHierarchyVerified"],
         summary["downloadNatCheckboxVerified"],
         summary["pcbackupWipBannerVerified"],
+        summary["glassButtonsVerified"],
+        summary["springSliderVerified"],
+        summary["officialMonitorVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
         return 1

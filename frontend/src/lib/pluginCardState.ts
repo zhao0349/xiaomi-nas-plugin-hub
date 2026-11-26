@@ -22,7 +22,70 @@ export interface OfficialAppItem {
   id: string;
   name: string;
   status: string;
+  healthy?: boolean;
+  installed?: boolean;
+  version?: string | null;
+  pluginId?: number | string | null;
   port?: string | number;
+}
+
+const UNINSTALLED_OFFICIAL_STATUSES = new Set([
+  'not_installed',
+  'uninstalled',
+  'uninstall',
+  'uninstall_offline',
+  'removed',
+  'available',
+]);
+
+export function formatOfficialAppStatus(status: string): string {
+  switch (String(status || '').trim().toLowerCase()) {
+    case 'running':
+      return '运行中';
+    case 'stopped':
+    case 'exited':
+    case 'inactive':
+    case 'dead':
+      return '已停止';
+    case 'disabled':
+      return '已停用';
+    case 'error':
+    case 'failed':
+    case 'degraded':
+      return '运行异常';
+    case 'unknown':
+    case '':
+      return '状态未知';
+    default:
+      return String(status).trim() || '状态未知';
+  }
+}
+
+export function partitionOfficialApps(apps: ReadonlyArray<OfficialAppItem>): {
+  normalApps: OfficialAppItem[];
+  abnormalApps: OfficialAppItem[];
+} {
+  const normalApps: OfficialAppItem[] = [];
+  const abnormalApps: OfficialAppItem[] = [];
+
+  for (const app of apps) {
+    if (!app || app.installed === false) {
+      continue;
+    }
+    const normalized = String(app.status || '').trim().toLowerCase();
+    if (UNINSTALLED_OFFICIAL_STATUSES.has(normalized)) {
+      continue;
+    }
+    const isHealthy =
+      app.healthy === true || (app.healthy !== false && normalized === 'running');
+    if (isHealthy) {
+      normalApps.push(app);
+    } else {
+      abnormalApps.push(app);
+    }
+  }
+
+  return { normalApps, abnormalApps };
 }
 
 export interface PluginManagedContainerInfo {

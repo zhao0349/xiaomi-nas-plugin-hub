@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
+import { useSlidingThumb } from '../lib/useSlidingThumb';
 
 export type ThemeMode = 'auto' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
@@ -229,18 +230,34 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 export const ThemeSwitch: React.FC<{ className?: string }> = ({ className }) => {
   const { mode, setMode } = useTheme();
+  const activeIndex = THEME_OPTIONS.findIndex((opt) => opt.id === mode);
+  const { containerRef, thumbRef, setItemRef, thumbReady } = useSlidingThumb({
+    activeIndex,
+    itemCount: THEME_OPTIONS.length,
+  });
+
+  const classes = ['hg-theme-switch'];
+  if (thumbReady) {
+    classes.push('has-sliding-thumb');
+  }
+  if (className) {
+    classes.push(className);
+  }
 
   return (
     <div
-      className={className ? `hg-theme-switch ${className}` : 'hg-theme-switch'}
+      ref={containerRef}
+      className={classes.join(' ')}
       role="group"
       aria-label="界面主题模式切换"
     >
-      {THEME_OPTIONS.map((opt) => {
+      <span ref={thumbRef} className="hg-sliding-thumb hg-theme-thumb" aria-hidden="true" />
+      {THEME_OPTIONS.map((opt, idx) => {
         const active = mode === opt.id;
         return (
           <button
             key={opt.id}
+            ref={setItemRef(idx)}
             type="button"
             aria-pressed={active}
             aria-label={`切换至${opt.label}主题`}

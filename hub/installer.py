@@ -46,6 +46,27 @@ from .signing import (
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
 HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
+UNINSTALLED_OFFICIAL_STATUSES = frozenset(
+    {"not_installed", "uninstalled", "uninstall", "uninstall_offline", "removed", "available"}
+)
+FALSY_REGISTRY_FLAGS = frozenset({"false", "0", "no", "off", "uninstalled", "not_installed"})
+
+
+def _is_registry_flag_false(value: Any) -> bool:
+    if value is False or value == 0:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in FALSY_REGISTRY_FLAGS
+    return False
+
+
+def _is_official_app_installed(record: dict[str, Any]) -> bool:
+    if "install" in record and _is_registry_flag_false(record.get("install")):
+        return False
+    raw_status = str(record.get("status") or "").strip().lower()
+    if raw_status in UNINSTALLED_OFFICIAL_STATUSES:
+        return False
+    return True
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
 HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
@@ -2362,15 +2383,26 @@ class HubInstaller:
         for key, record in sorted(reg.items()):
             if key in catalog_ids or key in ("communitystore", "pluginhub"):
                 continue
-            if not isinstance(record, dict):
+            if not isinstance(record, dict) or not _is_official_app_installed(record):
                 continue
             info = record.get("info") if isinstance(record.get("info"), dict) else {}
             frontend = record.get("frontend") if isinstance(record.get("frontend"), dict) else {}
+            raw_status = str(record.get("status") or "").strip().lower()
+            status_value = raw_status if raw_status else "unknown"
+            is_disabled = "enable" in record and _is_registry_flag_false(record.get("enable"))
+            if is_disabled and status_value == "running":
+                status_value = "disabled"
+            healthy = (status_value == "running") and (not is_disabled)
+            raw_ver = info.get("version")
+            ver_str = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
             official_apps.append(
                 {
                     "id": key,
                     "name": str(info.get("name") or frontend.get("title") or key),
-                    "status": str(record.get("status") or "running"),
+                    "status": status_value,
+                    "healthy": healthy,
+                    "installed": True,
+                    "version": ver_str,
                     "pluginId": info.get("id"),
                 }
             )

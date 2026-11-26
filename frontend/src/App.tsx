@@ -31,6 +31,7 @@ import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
+import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { OperationProgressCard } from './components/OperationProgressCard';
 import { PluginCard, type PluginCardBusyAction } from './components/PluginCard';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
@@ -1264,20 +1265,8 @@ const HubStoreScreen: React.FC = () => {
       </header>
 
       <main className="hg-main">
-        {/* Single-Line Official App Coexistence Attribution Bar (§7.1) */}
-        <section className="hg-coexistence-bar" aria-label="官方应用共存归属说明">
-          <div className="hg-coexistence-left">
-            <span className="hg-coexistence-icon" aria-hidden="true">
-              <HyperGlassIcon name="coexistence-rings" size={16} />
-            </span>
-            <span className="hg-coexistence-label">官方市场管理：</span>
-            <span id="officialAppList" className="hg-coexistence-apps">
-              {catalog.officialApps.length > 0
-                ? `${catalog.officialApps.map((app) => app.name).join('、')}（只读保留，请前往小米官方应用市场管理）`
-                : '未检测到其它已安装官方应用（官方应用安装与更新完全独立保留）'}
-            </span>
-          </div>
-        </section>
+        {/* Official App Read-Only Status Monitor (§7.1) */}
+        <OfficialAppsMonitor apps={catalog.officialApps} />
 
         <section
           className="hg-status-strip"

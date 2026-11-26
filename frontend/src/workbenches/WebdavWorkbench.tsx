@@ -3,6 +3,7 @@ import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { SegmentedControl } from '../components/SegmentedControl';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -880,37 +881,29 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 {/* Category I SegmentedControl: Backup Direction */}
                 <div>
                   <span className="hg-field-label">备份方向</span>
-                  <div
-                    className="hg-segmented"
+                  <SegmentedControl
                     role="radiogroup"
-                    aria-label="备份方向"
-                    data-testid="webdav-direction-segmented"
-                  >
-                    <button
-                      type="button"
-                      className={`hg-segmented-item ${
-                        formState.direction === 'upload' ? 'is-active' : ''
-                      }`}
-                      onClick={() =>
-                        setFormState((prev) => setWebdavDirection(prev, 'upload'))
-                      }
-                      data-testid="webdav-direction-upload"
-                    >
-                      NAS → 远程 · 上传
-                    </button>
-                    <button
-                      type="button"
-                      className={`hg-segmented-item ${
-                        formState.direction === 'download' ? 'is-active' : ''
-                      }`}
-                      onClick={() =>
-                        setFormState((prev) => setWebdavDirection(prev, 'download'))
-                      }
-                      data-testid="webdav-direction-download"
-                    >
-                      远程 → NAS · 下载
-                    </button>
-                  </div>
+                    ariaLabel="备份方向"
+                    dataTestId="webdav-direction-segmented"
+                    value={formState.direction}
+                    onChange={(nextId) =>
+                      setFormState((prev) =>
+                        setWebdavDirection(prev, nextId as WebdavDirection),
+                      )
+                    }
+                    options={[
+                      {
+                        id: 'upload',
+                        label: 'NAS → 远程 · 上传',
+                        testId: 'webdav-direction-upload',
+                      },
+                      {
+                        id: 'download',
+                        label: '远程 → NAS · 下载',
+                        testId: 'webdav-direction-download',
+                      },
+                    ]}
+                  />
                 </div>
 
                 {/* Category III AdaptivePicker: Remote Connection (Name + Full URL) */}

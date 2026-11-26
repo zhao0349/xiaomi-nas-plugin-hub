@@ -64,7 +64,7 @@ export const OperationProgressCard: React.FC<OperationProgressCardProps> = ({
           {!active && onDismiss ? (
             <button
               type="button"
-              className="hg-btn hg-btn-sm hg-btn-ghost"
+              className="hg-btn hg-btn-sm"
               aria-label="收起进度提示"
               onClick={() => onDismiss(operation.operationId)}
             >

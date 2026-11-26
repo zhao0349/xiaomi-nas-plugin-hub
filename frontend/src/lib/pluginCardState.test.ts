@@ -5,9 +5,11 @@ import {
   derivePluginCardModel,
   filterCatalogPackages,
   formatInstalledTime,
+  formatOfficialAppStatus,
   formatStorageBytes,
   formatUninstallSuccessToast,
   getUninstallCleanOptions,
+  partitionOfficialApps,
   type CatalogPackage,
 } from './pluginCardState';
 
@@ -184,4 +186,29 @@ test('buildPluginMutationPayload and formatUninstallSuccessToast reflect cleanMo
   assert.equal(formatStorageBytes(1048576), '1.0 MB');
   assert.equal(formatInstalledTime(null), '未记录');
   assert.notEqual(formatInstalledTime(1700000000), '未记录');
+});
+
+test('partitionOfficialApps hides uninstalled optional apps and separates healthy vs abnormal apps', () => {
+  const res = partitionOfficialApps([
+    { id: 'xunlei', name: '迅雷下载', status: 'running', healthy: true, installed: true, version: '3.18.2' },
+    { id: 'baidunetdisk', name: '百度网盘', status: 'stopped', healthy: false, installed: true, version: '2.4.0' },
+    { id: 'opt1', name: '未装应用A', status: 'not_installed', installed: true },
+    { id: 'opt2', name: '未装应用B', status: 'running', installed: false },
+    { id: 'legacy_ok', name: '内置工具', status: 'running' },
+    { id: 'missing_stat', name: '缺失状态', status: '' },
+  ]);
+
+  assert.deepEqual(
+    res.normalApps.map((a) => a.id),
+    ['xunlei', 'legacy_ok'],
+  );
+  assert.deepEqual(
+    res.abnormalApps.map((a) => a.id),
+    ['baidunetdisk', 'missing_stat'],
+  );
+  assert.equal(formatOfficialAppStatus('running'), '运行中');
+  assert.equal(formatOfficialAppStatus('stopped'), '已停止');
+  assert.equal(formatOfficialAppStatus('disabled'), '已停用');
+  assert.equal(formatOfficialAppStatus('error'), '运行异常');
+  assert.equal(formatOfficialAppStatus(''), '状态未知');
 });

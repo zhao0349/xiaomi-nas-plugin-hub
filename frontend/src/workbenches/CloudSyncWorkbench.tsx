@@ -6,6 +6,7 @@ import {
 } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_PROVIDERS,
   type CloudLogoutRecoveryActionType,
@@ -874,7 +875,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   {state.activeAccount ? (
                     <button
                       type="button"
-                      className="hg-btn hg-btn-ghost"
+                      className="hg-btn"
                       onClick={() =>
                         setState((prev) => ({
                           ...prev,
@@ -895,7 +896,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      className="hg-btn hg-btn-sm"
                       onClick={() =>
                         setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'))
                       }
@@ -905,7 +906,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     </button>
                     <button
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      className="hg-btn hg-btn-sm"
                       onClick={() =>
                         setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'))
                       }
@@ -1128,7 +1129,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 {executionMode === 'demo' ? (
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => setState((prev) => ({ ...prev, qrExpired: true }))}
                     data-testid="cloudsync-expire-qr-btn"
                   >
@@ -1235,7 +1236,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>状态巡检演练：</span>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleTriggerException('app_id_invalid')}
                     data-testid="cloudsync-trigger-exc-appid"
                   >
@@ -1243,7 +1244,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleTriggerException('auth_expired')}
                     data-testid="cloudsync-trigger-exc-auth"
                   >
@@ -1251,7 +1252,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleTriggerException('network_unreachable')}
                     data-testid="cloudsync-trigger-exc-network"
                   >
@@ -1436,7 +1437,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                           </button>
                           <button
                             type="button"
-                            className="hg-btn hg-btn-sm hg-btn-ghost"
+                            className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                             disabled={mutationBusy}
                             onClick={() => void handleTaskAction(task.id, 'delete')}
                             data-testid={`cloudsync-task-delete-${task.id}`}
@@ -1586,7 +1587,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>异常恢复演练：</span>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleSimulateLogoutFailure('timeout_unknown')}
                     data-testid="cloudsync-sim-logout-timeout"
                   >
@@ -1594,7 +1595,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleSimulateLogoutFailure('cleanup_incomplete')}
                     data-testid="cloudsync-sim-logout-incomplete"
                   >
@@ -1602,7 +1603,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleSimulateLogoutFailure('pause_failed')}
                     data-testid="cloudsync-sim-logout-pause-fail"
                   >
@@ -1625,7 +1626,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         onClose={() => setNewTaskModalOpen(false)}
         footer={({ onRequestClose }) => (
           <>
-            <button type="button" className="hg-btn hg-btn-ghost" onClick={onRequestClose}>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
               取消
             </button>
             <button
@@ -1656,24 +1657,22 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
               <div>
                 <span className="hg-field-label">同步方向</span>
-                <div className="hg-segmented-group" role="radiogroup" aria-label="云盘同步方向">
-                  <button
-                    type="button"
-                    className={`hg-segmented-btn ${newTaskDirection === 'upload' ? 'is-active' : ''}`}
-                    onClick={() => setNewTaskDirection('upload')}
-                  >
-                    NAS → {providerMeta.providerName} · 上传
-                  </button>
-                  <button
-                    type="button"
-                    className={`hg-segmented-btn ${
-                      newTaskDirection === 'download' ? 'is-active' : ''
-                    }`}
-                    onClick={() => setNewTaskDirection('download')}
-                  >
-                    {providerMeta.providerName} → NAS · 下载
-                  </button>
-                </div>
+                <SegmentedControl
+                  role="radiogroup"
+                  ariaLabel="云盘同步方向"
+                  value={newTaskDirection}
+                  onChange={(nextId) => setNewTaskDirection(nextId as WebdavDirection)}
+                  options={[
+                    {
+                      id: 'upload',
+                      label: `NAS → ${providerMeta.providerName} · 上传`,
+                    },
+                    {
+                      id: 'download',
+                      label: `${providerMeta.providerName} → NAS · 下载`,
+                    },
+                  ]}
+                />
               </div>
 
               <div>

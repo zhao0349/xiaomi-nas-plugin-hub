@@ -3,6 +3,7 @@ import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { OperationProgressCard } from '../components/OperationProgressCard';
+import { SegmentedControl } from '../components/SegmentedControl';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -1433,7 +1434,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     disabled={mutationBusy}
                     onClick={() => void handleRevokeHostPrivilege()}
                     data-testid="docker-host-privilege-cancel-btn"
@@ -1493,28 +1494,19 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       {/* Main Workbench Panel */}
       <section className="hg-dm-panel">
         <div className="hg-wb-toolbar">
-          <div className="hg-segmented" role="tablist" aria-label="Docker 控制台视图切换">
-            {(
-              [
-                ['containers', '容器管理'],
-                ['images', '镜像仓库'],
-                ['compose', 'Compose 编排'],
-                ['volumes', '存储卷与网络'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === key}
-                className={`hg-segmented-item ${activeTab === key ? 'is-active' : ''}`}
-                onClick={() => setActiveTab(key)}
-                data-testid={`docker-tab-${key}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            ariaLabel="Docker 控制台视图切换"
+            value={activeTab}
+            onChange={(nextId) =>
+              setActiveTab(nextId as 'containers' | 'images' | 'compose' | 'volumes')
+            }
+            options={[
+              { id: 'containers', label: '容器管理', testId: 'docker-tab-containers' },
+              { id: 'images', label: '镜像仓库', testId: 'docker-tab-images' },
+              { id: 'compose', label: 'Compose 编排', testId: 'docker-tab-compose' },
+              { id: 'volumes', label: '存储卷与网络', testId: 'docker-tab-volumes' },
+            ]}
+          />
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             {executionMode === 'live' ? (
@@ -1831,7 +1823,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
                 <button
                   type="button"
-                  className="hg-btn hg-btn-sm hg-btn-ghost"
+                  className="hg-btn hg-btn-sm"
                   onClick={() => setHostPrivPanelOpen((prev) => !prev)}
                   data-testid="docker-host-privilege-panel-toggle"
                 >
@@ -1874,7 +1866,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                         </button>
                         <button
                           type="button"
-                          className="hg-btn hg-btn-sm hg-btn-ghost"
+                          className="hg-btn hg-btn-sm"
                           disabled={mutationBusy}
                           onClick={() => void handleRevokeHostPrivilege()}
                         >
@@ -1894,7 +1886,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     )}
                     <button
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      className="hg-btn hg-btn-sm"
                       disabled={mutationBusy}
                       onClick={() =>
                         void handleCopySshCommand(
@@ -1979,7 +1971,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-ghost"
+                    className="hg-btn"
                     disabled={Boolean(activeComposeEngineOp) || mutationBusy}
                     onClick={() => setComposeCustomOpen((prev) => !prev)}
                     data-testid="docker-compose-engine-custom-toggle"

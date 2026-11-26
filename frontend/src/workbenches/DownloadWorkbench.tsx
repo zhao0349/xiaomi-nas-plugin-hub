@@ -7,6 +7,7 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { OperationProgressCard } from '../components/OperationProgressCard';
+import { SegmentedControl } from '../components/SegmentedControl';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -1102,7 +1103,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
               <button
                 type="button"
-                className="hg-btn hg-btn-ghost"
+                className="hg-btn"
                 disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => setEngineConfigExpanded((prev) => !prev)}
                 data-testid="download-engine-config-toggle"
@@ -1145,7 +1146,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <button
                 id="download-nat-open-modal-btn"
                 type="button"
-                className="hg-btn hg-btn-ghost"
+                className="hg-btn"
                 disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => {
                   setNatAckChecked(false);
@@ -1210,29 +1211,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Category I Inline SegmentedControl + Custom Stepper Speed Limits */}
         <div className="hg-wb-toolbar" style={{ marginBottom: 14 }}>
-          <div
-            className="hg-segmented-group"
-            role="tablist"
-            aria-label="下载任务状态筛选"
-            data-testid="download-status-segmented"
-          >
-            {DOWNLOAD_FILTER_OPTIONS.map((opt) => {
-              const active = filter === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`hg-segmented-btn ${active ? 'is-active' : ''}`}
-                  onClick={() => setFilter(opt.value)}
-                  data-testid={`download-filter-${opt.value}`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          <SegmentedControl
+            ariaLabel="下载任务状态筛选"
+            dataTestId="download-status-segmented"
+            value={filter}
+            onChange={(nextId) => setFilter(nextId as DownloadTaskFilter)}
+            options={DOWNLOAD_FILTER_OPTIONS.map((opt) => ({
+              id: opt.value,
+              label: opt.label,
+              testId: `download-filter-${opt.value}`,
+            }))}
+          />
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
             <div className="hg-stepper-box" data-testid="download-speed-stepper">
@@ -1359,7 +1348,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                     ) : null}
                     <button
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
                       onClick={() => void handleDeleteTask(task.id)}
                       data-testid={`download-delete-task-${task.id}`}
@@ -1417,7 +1406,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         onClose={handleCloseNewTaskModal}
         footer={({ onRequestClose }) => (
           <>
-            <button type="button" className="hg-btn hg-btn-ghost" onClick={onRequestClose}>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
               取消
             </button>
             <button
