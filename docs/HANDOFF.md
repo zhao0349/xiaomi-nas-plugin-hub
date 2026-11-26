@@ -11,8 +11,8 @@
   - **离线 / CI 验证（PR #35–#38 及当前 PR #39）**：
     - `P1-A / P1-B / P2-A / P2-B`：已完成各自模块离线单测、打包门禁、Lua 固件回归与锁定上游离线 E2E 验证（详见 `docs/DEPLOYMENT.md`、`docs/ROADMAP.md`）。
     - **本轮交互体验、目录浏览、后台进度与 PC 备份收敛**：
-      - Hub 顶栏收敛：图标化两行主题切换、诊断导出与 LAN 登出移入 `···` 溢出菜单，修复模态复选框显示。
-      - 全端一致性打磨：桌面客户端原生微应用有界纵向滚动（`useDesktopScrollViewport`）、清除冗长修饰小标题并增设独立 `.hg-status-strip` 状态栏、统一 `<HyperGlassModal>` 高斯模糊与引用计数滚动条宽度补偿零抖动锁定（`acquireModalScrollLock`）、统一 `<HyperGlassCheckbox>` 与单选样式、清除 Docker 容器页冗余 Compose 入口并对齐编排页卡片、全局 HyperOS 柔光玻璃按钮（法线渐变/顶底高光/双层投影/微色散棱光及裸 `.hg-btn` 统一升级，见 `.hg-btn` Token）、二阶欠阻尼弹簧物理滑块（`useSlidingThumb` + `stepSpring1D` 统一接入主题切换与全站 6 处分段控件）、Hub 首页只读官方应用状态监测（`<OfficialAppsMonitor>` 过滤未安装可选应用，正常态收敛为 `+N` 弹窗胶囊，异常态整条橙红+深红独立告警胶囊）。
+      - Hub 顶栏收敛：图标化两行主题切换（全站统一保留于 Hub 顶栏三横线 `36×36px` 溢出菜单，各独立插件顶栏不再重复挂载）、诊断导出与 LAN 登出移入菜单，修复模态复选框显示。
+      - 全端一致性打磨：桌面客户端原生微应用有界纵向滚动（`useDesktopScrollViewport`）、清除冗长修饰小标题并增设独立 `.hg-status-strip` 状态栏、统一 `<HyperGlassModal>` 高斯模糊与引用计数滚动条宽度补偿零抖动锁定（`acquireModalScrollLock`）、统一 `<HyperGlassCheckbox>` 与单选样式、清除 Docker 容器页冗余 Compose 入口并对齐编排页卡片、扁平为基的克制轻拟物柔光按钮（`4%–6%` 极弱顶部柔光过渡 + 紧致短影，裸 `.hg-btn` 默认即柔光态，彻底清除过重渐变/霓虹拖影）、二阶欠阻尼弹簧物理滑块（`useSlidingThumb` + `stepSpring1D` 统一接入主题切换与全站 6 处分段控件）、Hub 首页只读官方应用状态监测（`<OfficialAppsMonitor>` 过滤未安装可选应用，正常态收敛为绿色胶囊内纯扁平 `+N` 弹窗触发器，异常态转为均匀橙红纯底+深红独立告警胶囊）。
       - 设备管家 24h 趋势图：动态 `ResizeObserver` `viewBox` + `getScreenCTM().inverse()` 准星 1:1 对齐、圆点旁自动避让浮动卡片（`.hg-chart-popover`）、静态右上角总览、桌面悬停预览/点击锁定与手机端横向触摸搓动预览/松手锁定、显式点击图表外空白处自动解散（无多余取消按钮）。
       - 单层分级 NAS/云端目录浏览器（`FolderBrowserModal`）：可点击面包屑 + 根目录自动隐藏 `↑ 上一级` + 单层直属子目录列表 + 原位新建子目录。
       - 真实后台进度与资源锁（`hub/operations.py` + 各服务独立进程闭环 + `<OperationProgressCard>`）：Docker `pull` 实时分层流式进度与 Compose 二进制字节下载进度、不可量化任务真实阶段 `indeterminate` 展示、退出重进状态恢复与 `1200ms` 轮询、选择性冲突禁用及 `409/429 activeOperation` 回传、仅起止/重算落盘（不在进度 tick 写闪存）及重启 `interrupted` 收口、Hub 资源粒度锁（清缓存与异插件部署解耦）。

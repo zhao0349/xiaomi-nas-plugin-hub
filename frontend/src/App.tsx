@@ -1202,7 +1202,7 @@ const HubStoreScreen: React.FC = () => {
                 aria-label="更多操作"
                 onClick={() => setHubMenuOpen((prev) => !prev)}
               >
-                <HyperGlassIcon name="more-horizontal" size={18} />
+                <HyperGlassIcon name="menu-lines" size={18} />
               </button>
 
               {hubMenuOpen && (

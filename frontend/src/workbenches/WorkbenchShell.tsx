@@ -1,7 +1,7 @@
 import React, { StrictMode, useMemo, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
-import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider';
+import { ThemeProvider } from '../components/ThemeProvider';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
 import {
@@ -118,10 +118,6 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               <h1 className="hg-brand-title" data-testid="m5c-workbench-title">
                 {meta.label}
               </h1>
-            </div>
-
-            <div className="hg-topbar-actions">
-              <ThemeSwitch />
             </div>
           </div>
         </header>

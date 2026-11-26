@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
-import { ThemeSwitch } from '../components/ThemeProvider';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
 import {
@@ -132,10 +131,6 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
             <h1 className="hg-brand-title" data-testid="m5c-workbench-title">
               {currentMeta.label}
             </h1>
-          </div>
-
-          <div className="hg-topbar-actions">
-            <ThemeSwitch />
           </div>
         </div>
       </header>

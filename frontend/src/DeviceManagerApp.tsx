@@ -26,7 +26,7 @@ import {
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { InteractiveChart } from './components/InteractiveChart';
 import { ProgressBar } from './components/ProgressBar';
-import { ThemeProvider, ThemeSwitch, useTheme } from './components/ThemeProvider';
+import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
 import { detectFrontendHostChannel } from './lib/navigation';
 
@@ -1168,7 +1168,6 @@ export const DeviceManagerWorkbench: React.FC<{
           </div>
 
           <div className="hg-topbar-actions">
-            <ThemeSwitch />
             <button
               id="refreshBtn"
               type="button"
