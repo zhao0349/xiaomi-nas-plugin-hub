@@ -297,6 +297,7 @@ export const EMPTY_NAS_DIRECTORIES: readonly string[] = [] as const;
 export const DEFAULT_NAS_DIRECTORIES: readonly string[] = [
   '/nas/pool0/u10001/data',
   '/nas/pool0/u10001/data/Photos',
+  '/nas/pool0/u10001/data/Photos/2026',
   '/nas/pool0/u10001/data/FamilyVideo',
   '/nas/pool0/u10001/data/Documents',
   '/nas/pool0/u10001/data/WorkArchive',
@@ -909,7 +910,9 @@ export function sortDockerImages(
 
 export const PC_BACKUP_STEP_1_TITLE = '1 · 选择这台电脑上的源目录';
 export const PC_BACKUP_MOBILE_GUIDANCE_TEXT =
-  '请在要备份的电脑上打开桌面客户端，选择源目录';
+  '移动端不支持访问 Windows 本机磁盘目录；请在 PC 端打开并启动本机伴侣服务后再执行跨端配置。';
+export const PC_BACKUP_WIP_NOTICE =
+  '功能开发中：当前 NAS 端备份接收存储接口已就绪，但完整的 Windows PC 端备份伴侣（本地文件扫描、增量分片上传与安装包分发）尚未发布；即使已完成目录选择或伴侣探测，也暂不可启动完整 PC 增量备份。';
 
 export type PcBackupSourceStepMode = 'desktop_local_picker' | 'mobile_cross_device_notice';
 
@@ -918,30 +921,62 @@ export function resolvePcBackupSourceStepMode(isMobileOrTouchViewport: boolean):
 }
 
 export const PC_BACKUP_COMPANION_LOOPBACK_ORIGIN = 'http://127.0.0.1:19303';
+export const PC_BACKUP_COMPANION_HEALTH_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/healthz`;
 export const PC_BACKUP_COMPANION_SELECT_FOLDER_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/api/select-folder`;
 
-export type PcBackupBridgeTarget =
-  | { mode: 'desktop_ipc'; endpointUrl: null }
-  | { mode: 'loopback_http'; endpointUrl: string };
+export type PcBackupBridgeTarget = { mode: 'loopback_http'; endpointUrl: string };
 
 /**
- * Explicitly resolves the PC folder selection target to either the injected desktop IPC bridge
- * (`window.xiaomiPcBackupBridge.selectFolder`) or the local PC loopback companion endpoint
- * (`http://127.0.0.1:19303/api/select-folder`), never sending a relative URL to the NAS origin.
+ * Resolves the local PC loopback companion endpoint (`http://127.0.0.1:19303/api/select-folder`),
+ * never sending a local PC folder-selection request to the remote NAS origin.
  */
 export function resolvePcBackupFolderBridgeTarget(options?: {
-  hasDesktopIpcBridge?: boolean;
   customLoopbackOrigin?: string;
 }): PcBackupBridgeTarget {
-  if (options?.hasDesktopIpcBridge) {
-    return { mode: 'desktop_ipc', endpointUrl: null };
-  }
   const baseOrigin = (options?.customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
     .trim()
     .replace(/\/+$/, '');
   return {
     mode: 'loopback_http',
     endpointUrl: `${baseOrigin}/api/select-folder`,
+  };
+}
+
+export function resolvePcBackupCompanionHealthUrl(customLoopbackOrigin?: string): string {
+  const baseOrigin = (customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
+    .trim()
+    .replace(/\/+$/, '');
+  return `${baseOrigin}/healthz`;
+}
+
+export interface PcBackupCompanionHealthOutcome {
+  ok: boolean;
+  message: string;
+}
+
+export function resolvePcBackupCompanionHealthOutcome(response: {
+  ok: boolean;
+  status?: number | null;
+  deviceScope?: string | null;
+  service?: string | null;
+}): PcBackupCompanionHealthOutcome {
+  if (response.ok && response.deviceScope === 'local_pc') {
+    return {
+      ok: true,
+      message:
+        '本机伴侣目录选择服务在线（127.0.0.1:19303），仅支持源目录选择探测；完整 Windows PC 增量备份客户端尚未发布。',
+    };
+  }
+  if (response.status === 401 || response.status === 403) {
+    return {
+      ok: false,
+      message: `本机伴侣拒绝访问（HTTP ${response.status}），请核对本地配对令牌后重试。`,
+    };
+  }
+  return {
+    ok: false,
+    message:
+      '未检测到运行中的本机伴侣服务（127.0.0.1:19303 不可达）。完整 Windows PC 备份客户端尚未发布。',
   };
 }
 
@@ -1006,7 +1041,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
       ok: false,
       selectedPath: '',
       error:
-        '尚未提供本机伴侣配对令牌（X-PCBackup-Companion-Token）。请先输入桌面伴侣状态栏显示的配对码，或在小米桌面客户端内直接打开本工作台。',
+        '尚未提供本机伴侣配对令牌（X-PCBackup-Companion-Token）。请先输入本机伴侣服务状态显示的配对码后再尝试。',
       notice: null,
     };
   }
@@ -1098,7 +1133,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     ok: false,
     selectedPath: '',
     error:
-      '未能连接这台电脑上的 PC 备份桌面伴侣桥接（http://127.0.0.1:19303/api/select-folder 或宿主 IPC 不可达）。请确认已在这台电脑启动桌面客户端，勿将 NAS 服务端路径当作本机源目录。',
+      '未能连接这台电脑上的 PC 备份本机伴侣服务（http://127.0.0.1:19303 不可达）。完整 Windows PC 端伴侣客户端尚未随本仓库构建发布，请先使用「测试本机伴侣连接」确认服务状态，勿将 NAS 服务端路径当作本机源目录。',
     notice: null,
   };
 }

@@ -1154,6 +1154,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               ? formState.nasPath
               : formState.remotePath || activeConnection?.directories[0] || '/'
           }
+          rootPath={folderPickerTarget === 'remote' ? '/' : undefined}
           triggerElementId={
             folderPickerTarget === 'nas'
               ? 'webdav-select-nas-dir-btn'

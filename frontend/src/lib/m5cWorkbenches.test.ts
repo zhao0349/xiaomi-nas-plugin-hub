@@ -48,16 +48,20 @@ import {
   openCloudLogoutModal,
   openMobilePickerDraft,
   parseHostPrivilegeConfirmPayload,
+  PC_BACKUP_COMPANION_HEALTH_URL,
   PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
   PC_BACKUP_COMPANION_TOKEN_HEADER,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
+  PC_BACKUP_WIP_NOTICE,
   pushTransientModalLayer,
   removeTransientModalLayer,
   resolveCreateSubfolderAttempt,
   resolveDockerContainersEmptyState,
   resolveDockerctlOverviewRequestTarget,
   resolveInitialWorkbenchExecutionMode,
+  resolvePcBackupCompanionHealthOutcome,
+  resolvePcBackupCompanionHealthUrl,
   resolvePcBackupCompanionToken,
   resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupFolderBridgeTarget,
@@ -274,11 +278,21 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'network_unreachable', 'Cloud').primaryButtonLabel, '↻ 重试');
 });
 
-test('PCBackup bridge fail-closed local_pc, tokens, status codes, and boundary spaces', () => {
+test('PCBackup bridge fail-closed local_pc, tokens, status codes, companion health, and boundary spaces', () => {
   assert.equal(PC_BACKUP_STEP_1_TITLE, '1 · 选择这台电脑上的源目录');
   assert.equal(resolvePcBackupSourceStepMode(true), 'mobile_cross_device_notice');
-  assert.ok(PC_BACKUP_MOBILE_GUIDANCE_TEXT.includes('桌面客户端'));
-  assert.equal(resolvePcBackupFolderBridgeTarget({ hasDesktopIpcBridge: false }).endpointUrl, PC_BACKUP_COMPANION_SELECT_FOLDER_URL);
+  assert.ok(PC_BACKUP_MOBILE_GUIDANCE_TEXT.includes('本机伴侣'));
+  assert.ok(PC_BACKUP_WIP_NOTICE.includes('Windows PC'));
+  assert.equal(resolvePcBackupCompanionHealthUrl(), PC_BACKUP_COMPANION_HEALTH_URL);
+  assert.equal(
+    resolvePcBackupCompanionHealthOutcome({ ok: true, status: 200, deviceScope: 'local_pc' }).ok,
+    true,
+  );
+  assert.equal(
+    resolvePcBackupCompanionHealthOutcome({ ok: false, status: 403 }).ok,
+    false,
+  );
+  assert.equal(resolvePcBackupFolderBridgeTarget().endpointUrl, PC_BACKUP_COMPANION_SELECT_FOLDER_URL);
   assert.equal(resolvePcBackupCompanionToken({ inputToken: '  ', windowToken: 'win-1', metaToken: 'm' }), 'win-1');
   assert.equal(buildPcBackupCompanionRequestHeaders('tok-1')[PC_BACKUP_COMPANION_TOKEN_HEADER], 'tok-1');
 

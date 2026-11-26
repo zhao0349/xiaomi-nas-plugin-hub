@@ -1756,6 +1756,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
           }
           initialPath={folderPickerTarget === 'nas' ? newTaskNasPath : newTaskCloudPath}
+          rootPath={folderPickerTarget === 'cloud' ? '/' : undefined}
           triggerElementId={
             folderPickerTarget === 'nas'
               ? 'cloudsync-choose-nas-btn'
