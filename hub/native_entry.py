@@ -23,6 +23,8 @@ from .security import SecurityBoundaryError, check_mutation_origin_headers, read
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
+TRUSTED_PUBLIC_KEY_FILE = 'trusted-repository-public.pem'
+TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)
 HUB_CLEAN_SECURITY_FILES = (
     'lan-auth.json',
     'revoked-sessions.json',
@@ -854,6 +856,17 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
             os.chmod(runtime / 'adapters', 0o755)
         except OSError:
             pass
+    from .installer import _atomic_write_file_bytes
+
+    deploy_sh_src = SOURCE / 'scripts' / 'deploy.sh'
+    deploy_sh_dst = runtime / 'scripts' / 'deploy.sh'
+    if deploy_sh_src.is_file() and not deploy_sh_src.is_symlink() and deploy_sh_src.resolve() != deploy_sh_dst.resolve():
+        _mkdir_traversable(deploy_sh_dst.parent, 0o755)
+        _atomic_write_file_bytes(
+            deploy_sh_dst,
+            deploy_sh_src.read_bytes().replace(b'\r\n', b'\n'),
+            mode=0o755,
+        )
     catalog_dst = base / 'catalog'
     if catalog.resolve() != catalog_dst.resolve():
         _mkdir_traversable(catalog_dst, 0o755)
@@ -918,7 +931,6 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     service = (SOURCE / 'adapters/hub-store/xiaomi-plugin-hub.service').read_text(encoding='utf-8')
     service = service.replace('__NAS_USER_ID__', user_id).replace(
         '--socket-group www-data', '--socket-group www-data --native-access-file /data/plugin/plugin-hub/native-access.json')
-    from .installer import _atomic_write_file_bytes
 
     restore_service = (SOURCE / 'adapters/hub-restore/xiaomi-plugin-hub-restore.service').read_text(
         encoding='utf-8'
@@ -955,20 +967,31 @@ def main() -> None:
         action='store_true',
         help='With --withdraw, remove Hub auth/revocation/legacy risk files and session-signing.key while keeping admin-token and tls/',
     )
+    parser.add_argument(
+        '--remove-trust-anchor',
+        action='store_true',
+        help='With --withdraw, also remove trusted-repository-public.pem trust anchor',
+    )
     args = parser.parse_args()
     if args.clean_security and not args.withdraw:
         parser.error('--clean-security requires --withdraw')
+    if args.remove_trust_anchor and not args.withdraw:
+        parser.error('--remove-trust-anchor requires --withdraw')
     if args.withdraw:
-        withdraw(args.root, clean_security=args.clean_security)
+        withdraw(
+            args.root,
+            clean_security=args.clean_security,
+            remove_trust_anchor=args.remove_trust_anchor,
+        )
         return
     if not args.user_id or not args.catalog:
         parser.error('Installation requires --user-id and --catalog')
     install(args.user_id, args.root, args.catalog)
 
 
-def _assert_clean_security_targets_safe(root: Path) -> tuple[Path, Path]:
+def _assert_base_path_safe(root: Path, *, action_label: str) -> tuple[Path, Path]:
     if root.is_symlink():
-        raise RuntimeError('Refusing symlink in managed root while cleaning Hub security state')
+        raise RuntimeError(f'Refusing symlink in managed root while {action_label}')
     base_dir = root
     for part in BASE.parts[1:]:
         base_dir = base_dir / part
@@ -980,39 +1003,46 @@ def _assert_clean_security_targets_safe(root: Path) -> tuple[Path, Path]:
             base_dir.resolve().relative_to(resolved_root)
         except ValueError as exc:
             raise RuntimeError(f'Hub base path escaped managed root: {base_dir}') from exc
+    return base_dir, resolved_root
+
+
+def _assert_safe_child_target(target: Path, resolved_root: Path, label: str) -> None:
+    if target.is_symlink():
+        raise RuntimeError(f'Refusing symlink in {label}: {target}')
+    if target.exists():
+        try:
+            target.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise RuntimeError(f'{label} escaped managed root: {target}') from exc
+
+
+def _assert_clean_security_targets_safe(root: Path) -> tuple[Path, Path]:
+    base_dir, resolved_root = _assert_base_path_safe(root, action_label='cleaning Hub security state')
     signing_key = base_dir / HUB_SESSION_SIGNING_KEY_FILE
-    if signing_key.is_symlink():
-        raise RuntimeError(f'Refusing symlink in Hub session signing key: {signing_key}')
-    if signing_key.exists():
-        try:
-            signing_key.resolve().relative_to(resolved_root)
-        except ValueError as exc:
-            raise RuntimeError(f'Hub session signing key escaped managed root: {signing_key}') from exc
+    _assert_safe_child_target(signing_key, resolved_root, 'Hub session signing key')
     sec_dir = base_dir / 'security'
-    if sec_dir.is_symlink():
-        raise RuntimeError(f'Refusing symlink in Hub security state path: {sec_dir}')
+    _assert_safe_child_target(sec_dir, resolved_root, 'Hub security state path')
     if sec_dir.exists():
-        try:
-            sec_dir.resolve().relative_to(resolved_root)
-        except ValueError as exc:
-            raise RuntimeError(f'Hub security state path escaped managed root: {sec_dir}') from exc
         for fname in HUB_CLEAN_SECURITY_FILES:
-            target = sec_dir / fname
-            if target.is_symlink():
-                raise RuntimeError(f'Refusing symlink in Hub security file: {target}')
-            if target.exists():
-                try:
-                    target.resolve().relative_to(resolved_root)
-                except ValueError as exc:
-                    raise RuntimeError(f'Hub security file escaped managed root: {target}') from exc
+            _assert_safe_child_target(sec_dir / fname, resolved_root, 'Hub security file')
     return signing_key, sec_dir
 
 
-def withdraw(root: Path, *, clean_security: bool = False) -> None:
+def _assert_trust_anchor_target_safe(root: Path) -> Path:
+    base_dir, resolved_root = _assert_base_path_safe(root, action_label='removing Hub trust anchor')
+    anchor = base_dir / TRUSTED_PUBLIC_KEY_FILE
+    _assert_safe_child_target(anchor, resolved_root, 'Hub trust anchor')
+    return anchor
+
+
+def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: bool = False) -> None:
     # Stop/disable the service before this step, then reload systemd and Nginx.
     security_targets: tuple[Path, Path] | None = None
     if clean_security:
         security_targets = _assert_clean_security_targets_safe(root)
+    trust_anchor_target: Path | None = None
+    if remove_trust_anchor:
+        trust_anchor_target = _assert_trust_anchor_target_safe(root)
 
     for name in (
         '/etc/systemd/system/xiaomi-plugin-hub.service',
@@ -1032,6 +1062,8 @@ def withdraw(root: Path, *, clean_security: bool = False) -> None:
         if sec_dir.exists():
             for fname in HUB_CLEAN_SECURITY_FILES:
                 (sec_dir / fname).unlink(missing_ok=True)
+    if trust_anchor_target is not None:
+        trust_anchor_target.unlink(missing_ok=True)
     state_dir = root / str(BASE / 'state').lstrip('/')
     if not state_dir.is_dir() or not any(state_dir.glob('*.json')):
         (root / 'etc/systemd/system/xiaomi-plugin-hub-restore.service').unlink(missing_ok=True)

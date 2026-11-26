@@ -48,6 +48,22 @@ def sha256_digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def public_key_der_sha256(public_key: Path) -> str:
+    """Compute canonical SHA-256 hex digest of a PEM SubjectPublicKeyInfo DER encoding."""
+    if public_key.is_symlink() or not public_key.is_file():
+        raise SignatureError(f"Public key is not a regular file: {public_key}")
+    openssl = find_openssl()
+    res = subprocess.run(
+        [openssl, "pkey", "-pubin", "-in", str(public_key), "-outform", "DER"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout:
+        detail = (res.stderr or res.stdout or b"invalid public key").decode("utf-8", errors="replace").strip()
+        raise SignatureError(f"Invalid public key PEM ({public_key.name}): {detail}")
+    return hashlib.sha256(res.stdout).hexdigest()
+
+
 def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False) -> str:
     openssl = find_openssl()
     if not private_key.is_file():
@@ -71,12 +87,7 @@ def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False
         capture_output=True,
     )
     public_key.write_bytes(pub_res.stdout)
-    der_res = subprocess.run(
-        [openssl, "pkey", "-pubin", "-in", str(public_key), "-outform", "DER"],
-        check=True,
-        capture_output=True,
-    )
-    return hashlib.sha256(der_res.stdout).hexdigest()
+    return public_key_der_sha256(public_key)
 
 
 def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:
@@ -94,7 +105,14 @@ def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:
 
 
 def verify_detached(payload: Path, signature: Path, public_key: Path) -> None:
-    if not payload.is_file() or not signature.is_file() or not public_key.is_file():
+    if (
+        payload.is_symlink()
+        or signature.is_symlink()
+        or public_key.is_symlink()
+        or not payload.is_file()
+        or not signature.is_file()
+        or not public_key.is_file()
+    ):
         raise SignatureError("Missing payload, signature, or public key for verification")
     openssl = find_openssl()
     res = subprocess.run(

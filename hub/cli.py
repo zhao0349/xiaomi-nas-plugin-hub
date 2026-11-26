@@ -20,7 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--public-key",
         type=Path,
-        default=Path("/data/plugin/plugin-hub/catalog/repository-public.pem"),
+        default=Path("/data/plugin/plugin-hub/trusted-repository-public.pem"),
     )
     parser.add_argument("--user-id", required=True, help="Xiaomi NAS user ID (e.g. u12345 or 12345)")
     parser.add_argument("--root", type=Path, default=Path("/"), help="Filesystem root for isolated testing")

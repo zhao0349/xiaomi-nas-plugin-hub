@@ -1639,7 +1639,7 @@ def main(argv: list[str] | None = None) -> int:
         "--public-key",
         type=Path,
         default=Path(
-            os.environ.get("PUBLIC_KEY", "").strip() or "/data/plugin/plugin-hub/catalog/repository-public.pem"
+            os.environ.get("PUBLIC_KEY", "").strip() or "/data/plugin/plugin-hub/trusted-repository-public.pem"
         ),
     )
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "").strip() or "/"))

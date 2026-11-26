@@ -131,6 +131,8 @@ class NativeEntryTest(unittest.TestCase):
             tls_cert.write_text("CERT", encoding="utf-8")
             admin_tok = hub_base / "admin-token"
             admin_tok.write_text("admin-bootstrap-token-keep-me", encoding="utf-8")
+            trust_anchor = hub_base / "trusted-repository-public.pem"
+            trust_anchor.write_text("TRUSTED-PEM", encoding="utf-8")
             signing_key_file = hub_base / "session-signing.key"
             signing_key_file.write_bytes(b"k" * 32)
             sec_names = ("lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
@@ -178,6 +180,22 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertFalse(svc_unit.exists())
                 self.assertEqual(admin_tok.read_text(encoding="utf-8"), "admin-bootstrap-token-keep-me")
                 self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
+                self.assertTrue(trust_anchor.is_file())
+
+            with self.subTest("remove_trust_anchor_requires_withdraw_and_respects_symlink_guard"):
+                with self.assertRaises(SystemExit) as cm_ta:
+                    with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--remove-trust-anchor"]):
+                        native_entry_main()
+                self.assertEqual(cm_ta.exception.code, 2)
+                orig_is_symlink = Path.is_symlink
+                nginx_conf.write_text("entry\n", encoding="utf-8")
+                with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s: True if s == trust_anchor else orig_is_symlink(s)):
+                    with self.assertRaisesRegex(RuntimeError, "Refusing symlink"):
+                        withdraw(root, remove_trust_anchor=True)
+                self.assertTrue(nginx_conf.is_file())
+                with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--withdraw", "--remove-trust-anchor"]):
+                    native_entry_main()
+                self.assertFalse(trust_anchor.exists())
 
             with self.subTest("clean_security_reinstall_invalidates_prior_revoked_and_active_sessions"):
                 cat_dir, pub_key = build_sample_catalog(root / "cat")
@@ -711,6 +729,7 @@ class NativeEntryTest(unittest.TestCase):
     def test_boot_unit_contracts_and_restore_write_ahead_recovery(self) -> None:
         hub_unit = (REPO_ROOT / "adapters/hub-store/xiaomi-plugin-hub.service").read_text(encoding="utf-8")
         restore_unit = (REPO_ROOT / "adapters/hub-restore/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=PUBLIC_KEY=/data/plugin/plugin-hub/trusted-repository-public.pem", hub_unit)
         for text in (hub_unit, restore_unit):
             self.assertIn("RequiresMountsFor=/data", text)
             self.assertNotIn("Group=www-data", text)
