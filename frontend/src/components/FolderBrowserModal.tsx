@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { useModalKeyboardFocus } from './useModalKeyboardFocus';
+import { HyperGlassModal } from './HyperGlassModal';
 import {
   resolveCreateSubfolderAttempt,
   type WorkbenchExecutionMode,
@@ -46,7 +46,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
-  const dialogRef = useRef<HTMLDivElement | null>(null);
   const [selectedPath, setSelectedPath] = useState<string>(
     initialPath.trim() ? initialPath : (directories[0] ?? ''),
   );
@@ -65,27 +64,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       return directories.includes(initialPath) ? initialPath : (directories[0] ?? initialPath);
     });
   }, [directories, initialPath]);
-
-  const { restoreTriggerFocus } = useModalKeyboardFocus({
-    layerId: modalId,
-    isOpen: isTopModal,
-    dialogRef,
-    triggerElementId,
-    onCancel,
-  });
-
-  const handleCancel = () => {
-    onCancel();
-    restoreTriggerFocus();
-  };
-
-  const handleConfirm = () => {
-    if (!selectedPath.trim()) {
-      return;
-    }
-    onConfirm(selectedPath);
-    restoreTriggerFocus();
-  };
 
   const handleAddSubfolder = async () => {
     if (executionMode === 'live' && onCreateSubfolder) {
@@ -160,46 +138,47 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   };
 
   return (
-    <div
-      className="hg-modal-overlay hg-modal-nested"
-      role="presentation"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && isTopModal) {
-          handleCancel();
-        }
-      }}
-      data-testid="folder-browser-overlay"
-    >
-      <div
-        ref={dialogRef}
-        className="hg-modal-dialog hg-folder-browser-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={`${modalId}-title`}
-        data-testid="folder-browser-dialog"
-      >
-        {/* Zone 1: Sticky Header */}
-        <div className="hg-modal-header">
-          <div>
-            <h3 id={`${modalId}-title`} className="hg-modal-title">
-              {title}
-            </h3>
-            <p className="hg-modal-subtitle">存储位置：{storageLabel}</p>
-          </div>
+    <HyperGlassModal
+      isOpen={isTopModal}
+      modalId={modalId}
+      title={title}
+      subtitle={`存储位置：${storageLabel}`}
+      nested
+      triggerElementId={triggerElementId}
+      backdropTestId="folder-browser-overlay"
+      dialogTestId="folder-browser-dialog"
+      closeAriaLabel="关闭目录选择器"
+      closeTestId="folder-browser-close"
+      onClose={onCancel}
+      footer={({ onRequestClose, restoreTriggerFocus }) => (
+        <>
           <button
             type="button"
-            className="hg-modal-close"
-            aria-label="关闭目录选择器"
-            onClick={handleCancel}
-            data-testid="folder-browser-close"
+            className="hg-btn"
+            onClick={onRequestClose}
+            data-testid="folder-browser-cancel"
           >
-            <HyperGlassIcon name="close" size={16} />
+            取消
           </button>
-        </div>
-
-        {/* Zone 2: Scrollable Body */}
-        <div className="hg-modal-body">
-          <div className="hg-folder-current-bar">
+          <button
+            type="button"
+            className="hg-btn hg-btn-primary"
+            disabled={!selectedPath.trim()}
+            onClick={() => {
+              if (!selectedPath.trim()) {
+                return;
+              }
+              onConfirm(selectedPath);
+              restoreTriggerFocus();
+            }}
+            data-testid="folder-browser-confirm"
+          >
+            选择此目录
+          </button>
+        </>
+      )}
+    >
+      <div className="hg-folder-current-bar">
             <span className="hg-folder-current-label">当前选中路径</span>
             <code className="hg-folder-current-code" data-testid="folder-browser-selected-path">
               {selectedPath.trim() ? selectedPath : '未选择目录'}
@@ -302,29 +281,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               <span>{creatingSubfolder ? '正在创建…' : '新建子目录'}</span>
             </button>
           </div>
-        </div>
-
-        {/* Zone 3: Sticky Footer */}
-        <div className="hg-modal-footer">
-          <button
-            type="button"
-            className="hg-btn"
-            onClick={handleCancel}
-            data-testid="folder-browser-cancel"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            className="hg-btn hg-btn-primary"
-            disabled={!selectedPath.trim()}
-            onClick={handleConfirm}
-            data-testid="folder-browser-confirm"
-          >
-            选择此目录
-          </button>
-        </div>
-      </div>
-    </div>
+    </HyperGlassModal>
   );
 };

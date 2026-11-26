@@ -134,12 +134,17 @@ body {
 }
 
 button,
-input,
+input:not([type="checkbox"]):not([type="radio"]),
 select,
 textarea {
   font-family: inherit;
   appearance: none;
   -webkit-appearance: none;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--accent-primary);
 }
 
 .tabular-nums,
@@ -1125,13 +1130,13 @@ textarea {
   justify-content: center;
   padding: 20px;
   background: rgba(15, 23, 42, 0.46);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
 }
 
-@supports ((backdrop-filter: blur(8px)) or (-webkit-backdrop-filter: blur(8px))) {
-  .hg-modal-backdrop {
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
-  }
+.hg-modal-backdrop.hg-modal-nested {
+  z-index: 215;
+  background: rgba(15, 23, 42, 0.56);
 }
 
 .hg-modal-backdrop.is-underlay {
@@ -1160,6 +1165,11 @@ textarea {
   justify-content: space-between;
   gap: 12px;
   flex-shrink: 0;
+}
+
+.hg-modal-header-copy {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .hg-modal-title {
@@ -2295,7 +2305,8 @@ textarea {
     min-height: 44px;
   }
 
-  .hg-modal-backdrop {
+  .hg-modal-backdrop,
+  .hg-modal-overlay {
     align-items: flex-end;
     padding: 0;
   }
@@ -2672,6 +2683,8 @@ textarea {
   inset: 0;
   z-index: 190;
   background: rgba(15, 23, 42, 0.46);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2840,6 +2853,53 @@ textarea {
   box-shadow: var(--focus-ring);
 }
 
+.hg-check-label.is-disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.hg-check-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+  line-height: 1.45;
+}
+
+.hg-radio-box {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-control);
+  background: var(--surface-recessed);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.hg-radio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #ffffff;
+  transform: scale(0);
+  transition: transform 140ms ease;
+}
+
+.hg-check-input:checked + .hg-radio-box {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+
+.hg-check-input:checked + .hg-radio-box .hg-radio-dot {
+  transform: scale(1);
+}
+
+.hg-check-input:focus-visible + .hg-radio-box {
+  box-shadow: var(--focus-ring);
+}
+
 .hg-checkbox-row {
   width: 100%;
   display: flex;
@@ -2909,12 +2969,36 @@ textarea {
   gap: 18px;
 }
 
+.hg-workbench-stack > .hg-modal-info-box,
+.hg-workbench-stack > .hg-modal-danger-box {
+  margin-top: 0;
+}
+
 .hg-wb-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.hg-wb-toolbar > div:first-child {
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.hg-wb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hg-compose-editor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .hg-wb-grid-2 {

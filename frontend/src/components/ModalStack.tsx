@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { cycleFocusIndex, type ModalStackEntry } from '../lib/modalStack';
+import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 
 export interface ModalRenderProps<TPayload = unknown> {
   entry: ModalStackEntry<TPayload>;
@@ -71,17 +72,14 @@ export function ModalStackHost<TPayload = unknown>({
     prevStackLengthRef.current = stack.length;
   }, [stack.length, lastRestoredTriggerId]);
 
-  // Lock background body scroll while any modal is open
+  // Lock background scroll while any modal is open (scrollbar-width compensated)
   useEffect(() => {
-    if (stack.length === 0 || typeof document === 'undefined' || !document.body) {
-      return;
+    if (!hasOpenModal || typeof document === 'undefined') {
+      return undefined;
     }
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [stack.length]);
+    const target = resolveScrollLockTarget(stackRootRef.current);
+    return acquireModalScrollLock(target);
+  }, [hasOpenModal]);
 
   // Focus first focusable element inside the newly opened top modal (decoupled from busy toggles)
   useEffect(() => {

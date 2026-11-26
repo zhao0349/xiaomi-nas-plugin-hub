@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import { HyperGlassModal } from '../components/HyperGlassModal';
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
@@ -223,9 +224,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [natModalAction, setNatModalAction] = useState<'enable' | 'disable' | null>(null);
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
 
-  const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
-  const natDialogRef = useRef<HTMLDivElement | null>(null);
-
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
     if (executionMode !== 'live') {
       return false;
@@ -310,42 +308,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
   }, [executionMode, fetchLiveStatus, isQb]);
 
-  const { restoreTriggerFocus: restoreNewTaskTriggerFocus } = useModalKeyboardFocus({
-    layerId: `download-new-task-modal-${providerId}`,
-    isOpen: newTaskModalOpen,
-    dialogRef: newTaskDialogRef,
-    triggerElementId: 'download-open-new-task-btn',
-    disabled: folderModalOpen,
-    onCancel: () => {
-      if (!folderModalOpen) {
-        setNewTaskModalOpen(false);
-      }
-    },
-  });
-
   const handleCloseNewTaskModal = () => {
     if (folderModalOpen) {
       return;
     }
     setNewTaskModalOpen(false);
-    restoreNewTaskTriggerFocus();
   };
-
-  const { restoreTriggerFocus: restoreNatTriggerFocus } = useModalKeyboardFocus({
-    layerId: `download-nat-uac-modal-${providerId}`,
-    isOpen: natModalAction !== null,
-    dialogRef: natDialogRef,
-    triggerElementId: 'download-nat-open-modal-btn',
-    onCancel: () => {
-      setNatModalAction(null);
-      setNatAckChecked(false);
-    },
-  });
 
   const handleCloseNatModal = () => {
     setNatModalAction(null);
     setNatAckChecked(false);
-    restoreNatTriggerFocus();
   };
 
   const pollEngineOperation = useCallback(
@@ -836,7 +808,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
       setNewTaskModalOpen(false);
       setMagnetOrUrl('');
-      restoreNewTaskTriggerFocus();
       await fetchLiveStatus();
       setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
       return;
@@ -848,7 +819,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
     if (!feedback.allowedInFrontend) {
       setNewTaskModalOpen(false);
-      restoreNewTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
@@ -869,7 +839,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
     setTasks((prev) => [created, ...prev]);
     setNewTaskModalOpen(false);
-    restoreNewTaskTriggerFocus();
     setNotice(feedback.message);
   };
 
@@ -1281,104 +1250,77 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       </section>
 
       {/* New Download Task Modal + Nested FolderBrowserModal */}
-      {newTaskModalOpen ? (
-        <div
-          className="hg-modal-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !folderModalOpen) {
-              handleCloseNewTaskModal();
+      <HyperGlassModal
+        isOpen={newTaskModalOpen}
+        modalId={`download-new-task-modal-${providerId}`}
+        title={`新建${isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务`}
+        coveredByNestedModal={folderModalOpen}
+        triggerElementId="download-open-new-task-btn"
+        backdropTestId="download-new-task-modal"
+        closeAriaLabel="关闭新建下载弹窗"
+        closeTestId="download-new-task-close-btn"
+        onClose={handleCloseNewTaskModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn hg-btn-ghost" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={mutationBusy}
+              onClick={() => void handleAddDownloadTask()}
+              data-testid="download-submit-task-btn"
+            >
+              {mutationBusy ? '正在添加…' : '立即添加任务'}
+            </button>
+          </>
+        )}
+      >
+        <div>
+          <label className="hg-field-label" htmlFor="download-url-input">
+            下载链接（支持 magnet:? / HTTP / HTTPS / 种子特征码）
+          </label>
+          <input
+            id="download-url-input"
+            type="text"
+            className="hg-input hg-tabular-nums"
+            placeholder={
+              isQb
+                ? '输入 magnet:? 磁力链接或 HTTP/HTTPS 种子链接'
+                : '输入 HTTP / HTTPS / FTP / magnet:? 下载链接'
             }
-          }}
-          data-testid="download-new-task-modal"
-        >
-          <div
-            ref={newTaskDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal={folderModalOpen ? undefined : 'true'}
-            aria-hidden={folderModalOpen ? 'true' : undefined}
-            aria-labelledby="download-new-task-modal-title"
-            tabIndex={-1}
-          >
-            <div className="hg-modal-header">
-              <h3 id="download-new-task-modal-title" className="hg-modal-title">
-                新建{isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务
-              </h3>
-              <button
-                type="button"
-                className="hg-modal-close-btn"
-                aria-label="关闭新建下载弹窗"
-                onClick={handleCloseNewTaskModal}
-                data-testid="download-new-task-close-btn"
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
+            value={magnetOrUrl}
+            onChange={(e) => setMagnetOrUrl(e.target.value)}
+            data-testid="download-url-input"
+          />
+        </div>
 
-            <div className="hg-modal-body">
-              <div>
-                <label className="hg-field-label" htmlFor="download-url-input">
-                  下载链接（支持 magnet:? / HTTP / HTTPS / 种子特征码）
-                </label>
-                <input
-                  id="download-url-input"
-                  type="text"
-                  className="hg-input hg-tabular-nums"
-                  placeholder={isQb ? '输入 magnet:? 磁力链接或 HTTP/HTTPS 种子链接' : '输入 HTTP / HTTPS / FTP / magnet:? 下载链接'}
-                  value={magnetOrUrl}
-                  onChange={(e) => setMagnetOrUrl(e.target.value)}
-                  data-testid="download-url-input"
-                />
-              </div>
-
-              <div>
-                <label className="hg-field-label" htmlFor="download-save-path-input">
-                  NAS 落盘保存目录
-                </label>
-                <div className="hg-folder-new-row">
-                  <input
-                    id="download-save-path-input"
-                    type="text"
-                    readOnly
-                    className="hg-input hg-tabular-nums"
-                    value={savePath}
-                    data-testid="download-save-path-input"
-                  />
-                  <button
-                    id="download-choose-folder-btn"
-                    type="button"
-                    className="hg-btn"
-                    onClick={() => setFolderModalOpen(true)}
-                    data-testid="download-choose-folder-btn"
-                  >
-                    选择目录…
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn hg-btn-ghost"
-                onClick={handleCloseNewTaskModal}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={mutationBusy}
-                onClick={() => void handleAddDownloadTask()}
-                data-testid="download-submit-task-btn"
-              >
-                {mutationBusy ? '正在添加…' : '立即添加任务'}
-              </button>
-            </div>
+        <div>
+          <label className="hg-field-label" htmlFor="download-save-path-input">
+            NAS 落盘保存目录
+          </label>
+          <div className="hg-folder-new-row">
+            <input
+              id="download-save-path-input"
+              type="text"
+              readOnly
+              className="hg-input hg-tabular-nums"
+              value={savePath}
+              data-testid="download-save-path-input"
+            />
+            <button
+              id="download-choose-folder-btn"
+              type="button"
+              className="hg-btn"
+              onClick={() => setFolderModalOpen(true)}
+              data-testid="download-choose-folder-btn"
+            >
+              选择目录…
+            </button>
           </div>
         </div>
-      ) : null}
+      </HyperGlassModal>
 
       {folderModalOpen ? (
         <FolderBrowserModal
@@ -1402,80 +1344,52 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       ) : null}
 
       {/* UAC Double-Confirmation Modal for Opt-In docker0 Bridge NAT */}
-      {natModalAction !== null ? (
-        <div
-          className="hg-modal-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseNatModal();
-            }
-          }}
-          data-testid="download-nat-uac-modal"
-        >
-          <div
-            ref={natDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="download-nat-uac-title"
-          >
-            <div className="hg-modal-header">
-              <h3 id="download-nat-uac-title" className="hg-modal-title">
-                {natModalAction === 'enable'
-                  ? '系统网络变更授权 · 开启 docker0 出网 NAT'
-                  : '系统网络变更授权 · 撤销 docker0 出网 NAT'}
-              </h3>
-              <button
-                type="button"
-                className="hg-modal-close-btn"
-                aria-label="关闭网络变更授权弹窗"
-                onClick={handleCloseNatModal}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-            <div className="hg-modal-body">
-              <div className="hg-modal-info-box">
-                {natModalAction === 'enable'
-                  ? `本操作将仅在宿主机 iptables nat 表追加单条规则：POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE，并写入 /data/plugin/xiaomi-docker-bridge-nat.json（enabled=true）供重启后恢复重放。绝不修改 FORWARD 链。`
-                  : `本操作将从宿主机 iptables nat 表移除 POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE 规则，并将 /data/plugin/xiaomi-docker-bridge-nat.json 置为 enabled=false，停止开机自动重放。绝不修改 FORWARD 链。`}
-              </div>
-              <label
-                style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, cursor: 'pointer' }}
-              >
-                <input
-                  type="checkbox"
-                  checked={natAckChecked}
-                  onChange={(e) => setNatAckChecked(e.target.checked)}
-                  data-testid="download-nat-uac-checkbox"
-                />
-                <span>
-                  我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作
-                </span>
-              </label>
-            </div>
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn"
-                onClick={handleCloseNatModal}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className={natModalAction === 'enable' ? 'hg-btn hg-btn-primary' : 'hg-btn hg-btn-danger'}
-                disabled={!natAckChecked || mutationBusy}
-                onClick={() => void handleConfirmBridgeNatMutation()}
-                data-testid="download-nat-uac-confirm-btn"
-              >
-                {natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则'}
-              </button>
-            </div>
-          </div>
+      <HyperGlassModal
+        isOpen={natModalAction !== null}
+        modalId={`download-nat-uac-modal-${providerId}`}
+        title={
+          natModalAction === 'enable'
+            ? '系统网络变更授权 · 开启 docker0 出网 NAT'
+            : '系统网络变更授权 · 撤销 docker0 出网 NAT'
+        }
+        triggerElementId="download-nat-open-modal-btn"
+        backdropTestId="download-nat-uac-modal"
+        closeAriaLabel="关闭网络变更授权弹窗"
+        onClose={handleCloseNatModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className={
+                natModalAction === 'enable' ? 'hg-btn hg-btn-primary' : 'hg-btn hg-btn-danger'
+              }
+              disabled={!natAckChecked || mutationBusy}
+              onClick={() => void handleConfirmBridgeNatMutation()}
+              data-testid="download-nat-uac-confirm-btn"
+            >
+              {natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-modal-info-box" style={{ marginTop: 0 }}>
+          {natModalAction === 'enable'
+            ? `本操作将仅在宿主机 iptables nat 表追加单条规则：POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE，并写入 /data/plugin/xiaomi-docker-bridge-nat.json（enabled=true）供重启后恢复重放。绝不修改 FORWARD 链。`
+            : `本操作将从宿主机 iptables nat 表移除 POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE 规则，并将 /data/plugin/xiaomi-docker-bridge-nat.json 置为 enabled=false，停止开机自动重放。绝不修改 FORWARD 链。`}
         </div>
-      ) : null}
+        <div style={{ marginTop: 12 }}>
+          <HyperGlassCheckbox
+            id="download-nat-uac-ack"
+            checked={natAckChecked}
+            onChange={setNatAckChecked}
+            testId="download-nat-uac-checkbox"
+            label="我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作"
+          />
+        </div>
+      </HyperGlassModal>
     </div>
   );
 };

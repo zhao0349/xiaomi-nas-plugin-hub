@@ -1481,6 +1481,7 @@ const HubStoreScreen: React.FC = () => {
                       key={opt.mode}
                       htmlFor={radioId}
                       style={{
+                        position: 'relative',
                         display: 'flex',
                         alignItems: 'flex-start',
                         gap: 8,
@@ -1509,8 +1510,11 @@ const HubStoreScreen: React.FC = () => {
                         checked={selected}
                         disabled={isModalBusy}
                         onChange={() => setUninstallCleanMode(opt.mode)}
-                        style={{ marginTop: 3, flexShrink: 0 }}
+                        className="hg-check-input"
                       />
+                      <span className="hg-radio-box" aria-hidden="true">
+                        <span className="hg-radio-dot" />
+                      </span>
                       <span>
                         <strong
                           style={{

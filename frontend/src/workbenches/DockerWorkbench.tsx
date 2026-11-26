@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import { HyperGlassModal } from '../components/HyperGlassModal';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -186,7 +186,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [hostPrivPanelOpen, setHostPrivPanelOpen] = useState(false);
   const [hostPrivConfirm, setHostPrivConfirm] = useState<{
     payload: DockerHostPrivilegeConfirmPayload;
-    fromModal?: boolean;
     stackName?: string;
     yaml?: string;
     customUrl?: string;
@@ -199,7 +198,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     executionMode === 'live' && initialLiveSnapshot !== null,
   );
   const [pullInput, setPullInput] = useState('');
-  const [composeModalOpen, setComposeModalOpen] = useState(false);
   const [composeStackName, setComposeStackName] = useState(() =>
     executionMode === 'demo' ? 'media-stack' : '',
   );
@@ -213,46 +211,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [refreshingOverview, setRefreshingOverview] = useState<boolean>(false);
 
-  const logsDialogRef = useRef<HTMLDivElement | null>(null);
-  const composeDialogRef = useRef<HTMLDivElement | null>(null);
-  const hostPrivConfirmDialogRef = useRef<HTMLDivElement | null>(null);
-
-  const { restoreTriggerFocus: restoreLogsTriggerFocus } = useModalKeyboardFocus({
-    layerId: 'docker-logs-modal',
-    isOpen: logContainer !== null,
-    dialogRef: logsDialogRef,
-    triggerElementId: logContainer ? `docker-logs-btn-${logContainer.name}` : undefined,
-    onCancel: () => setLogContainer(null),
-  });
-
-  const { restoreTriggerFocus: restoreComposeTriggerFocus } = useModalKeyboardFocus({
-    layerId: 'docker-compose-modal',
-    isOpen: composeModalOpen,
-    dialogRef: composeDialogRef,
-    triggerElementId: 'docker-open-compose-modal-btn',
-    onCancel: () => setComposeModalOpen(false),
-  });
-
-  const { restoreTriggerFocus: restoreHostPrivConfirmFocus } = useModalKeyboardFocus({
-    layerId: 'docker-host-priv-confirm-modal',
-    isOpen: hostPrivConfirm !== null,
-    dialogRef: hostPrivConfirmDialogRef,
-    onCancel: () => setHostPrivConfirm(null),
-  });
-
   const handleCloseLogsModal = () => {
     setLogContainer(null);
-    restoreLogsTriggerFocus();
-  };
-
-  const handleCloseComposeModal = () => {
-    setComposeModalOpen(false);
-    restoreComposeTriggerFocus();
   };
 
   const handleCloseHostPrivConfirmModal = () => {
     setHostPrivConfirm(null);
-    restoreHostPrivConfirmFocus();
   };
 
   useEffect(() => {
@@ -293,7 +257,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
     setSelectedIds([]);
     setPullInput('');
-    setComposeModalOpen(false);
     setComposeStackName(executionMode === 'demo' ? 'media-stack' : '');
     setComposeYaml(executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '');
     setLogContainer(null);
@@ -832,7 +795,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleDeployCompose = async (
-    fromModal: boolean,
     opts?: { confirmHostPrivilege?: boolean; stackNameOverride?: string; yamlOverride?: string },
   ) => {
     const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
@@ -843,17 +805,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         `验证并部署 Compose 编排栈 ${resolvedStack || 'media-stack'}`,
         `已验证 Compose 语法并下发 docker compose up -d (${resolvedStack || 'media-stack'})`,
       );
-      if (fromModal) {
-        setComposeModalOpen(false);
-      }
       setStatusNotice(feedback.message);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      if (fromModal) {
-        setComposeModalOpen(false);
-      }
       setStatusNotice(
         formatWorkbenchMutationFeedback('live', `验证并部署 Compose 编排栈 ${resolvedStack || ''}`, '')
           .message,
@@ -884,7 +840,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         if (confirmPayload && !opts?.confirmHostPrivilege) {
           setHostPrivConfirm({
             payload: confirmPayload,
-            fromModal,
             stackName: resolvedStack,
             yaml: targetYaml,
           });
@@ -902,7 +857,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           if (confirmPayload && !opts?.confirmHostPrivilege) {
             setHostPrivConfirm({
               payload: confirmPayload,
-              fromModal,
               stackName: resolvedStack,
               yaml: targetYaml,
             });
@@ -913,10 +867,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           await fetchLiveOverview({ clearNoticeOnSuccess: false });
           return;
         }
-      }
-      if (fromModal) {
-        setComposeModalOpen(false);
-        restoreComposeTriggerFocus();
       }
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已验证并部署 Compose 编排栈：${resolvedStack}`);
@@ -1040,7 +990,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     setHostPrivConfirm(null);
-    restoreHostPrivConfirmFocus();
     if (current.payload.actionKind === 'compose_engine_install') {
       const isRecorded = current.payload.digestTrustSource === 'host_privileged_recorded_sha256';
       await handleInstallComposeEngine('custom', {
@@ -1051,7 +1000,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       });
       return;
     }
-    await handleDeployCompose(Boolean(current.fromModal), {
+    await handleDeployCompose({
       confirmHostPrivilege: true,
       stackNameOverride: current.stackName ?? current.payload.stackName,
       yamlOverride: current.yaml,
@@ -1366,19 +1315,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   重启所选
                 </button>
               </div>
-            ) : null}
-
-            {activeTab === 'containers' ? (
-              <button
-                id="docker-open-compose-modal-btn"
-                type="button"
-                className="hg-btn hg-btn-primary"
-                onClick={() => setComposeModalOpen(true)}
-                data-testid="docker-open-compose-modal"
-              >
-                <HyperGlassIcon name="compose-topology" size={15} />
-                <span>Compose 编排部署</span>
-              </button>
             ) : null}
 
             {activeTab === 'images' ? (
@@ -1789,7 +1725,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               </div>
               {composeCustomOpen ? (
-                <div className="hg-workbench-stack" data-testid="docker-compose-engine-custom-form">
+                <div
+                  className="hg-workbench-stack"
+                  style={{ marginTop: 12 }}
+                  data-testid="docker-compose-engine-custom-form"
+                >
                   <div>
                     <label className="hg-field-label" htmlFor="docker-compose-custom-url">
                       自定义 HTTPS 镜像地址（仅允许公网 https://，严禁 HTTP 或内网地址）
@@ -1832,65 +1772,69 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               ) : null}
             </div>
-            <div className="hg-wb-toolbar">
-              <div>
-                <h4 className="hg-dm-panel-title">
-                  {executionMode === 'demo'
-                    ? 'media-stack · docker-compose.yml'
-                    : composeStackName.trim()
-                      ? `${composeStackName.trim()} · docker-compose.yml`
-                      : 'Compose 编排配置 · docker-compose.yml'}
-                </h4>
-                <p className="hg-dm-panel-kicker">
-                  内嵌高对比度凹陷代码视口 (--surface-recessed)，支持一键校验与热更新
-                </p>
+            <div className="hg-modal-info-box hg-compose-editor-card">
+              <div className="hg-wb-toolbar">
+                <div>
+                  <h4 className="hg-dm-panel-title">
+                    {executionMode === 'demo'
+                      ? 'media-stack · docker-compose.yml'
+                      : composeStackName.trim()
+                        ? `${composeStackName.trim()} · docker-compose.yml`
+                        : 'Compose 编排配置 · docker-compose.yml'}
+                  </h4>
+                  <p className="hg-dm-panel-kicker">
+                    内嵌高对比度凹陷代码视口 (--surface-recessed)，支持一键校验与热更新
+                  </p>
+                </div>
+                <div className="hg-wb-actions">
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-primary"
+                    disabled={(executionMode === 'live' && !composeYaml.trim()) || mutationBusy}
+                    onClick={() => void handleDeployCompose()}
+                  >
+                    <HyperGlassIcon name="check-circle" size={15} />
+                    <span>验证并部署 Compose</span>
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={(executionMode === 'live' && !composeYaml.trim()) || mutationBusy}
-                onClick={() => void handleDeployCompose(false)}
-              >
-                <HyperGlassIcon name="check-circle" size={15} />
-                <span>验证并部署 Compose</span>
-              </button>
-            </div>
-            <div>
-              <label className="hg-field-label" htmlFor="docker-compose-stack-name-input">
-                编排栈名称（stackName，留空时将尝试从 YAML 顶层 name 字段提取）
-              </label>
-              <input
-                id="docker-compose-stack-name-input"
-                type="text"
-                className="hg-input hg-tabular-nums"
-                placeholder="例如 media-stack（仅允许小写字母、数字、连字符和下划线）"
-                value={composeStackName}
-                onChange={(e) => setComposeStackName(e.target.value)}
-                data-testid="docker-compose-stack-name-input"
+              <div>
+                <label className="hg-field-label" htmlFor="docker-compose-stack-name-input">
+                  编排栈名称（stackName，留空时将尝试从 YAML 顶层 name 字段提取）
+                </label>
+                <input
+                  id="docker-compose-stack-name-input"
+                  type="text"
+                  className="hg-input hg-tabular-nums"
+                  placeholder="例如 media-stack（仅允许小写字母、数字、连字符和下划线）"
+                  value={composeStackName}
+                  onChange={(e) => setComposeStackName(e.target.value)}
+                  data-testid="docker-compose-stack-name-input"
+                />
+              </div>
+              {executionMode === 'live' &&
+              (composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0) ? (
+                <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
+                  待核对 Compose 候选更新/未提交部署：
+                  {unconfirmedComposeDeployments.length > 0
+                    ? unconfirmedComposeDeployments
+                        .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+                        .join('、')
+                    : composeStacks
+                        .filter((s) => s.pendingUpdate)
+                        .map((s) => `${s.name}（更新待确认）`)
+                        .join('、')}
+                </div>
+              ) : null}
+              <textarea
+                className="hg-recessed-code"
+                value={composeYaml}
+                onChange={(e) => setComposeYaml(e.target.value)}
+                placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
+                aria-label="Docker Compose YAML 编辑器"
+                rows={11}
               />
             </div>
-            {executionMode === 'live' &&
-            (composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0) ? (
-              <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
-                待核对 Compose 候选更新/未提交部署：
-                {unconfirmedComposeDeployments.length > 0
-                  ? unconfirmedComposeDeployments
-                      .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
-                      .join('、')
-                  : composeStacks
-                      .filter((s) => s.pendingUpdate)
-                      .map((s) => `${s.name}（更新待确认）`)
-                      .join('、')}
-              </div>
-            ) : null}
-            <textarea
-              className="hg-recessed-code"
-              value={composeYaml}
-              onChange={(e) => setComposeYaml(e.target.value)}
-              placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
-              aria-label="Docker Compose YAML 编辑器"
-              rows={11}
-            />
           </div>
         ) : null}
 
@@ -1929,259 +1873,137 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       </section>
 
       {/* 3-Zone Container Logs Modal */}
-      {logContainer ? (
-        <div
-          className="hg-modal-overlay"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseLogsModal();
-            }
-          }}
-          data-testid="docker-logs-modal"
-        >
-          <div
-            ref={logsDialogRef}
-            className="hg-modal-dialog hg-modal-wide"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${logContainer.name} 容器日志`}
-            tabIndex={-1}
-          >
-            <div className="hg-modal-header">
-              <div>
-                <h3 className="hg-modal-title">容器实时日志 · {logContainer.name}</h3>
-                <p className="hg-modal-subtitle">镜像：{logContainer.image}</p>
-              </div>
-              <button
-                type="button"
-                className="hg-modal-close"
-                aria-label="关闭日志弹窗"
-                onClick={handleCloseLogsModal}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-            <div className="hg-modal-body">
-              <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
-                {executionMode === 'demo'
-                  ? `[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})\n[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}\n[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})\n[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`
-                  : liveLogsLoading
-                    ? '正在读取容器实时日志…'
-                    : (liveLogsText ??
-                        '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。')}
-              </pre>
-            </div>
-            <div className="hg-modal-footer">
-              <button type="button" className="hg-btn" onClick={handleCloseLogsModal}>
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {/* 3-Zone Compose Modal */}
-      {composeModalOpen ? (
-        <div
-          className="hg-modal-overlay"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseComposeModal();
-            }
-          }}
-          data-testid="docker-compose-modal"
-        >
-          <div
-            ref={composeDialogRef}
-            className="hg-modal-dialog hg-modal-wide"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Compose 编排部署"
-            tabIndex={-1}
-          >
-            <div className="hg-modal-header">
-              <div>
-                <h3 className="hg-modal-title">新建 / 编辑 Compose 编排栈</h3>
-                <p className="hg-modal-subtitle">在凹陷代码槽中编辑 YAML 并校验服务依赖</p>
-              </div>
-              <button
-                type="button"
-                className="hg-modal-close"
-                aria-label="关闭 Compose 弹窗"
-                onClick={handleCloseComposeModal}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-            <div className="hg-modal-body">
-              <div style={{ marginBottom: 12 }}>
-                <label className="hg-field-label" htmlFor="docker-compose-modal-stack-name">
-                  编排栈名称 (stackName)
-                </label>
-                <input
-                  id="docker-compose-modal-stack-name"
-                  type="text"
-                  className="hg-input hg-tabular-nums"
-                  placeholder="例如 media-stack"
-                  value={composeStackName}
-                  onChange={(e) => setComposeStackName(e.target.value)}
-                />
-              </div>
-              <textarea
-                className="hg-recessed-code"
-                value={composeYaml}
-                onChange={(e) => setComposeYaml(e.target.value)}
-                placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
-                aria-label="Compose YAML 内容"
-                rows={10}
-              />
-            </div>
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn"
-                onClick={handleCloseComposeModal}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={(executionMode === 'live' && !composeYaml.trim()) || mutationBusy}
-                onClick={() => void handleDeployCompose(true)}
-              >
-                验证并部署
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <HyperGlassModal
+        isOpen={logContainer !== null}
+        modalId="docker-logs-modal"
+        title={logContainer ? `容器实时日志 · ${logContainer.name}` : '容器实时日志'}
+        subtitle={logContainer ? `镜像：${logContainer.image}` : undefined}
+        size="wide"
+        triggerElementId={logContainer ? `docker-logs-btn-${logContainer.name}` : undefined}
+        backdropTestId="docker-logs-modal"
+        closeAriaLabel="关闭日志弹窗"
+        onClose={handleCloseLogsModal}
+        footer={({ onRequestClose }) => (
+          <button type="button" className="hg-btn" onClick={onRequestClose}>
+            关闭
+          </button>
+        )}
+      >
+        {logContainer ? (
+          <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
+            {executionMode === 'demo'
+              ? `[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})\n[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}\n[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})\n[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`
+              : liveLogsLoading
+                ? '正在读取容器实时日志…'
+                : (liveLogsText ??
+                    '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。')}
+          </pre>
+        ) : null}
+      </HyperGlassModal>
 
       {/* 3-Zone Host-Privilege Risk Confirmation Modal */}
-      {hostPrivConfirm ? (
-        <div
-          className="hg-modal-overlay"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseHostPrivConfirmModal();
-            }
-          }}
-          data-testid="docker-host-privilege-confirm-modal"
-        >
-          <div
-            ref={hostPrivConfirmDialogRef}
-            className="hg-modal-dialog hg-modal-wide"
-            role="dialog"
-            aria-modal="true"
-            aria-label="宿主级高风险操作确认"
-            tabIndex={-1}
-          >
-            <div className="hg-modal-header">
-              <div>
-                <h3 className="hg-modal-title">确认宿主级高权限操作</h3>
-                <p className="hg-modal-subtitle">{hostPrivConfirm.payload.message}</p>
-              </div>
-              <button
-                type="button"
-                className="hg-modal-close"
-                aria-label="关闭宿主级高风险确认弹窗"
-                onClick={handleCloseHostPrivConfirmModal}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
+      <HyperGlassModal
+        isOpen={hostPrivConfirm !== null}
+        modalId="docker-host-priv-confirm-modal"
+        title="确认宿主级高权限操作"
+        subtitle={hostPrivConfirm?.payload.message}
+        size="wide"
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-host-privilege-confirm-modal"
+        closeAriaLabel="关闭宿主级高风险确认弹窗"
+        onClose={handleCloseHostPrivConfirmModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={mutationBusy}
+              onClick={onRequestClose}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              disabled={mutationBusy}
+              onClick={() => void handleConfirmHostPrivilegeSubmit()}
+              data-testid="docker-host-privilege-confirm-submit"
+            >
+              我已了解风险并确认执行
+            </button>
+          </>
+        )}
+      >
+        {hostPrivConfirm ? (
+          <>
+            <div className="hg-modal-danger-box" role="alert">
+              {hostPrivConfirm.payload.warning}
             </div>
-            <div className="hg-modal-body">
-              <div className="hg-modal-danger-box" role="alert">
-                {hostPrivConfirm.payload.warning}
-              </div>
 
-              {hostPrivConfirm.payload.actionKind === 'compose_engine_install' ? (
-                <div className="hg-modal-info-box">
-                  <div>
-                    <strong>目标下载地址：</strong>
-                    <span className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
-                      {hostPrivConfirm.payload.url || composeCustomUrl}
+            {hostPrivConfirm.payload.actionKind === 'compose_engine_install' ? (
+              <div className="hg-modal-info-box">
+                <div>
+                  <strong>目标下载地址：</strong>
+                  <span className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
+                    {hostPrivConfirm.payload.url || composeCustomUrl}
+                  </span>
+                </div>
+                {hostPrivConfirm.payload.actualSha256 ? (
+                  <div style={{ marginTop: 4 }}>
+                    <strong>实测 SHA-256（将记录防篡改）：</strong>
+                    <code className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
+                      {hostPrivConfirm.payload.actualSha256}
+                    </code>
+                  </div>
+                ) : null}
+                {hostPrivConfirm.payload.requestedSha256 ? (
+                  <div style={{ marginTop: 4 }}>
+                    <strong>用户提供 SHA-256：</strong>
+                    <code className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
+                      {hostPrivConfirm.payload.requestedSha256}
+                    </code>
+                  </div>
+                ) : null}
+                {hostPrivConfirm.payload.digestTrustSource ? (
+                  <div style={{ marginTop: 4 }}>
+                    <strong>信任语义标签：</strong>
+                    <span>{formatDigestTrustLabel(hostPrivConfirm.payload.digestTrustSource)}</span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="hg-workbench-stack" style={{ marginTop: 12 }}>
+              {hostPrivConfirm.payload.findings.map((finding) => (
+                <div key={finding.category} className="hg-modal-info-box">
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                    <strong>{finding.title}</strong>
+                    <span
+                      className={`hg-dm-status-pill ${
+                        finding.highRisk ? 'hg-pill-danger' : 'hg-pill-warn'
+                      }`}
+                    >
+                      {finding.highRisk ? '高影响能力' : '扩展能力'}
                     </span>
                   </div>
-                  {hostPrivConfirm.payload.actualSha256 ? (
-                    <div style={{ marginTop: 4 }}>
-                      <strong>实测 SHA-256（将记录防篡改）：</strong>
-                      <code className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
-                        {hostPrivConfirm.payload.actualSha256}
-                      </code>
-                    </div>
+                  {finding.summary ? (
+                    <div style={{ marginTop: 4, fontSize: 12.5 }}>{finding.summary}</div>
                   ) : null}
-                  {hostPrivConfirm.payload.requestedSha256 ? (
-                    <div style={{ marginTop: 4 }}>
-                      <strong>用户提供 SHA-256：</strong>
-                      <code className="hg-tabular-nums" style={{ wordBreak: 'break-all' }}>
-                        {hostPrivConfirm.payload.requestedSha256}
-                      </code>
-                    </div>
-                  ) : null}
-                  {hostPrivConfirm.payload.digestTrustSource ? (
-                    <div style={{ marginTop: 4 }}>
-                      <strong>信任语义标签：</strong>
-                      <span>{formatDigestTrustLabel(hostPrivConfirm.payload.digestTrustSource)}</span>
-                    </div>
+                  {finding.items.length > 0 ? (
+                    <ul style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12.5 }}>
+                      {finding.items.map((item) => (
+                        <li key={item} style={{ wordBreak: 'break-all' }}>
+                          {item}
+                        </li>
+                      ))}
+                    </ul>
                   ) : null}
                 </div>
-              ) : null}
-
-              <div className="hg-workbench-stack" style={{ marginTop: 12 }}>
-                {hostPrivConfirm.payload.findings.map((finding) => (
-                  <div key={finding.category} className="hg-modal-info-box">
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                      <strong>{finding.title}</strong>
-                      <span
-                        className={`hg-dm-status-pill ${
-                          finding.highRisk ? 'hg-pill-danger' : 'hg-pill-warn'
-                        }`}
-                      >
-                        {finding.highRisk ? '高影响能力' : '扩展能力'}
-                      </span>
-                    </div>
-                    {finding.summary ? (
-                      <div style={{ marginTop: 4, fontSize: 12.5 }}>{finding.summary}</div>
-                    ) : null}
-                    {finding.items.length > 0 ? (
-                      <ul style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12.5 }}>
-                        {finding.items.map((item) => (
-                          <li key={item} style={{ wordBreak: 'break-all' }}>
-                            {item}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
+              ))}
             </div>
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={mutationBusy}
-                onClick={handleCloseHostPrivConfirmModal}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger"
-                disabled={mutationBusy}
-                onClick={() => void handleConfirmHostPrivilegeSubmit()}
-                data-testid="docker-host-privilege-confirm-submit"
-              >
-                我已了解风险并确认执行
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+          </>
+        ) : null}
+      </HyperGlassModal>
     </div>
   );
 };
