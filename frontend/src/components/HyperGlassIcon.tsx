@@ -61,7 +61,9 @@ export type HyperGlassIconName =
   | 'more-horizontal'
   | 'pin'
   | 'info-circle'
-  | 'broom';
+  | 'broom'
+  | 'diagnostics'
+  | 'copy';
 
 export interface HyperGlassIconProps {
   name: HyperGlassIconName;
@@ -759,6 +761,36 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             />
             <line x1="18" y1="6" x2="10.5" y2="13.5" />
             <path d="M10.5 13.5L5.5 16l-2 4.5 4.5-2 2.5-5Z" />
+          </>
+        );
+
+      case 'diagnostics':
+        return (
+          <>
+            <path
+              d="M7 3.5h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1Z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M7 3.5h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1Z" />
+            <polyline points="8.5 14 10.5 14 11.8 11.5 13.2 16 14.5 14 15.8 14" />
+          </>
+        );
+
+      case 'copy':
+        return (
+          <>
+            <rect
+              x="9"
+              y="9"
+              width="10.5"
+              height="10.5"
+              rx="2"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <rect x="9" y="9" width="10.5" height="10.5" rx="2" />
+            <path d="M15 9V6.5a2 2 0 0 0-2-2H6.5a2 2 0 0 0-2 2V13a2 2 0 0 0 2 2H9" />
           </>
         );
     }

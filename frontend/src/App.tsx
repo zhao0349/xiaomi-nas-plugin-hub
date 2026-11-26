@@ -30,10 +30,19 @@ import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { PluginCard, type PluginCardBusyAction } from './components/PluginCard';
+import {
+  buildDiagnosticsEndpoint,
+  createPreviewDiagnosticsReport,
+  formatDiagnosticsBytes,
+  serializeDiagnosticsSnapshot,
+  type DiagnosticsApiResponse,
+  type DiagnosticsSnapshot,
+} from './lib/diagnosticsClient';
 
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
-  | { kind: 'info'; pkg: CatalogPackage };
+  | { kind: 'info'; pkg: CatalogPackage }
+  | { kind: 'diagnostics' };
 
 declare global {
   interface Window {
@@ -128,6 +137,10 @@ const HubStoreScreen: React.FC = () => {
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
+  const [diagnosticsIncludeLogs, setDiagnosticsIncludeLogs] = useState<boolean>(false);
+  const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<DiagnosticsSnapshot | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -749,6 +762,90 @@ const HubStoreScreen: React.FC = () => {
     setModalState((prev) => popTopModal(prev));
   }, []);
 
+  const loadDiagnosticsSnapshot = useCallback(
+    async (includeLogs: boolean) => {
+      setDiagnosticsLoading(true);
+      setDiagnosticsError(null);
+      if (isPreview) {
+        const previewReport = createPreviewDiagnosticsReport(includeLogs);
+        setDiagnosticsSnapshot(serializeDiagnosticsSnapshot(previewReport));
+        setDiagnosticsLoading(false);
+        return;
+      }
+      try {
+        const resp = await fetch(hubUrl(buildDiagnosticsEndpoint(includeLogs)), {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(false, false),
+        });
+        const body = (await resp.json().catch(() => null)) as DiagnosticsApiResponse | null;
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          setDiagnosticsError(authMsg);
+          return;
+        }
+        if (!resp.ok || !body?.ok || !body.diagnostics) {
+          throw new Error(body?.error || '生成诊断快照失败');
+        }
+        setDiagnosticsSnapshot(serializeDiagnosticsSnapshot(body.diagnostics, body.filename));
+      } catch (err) {
+        setDiagnosticsError(err instanceof Error ? err.message : '生成诊断快照失败');
+      } finally {
+        setDiagnosticsLoading(false);
+      }
+    },
+    [buildAuthedHeaders, clearAuthSession, hubUrl, isPreview],
+  );
+
+  const handleOpenDiagnostics = useCallback(
+    (triggerId: string) => {
+      setDiagnosticsIncludeLogs(false);
+      setDiagnosticsSnapshot(null);
+      setDiagnosticsError(null);
+      setModalState((prev) =>
+        pushModal(prev, {
+          id: 'hub-diagnostics',
+          title: '系统诊断信息导出',
+          triggerElementId: triggerId,
+          payload: { kind: 'diagnostics' },
+        }),
+      );
+      void loadDiagnosticsSnapshot(false);
+    },
+    [loadDiagnosticsSnapshot],
+  );
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    if (!diagnosticsSnapshot) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(diagnosticsSnapshot.text);
+      showToast('已复制诊断快照 JSON 至剪贴板');
+    } catch {
+      showToast('当前环境不支持直接写入剪贴板，请全选文本复制或点击下载文件');
+    }
+  }, [diagnosticsSnapshot, showToast]);
+
+  const handleDownloadDiagnostics = useCallback(() => {
+    if (!diagnosticsSnapshot || typeof document === 'undefined') {
+      return;
+    }
+    const blob = new Blob([diagnosticsSnapshot.text], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = diagnosticsSnapshot.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已下载诊断文件：${diagnosticsSnapshot.filename}`);
+  }, [diagnosticsSnapshot, showToast]);
+
   const categoryOptions: SegmentedOption[] = useMemo(() => {
     const allOption: SegmentedOption = {
       id: 'all',
@@ -774,8 +871,12 @@ const HubStoreScreen: React.FC = () => {
   );
 
   const topModalEntry = modalState.stack[modalState.stack.length - 1];
+  const topModalPayload = topModalEntry?.payload;
   const isModalBusy = Boolean(
-    topModalEntry?.payload?.pkg && busyByPluginId[topModalEntry.payload.pkg.id],
+    (topModalPayload &&
+      topModalPayload.kind !== 'diagnostics' &&
+      busyByPluginId[topModalPayload.pkg.id]) ||
+      (topModalPayload?.kind === 'diagnostics' && diagnosticsLoading),
   );
 
   return (
@@ -823,6 +924,18 @@ const HubStoreScreen: React.FC = () => {
                   <span className="hg-refresh-text">退出登录</span>
                 </button>
               )}
+            {!requiresLanLogin && (
+              <button
+                id="diagnosticsBtn"
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-refresh"
+                aria-label="导出诊断信息"
+                onClick={() => handleOpenDiagnostics('diagnosticsBtn')}
+              >
+                <HyperGlassIcon name="diagnostics" size={15} />
+                <span className="hg-refresh-text">诊断导出</span>
+              </button>
+            )}
             <button
               id="refreshBtn"
               type="button"
@@ -1015,6 +1128,79 @@ const HubStoreScreen: React.FC = () => {
           const payload = entry.payload;
           if (!payload) {
             return null;
+          }
+          if (payload.kind === 'diagnostics') {
+            const report = diagnosticsSnapshot?.report;
+            return (
+              <div className="hg-diagnostics-wrap" data-testid="hg-diagnostics-modal">
+                <div className="hg-modal-info-box" style={{ padding: '10px 12px', fontSize: 12.5 }}>
+                  {report?.reviewNotice ||
+                    '本诊断快照按允许字段白名单实时生成（默认不包含日志），严禁采集密码、Token、Cookie、私钥或 /nas/pool0 用户业务文件。文件仅保存在当前设备本地；公开分享前请先预览并复核。'}
+                </div>
+
+                <div className="hg-diagnostics-controls">
+                  <label className="hg-diagnostics-toggle" htmlFor="hg-diag-include-logs">
+                    <input
+                      id="hg-diag-include-logs"
+                      type="checkbox"
+                      checked={diagnosticsIncludeLogs}
+                      disabled={diagnosticsLoading}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setDiagnosticsIncludeLogs(next);
+                        void loadDiagnosticsSnapshot(next);
+                      }}
+                    />
+                    <span>附带受管服务最近 60 分钟警告/错误日志（默认关闭，导出前二次脱敏）</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-glass hg-btn-sm"
+                    disabled={diagnosticsLoading}
+                    onClick={() => void loadDiagnosticsSnapshot(diagnosticsIncludeLogs)}
+                  >
+                    <HyperGlassIcon
+                      name={diagnosticsLoading ? 'spinner' : 'refresh'}
+                      size={14}
+                      className={diagnosticsLoading ? 'hg-spin' : ''}
+                    />
+                    <span>{diagnosticsLoading ? '生成中…' : '重新生成'}</span>
+                  </button>
+                </div>
+
+                {diagnosticsError && (
+                  <div className="hg-modal-danger-box" role="alert">
+                    {diagnosticsError}
+                  </div>
+                )}
+
+                {diagnosticsLoading && !diagnosticsSnapshot ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}>
+                    <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
+                    <span>正在按白名单采集只读诊断信息…</span>
+                  </div>
+                ) : diagnosticsSnapshot && report ? (
+                  <>
+                    <div className="hg-diagnostics-meta tabular-nums">
+                      <span>Schema v{report.schemaVersion}</span>
+                      <span>体积 {formatDiagnosticsBytes(diagnosticsSnapshot.bytes)} / 512 KiB</span>
+                      <span>状态：{Object.entries(report.sectionStatus).map(([k, v]) => `${k}=${v}`).join(' · ')}</span>
+                      {report.truncated && (
+                        <span style={{ color: 'var(--status-warn-text)', fontWeight: 600 }}>
+                          已按安全上限裁剪：{report.truncationReasons.join(', ')}
+                        </span>
+                      )}
+                    </div>
+                    <pre
+                      className="hg-diagnostics-preview"
+                      data-testid="hg-diagnostics-preview"
+                    >
+                      {diagnosticsSnapshot.text}
+                    </pre>
+                  </>
+                ) : null}
+              </div>
+            );
           }
           const pkg = payload.pkg;
           if (payload.kind === 'info') {
@@ -1320,6 +1506,40 @@ const HubStoreScreen: React.FC = () => {
           const payload = entry.payload;
           if (!payload) {
             return null;
+          }
+          if (payload.kind === 'diagnostics') {
+            return (
+              <>
+                <button
+                  type="button"
+                  data-autofocus="true"
+                  className="hg-btn hg-btn-glass"
+                  disabled={diagnosticsLoading}
+                  onClick={onRequestClose}
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass"
+                  disabled={diagnosticsLoading || !diagnosticsSnapshot}
+                  onClick={() => void handleCopyDiagnostics()}
+                >
+                  <HyperGlassIcon name="copy" size={15} />
+                  <span>复制内容</span>
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-primary"
+                  data-testid="hg-diagnostics-download-btn"
+                  disabled={diagnosticsLoading || !diagnosticsSnapshot}
+                  onClick={handleDownloadDiagnostics}
+                >
+                  <HyperGlassIcon name="download-install" size={15} />
+                  <span>下载诊断文件 (.json)</span>
+                </button>
+              </>
+            );
           }
           const pkg = payload.pkg;
           if (payload.kind === 'info') {
