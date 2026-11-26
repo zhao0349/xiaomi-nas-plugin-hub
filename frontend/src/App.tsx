@@ -31,8 +31,18 @@ import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
+import { OperationProgressCard } from './components/OperationProgressCard';
 import { PluginCard, type PluginCardBusyAction } from './components/PluginCard';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
+import {
+  OPERATION_POLL_INTERVAL_MS,
+  extractActiveOperationFromPayload,
+  isOperationActive,
+  mergeOperationSnapshot,
+  normalizeOperationList,
+  selectVisibleOperations,
+  type OperationSnapshot,
+} from './lib/operationState';
 import {
   buildDiagnosticsEndpoint,
   createPreviewDiagnosticsReport,
@@ -146,6 +156,10 @@ const HubStoreScreen: React.FC = () => {
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
+  const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
+  const sessionHubOpIdsRef = useRef<Set<string>>(new Set());
+  const prevActiveHubOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -325,6 +339,7 @@ const HubStoreScreen: React.FC = () => {
           ok?: boolean;
           preview?: boolean;
           catalog?: CatalogPayload;
+          operations?: unknown[];
           error?: string;
         } | null;
 
@@ -344,6 +359,15 @@ const HubStoreScreen: React.FC = () => {
         setRequiresLanLogin(false);
         setCatalog(body.catalog);
         setIsPreview(Boolean(body.preview));
+        if (Array.isArray(body.operations)) {
+          const ops = normalizeOperationList(body.operations);
+          for (const op of ops) {
+            if (isOperationActive(op)) {
+              sessionHubOpIdsRef.current.add(op.operationId);
+            }
+          }
+          setHubOperations(ops);
+        }
       } catch (err) {
         if (controller?.signal.aborted || reqSeq !== catalogSeqRef.current) {
           return;
@@ -534,6 +558,128 @@ const HubStoreScreen: React.FC = () => {
     });
   }, []);
 
+  const recordIncomingHubOperation = useCallback((op: OperationSnapshot) => {
+    sessionHubOpIdsRef.current.add(op.operationId);
+    setDismissedHubOpIds((prev) => prev.filter((id) => id !== op.operationId));
+    setHubOperations((prev) => mergeOperationSnapshot(prev, op));
+  }, []);
+
+  const handleDismissHubOperation = useCallback((operationId: string) => {
+    setDismissedHubOpIds((prev) => (prev.includes(operationId) ? prev : [...prev, operationId]));
+  }, []);
+
+  useEffect(() => {
+    const nextMap = new Map<string, OperationSnapshot>();
+    for (const op of hubOperations) {
+      if (isOperationActive(op)) {
+        nextMap.set(op.operationId, op);
+      }
+    }
+    prevActiveHubOpsRef.current = nextMap;
+  }, [hubOperations]);
+
+  const hasActiveHubOperations =
+    !isPreview && !requiresLanLogin && hubOperations.some((op) => isOperationActive(op));
+
+  useEffect(() => {
+    if (!hasActiveHubOperations || isPreview || requiresLanLogin || typeof window === 'undefined') {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const controller = new AbortController();
+
+    const pollOnce = async () => {
+      if (cancelled || controller.signal.aborted) {
+        return;
+      }
+      try {
+        const resp = await fetch(hubUrl('api/operations'), {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: buildAuthedHeaders(false, false),
+          signal: controller.signal,
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          operations?: unknown[];
+          error?: string;
+        } | null;
+        if (cancelled || controller.signal.aborted) {
+          return;
+        }
+        if (resp.status === 401) {
+          clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
+          return;
+        }
+        if (resp.ok && body?.ok && Array.isArray(body.operations)) {
+          const nextList = normalizeOperationList(body.operations);
+          for (const op of nextList) {
+            if (isOperationActive(op) || prevActiveHubOpsRef.current.has(op.operationId)) {
+              sessionHubOpIdsRef.current.add(op.operationId);
+            }
+          }
+          setHubOperations(nextList);
+
+          const finishedOps: OperationSnapshot[] = [];
+          for (const op of nextList) {
+            if (!isOperationActive(op) && prevActiveHubOpsRef.current.has(op.operationId)) {
+              prevActiveHubOpsRef.current.delete(op.operationId);
+              finishedOps.push(op);
+            }
+          }
+          if (finishedOps.length > 0) {
+            for (const doneOp of finishedOps) {
+              if (doneOp.operationStatus === 'succeeded') {
+                showToast(`${doneOp.title} 已完成`);
+              } else {
+                showToast(doneOp.error || `${doneOp.title} 未完成`);
+              }
+            }
+            void fetchCatalog(true);
+          }
+          if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
+            timerId = window.setTimeout(() => {
+              void pollOnce();
+            }, OPERATION_POLL_INTERVAL_MS);
+          }
+          return;
+        }
+      } catch {
+        if (cancelled || controller.signal.aborted) {
+          return;
+        }
+      }
+      if (!cancelled) {
+        timerId = window.setTimeout(() => {
+          void pollOnce();
+        }, OPERATION_POLL_INTERVAL_MS);
+      }
+    };
+
+    timerId = window.setTimeout(() => {
+      void pollOnce();
+    }, OPERATION_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [
+    buildAuthedHeaders,
+    clearAuthSession,
+    fetchCatalog,
+    hasActiveHubOperations,
+    hubUrl,
+    isPreview,
+    requiresLanLogin,
+    showToast,
+  ]);
+
   const runPluginMutation = useCallback(
     async (action: 'install' | 'uninstall', pkg: CatalogPackage, cleanMode: PluginCleanMode = 'none') => {
       if (isPreview) {
@@ -548,11 +694,15 @@ const HubStoreScreen: React.FC = () => {
           method: 'POST',
           credentials: 'same-origin',
           headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify(buildPluginMutationPayload(pkg.id, effectiveCleanMode)),
+          body: JSON.stringify({
+            ...buildPluginMutationPayload(pkg.id, effectiveCleanMode),
+            waitTimeoutSec: 0.4,
+          }),
         });
 
-        const body = (await resp.json().catch(() => null)) as {
+        const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
           ok?: boolean;
+          accepted?: boolean;
           error?: string;
         } | null;
 
@@ -564,7 +714,20 @@ const HubStoreScreen: React.FC = () => {
         }
 
         if (!resp.ok || !body?.ok) {
+          const conflictOp = extractActiveOperationFromPayload(body);
+          if (conflictOp) {
+            recordIncomingHubOperation(conflictOp);
+          }
           throw new Error(body?.error || '操作未完成，请稍后重试');
+        }
+
+        if (resp.status === 202 || body.accepted) {
+          const acceptedOp = extractActiveOperationFromPayload(body);
+          if (acceptedOp) {
+            recordIncomingHubOperation(acceptedOp);
+          }
+          showToast(`${pkg.name} ${action === 'install' ? '部署' : '卸载'}已转入后台执行`);
+          return true;
         }
 
         showToast(
@@ -581,7 +744,16 @@ const HubStoreScreen: React.FC = () => {
         clearPluginBusy(pkg.id);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, fetchCatalog, hubUrl, isPreview, showToast],
+    [
+      buildAuthedHeaders,
+      clearAuthSession,
+      clearPluginBusy,
+      fetchCatalog,
+      hubUrl,
+      isPreview,
+      recordIncomingHubOperation,
+      showToast,
+    ],
   );
 
   const handleToggleProjection = useCallback(
@@ -596,10 +768,11 @@ const HubStoreScreen: React.FC = () => {
           method: 'POST',
           credentials: 'same-origin',
           headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify({ id: pkg.id, enabled: nextEnabled }),
+          body: JSON.stringify({ id: pkg.id, enabled: nextEnabled, waitTimeoutSec: 0.4 }),
         });
-        const body = (await resp.json().catch(() => null)) as {
+        const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
           ok?: boolean;
+          accepted?: boolean;
           nativeProjectionKey?: string | null;
           error?: string;
         } | null;
@@ -610,7 +783,19 @@ const HubStoreScreen: React.FC = () => {
           return;
         }
         if (!resp.ok || !body?.ok) {
+          const conflictOp = extractActiveOperationFromPayload(body);
+          if (conflictOp) {
+            recordIncomingHubOperation(conflictOp);
+          }
           throw new Error(body?.error || '更新原生入口固定状态失败');
+        }
+        if (resp.status === 202 || body.accepted) {
+          const acceptedOp = extractActiveOperationFromPayload(body);
+          if (acceptedOp) {
+            recordIncomingHubOperation(acceptedOp);
+          }
+          showToast(`「${pkg.name}」原生入口更新已转入后台执行`);
+          return;
         }
         showToast(
           nextEnabled
@@ -624,7 +809,16 @@ const HubStoreScreen: React.FC = () => {
         clearPluginBusy(pkg.id);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, fetchCatalog, hubUrl, isPreview, showToast],
+    [
+      buildAuthedHeaders,
+      clearAuthSession,
+      clearPluginBusy,
+      fetchCatalog,
+      hubUrl,
+      isPreview,
+      recordIncomingHubOperation,
+      showToast,
+    ],
   );
 
   const handleOpenPluginInfo = useCallback(
@@ -725,10 +919,11 @@ const HubStoreScreen: React.FC = () => {
           method: 'POST',
           credentials: 'same-origin',
           headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify({ id: pkg.id }),
+          body: JSON.stringify({ id: pkg.id, waitTimeoutSec: 0.4 }),
         });
-        const body = (await resp.json().catch(() => null)) as {
+        const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
           ok?: boolean;
+          accepted?: boolean;
           freedBytes?: number;
           plugin?: PluginInfoDetail;
           error?: string;
@@ -740,7 +935,19 @@ const HubStoreScreen: React.FC = () => {
           return;
         }
         if (!resp.ok || !body?.ok) {
+          const conflictOp = extractActiveOperationFromPayload(body);
+          if (conflictOp) {
+            recordIncomingHubOperation(conflictOp);
+          }
           throw new Error(body?.error || '清理插件缓存失败');
+        }
+        if (resp.status === 202 || body.accepted) {
+          const acceptedOp = extractActiveOperationFromPayload(body);
+          if (acceptedOp) {
+            recordIncomingHubOperation(acceptedOp);
+          }
+          showToast(`「${pkg.name}」缓存清理已转入后台执行`);
+          return;
         }
         if (body.plugin) {
           setPluginInfoDetail(body.plugin);
@@ -754,7 +961,7 @@ const HubStoreScreen: React.FC = () => {
         clearPluginBusy(pkg.id);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, isPreview, showToast],
+    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, isPreview, recordIncomingHubOperation, showToast],
   );
 
   const handleOpenPlugin = useCallback(
@@ -901,6 +1108,41 @@ const HubStoreScreen: React.FC = () => {
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
     [catalog.packages],
+  );
+
+  const activeHubOps = useMemo(
+    () => hubOperations.filter((op) => isOperationActive(op)),
+    [hubOperations],
+  );
+  const hasActiveHostLifecycleOp = useMemo(
+    () => activeHubOps.some((op) => op.kind !== 'plugin_clear_cache'),
+    [activeHubOps],
+  );
+  const visibleHubOperations = useMemo(
+    () =>
+      selectVisibleOperations(hubOperations, {
+        dismissedIds: dismissedHubOpIds,
+        sessionOpIds: sessionHubOpIdsRef.current,
+      }),
+    [dismissedHubOpIds, hubOperations],
+  );
+
+  const resolveEffectiveBusyAction = useCallback(
+    (pkgId: string): PluginCardBusyAction => {
+      if (busyByPluginId[pkgId]) {
+        return busyByPluginId[pkgId];
+      }
+      const active = activeHubOps.find((op) => op.target === pkgId);
+      if (!active) {
+        return null;
+      }
+      if (active.kind === 'plugin_install') return 'install';
+      if (active.kind === 'plugin_uninstall') return 'uninstall';
+      if (active.kind === 'plugin_projection') return 'projection';
+      if (active.kind === 'plugin_clear_cache') return 'cache';
+      return null;
+    },
+    [activeHubOps, busyByPluginId],
   );
 
   const topModalEntry = modalState.stack[modalState.stack.length - 1];
@@ -1053,6 +1295,24 @@ const HubStoreScreen: React.FC = () => {
           {isPreview ? <span className="hg-status-chip">只读预览模式</span> : null}
         </section>
 
+        {!requiresLanLogin && visibleHubOperations.length > 0 ? (
+          <section
+            className="hg-workbench-stack"
+            style={{ marginBottom: 14 }}
+            aria-label="插件后台操作进度"
+            data-testid="hub-operations-strip"
+          >
+            {visibleHubOperations.map((op) => (
+              <OperationProgressCard
+                key={op.operationId}
+                operation={op}
+                onDismiss={handleDismissHubOperation}
+                testId={`hub-operation-card-${op.target || op.kind}`}
+              />
+            ))}
+          </section>
+        ) : null}
+
         {/* Direct LAN Authentication Form when accessed without App CGI session */}
         {requiresLanLogin ? (
           <section className="hg-lan-auth-card" aria-label="局域网管理员认证">
@@ -1180,19 +1440,23 @@ const HubStoreScreen: React.FC = () => {
             ) : (
               <section aria-label="插件列表">
                 <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">
-                  {filteredPackages.map((pkg) => (
-                    <PluginCard
-                      key={pkg.id}
-                      pkg={pkg}
-                      iconUrl={safeHubIconUrl(pkg.icon)}
-                      busyAction={busyByPluginId[pkg.id] ?? null}
-                      onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
-                      onRequestUninstall={handleRequestUninstall}
-                      onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
-                      onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
-                      onOpenPlugin={(target) => void handleOpenPlugin(target)}
-                    />
-                  ))}
+                  {filteredPackages.map((pkg) => {
+                    const effectiveBusy = resolveEffectiveBusyAction(pkg.id);
+                    return (
+                      <PluginCard
+                        key={pkg.id}
+                        pkg={pkg}
+                        iconUrl={safeHubIconUrl(pkg.icon)}
+                        busyAction={effectiveBusy}
+                        hostLifecycleBusy={hasActiveHostLifecycleOp && effectiveBusy === null}
+                        onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
+                        onRequestUninstall={handleRequestUninstall}
+                        onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
+                        onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
+                        onOpenPlugin={(target) => void handleOpenPlugin(target)}
+                      />
+                    );
+                  })}
                 </div>
               </section>
             )}
@@ -1312,7 +1576,7 @@ const HubStoreScreen: React.FC = () => {
             if (!info) {
               return null;
             }
-            const clearingCache = busyByPluginId[pkg.id] === 'cache';
+            const clearingCache = resolveEffectiveBusyAction(pkg.id) === 'cache';
             const st = info.storage;
             return (
               <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>

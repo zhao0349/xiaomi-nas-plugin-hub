@@ -734,6 +734,99 @@ class HubServerTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_hub_operation_coordinator_resource_locks_async_202_and_restart_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.install("dockerctl")
+            pc_dir = nas_root / "data/backup/plugins/dockerctl/state/cache"
+            pc_dir.mkdir(parents=True, exist_ok=True)
+            (pc_dir / "c.tmp").write_bytes(b"C" * 128)
+
+            entered = threading.Event()
+            release = threading.Event()
+            orig_install = inst.install
+
+            def gated_install(pkg_id: str, clean_mode: str = "none") -> dict[str, Any]:
+                if pkg_id == "devicemanager":
+                    entered.set()
+                    release.wait(timeout=5.0)
+                return orig_install(pkg_id, clean_mode=clean_mode)
+
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False, state_dir=work / "hub_state")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
+                _, auth, _ = json_request(opener, f"{base}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                get_hdrs = {"X-Hub-Session": auth["sessionToken"]}
+                post_hdrs = {**get_hdrs, "X-CSRF-Token": auth["csrfToken"]}
+
+                with patch.object(inst, "install", side_effect=gated_install):
+                    st1, b1, _ = json_request(opener, f"{base}/api/install", {"id": "devicemanager", "waitTimeoutSec": 0.05}, headers=post_hdrs)
+                    self.assertEqual((st1, b1["accepted"], b1["operationStatus"], b1["kind"]), (202, True, "running", "plugin_install"))
+                    self.assertTrue(entered.wait(timeout=2.0))
+
+                    # GET /api/catalog & GET /api/operations expose active operation
+                    _, cat_doc, _ = json_request(opener, f"{base}/api/catalog", headers=get_hdrs)
+                    _, ops_doc, _ = json_request(opener, f"{base}/api/operations", headers=get_hdrs)
+                    self.assertTrue(any(o["operationId"] == b1["operationId"] for o in cat_doc["operations"]))
+                    self.assertEqual(cat_doc["operations"], ops_doc["operations"])
+
+                    # Non-conflicting clear-cache on another plugin must NOT be blocked by global lock
+                    st_cc, b_cc, _ = json_request(opener, f"{base}/api/plugin/clear-cache", {"id": "dockerctl", "waitTimeoutSec": 1.0}, headers=post_hdrs)
+                    self.assertEqual((st_cc, b_cc["ok"], b_cc["freedBytes"]), (200, True, 128))
+
+                    # Conflicting lifecycle install on another plugin returns 409 + activeOperation
+                    st_cf, b_cf, _ = json_request(opener, f"{base}/api/install", {"id": "115sync", "waitTimeoutSec": 0.05}, headers=post_hdrs)
+                    self.assertEqual((st_cf, b_cf["errorCode"], b_cf["activeOperation"]["operationId"]), (409, "OPERATION_IN_PROGRESS", b1["operationId"]))
+
+                    release.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        _, op_detail, _ = json_request(opener, f"{base}/api/operations?id={b1['operationId']}", headers=get_hdrs)
+                        if op_detail.get("operationStatus") == "succeeded":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(op_detail.get("operationStatus"), "succeeded")
+            finally:
+                release.set()
+                srv.shutdown()
+                srv.server_close()
+
+            # Restart recovery reconciles running record -> interrupted
+            rec_state = work / "hub_state_reconcile"
+            rec_state.mkdir(parents=True)
+            atomic_write_private_json(
+                rec_state / "operations-state.json",
+                {
+                    "version": 1,
+                    "operations": [
+                        {
+                            "operationId": "hub-op-123456abcdef",
+                            "kind": "plugin_install",
+                            "target": "dockerctl",
+                            "resourceKey": "plugin:dockerctl",
+                            "title": "安装 / 更新插件 dockerctl",
+                            "operationStatus": "running",
+                            "stage": "部署插件",
+                            "progressMode": "indeterminate",
+                            "startedAtMs": 1000,
+                            "updatedAtMs": 2000,
+                        }
+                    ],
+                },
+                mode=0o600,
+            )
+            srv_rec = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False, state_dir=rec_state)
+            try:
+                ops_rec = srv_rec.operation_coordinator.list_operations()
+                self.assertEqual(len(ops_rec), 1)
+                self.assertEqual((ops_rec[0]["operationStatus"], ops_rec[0]["errorCode"]), ("interrupted", "INTERRUPTED_BY_RESTART"))
+            finally:
+                srv_rec.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

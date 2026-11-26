@@ -716,7 +716,7 @@ class NativeEntryTest(unittest.TestCase):
                 "runtime": {"runtime/server.py": "server.py", "ui": "ui"},
                 "ui": "ui",
                 "iconSource": "xiaomi-dockerctl.conf",
-                "vendorModules": ["hub/security.py", "hub/services/dockerctl_service.py"],
+                "vendorModules": ["hub/security.py", "hub/operations.py", "hub/services/dockerctl_service.py"],
             })
             (adapter_copy / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
             adapters_v = work / "adapters_v"

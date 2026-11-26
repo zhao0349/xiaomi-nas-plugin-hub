@@ -11,6 +11,7 @@ export interface PluginCardProps {
   pkg: CatalogPackage;
   iconUrl: string;
   busyAction: PluginCardBusyAction;
+  hostLifecycleBusy?: boolean;
   onInstallOrUpdate: (pkg: CatalogPackage) => void;
   onRequestUninstall: (pkg: CatalogPackage, triggerId: string) => void;
   onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
@@ -39,6 +40,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   pkg,
   iconUrl,
   busyAction,
+  hostLifecycleBusy = false,
   onInstallOrUpdate,
   onRequestUninstall,
   onToggleProjection,
@@ -53,6 +55,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   const isUninstalling = busyAction === 'uninstall';
   const isMenuBusy = busyAction === 'projection' || busyAction === 'cache';
   const isAnyBusy = busyAction !== null;
+  const lifecycleLocked = isAnyBusy || hostLifecycleBusy;
   const menuTriggerId = `hg-card-menu-trigger-${pkg.id}`;
   const infoBtnId = `hg-plugin-info-trigger-${pkg.id}`;
   const uninstallBtnId = `hg-uninstall-trigger-${pkg.id}`;
@@ -149,7 +152,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
           <button
             type="button"
             className="hg-btn hg-btn-accent hg-btn-inline-version"
-            disabled={isAnyBusy}
+            disabled={lifecycleLocked}
             aria-label={`升级 ${pkg.name} 至 ${vm.versionInlineAction.targetVersion}`}
             onClick={() => onInstallOrUpdate(pkg)}
           >
@@ -171,7 +174,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
           <button
             type="button"
             className="hg-btn hg-btn-glass hg-btn-inline-version"
-            disabled={isAnyBusy}
+            disabled={lifecycleLocked}
             aria-label={`回退 ${pkg.name} 至仓库版本 ${vm.versionInlineAction.targetVersion}`}
             onClick={() => onInstallOrUpdate(pkg)}
           >
@@ -193,7 +196,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
           <button
             type="button"
             className="hg-btn hg-btn-accent hg-btn-inline-version"
-            disabled={isAnyBusy}
+            disabled={lifecycleLocked}
             aria-label={`重新部署 ${pkg.name}`}
             onClick={() => onInstallOrUpdate(pkg)}
           >
@@ -218,7 +221,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
           <button
             type="button"
             className="hg-btn hg-btn-primary hg-btn-full"
-            disabled={isAnyBusy}
+            disabled={lifecycleLocked}
             aria-label={`安装 ${pkg.name}`}
             onClick={() => onInstallOrUpdate(pkg)}
           >
@@ -284,7 +287,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                     type="button"
                     role="menuitem"
                     className="hg-card-menu-item"
-                    disabled={!pkg.nativeProjectionAvailable || isAnyBusy}
+                    disabled={!pkg.nativeProjectionAvailable || lifecycleLocked}
                     onClick={() => {
                       setMenuOpen(false);
                       onToggleProjection(pkg, !pkg.nativeProjected);
@@ -316,7 +319,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                     type="button"
                     role="menuitem"
                     className="hg-card-menu-item hg-card-menu-item-danger"
-                    disabled={isAnyBusy}
+                    disabled={lifecycleLocked}
                     onClick={() => {
                       setMenuOpen(false);
                       onRequestUninstall(pkg, menuTriggerId);

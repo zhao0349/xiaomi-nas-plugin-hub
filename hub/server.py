@@ -8,6 +8,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
@@ -28,6 +29,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .diagnostics import build_diagnostics_filename, collect_diagnostics
 from .installer import HubError, HubInstaller
+from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
 from .native_entry import MANAGED_APP_BRIDGES, page_request
 from .security import (
@@ -58,7 +60,6 @@ COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-plugin-hub/http.sock"
 DEFAULT_SOCKET_GROUP = "www-data"
-MUTATION_LOCK = threading.Lock()
 HUB_ROUTE_RE = re.compile(
     r"^(?P<prefix>/plugin/(?P<user>[^/]+)/pluginhub)(?P<subpath>/.*)?$"
 )
@@ -369,6 +370,7 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = shared_security_from.secret_key
             self.lan_auth = shared_security_from.lan_auth
             self.revocation_store = shared_security_from.revocation_store
+            self.operation_coordinator = shared_security_from.operation_coordinator
         else:
             self.login_concurrency_guard = threading.BoundedSemaphore(2)
         if shared_security_from is not None and not health_only:
@@ -378,6 +380,7 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
             self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
+            self.operation_coordinator = HubOperationCoordinator(state_file=None)
         else:
             self.login_limiter = LoginRateLimiter(
                 trusted_sources_file=(effective_state_dir / "trusted-login-sources.json")
@@ -399,6 +402,11 @@ class HubWebServer(ThreadingHTTPServer):
                 else None,
                 on_overflow=lambda: self.lan_auth.bump_session_epoch(),
                 epoch_provider=lambda: self.lan_auth.session_epoch,
+            )
+            self.operation_coordinator = HubOperationCoordinator(
+                state_file=(effective_state_dir / "operations-state.json")
+                if effective_state_dir
+                else None,
             )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
@@ -1119,6 +1127,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             "ok": True,
                             "preview": self.hub_server.dev,
                             "catalog": status_data,
+                            "operations": self.hub_server.operation_coordinator.list_operations(),
                         },
                     )
                 except HubError:
@@ -1148,6 +1157,46 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         exc.status_code or HTTPStatus.BAD_REQUEST,
                         {"ok": False, "errorCode": exc.code or "PLUGIN_INFO_FAILED", "error": str(exc)},
+                    )
+                return
+            if req_path == "/api/operations":
+                session = self._require_auth(mutate=False)
+                if not session:
+                    return
+                qmap = parse_qs(parsed_raw.query, keep_blank_values=True)
+                unknown_keys = sorted(set(qmap.keys()) - {"id"})
+                if unknown_keys:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "errorCode": "INVALID_REQUEST",
+                            "error": f"不支持的操作查询参数: {', '.join(unknown_keys)}",
+                        },
+                    )
+                    return
+                raw_ids = qmap.get("id") or []
+                op_id = raw_ids[0].strip() if raw_ids else ""
+                if op_id:
+                    found = self.hub_server.operation_coordinator.get_operation(op_id)
+                    if found is None:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {
+                                "ok": False,
+                                "errorCode": "OPERATION_NOT_FOUND",
+                                "error": "未找到对应的后台操作记录",
+                            },
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, found)
+                else:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "operations": self.hub_server.operation_coordinator.list_operations(),
+                        },
                     )
                 return
             if req_path == "/api/diagnostics":
@@ -1557,7 +1606,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         try:
             if req_path in ("/api/install", "/api/uninstall"):
                 body = self._read_strict_json_dict(
-                    max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean"}
+                    max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean", "waitTimeoutSec"}
                 )
                 if not isinstance(body.get("id"), str):
                     raise HubError("Request body must provide string field 'id'")
@@ -1571,7 +1620,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 proj_enabled = False
             elif req_path == "/api/native-projection":
                 body = self._read_strict_json_dict(
-                    max_bytes=2048, allowed_keys={"id", "enabled"}
+                    max_bytes=2048, allowed_keys={"id", "enabled", "waitTimeoutSec"}
                 )
                 if not isinstance(body.get("id"), str):
                     raise HubError("Request body must provide string field 'id'")
@@ -1582,13 +1631,26 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 clean_mode = "none"
                 confirm_clean = False
             else:
-                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"id"})
+                body = self._read_strict_json_dict(
+                    max_bytes=2048, allowed_keys={"id", "waitTimeoutSec"}
+                )
                 if not isinstance(body.get("id"), str):
                     raise HubError("Request body must provide string field 'id'")
                 pkg_id = body["id"].strip()
                 clean_mode = "none"
                 confirm_clean = False
                 proj_enabled = False
+            raw_wait = body.get("waitTimeoutSec")
+            wait_sec: float | None = None
+            if raw_wait is not None:
+                if (
+                    isinstance(raw_wait, bool)
+                    or not isinstance(raw_wait, (int, float))
+                    or not math.isfinite(raw_wait)
+                    or raw_wait < 0
+                ):
+                    raise HubError("Request body field 'waitTimeoutSec' must be a non-negative finite number")
+                wait_sec = min(30.0, float(raw_wait))
         except HubError:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -1606,25 +1668,53 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if not MUTATION_LOCK.acquire(blocking=False):
-            self._send_json(
-                HTTPStatus.CONFLICT,
-                {"ok": False, "errorCode": "OPERATION_IN_PROGRESS", "error": "另一个插件操作正在进行，请稍候"},
-            )
-            return
+        if req_path == "/api/install":
+            op_kind = "plugin_install"
+            op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]
+            op_title = f"安装 / 更新插件 {pkg_id}"
+            op_stage = "校验签名包并部署插件"
+            op_runner = lambda _op_id: self.hub_server.installer.install(pkg_id, clean_mode=clean_mode)
+        elif req_path == "/api/uninstall":
+            op_kind = "plugin_uninstall"
+            op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]
+            op_title = f"卸载插件 {pkg_id}"
+            op_stage = "停止服务并清理插件资源"
+            op_runner = lambda _op_id: self.hub_server.installer.uninstall(pkg_id, clean_mode=clean_mode)
+        elif req_path == "/api/native-projection":
+            op_kind = "plugin_projection"
+            op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]
+            op_title = f"{'固定' if proj_enabled else '取消固定'}原生入口 {pkg_id}"
+            op_stage = "更新原生应用入口投影"
+            op_runner = lambda _op_id: self.hub_server.installer.set_native_projection(pkg_id, enabled=proj_enabled)
+        else:
+            op_kind = "plugin_clear_cache"
+            op_scopes = [f"plugin:{pkg_id}"]
+            op_title = f"清理插件缓存 {pkg_id}"
+            op_stage = "清理受管缓存目录"
+            op_runner = lambda _op_id: self.hub_server.installer.clear_plugin_cache(pkg_id)
+
         try:
-            try:
-                if req_path == "/api/install":
-                    res = self.hub_server.installer.install(pkg_id, clean_mode=clean_mode)
-                elif req_path == "/api/uninstall":
-                    res = self.hub_server.installer.uninstall(pkg_id, clean_mode=clean_mode)
-                elif req_path == "/api/native-projection":
-                    res = self.hub_server.installer.set_native_projection(pkg_id, enabled=proj_enabled)
-                else:
-                    res = self.hub_server.installer.clear_plugin_cache(pkg_id)
-            finally:
-                MUTATION_LOCK.release()
-            self._send_json(HTTPStatus.OK, res)
+            status_code, res = self.hub_server.operation_coordinator.run_operation(
+                kind=op_kind,
+                target=pkg_id,
+                resource_key=f"plugin:{pkg_id}",
+                lock_scopes=op_scopes,
+                title=op_title,
+                initial_stage=op_stage,
+                runner_fn=op_runner,
+                wait_timeout_sec=wait_sec,
+            )
+            self._send_json(status_code, res)
+        except OperationConflictError as exc:
+            self._send_json(
+                exc.status,
+                {
+                    "ok": False,
+                    "errorCode": exc.code,
+                    "error": exc.message,
+                    **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                },
+            )
         except HubError as exc:
             detail = str(exc)
             if exc.code in (

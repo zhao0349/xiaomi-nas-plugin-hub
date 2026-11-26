@@ -1,8 +1,8 @@
 const hubPrefix = HubNavigation.basePrefix(window.location.pathname, document.querySelector('meta[name="plugin-base-path"]')?.content);
 const hubUrl = path => HubNavigation.resourceUrl(hubPrefix, path);
 const hostChannel = typeof HubNavigation.hostChannel === 'function' ? HubNavigation.hostChannel(window, hubPrefix) : 'lan_browser';
-document.getElementById('marketView')?.setAttribute('data-host-channel', hostChannel);
-document.getElementById('managedPluginView')?.setAttribute('data-host-channel', hostChannel);
+document.getElementById('marketView')?.setAttribute?.('data-host-channel', hostChannel);
+document.getElementById('managedPluginView')?.setAttribute?.('data-host-channel', hostChannel);
 const categoryFilterBar = document.getElementById('categoryFilterBar');
 const pluginGrid = document.getElementById('pluginGrid');
 const officialAppList = document.getElementById('officialAppList');
@@ -461,7 +461,7 @@ async function openManagedPlugin(pkg) {
     const inlineShell = hasInlineBase ? page.querySelector(shellSelector) : null;
 
     const container = document.getElementById('managedPluginView');
-    container?.setAttribute('data-host-channel', hostChannel);
+    container?.setAttribute?.('data-host-channel', hostChannel);
     const root = container.shadowRoot || container.attachShadow({ mode: 'open' });
     const market = document.getElementById('marketView');
     closeManagedView?.();

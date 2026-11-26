@@ -3134,6 +3134,104 @@ input[type="radio"] {
   gap: 12px;
 }
 
+/* Unified Backend Operation Progress Cards */
+.hg-op-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+}
+
+.hg-op-progress-card.is-failed {
+  background: var(--status-danger-bg);
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.hg-op-progress-card.is-interrupted {
+  background: var(--status-warn-bg);
+  border-color: rgba(217, 119, 6, 0.35);
+}
+
+.hg-op-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.hg-op-progress-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--text-primary);
+}
+
+.hg-op-progress-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-op-progress-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.hg-op-progress-pct {
+  color: var(--accent-primary);
+}
+
+.hg-op-progress-detail {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.hg-op-indeterminate-track {
+  position: relative;
+  height: 7px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.24);
+}
+
+.hg-op-indeterminate-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-primary), var(--accent-telemetry));
+  animation: hgOpIndeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes hgOpIndeterminate {
+  0% {
+    left: -38%;
+  }
+  50% {
+    left: 42%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
 .hg-wb-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

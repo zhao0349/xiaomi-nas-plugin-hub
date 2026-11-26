@@ -22,6 +22,7 @@
   },
   "vendorModules": [
     "hub/security.py",
+    "hub/operations.py",
     "hub/services/download_service.py"
   ],
   "ui": "ui",

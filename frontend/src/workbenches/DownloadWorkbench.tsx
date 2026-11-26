@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -6,6 +6,17 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { OperationProgressCard } from '../components/OperationProgressCard';
+import {
+  OPERATION_POLL_INTERVAL_MS,
+  extractActiveOperationFromPayload,
+  findConflictingOperation,
+  isOperationActive,
+  mergeOperationSnapshot,
+  normalizeOperationList,
+  selectVisibleOperations,
+  type OperationSnapshot,
+} from '../lib/operationState';
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
@@ -37,6 +48,7 @@ interface LiveDownloadStatusPayload {
   };
   tasks?: DownloadTaskItem[];
   directories?: string[];
+  operations?: unknown[];
   error?: string;
 }
 
@@ -223,6 +235,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [engineConfigExpanded, setEngineConfigExpanded] = useState<boolean>(false);
   const [natModalAction, setNatModalAction] = useState<'enable' | 'disable' | null>(null);
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
+  const [operations, setOperations] = useState<OperationSnapshot[]>([]);
+  const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
+  const sessionOpIdsRef = useRef<Set<string>>(new Set());
+  const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
     if (executionMode !== 'live') {
@@ -256,10 +272,28 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNasDirectories(dirs);
     setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
     setLiveLoaded(true);
+    if (Array.isArray(payload.operations)) {
+      const nextOps = normalizeOperationList(payload.operations);
+      for (const op of nextOps) {
+        if (isOperationActive(op)) {
+          sessionOpIdsRef.current.add(op.operationId);
+        }
+      }
+      setOperations(nextOps);
+    }
     const engRes = await workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
       timeoutMs: 8000,
     });
     if (engRes.ok && engRes.data) {
+      if (Array.isArray(engRes.data.operations)) {
+        const engOps = normalizeOperationList(engRes.data.operations);
+        for (const op of engOps) {
+          if (isOperationActive(op)) {
+            sessionOpIdsRef.current.add(op.operationId);
+          }
+        }
+        setOperations(engOps);
+      }
       const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
       if (normalizedEng) {
         setEngineSnapshot(normalizedEng);
@@ -303,6 +337,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setEngineConfigExpanded(false);
     setNatModalAction(null);
     setNatAckChecked(false);
+    setOperations([]);
+    setDismissedOpIds([]);
+    sessionOpIdsRef.current.clear();
+    prevActiveOpsRef.current.clear();
     if (executionMode === 'live') {
       void fetchLiveStatus();
     }
@@ -320,31 +358,124 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNatAckChecked(false);
   };
 
-  const pollEngineOperation = useCallback(
-    async (
-      ctx: NonNullable<ReturnType<typeof resolveWorkbenchRuntimeContext>>,
-      opId: string,
-    ): Promise<{ ok: boolean; error?: string }> => {
-      for (let attempt = 0; attempt < 400; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        const pollRes = await workbenchApiGet<{
-          ok?: boolean;
-          operationStatus?: string;
-          error?: string;
-        }>(ctx, `/api/engine/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
-        if (!pollRes.ok || !pollRes.data) {
-          continue;
-        }
-        if (pollRes.data.operationStatus === 'succeeded') {
-          return { ok: true };
-        }
-        if (pollRes.data.operationStatus === 'failed') {
-          return { ok: false, error: pollRes.data.error || '受管下载引擎部署任务失败' };
-        }
+  const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
+    sessionOpIdsRef.current.add(op.operationId);
+    setDismissedOpIds((prev) => prev.filter((id) => id !== op.operationId));
+    setOperations((prev) => mergeOperationSnapshot(prev, op));
+  }, []);
+
+  const handleDismissOperation = useCallback((operationId: string) => {
+    setDismissedOpIds((prev) => (prev.includes(operationId) ? prev : [...prev, operationId]));
+  }, []);
+
+  useEffect(() => {
+    const nextMap = new Map<string, OperationSnapshot>();
+    for (const op of operations) {
+      if (isOperationActive(op)) {
+        nextMap.set(op.operationId, op);
       }
-      return { ok: false, error: '受管下载引擎部署耗时较长，请稍后刷新查看最终状态' };
-    },
-    [],
+    }
+    prevActiveOpsRef.current = nextMap;
+  }, [operations]);
+
+  const hasActiveOperations =
+    executionMode === 'live' && operations.some((op) => isOperationActive(op));
+
+  useEffect(() => {
+    if (!hasActiveOperations || executionMode !== 'live' || typeof window === 'undefined') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const controller = new AbortController();
+
+    const pollOnce = async () => {
+      if (cancelled || controller.signal.aborted) {
+        return;
+      }
+      const res = await workbenchApiGet<{ ok?: boolean; operations?: unknown[] }>(
+        ctx,
+        '/api/engine/operations',
+        { timeoutMs: 8000, signal: controller.signal },
+      );
+      if (cancelled || controller.signal.aborted) {
+        return;
+      }
+      if (res.ok && res.data && Array.isArray(res.data.operations)) {
+        const nextList = normalizeOperationList(res.data.operations);
+        for (const op of nextList) {
+          if (isOperationActive(op) || prevActiveOpsRef.current.has(op.operationId)) {
+            sessionOpIdsRef.current.add(op.operationId);
+          }
+        }
+        setOperations(nextList);
+
+        const finishedOps: OperationSnapshot[] = [];
+        for (const op of nextList) {
+          if (!isOperationActive(op) && prevActiveOpsRef.current.has(op.operationId)) {
+            prevActiveOpsRef.current.delete(op.operationId);
+            finishedOps.push(op);
+          }
+        }
+
+        if (finishedOps.length > 0) {
+          for (const doneOp of finishedOps) {
+            if (doneOp.operationStatus === 'succeeded') {
+              setEngineConfigExpanded(false);
+              setNotice(`受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器已部署并启动`);
+            } else {
+              setNotice(doneOp.error || '受管下载引擎部署任务未完成');
+            }
+          }
+          if (!cancelled) {
+            void fetchLiveStatus();
+          }
+        }
+
+        if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
+          timerId = window.setTimeout(() => {
+            void pollOnce();
+          }, OPERATION_POLL_INTERVAL_MS);
+        }
+        return;
+      }
+
+      if (!cancelled) {
+        timerId = window.setTimeout(() => {
+          void pollOnce();
+        }, OPERATION_POLL_INTERVAL_MS);
+      }
+    };
+
+    timerId = window.setTimeout(() => {
+      void pollOnce();
+    }, OPERATION_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [executionMode, fetchLiveStatus, hasActiveOperations, isQb, providerId]);
+
+  const activeEngineOp = useMemo(
+    () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
+    [operations],
+  );
+  const visibleEngineOps = useMemo(
+    () =>
+      selectVisibleOperations(operations, {
+        dismissedIds: dismissedOpIds,
+        sessionOpIds: sessionOpIdsRef.current,
+        kinds: ['engine_deploy'],
+      }),
+    [dismissedOpIds, operations],
   );
 
   const handleDeployManagedEngine = async () => {
@@ -365,28 +496,36 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setMutationBusy(true);
-    setNotice(`正在后台拉取并部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器镜像，请稍候…`);
+    setNotice(`正在提交受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器部署请求…`);
     try {
-      const res = await workbenchApiPost<{
-        ok?: boolean;
-        operationId?: string;
-        operationStatus?: string;
-        engineStatus?: unknown;
-      }>(ctx, '/api/engine/deploy', {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+          engineStatus?: unknown;
+        }
+      >(ctx, '/api/engine/deploy', {
         image: engineImageInput.trim(),
         mirrorPrefix: engineMirrorPrefix.trim(),
-        waitTimeoutSec: 3,
+        waitTimeoutSec: 0.4,
       });
       if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        }
         setNotice(res.error || '受管下载引擎部署失败');
         return;
       }
-      if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
-        const opRes = await pollEngineOperation(ctx, res.data.operationId);
-        if (!opRes.ok) {
-          setNotice(opRes.error || '受管下载引擎部署未完成');
-          return;
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          recordIncomingOperation(acceptedOp);
         }
+        setNotice(`已转入后台部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 引擎，可随时查看实时进度`);
+        return;
       } else if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
@@ -944,6 +1083,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 type="button"
                 className="hg-btn hg-btn-primary"
                 disabled={
+                  Boolean(activeEngineOp) ||
                   mutationBusy ||
                   (executionMode === 'live' &&
                     engineSnapshot !== null &&
@@ -953,13 +1093,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 data-testid="download-engine-deploy-btn"
               >
                 <span>
-                  {engineSnapshot?.managedEngine.exists ? '重新部署受管容器' : '部署受管引擎'}
+                  {activeEngineOp
+                    ? '正在部署受管引擎…'
+                    : engineSnapshot?.managedEngine.exists
+                      ? '重新部署受管容器'
+                      : '部署受管引擎'}
                 </span>
               </button>
               <button
                 type="button"
                 className="hg-btn hg-btn-ghost"
-                disabled={mutationBusy}
+                disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => setEngineConfigExpanded((prev) => !prev)}
                 data-testid="download-engine-config-toggle"
               >
@@ -969,7 +1113,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn"
-                  disabled={mutationBusy}
+                  disabled={Boolean(activeEngineOp) || mutationBusy}
                   onClick={() => void handleManagedEngineAction('start')}
                   data-testid="download-engine-start-btn"
                 >
@@ -980,7 +1124,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn"
-                  disabled={mutationBusy}
+                  disabled={Boolean(activeEngineOp) || mutationBusy}
                   onClick={() => void handleManagedEngineAction('stop')}
                   data-testid="download-engine-stop-btn"
                 >
@@ -991,7 +1135,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-danger"
-                  disabled={mutationBusy}
+                  disabled={Boolean(activeEngineOp) || mutationBusy}
                   onClick={() => void handleUninstallManagedEngine()}
                   data-testid="download-engine-uninstall-btn"
                 >
@@ -1002,7 +1146,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 id="download-nat-open-modal-btn"
                 type="button"
                 className="hg-btn hg-btn-ghost"
-                disabled={mutationBusy}
+                disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => {
                   setNatAckChecked(false);
                   setNatModalAction(
@@ -1019,6 +1163,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
+          {visibleEngineOps.length > 0 ? (
+            <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
+              {visibleEngineOps.map((op) => (
+                <OperationProgressCard
+                  key={op.operationId}
+                  operation={op}
+                  onDismiss={handleDismissOperation}
+                  testId="download-engine-operation-card"
+                />
+              ))}
+            </div>
+          ) : null}
           {engineConfigExpanded ? (
             <div className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
               <div>
