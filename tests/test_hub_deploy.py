@@ -305,6 +305,7 @@ class HubDeployTest(unittest.TestCase):
                 execute_system=False,
             )
             inst.install("demoapp")
+            self.assertTrue((root / "data/plugin/plugin-hub/current/scripts/deploy.sh").is_file())
             user_data = root / "nas/pool0/u10001/data/keep.txt"
             user_data.parent.mkdir(parents=True, exist_ok=True)
             user_data.write_text("important", encoding="utf-8")
