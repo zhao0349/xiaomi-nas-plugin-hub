@@ -141,6 +141,8 @@ const HubStoreScreen: React.FC = () => {
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
+  const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -366,6 +368,30 @@ const HubStoreScreen: React.FC = () => {
       catalogAbortRef.current = null;
     };
   }, [fetchCatalog]);
+
+  useEffect(() => {
+    if (!hubMenuOpen) {
+      return;
+    }
+    const ownerDoc = hubMenuWrapRef.current?.ownerDocument ?? document;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (hubMenuWrapRef.current && !hubMenuWrapRef.current.contains(event.target as Node)) {
+        setHubMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setHubMenuOpen(false);
+        (ownerDoc.getElementById('hubMoreMenuBtn') as HTMLElement | null)?.focus?.();
+      }
+    };
+    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
+    ownerDoc.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
+      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [hubMenuOpen]);
 
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -906,36 +932,8 @@ const HubStoreScreen: React.FC = () => {
             </span>
           </div>
 
-          {/* Zone 3: Theme Switch + Refresh Action + LAN Logout */}
+          {/* Zone 3: Refresh Action + Compact ··· Overflow Menu (ThemeSwitch, Diagnostics, LAN Logout) */}
           <div className="hg-topbar-actions">
-            <ThemeSwitch />
-            {capabilities.entryMode === 'lan-direct' &&
-              !requiresLanLogin &&
-              Boolean(sessionToken) &&
-              !isPreview && (
-                <button
-                  id="lanLogoutBtn"
-                  type="button"
-                  className="hg-btn hg-btn-glass hg-btn-refresh"
-                  aria-label="退出登录"
-                  onClick={() => void handleLanLogout()}
-                >
-                  <HyperGlassIcon name="logout" size={15} />
-                  <span className="hg-refresh-text">退出登录</span>
-                </button>
-              )}
-            {!requiresLanLogin && (
-              <button
-                id="diagnosticsBtn"
-                type="button"
-                className="hg-btn hg-btn-glass hg-btn-refresh"
-                aria-label="导出诊断信息"
-                onClick={() => handleOpenDiagnostics('diagnosticsBtn')}
-              >
-                <HyperGlassIcon name="diagnostics" size={15} />
-                <span className="hg-refresh-text">诊断导出</span>
-              </button>
-            )}
             <button
               id="refreshBtn"
               type="button"
@@ -951,6 +949,76 @@ const HubStoreScreen: React.FC = () => {
               />
               <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新状态'}</span>
             </button>
+
+            <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef}>
+              <button
+                id="hubMoreMenuBtn"
+                data-testid="hg-hub-more-btn"
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-topbar-compact"
+                aria-haspopup="menu"
+                aria-expanded={hubMenuOpen}
+                aria-label="更多操作"
+                onClick={() => setHubMenuOpen((prev) => !prev)}
+              >
+                <HyperGlassIcon name="more-horizontal" size={18} />
+              </button>
+
+              {hubMenuOpen && (
+                <div
+                  className="hg-topbar-menu-popover"
+                  role="menu"
+                  aria-label="插件中心更多操作"
+                  data-testid="hg-hub-more-menu"
+                >
+                  <div className="hg-menu-theme-section">
+                    <div className="hg-menu-section-label">主题切换</div>
+                    <ThemeSwitch className="hg-menu-theme-switch" />
+                  </div>
+
+                  {!requiresLanLogin && (
+                    <>
+                      <div className="hg-card-menu-divider" role="separator" />
+                      <button
+                        id="diagnosticsBtn"
+                        type="button"
+                        role="menuitem"
+                        className="hg-card-menu-item"
+                        onClick={() => {
+                          setHubMenuOpen(false);
+                          handleOpenDiagnostics('hubMoreMenuBtn');
+                        }}
+                      >
+                        <HyperGlassIcon name="diagnostics" size={15} />
+                        <span>导出诊断信息</span>
+                      </button>
+                    </>
+                  )}
+
+                  {capabilities.entryMode === 'lan-direct' &&
+                    !requiresLanLogin &&
+                    Boolean(sessionToken) &&
+                    !isPreview && (
+                      <>
+                        <div className="hg-card-menu-divider" role="separator" />
+                        <button
+                          id="lanLogoutBtn"
+                          type="button"
+                          role="menuitem"
+                          className="hg-card-menu-item hg-card-menu-item-danger"
+                          onClick={() => {
+                            setHubMenuOpen(false);
+                            void handleLanLogout();
+                          }}
+                        >
+                          <HyperGlassIcon name="logout" size={15} />
+                          <span>退出登录</span>
+                        </button>
+                      </>
+                    )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -1139,10 +1207,14 @@ const HubStoreScreen: React.FC = () => {
                 </div>
 
                 <div className="hg-diagnostics-controls">
-                  <label className="hg-diagnostics-toggle" htmlFor="hg-diag-include-logs">
+                  <label
+                    className="hg-check-label hg-diagnostics-toggle"
+                    htmlFor="hg-diag-include-logs"
+                  >
                     <input
                       id="hg-diag-include-logs"
                       type="checkbox"
+                      className="hg-check-input"
                       checked={diagnosticsIncludeLogs}
                       disabled={diagnosticsLoading}
                       onChange={(e) => {
@@ -1151,6 +1223,9 @@ const HubStoreScreen: React.FC = () => {
                         void loadDiagnosticsSnapshot(next);
                       }}
                     />
+                    <span className="hg-check-box" aria-hidden="true">
+                      {diagnosticsIncludeLogs ? '✓' : ''}
+                    </span>
                     <span>附带受管服务最近 60 分钟警告/错误日志（默认关闭，导出前二次脱敏）</span>
                   </label>
                   <button
