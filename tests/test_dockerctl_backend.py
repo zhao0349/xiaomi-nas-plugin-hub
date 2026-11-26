@@ -1138,6 +1138,58 @@ class DockerCtlBackendTest(unittest.TestCase):
                         dk.deploy_compose_stack(stack_name="red-line", yaml_text=bad_yml, confirm_host_privilege=True)
                     self.assertEqual(ctx_red.exception.code, exp_code)
 
+            with self.subTest("enabled_preserves_plain_volume_ownership_and_parent_dir_warnings"):
+                existing_volumes["xmhub_plain-vol_appdata"] = {
+                    "Labels": {"io.xiaomi.pluginhub.managed": "true", "io.xiaomi.pluginhub.stack": "other-stack", "io.xiaomi.pluginhub.owner": "u10001"},
+                    "Options": {},
+                }
+                plain_vol_yaml = (
+                    "name: plain-vol\n"
+                    "services:\n"
+                    "  app:\n"
+                    "    image: alpine:3.20\n"
+                    "    volumes:\n"
+                    "      - appdata:/data\n"
+                    "volumes:\n"
+                    "  appdata:\n"
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_unowned_en:
+                    dk.deploy_compose_stack(stack_name="plain-vol", yaml_text=plain_vol_yaml)
+                self.assertEqual(ctx_unowned_en.exception.code, "UNOWNED_DOCKER_VOLUME")
+
+                existing_volumes["ext_bak_vol"] = {"Labels": {}, "Options": {"device": "/nas/pool0/u10001/bak"}}
+                ext_bak_yaml = (
+                    "name: ext-bak\n"
+                    "services:\n"
+                    "  app:\n"
+                    "    image: alpine:3.20\n"
+                    "    volumes:\n"
+                    "      - ext_bak_vol:/ext\n"
+                    "volumes:\n"
+                    "  ext_bak_vol:\n"
+                    "    external: true\n"
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_ext_bak:
+                    dk.deploy_compose_stack(stack_name="ext-bak", yaml_text=ext_bak_yaml, confirm_host_privilege=True)
+                self.assertEqual(ctx_ext_bak.exception.code, "PROTECTED_HOST_PATH_DENIED")
+
+                parent_yaml = (
+                    "name: parent-warn\n"
+                    "services:\n"
+                    "  app:\n"
+                    "    image: alpine:3.20\n"
+                    "    volumes:\n"
+                    "      - /data:/host-data:ro\n"
+                    "      - /nas/pool0/u10001:/host-owner:ro\n"
+                )
+                with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_parent:
+                    dk.deploy_compose_stack(stack_name="parent-warn", yaml_text=parent_yaml)
+                hb_finding = next(f for f in ctx_parent.exception.findings if f["category"] == "host_bind_mounts")
+                self.assertTrue(hb_finding["highRisk"])
+                joined_hb = "\n".join(hb_finding["items"])
+                self.assertIn("包含受保护路径 /data/docker", joined_hb)
+                self.assertIn("包含受保护路径 /nas/pool0/*/bak", joined_hb)
+
             with self.subTest("queued_host_privilege_deploy_aborts_if_revoked_before_execution"):
                 dk.host_privilege.enable_cli()
                 queued_yaml = "name: queued-priv\nservices:\n  app:\n    image: alpine:3.20\n    privileged: true\n"

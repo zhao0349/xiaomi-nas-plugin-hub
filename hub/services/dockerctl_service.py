@@ -1440,6 +1440,8 @@ def _is_high_risk_host_mount(
         return True
     if owner_id and low in (f"/nas/pool0/{owner_id.lower()}", f"/nas/pool0/{owner_id.lstrip('u').lower()}"):
         return True
+    if re.fullmatch(r"/nas/pool0/[^/]+", low):
+        return True
     return any(
         low.startswith(prefix)
         for prefix in (
@@ -1452,6 +1454,17 @@ def _is_high_risk_host_mount(
             "/dev/",
         )
     )
+
+
+def _protected_parent_exposure_note(norm_path: str) -> str:
+    low = norm_path.lower()
+    if low == "/":
+        return "（注意：该父级目录包含受保护路径 /data/docker 与 /nas/pool0/*/bak）"
+    if low == "/data":
+        return "（注意：该父级目录包含受保护路径 /data/docker）"
+    if low in ("/nas", "/nas/pool0") or re.fullmatch(r"/nas/pool0/[^/]+", low):
+        return "（注意：该父级目录包含受保护路径 /nas/pool0/*/bak）"
+    return ""
 
 
 def _assert_no_control_chars(node: Any, *, field_name: str) -> None:
@@ -1630,9 +1643,10 @@ def _audit_and_rewrite_service_volume(
             if consistency_opt is not None:
                 out_host_bind["consistency"] = consistency_opt
             if findings is not None:
+                note = _protected_parent_exposure_note(norm_host)
                 findings.add(
                     "host_bind_mounts",
-                    f"{svc_name}: {norm_host} -> {dst_spec}{mode_suffix}",
+                    f"{svc_name}: {norm_host} -> {dst_spec}{mode_suffix}{note}",
                     high_risk=_is_high_risk_host_mount(
                         norm_host,
                         mode_tokens=mode_tokens,
@@ -1798,9 +1812,10 @@ def _audit_and_rewrite_service_volume(
                 out_host_bind["consistency"] = consistency_val
             if findings is not None:
                 ro_tag = ":ro" if out_host_bind.get("read_only") else ""
+                note = _protected_parent_exposure_note(norm_host)
                 findings.add(
                     "host_bind_mounts",
-                    f"{svc_name}: {norm_host} -> {target}{ro_tag}",
+                    f"{svc_name}: {norm_host} -> {target}{ro_tag}{note}",
                     high_risk=_is_high_risk_host_mount(
                         norm_host,
                         mode_tokens=bind_tokens,
@@ -2087,9 +2102,10 @@ def _audit_compose_top_volumes(
                                     "SYSTEM_MOUNT_DENIED",
                                     "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
                                 ) from exc
+                            note = _protected_parent_exposure_note(norm_dev_host)
                             findings.add(
                                 "host_bind_mounts",
-                                f"volumes.{v_name}.driver_opts.device: {norm_dev_host}",
+                                f"volumes.{v_name}.driver_opts.device: {norm_dev_host}{note}",
                                 high_risk=_is_high_risk_host_mount(
                                     norm_dev_host,
                                     owner_id=sandbox.owner_id,
@@ -4760,6 +4776,34 @@ class DockerCtlBackend:
             "images": self.list_images("pulled_desc", prune_missing_meta=True),
         }
 
+    def _volume_cfg_declares_host_privilege(self, v_cfg: dict[str, Any]) -> bool:
+        drv = str(v_cfg.get("driver") or "").strip().lower()
+        if drv and drv != "local":
+            return True
+        drv_opts = v_cfg.get("driver_opts")
+        if not isinstance(drv_opts, dict) or not drv_opts:
+            return False
+        if set(drv_opts.keys()) - {"type", "o", "device"}:
+            return True
+        opt_type = drv_opts.get("type")
+        if opt_type is not None and (not isinstance(opt_type, str) or opt_type.strip().lower() != "none"):
+            return True
+        opt_o = drv_opts.get("o")
+        if opt_o is not None:
+            if not isinstance(opt_o, str) or not opt_o.strip():
+                return True
+            toks = [tok.strip().lower() for tok in opt_o.split(",") if tok.strip()]
+            if not toks or "bind" not in toks or any(tok not in ("bind", "ro", "rw") for tok in toks):
+                return True
+        raw_dev = drv_opts.get("device")
+        if not isinstance(raw_dev, str) or not raw_dev.strip():
+            return True
+        try:
+            self.sandbox.normalize_logical_and_host_path(_unescape_compose_dollars(raw_dev))
+        except SecurityBoundaryError:
+            return True
+        return False
+
     def _verify_compose_volume_ownership(
         self,
         stack_name: str,
@@ -4773,9 +4817,12 @@ class DockerCtlBackend:
         for _alias, v_cfg in top_vols.items():
             if not isinstance(v_cfg, dict):
                 continue
-            vol_name = str(v_cfg.get("name") or "").strip()
+            is_external = bool(v_cfg.get("external"))
+            expected_managed_name = f"xmhub_{stack_name}_{_alias}"
+            vol_name = str(v_cfg.get("name") or (_alias if is_external else "")).strip()
             if not vol_name:
                 continue
+            is_external_or_custom = is_external or (vol_name != expected_managed_name)
             rc, out, err = self.cmd_runner(
                 [self.docker_bin, "volume", "inspect", "--format", "{{json .}}", vol_name],
                 15.0,
@@ -4799,7 +4846,7 @@ class DockerCtlBackend:
                     f"Docker 卷 ({vol_name}) 元数据异常，已拒绝挂载",
                 )
             opts = vol_info.get("Options") if isinstance(vol_info.get("Options"), dict) else {}
-            if allow_host_privilege:
+            if allow_host_privilege and is_external_or_custom:
                 if opts and isinstance(opts.get("device"), str) and opts["device"].strip():
                     _assert_not_protected_host_path(
                         opts["device"],
@@ -4817,6 +4864,14 @@ class DockerCtlBackend:
                     "UNOWNED_DOCKER_VOLUME",
                     f"Docker 命名卷 {vol_name} 已存在但不归属当前编排栈 ({stack_name})，拒绝跨项目挂载",
                 )
+            if allow_host_privilege and self._volume_cfg_declares_host_privilege(v_cfg):
+                if opts and isinstance(opts.get("device"), str) and opts["device"].strip():
+                    _assert_not_protected_host_path(
+                        opts["device"],
+                        self.sandbox,
+                        allow_host_privilege=True,
+                    )
+                continue
             if opts:
                 opt_type = opts.get("type")
                 if opt_type is not None and (
@@ -4940,7 +4995,7 @@ class DockerCtlBackend:
         yaml_text: str,
         confirm_host_privilege: bool = False,
         _operation_id: str | None = None,
-        _preaudited: tuple[Any, ...] | None = None,
+        _preaudited: tuple[str, list[str], list[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         cleaned_stack = (stack_name or "").strip().lower()
         if not STACK_NAME_RE.fullmatch(cleaned_stack):
@@ -4954,14 +5009,9 @@ class DockerCtlBackend:
         pre_findings: list[dict[str, Any]] = []
         pre_allow_priv: bool | None = None
         if _preaudited is not None:
-            if len(_preaudited) == 4:
-                pre_safe, raw_pending, raw_findings, pre_allow_priv = _preaudited
-                pre_pending = list(raw_pending)
-                pre_findings = list(raw_findings)
-            else:
-                pre_safe, raw_pending = _preaudited
-                pre_pending = list(raw_pending)
-                pre_allow_priv = False
+            pre_safe, raw_pending, raw_findings, pre_allow_priv = _preaudited
+            pre_pending = list(raw_pending)
+            pre_findings = list(raw_findings)
         else:
             pre_safe, pre_pending, pre_findings, pre_allow_priv = self._audit_compose_for_deploy(
                 stack_name=cleaned_stack,
