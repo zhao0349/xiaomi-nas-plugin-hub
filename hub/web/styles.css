@@ -657,9 +657,13 @@ input[type="radio"] {
 }
 
 .hg-coexistence-label {
+  display: inline-flex;
+  align-items: center;
   font-weight: 600;
+  line-height: 1;
   color: var(--text-primary);
   flex-shrink: 0;
+  transform: translateY(-0.5px);
 }
 
 .hg-official-pills {
@@ -696,8 +700,10 @@ input[type="radio"] {
 .hg-official-normal-pill {
   display: inline-flex;
   align-items: center;
+  box-sizing: border-box;
+  height: 26px;
   gap: 6px;
-  padding: 2px 3px 2px 10px;
+  padding: 0 4px 0 10px;
   border-radius: 999px;
   background-color: var(--official-normal-pill-bg);
   background-image: none;
@@ -706,27 +712,33 @@ input[type="radio"] {
   color: var(--status-ok-text);
   font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1;
 }
 
-.hg-official-normal-label {
+.hg-official-normal-label,
+.hg-official-abnormal-label {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
   white-space: nowrap;
+  transform: translateY(-0.5px);
 }
 
 .hg-official-count-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 22px;
-  min-width: 30px;
-  padding: 0 9px;
+  box-sizing: border-box;
+  height: 18px;
+  min-width: 22px;
+  padding: 0 6px 2px;
   border-radius: 999px;
   border: none;
   background-color: var(--official-normal-count-bg);
   background-image: none;
   box-shadow: none;
   color: var(--official-normal-count-text);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
@@ -750,8 +762,10 @@ input[type="radio"] {
 .hg-official-abnormal-pill {
   display: inline-flex;
   align-items: center;
+  box-sizing: border-box;
+  height: 26px;
   gap: 6px;
-  padding: 4px 11px;
+  padding: 0 10px;
   border-radius: 999px;
   background-color: var(--official-abnormal-pill-bg);
   background-image: none;
@@ -760,7 +774,7 @@ input[type="radio"] {
   color: var(--official-abnormal-pill-text);
   font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1;
   white-space: nowrap;
 }
 
@@ -2814,10 +2828,15 @@ input[type="radio"] {
     font-size: 12.5px;
   }
 
+  .hg-official-normal-pill,
+  .hg-official-abnormal-pill {
+    height: 28px;
+  }
+
   .hg-official-count-btn {
-    min-height: 26px;
-    min-width: 34px;
-    padding: 0 10px;
+    height: 20px;
+    min-width: 24px;
+    padding: 0 7px 2px;
   }
 
   .hg-main {

@@ -130,7 +130,7 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
             title={`${app.name}${app.version ? ` v${app.version}` : ''} · ${formatOfficialAppStatus(app.status)}（请在小米官方应用市场排查或启动）`}
           >
             <span className="hg-official-dot is-danger" aria-hidden="true" />
-            <span>异常：{app.name}</span>
+            <span className="hg-official-abnormal-label">异常：{app.name}</span>
           </span>
         ))}
 
