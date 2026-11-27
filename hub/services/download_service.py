@@ -3849,36 +3849,46 @@ class DownloadBackend:
         target: str,
         runner_fn: Callable[[str], dict[str, Any]],
         wait_timeout_sec: float | None = None,
+        on_finally: Callable[[], None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        op_id, done_event = self._create_engine_operation(kind=kind, target=target)
-        err_box: list[Exception] = []
-        res_box: list[dict[str, Any]] = []
-
-        def _worker() -> None:
-            try:
-                res = runner_fn(op_id)
-                res_box.append(res)
-                self._finish_engine_operation_success(op_id, res)
-            except Exception as exc:
-                err_box.append(exc)
-                self._finish_engine_operation_error(op_id, exc)
-            finally:
-                with self._engine_ops_lock:
-                    self._engine_op_threads.discard(threading.current_thread())
-
-        worker = threading.Thread(
-            target=_worker,
-            name=f"{self.provider_id}-{kind}-{op_id[-6:]}",
-            daemon=True,
-        )
-        with self._engine_ops_lock:
-            self._engine_op_threads.add(worker)
+        worker_started = False
         try:
-            worker.start()
-        except Exception as exc:
+            op_id, done_event = self._create_engine_operation(kind=kind, target=target)
+            err_box: list[Exception] = []
+            res_box: list[dict[str, Any]] = []
+
+            def _worker() -> None:
+                try:
+                    res = runner_fn(op_id)
+                    res_box.append(res)
+                    self._finish_engine_operation_success(op_id, res)
+                except Exception as exc:
+                    err_box.append(exc)
+                    self._finish_engine_operation_error(op_id, exc)
+                finally:
+                    with self._engine_ops_lock:
+                        self._engine_op_threads.discard(threading.current_thread())
+                    if on_finally is not None:
+                        on_finally()
+
+            worker = threading.Thread(
+                target=_worker,
+                name=f"{self.provider_id}-{kind}-{op_id[-6:]}",
+                daemon=True,
+            )
             with self._engine_ops_lock:
-                self._engine_op_threads.discard(worker)
-            self._finish_engine_operation_error(op_id, exc)
+                self._engine_op_threads.add(worker)
+            try:
+                worker.start()
+                worker_started = True
+            except Exception as exc:
+                with self._engine_ops_lock:
+                    self._engine_op_threads.discard(worker)
+                self._finish_engine_operation_error(op_id, exc)
+                raise
+        except Exception:
+            if not worker_started and on_finally is not None:
+                on_finally()
             raise
 
         effective_wait = (
@@ -4239,28 +4249,32 @@ class DownloadBackend:
         image_ref: str = "",
         mirror_prefix: str = "",
         _operation_id: str | None = None,
+        _lock_held: bool = False,
     ) -> dict[str, Any]:
         final_image = self._resolve_deploy_image(image_ref=image_ref, mirror_prefix=mirror_prefix)
         spec = self._engine_spec()
         cname = str(spec["containerName"])
-        owns_op = _operation_id is None
-        if owns_op:
-            op_id, _ = self._create_engine_operation(kind="engine_deploy", target=final_image)
-        else:
-            op_id = _operation_id
+        if not _lock_held:
+            acquired = self._engine_mutation_lock.acquire(blocking=False)
+            if not acquired:
+                active_view = self._find_active_engine_operation()
+                raise OperationConflictError(
+                    "ENGINE_OP_BUSY",
+                    "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
 
-        acquired = self._engine_mutation_lock.acquire(blocking=False)
-        if not acquired:
-            active_view = self._find_active_engine_operation(exclude_op_id=op_id)
-            exc = OperationConflictError(
-                "ENGINE_OP_BUSY",
-                "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
-                int(HTTPStatus.TOO_MANY_REQUESTS),
-                active_operation=active_view,
-            )
-            if owns_op:
-                self._finish_engine_operation_error(op_id, exc)
-            raise exc
+        op_id = _operation_id
+        owns_op = False
+        try:
+            if op_id is None:
+                op_id, _ = self._create_engine_operation(kind="engine_deploy", target=final_image)
+                owns_op = True
+        except Exception:
+            if not _lock_held:
+                self._engine_mutation_lock.release()
+            raise
 
         try:
             self._update_engine_operation_progress(
@@ -4445,11 +4459,12 @@ class DownloadBackend:
                 self._finish_engine_operation_success(op_id, res)
             return res
         except Exception as exc:
-            if owns_op:
+            if owns_op and op_id is not None:
                 self._finish_engine_operation_error(op_id, exc)
             raise
         finally:
-            self._engine_mutation_lock.release()
+            if not _lock_held:
+                self._engine_mutation_lock.release()
 
     def start_engine_deploy_operation(
         self,
@@ -4459,13 +4474,23 @@ class DownloadBackend:
         wait_timeout_sec: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         final_image = self._resolve_deploy_image(image_ref=image_ref, mirror_prefix=mirror_prefix)
+        if not self._engine_mutation_lock.acquire(blocking=False):
+            active_view = self._find_active_engine_operation()
+            raise OperationConflictError(
+                "ENGINE_OP_BUSY",
+                "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_engine_operation(
             kind="engine_deploy",
             target=final_image,
             wait_timeout_sec=wait_timeout_sec,
+            on_finally=self._engine_mutation_lock.release,
             runner_fn=lambda op_id: self.deploy_managed_engine(
                 image_ref=final_image,
                 _operation_id=op_id,
+                _lock_held=True,
             ),
         )
 

@@ -1600,15 +1600,35 @@ class DockerCtlBackendTest(unittest.TestCase):
                     st1, b1 = _http_post_json(f"{toks['base']}/api/images/pull", {"image": "alpine:3.20"}, post_h)
                     self.assertEqual(st1, 202)
                     self.assertTrue(pull_entered.wait(timeout=2.0))
-                    st2, b2 = _http_post_json(f"{toks['base']}/api/images/pull", {"image": "nginx:alpine", "waitTimeoutSec": 0.2}, post_h)
+                    with mock.patch.object(
+                        dockerctl_service,
+                        "save_operation_state_snapshot",
+                        wraps=dockerctl_service.save_operation_state_snapshot,
+                    ) as conflict_save_spy:
+                        st2, b2 = _http_post_json(f"{toks['base']}/api/images/pull", {"image": "nginx:alpine", "waitTimeoutSec": 0.2}, post_h)
+                        st2_up, b2_up = _http_post_json(
+                            f"{toks['base']}/api/compose/up",
+                            {"stackName": "blocked-stack", "yaml": "name: blocked-stack\nservices:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/Apps/blocked:/data\n", "waitTimeoutSec": 0.05},
+                            post_h,
+                        )
+                        self.assertEqual(conflict_save_spy.call_count, 0)
                     self.assertEqual((st2, b2["errorCode"], b2["activeOperation"]["operationId"]), (429, "PULL_IN_PROGRESS", b1["operationId"]))
+                    self.assertEqual((st2_up, b2_up["errorCode"], b2_up["activeOperation"]["operationId"]), (429, "PULL_IN_PROGRESS", b1["operationId"]))
+                    self.assertFalse(any(o.get("target") in ("nginx:alpine", "blocked-stack") for o in dk.list_operations()))
                     pull_release.set()
 
                     st_c1, bc1 = _http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "official", "waitTimeoutSec": 0.05}, post_h)
                     self.assertEqual(st_c1, 202)
                     self.assertTrue(dl_entered.wait(timeout=2.0))
-                    st_c2, bc2 = _http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "official", "waitTimeoutSec": 0.05}, post_h)
+                    with mock.patch.object(
+                        dockerctl_service,
+                        "save_operation_state_snapshot",
+                        wraps=dockerctl_service.save_operation_state_snapshot,
+                    ) as cmp_conflict_spy:
+                        st_c2, bc2 = _http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "official", "waitTimeoutSec": 0.05}, post_h)
+                        self.assertEqual(cmp_conflict_spy.call_count, 0)
                     self.assertEqual((st_c2, bc2["errorCode"], bc2["activeOperation"]["operationId"]), (429, "COMPOSE_ENGINE_BUSY", bc1["operationId"]))
+                    self.assertFalse(any(o.get("kind") == "compose_engine_install" and o.get("operationStatus") == "failed" for o in dk.list_operations()))
                     dl_release.set()
                 finally:
                     pull_release.set()

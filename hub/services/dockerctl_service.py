@@ -3770,33 +3770,43 @@ class DockerCtlBackend:
         target: str,
         wait_timeout_sec: float | None,
         runner_fn: Callable[[str], dict[str, Any]],
+        on_finally: Callable[[], None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        op_id, done_ev = self._create_operation(kind=kind, target=target)
-        sync_result_box: list[dict[str, Any] | None] = [None]
-        sync_exc_box: list[Exception | None] = [None]
-
-        def _worker() -> None:
-            try:
-                res = runner_fn(op_id)
-            except Exception as exc:
-                sync_exc_box[0] = exc
-                self._finish_operation_error(op_id, exc)
-            else:
-                sync_result_box[0] = res
-                self._finish_operation_success(op_id, res)
-            finally:
-                with self._ops_lock:
-                    self._op_threads.discard(threading.current_thread())
-
-        th = threading.Thread(target=_worker, name=f"dockerctl-op-{op_id}", daemon=True)
-        with self._ops_lock:
-            self._op_threads.add(th)
+        worker_started = False
         try:
-            th.start()
-        except Exception as exc:
+            op_id, done_ev = self._create_operation(kind=kind, target=target)
+            sync_result_box: list[dict[str, Any] | None] = [None]
+            sync_exc_box: list[Exception | None] = [None]
+
+            def _worker() -> None:
+                try:
+                    res = runner_fn(op_id)
+                except Exception as exc:
+                    sync_exc_box[0] = exc
+                    self._finish_operation_error(op_id, exc)
+                else:
+                    sync_result_box[0] = res
+                    self._finish_operation_success(op_id, res)
+                finally:
+                    with self._ops_lock:
+                        self._op_threads.discard(threading.current_thread())
+                    if on_finally is not None:
+                        on_finally()
+
+            th = threading.Thread(target=_worker, name=f"dockerctl-op-{op_id}", daemon=True)
             with self._ops_lock:
-                self._op_threads.discard(th)
-            self._finish_operation_error(op_id, exc)
+                self._op_threads.add(th)
+            try:
+                th.start()
+                worker_started = True
+            except Exception as exc:
+                with self._ops_lock:
+                    self._op_threads.discard(th)
+                self._finish_operation_error(op_id, exc)
+                raise
+        except Exception:
+            if not worker_started and on_finally is not None:
+                on_finally()
             raise
 
         wait_sec = (
@@ -4439,6 +4449,7 @@ class DockerCtlBackend:
         confirm_host_privilege: bool = False,
         confirmed_sha256: str = "",
         _operation_id: str | None = None,
+        _lock_held: bool = False,
     ) -> dict[str, Any]:
         mode, target_url, requested_sha256, norm_confirmed_sha = self._validate_compose_install_request(
             source_mode=source_mode,
@@ -4448,29 +4459,29 @@ class DockerCtlBackend:
             confirmed_sha256=confirmed_sha256,
         )
 
-        owns_op = _operation_id is None
-        if owns_op:
-            op_id, _ = self._create_operation(kind="compose_engine_install", target=mode)
-        else:
-            op_id = _operation_id
+        if not _lock_held:
+            acquired = self._compose_engine_lock.acquire(blocking=False)
+            if not acquired:
+                active_view = self._find_active_operation(kinds=("compose_engine_install",))
+                raise OperationConflictError(
+                    "COMPOSE_ENGINE_BUSY",
+                    "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
 
-        acquired = self._compose_engine_lock.acquire(blocking=False)
-        if not acquired:
-            active_view = self._find_active_operation(
-                kinds=("compose_engine_install",),
-                exclude_op_id=op_id,
-            )
-            exc = OperationConflictError(
-                "COMPOSE_ENGINE_BUSY",
-                "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
-                int(HTTPStatus.TOO_MANY_REQUESTS),
-                active_operation=active_view,
-            )
-            if owns_op:
-                self._finish_operation_error(op_id, exc)
-            raise exc
-
+        op_id = _operation_id
+        owns_op = False
         tmp_bin: Path | None = None
+        try:
+            if op_id is None:
+                op_id, _ = self._create_operation(kind="compose_engine_install", target=mode)
+                owns_op = True
+        except Exception:
+            if not _lock_held:
+                self._compose_engine_lock.release()
+            raise
+
         try:
             self._update_operation_progress(
                 op_id,
@@ -4658,7 +4669,7 @@ class DockerCtlBackend:
                 self._finish_operation_success(op_id, res)
             return res
         except Exception as exc:
-            if owns_op:
+            if owns_op and op_id is not None:
                 self._finish_operation_error(op_id, exc)
             raise
         finally:
@@ -4668,7 +4679,8 @@ class DockerCtlBackend:
                         tmp_bin.unlink(missing_ok=True)
                 except OSError:
                     pass
-            self._compose_engine_lock.release()
+            if not _lock_held:
+                self._compose_engine_lock.release()
 
     def start_compose_engine_install_operation(
         self,
@@ -4687,10 +4699,19 @@ class DockerCtlBackend:
             confirm_host_privilege=confirm_host_privilege,
             confirmed_sha256=confirmed_sha256,
         )
+        if not self._compose_engine_lock.acquire(blocking=False):
+            active_view = self._find_active_operation(kinds=("compose_engine_install",))
+            raise OperationConflictError(
+                "COMPOSE_ENGINE_BUSY",
+                "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_operation(
             kind="compose_engine_install",
             target=mode,
             wait_timeout_sec=wait_timeout_sec,
+            on_finally=self._compose_engine_lock.release,
             runner_fn=lambda op_id: self.install_compose_engine(
                 source_mode=mode,
                 custom_url=custom_url,
@@ -4698,6 +4719,7 @@ class DockerCtlBackend:
                 confirm_host_privilege=confirm_host_privilege,
                 confirmed_sha256=confirmed_sha256,
                 _operation_id=op_id,
+                _lock_held=True,
             ),
         )
 
@@ -4879,27 +4901,30 @@ class DockerCtlBackend:
         combined = (out + ("\n" + err if err else "")).strip()
         return {"ok": True, "containerId": target, "logs": combined[-65536:]}
 
-    def pull_image(self, *, image_ref: str, _operation_id: str | None = None) -> dict[str, Any]:
+    def pull_image(
+        self,
+        *,
+        image_ref: str,
+        _operation_id: str | None = None,
+        _semaphore_held: bool = False,
+    ) -> dict[str, Any]:
         cleaned_ref = (image_ref or "").strip()
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
+        if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         op_id = _operation_id
         owns_op = False
-        if op_id is None:
-            op_id, _ = self._create_operation(kind="pull_image", target=cleaned_ref)
-            owns_op = True
         try:
-            if not self._pull_semaphore.acquire(timeout=0.01):
-                active_view = self._find_active_operation(
-                    kinds=("pull_image", "compose_up"),
-                    exclude_op_id=op_id,
-                )
-                raise OperationConflictError(
-                    "PULL_IN_PROGRESS",
-                    "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                    active_operation=active_view,
-                )
+            if op_id is None:
+                op_id, _ = self._create_operation(kind="pull_image", target=cleaned_ref)
+                owns_op = True
             try:
                 parser = DockerPullProgressParser()
                 last_emit = [0.0]
@@ -4973,15 +4998,16 @@ class DockerCtlBackend:
                     "operationId": op_id,
                     "operationStatus": "succeeded",
                 }
-            finally:
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                return res
+            except Exception as exc:
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+        finally:
+            if not _semaphore_held:
                 self._pull_semaphore.release()
-            if owns_op:
-                self._finish_operation_success(op_id, res)
-            return res
-        except Exception as exc:
-            if owns_op:
-                self._finish_operation_error(op_id, exc)
-            raise
 
     def start_pull_image_operation(
         self,
@@ -4992,11 +5018,24 @@ class DockerCtlBackend:
         cleaned_ref = (image_ref or "").strip()
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_operation(
             kind="pull_image",
             target=cleaned_ref,
             wait_timeout_sec=wait_timeout_sec,
-            runner_fn=lambda op_id: self.pull_image(image_ref=cleaned_ref, _operation_id=op_id),
+            on_finally=self._pull_semaphore.release,
+            runner_fn=lambda op_id: self.pull_image(
+                image_ref=cleaned_ref,
+                _operation_id=op_id,
+                _semaphore_held=True,
+            ),
         )
 
     def remove_image(self, *, image_ref: str) -> dict[str, Any]:
@@ -5266,6 +5305,7 @@ class DockerCtlBackend:
         yaml_text: str,
         confirm_host_privilege: bool = False,
         _operation_id: str | None = None,
+        _semaphore_held: bool = False,
         _preaudited: tuple[str, list[str], list[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         cleaned_stack = (stack_name or "").strip().lower()
@@ -5290,25 +5330,23 @@ class DockerCtlBackend:
                 confirm_host_privilege=confirm_host_privilege,
             )
 
+        if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
+
         op_id = _operation_id
         owns_op = False
-        if op_id is None:
-            op_id, _ = self._create_operation(kind="compose_up", target=cleaned_stack)
-            owns_op = True
         try:
-            with self._get_stack_lock(cleaned_stack):
-                if not self._pull_semaphore.acquire(timeout=0.01):
-                    active_view = self._find_active_operation(
-                        kinds=("pull_image", "compose_up"),
-                        exclude_op_id=op_id,
-                    )
-                    raise OperationConflictError(
-                        "PULL_IN_PROGRESS",
-                        "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
-                        int(HTTPStatus.TOO_MANY_REQUESTS),
-                        active_operation=active_view,
-                    )
-                try:
+            if op_id is None:
+                op_id, _ = self._create_operation(kind="compose_up", target=cleaned_stack)
+                owns_op = True
+            try:
+                with self._get_stack_lock(cleaned_stack):
                     self._update_operation_progress(
                         op_id,
                         stage="校验 Compose 配置与安全策略",
@@ -5497,22 +5535,23 @@ class DockerCtlBackend:
                             except (OSError, SecurityBoundaryError):
                                 pass
                         raise
-                finally:
-                    self._pull_semaphore.release()
-            res = {
-                "ok": True,
-                "stackName": cleaned_stack,
-                "composeStacks": self.list_compose_stacks(),
-                "operationId": op_id,
-                "operationStatus": "succeeded",
-            }
-            if owns_op:
-                self._finish_operation_success(op_id, res)
-            return res
-        except Exception as exc:
-            if owns_op:
-                self._finish_operation_error(op_id, exc)
-            raise
+                res = {
+                    "ok": True,
+                    "stackName": cleaned_stack,
+                    "composeStacks": self.list_compose_stacks(),
+                    "operationId": op_id,
+                    "operationStatus": "succeeded",
+                }
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                return res
+            except Exception as exc:
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+        finally:
+            if not _semaphore_held:
+                self._pull_semaphore.release()
 
     def start_compose_deploy_operation(
         self,
@@ -5534,15 +5573,25 @@ class DockerCtlBackend:
             yaml_text=yaml_text,
             confirm_host_privilege=confirm_host_privilege,
         )
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_operation(
             kind="compose_up",
             target=cleaned_stack,
             wait_timeout_sec=wait_timeout_sec,
+            on_finally=self._pull_semaphore.release,
             runner_fn=lambda op_id: self.deploy_compose_stack(
                 stack_name=cleaned_stack,
                 yaml_text=yaml_text,
                 confirm_host_privilege=confirm_host_privilege,
                 _operation_id=op_id,
+                _semaphore_held=True,
                 _preaudited=(safe_yaml, pending_host_dirs, findings, allow_priv),
             ),
         )

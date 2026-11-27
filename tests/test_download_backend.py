@@ -799,8 +799,15 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual((st1, b1["accepted"], b1["operationStatus"]), (202, True, "running"))
                 self.assertTrue(pull_entered.wait(timeout=2.0))
 
-                st2, b2 = _http_req(f"{base}/api/engine/deploy", post_h, {"image": "lscr.io/linuxserver/qbittorrent:latest", "waitTimeoutSec": 0.05})
+                with mock.patch.object(
+                    dl_mod,
+                    "save_operation_state_snapshot",
+                    wraps=dl_mod.save_operation_state_snapshot,
+                ) as dl_conflict_spy:
+                    st2, b2 = _http_req(f"{base}/api/engine/deploy", post_h, {"image": "lscr.io/linuxserver/qbittorrent:latest", "waitTimeoutSec": 0.05})
+                    self.assertEqual(dl_conflict_spy.call_count, 0)
                 self.assertEqual((st2, b2["errorCode"], b2["activeOperation"]["operationId"]), (429, "ENGINE_OP_BUSY", b1["operationId"]))
+                self.assertFalse(any(o.get("operationStatus") == "failed" for o in qb.list_engine_operations()))
 
                 st_status, b_status = _http_req(f"{base}/api/status?filter=all", get_h)
                 self.assertEqual(st_status, 200)
