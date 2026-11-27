@@ -149,8 +149,8 @@ def canonicalize_directory(raw_path: str | Path) -> Path:
         raise LocalPathSecurityError("PATH_UNAVAILABLE", f"无法解析目录路径: {exc}") from exc
 
     # Verify every ancestor component from anchor/drive root down is not a symlink or reparse point
-    cur = Path(resolved.anchor) if resolved.anchor else resolved
-    for part in resolved.parts[1:] if resolved.anchor else resolved.parts:
+    cur = Path(p.anchor)
+    for part in p.parts[1:]:
         cur = cur / part
         if is_reparse_or_symlink(cur):
             raise LocalPathSecurityError("REPARSE_POINT_DENIED", f"目录路径包含不受支持的链接或重解析点: {cur}")
@@ -169,7 +169,8 @@ def canonicalize_directory(raw_path: str | Path) -> Path:
 def is_subpath(child: Path, root: Path) -> bool:
     try:
         c_norm = os.path.normcase(os.path.realpath(child))
-        r_norm = os.path.normcase(os.path.realpath(root))
+        # root is the canonical path recorded at authorization time.
+        r_norm = os.path.normcase(os.path.abspath(root))
         return os.path.commonpath([c_norm, r_norm]) == r_norm
     except (ValueError, OSError):
         return False
@@ -202,7 +203,7 @@ def safe_open_regular_file(root_dir: Path, file_path: Path) -> tuple[int, os.sta
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise LocalPathSecurityError("NON_REGULAR_FILE", "打开目标不是常规文件")
-        if os.name != "nt" and (fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev):
+        if not os.path.samestat(fst, lst):
             raise LocalPathSecurityError("PATH_RACE_DETECTED", "文件在打开瞬间被替换")
         if not is_subpath(file_path, root_dir):
             raise LocalPathSecurityError("PATH_ESCAPE", "路径校验逃逸")

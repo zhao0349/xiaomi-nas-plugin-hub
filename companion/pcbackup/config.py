@@ -142,13 +142,38 @@ class CompanionConfig:
     autostartEnabled: bool = False
     firstCloseNotified: bool = False
 
+    def resolve_authorized_source(self, source_id: str) -> AuthorizedSource:
+        for src in self.authorizedSources:
+            if src.sourceId == source_id:
+                if src.revoked:
+                    raise LocalPathSecurityError("SOURCE_REVOKED", f"目录 {src.label} 在本机已撤销授权")
+                return src
+        raise LocalPathSecurityError("SOURCE_NOT_AUTHORIZED", f"目录标识 {source_id} 未在本机授权")
+
 
 class CompanionConfigStore:
     """Atomic JSON persistence for companion settings and local directory authority."""
 
     def __init__(self, config_file: Path) -> None:
         self.config_file = Path(config_file)
-        self.config = self._load()
+        self._revision = self._file_revision()
+        self._config = self._load()
+
+    def _file_revision(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.config_file.stat()
+        except FileNotFoundError:
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size
+
+    @property
+    def config(self) -> CompanionConfig:
+        # The GUI, daemon and CLI share one atomically replaced configuration.
+        revision = self._file_revision()
+        if revision != self._revision:
+            self._config = self._load()
+            self._revision = revision
+        return self._config
 
     def _default_device_name(self) -> str:
         try:
@@ -209,7 +234,7 @@ class CompanionConfigStore:
         return cfg
 
     def save(self) -> None:
-        doc = asdict(self.config)
+        doc = asdict(self._config)
         encoded = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         atomic_write_bytes(self.config_file, encoded, mode=0o600)
 
@@ -244,9 +269,4 @@ class CompanionConfigStore:
         raise LocalPathSecurityError("SOURCE_NOT_FOUND", f"未找到已授权目录 {source_id}")
 
     def resolve_authorized_source(self, source_id: str) -> AuthorizedSource:
-        for src in self.config.authorizedSources:
-            if src.sourceId == source_id:
-                if src.revoked:
-                    raise LocalPathSecurityError("SOURCE_REVOKED", f"目录 {src.label} 在本机已撤销授权")
-                return src
-        raise LocalPathSecurityError("SOURCE_NOT_AUTHORIZED", f"目录标识 {source_id} 未在本机授权")
+        return self.config.resolve_authorized_source(source_id)

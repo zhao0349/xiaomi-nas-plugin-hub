@@ -84,7 +84,7 @@ SCHEDULE_LABELS: dict[str, str] = {
     "15m": "每 15 分钟增量同步",
     "1h": "每 1 小时增量同步",
     "6h": "每 6 小时增量同步",
-    "24h": "每日凌晨增量同步",
+    "24h": "每 24 小时增量同步",
 }
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -731,7 +731,7 @@ class PcBackupBackend:
             "sourcePath": merged["sourcePath"],
             "nasTargetPath": merged["nasTargetPath"],
             "schedule": merged.get("schedule", "6h"),
-            "scheduleLabel": merged["scheduleLabel"],
+            "scheduleLabel": SCHEDULE_LABELS.get(merged.get("schedule"), merged["scheduleLabel"]),
             "addedFiles": _safe_int(merged.get("addedFiles", 0), 0) or 0,
             "modifiedFiles": _safe_int(merged.get("modifiedFiles", 0), 0) or 0,
             "unchangedFiles": _safe_int(merged.get("unchangedFiles", 0), 0) or 0,
@@ -3498,6 +3498,7 @@ class PcBackupBackend:
             job["activeSessionId"] = None
             job["lastCommittedSessionId"] = session_id
             job["lastCommittedGeneration"] = new_generation
+            job["lastCommittedRunId"] = self._live_job_overlay.get(job_id, {}).get("runId") or job.get("runId")
 
             total = (
                 sum(int(effective_target_manifest[p]["size"]) for p in effective_upload_paths)
@@ -3505,11 +3506,14 @@ class PcBackupBackend:
                 else int(sess["totalBytes"])
             )
             job["percent"] = 100
-            job["serverConfirmedCompleted"] = True
-            job["status"] = "completed"
-            job["phase"] = "completed"
+            job["serverConfirmedCompleted"] = not active_excludes
+            job["status"] = "completed_with_warnings" if active_excludes else "completed"
+            job["phase"] = job["status"]
             job["transferredBytesText"] = f"{format_bytes_human(total)} / {format_bytes_human(total)}"
-            job["lastSyncAt"] = "刚刚完成 · 增量落盘与 SHA-256 校验通过"
+            job["lastSyncAt"] = (
+                f"本批已提交，{len(active_excludes)} 个文件未备份"
+                if active_excludes else "刚刚完成 · 增量落盘与 SHA-256 校验通过"
+            )
             try:
                 self._persist_locked()
             except Exception:
@@ -3550,6 +3554,9 @@ class PcBackupBackend:
             self._verify_job_ownership_locked(job, auth_device_id)
             prev_job = copy.deepcopy(job)
             boundary_persist = False
+            nas_paused = job.get("status") == "paused"
+            if nas_paused and phase not in ("paused", "queued"):
+                raise SecurityBoundaryError("JOB_PAUSED", "任务已在 NAS 暂停", int(HTTPStatus.CONFLICT))
 
             eff_phase = phase
             cleaned_summary: dict[str, Any] | None = None
@@ -3606,10 +3613,24 @@ class PcBackupBackend:
                 updates["addedFiles"] = cleaned_summary["backedUp"]
                 updates["unchangedFiles"] = cleaned_summary["unchanged"]
 
-            if eff_phase in ("completed", "completed_with_warnings", "failed"):
+            if eff_phase == "completed" and (
+                not job.get("serverConfirmedCompleted")
+                or job.get("activeSessionId")
+                or run_id != job.get("lastCommittedRunId")
+            ):
+                raise SecurityBoundaryError(
+                    "COMMIT_REQUIRED", "NAS 尚未确认本次备份提交", int(HTTPStatus.CONFLICT)
+                )
+            if nas_paused:
+                updates = {"phase": "paused"}
+                if local_paused is not None:
+                    updates["localPaused"] = local_paused
+                boundary_persist = True
+            elif eff_phase in ("completed", "completed_with_warnings", "failed"):
                 boundary_persist = True
                 updates["status"] = eff_phase
-                updates["serverConfirmedCompleted"] = bool(eff_phase == "completed")
+                if eff_phase != "completed":
+                    updates["serverConfirmedCompleted"] = False
             elif eff_phase == "paused":
                 boundary_persist = True
                 # Local pause updates phase="paused" + localPaused without altering NAS-side pause status.
@@ -3623,6 +3644,9 @@ class PcBackupBackend:
                     updates["status"] = "confirming"
             elif job.get("status") != "paused":
                 updates["status"] = "transferring"
+                if eff_phase == "scanning":
+                    boundary_persist = True
+                    updates["serverConfirmedCompleted"] = False
 
             if isinstance(command_ack, dict):
                 cmd_id = str(command_ack.get("id") or "").strip()

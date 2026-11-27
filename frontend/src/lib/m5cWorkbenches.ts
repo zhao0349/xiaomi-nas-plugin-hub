@@ -1032,12 +1032,12 @@ export interface PcBackupJobPresentation {
 }
 
 export function resolvePcBackupJobPresentation(job: PcBackupJobItem): PcBackupJobPresentation {
+  const phase = String(job.phase || job.status || 'queued');
   const progress = resolveTaskProgressPresentation(
     job.percent,
     job.serverConfirmedCompleted,
-    job.status,
+    phase === 'failed' ? 'error' : job.status,
   );
-  const phase = String(job.phase || job.status || 'queued');
 
   if (job.deviceRevoked) {
     return {
@@ -1076,9 +1076,9 @@ export function resolvePcBackupJobPresentation(job: PcBackupJobItem): PcBackupJo
   }
   if (phase === 'completed_with_warnings') {
     return {
-      badgeLabel: job.serverConfirmedCompleted ? '已完成（含跳过/提醒）' : '正在确认',
-      badgeTone: job.serverConfirmedCompleted ? 'warning' : 'primary',
-      progress,
+      badgeLabel: '本轮结束，有文件未备份',
+      badgeTone: 'warning',
+      progress: { ...progress, tone: 'warning', statusText: '请查看跳过或失败的文件', isIndeterminateConfirm: false },
     };
   }
   if (job.serverConfirmedCompleted) {

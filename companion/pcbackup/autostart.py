@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import APP_KEY
@@ -13,7 +14,10 @@ RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 def build_autostart_command() -> str:
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
+        executable = Path(sys.executable)
+        if executable.name.lower() == "xiaomi-pcbackup-cli.exe":
+            executable = executable.with_name("xiaomi-pcbackup-companion.exe")
+        return f'"{executable}"'
     return f'"{sys.executable}" -m companion.pcbackup gui'
 
 

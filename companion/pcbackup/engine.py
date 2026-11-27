@@ -98,6 +98,7 @@ class CompanionController:
         self._next_due_by_job: dict[str, float] = {}
         self._pending_triggers: dict[str, bool] = {}  # job_id -> full_verify
         self._active_job_id: str | None = None
+        self._active_authority: tuple[str, str] | None = None
         self._init_connection_state()
 
     def _init_connection_state(self) -> None:
@@ -419,23 +420,35 @@ class CompanionController:
             with self._lock:
                 paired = bool(self.config_store.config.deviceId)
             if paired and (now_mono - last_hb >= 25.0 or self._wake_event.is_set()):
+                self._wake_event.clear()
                 try:
                     self.run_sync_cycle(force=False)
                 except Exception as exc:
                     self.logger.warning("Background cycle warning: %s", exc)
                 last_hb = time.monotonic()
+            elif not paired:
+                self._wake_event.clear()
             self._wake_event.wait(timeout=5.0)
-            self._wake_event.clear()
 
     def _is_job_locally_paused(self, job_id: str) -> bool:
         with self._lock:
             cfg = self.config_store.config
             return cfg.globalLocalPaused or (job_id in cfg.localPausedJobs)
 
+    def _check_sync_allowed(self, job_id: str) -> None:
+        with self._lock:
+            cfg = self.config_store.config
+            if self._stop_event.is_set() or cfg.globalLocalPaused or job_id in cfg.localPausedJobs:
+                raise SyncPausedOrStoppedError("同步已暂停或伴侣正在退出")
+            if self._active_authority is not None:
+                device_id, source_id = self._active_authority
+                if cfg.deviceId != device_id:
+                    raise SyncPausedOrStoppedError("本机配对已变更")
+                cfg.resolve_authorized_source(source_id)
+
     def _call_with_retry(self, fn: Callable[[], Any], *, job_id: str) -> Any:
         for attempt in range(len(self.retry_delays) + 1):
-            if self._stop_event.is_set() or self._is_job_locally_paused(job_id):
-                raise SyncPausedOrStoppedError("任务已暂停或程序正在退出")
+            self._check_sync_allowed(job_id)
             try:
                 return fn()
             except (TlsPinMismatchError, RedirectDisallowedError):
@@ -475,8 +488,7 @@ class CompanionController:
             return
         offset = max(0, int(start_offset))
         while offset < scanned.size:
-            if self._stop_event.is_set() or self._is_job_locally_paused(job_id):
-                raise SyncPausedOrStoppedError("任务已暂停或程序正在退出")
+            self._check_sync_allowed(job_id)
             try:
                 fd, fst_before = safe_open_regular_file(root_dir, scanned.full_path)
             except (LocalPathSecurityError, OSError) as exc:
@@ -585,7 +597,7 @@ class CompanionController:
                 rel = futs[fut]
                 try:
                     fut.result()
-                except (SyncPausedOrStoppedError, TlsPinMismatchError, RedirectDisallowedError):
+                except (SyncPausedOrStoppedError, LocalPathSecurityError, TlsPinMismatchError, RedirectDisallowedError):
                     raise
                 except NasApiError as exc:
                     if exc.status == 401 or exc.error_code in ("DEVICE_REVOKED", "JOB_PAUSED"):
@@ -629,7 +641,10 @@ class CompanionController:
         job_id = str(job["id"])
         source_id = str(job.get("sourceId") or "").strip()
         pending_cmd = job.get("pendingCommand") if isinstance(job.get("pendingCommand"), dict) else None
-        cmd_id = str(pending_cmd.get("id") or "") if pending_cmd else ""
+        cmd_id = (
+            str(pending_cmd.get("id") or "")
+            if pending_cmd and pending_cmd.get("status") in ("dispatched", "running") else ""
+        )
         client = self._make_client()
 
         if self._is_job_locally_paused(job_id):
@@ -677,6 +692,7 @@ class CompanionController:
         started_at = int(time.time())
         with self._lock:
             self._active_job_id = job_id
+            self._active_authority = (str(job["deviceId"]), source_id)
         self._notify_listeners()
 
         try:
@@ -704,6 +720,7 @@ class CompanionController:
                 filter_patterns=filter_pats,
                 full_verify=full_verify,
                 stop_event=self._stop_event,
+                check_allowed=lambda: self._check_sync_allowed(job_id),
             )
             scanned_map: dict[str, ScannedFile] = {f.rel_path: f for f in scan_res.files}
             issues: list[ScanIssue] = list(scan_res.issues)
@@ -765,8 +782,7 @@ class CompanionController:
                 ]
 
             for b_idx, batch in enumerate(batches, start=1):
-                if self._stop_event.is_set() or self._is_job_locally_paused(job_id):
-                    raise SyncPausedOrStoppedError("任务已暂停或退出")
+                self._check_sync_allowed(job_id)
                 manifest_entries = [
                     {"relPath": f.rel_path, "size": f.size, "sha256": f.sha256}
                     for f in batch
@@ -839,7 +855,7 @@ class CompanionController:
                 percent=100 if final_phase != "failed" else 0,
                 transferred_bytes_text=f"{format_bytes_human(scan_res.total_bytes)} / {format_bytes_human(scan_res.total_bytes)}",
                 last_sync_at=final_msg,
-                command_ack={"id": cmd_id, "status": "completed"} if cmd_id else None,
+                command_ack={"id": cmd_id, "status": "rejected" if final_phase == "failed" else "completed"} if cmd_id else None,
                 report_summary=summary_doc,
                 run_id=run_id,
             )
@@ -894,6 +910,7 @@ class CompanionController:
         finally:
             with self._lock:
                 self._active_job_id = None
+                self._active_authority = None
             self._notify_listeners()
 
     def run_sync_cycle(
@@ -918,22 +935,23 @@ class CompanionController:
                 with self._lock:
                     trig_full = self._pending_triggers.pop(jid, None)
                 pending_cmd = job.get("pendingCommand") if isinstance(job.get("pendingCommand"), dict) else None
-                has_dispatched_cmd = bool(pending_cmd and pending_cmd.get("status") == "dispatched")
-                cmd_full = bool(has_dispatched_cmd and pending_cmd and pending_cmd.get("type") == "full_verify")
+                has_pending_cmd = bool(pending_cmd and pending_cmd.get("status") in ("dispatched", "running"))
+                cmd_full = bool(has_pending_cmd and pending_cmd and pending_cmd.get("type") == "full_verify")
 
                 sched = str(job.get("schedule") or "manual")
                 interval = SCHEDULE_INTERVALS_SEC.get(sched)
                 next_due = self._next_due_by_job.get(jid)
                 if next_due is None and interval is not None:
-                    # Run immediately on first discovery if never confirmed completed, else schedule ahead.
-                    next_due = now_mono if not job.get("serverConfirmedCompleted") else (now_mono + interval)
+                    history = self.cache_db.list_runs(job_id=jid, limit=1)
+                    elapsed = max(0, time.time() - history[0]["finishedAt"]) if history else interval
+                    next_due = now_mono + max(0, interval - elapsed)
                     self._next_due_by_job[jid] = next_due
 
                 should_run = bool(
                     force
                     or (target_job_id == jid)
                     or (trig_full is not None)
-                    or has_dispatched_cmd
+                    or has_pending_cmd
                     or (interval is not None and next_due is not None and now_mono >= next_due)
                 )
                 if not should_run:

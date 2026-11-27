@@ -483,6 +483,9 @@ test('PCBackup paired devices, authorized source selection, phase presentation, 
     lastSyncAt: 'confirming',
   };
   assert.equal(resolvePcBackupJobPresentation(baseJob).progress.tone, 'primary');
+  const partial = resolvePcBackupJobPresentation({ ...baseJob, phase: 'completed_with_warnings' });
+  assert.equal(partial.badgeTone, 'warning');
+  assert.equal(partial.progress.isIndeterminateConfirm, false);
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');

@@ -31,6 +31,7 @@
    - 在「**2. 本机已授权目录**」点击「选择并授权本机目录…」，选中要备份的文件夹并确认授权。
 3. **创建任务与日常同步**：
    - 在 Hub Web「新建单向增量备份任务」选择已配对电脑、该电脑已授权目录、`FolderBrowserModal` 选定 NAS 目标目录与同步频率。
+   - 点击工作台的「刷新」可查看伴侣最近一次上报的进度。本轮结束时如有文件未备份，请展开任务查看跳过或失败的原因。按间隔执行的任务会在伴侣重启时根据最近一次备份时间判断是否已到期。
    - 伴侣端支持后台增量分块（默认 4 MiB/分片、每批最多 1000 文件支持 50,000+ 文件量级、2 路并发、`/api/jobs/session` 断点续传、写入前版本防拼接保护及可重建的 SQLite 本地哈希缓存），也可点击「立即增量备份」或「完整校验扫描」。
    - 默认单向非破坏同步：Windows 本机删除文件不会删除 NAS 上的备份副本。需要恢复文件时，请直接通过局域网 **SMB 共享**或**小米 NAS 官方客户端**打开任务对应的 `/nas/pool0/<owner>/data/...` 目标目录，按原始子目录结构直接复制取回。
 
@@ -52,7 +53,7 @@
 
 | 交付与验证分级（按 `VALIDATION.md`） | 适用范围 | 范围与当前证据边界 |
 | :--- | :--- | :--- |
-| **`发行产物闭环`（CI 等效环境，临时测试密钥）** | Windows 伴侣独立便携包（`.exe` / `.zip`） | 1. 网关/后端与伴侣端跨平台单元及实时 TLS E2E（`tests/test_pcbackup_backend.py`、`tests/test_pcbackup_companion.py`）；<br>2. GitHub Actions `windows-latest` 锁定 PyInstaller 构建 `--onedir + ZIP` 便携包、P-256 分离签名验真（`verify_pcbackup_companion.py`），并脱离仓库以独立 `xiaomi-pcbackup-cli.exe` / `xiaomi-pcbackup-companion.exe` 跑通真文件同步、NTFS 联接点跳过、MITM 零字节泄露、中途强杀断点续传、部分提交不重传健康文件、SQLite 损坏自愈、DPAPI 加密与 Win32 单实例验证（headless CI Session 0 下 `trayAvailable: false`）。 |
+| **`发行产物闭环`（CI 等效环境，临时测试密钥）** | Windows 便携包的命令行备份流程 | Windows CI 构建并验签 ZIP，解压后以独立 CLI 验证文件同步、NTFS 联接点跳过、TLS 指纹固定、强杀续传、SQLite 缓存恢复与 DPAPI。GUI 可执行文件验证窗口构造与单实例激活，托盘和人工交互待验。部分提交避免健康文件重传、传输中撤销目录授权由源码级实时 TLS 测试覆盖。 |
 | **`离线联调闭环`** | Hub Web `PcBackupWorkbench` | 4 环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）与前端类型/单测/构建门禁通过；保留 `pcbackup-wip-banner` 诚实标示，不渲染伪下载按钮。 |
 | **`WIP / 部分实现`** | 面向普通用户的正式分发与一键安装链路 | 服务端已提供 `--companion-release-manifest` / `COMPANION_RELEASE_MANIFEST`（默认 `<plugin data>/companion/companion-release.json`）及 `companionRelease` 投影，但机主长期 P-256 私钥签发与正式 GitHub Release 分发通道待补齐（当前仅 CI 临时测试密钥）。 |
 | **`实机验收通过`（待执行）** | RP05 真机与真实 Windows 10/11 桌面端 | 在获得机主明确授权的 **RP05 真机**（`:18443` LAN HTTPS、SMB/小米 App 恢复）及真实 **Windows 10/11 桌面环境**人工验收图形界面交互、系统托盘通知、HKCU 自启动重启恢复与 SmartScreen 体验。 |

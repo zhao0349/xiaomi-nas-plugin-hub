@@ -14,6 +14,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -660,8 +661,27 @@ class PcBackupCompanionTest(unittest.TestCase):
                     finally:
                         ctrl_b.close()
 
-                    # Revoking local directory refuses sync without deleting NAS backups
-                    ctrl.revoke_directory(sid_a)
+                    # A separate CLI process revokes the source during a real multi-chunk upload.
+                    (src_a / "revoked.bin").write_bytes(b"R" * (3 * ctrl.chunk_size_bytes))
+                    sent_offsets = []
+
+                    def revoke_after_chunk(client: PinnedNasClient, **kwargs: Any) -> dict[str, Any]:
+                        result = orig_client_up(client, **kwargs)
+                        if kwargs["rel_path"] == "revoked.bin":
+                            sent_offsets.append(kwargs["offset"])
+                            if kwargs["offset"] == 0:
+                                subprocess.run(
+                                    [sys.executable, "-m", "companion.pcbackup", "--data-dir", str(work / "comp-a"),
+                                     "revoke-dir", "--source-id", sid_a],
+                                    check=True, capture_output=True, timeout=30,
+                                )
+                        return result
+
+                    with mock.patch.object(PinnedNasClient, "upload_chunk", revoke_after_chunk):
+                        interrupted = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(interrupted[0]["phase"], "failed")
+                    self.assertEqual(sent_offsets, [0])
+                    self.assertFalse((nas_target / "revoked.bin").exists())
                     res_rev_src = ctrl.run_sync_cycle(target_job_id=jid, force=True)
                     self.assertEqual(res_rev_src[0]["phase"], "failed")
                     self.assertTrue((nas_target / "batch_00.txt").is_file())
@@ -794,6 +814,15 @@ class PcBackupCompanionTest(unittest.TestCase):
                     self.assertEqual(upload_counts.get("healthy_two.bin", 0), 0)
                     self.assertEqual(upload_counts.get("locked_pst.bin"), 2)
                     self.assertEqual((nas_dir / "locked_pst.bin").read_bytes(), locked_pst)
+
+                    # On restart after the interval, a new file is backed up without a manual trigger.
+                    ctrl.close()
+                    ctrl = CompanionController(data_dir=work / "comp-partial")
+                    (src / "after-restart.txt").write_bytes(b"after restart")
+                    with mock.patch.object(companion_engine, "time", wraps=time) as clock:
+                        clock.time.return_value = time.time() + 6 * 3600 + 1
+                        self.assertEqual(ctrl.run_sync_cycle()[0]["phase"], "completed")
+                    self.assertEqual((nas_dir / "after-restart.txt").read_bytes(), b"after restart")
                 finally:
                     ctrl.close()
 

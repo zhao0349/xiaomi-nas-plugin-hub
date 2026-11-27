@@ -1114,7 +1114,9 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                       className={`hg-progress-fill ${
                         progress.tone === 'success'
                           ? 'hg-progress-tone-ok'
-                          : 'hg-progress-tone-primary'
+                          : progress.tone === 'warning'
+                            ? 'hg-progress-tone-warn'
+                            : progress.tone === 'danger' ? 'hg-progress-tone-danger' : 'hg-progress-tone-primary'
                       }`}
                       style={{ width: `${progress.widthPercent}%` }}
                     />

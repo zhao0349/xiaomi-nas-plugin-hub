@@ -24,7 +24,7 @@ from .paths import (
     safe_open_regular_file,
 )
 
-STREAM_BUFFER_BYTES = 65536
+STREAM_BUFFER_BYTES = 1024 * 1024
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
@@ -88,11 +88,13 @@ def _validate_nas_rel_constraints(rel_posix: str, seg_name: str) -> str | None:
     return None
 
 
-def _hash_open_fd(fd: int, expected_size: int) -> str:
+def _hash_open_fd(fd: int, expected_size: int, check_allowed: Callable[[], None] | None = None) -> str:
     if expected_size == 0:
         return EMPTY_SHA256
     hasher = hashlib.sha256()
     while True:
+        if check_allowed is not None:
+            check_allowed()
         buf = os.read(fd, STREAM_BUFFER_BYTES)
         if not buf:
             break
@@ -107,6 +109,7 @@ def scan_authorized_directory(
     filter_patterns: Sequence[str] = (),
     full_verify: bool = False,
     stop_event: threading.Event | None = None,
+    check_allowed: Callable[[], None] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> ScanResult:
     """Walk `source.rootPath` without following symlinks/junctions/reparse points."""
@@ -133,6 +136,8 @@ def scan_authorized_directory(
             continue
 
         for entry in entries:
+            if check_allowed is not None:
+                check_allowed()
             if stop_event is not None and stop_event.is_set():
                 raise ScanInterruptedError("扫描已停止")
             name = entry.name
@@ -207,7 +212,7 @@ def scan_authorized_directory(
                     for _ in range(2):
                         fd, fst_before = safe_open_regular_file(root_dir, entry_path)
                         try:
-                            digest_cand = _hash_open_fd(fd, int(fst_before.st_size))
+                            digest_cand = _hash_open_fd(fd, int(fst_before.st_size), check_allowed)
                             fst_after = os.fstat(fd)
                         finally:
                             os.close(fd)
@@ -227,6 +232,8 @@ def scan_authorized_directory(
                         )
                         continue
                 except LocalPathSecurityError as exc:
+                    if exc.code in ("SOURCE_REVOKED", "SOURCE_NOT_AUTHORIZED"):
+                        raise
                     result.skipped_count += 1
                     result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason=exc.message))
                     continue

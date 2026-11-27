@@ -155,10 +155,22 @@ class PcBackupBackendTest(unittest.TestCase):
                 for rel, off, chk in (("docs/arch.md", 0, fa[:mid]), ("docs/arch.md", mid, fa[mid:]), ("drafts/legacy.txt", 0, fb)):
                     _, last_c = _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": s1, "relPath": rel, "offset": off, "dataBase64": base64.b64encode(chk).decode("ascii")}, comp_hdrs)
                 self.assertEqual((last_c["job"]["percent"], last_c["job"]["status"], last_c["job"]["serverConfirmedCompleted"]), (100, "confirming", False))
+                report_url = f"{base}/api/companion/job-state"
+                complete = {"jobId": jid, "phase": "completed"}
+                self.assertEqual(_http_post_json(report_url, complete, comp_hdrs)[1]["errorCode"], "COMMIT_REQUIRED")
+                action_url = f"{base}/api/jobs/action"
+                self.assertEqual(_http_post_json(action_url, {"jobId": jid, "action": "pause"}, headers)[0], 200)
+                self.assertEqual(_http_post_json(report_url, complete, comp_hdrs)[1]["errorCode"], "JOB_PAUSED")
+                local_resume = {"jobId": jid, "phase": "queued", "localPaused": False}
+                paused_job = _http_post_json(report_url, local_resume, comp_hdrs)[1]["job"]
+                self.assertEqual((paused_job["status"], paused_job["phase"]), ("paused", "paused"))
+                self.assertEqual(_http_post_json(action_url, {"jobId": jid, "action": "resume"}, headers)[0], 200)
 
                 cm1 = _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, comp_hdrs)[1]
                 self.assertEqual((cm1["job"]["status"], cm1["job"]["serverConfirmedCompleted"], cm1["manifestGeneration"]), ("completed", True, 1))
                 self.assertTrue(_http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, comp_hdrs)[1]["idempotentReplay"])
+                self.assertEqual(_http_post_json(report_url, complete, comp_hdrs)[0], 200)
+                self.assertEqual(_http_post_json(report_url, {**complete, "runId": "next-run"}, comp_hdrs)[1]["errorCode"], "COMMIT_REQUIRED")
 
                 target = pool_mount / "u10001" / "data" / "WorkArchive"
                 self.assertEqual((target / "docs/arch.md").read_bytes(), fa)
@@ -1080,6 +1092,8 @@ class PcBackupBackendTest(unittest.TestCase):
                     post_h,
                 )
                 self.assertEqual((st_ok, ok_doc["ok"]), (200, True))
+                self.assertEqual(ok_doc["job"]["phase"], "completed_with_warnings")
+                self.assertFalse(ok_doc["job"]["serverConfirmedCompleted"])
                 self.assertEqual((dest / "healthy.txt").read_bytes(), healthy_bytes)
                 self.assertFalse((dest / "locked.txt").exists())
                 self.assertEqual((dest / "prev.txt").read_bytes(), prev_v1)
