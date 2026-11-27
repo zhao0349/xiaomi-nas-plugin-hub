@@ -31,7 +31,7 @@ from .diagnostics import build_diagnostics_filename, collect_diagnostics
 from .installer import HubError, HubInstaller
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
-from .native_entry import MANAGED_APP_BRIDGES, page_request
+from .native_entry import MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, page_request
 from .security import (
     BoundedRevocationStore,
     LanAuthManager,
@@ -382,6 +382,8 @@ class HubWebServer(ThreadingHTTPServer):
         slot_acquire_timeout_sec: float = 2.0,
         ssl_context: ssl.SSLContext | None = None,
         shared_security_from: HubWebServer | None = None,
+        lan_tls_cert_path: Path | None = None,
+        lan_tls_port: int | None = None,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -469,6 +471,18 @@ class HubWebServer(ThreadingHTTPServer):
             )
             bind_addr = address
         super().__init__(bind_addr, HubRequestHandler)
+        self.lan_tls_cert_path = Path(lan_tls_cert_path) if lan_tls_cert_path is not None else None
+        if lan_tls_port is not None:
+            self.lan_tls_port = int(lan_tls_port)
+        elif (
+            ssl_context is not None
+            and not self.is_unix_socket
+            and isinstance(self.server_address, tuple)
+            and len(self.server_address) >= 2
+        ):
+            self.lan_tls_port = int(self.server_address[1])
+        else:
+            self.lan_tls_port = DEFAULT_LAN_TLS_PORT
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
@@ -565,6 +579,8 @@ class HubUnixWebServer(HubWebServer):
         require_account_header: bool = False,
         session_signing_key: bytes | None = None,
         state_dir: Path | None = None,
+        lan_tls_cert_path: Path | None = None,
+        lan_tls_port: int | None = None,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -580,6 +596,8 @@ class HubUnixWebServer(HubWebServer):
             require_account_header=require_account_header,
             session_signing_key=session_signing_key,
             state_dir=state_dir,
+            lan_tls_cert_path=lan_tls_cert_path,
+            lan_tls_port=lan_tls_port,
         )
 
 
@@ -1034,20 +1052,85 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _serve_lan_plugin(self, base_prefix: str, req_path: str) -> None:
         # The market authenticates every hop, including static files and POSTs.
-        # The child authenticates its own session and CSRF on each mutation.
+        # Scoped companion requests on LAN direct are strictly allowlisted for pcbackup only.
         self.close_connection = True
-        session = self._require_auth()
-        if session is None:
+        path_parts = req_path.split("/", 3)
+        app_id = path_parts[2] if len(path_parts) > 2 else ""
+        subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
+
+        auth_vals = self._header_values("Authorization")
+        if len(auth_vals) > 1:
+            if self.command == "POST":
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
             return
-        if session["channel"] != "lan_direct":
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
-            return
-        app_id = req_path.split("/", 3)[2]
+        has_bearer = bool(auth_vals and auth_vals[0].strip().lower().startswith("bearer "))
+        has_hub_session = bool(self._extract_session_token())
+
+        companion_auth_mode = False
+        is_lan_direct_listener = not self.hub_server.is_unix_socket and not self._is_trusted_proxy()
+        if is_lan_direct_listener and not has_hub_session:
+            if has_bearer:
+                if self._has_conflicting_client_identity():
+                    if self.command == "POST":
+                        self._drain_small_request_body()
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "IDENTITY_FORBIDDEN"})
+                    return
+                if (self.headers.get("Origin") or "").strip() or (
+                    self.headers.get("Sec-Fetch-Site") or ""
+                ).strip().lower() == "cross-site":
+                    if self.command == "POST":
+                        self._drain_small_request_body()
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN"},
+                    )
+                    return
+                if app_id != "pcbackup" or (self.command, subpath) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
+                    if self.command == "POST":
+                        self._drain_small_request_body()
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "errorCode": "COMPANION_ROUTE_FORBIDDEN"},
+                    )
+                    return
+                companion_auth_mode = True
+            elif (
+                app_id == "pcbackup"
+                and self.command == "POST"
+                and subpath == "/api/companion/exchange"
+                and not self.headers.get("Cookie")
+            ):
+                if self._has_conflicting_client_identity():
+                    self._drain_small_request_body()
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "IDENTITY_FORBIDDEN"})
+                    return
+                if (self.headers.get("Origin") or "").strip() or (
+                    self.headers.get("Sec-Fetch-Site") or ""
+                ).strip().lower() == "cross-site":
+                    self._drain_small_request_body()
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN"},
+                    )
+                    return
+                companion_auth_mode = True
+
+        if not companion_auth_mode:
+            session = self._require_auth()
+            if session is None:
+                return
+            if session["channel"] != "lan_direct":
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
+                return
         bridge = MANAGED_APP_BRIDGES.get(app_id)
         if bridge is None:
+            if self.command == "POST":
+                self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "PLUGIN_NOT_FOUND"})
             return
-        if self.command == "POST" and not self._check_same_origin_headers():
+        if not companion_auth_mode and self.command == "POST" and not self._check_same_origin_headers():
+            self._drain_small_request_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
             return
         owner = self.hub_server.user_id
@@ -1057,8 +1140,23 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "REQUEST_METHOD": self.command,
             "REMOTE_ADDR": self._effective_client_ip(),
         }
-        for name in ("Host", "Origin", "Sec-Fetch-Site", "User-Agent", "Cookie", "Content-Type",
-                     "Content-Length", "Transfer-Encoding", "X-CSRF-Token", bridge[2][1]):
+        forward_headers = (
+            ("Host", "User-Agent", "Content-Type", "Content-Length", "Transfer-Encoding", "Authorization")
+            if companion_auth_mode
+            else (
+                "Host",
+                "Origin",
+                "Sec-Fetch-Site",
+                "User-Agent",
+                "Cookie",
+                "Content-Type",
+                "Content-Length",
+                "Transfer-Encoding",
+                "X-CSRF-Token",
+                bridge[2][1],
+            )
+        )
+        for name in forward_headers:
             values = self.headers.get_all(name, [])
             if len(values) > 1:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
@@ -1069,9 +1167,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         installer = self.hub_server.installer
         try:
             status, headers, body = page_request(
-                env, self.rfile, {"user_id": owner, "allowed_users": [owner]},
-                state_dir=installer.state_dir, nas_root=installer.root,
-                proxy_token=self.hub_server.cgi_proxy_token, lan_market_prefix=base_prefix,
+                env,
+                self.rfile,
+                {"user_id": owner, "allowed_users": [owner]},
+                state_dir=installer.state_dir,
+                nas_root=installer.root,
+                proxy_token=self.hub_server.cgi_proxy_token,
+                lan_market_prefix=base_prefix,
+                companion_auth_mode=companion_auth_mode,
+                lan_tls_cert_path=self.hub_server.lan_tls_cert_path,
+                lan_tls_port=self.hub_server.lan_tls_port,
             )
         except (OSError, http.client.HTTPException, SecurityBoundaryError):
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"})
@@ -1917,6 +2022,23 @@ def main(argv: list[str] | None = None) -> int:
             lan_tls_thread: threading.Thread | None = None
             lan_tls_started = False
             try:
+                lan_tls_cert_path: Path | None = None
+                lan_ssl_ctx: ssl.SSLContext | None = None
+                if not args.disable_lan_tls and int(args.lan_tls_port) > 0:
+                    tls_dir = args.admin_token_file.parent / "tls"
+                    cert_path = args.lan_tls_cert if args.lan_tls_cert is not None else (tls_dir / "lan-cert.pem")
+                    key_path = args.lan_tls_key if args.lan_tls_key is not None else (tls_dir / "lan-key.pem")
+                    try:
+                        ensure_lan_tls_certificate(cert_path, key_path)
+                        lan_ssl_ctx = create_lan_ssl_context(cert_path, key_path)
+                        lan_tls_cert_path = cert_path
+                    except Exception as exc:
+                        print(
+                            f"[hub.server] LAN HTTPS certificate setup failed on port {args.lan_tls_port}: {type(exc).__name__}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
                 unix_srv = HubUnixWebServer(
                     args.unix_socket,
                     installer=installer,
@@ -1928,6 +2050,8 @@ def main(argv: list[str] | None = None) -> int:
                     admin_users=admin_users,
                     require_account_header=bool(admin_users is not None),
                     session_signing_key=session_signing_key,
+                    lan_tls_cert_path=lan_tls_cert_path,
+                    lan_tls_port=int(args.lan_tls_port),
                 )
                 health_srv = HubWebServer(
                     (args.host, args.port),
@@ -1946,13 +2070,8 @@ def main(argv: list[str] | None = None) -> int:
                 health_thread.start()
                 health_started = True
 
-                if not args.disable_lan_tls and int(args.lan_tls_port) > 0:
-                    tls_dir = args.admin_token_file.parent / "tls"
-                    cert_path = args.lan_tls_cert if args.lan_tls_cert is not None else (tls_dir / "lan-cert.pem")
-                    key_path = args.lan_tls_key if args.lan_tls_key is not None else (tls_dir / "lan-key.pem")
+                if lan_ssl_ctx is not None and lan_tls_cert_path is not None:
                     try:
-                        ensure_lan_tls_certificate(cert_path, key_path)
-                        lan_ssl_ctx = create_lan_ssl_context(cert_path, key_path)
                         lan_tls_srv = HubWebServer(
                             (args.lan_tls_host, int(args.lan_tls_port)),
                             installer=installer,
@@ -1966,6 +2085,8 @@ def main(argv: list[str] | None = None) -> int:
                             session_signing_key=session_signing_key,
                             ssl_context=lan_ssl_ctx,
                             shared_security_from=unix_srv,
+                            lan_tls_cert_path=lan_tls_cert_path,
+                            lan_tls_port=int(args.lan_tls_port),
                         )
                         lan_tls_thread = threading.Thread(
                             target=lan_tls_srv.serve_forever,

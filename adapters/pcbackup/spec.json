@@ -1,9 +1,9 @@
 {
   "id": "pcbackup",
   "name": "PC 备份",
-  "version": "1.6.4-hub.2",
+  "version": "1.7.0-hub.1",
   "category": "backup",
-  "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，电脑上已删除的文件在 NAS 端标记为 .del",
+  "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，默认非破坏性保留历史备份",
   "upstreamSource": "minas_plugin",
   "upstreamSubdir": "xiaomi-nas-plugin-pcbackup",
   "pluginId": 96,
@@ -19,8 +19,7 @@
   },
   "vendorModules": [
     "hub/security.py",
-    "hub/services/pcbackup_service.py",
-    "hub/services/pcbackup_companion.py"
+    "hub/services/pcbackup_service.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-pcbackup.service",
