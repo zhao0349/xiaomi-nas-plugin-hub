@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from http import HTTPStatus
@@ -542,6 +543,7 @@ class HubOperationCoordinator:
         initial_stage: str,
         runner_fn: Callable[[str], dict[str, Any]],
         wait_timeout_sec: float | None = None,
+        error_mapper: Callable[[BaseException], tuple[int, str, str]] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         scopes = sorted({s.strip() for s in lock_scopes if s and s.strip()})
         now_ms = int(self._wall_clock() * 1000)
@@ -583,6 +585,7 @@ class HubOperationCoordinator:
                 "updatedAtMs": now_ms,
                 "finishedAtMs": None,
                 "result": None,
+                "errorStatus": None,
                 "errorCode": None,
                 "errorMessage": None,
             }
@@ -620,6 +623,19 @@ class HubOperationCoordinator:
             except BaseException as exc:
                 finish_ms = int(self._wall_clock() * 1000)
                 exc_box.append(exc)
+                if error_mapper is not None:
+                    err_status, err_code, err_msg = error_mapper(exc)
+                    print(
+                        f"[hub-op:{op_id}] kind={kind} target={target} failed ({err_code}): {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
+                else:
+                    raw_status = getattr(exc, "status_code", None)
+                    if raw_status is None:
+                        raw_status = getattr(exc, "status", None)
+                    err_status = int(raw_status) if raw_status is not None else None
+                    err_code = str(getattr(exc, "code", None) or "PLUGIN_OPERATION_FAILED")
+                    err_msg = str(exc) or "插件操作未完成"
                 with self._lock:
                     op = self._operations.get(op_id)
                     if op is not None:
@@ -629,8 +645,9 @@ class HubOperationCoordinator:
                         op["percent"] = None
                         op["updatedAtMs"] = finish_ms
                         op["finishedAtMs"] = finish_ms
-                        op["errorCode"] = getattr(exc, "code", None) or "PLUGIN_OPERATION_FAILED"
-                        op["errorMessage"] = str(exc) or "插件操作未完成"
+                        op["errorStatus"] = int(err_status) if err_status is not None else None
+                        op["errorCode"] = err_code
+                        op["errorMessage"] = err_msg
                     for scope in scopes:
                         if self._held_scopes.get(scope) == op_id:
                             self._held_scopes.pop(scope, None)

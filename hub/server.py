@@ -58,6 +58,49 @@ HUB_DIR = Path(__file__).resolve().parent
 WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+
+_PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
+    {
+        "ENGINE_CONTAINER_EXISTS",
+        "ENGINE_CONTAINER_CHECK_FAILED",
+        "PLUGIN_NOT_INSTALLED",
+        "PLUGIN_NOT_FOUND",
+        "NATIVE_PROJECTION_UNSUPPORTED",
+        "PLUGIN_NOT_MANAGED",
+        "INVALID_PLUGIN_ID",
+    }
+)
+
+
+def _classify_plugin_operation_error(exc: BaseException) -> tuple[int, str, str]:
+    if isinstance(exc, HubError):
+        detail = str(exc)
+        if exc.code in _PASSTHROUGH_PLUGIN_ERROR_CODES:
+            return (
+                int(exc.status_code or HTTPStatus.BAD_REQUEST),
+                str(exc.code),
+                detail,
+            )
+        if (
+            "Invalid plugin id" in detail
+            or "Package not found in catalog" in detail
+            or "is not managed by Plugin Hub" in detail
+        ):
+            return (
+                int(HTTPStatus.BAD_REQUEST),
+                "PLUGIN_NOT_AVAILABLE",
+                "目标插件不可用或未受社区插件中心托管",
+            )
+        return (
+            int(HTTPStatus.BAD_REQUEST),
+            "PLUGIN_OPERATION_FAILED",
+            "插件操作未完成，请检查宿主机服务状态后重试",
+        )
+    return (
+        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+        "INTERNAL_ERROR",
+        "插件操作执行异常，请稍后重试",
+    )
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-plugin-hub/http.sock"
 DEFAULT_SOCKET_GROUP = "www-data"
 HUB_ROUTE_RE = re.compile(
@@ -1703,6 +1746,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 initial_stage=op_stage,
                 runner_fn=op_runner,
                 wait_timeout_sec=wait_sec,
+                error_mapper=_classify_plugin_operation_error,
             )
             self._send_json(status_code, res)
         except OperationConflictError as exc:
@@ -1715,39 +1759,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
                 },
             )
-        except HubError as exc:
-            detail = str(exc)
-            if exc.code in (
-                "ENGINE_CONTAINER_EXISTS",
-                "ENGINE_CONTAINER_CHECK_FAILED",
-                "PLUGIN_NOT_INSTALLED",
-                "PLUGIN_NOT_FOUND",
-                "NATIVE_PROJECTION_UNSUPPORTED",
-                "PLUGIN_NOT_MANAGED",
-                "INVALID_PLUGIN_ID",
-            ):
-                self._send_json(
-                    exc.status_code or HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "errorCode": exc.code, "error": detail},
-                )
-            elif (
-                "Invalid plugin id" in detail
-                or "Package not found in catalog" in detail
-                or "is not managed by Plugin Hub" in detail
-            ):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "errorCode": "PLUGIN_NOT_AVAILABLE", "error": "目标插件不可用或未受社区插件中心托管"},
-                )
-            else:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "errorCode": "PLUGIN_OPERATION_FAILED", "error": "插件操作未完成，请检查宿主机服务状态后重试"},
-                )
-        except Exception:
+        except Exception as exc:
+            err_status, err_code, err_msg = _classify_plugin_operation_error(exc)
             self._send_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "插件操作执行异常，请稍后重试"},
+                err_status,
+                {"ok": False, "errorCode": err_code, "error": err_msg},
             )
 
 

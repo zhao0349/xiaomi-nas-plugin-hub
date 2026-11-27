@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-from hub.installer import HubInstaller
+from hub.installer import HubError, HubInstaller
 from hub.native_entry import MANAGED_APP_BRIDGES, page_request
 from hub.security import (
     BoundedRevocationStore,
@@ -790,6 +790,60 @@ class HubServerTest(unittest.TestCase):
                             break
                         time.sleep(0.02)
                     self.assertEqual(op_detail.get("operationStatus"), "succeeded")
+
+                    # Async failure paths sanitize raw HubError & RuntimeError consistently with sync path
+                    def slow_hub_fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                        time.sleep(0.06)
+                        raise HubError("systemctl restart foo failed: /data/secret/key")
+
+                    def slow_runtime_fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                        time.sleep(0.06)
+                        raise RuntimeError("internal boom /etc/shadow")
+
+                    def slow_passthrough_fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                        time.sleep(0.06)
+                        raise HubError("容器已存在", code="ENGINE_CONTAINER_EXISTS", status_code=409)
+
+                    def _poll_failed_op(op_id: str) -> dict[str, Any]:
+                        end_at = time.monotonic() + 3.0
+                        while time.monotonic() < end_at:
+                            _, detail_doc, _ = json_request(opener, f"{base}/api/operations?id={op_id}", headers=get_hdrs)
+                            if detail_doc.get("operationStatus") == "failed":
+                                return detail_doc
+                            time.sleep(0.02)
+                        self.fail(f"Timed out waiting for operation {op_id} to fail")
+
+                    with patch.object(inst, "install", side_effect=slow_hub_fail):
+                        st_fh, b_fh, _ = json_request(opener, f"{base}/api/install", {"id": "devicemanager", "waitTimeoutSec": 0}, headers=post_hdrs)
+                        self.assertEqual((st_fh, b_fh["accepted"]), (202, True))
+                        failed_hub = _poll_failed_op(b_fh["operationId"])
+                        self.assertEqual(
+                            (failed_hub["errorCode"], failed_hub["error"], failed_hub.get("errorStatus")),
+                            ("PLUGIN_OPERATION_FAILED", "插件操作未完成，请检查宿主机服务状态后重试", 400),
+                        )
+
+                    with patch.object(inst, "install", side_effect=slow_runtime_fail):
+                        st_fr, b_fr, _ = json_request(opener, f"{base}/api/install", {"id": "devicemanager", "waitTimeoutSec": 0}, headers=post_hdrs)
+                        self.assertEqual((st_fr, b_fr["accepted"]), (202, True))
+                        failed_rt = _poll_failed_op(b_fr["operationId"])
+                        self.assertEqual(
+                            (failed_rt["errorCode"], failed_rt["error"], failed_rt.get("errorStatus")),
+                            ("INTERNAL_ERROR", "插件操作执行异常，请稍后重试", 500),
+                        )
+
+                    with patch.object(inst, "uninstall", side_effect=slow_passthrough_fail):
+                        st_fp, b_fp, _ = json_request(opener, f"{base}/api/uninstall", {"id": "dockerctl", "waitTimeoutSec": 0}, headers=post_hdrs)
+                        self.assertEqual((st_fp, b_fp["accepted"]), (202, True))
+                        failed_pt = _poll_failed_op(b_fp["operationId"])
+                        self.assertEqual(
+                            (failed_pt["errorCode"], failed_pt["error"], failed_pt.get("errorStatus")),
+                            ("ENGINE_CONTAINER_EXISTS", "容器已存在", 409),
+                        )
+
+                    persisted_ops_text = (work / "hub_state" / "operations-state.json").read_text(encoding="utf-8")
+                    self.assertNotIn("/data/secret", persisted_ops_text)
+                    self.assertNotIn("systemctl", persisted_ops_text)
+                    self.assertNotIn("/etc/shadow", persisted_ops_text)
             finally:
                 release.set()
                 srv.shutdown()
