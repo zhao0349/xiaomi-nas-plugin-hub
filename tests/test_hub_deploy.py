@@ -190,6 +190,8 @@ class HubDeployTest(unittest.TestCase):
             stale_check = next(c for c in res_stale["checks"] if c["id"] == "stale_deploy_backup")
             self.assertEqual(stale_check["status"], "warn")
             self.assertEqual(stale_check["paths"], [".deploy-backup-99999"])
+            self.assertIn("if no deployment is currently running", stale_check["summary"])
+            self.assertIn("deploy.sh repair", stale_check["summary"])
 
     def test_bootstrap_requires_out_of_band_trust_and_rejects_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,6 +373,10 @@ class HubDeployTest(unittest.TestCase):
             access_file.write_bytes(orig_access)
             proj_file.write_bytes(orig_proj)
 
+            stale_upgrade_dir = root / "data/plugin/plugin-hub/.deploy-backup-88888"
+            stale_upgrade_dir.mkdir(parents=True, exist_ok=True)
+            (stale_upgrade_dir / "marker.txt").write_text("stale", encoding="utf-8")
+
             def _boom(_root: Path) -> None:
                 proj_file.write_bytes(b"{}\n")
                 raise RuntimeError("simulated mid-upgrade failure")
@@ -384,13 +390,14 @@ class HubDeployTest(unittest.TestCase):
                     rotate_trust_anchor=True,
                     _post_install_hook=_boom,
                 )
+            self.assertTrue(stale_upgrade_dir.is_dir())
             self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
             self.assertEqual(access_file.read_bytes(), orig_access)
             self.assertEqual(proj_file.read_bytes(), orig_proj)
             self.assertTrue((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-1.1.0.bundle.zip").is_file())
             self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-2.0.0.bundle.zip").exists())
 
-            # Successful explicit rotation
+            # Successful explicit rotation cleans pre-existing stale deploy backups
             up2 = deploy_mod.deploy_upgrade(
                 user_id="u10001",
                 catalog_dir=self._cat_v2_newkey,
@@ -402,6 +409,8 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(up2["trustAnchor"]["previousSha256"], self._fp_v1)
             self.assertEqual(up2["trustAnchor"]["sha256"], self._fp_v2)
             self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
+            self.assertFalse(stale_upgrade_dir.exists())
+            self.assertEqual(up2.get("cleanedStaleBackups"), [".deploy-backup-88888"])
 
             # Deleting trust anchor blocks future upgrades (never silently re-trusts!)
             anchor.unlink()
@@ -438,12 +447,21 @@ class HubDeployTest(unittest.TestCase):
             (root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").unlink()
             shutil.rmtree(root / "home/u10001/plugin/demoapp")
 
+            stale_repair_dir = root / "data/plugin/plugin-hub/.deploy-backup-99999"
+            stale_repair_dir.mkdir(parents=True, exist_ok=True)
+            (stale_repair_dir / "marker.txt").write_text("stale", encoding="utf-8")
+
             dry_rep = deploy_mod.deploy_repair(user_id="u10001", root=root, dry_run=True)
             self.assertTrue(dry_rep["dryRun"])
             self.assertFalse((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").exists())
+            self.assertTrue(stale_repair_dir.is_dir())
 
             rep = deploy_mod.deploy_repair(user_id="u10001", root=root)
             self.assertTrue(rep["ok"])
+            self.assertFalse(stale_repair_dir.exists())
+            self.assertEqual(rep.get("cleanedStaleBackups"), [".deploy-backup-99999"])
+            preflight_after = deploy_mod.run_preflight(root, user_id="u10001")
+            self.assertFalse(any(c["id"] == "stale_deploy_backup" for c in preflight_after["checks"]))
             self.assertTrue((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").is_file())
             self.assertTrue((root / "home/u10001/plugin/demoapp/src/ui/index.html").is_file())
 

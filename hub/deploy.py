@@ -521,8 +521,9 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
                         "status": "warn",
                         "paths": stale_backups,
                         "summary": (
-                            "Found leftover deploy backup directory(ies) from an interrupted run: "
-                            f"{', '.join(stale_backups)}; inspect/clean or run deploy.sh repair"
+                            "Found deploy backup directory(ies): "
+                            f"{', '.join(stale_backups)}; if no deployment is currently running, "
+                            "inspect/clean them or run deploy.sh repair to remove stale backups"
                         ),
                     }
                 )
@@ -658,6 +659,27 @@ def _run_preflight_or_raise(resolved_root: Path, uid: str) -> dict[str, Any]:
     return preflight
 
 
+def _cleanup_stale_deploy_backups(hub_base: Path, *, exclude_name: str | None = None) -> list[str]:
+    if hub_base.is_symlink() or not hub_base.is_dir():
+        return []
+    removed: list[str] = []
+    try:
+        entries = sorted(hub_base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.name.startswith(".deploy-backup-"):
+            continue
+        if exclude_name is not None and entry.name == exclude_name:
+            continue
+        try:
+            _remove_path(entry)
+            removed.append(entry.name)
+        except OSError:
+            continue
+    return removed
+
+
 def _execute_hub_deploy(
     *,
     action: str,
@@ -753,6 +775,7 @@ def _execute_hub_deploy(
         tracked_targets: dict[str, Path] = {}
         existed_before: dict[str, bool] = {}
         backup_ready = False
+        succeeded = False
 
         try:
             shutil.copytree(
@@ -830,6 +853,7 @@ def _execute_hub_deploy(
                 _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
                 _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
+            succeeded = True
         except Exception as exc:
             if backup_ready:
                 for k, target in tracked_targets.items():
@@ -855,6 +879,10 @@ def _execute_hub_deploy(
             raise DeployError("DEPLOY_FAILED", f"{action} failed before applying changes: {exc}") from exc
         finally:
             _remove_path(backup_dir)
+            if succeeded:
+                cleaned_backups = _cleanup_stale_deploy_backups(hub_base, exclude_name=backup_dir.name)
+                if cleaned_backups:
+                    result_base["cleanedStaleBackups"] = cleaned_backups
 
     return result_base
 
@@ -1005,6 +1033,10 @@ def deploy_repair(
             _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
             _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
             _probe_hub_health(resolved_root)
+
+        cleaned_backups = _cleanup_stale_deploy_backups(_safe_target(resolved_root, HUB_BASE_POSIX))
+        if cleaned_backups:
+            result["cleanedStaleBackups"] = cleaned_backups
 
     return result
 
