@@ -5330,211 +5330,216 @@ class DockerCtlBackend:
                 confirm_host_privilege=confirm_host_privilege,
             )
 
-        if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
-            raise OperationConflictError(
-                "PULL_IN_PROGRESS",
-                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
-                int(HTTPStatus.TOO_MANY_REQUESTS),
-                active_operation=active_view,
-            )
+        with self._get_stack_lock(cleaned_stack):
+            if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+                active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+                raise OperationConflictError(
+                    "PULL_IN_PROGRESS",
+                    "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
 
-        op_id = _operation_id
-        owns_op = False
-        try:
-            if op_id is None:
-                op_id, _ = self._create_operation(kind="compose_up", target=cleaned_stack)
-                owns_op = True
+            op_id = _operation_id
+            owns_op = False
             try:
-                with self._get_stack_lock(cleaned_stack):
+                if op_id is None:
+                    op_id, _ = self._create_operation(kind="compose_up", target=cleaned_stack)
+                    owns_op = True
+            except Exception:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
+                raise
+
+            try:
+                self._update_operation_progress(
+                    op_id,
+                    stage="校验 Compose 配置与安全策略",
+                    progress_mode="indeterminate",
+                    detail=f"编排栈：{cleaned_stack}",
+                )
+                live_host_priv = self.is_host_privilege_enabled()
+                if (
+                    pre_safe is not None
+                    and live_host_priv == pre_allow_priv
+                    and not pre_findings
+                ):
+                    safe_yaml = pre_safe
+                    pending_host_dirs = list(pre_pending)
+                    host_priv_findings: list[dict[str, Any]] = []
+                else:
+                    safe_yaml, pending_host_dirs, host_priv_findings, live_host_priv = (
+                        self._audit_compose_for_deploy(
+                            stack_name=cleaned_stack,
+                            yaml_text=yaml_text,
+                            confirm_host_privilege=confirm_host_privilege,
+                        )
+                    )
+
+                self._verify_compose_volume_ownership(
+                    cleaned_stack,
+                    json.loads(safe_yaml),
+                    allow_host_privilege=live_host_priv,
+                )
+
+                created_bind_dirs: list[Path] = []
+                stack_path = self.compose_dir / cleaned_stack
+                stack_existed_before = stack_path.exists() or stack_path.is_symlink()
+                stack_dir: Path | None = None
+                compose_file = stack_path / "compose.yaml"
+                candidate_file = stack_path / "compose.candidate.yaml"
+                uncommitted_marker = stack_path / ".uncommitted"
+                attempt_file: Path | None = None
+                had_prior_candidate = False
+                had_prior_uncommitted = False
+                is_committed_prior = False
+                compose_up_succeeded = False
+
+                def _rollback_compose() -> None:
+                    if stack_dir is not None:
+                        if attempt_file is not None and not attempt_file.is_symlink():
+                            attempt_file.unlink(missing_ok=True)
+                        if not had_prior_candidate and not candidate_file.is_symlink():
+                            candidate_file.unlink(missing_ok=True)
+                        if not is_committed_prior:
+                            if not compose_file.is_symlink():
+                                compose_file.unlink(missing_ok=True)
+                            if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
+                                uncommitted_marker.unlink(missing_ok=True)
+                            if not stack_existed_before or not any(stack_dir.iterdir()):
+                                try:
+                                    stack_dir.rmdir()
+                                except OSError:
+                                    pass
+                    for created_dir in reversed(created_bind_dirs):
+                        try:
+                            created_dir.rmdir()
+                        except OSError:
+                            pass
+
+                try:
                     self._update_operation_progress(
                         op_id,
-                        stage="校验 Compose 配置与安全策略",
+                        stage="准备编排目录与候选配置",
                         progress_mode="indeterminate",
-                        detail=f"编排栈：{cleaned_stack}",
+                        detail=f"写入 {cleaned_stack} 候选编排配置",
                     )
-                    live_host_priv = self.is_host_privilege_enabled()
-                    if (
-                        pre_safe is not None
-                        and live_host_priv == pre_allow_priv
-                        and not pre_findings
-                    ):
-                        safe_yaml = pre_safe
-                        pending_host_dirs = list(pre_pending)
-                        host_priv_findings: list[dict[str, Any]] = []
-                    else:
-                        safe_yaml, pending_host_dirs, host_priv_findings, live_host_priv = (
-                            self._audit_compose_for_deploy(
-                                stack_name=cleaned_stack,
-                                yaml_text=yaml_text,
-                                confirm_host_privilege=confirm_host_privilege,
-                            )
-                        )
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        for logical_dir in pending_host_dirs:
+                            _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
+                            rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                            probe = self.sandbox.data_root
+                            for seg in rel_segs:
+                                probe = probe / seg
+                                if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
+                                    created_bind_dirs.append(probe)
+                            self.sandbox.ensure_host_dir(logical_dir)
 
-                    self._verify_compose_volume_ownership(
-                        cleaned_stack,
-                        json.loads(safe_yaml),
-                        allow_host_privilege=live_host_priv,
-                    )
+                        stack_dir = ensure_private_dir(stack_path, mode=0o700)
+                        compose_file = stack_dir / "compose.yaml"
+                        candidate_file = stack_dir / "compose.candidate.yaml"
+                        uncommitted_marker = stack_dir / ".uncommitted"
+                        if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                        had_prior_candidate = candidate_file.exists()
+                        had_prior_uncommitted = uncommitted_marker.exists()
+                        is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
+                        if not is_committed_prior and not had_prior_uncommitted:
+                            atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
 
-                    created_bind_dirs: list[Path] = []
-                    stack_path = self.compose_dir / cleaned_stack
-                    stack_existed_before = stack_path.exists() or stack_path.is_symlink()
-                    stack_dir: Path | None = None
-                    compose_file = stack_path / "compose.yaml"
-                    candidate_file = stack_path / "compose.candidate.yaml"
-                    uncommitted_marker = stack_path / ".uncommitted"
-                    attempt_file: Path | None = None
-                    had_prior_candidate = False
-                    had_prior_uncommitted = False
-                    is_committed_prior = False
-                    compose_up_succeeded = False
-
-                    def _rollback_compose() -> None:
-                        if stack_dir is not None:
-                            if attempt_file is not None and not attempt_file.is_symlink():
-                                attempt_file.unlink(missing_ok=True)
-                            if not had_prior_candidate and not candidate_file.is_symlink():
-                                candidate_file.unlink(missing_ok=True)
-                            if not is_committed_prior:
-                                if not compose_file.is_symlink():
-                                    compose_file.unlink(missing_ok=True)
-                                if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
-                                    uncommitted_marker.unlink(missing_ok=True)
-                                if not stack_existed_before or not any(stack_dir.iterdir()):
-                                    try:
-                                        stack_dir.rmdir()
-                                    except OSError:
-                                        pass
-                        for created_dir in reversed(created_bind_dirs):
-                            try:
-                                created_dir.rmdir()
-                            except OSError:
-                                pass
-
-                    try:
-                        self._update_operation_progress(
-                            op_id,
-                            stage="准备编排目录与候选配置",
-                            progress_mode="indeterminate",
-                            detail=f"写入 {cleaned_stack} 候选编排配置",
-                        )
-                        with self._get_stack_meta_lock(cleaned_stack):
-                            for logical_dir in pending_host_dirs:
-                                _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
-                                rel_segs = host_target.relative_to(self.sandbox.data_root).parts
-                                probe = self.sandbox.data_root
-                                for seg in rel_segs:
-                                    probe = probe / seg
-                                    if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
-                                        created_bind_dirs.append(probe)
-                                self.sandbox.ensure_host_dir(logical_dir)
-
-                            stack_dir = ensure_private_dir(stack_path, mode=0o700)
-                            compose_file = stack_dir / "compose.yaml"
-                            candidate_file = stack_dir / "compose.candidate.yaml"
-                            uncommitted_marker = stack_dir / ".uncommitted"
-                            if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
+                        if had_prior_candidate:
+                            attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
+                            if attempt_file.is_symlink():
                                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                            had_prior_candidate = candidate_file.exists()
-                            had_prior_uncommitted = uncommitted_marker.exists()
-                            is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
-                            if not is_committed_prior and not had_prior_uncommitted:
-                                atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
+                        else:
+                            attempt_file = candidate_file
 
-                            if had_prior_candidate:
-                                attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
-                                if attempt_file.is_symlink():
-                                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                            else:
-                                attempt_file = candidate_file
+                        atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
 
-                            atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
-
-                        engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
-                        if compose_cmd_prefix is None:
-                            if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
-                                raise SecurityBoundaryError(
-                                    "COMPOSE_ENGINE_UNTRUSTED",
-                                    str(
-                                        engine_payload.get("managedUntrustedReason")
-                                        or "当前受管 Compose 二进制未通过可信摘要校验，已禁止执行编排部署"
-                                    ),
-                                    int(HTTPStatus.FORBIDDEN),
-                                )
-                            classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
-                            if classified.code != "__UNCLASSIFIED__":
-                                raise classified
+                    engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
+                    if compose_cmd_prefix is None:
+                        if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
                             raise SecurityBoundaryError(
-                                "COMPOSE_ENGINE_MISSING",
-                                "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
-                                int(HTTPStatus.CONFLICT),
+                                "COMPOSE_ENGINE_UNTRUSTED",
+                                str(
+                                    engine_payload.get("managedUntrustedReason")
+                                    or "当前受管 Compose 二进制未通过可信摘要校验，已禁止执行编排部署"
+                                ),
+                                int(HTTPStatus.FORBIDDEN),
                             )
-                        managed_engine = engine_payload["source"] == "managed_binary"
-                        with self._compose_engine_lock if managed_engine else nullcontext():
-                            if managed_engine:
-                                trusted, _, reason, _, _ = self._verify_managed_compose_binary()
-                                if not trusted:
-                                    raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
-                            if host_priv_findings and not self.is_host_privilege_enabled():
-                                raise SecurityBoundaryError(
-                                    "HOST_PRIVILEGE_REQUIRED",
-                                    "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
-                                    int(HTTPStatus.FORBIDDEN),
-                                )
-                            self._update_operation_progress(
-                                op_id,
-                                stage="启动编排容器",
-                                progress_mode="indeterminate",
-                                detail=f"正在执行 {cleaned_stack} compose up -d",
+                        classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
+                        if classified.code != "__UNCLASSIFIED__":
+                            raise classified
+                        raise SecurityBoundaryError(
+                            "COMPOSE_ENGINE_MISSING",
+                            "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    managed_engine = engine_payload["source"] == "managed_binary"
+                    with self._compose_engine_lock if managed_engine else nullcontext():
+                        if managed_engine:
+                            trusted, _, reason, _, _ = self._verify_managed_compose_binary()
+                            if not trusted:
+                                raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
+                        if host_priv_findings and not self.is_host_privilege_enabled():
+                            raise SecurityBoundaryError(
+                                "HOST_PRIVILEGE_REQUIRED",
+                                "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
+                                int(HTTPStatus.FORBIDDEN),
                             )
-                            rc, _, err = self.cmd_runner(
-                                [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
-                                180.0,
-                            )
-                        if rc != 0:
-                            raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
                         self._update_operation_progress(
                             op_id,
-                            stage="提交正式配置",
+                            stage="启动编排容器",
                             progress_mode="indeterminate",
-                            detail=f"正在提交 {cleaned_stack} 正式配置",
+                            detail=f"正在执行 {cleaned_stack} compose up -d",
                         )
-                        with self._get_stack_meta_lock(cleaned_stack):
-                            compose_up_succeeded = True
-                            try:
-                                os.replace(attempt_file, compose_file)
-                                if os.name == "nt":
-                                    try:
-                                        os.chmod(compose_file, 0o600)
-                                    except OSError:
-                                        pass
-                                if attempt_file != candidate_file and not candidate_file.is_symlink():
-                                    candidate_file.unlink(missing_ok=True)
-                                if not uncommitted_marker.is_symlink():
-                                    uncommitted_marker.unlink(missing_ok=True)
-                                for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
-                                    if not stale_attempt.is_symlink():
-                                        stale_attempt.unlink(missing_ok=True)
-                            except OSError as exc:
-                                if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
-                                    try:
-                                        os.replace(attempt_file, candidate_file)
-                                    except OSError:
-                                        pass
-                                raise SecurityBoundaryError(
-                                    "COMPOSE_COMMIT_FAILED",
-                                    "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
-                                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
-                                ) from exc
-                    except Exception:
-                        if not compose_up_succeeded:
-                            try:
-                                with self._get_stack_meta_lock(cleaned_stack):
-                                    _rollback_compose()
-                            except (OSError, SecurityBoundaryError):
-                                pass
-                        raise
+                        rc, _, err = self.cmd_runner(
+                            [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
+                            180.0,
+                        )
+                    if rc != 0:
+                        raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+                    self._update_operation_progress(
+                        op_id,
+                        stage="提交正式配置",
+                        progress_mode="indeterminate",
+                        detail=f"正在提交 {cleaned_stack} 正式配置",
+                    )
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        compose_up_succeeded = True
+                        try:
+                            os.replace(attempt_file, compose_file)
+                            if os.name == "nt":
+                                try:
+                                    os.chmod(compose_file, 0o600)
+                                except OSError:
+                                    pass
+                            if attempt_file != candidate_file and not candidate_file.is_symlink():
+                                candidate_file.unlink(missing_ok=True)
+                            if not uncommitted_marker.is_symlink():
+                                uncommitted_marker.unlink(missing_ok=True)
+                            for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
+                                if not stale_attempt.is_symlink():
+                                    stale_attempt.unlink(missing_ok=True)
+                        except OSError as exc:
+                            if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
+                                try:
+                                    os.replace(attempt_file, candidate_file)
+                                except OSError:
+                                    pass
+                            raise SecurityBoundaryError(
+                                "COMPOSE_COMMIT_FAILED",
+                                "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
+                                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                            ) from exc
+                except Exception:
+                    if not compose_up_succeeded:
+                        try:
+                            with self._get_stack_meta_lock(cleaned_stack):
+                                _rollback_compose()
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                    raise
                 res = {
                     "ok": True,
                     "stackName": cleaned_stack,
@@ -5549,9 +5554,9 @@ class DockerCtlBackend:
                 if owns_op and op_id is not None:
                     self._finish_operation_error(op_id, exc)
                 raise
-        finally:
-            if not _semaphore_held:
-                self._pull_semaphore.release()
+            finally:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
 
     def start_compose_deploy_operation(
         self,
