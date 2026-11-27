@@ -44,6 +44,16 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, Mapping
 
+from ..operations import (
+    ACTIVE_OP_STATUSES,
+    DockerPullProgressParser,
+    OperationConflictError,
+    build_operation_public_view,
+    format_progress_bytes,
+    reconcile_interrupted_operations,
+    run_streaming_command,
+    save_operation_state_snapshot,
+)
 from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -3260,6 +3270,7 @@ def download_compose_binary_to_file(
     *,
     timeout_sec: float = 30.0,
     dns_resolver: Callable[..., Any] = socket.getaddrinfo,
+    progress_cb: Callable[[int, int | None], None] | None = None,
 ) -> tuple[str, int, str]:
     current_url = url
     ssl_ctx = ssl.create_default_context()
@@ -3309,18 +3320,23 @@ def download_compose_binary_to_file(
                     int(HTTPStatus.BAD_GATEWAY),
                 )
             raw_cl = (resp.getheader("Content-Length") or "").strip()
+            expected_bytes: int | None = None
             if raw_cl:
                 try:
-                    if int(raw_cl) > max_bytes:
+                    parsed_cl = int(raw_cl)
+                    if parsed_cl > max_bytes:
                         raise SecurityBoundaryError(
                             "COMPOSE_DOWNLOAD_TOO_LARGE",
                             f"Compose 二进制体积超过上限（最大允许 {max_bytes // (1024 * 1024)} MiB）",
                             int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
                         )
+                    if parsed_cl > 0:
+                        expected_bytes = parsed_cl
                 except ValueError:
                     pass
             hasher = hashlib.sha256()
             total_bytes = 0
+            last_cb_mono = 0.0
             open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
             if hasattr(os, "O_NOFOLLOW"):
                 open_flags |= os.O_NOFOLLOW
@@ -3342,6 +3358,19 @@ def download_compose_binary_to_file(
                             )
                         hasher.update(chunk)
                         out_fp.write(chunk)
+                        if progress_cb is not None:
+                            now_mono = time.monotonic()
+                            if now_mono - last_cb_mono >= 0.2:
+                                last_cb_mono = now_mono
+                                try:
+                                    progress_cb(total_bytes, expected_bytes)
+                                except Exception:
+                                    pass
+                    if progress_cb is not None and total_bytes > 0:
+                        try:
+                            progress_cb(total_bytes, expected_bytes)
+                        except Exception:
+                            pass
                     out_fp.flush()
                     os.fsync(out_fp.fileno())
             except Exception:
@@ -3477,10 +3506,23 @@ class DockerCtlBackend:
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
+        self.operations_state_file = self.state_dir / "operations-state.json"
         self._operations: dict[str, dict[str, Any]] = {}
         self._op_order: list[str] = []
         self._op_events: dict[str, threading.Event] = {}
         self._op_threads: set[threading.Thread] = set()
+        for item in reconcile_interrupted_operations(
+            self.operations_state_file,
+            wall_clock=self.wall_clock,
+            max_records=MAX_RETAINED_OPERATIONS,
+        ):
+            oid = item["operationId"]
+            self._operations[oid] = {
+                **item,
+                "status": item["operationStatus"],
+                "errorMessage": item.get("error"),
+            }
+            self._op_order.append(oid)
         self._pulled_at_map: dict[str, int] = self._load_image_meta()
 
     def get_host_privilege_status(self) -> dict[str, Any]:
@@ -3529,35 +3571,38 @@ class DockerCtlBackend:
         return compact
 
     @staticmethod
+    def _default_operation_meta(kind: str, target: str) -> tuple[str, str, str]:
+        if kind == "pull_image":
+            return f"docker:pull:{target}", f"拉取镜像 {target}", "连接镜像仓库"
+        if kind == "compose_engine_install":
+            return "docker:compose-engine", "安装受管 Compose 引擎", "校验下载地址与目录"
+        if kind == "compose_up":
+            return f"docker:compose:{target}", f"部署 Compose 栈 {target}", "校验 Compose 配置"
+        return f"docker:{kind}:{target}", target or kind, "准备执行"
+
+    @staticmethod
     def _public_operation_view(
         op: dict[str, Any],
         *,
         include_result: bool = False,
     ) -> dict[str, Any]:
-        view: dict[str, Any] = {
-            "operationId": op["operationId"],
-            "kind": op["kind"],
-            "target": op["target"],
-            "operationStatus": op["status"],
-            "startedAtMs": op["startedAtMs"],
-            "finishedAtMs": op.get("finishedAtMs"),
-        }
-        if op["status"] == "succeeded" and include_result:
-            view["result"] = copy.deepcopy(op.get("result"))
-        elif op["status"] == "failed":
-            view["errorCode"] = op.get("errorCode") or "INTERNAL_ERROR"
-            view["error"] = op.get("errorMessage") or "后台执行失败"
-            view["errorStatus"] = int(op.get("errorStatus") or HTTPStatus.INTERNAL_SERVER_ERROR)
-            details = op.get("errorDetails")
-            if isinstance(details, dict):
-                view.update(copy.deepcopy(details))
-        return view
+        return build_operation_public_view(op, include_result=include_result)
+
+    def _persist_operations_locked(self) -> None:
+        try:
+            save_operation_state_snapshot(
+                self.operations_state_file,
+                [self._operations[oid] for oid in self._op_order if oid in self._operations],
+                max_records=MAX_RETAINED_OPERATIONS,
+            )
+        except OSError:
+            pass
 
     def _prune_operations_locked(self) -> None:
         finished_ids = [
             oid
             for oid in self._op_order
-            if oid in self._operations and self._operations[oid]["status"] != "running"
+            if oid in self._operations and self._operations[oid]["status"] not in ACTIVE_OP_STATUSES
         ]
         while len(finished_ids) > MAX_RETAINED_OPERATIONS:
             drop_id = finished_ids.pop(0)
@@ -3569,12 +3614,20 @@ class DockerCtlBackend:
         op_id = f"dk-op-{secrets.token_hex(6)}"
         done_ev = threading.Event()
         now_ms = int(self.wall_clock() * 1000)
+        resource_key, title, initial_stage = self._default_operation_meta(kind, target)
         record = {
             "operationId": op_id,
             "kind": kind,
             "target": target,
+            "resourceKey": resource_key,
+            "title": title,
             "status": "running",
+            "stage": initial_stage,
+            "progressMode": "indeterminate",
+            "percent": None,
+            "detail": initial_stage,
             "startedAtMs": now_ms,
+            "updatedAtMs": now_ms,
             "finishedAtMs": None,
             "result": None,
             "errorCode": None,
@@ -3587,7 +3640,53 @@ class DockerCtlBackend:
             self._op_order.append(op_id)
             self._op_events[op_id] = done_ev
             self._prune_operations_locked()
+            self._persist_operations_locked()
         return op_id, done_ev
+
+    def _update_operation_progress(
+        self,
+        op_id: str | None,
+        *,
+        stage: str | None = None,
+        progress_mode: str | None = None,
+        percent: float | None = None,
+        detail: str | None = None,
+    ) -> None:
+        if not op_id:
+            return
+        now_ms = int(self.wall_clock() * 1000)
+        with self._ops_lock:
+            op = self._operations.get(op_id)
+            if op is None or op["status"] not in ACTIVE_OP_STATUSES:
+                return
+            if stage is not None:
+                op["stage"] = stage
+            if progress_mode is not None:
+                op["progressMode"] = progress_mode
+            if progress_mode == "indeterminate":
+                op["percent"] = None
+            elif percent is not None:
+                op["percent"] = round(max(0.0, min(100.0, float(percent))), 1)
+            if detail is not None:
+                op["detail"] = detail
+            op["updatedAtMs"] = now_ms
+
+    def _find_active_operation(
+        self,
+        *,
+        kinds: tuple[str, ...],
+        exclude_op_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._ops_lock:
+            for oid in reversed(self._op_order):
+                if exclude_op_id and oid == exclude_op_id:
+                    continue
+                op = self._operations.get(oid)
+                if op is None:
+                    continue
+                if op["status"] in ACTIVE_OP_STATUSES and op["kind"] in kinds:
+                    return self._public_operation_view(op, include_result=False)
+        return None
 
     def _finish_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
         now_ms = int(self.wall_clock() * 1000)
@@ -3597,8 +3696,13 @@ class DockerCtlBackend:
             ev = self._op_events.get(op_id)
             if op is not None:
                 op["status"] = "succeeded"
+                op["stage"] = "已完成"
+                if op.get("progressMode") == "determinate":
+                    op["percent"] = 100.0
+                op["updatedAtMs"] = now_ms
                 op["finishedAtMs"] = now_ms
                 op["result"] = compact_result
+                self._persist_operations_locked()
             if ev is not None:
                 ev.set()
 
@@ -3609,6 +3713,10 @@ class DockerCtlBackend:
             ev = self._op_events.get(op_id)
             if op is not None:
                 op["status"] = "failed"
+                op["stage"] = "执行失败"
+                op["progressMode"] = "indeterminate"
+                op["percent"] = None
+                op["updatedAtMs"] = now_ms
                 op["finishedAtMs"] = now_ms
                 if isinstance(exc, HostPrivilegeConfirmationRequired):
                     op["errorCode"] = exc.code
@@ -3625,6 +3733,7 @@ class DockerCtlBackend:
                     op["errorMessage"] = "后台执行失败，请检查 Docker 服务状态后重试"
                     op["errorStatus"] = int(HTTPStatus.INTERNAL_SERVER_ERROR)
                     op["errorDetails"] = None
+                self._persist_operations_locked()
             if ev is not None:
                 ev.set()
 
@@ -3661,33 +3770,43 @@ class DockerCtlBackend:
         target: str,
         wait_timeout_sec: float | None,
         runner_fn: Callable[[str], dict[str, Any]],
+        on_finally: Callable[[], None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        op_id, done_ev = self._create_operation(kind=kind, target=target)
-        sync_result_box: list[dict[str, Any] | None] = [None]
-        sync_exc_box: list[Exception | None] = [None]
-
-        def _worker() -> None:
-            try:
-                res = runner_fn(op_id)
-            except Exception as exc:
-                sync_exc_box[0] = exc
-                self._finish_operation_error(op_id, exc)
-            else:
-                sync_result_box[0] = res
-                self._finish_operation_success(op_id, res)
-            finally:
-                with self._ops_lock:
-                    self._op_threads.discard(threading.current_thread())
-
-        th = threading.Thread(target=_worker, name=f"dockerctl-op-{op_id}", daemon=True)
-        with self._ops_lock:
-            self._op_threads.add(th)
+        worker_started = False
         try:
-            th.start()
-        except Exception as exc:
+            op_id, done_ev = self._create_operation(kind=kind, target=target)
+            sync_result_box: list[dict[str, Any] | None] = [None]
+            sync_exc_box: list[Exception | None] = [None]
+
+            def _worker() -> None:
+                try:
+                    res = runner_fn(op_id)
+                except Exception as exc:
+                    sync_exc_box[0] = exc
+                    self._finish_operation_error(op_id, exc)
+                else:
+                    sync_result_box[0] = res
+                    self._finish_operation_success(op_id, res)
+                finally:
+                    with self._ops_lock:
+                        self._op_threads.discard(threading.current_thread())
+                    if on_finally is not None:
+                        on_finally()
+
+            th = threading.Thread(target=_worker, name=f"dockerctl-op-{op_id}", daemon=True)
             with self._ops_lock:
-                self._op_threads.discard(th)
-            self._finish_operation_error(op_id, exc)
+                self._op_threads.add(th)
+            try:
+                th.start()
+                worker_started = True
+            except Exception as exc:
+                with self._ops_lock:
+                    self._op_threads.discard(th)
+                self._finish_operation_error(op_id, exc)
+                raise
+        except Exception:
+            if not worker_started and on_finally is not None:
+                on_finally()
             raise
 
         wait_sec = (
@@ -3704,14 +3823,14 @@ class DockerCtlBackend:
             assert isinstance(sync_result, dict)
             return int(HTTPStatus.OK), copy.deepcopy(sync_result)
 
-        return int(HTTPStatus.ACCEPTED), {
-            "ok": True,
-            "accepted": True,
-            "operationId": op_id,
-            "operationStatus": "running",
-            "kind": kind,
-            "target": target,
-        }
+        with self._ops_lock:
+            op = self._operations.get(op_id)
+            accepted_view = (
+                self._public_operation_view(op, include_result=False)
+                if op is not None
+                else {"operationId": op_id, "operationStatus": "running", "kind": kind, "target": target}
+            )
+        return int(HTTPStatus.ACCEPTED), {"ok": True, "accepted": True, **accepted_view}
 
     def _load_image_meta(self) -> dict[str, int]:
         loaded = read_private_json(self.image_meta_file, default={})
@@ -4330,6 +4449,7 @@ class DockerCtlBackend:
         confirm_host_privilege: bool = False,
         confirmed_sha256: str = "",
         _operation_id: str | None = None,
+        _lock_held: bool = False,
     ) -> dict[str, Any]:
         mode, target_url, requested_sha256, norm_confirmed_sha = self._validate_compose_install_request(
             source_mode=source_mode,
@@ -4339,25 +4459,36 @@ class DockerCtlBackend:
             confirmed_sha256=confirmed_sha256,
         )
 
-        owns_op = _operation_id is None
-        if owns_op:
-            op_id, _ = self._create_operation(kind="compose_engine_install", target=mode)
-        else:
-            op_id = _operation_id
+        if not _lock_held:
+            acquired = self._compose_engine_lock.acquire(blocking=False)
+            if not acquired:
+                active_view = self._find_active_operation(kinds=("compose_engine_install",))
+                raise OperationConflictError(
+                    "COMPOSE_ENGINE_BUSY",
+                    "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
 
-        acquired = self._compose_engine_lock.acquire(blocking=False)
-        if not acquired:
-            exc = SecurityBoundaryError(
-                "COMPOSE_ENGINE_BUSY",
-                "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
-                int(HTTPStatus.TOO_MANY_REQUESTS),
-            )
-            if owns_op:
-                self._finish_operation_error(op_id, exc)
-            raise exc
-
+        op_id = _operation_id
+        owns_op = False
         tmp_bin: Path | None = None
         try:
+            if op_id is None:
+                op_id, _ = self._create_operation(kind="compose_engine_install", target=mode)
+                owns_op = True
+        except Exception:
+            if not _lock_held:
+                self._compose_engine_lock.release()
+            raise
+
+        try:
+            self._update_operation_progress(
+                op_id,
+                stage="校验下载地址与目录",
+                progress_mode="indeterminate",
+                detail=f"安装源模式：{mode}",
+            )
             if self.compose_bin_dir.is_symlink():
                 raise SecurityBoundaryError(
                     "SYMLINK_FORBIDDEN",
@@ -4373,6 +4504,12 @@ class DockerCtlBackend:
                     int(HTTPStatus.BAD_REQUEST),
                 )
             tmp_bin = bin_dir / f".docker-compose.download.{secrets.token_hex(6)}.tmp"
+            self._update_operation_progress(
+                op_id,
+                stage="下载 Compose 二进制",
+                progress_mode="indeterminate",
+                detail="正在连接下载源…",
+            )
             if self._compose_downloader is not None:
                 actual_sha256, downloaded_bytes, final_url = self._compose_downloader(
                     target_url,
@@ -4380,13 +4517,38 @@ class DockerCtlBackend:
                     MAX_COMPOSE_DOWNLOAD_BYTES,
                 )
             else:
+                def _on_compose_download(done_bytes: int, total_bytes: int | None) -> None:
+                    if total_bytes is not None and total_bytes > 0:
+                        pct = round(max(0.0, min(99.0, (done_bytes / total_bytes) * 100.0)), 1)
+                        self._update_operation_progress(
+                            op_id,
+                            stage="下载 Compose 二进制",
+                            progress_mode="determinate",
+                            percent=pct,
+                            detail=f"已下载 {format_progress_bytes(done_bytes)} / {format_progress_bytes(total_bytes)} ({pct:.0f}%)",
+                        )
+                    else:
+                        self._update_operation_progress(
+                            op_id,
+                            stage="下载 Compose 二进制",
+                            progress_mode="indeterminate",
+                            detail=f"已下载 {format_progress_bytes(done_bytes)}",
+                        )
+
                 actual_sha256, downloaded_bytes, final_url = download_compose_binary_to_file(
                     target_url,
                     tmp_bin,
                     MAX_COMPOSE_DOWNLOAD_BYTES,
                     dns_resolver=self._compose_dns_resolver,
+                    progress_cb=_on_compose_download,
                 )
 
+            self._update_operation_progress(
+                op_id,
+                stage="校验 SHA-256 与 ELF64 架构头",
+                progress_mode="indeterminate",
+                detail="正在核验二进制摘要与 AArch64 ELF64 头",
+            )
             on_disk_sha = _sha256_regular_file(tmp_bin, MAX_COMPOSE_DOWNLOAD_BYTES)
             if on_disk_sha != actual_sha256.lower() or (
                 requested_sha256 is not None and on_disk_sha != requested_sha256.lower()
@@ -4443,6 +4605,12 @@ class DockerCtlBackend:
                     int(HTTPStatus.FORBIDDEN),
                 )
 
+            self._update_operation_progress(
+                op_id,
+                stage="冒烟验证并原子落盘",
+                progress_mode="indeterminate",
+                detail="正在执行 version 冒烟检查并写入受管目录",
+            )
             smoke_rc, smoke_out, smoke_err = self.cmd_runner([str(tmp_bin), "version"], 15.0)
             if smoke_rc != 0:
                 detail = (smoke_err or smoke_out or "").strip()[:200]
@@ -4501,7 +4669,7 @@ class DockerCtlBackend:
                 self._finish_operation_success(op_id, res)
             return res
         except Exception as exc:
-            if owns_op:
+            if owns_op and op_id is not None:
                 self._finish_operation_error(op_id, exc)
             raise
         finally:
@@ -4511,7 +4679,8 @@ class DockerCtlBackend:
                         tmp_bin.unlink(missing_ok=True)
                 except OSError:
                     pass
-            self._compose_engine_lock.release()
+            if not _lock_held:
+                self._compose_engine_lock.release()
 
     def start_compose_engine_install_operation(
         self,
@@ -4530,10 +4699,19 @@ class DockerCtlBackend:
             confirm_host_privilege=confirm_host_privilege,
             confirmed_sha256=confirmed_sha256,
         )
+        if not self._compose_engine_lock.acquire(blocking=False):
+            active_view = self._find_active_operation(kinds=("compose_engine_install",))
+            raise OperationConflictError(
+                "COMPOSE_ENGINE_BUSY",
+                "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_operation(
             kind="compose_engine_install",
             target=mode,
             wait_timeout_sec=wait_timeout_sec,
+            on_finally=self._compose_engine_lock.release,
             runner_fn=lambda op_id: self.install_compose_engine(
                 source_mode=mode,
                 custom_url=custom_url,
@@ -4541,16 +4719,19 @@ class DockerCtlBackend:
                 confirm_host_privilege=confirm_host_privilege,
                 confirmed_sha256=confirmed_sha256,
                 _operation_id=op_id,
+                _lock_held=True,
             ),
         )
 
     def uninstall_compose_engine(self) -> dict[str, Any]:
         acquired = self._compose_engine_lock.acquire(blocking=False)
         if not acquired:
-            raise SecurityBoundaryError(
+            active_view = self._find_active_operation(kinds=("compose_engine_install",))
+            raise OperationConflictError(
                 "COMPOSE_ENGINE_BUSY",
                 "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
             )
         try:
             if self.compose_bin_dir.is_symlink():
@@ -4720,28 +4901,93 @@ class DockerCtlBackend:
         combined = (out + ("\n" + err if err else "")).strip()
         return {"ok": True, "containerId": target, "logs": combined[-65536:]}
 
-    def pull_image(self, *, image_ref: str, _operation_id: str | None = None) -> dict[str, Any]:
+    def pull_image(
+        self,
+        *,
+        image_ref: str,
+        _operation_id: str | None = None,
+        _semaphore_held: bool = False,
+    ) -> dict[str, Any]:
         cleaned_ref = (image_ref or "").strip()
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
+        if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         op_id = _operation_id
         owns_op = False
-        if op_id is None:
-            op_id, _ = self._create_operation(kind="pull_image", target=cleaned_ref)
-            owns_op = True
         try:
-            if not self._pull_semaphore.acquire(timeout=0.2):
-                raise SecurityBoundaryError(
-                    "PULL_IN_PROGRESS",
-                    "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                )
+            if op_id is None:
+                op_id, _ = self._create_operation(kind="pull_image", target=cleaned_ref)
+                owns_op = True
             try:
-                rc, _, err = self.cmd_runner([self.docker_bin, "pull", cleaned_ref], 180.0)
+                parser = DockerPullProgressParser()
+                last_emit = [0.0]
+
+                def _on_pull_chunk(stream_name: str, chunk: str) -> None:
+                    snap = parser.feed_text(chunk, stream=stream_name)
+                    if snap is None:
+                        return
+                    now_mono = time.monotonic()
+                    if now_mono - last_emit[0] < 0.2:
+                        return
+                    last_emit[0] = now_mono
+                    self._update_operation_progress(
+                        op_id,
+                        stage=snap["stage"],
+                        progress_mode=snap["progressMode"],
+                        percent=snap["percent"],
+                        detail=snap["detail"],
+                    )
+
+                self._update_operation_progress(
+                    op_id,
+                    stage="连接镜像仓库并拉取镜像层",
+                    progress_mode="indeterminate",
+                    detail=f"目标镜像：{cleaned_ref}",
+                )
+                if self.cmd_runner is _default_cmd_runner:
+                    rc, out, err = run_streaming_command(
+                        [self.docker_bin, "pull", cleaned_ref],
+                        180.0,
+                        env=_sanitized_docker_subprocess_env(),
+                        on_output_chunk=_on_pull_chunk,
+                        missing_bin_code="DAEMON_UNAVAILABLE",
+                        missing_bin_message="未找到宿主机 Docker 客户端二进制或守护进程尚未就绪",
+                        timeout_code="PULL_TIMEOUT",
+                        timeout_message="容器引擎或远端镜像仓库响应超时，请检查网络连接后重试",
+                    )
+                else:
+                    rc, out, err = self.cmd_runner([self.docker_bin, "pull", cleaned_ref], 180.0)
+                    if out:
+                        parser.feed_text(out, stream="stdout")
+                    if err:
+                        parser.feed_text(err, stream="stderr")
+                final_snap = parser.flush() or parser.snapshot()
+                if final_snap["progressMode"] == "determinate":
+                    self._update_operation_progress(
+                        op_id,
+                        stage=final_snap["stage"],
+                        progress_mode=final_snap["progressMode"],
+                        percent=final_snap["percent"],
+                        detail=final_snap["detail"],
+                    )
                 if rc != 0:
-                    raise classify_docker_cli_error(err, "PULL_FAILED")
+                    raise classify_docker_cli_error(err or out, "PULL_FAILED")
                 now_ms = int(self.wall_clock() * 1000)
                 norm_ref = _normalize_image_ref_key(cleaned_ref)
+                self._update_operation_progress(
+                    op_id,
+                    stage="更新本地镜像索引",
+                    progress_mode="determinate",
+                    percent=100.0,
+                    detail=f"镜像 {norm_ref} 拉取完成",
+                )
                 with self._lock:
                     self._pulled_at_map[norm_ref] = now_ms
                     self._save_image_meta_locked()
@@ -4752,15 +4998,16 @@ class DockerCtlBackend:
                     "operationId": op_id,
                     "operationStatus": "succeeded",
                 }
-            finally:
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                return res
+            except Exception as exc:
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+        finally:
+            if not _semaphore_held:
                 self._pull_semaphore.release()
-            if owns_op:
-                self._finish_operation_success(op_id, res)
-            return res
-        except Exception as exc:
-            if owns_op:
-                self._finish_operation_error(op_id, exc)
-            raise
 
     def start_pull_image_operation(
         self,
@@ -4771,11 +5018,24 @@ class DockerCtlBackend:
         cleaned_ref = (image_ref or "").strip()
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_operation(
             kind="pull_image",
             target=cleaned_ref,
             wait_timeout_sec=wait_timeout_sec,
-            runner_fn=lambda op_id: self.pull_image(image_ref=cleaned_ref, _operation_id=op_id),
+            on_finally=self._pull_semaphore.release,
+            runner_fn=lambda op_id: self.pull_image(
+                image_ref=cleaned_ref,
+                _operation_id=op_id,
+                _semaphore_held=True,
+            ),
         )
 
     def remove_image(self, *, image_ref: str) -> dict[str, Any]:
@@ -5045,6 +5305,7 @@ class DockerCtlBackend:
         yaml_text: str,
         confirm_host_privilege: bool = False,
         _operation_id: str | None = None,
+        _semaphore_held: bool = False,
         _preaudited: tuple[str, list[str], list[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         cleaned_stack = (stack_name or "").strip().lower()
@@ -5069,200 +5330,233 @@ class DockerCtlBackend:
                 confirm_host_privilege=confirm_host_privilege,
             )
 
-        op_id = _operation_id
-        owns_op = False
-        if op_id is None:
-            op_id, _ = self._create_operation(kind="compose_up", target=cleaned_stack)
-            owns_op = True
-        try:
-            with self._get_stack_lock(cleaned_stack):
-                if not self._pull_semaphore.acquire(timeout=0.2):
-                    raise SecurityBoundaryError(
-                        "PULL_IN_PROGRESS",
-                        "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
-                        int(HTTPStatus.TOO_MANY_REQUESTS),
-                    )
-                try:
-                    live_host_priv = self.is_host_privilege_enabled()
-                    if (
-                        pre_safe is not None
-                        and live_host_priv == pre_allow_priv
-                        and not pre_findings
-                    ):
-                        safe_yaml = pre_safe
-                        pending_host_dirs = list(pre_pending)
-                        host_priv_findings: list[dict[str, Any]] = []
-                    else:
-                        safe_yaml, pending_host_dirs, host_priv_findings, live_host_priv = (
-                            self._audit_compose_for_deploy(
-                                stack_name=cleaned_stack,
-                                yaml_text=yaml_text,
-                                confirm_host_privilege=confirm_host_privilege,
-                            )
-                        )
+        with self._get_stack_lock(cleaned_stack):
+            if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+                active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+                raise OperationConflictError(
+                    "PULL_IN_PROGRESS",
+                    "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
 
-                    self._verify_compose_volume_ownership(
-                        cleaned_stack,
-                        json.loads(safe_yaml),
-                        allow_host_privilege=live_host_priv,
-                    )
-
-                    created_bind_dirs: list[Path] = []
-                    stack_path = self.compose_dir / cleaned_stack
-                    stack_existed_before = stack_path.exists() or stack_path.is_symlink()
-                    stack_dir: Path | None = None
-                    compose_file = stack_path / "compose.yaml"
-                    candidate_file = stack_path / "compose.candidate.yaml"
-                    uncommitted_marker = stack_path / ".uncommitted"
-                    attempt_file: Path | None = None
-                    had_prior_candidate = False
-                    had_prior_uncommitted = False
-                    is_committed_prior = False
-                    compose_up_succeeded = False
-
-                    def _rollback_compose() -> None:
-                        if stack_dir is not None:
-                            if attempt_file is not None and not attempt_file.is_symlink():
-                                attempt_file.unlink(missing_ok=True)
-                            if not had_prior_candidate and not candidate_file.is_symlink():
-                                candidate_file.unlink(missing_ok=True)
-                            if not is_committed_prior:
-                                if not compose_file.is_symlink():
-                                    compose_file.unlink(missing_ok=True)
-                                if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
-                                    uncommitted_marker.unlink(missing_ok=True)
-                                if not stack_existed_before or not any(stack_dir.iterdir()):
-                                    try:
-                                        stack_dir.rmdir()
-                                    except OSError:
-                                        pass
-                        for created_dir in reversed(created_bind_dirs):
-                            try:
-                                created_dir.rmdir()
-                            except OSError:
-                                pass
-
-                    try:
-                        with self._get_stack_meta_lock(cleaned_stack):
-                            for logical_dir in pending_host_dirs:
-                                _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
-                                rel_segs = host_target.relative_to(self.sandbox.data_root).parts
-                                probe = self.sandbox.data_root
-                                for seg in rel_segs:
-                                    probe = probe / seg
-                                    if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
-                                        created_bind_dirs.append(probe)
-                                self.sandbox.ensure_host_dir(logical_dir)
-
-                            stack_dir = ensure_private_dir(stack_path, mode=0o700)
-                            compose_file = stack_dir / "compose.yaml"
-                            candidate_file = stack_dir / "compose.candidate.yaml"
-                            uncommitted_marker = stack_dir / ".uncommitted"
-                            if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
-                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                            had_prior_candidate = candidate_file.exists()
-                            had_prior_uncommitted = uncommitted_marker.exists()
-                            is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
-                            if not is_committed_prior and not had_prior_uncommitted:
-                                atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
-
-                            if had_prior_candidate:
-                                attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
-                                if attempt_file.is_symlink():
-                                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
-                            else:
-                                attempt_file = candidate_file
-
-                            atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
-
-                        engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
-                        if compose_cmd_prefix is None:
-                            if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
-                                raise SecurityBoundaryError(
-                                    "COMPOSE_ENGINE_UNTRUSTED",
-                                    str(
-                                        engine_payload.get("managedUntrustedReason")
-                                        or "当前受管 Compose 二进制未通过可信摘要校验，已禁止执行编排部署"
-                                    ),
-                                    int(HTTPStatus.FORBIDDEN),
-                                )
-                            classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
-                            if classified.code != "__UNCLASSIFIED__":
-                                raise classified
-                            raise SecurityBoundaryError(
-                                "COMPOSE_ENGINE_MISSING",
-                                "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
-                                int(HTTPStatus.CONFLICT),
-                            )
-                        managed_engine = engine_payload["source"] == "managed_binary"
-                        with self._compose_engine_lock if managed_engine else nullcontext():
-                            if managed_engine:
-                                trusted, _, reason, _, _ = self._verify_managed_compose_binary()
-                                if not trusted:
-                                    raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
-                            if host_priv_findings and not self.is_host_privilege_enabled():
-                                raise SecurityBoundaryError(
-                                    "HOST_PRIVILEGE_REQUIRED",
-                                    "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
-                                    int(HTTPStatus.FORBIDDEN),
-                                )
-                            rc, _, err = self.cmd_runner(
-                                [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
-                                180.0,
-                            )
-                        if rc != 0:
-                            raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
-                        with self._get_stack_meta_lock(cleaned_stack):
-                            compose_up_succeeded = True
-                            try:
-                                os.replace(attempt_file, compose_file)
-                                if os.name == "nt":
-                                    try:
-                                        os.chmod(compose_file, 0o600)
-                                    except OSError:
-                                        pass
-                                if attempt_file != candidate_file and not candidate_file.is_symlink():
-                                    candidate_file.unlink(missing_ok=True)
-                                if not uncommitted_marker.is_symlink():
-                                    uncommitted_marker.unlink(missing_ok=True)
-                                for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
-                                    if not stale_attempt.is_symlink():
-                                        stale_attempt.unlink(missing_ok=True)
-                            except OSError as exc:
-                                if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
-                                    try:
-                                        os.replace(attempt_file, candidate_file)
-                                    except OSError:
-                                        pass
-                                raise SecurityBoundaryError(
-                                    "COMPOSE_COMMIT_FAILED",
-                                    "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
-                                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
-                                ) from exc
-                    except Exception:
-                        if not compose_up_succeeded:
-                            try:
-                                with self._get_stack_meta_lock(cleaned_stack):
-                                    _rollback_compose()
-                            except (OSError, SecurityBoundaryError):
-                                pass
-                        raise
-                finally:
+            op_id = _operation_id
+            owns_op = False
+            try:
+                if op_id is None:
+                    op_id, _ = self._create_operation(kind="compose_up", target=cleaned_stack)
+                    owns_op = True
+            except Exception:
+                if not _semaphore_held:
                     self._pull_semaphore.release()
-            res = {
-                "ok": True,
-                "stackName": cleaned_stack,
-                "composeStacks": self.list_compose_stacks(),
-                "operationId": op_id,
-                "operationStatus": "succeeded",
-            }
-            if owns_op:
-                self._finish_operation_success(op_id, res)
-            return res
-        except Exception as exc:
-            if owns_op:
-                self._finish_operation_error(op_id, exc)
-            raise
+                raise
+
+            try:
+                self._update_operation_progress(
+                    op_id,
+                    stage="校验 Compose 配置与安全策略",
+                    progress_mode="indeterminate",
+                    detail=f"编排栈：{cleaned_stack}",
+                )
+                live_host_priv = self.is_host_privilege_enabled()
+                if (
+                    pre_safe is not None
+                    and live_host_priv == pre_allow_priv
+                    and not pre_findings
+                ):
+                    safe_yaml = pre_safe
+                    pending_host_dirs = list(pre_pending)
+                    host_priv_findings: list[dict[str, Any]] = []
+                else:
+                    safe_yaml, pending_host_dirs, host_priv_findings, live_host_priv = (
+                        self._audit_compose_for_deploy(
+                            stack_name=cleaned_stack,
+                            yaml_text=yaml_text,
+                            confirm_host_privilege=confirm_host_privilege,
+                        )
+                    )
+
+                self._verify_compose_volume_ownership(
+                    cleaned_stack,
+                    json.loads(safe_yaml),
+                    allow_host_privilege=live_host_priv,
+                )
+
+                created_bind_dirs: list[Path] = []
+                stack_path = self.compose_dir / cleaned_stack
+                stack_existed_before = stack_path.exists() or stack_path.is_symlink()
+                stack_dir: Path | None = None
+                compose_file = stack_path / "compose.yaml"
+                candidate_file = stack_path / "compose.candidate.yaml"
+                uncommitted_marker = stack_path / ".uncommitted"
+                attempt_file: Path | None = None
+                had_prior_candidate = False
+                had_prior_uncommitted = False
+                is_committed_prior = False
+                compose_up_succeeded = False
+
+                def _rollback_compose() -> None:
+                    if stack_dir is not None:
+                        if attempt_file is not None and not attempt_file.is_symlink():
+                            attempt_file.unlink(missing_ok=True)
+                        if not had_prior_candidate and not candidate_file.is_symlink():
+                            candidate_file.unlink(missing_ok=True)
+                        if not is_committed_prior:
+                            if not compose_file.is_symlink():
+                                compose_file.unlink(missing_ok=True)
+                            if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
+                                uncommitted_marker.unlink(missing_ok=True)
+                            if not stack_existed_before or not any(stack_dir.iterdir()):
+                                try:
+                                    stack_dir.rmdir()
+                                except OSError:
+                                    pass
+                    for created_dir in reversed(created_bind_dirs):
+                        try:
+                            created_dir.rmdir()
+                        except OSError:
+                            pass
+
+                try:
+                    self._update_operation_progress(
+                        op_id,
+                        stage="准备编排目录与候选配置",
+                        progress_mode="indeterminate",
+                        detail=f"写入 {cleaned_stack} 候选编排配置",
+                    )
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        for logical_dir in pending_host_dirs:
+                            _, host_target = self.sandbox.normalize_logical_and_host_path(logical_dir)
+                            rel_segs = host_target.relative_to(self.sandbox.data_root).parts
+                            probe = self.sandbox.data_root
+                            for seg in rel_segs:
+                                probe = probe / seg
+                                if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
+                                    created_bind_dirs.append(probe)
+                            self.sandbox.ensure_host_dir(logical_dir)
+
+                        stack_dir = ensure_private_dir(stack_path, mode=0o700)
+                        compose_file = stack_dir / "compose.yaml"
+                        candidate_file = stack_dir / "compose.candidate.yaml"
+                        uncommitted_marker = stack_dir / ".uncommitted"
+                        if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                        had_prior_candidate = candidate_file.exists()
+                        had_prior_uncommitted = uncommitted_marker.exists()
+                        is_committed_prior = compose_file.is_file() and not had_prior_uncommitted
+                        if not is_committed_prior and not had_prior_uncommitted:
+                            atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
+
+                        if had_prior_candidate:
+                            attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
+                            if attempt_file.is_symlink():
+                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                        else:
+                            attempt_file = candidate_file
+
+                        atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
+
+                    engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
+                    if compose_cmd_prefix is None:
+                        if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
+                            raise SecurityBoundaryError(
+                                "COMPOSE_ENGINE_UNTRUSTED",
+                                str(
+                                    engine_payload.get("managedUntrustedReason")
+                                    or "当前受管 Compose 二进制未通过可信摘要校验，已禁止执行编排部署"
+                                ),
+                                int(HTTPStatus.FORBIDDEN),
+                            )
+                        classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
+                        if classified.code != "__UNCLASSIFIED__":
+                            raise classified
+                        raise SecurityBoundaryError(
+                            "COMPOSE_ENGINE_MISSING",
+                            "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    managed_engine = engine_payload["source"] == "managed_binary"
+                    with self._compose_engine_lock if managed_engine else nullcontext():
+                        if managed_engine:
+                            trusted, _, reason, _, _ = self._verify_managed_compose_binary()
+                            if not trusted:
+                                raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
+                        if host_priv_findings and not self.is_host_privilege_enabled():
+                            raise SecurityBoundaryError(
+                                "HOST_PRIVILEGE_REQUIRED",
+                                "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
+                                int(HTTPStatus.FORBIDDEN),
+                            )
+                        self._update_operation_progress(
+                            op_id,
+                            stage="启动编排容器",
+                            progress_mode="indeterminate",
+                            detail=f"正在执行 {cleaned_stack} compose up -d",
+                        )
+                        rc, _, err = self.cmd_runner(
+                            [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
+                            180.0,
+                        )
+                    if rc != 0:
+                        raise classify_docker_cli_error(err, "COMPOSE_DEPLOY_FAILED")
+                    self._update_operation_progress(
+                        op_id,
+                        stage="提交正式配置",
+                        progress_mode="indeterminate",
+                        detail=f"正在提交 {cleaned_stack} 正式配置",
+                    )
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        compose_up_succeeded = True
+                        try:
+                            os.replace(attempt_file, compose_file)
+                            if os.name == "nt":
+                                try:
+                                    os.chmod(compose_file, 0o600)
+                                except OSError:
+                                    pass
+                            if attempt_file != candidate_file and not candidate_file.is_symlink():
+                                candidate_file.unlink(missing_ok=True)
+                            if not uncommitted_marker.is_symlink():
+                                uncommitted_marker.unlink(missing_ok=True)
+                            for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
+                                if not stale_attempt.is_symlink():
+                                    stale_attempt.unlink(missing_ok=True)
+                        except OSError as exc:
+                            if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
+                                try:
+                                    os.replace(attempt_file, candidate_file)
+                                except OSError:
+                                    pass
+                            raise SecurityBoundaryError(
+                                "COMPOSE_COMMIT_FAILED",
+                                "Compose 已在 Docker 引擎启动，但本地提交正式配置失败（已保留候选配置以便核对或重试）",
+                                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                            ) from exc
+                except Exception:
+                    if not compose_up_succeeded:
+                        try:
+                            with self._get_stack_meta_lock(cleaned_stack):
+                                _rollback_compose()
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                    raise
+                res = {
+                    "ok": True,
+                    "stackName": cleaned_stack,
+                    "composeStacks": self.list_compose_stacks(),
+                    "operationId": op_id,
+                    "operationStatus": "succeeded",
+                }
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                return res
+            except Exception as exc:
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+            finally:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
 
     def start_compose_deploy_operation(
         self,
@@ -5284,15 +5578,25 @@ class DockerCtlBackend:
             yaml_text=yaml_text,
             confirm_host_privilege=confirm_host_privilege,
         )
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_operation(
             kind="compose_up",
             target=cleaned_stack,
             wait_timeout_sec=wait_timeout_sec,
+            on_finally=self._pull_semaphore.release,
             runner_fn=lambda op_id: self.deploy_compose_stack(
                 stack_name=cleaned_stack,
                 yaml_text=yaml_text,
                 confirm_host_privilege=confirm_host_privilege,
                 _operation_id=op_id,
+                _semaphore_held=True,
                 _preaudited=(safe_yaml, pending_host_dirs, findings, allow_priv),
             ),
         )
@@ -5489,10 +5793,22 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(max_bytes=4096, allowed_keys={"image", "waitTimeoutSec"})
             wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
-            status_code, res = self.dk_server.backend.start_pull_image_operation(
-                image_ref=self._req_str(body, "image", default=""),
-                wait_timeout_sec=wait_sec,
-            )
+            try:
+                status_code, res = self.dk_server.backend.start_pull_image_operation(
+                    image_ref=self._req_str(body, "image", default=""),
+                    wait_timeout_sec=wait_sec,
+                )
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(status_code, res)
             return
 
@@ -5536,6 +5852,17 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             except HostPrivilegeConfirmationRequired as exc:
                 self._send_json(exc.status, exc.to_payload())
                 return
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(status_code, res)
             return
 
@@ -5567,6 +5894,17 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             except HostPrivilegeConfirmationRequired as exc:
                 self._send_json(exc.status, exc.to_payload())
                 return
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(status_code, res)
             return
 
@@ -5574,7 +5912,19 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
-            res = self.dk_server.backend.uninstall_compose_engine()
+            try:
+                res = self.dk_server.backend.uninstall_compose_engine()
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(HTTPStatus.OK, res)
             return
 

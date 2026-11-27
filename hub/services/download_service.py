@@ -37,6 +37,15 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from ..operations import (
+    ACTIVE_OP_STATUSES,
+    DockerPullProgressParser,
+    OperationConflictError,
+    build_operation_public_view,
+    reconcile_interrupted_operations,
+    run_streaming_command,
+    save_operation_state_snapshot,
+)
 from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -1815,10 +1824,25 @@ class DownloadBackend:
         self.http_long_op_wait_sec = max(0.0, float(http_long_op_wait_sec))
         self._engine_mutation_lock = threading.Lock()
         self._engine_ops_lock = threading.Lock()
+        self.wall_clock = wall_clock
+        self.operations_state_file = self.state_dir / "operations-state.json"
         self._engine_operations: dict[str, dict[str, Any]] = {}
         self._engine_op_order: list[str] = []
         self._engine_op_events: dict[str, threading.Event] = {}
         self._engine_op_threads: set[threading.Thread] = set()
+        for item in reconcile_interrupted_operations(
+            self.operations_state_file,
+            wall_clock=self.wall_clock,
+            max_records=MAX_RETAINED_ENGINE_OPERATIONS,
+        ):
+            oid = item["operationId"]
+            self._engine_operations[oid] = {
+                **item,
+                "status": item["operationStatus"],
+                "createdAtMs": item["startedAtMs"],
+                "errorMessage": item.get("error") or "",
+            }
+            self._engine_op_order.append(oid)
         self.sandbox = DataPoolSandbox(
             pool_mount=pool_mount,
             owner_id=owner_id,
@@ -1827,7 +1851,6 @@ class DownloadBackend:
             mount_checker=mount_checker,
         )
         self.driver: DownloadEngineDriver = driver or build_default_download_driver(provider_id)
-        self.wall_clock = wall_clock
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._wake_reconciler = threading.Event()
@@ -2155,10 +2178,29 @@ class DownloadBackend:
 
     @staticmethod
     def _public_task_view(task: dict[str, Any]) -> dict[str, Any]:
+        dl_bytes = max(0, _safe_int(task.get("downloadedBytes"), 0))
+        total_bytes = max(
+            0,
+            _safe_int(task.get("totalBytes"), _safe_int(task.get("expectedBytes"), 0)),
+        )
+        size_text = str(task.get("sizeText") or "--")
+        raw_dl_text = task.get("downloadedSizeText")
+        if isinstance(raw_dl_text, str) and raw_dl_text.strip():
+            dl_text = raw_dl_text.strip()
+        elif dl_bytes > 0:
+            dl_text = _format_bytes_compact(dl_bytes)
+        elif bool(task.get("serverConfirmedCompleted")) and size_text not in ("", "--", "待解析"):
+            dl_text = size_text
+        else:
+            dl_text = "0 B"
         return {
             "id": task["id"],
             "name": task["name"],
-            "sizeText": task.get("sizeText", "--"),
+            "sourceUri": str(task.get("sourceUri") or ""),
+            "sizeText": size_text,
+            "downloadedBytes": dl_bytes,
+            "totalBytes": total_bytes,
+            "downloadedSizeText": dl_text,
             "downloadSpeedText": task.get("downloadSpeedText", "0 B/s"),
             "uploadSpeedText": task.get("uploadSpeedText", "0 B/s"),
             "etaText": task.get("etaText", "等待连接节点"),
@@ -2166,6 +2208,7 @@ class DownloadBackend:
             "serverConfirmedCompleted": bool(task.get("serverConfirmedCompleted", False)),
             "status": task.get("status", "queued"),
             "category": task.get("category", "downloading"),
+            "engineStatus": str(task.get("engineStatus") or ""),
             "savePath": task["savePath"],
             "peersText": task.get("peersText", "等待节点响应"),
         }
@@ -2248,14 +2291,18 @@ class DownloadBackend:
         task.pop("verifiedFileStats", None)
         task["sizeText"] = _format_bytes_compact(verified_total)
         task["expectedBytes"] = verified_total
+        task["totalBytes"] = verified_total
+        task["downloadedBytes"] = verified_total
+        task["downloadedSizeText"] = _format_bytes_compact(verified_total)
         task["percent"] = 100
         task["serverConfirmedCompleted"] = True
         task["status"] = "completed"
         task["category"] = "completed"
+        task["engineStatus"] = str(engine_state.get("status") or "").lower()
         task["downloadSpeedText"] = "0 B/s"
         task["uploadSpeedText"] = _format_speed_compact(max(0, _safe_int(engine_state.get("uploadSpeed"), 0)))
-        task["etaText"] = "已完成落盘完整性校验"
-        task["peersText"] = "已完成 · 落盘校验一致"
+        task["etaText"] = "已完成落盘校验"
+        task["peersText"] = ""
 
     def _resolve_active_pending_tasks_locked(self, *, cleanup_ids: set[str] | None = None) -> bool:
         resolver = getattr(self.driver, "resolve_pending_gid", None)
@@ -2548,6 +2595,7 @@ class DownloadBackend:
 
                     if total_bytes > 0:
                         task["sizeText"] = _format_bytes_compact(total_bytes)
+                        task["totalBytes"] = total_bytes
 
                     if engine_done:
                         try:
@@ -2560,9 +2608,16 @@ class DownloadBackend:
                                 raise
                             # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
                             task["percent"] = 100
+                            task["downloadedBytes"] = total_bytes
+                            task["downloadedSizeText"] = (
+                                _format_bytes_compact(total_bytes)
+                                if total_bytes > 0
+                                else str(task.get("sizeText") or "--")
+                            )
                             task["serverConfirmedCompleted"] = False
                             task["status"] = "confirming"
                             task["category"] = "downloading"
+                            task["engineStatus"] = str(engine_state.get("status") or "").lower()
                             task["downloadSpeedText"] = "0 B/s"
                             task["uploadSpeedText"] = _format_speed_compact(ul_speed)
                             task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
@@ -2589,6 +2644,9 @@ class DownloadBackend:
                         continue
 
                     task["percent"] = pct
+                    task["downloadedBytes"] = dl_bytes
+                    task["downloadedSizeText"] = _format_bytes_compact(dl_bytes)
+                    task["engineStatus"] = eng_status
                     task["downloadSpeedText"] = _format_speed_compact(dl_speed)
                     task["uploadSpeedText"] = _format_speed_compact(ul_speed)
                     if eng_status:
@@ -2607,7 +2665,7 @@ class DownloadBackend:
                             rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
                             task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
                         else:
-                            task["etaText"] = f"下载进行中 ({pct}%)"
+                            task["etaText"] = ""
                     if task != task_prev:
                         dirty = True
                 except SecurityBoundaryError as exc:
@@ -2657,6 +2715,7 @@ class DownloadBackend:
                 "tasks": filtered,
                 "totalCount": len(all_views),
                 "directories": self.sandbox.list_directories(),
+                "operations": self.list_engine_operations(),
             }
 
     def update_speed_limits(
@@ -2848,6 +2907,9 @@ class DownloadBackend:
                 "sourceUri": valid_uri,
                 "sizeText": "待解析",
                 "expectedBytes": 0,
+                "totalBytes": 0,
+                "downloadedBytes": 0,
+                "downloadedSizeText": "0 B",
                 "createdAtNs": created_at_ns,
                 "preexistingTarget": preexisting_target,
                 "downloadSpeedText": "0 B/s",
@@ -2857,6 +2919,7 @@ class DownloadBackend:
                 "serverConfirmedCompleted": False,
                 "status": "transferring",
                 "category": "downloading",
+                "engineStatus": "",
                 "savePath": norm_save_path,
                 "peersText": peers_default,
             }
@@ -3058,6 +3121,12 @@ class DownloadBackend:
                 task["sizeText"] = size_text
             if expected_bytes is not None:
                 task["expectedBytes"] = max(0, int(expected_bytes))
+                task["totalBytes"] = max(0, int(expected_bytes))
+            eff_total = max(0, _safe_int(task.get("totalBytes"), _safe_int(task.get("expectedBytes"), 0)))
+            if eff_total > 0:
+                dl_bytes = eff_total if clamped >= 100 else int(round((clamped / 100.0) * eff_total))
+                task["downloadedBytes"] = dl_bytes
+                task["downloadedSizeText"] = _format_bytes_compact(dl_bytes)
             task["downloadSpeedText"] = download_speed_text
             task["uploadSpeedText"] = upload_speed_text
             if clamped >= 100:
@@ -3070,7 +3139,7 @@ class DownloadBackend:
                 task["serverConfirmedCompleted"] = False
                 task["status"] = "transferring"
                 task["category"] = "downloading"
-                task["etaText"] = f"下载进行中 ({clamped}%)"
+                task["etaText"] = "传输中"
             try:
                 self._persist_locked()
             except Exception:
@@ -3602,37 +3671,99 @@ class DownloadBackend:
     def _engine_spec(self) -> dict[str, Any]:
         return MANAGED_ENGINE_SPECS[self.provider_id]
 
-    def _public_engine_op_view(self, op: dict[str, Any]) -> dict[str, Any]:
-        view: dict[str, Any] = {
-            "ok": True,
-            "operationId": op["operationId"],
-            "kind": op["kind"],
-            "target": op["target"],
-            "operationStatus": op["status"],
-            "createdAtMs": op["createdAtMs"],
-            "updatedAtMs": op["updatedAtMs"],
-        }
-        if op.get("result") is not None:
-            view["result"] = copy.deepcopy(op["result"])
-        if op.get("error"):
-            view["error"] = op["error"]
-            view["errorCode"] = op.get("errorCode", "ENGINE_OPERATION_FAILED")
+    @staticmethod
+    def _public_engine_op_view(
+        op: dict[str, Any],
+        *,
+        include_result: bool = True,
+        include_ok: bool = True,
+    ) -> dict[str, Any]:
+        view = build_operation_public_view(op, include_result=include_result)
+        view["createdAtMs"] = view["startedAtMs"]
+        if include_ok:
+            view["ok"] = True
         return view
+
+    def _persist_engine_operations_locked(self) -> None:
+        try:
+            save_operation_state_snapshot(
+                self.operations_state_file,
+                [
+                    self._engine_operations[oid]
+                    for oid in self._engine_op_order
+                    if oid in self._engine_operations
+                ],
+                max_records=MAX_RETAINED_ENGINE_OPERATIONS,
+            )
+        except OSError:
+            pass
+
+    def _update_engine_operation_progress(
+        self,
+        op_id: str | None,
+        *,
+        stage: str | None = None,
+        progress_mode: str | None = None,
+        percent: float | None = None,
+        detail: str | None = None,
+    ) -> None:
+        if not op_id:
+            return
+        now_ms = int(self.wall_clock() * 1000)
+        with self._engine_ops_lock:
+            op = self._engine_operations.get(op_id)
+            if op is None or op["status"] not in ACTIVE_OP_STATUSES:
+                return
+            if stage is not None:
+                op["stage"] = stage
+            if progress_mode is not None:
+                op["progressMode"] = progress_mode
+            if progress_mode == "indeterminate":
+                op["percent"] = None
+            elif percent is not None:
+                op["percent"] = round(max(0.0, min(100.0, float(percent))), 1)
+            if detail is not None:
+                op["detail"] = detail
+            op["updatedAtMs"] = now_ms
+
+    def _find_active_engine_operation(
+        self,
+        *,
+        exclude_op_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._engine_ops_lock:
+            for oid in reversed(self._engine_op_order):
+                if exclude_op_id and oid == exclude_op_id:
+                    continue
+                op = self._engine_operations.get(oid)
+                if op is not None and op["status"] in ACTIVE_OP_STATUSES:
+                    return self._public_engine_op_view(op, include_result=False, include_ok=False)
+        return None
 
     def _create_engine_operation(self, *, kind: str, target: str) -> tuple[str, threading.Event]:
         op_id = f"dl-op-{secrets.token_hex(6)}"
         now_ms = int(self.wall_clock() * 1000)
         ev = threading.Event()
+        engine_label = "qBittorrent" if self.provider_id == "qbittorrent" else "Motrix"
         with self._engine_ops_lock:
             self._engine_operations[op_id] = {
                 "operationId": op_id,
                 "kind": kind,
                 "target": target,
+                "resourceKey": f"download:{self.provider_id}:engine",
+                "title": f"部署受管 {engine_label} 引擎",
                 "status": "running",
+                "stage": "校验 /data 空间与数据池",
+                "progressMode": "indeterminate",
+                "percent": None,
+                "detail": f"目标镜像：{target}",
                 "createdAtMs": now_ms,
+                "startedAtMs": now_ms,
                 "updatedAtMs": now_ms,
+                "finishedAtMs": None,
                 "result": None,
                 "error": "",
+                "errorMessage": "",
                 "errorCode": "",
             }
             self._engine_op_order.append(op_id)
@@ -3641,15 +3772,22 @@ class DownloadBackend:
                 oldest = self._engine_op_order.pop(0)
                 self._engine_operations.pop(oldest, None)
                 self._engine_op_events.pop(oldest, None)
+            self._persist_engine_operations_locked()
         return op_id, ev
 
     def _finish_engine_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
+        now_ms = int(self.wall_clock() * 1000)
         with self._engine_ops_lock:
             op = self._engine_operations.get(op_id)
             if op is not None:
                 op["status"] = "succeeded"
-                op["updatedAtMs"] = int(self.wall_clock() * 1000)
+                op["stage"] = "已完成"
+                if op.get("progressMode") == "determinate":
+                    op["percent"] = 100.0
+                op["updatedAtMs"] = now_ms
+                op["finishedAtMs"] = now_ms
                 op["result"] = copy.deepcopy(result)
+                self._persist_engine_operations_locked()
             ev = self._engine_op_events.get(op_id)
         if ev is not None:
             ev.set()
@@ -3658,14 +3796,22 @@ class DownloadBackend:
         code = exc.code if isinstance(exc, SecurityBoundaryError) else "ENGINE_OPERATION_FAILED"
         msg = exc.message if isinstance(exc, SecurityBoundaryError) else str(exc)
         status = exc.status if isinstance(exc, SecurityBoundaryError) else int(HTTPStatus.INTERNAL_SERVER_ERROR)
+        now_ms = int(self.wall_clock() * 1000)
         with self._engine_ops_lock:
             op = self._engine_operations.get(op_id)
             if op is not None:
                 op["status"] = "failed"
-                op["updatedAtMs"] = int(self.wall_clock() * 1000)
+                op["stage"] = "执行失败"
+                op["progressMode"] = "indeterminate"
+                op["percent"] = None
+                op["updatedAtMs"] = now_ms
+                op["finishedAtMs"] = now_ms
                 op["error"] = msg
+                op["errorMessage"] = msg
                 op["errorCode"] = code
+                op["errorStatus"] = status
                 op["httpStatus"] = status
+                self._persist_engine_operations_locked()
             ev = self._engine_op_events.get(op_id)
         if ev is not None:
             ev.set()
@@ -3686,12 +3832,12 @@ class DownloadBackend:
                     f"未找到下载引擎操作记录: {cleaned}",
                     int(HTTPStatus.NOT_FOUND),
                 )
-            return self._public_engine_op_view(op)
+            return self._public_engine_op_view(op, include_result=True, include_ok=True)
 
     def list_engine_operations(self) -> list[dict[str, Any]]:
         with self._engine_ops_lock:
             return [
-                self._public_engine_op_view(self._engine_operations[oid])
+                self._public_engine_op_view(self._engine_operations[oid], include_result=False, include_ok=True)
                 for oid in reversed(self._engine_op_order)
                 if oid in self._engine_operations
             ]
@@ -3703,36 +3849,46 @@ class DownloadBackend:
         target: str,
         runner_fn: Callable[[str], dict[str, Any]],
         wait_timeout_sec: float | None = None,
+        on_finally: Callable[[], None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        op_id, done_event = self._create_engine_operation(kind=kind, target=target)
-        err_box: list[Exception] = []
-        res_box: list[dict[str, Any]] = []
-
-        def _worker() -> None:
-            try:
-                res = runner_fn(op_id)
-                res_box.append(res)
-                self._finish_engine_operation_success(op_id, res)
-            except Exception as exc:
-                err_box.append(exc)
-                self._finish_engine_operation_error(op_id, exc)
-            finally:
-                with self._engine_ops_lock:
-                    self._engine_op_threads.discard(threading.current_thread())
-
-        worker = threading.Thread(
-            target=_worker,
-            name=f"{self.provider_id}-{kind}-{op_id[-6:]}",
-            daemon=True,
-        )
-        with self._engine_ops_lock:
-            self._engine_op_threads.add(worker)
+        worker_started = False
         try:
-            worker.start()
-        except Exception as exc:
+            op_id, done_event = self._create_engine_operation(kind=kind, target=target)
+            err_box: list[Exception] = []
+            res_box: list[dict[str, Any]] = []
+
+            def _worker() -> None:
+                try:
+                    res = runner_fn(op_id)
+                    res_box.append(res)
+                    self._finish_engine_operation_success(op_id, res)
+                except Exception as exc:
+                    err_box.append(exc)
+                    self._finish_engine_operation_error(op_id, exc)
+                finally:
+                    with self._engine_ops_lock:
+                        self._engine_op_threads.discard(threading.current_thread())
+                    if on_finally is not None:
+                        on_finally()
+
+            worker = threading.Thread(
+                target=_worker,
+                name=f"{self.provider_id}-{kind}-{op_id[-6:]}",
+                daemon=True,
+            )
             with self._engine_ops_lock:
-                self._engine_op_threads.discard(worker)
-            self._finish_engine_operation_error(op_id, exc)
+                self._engine_op_threads.add(worker)
+            try:
+                worker.start()
+                worker_started = True
+            except Exception as exc:
+                with self._engine_ops_lock:
+                    self._engine_op_threads.discard(worker)
+                self._finish_engine_operation_error(op_id, exc)
+                raise
+        except Exception:
+            if not worker_started and on_finally is not None:
+                on_finally()
             raise
 
         effective_wait = (
@@ -3747,14 +3903,14 @@ class DownloadBackend:
                 raise err_box[0]
             if res_box:
                 return int(HTTPStatus.OK), res_box[0]
-        return int(HTTPStatus.ACCEPTED), {
-            "ok": True,
-            "accepted": True,
-            "operationId": op_id,
-            "operationStatus": "running",
-            "kind": kind,
-            "target": target,
-        }
+        with self._engine_ops_lock:
+            op = self._engine_operations.get(op_id)
+            accepted_view = (
+                self._public_engine_op_view(op, include_result=False, include_ok=False)
+                if op is not None
+                else {"operationId": op_id, "operationStatus": "running", "kind": kind, "target": target}
+            )
+        return int(HTTPStatus.ACCEPTED), {"ok": True, "accepted": True, **accepted_view}
 
     def _probe_data_partition_space(self) -> dict[str, Any]:
         probe_path = self.data_partition_probe_path
@@ -4093,28 +4249,40 @@ class DownloadBackend:
         image_ref: str = "",
         mirror_prefix: str = "",
         _operation_id: str | None = None,
+        _lock_held: bool = False,
     ) -> dict[str, Any]:
         final_image = self._resolve_deploy_image(image_ref=image_ref, mirror_prefix=mirror_prefix)
         spec = self._engine_spec()
         cname = str(spec["containerName"])
-        owns_op = _operation_id is None
-        if owns_op:
-            op_id, _ = self._create_engine_operation(kind="engine_deploy", target=final_image)
-        else:
-            op_id = _operation_id
+        if not _lock_held:
+            acquired = self._engine_mutation_lock.acquire(blocking=False)
+            if not acquired:
+                active_view = self._find_active_engine_operation()
+                raise OperationConflictError(
+                    "ENGINE_OP_BUSY",
+                    "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
 
-        acquired = self._engine_mutation_lock.acquire(blocking=False)
-        if not acquired:
-            exc = SecurityBoundaryError(
-                "ENGINE_OP_BUSY",
-                "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
-                int(HTTPStatus.TOO_MANY_REQUESTS),
-            )
-            if owns_op:
-                self._finish_engine_operation_error(op_id, exc)
-            raise exc
+        op_id = _operation_id
+        owns_op = False
+        try:
+            if op_id is None:
+                op_id, _ = self._create_engine_operation(kind="engine_deploy", target=final_image)
+                owns_op = True
+        except Exception:
+            if not _lock_held:
+                self._engine_mutation_lock.release()
+            raise
 
         try:
+            self._update_engine_operation_progress(
+                op_id,
+                stage="校验 /data 空间与数据池",
+                progress_mode="indeterminate",
+                detail=f"正在检查 /data 可用空间（最低 {MIN_DATA_PARTITION_FREE_BYTES // (1024 * 1024)} MiB）与数据池挂载",
+            )
             # 1. Enforce /data >= 768 MiB free space threshold BEFORE pulling image
             disk = self._probe_data_partition_space()
             if not disk["available"] or not disk["sufficient"]:
@@ -4125,6 +4293,12 @@ class DownloadBackend:
                 )
 
             # 2. Enforce data pool readiness and strictly scoped mounts (never bak/)
+            self._update_engine_operation_progress(
+                op_id,
+                stage="准备受管配置目录",
+                progress_mode="indeterminate",
+                detail=f"配置目录：{self.engine_config_dir}",
+            )
             self.sandbox.ensure_pool_ready()
             host_data_root = self.sandbox.data_root
             if self.engine_config_dir.is_symlink():
@@ -4166,9 +4340,58 @@ class DownloadBackend:
                 )
 
             # 4. Pull target image (shell=False, fixed argv)
-            p_rc, _, p_err = self.cmd_runner([self.docker_bin, "pull", final_image], 600.0)
+            parser = DockerPullProgressParser()
+            last_emit = [0.0]
+
+            def _on_pull_chunk(stream_name: str, chunk: str) -> None:
+                snap = parser.feed_text(chunk, stream=stream_name)
+                if snap is None:
+                    return
+                now_mono = time.monotonic()
+                if now_mono - last_emit[0] < 0.2:
+                    return
+                last_emit[0] = now_mono
+                self._update_engine_operation_progress(
+                    op_id,
+                    stage=snap["stage"],
+                    progress_mode=snap["progressMode"],
+                    percent=snap["percent"],
+                    detail=snap["detail"],
+                )
+
+            self._update_engine_operation_progress(
+                op_id,
+                stage="拉取受管引擎镜像",
+                progress_mode="indeterminate",
+                detail=f"目标镜像：{final_image}",
+            )
+            if self.cmd_runner is _default_sys_cmd_runner:
+                p_rc, p_out, p_err = run_streaming_command(
+                    [self.docker_bin, "pull", final_image],
+                    600.0,
+                    on_output_chunk=_on_pull_chunk,
+                    missing_bin_code="DOCKER_BIN_MISSING",
+                    missing_bin_message="未找到宿主机 Docker 客户端二进制或守护进程尚未就绪",
+                    timeout_code="ENGINE_IMAGE_PULL_TIMEOUT",
+                    timeout_message="拉取下载引擎镜像超时，请检查网络或配置镜像加速前缀后重试",
+                )
+            else:
+                p_rc, p_out, p_err = self.cmd_runner([self.docker_bin, "pull", final_image], 600.0)
+                if p_out:
+                    parser.feed_text(p_out, stream="stdout")
+                if p_err:
+                    parser.feed_text(p_err, stream="stderr")
+            final_snap = parser.flush() or parser.snapshot()
+            if final_snap["progressMode"] == "determinate":
+                self._update_engine_operation_progress(
+                    op_id,
+                    stage=final_snap["stage"],
+                    progress_mode=final_snap["progressMode"],
+                    percent=final_snap["percent"],
+                    detail=final_snap["detail"],
+                )
             if p_rc != 0:
-                detail = (p_err or "").strip()[:220]
+                detail = (p_err or p_out or "").strip()[:220]
                 raise SecurityBoundaryError(
                     "ENGINE_IMAGE_PULL_FAILED",
                     f"拉取镜像 {final_image} 失败{f': {detail}' if detail else ''}",
@@ -4176,6 +4399,12 @@ class DownloadBackend:
                 )
 
             # 5. Replace prior owned container cleanly (preserving /downloads and /config)
+            self._update_engine_operation_progress(
+                op_id,
+                stage="创建并启动受管容器",
+                progress_mode="indeterminate",
+                detail=f"正在启动受管容器 {cname}",
+            )
             if existing["exists"] and existing["ownershipVerified"]:
                 rm_rc, _, rm_err = self.cmd_runner([self.docker_bin, "rm", "-f", cname], 30.0)
                 if rm_rc != 0:
@@ -4200,6 +4429,12 @@ class DownloadBackend:
                     int(HTTPStatus.INTERNAL_SERVER_ERROR),
                 )
 
+            self._update_engine_operation_progress(
+                op_id,
+                stage="核验运行状态",
+                progress_mode="indeterminate",
+                detail=f"正在写入元数据并核验 {cname} 状态",
+            )
             _atomic_write_json_0600_fsync(
                 self.managed_engine_meta_file,
                 {
@@ -4224,11 +4459,12 @@ class DownloadBackend:
                 self._finish_engine_operation_success(op_id, res)
             return res
         except Exception as exc:
-            if owns_op:
+            if owns_op and op_id is not None:
                 self._finish_engine_operation_error(op_id, exc)
             raise
         finally:
-            self._engine_mutation_lock.release()
+            if not _lock_held:
+                self._engine_mutation_lock.release()
 
     def start_engine_deploy_operation(
         self,
@@ -4238,13 +4474,23 @@ class DownloadBackend:
         wait_timeout_sec: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         final_image = self._resolve_deploy_image(image_ref=image_ref, mirror_prefix=mirror_prefix)
+        if not self._engine_mutation_lock.acquire(blocking=False):
+            active_view = self._find_active_engine_operation()
+            raise OperationConflictError(
+                "ENGINE_OP_BUSY",
+                "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
         return self._run_tracked_engine_operation(
             kind="engine_deploy",
             target=final_image,
             wait_timeout_sec=wait_timeout_sec,
+            on_finally=self._engine_mutation_lock.release,
             runner_fn=lambda op_id: self.deploy_managed_engine(
                 image_ref=final_image,
                 _operation_id=op_id,
+                _lock_held=True,
             ),
         )
 
@@ -4260,10 +4506,11 @@ class DownloadBackend:
         cname = str(spec["containerName"])
         acquired = self._engine_mutation_lock.acquire(blocking=False)
         if not acquired:
-            raise SecurityBoundaryError(
+            raise OperationConflictError(
                 "ENGINE_OP_BUSY",
                 "当前已有下载引擎操作正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=self._find_active_engine_operation(),
             )
         try:
             existing = self._inspect_managed_container()
@@ -4299,10 +4546,11 @@ class DownloadBackend:
         cname = str(spec["containerName"])
         acquired = self._engine_mutation_lock.acquire(blocking=False)
         if not acquired:
-            raise SecurityBoundaryError(
+            raise OperationConflictError(
                 "ENGINE_OP_BUSY",
                 "当前已有下载引擎操作正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=self._find_active_engine_operation(),
             )
         try:
             existing = self._inspect_managed_container()
@@ -4354,10 +4602,11 @@ class DownloadBackend:
             )
         acquired = self._engine_mutation_lock.acquire(blocking=False)
         if not acquired:
-            raise SecurityBoundaryError(
+            raise OperationConflictError(
                 "ENGINE_OP_BUSY",
                 "当前已有引擎或网络配置任务正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=self._find_active_engine_operation(),
             )
         try:
             cidr = self._detect_docker0_cidr()
@@ -4590,11 +4839,23 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
                 if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(raw_wait) or raw_wait < 0:
                     raise SecurityBoundaryError("INVALID_FIELD_TYPE", "字段 waitTimeoutSec 必须为非负数字", int(HTTPStatus.BAD_REQUEST))
                 wait_sec = float(raw_wait)
-            status_code, res = self.dl_server.backend.start_engine_deploy_operation(
-                image_ref=self._opt_str(body, "image"),
-                mirror_prefix=self._opt_str(body, "mirrorPrefix"),
-                wait_timeout_sec=wait_sec,
-            )
+            try:
+                status_code, res = self.dl_server.backend.start_engine_deploy_operation(
+                    image_ref=self._opt_str(body, "image"),
+                    mirror_prefix=self._opt_str(body, "mirrorPrefix"),
+                    wait_timeout_sec=wait_sec,
+                )
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(status_code, res)
             return
 
@@ -4602,7 +4863,19 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(max_bytes=2048, allowed_keys={"action"})
-            res = self.dl_server.backend.managed_engine_action(action=self._opt_str(body, "action"))
+            try:
+                res = self.dl_server.backend.managed_engine_action(action=self._opt_str(body, "action"))
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(HTTPStatus.OK, res)
             return
 
@@ -4610,7 +4883,19 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
-            res = self.dl_server.backend.uninstall_managed_engine()
+            try:
+                res = self.dl_server.backend.uninstall_managed_engine()
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(HTTPStatus.OK, res)
             return
 
@@ -4625,10 +4910,22 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             confirm_val = body.get("confirmNatMutation")
             if not isinstance(enabled_val, bool):
                 raise SecurityBoundaryError("INVALID_BOOLEAN", "字段 enabled 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
-            res = self.dl_server.backend.set_bridge_nat_enabled(
-                enabled=enabled_val,
-                confirm_nat_mutation=(confirm_val is True),
-            )
+            try:
+                res = self.dl_server.backend.set_bridge_nat_enabled(
+                    enabled=enabled_val,
+                    confirm_nat_mutation=(confirm_val is True),
+                )
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
             self._send_json(HTTPStatus.OK, res)
             return
 

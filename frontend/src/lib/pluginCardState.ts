@@ -22,7 +22,70 @@ export interface OfficialAppItem {
   id: string;
   name: string;
   status: string;
+  healthy?: boolean;
+  installed?: boolean;
+  version?: string | null;
+  pluginId?: number | string | null;
   port?: string | number;
+}
+
+const UNINSTALLED_OFFICIAL_STATUSES = new Set([
+  'not_installed',
+  'uninstalled',
+  'uninstall',
+  'uninstall_offline',
+  'removed',
+  'available',
+]);
+
+export function formatOfficialAppStatus(status: string): string {
+  switch (String(status || '').trim().toLowerCase()) {
+    case 'running':
+      return '运行中';
+    case 'stopped':
+    case 'exited':
+    case 'inactive':
+    case 'dead':
+      return '已停止';
+    case 'disabled':
+      return '已停用';
+    case 'error':
+    case 'failed':
+    case 'degraded':
+      return '运行异常';
+    case 'unknown':
+    case '':
+      return '状态未知';
+    default:
+      return String(status).trim() || '状态未知';
+  }
+}
+
+export function partitionOfficialApps(apps: ReadonlyArray<OfficialAppItem>): {
+  normalApps: OfficialAppItem[];
+  abnormalApps: OfficialAppItem[];
+} {
+  const normalApps: OfficialAppItem[] = [];
+  const abnormalApps: OfficialAppItem[] = [];
+
+  for (const app of apps) {
+    if (!app || app.installed === false) {
+      continue;
+    }
+    const normalized = String(app.status || '').trim().toLowerCase();
+    if (UNINSTALLED_OFFICIAL_STATUSES.has(normalized)) {
+      continue;
+    }
+    const isHealthy =
+      app.healthy === true || (app.healthy !== false && normalized === 'running');
+    if (isHealthy) {
+      normalApps.push(app);
+    } else {
+      abnormalApps.push(app);
+    }
+  }
+
+  return { normalApps, abnormalApps };
 }
 
 export interface PluginManagedContainerInfo {
@@ -369,6 +432,33 @@ export function formatUninstallSuccessToast(
     default:
       return assertNever(cleanMode);
   }
+}
+
+export function formatHubOperationSuccessToast(
+  op: { kind: string; target: string; title: string; detail?: string },
+  opts?: { pluginName?: string; cleanMode?: PluginCleanMode },
+): string {
+  if (op.kind === 'plugin_uninstall') {
+    const name = opts?.pluginName?.trim() || op.target;
+    const detail = op.detail ?? '';
+    const inferredMode: PluginCleanMode | undefined =
+      opts?.cleanMode ??
+      (detail.includes('彻底清理受管目录')
+        ? 'all'
+        : detail.includes('清理配置与运行状态')
+          ? 'config'
+          : detail.includes('保留用户数据')
+            ? 'none'
+            : undefined);
+    if (inferredMode !== undefined) {
+      return formatUninstallSuccessToast(name, inferredMode);
+    }
+    return `${op.title} 已完成`;
+  }
+  if (op.kind === 'plugin_install' && opts?.pluginName?.trim()) {
+    return `${opts.pluginName.trim()} 已部署完成`;
+  }
+  return `${op.title} 已完成`;
 }
 
 export function formatStorageBytes(bytes: number | null | undefined): string {

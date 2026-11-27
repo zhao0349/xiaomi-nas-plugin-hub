@@ -1,10 +1,23 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import { HyperGlassModal } from '../components/HyperGlassModal';
+import { OperationProgressCard } from '../components/OperationProgressCard';
+import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  OPERATION_POLL_INTERVAL_MS,
+  extractActiveOperationFromPayload,
+  findConflictingOperation,
+  isOperationActive,
+  mergeOperationSnapshot,
+  normalizeOperationList,
+  selectVisibleOperations,
+  type OperationSnapshot,
+} from '../lib/operationState';
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
@@ -16,7 +29,7 @@ import {
   formatWorkbenchMutationFeedback,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
-  resolveTaskProgressPresentation,
+  resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
@@ -36,6 +49,7 @@ interface LiveDownloadStatusPayload {
   };
   tasks?: DownloadTaskItem[];
   directories?: string[];
+  operations?: unknown[];
   error?: string;
 }
 
@@ -65,7 +79,12 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
   {
     id: 'qb-task-1',
     name: 'Ubuntu-24.04.2-live-server-arm64.iso',
+    sourceUri:
+      'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.2-live-server-arm64.iso&tr=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce',
     sizeText: '2.64 GiB',
+    downloadedBytes: 2610131927,
+    totalBytes: 2834678415,
+    downloadedSizeText: '2.43 GiB',
     downloadSpeedText: '38.4 MiB/s',
     uploadSpeedText: '4.2 MiB/s',
     etaText: '剩余 12 秒',
@@ -79,7 +98,10 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
   {
     id: 'qb-task-2',
     name: 'Xiaomi-NAS-4K-HDR-Demo-Reel-2026.mkv',
+    sourceUri:
+      'magnet:?xt=urn:btih:4c1d9e02aa7182f53a440d2109b8d47c9987a01b&dn=Xiaomi-NAS-4K-HDR-Demo-Reel-2026.mkv',
     sizeText: '18.50 GiB',
+    downloadedSizeText: '18.50 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '1.8 MiB/s',
     etaText: '正在校验分片哈希',
@@ -93,21 +115,28 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
   {
     id: 'qb-task-3',
     name: 'OpenWrt-24.10-SDK-aarch64_cortex-a53.tar.zst',
+    sourceUri:
+      'magnet:?xt=urn:btih:91c22f10bb7e54308c9d7a2f1e08446c88a1c309&dn=OpenWrt-24.10-SDK-aarch64_cortex-a53.tar.zst',
     sizeText: '842 MiB',
+    downloadedSizeText: '842 MiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '6.1 MiB/s',
-    etaText: '做种中 (分享率 2.40)',
+    etaText: '分享率 2.40',
     percent: 100,
     serverConfirmedCompleted: true,
     status: 'completed',
     category: 'completed',
+    engineStatus: 'uploading',
     savePath: '/nas/pool0/u10001/data/WorkArchive',
     peersText: '种子 19 · 用户 5',
   },
   {
     id: 'qb-task-4',
     name: 'Blender-4.4-Studio-Assets-Bundle.zip',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/assets/blender/Blender-4.4-Studio-Assets-Bundle.zip',
     sizeText: '6.10 GiB',
+    downloadedSizeText: '2.81 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '已手动暂停',
@@ -124,7 +153,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   {
     id: 'mx-task-1',
     name: 'Debian-13-Trixie-arm64-netinst.iso',
+    sourceUri:
+      'https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/Debian-13-Trixie-arm64-netinst.iso',
     sizeText: '648 MiB',
+    downloadedSizeText: '622 MiB',
     downloadSpeedText: '52.0 MiB/s',
     uploadSpeedText: '0 B/s',
     etaText: '剩余 4 秒 (16 线程 RPC)',
@@ -138,7 +170,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   {
     id: 'mx-task-2',
     name: 'MiHome-Local-Firmware-Archive-2026Q1.tar.gz',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/firmware/MiHome-Local-Firmware-Archive-2026Q1.tar.gz',
     sizeText: '4.12 GiB',
+    downloadedSizeText: '4.12 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '正在合并 Aria2 分片文件',
@@ -152,7 +187,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   {
     id: 'mx-task-3',
     name: 'DaVinci-Resolve-Studio-Sample-LUTs.7z',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/media/DaVinci-Resolve-Studio-Sample-LUTs.7z',
     sizeText: '1.28 GiB',
+    downloadedSizeText: '1.28 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '已完成落盘校验',
@@ -161,12 +199,15 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     status: 'completed',
     category: 'completed',
     savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: '已完成 · SHA-256 一致',
+    peersText: 'SHA-256 一致',
   },
   {
     id: 'mx-task-4',
     name: 'Lossless-Classical-Symphony-Collection.flac.tar',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/audio/Lossless-Classical-Symphony-Collection.flac.tar',
     sizeText: '9.40 GiB',
+    downloadedSizeText: '2.91 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '队列已停止',
@@ -175,7 +216,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     status: 'paused',
     category: 'stopped',
     savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: '已暂停 · 保留断点会话',
+    peersText: '保留断点会话',
   },
 ];
 
@@ -222,9 +263,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [engineConfigExpanded, setEngineConfigExpanded] = useState<boolean>(false);
   const [natModalAction, setNatModalAction] = useState<'enable' | 'disable' | null>(null);
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
-
-  const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
-  const natDialogRef = useRef<HTMLDivElement | null>(null);
+  const [operations, setOperations] = useState<OperationSnapshot[]>([]);
+  const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
+  const sessionOpIdsRef = useRef<Set<string>>(new Set());
+  const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
     if (executionMode !== 'live') {
@@ -258,10 +300,28 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNasDirectories(dirs);
     setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
     setLiveLoaded(true);
+    if (Array.isArray(payload.operations)) {
+      const nextOps = normalizeOperationList(payload.operations);
+      for (const op of nextOps) {
+        if (isOperationActive(op)) {
+          sessionOpIdsRef.current.add(op.operationId);
+        }
+      }
+      setOperations(nextOps);
+    }
     const engRes = await workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
       timeoutMs: 8000,
     });
     if (engRes.ok && engRes.data) {
+      if (Array.isArray(engRes.data.operations)) {
+        const engOps = normalizeOperationList(engRes.data.operations);
+        for (const op of engOps) {
+          if (isOperationActive(op)) {
+            sessionOpIdsRef.current.add(op.operationId);
+          }
+        }
+        setOperations(engOps);
+      }
       const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
       if (normalizedEng) {
         setEngineSnapshot(normalizedEng);
@@ -305,74 +365,145 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setEngineConfigExpanded(false);
     setNatModalAction(null);
     setNatAckChecked(false);
+    setOperations([]);
+    setDismissedOpIds([]);
+    sessionOpIdsRef.current.clear();
+    prevActiveOpsRef.current.clear();
     if (executionMode === 'live') {
       void fetchLiveStatus();
     }
   }, [executionMode, fetchLiveStatus, isQb]);
-
-  const { restoreTriggerFocus: restoreNewTaskTriggerFocus } = useModalKeyboardFocus({
-    layerId: `download-new-task-modal-${providerId}`,
-    isOpen: newTaskModalOpen,
-    dialogRef: newTaskDialogRef,
-    triggerElementId: 'download-open-new-task-btn',
-    disabled: folderModalOpen,
-    onCancel: () => {
-      if (!folderModalOpen) {
-        setNewTaskModalOpen(false);
-      }
-    },
-  });
 
   const handleCloseNewTaskModal = () => {
     if (folderModalOpen) {
       return;
     }
     setNewTaskModalOpen(false);
-    restoreNewTaskTriggerFocus();
   };
-
-  const { restoreTriggerFocus: restoreNatTriggerFocus } = useModalKeyboardFocus({
-    layerId: `download-nat-uac-modal-${providerId}`,
-    isOpen: natModalAction !== null,
-    dialogRef: natDialogRef,
-    triggerElementId: 'download-nat-open-modal-btn',
-    onCancel: () => {
-      setNatModalAction(null);
-      setNatAckChecked(false);
-    },
-  });
 
   const handleCloseNatModal = () => {
     setNatModalAction(null);
     setNatAckChecked(false);
-    restoreNatTriggerFocus();
   };
 
-  const pollEngineOperation = useCallback(
-    async (
-      ctx: NonNullable<ReturnType<typeof resolveWorkbenchRuntimeContext>>,
-      opId: string,
-    ): Promise<{ ok: boolean; error?: string }> => {
-      for (let attempt = 0; attempt < 400; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        const pollRes = await workbenchApiGet<{
-          ok?: boolean;
-          operationStatus?: string;
-          error?: string;
-        }>(ctx, `/api/engine/operations?id=${encodeURIComponent(opId)}`, { timeoutMs: 8000 });
-        if (!pollRes.ok || !pollRes.data) {
-          continue;
-        }
-        if (pollRes.data.operationStatus === 'succeeded') {
-          return { ok: true };
-        }
-        if (pollRes.data.operationStatus === 'failed') {
-          return { ok: false, error: pollRes.data.error || '受管下载引擎部署任务失败' };
-        }
+  const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
+    sessionOpIdsRef.current.add(op.operationId);
+    setDismissedOpIds((prev) => prev.filter((id) => id !== op.operationId));
+    setOperations((prev) => mergeOperationSnapshot(prev, op));
+  }, []);
+
+  const handleDismissOperation = useCallback((operationId: string) => {
+    setDismissedOpIds((prev) => (prev.includes(operationId) ? prev : [...prev, operationId]));
+  }, []);
+
+  useEffect(() => {
+    const nextMap = new Map<string, OperationSnapshot>();
+    for (const op of operations) {
+      if (isOperationActive(op)) {
+        nextMap.set(op.operationId, op);
       }
-      return { ok: false, error: '受管下载引擎部署耗时较长，请稍后刷新查看最终状态' };
-    },
-    [],
+    }
+    prevActiveOpsRef.current = nextMap;
+  }, [operations]);
+
+  const hasActiveOperations =
+    executionMode === 'live' && operations.some((op) => isOperationActive(op));
+
+  useEffect(() => {
+    if (!hasActiveOperations || executionMode !== 'live' || typeof window === 'undefined') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const controller = new AbortController();
+
+    const pollOnce = async () => {
+      if (cancelled || controller.signal.aborted) {
+        return;
+      }
+      const res = await workbenchApiGet<{ ok?: boolean; operations?: unknown[] }>(
+        ctx,
+        '/api/engine/operations',
+        { timeoutMs: 8000, signal: controller.signal },
+      );
+      if (cancelled || controller.signal.aborted) {
+        return;
+      }
+      if (res.ok && res.data && Array.isArray(res.data.operations)) {
+        const nextList = normalizeOperationList(res.data.operations);
+        for (const op of nextList) {
+          if (isOperationActive(op) || prevActiveOpsRef.current.has(op.operationId)) {
+            sessionOpIdsRef.current.add(op.operationId);
+          }
+        }
+        setOperations(nextList);
+
+        const finishedOps: OperationSnapshot[] = [];
+        for (const op of nextList) {
+          if (!isOperationActive(op) && prevActiveOpsRef.current.has(op.operationId)) {
+            prevActiveOpsRef.current.delete(op.operationId);
+            finishedOps.push(op);
+          }
+        }
+
+        if (finishedOps.length > 0) {
+          for (const doneOp of finishedOps) {
+            if (doneOp.operationStatus === 'succeeded') {
+              setEngineConfigExpanded(false);
+              setNotice(`受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器已部署并启动`);
+            } else {
+              setNotice(doneOp.error || '受管下载引擎部署任务未完成');
+            }
+          }
+          if (!cancelled) {
+            void fetchLiveStatus();
+          }
+        }
+
+        if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
+          timerId = window.setTimeout(() => {
+            void pollOnce();
+          }, OPERATION_POLL_INTERVAL_MS);
+        }
+        return;
+      }
+
+      if (!cancelled) {
+        timerId = window.setTimeout(() => {
+          void pollOnce();
+        }, OPERATION_POLL_INTERVAL_MS);
+      }
+    };
+
+    timerId = window.setTimeout(() => {
+      void pollOnce();
+    }, OPERATION_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [executionMode, fetchLiveStatus, hasActiveOperations, isQb, providerId]);
+
+  const activeEngineOp = useMemo(
+    () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
+    [operations],
+  );
+  const visibleEngineOps = useMemo(
+    () =>
+      selectVisibleOperations(operations, {
+        dismissedIds: dismissedOpIds,
+        sessionOpIds: sessionOpIdsRef.current,
+        kinds: ['engine_deploy'],
+      }),
+    [dismissedOpIds, operations],
   );
 
   const handleDeployManagedEngine = async () => {
@@ -393,28 +524,36 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setMutationBusy(true);
-    setNotice(`正在后台拉取并部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器镜像，请稍候…`);
+    setNotice(`正在提交受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器部署请求…`);
     try {
-      const res = await workbenchApiPost<{
-        ok?: boolean;
-        operationId?: string;
-        operationStatus?: string;
-        engineStatus?: unknown;
-      }>(ctx, '/api/engine/deploy', {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+          engineStatus?: unknown;
+        }
+      >(ctx, '/api/engine/deploy', {
         image: engineImageInput.trim(),
         mirrorPrefix: engineMirrorPrefix.trim(),
-        waitTimeoutSec: 3,
+        waitTimeoutSec: 0.4,
       });
       if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        }
         setNotice(res.error || '受管下载引擎部署失败');
         return;
       }
-      if (res.data.operationId && res.data.operationStatus !== 'succeeded') {
-        const opRes = await pollEngineOperation(ctx, res.data.operationId);
-        if (!opRes.ok) {
-          setNotice(opRes.error || '受管下载引擎部署未完成');
-          return;
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          recordIncomingOperation(acceptedOp);
         }
+        setNotice(`已转入后台部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 引擎，可随时查看实时进度`);
+        return;
       } else if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
@@ -807,6 +946,46 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNotice(feedback.message);
   };
 
+  const handleCopyTaskLink = async (
+    task: DownloadTaskItem,
+    sourceUri: string | null,
+  ) => {
+    if (!sourceUri) {
+      setNotice(`任务「${task.name}」未记录原始下载链接。`);
+      return;
+    }
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(sourceUri);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = sourceUri;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setNotice(`已复制「${task.name}」的下载链接`);
+    } else {
+      setNotice(`当前环境不支持一键写入剪贴板，请鼠标悬浮或手动复制「${task.name}」的下载链接。`);
+    }
+  };
+
   const handleAddDownloadTask = async () => {
     const trimmed = magnetOrUrl.trim();
     if (!trimmed) {
@@ -836,7 +1015,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
       setNewTaskModalOpen(false);
       setMagnetOrUrl('');
-      restoreNewTaskTriggerFocus();
       await fetchLiveStatus();
       setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
       return;
@@ -848,7 +1026,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
     if (!feedback.allowedInFrontend) {
       setNewTaskModalOpen(false);
-      restoreNewTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
@@ -856,7 +1033,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const created: DownloadTaskItem = {
       id: `${providerId}-task-${Date.now()}`,
       name: safeName,
+      sourceUri: trimmed,
       sizeText: '1.92 GiB',
+      downloadedSizeText: '354 MiB',
       downloadSpeedText: '31.5 MiB/s',
       uploadSpeedText: isQb ? '2.4 MiB/s' : '0 B/s',
       etaText: '剩余 48 秒',
@@ -869,7 +1048,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
     setTasks((prev) => [created, ...prev]);
     setNewTaskModalOpen(false);
-    restoreNewTaskTriggerFocus();
     setNotice(feedback.message);
   };
 
@@ -892,11 +1070,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <h3 className="hg-dm-panel-title">
                 {isQb ? 'qBittorrent 极速下载工作台' : 'Motrix 多协议下载工作台'}
               </h3>
-              <p className="hg-dm-panel-kicker">
-                {isQb
-                  ? 'BT / PT 磁力与种子任务队列管理 · 支持分片哈希完成确认与全局速率步进控制'
-                  : 'Aria2 多线程 RPC 引擎 · HTTP / FTP / BT / 磁力链高速下载与 HyperGlass 主题桥接'}
-              </p>
             </div>
           </div>
 
@@ -952,30 +1125,35 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                           ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
                           : '受管下载引擎 · 尚未部署受管容器'}
               </h4>
-              <p className="hg-dm-panel-kicker">
-                {executionMode === 'demo'
-                  ? `仓库零捆绑镜像；默认官方 ARM64 镜像 ${isQb ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474' : 'ghcr.io/agalwood/motrix-server:2.0.0-beta.40'}，严格最小权限、回环绑定且绝不挂载 bak/。`
-                  : engineSnapshot
-                    ? [
-                        `/data 可用空间 ${engineSnapshot.diskSpace.freeMiB} MiB（门槛 ≥ ${engineSnapshot.diskSpace.minRequiredMiB} MiB）`,
-                        engineSnapshot.bridgeNat.docker0Cidr
-                          ? `docker0 网段 ${engineSnapshot.bridgeNat.docker0Cidr}`
-                          : 'docker0 网段未探测',
-                        engineSnapshot.bridgeNat.masqueradeRuleActive
-                          ? '出网 NAT 已生效'
-                          : engineSnapshot.bridgeNat.natNeeded
-                            ? '出网 NAT 未开启（daemon iptables=false，需显式授权）'
-                            : '出网 NAT 未配置',
-                        `FORWARD=${engineSnapshot.bridgeNat.forwardPolicy}`,
-                      ].join(' · ')
-                    : '将在后台异步拉取镜像，严禁特权容器与 bak 目录挂载，卸载时完整保留已下载文件与配置目录。'}
-              </p>
+              {executionMode === 'live' && engineSnapshot ? (
+                <div
+                  className="hg-status-strip hg-tabular-nums"
+                  style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
+                >
+                  <span className="hg-status-chip">
+                    /data 可用 {engineSnapshot.diskSpace.freeMiB} MiB（要求 ≥ {engineSnapshot.diskSpace.minRequiredMiB} MiB）
+                  </span>
+                  <span className="hg-status-chip">
+                    {engineSnapshot.bridgeNat.docker0Cidr
+                      ? `docker0：${engineSnapshot.bridgeNat.docker0Cidr}`
+                      : 'docker0 未探测'}
+                  </span>
+                  <span className="hg-status-chip">
+                    {engineSnapshot.bridgeNat.masqueradeRuleActive
+                      ? '出网 NAT：已开启'
+                      : engineSnapshot.bridgeNat.natNeeded
+                        ? '出网 NAT：未开启（需授权）'
+                        : '出网 NAT：未配置'}
+                  </span>
+                </div>
+              ) : null}
             </div>
             <div className="hg-wb-actions">
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
                 disabled={
+                  Boolean(activeEngineOp) ||
                   mutationBusy ||
                   (executionMode === 'live' &&
                     engineSnapshot !== null &&
@@ -985,13 +1163,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 data-testid="download-engine-deploy-btn"
               >
                 <span>
-                  {engineSnapshot?.managedEngine.exists ? '重新部署受管容器' : '部署受管引擎'}
+                  {activeEngineOp
+                    ? '正在部署受管引擎…'
+                    : engineSnapshot?.managedEngine.exists
+                      ? '重新部署受管容器'
+                      : '部署受管引擎'}
                 </span>
               </button>
               <button
                 type="button"
-                className="hg-btn hg-btn-ghost"
-                disabled={mutationBusy}
+                className="hg-btn"
+                disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => setEngineConfigExpanded((prev) => !prev)}
                 data-testid="download-engine-config-toggle"
               >
@@ -1001,7 +1183,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn"
-                  disabled={mutationBusy}
+                  disabled={Boolean(activeEngineOp) || mutationBusy}
                   onClick={() => void handleManagedEngineAction('start')}
                   data-testid="download-engine-start-btn"
                 >
@@ -1012,7 +1194,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn"
-                  disabled={mutationBusy}
+                  disabled={Boolean(activeEngineOp) || mutationBusy}
                   onClick={() => void handleManagedEngineAction('stop')}
                   data-testid="download-engine-stop-btn"
                 >
@@ -1023,7 +1205,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-danger"
-                  disabled={mutationBusy}
+                  disabled={Boolean(activeEngineOp) || mutationBusy}
                   onClick={() => void handleUninstallManagedEngine()}
                   data-testid="download-engine-uninstall-btn"
                 >
@@ -1033,8 +1215,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <button
                 id="download-nat-open-modal-btn"
                 type="button"
-                className="hg-btn hg-btn-ghost"
-                disabled={mutationBusy}
+                className="hg-btn"
+                disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => {
                   setNatAckChecked(false);
                   setNatModalAction(
@@ -1051,6 +1233,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
+          {visibleEngineOps.length > 0 ? (
+            <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
+              {visibleEngineOps.map((op) => (
+                <OperationProgressCard
+                  key={op.operationId}
+                  operation={op}
+                  onDismiss={handleDismissOperation}
+                  testId="download-engine-operation-card"
+                />
+              ))}
+            </div>
+          ) : null}
           {engineConfigExpanded ? (
             <div className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
               <div>
@@ -1086,29 +1280,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Category I Inline SegmentedControl + Custom Stepper Speed Limits */}
         <div className="hg-wb-toolbar" style={{ marginBottom: 14 }}>
-          <div
-            className="hg-segmented-group"
-            role="tablist"
-            aria-label="下载任务状态筛选"
-            data-testid="download-status-segmented"
-          >
-            {DOWNLOAD_FILTER_OPTIONS.map((opt) => {
-              const active = filter === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`hg-segmented-btn ${active ? 'is-active' : ''}`}
-                  onClick={() => setFilter(opt.value)}
-                  data-testid={`download-filter-${opt.value}`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          <SegmentedControl
+            ariaLabel="下载任务状态筛选"
+            dataTestId="download-status-segmented"
+            value={filter}
+            onChange={(nextId) => setFilter(nextId as DownloadTaskFilter)}
+            options={DOWNLOAD_FILTER_OPTIONS.map((opt) => ({
+              id: opt.value,
+              label: opt.label,
+              testId: `download-filter-${opt.value}`,
+            }))}
+          />
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
             <div className="hg-stepper-box" data-testid="download-speed-stepper">
@@ -1181,98 +1363,143 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </div>
           ) : null}
           {visibleTasks.map((task) => {
-            const progress = resolveTaskProgressPresentation(
-              task.percent,
-              task.serverConfirmedCompleted,
-              task.status,
-            );
+            const model = resolveDownloadTaskCardModel(task, providerId);
             return (
               <div
                 key={task.id}
-                className="hg-dm-drive-card"
+                className="hg-dm-drive-card hg-dl-task-card"
                 data-testid={`download-task-card-${task.id}`}
               >
-                <div className="hg-dm-drive-head">
-                  <div className="hg-dm-drive-title-group">
-                    <span className="hg-dm-drive-dev">{task.name}</span>
-                    <span className="hg-dm-drive-model hg-tabular-nums">
-                      体积 {task.sizeText} · 存储于 {task.savePath}
-                    </span>
+                <div className="hg-dl-task-top">
+                  <div className="hg-dl-task-main">
+                    <div className="hg-dl-task-header">
+                      <span
+                        className={`hg-dl-status-badge is-${model.statusTone}`}
+                        data-testid={`download-task-badge-${task.id}`}
+                      >
+                        {model.statusLabel}
+                      </span>
+                      <span
+                        className="hg-dl-task-title"
+                        title={task.name}
+                        data-testid={`download-task-title-${task.id}`}
+                      >
+                        {task.name}
+                      </span>
+                    </div>
+
+                    <div className="hg-dl-task-metrics hg-tabular-nums">
+                      <span>
+                        ↓ {task.downloadSpeedText} · ↑ {task.uploadSpeedText}
+                      </span>
+                      <span>·</span>
+                      <span data-testid={`download-task-size-${task.id}`}>
+                        {model.sizeProgressText}
+                      </span>
+                      {model.activityText ? (
+                        <>
+                          <span>·</span>
+                          <span>{model.activityText}</span>
+                        </>
+                      ) : null}
+                    </div>
+
+                    <div className="hg-dl-task-path-row hg-tabular-nums">
+                      <span
+                        className="hg-dl-path-text"
+                        title={model.sourceUri ?? undefined}
+                        data-testid={`download-task-uri-${task.id}`}
+                      >
+                        下载地址：{model.sourceUri ?? '未记录'}
+                      </span>
+                    </div>
+
+                    <div className="hg-dl-task-path-row hg-tabular-nums">
+                      <span
+                        className="hg-dl-path-text"
+                        title={task.savePath}
+                        data-testid={`download-task-savepath-${task.id}`}
+                      >
+                        落盘路径：{task.savePath}
+                      </span>
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+
+                  <div className="hg-dl-task-side">
+                    <div className="hg-dl-task-actions">
+                      {model.isIndeterminateConfirm && executionMode === 'demo' ? (
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => handleConfirmVerify(task.id)}
+                          data-testid={`download-confirm-verify-${task.id}`}
+                        >
+                          模拟服务端确认
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm"
+                        disabled={!model.canCopyLink}
+                        onClick={() => void handleCopyTaskLink(task, model.sourceUri)}
+                        title={model.canCopyLink ? '复制完整下载链接' : '该任务未记录原始下载链接'}
+                        data-testid={`download-copy-link-${task.id}`}
+                      >
+                        复制下载链接
+                      </button>
+                      {!task.serverConfirmedCompleted ? (
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          disabled={mutationBusy}
+                          onClick={() => void handleTogglePauseResume(task.id)}
+                          data-testid={`download-toggle-pause-${task.id}`}
+                        >
+                          {task.category === 'stopped' ? '继续' : '暂停'}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                        disabled={mutationBusy}
+                        onClick={() => void handleDeleteTask(task.id)}
+                        data-testid={`download-delete-task-${task.id}`}
+                      >
+                        删除
+                      </button>
+                    </div>
+
                     <span
-                      className={`hg-dm-status-pill ${
-                        progress.tone === 'success'
+                      className={`hg-dm-status-pill hg-dl-percent-pill hg-tabular-nums ${
+                        model.percentTone === 'success'
                           ? 'hg-pill-ok'
-                          : progress.tone === 'warning'
+                          : model.percentTone === 'warning'
                             ? 'hg-pill-warn'
-                            : 'hg-pill-system'
+                            : model.percentTone === 'danger'
+                              ? 'hg-pill-danger'
+                              : 'hg-pill-system'
                       }`}
                       data-testid={`download-task-status-${task.id}`}
                     >
-                      {progress.statusText}
+                      {model.percentText}
                     </span>
-                    {progress.isIndeterminateConfirm && executionMode === 'demo' ? (
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => handleConfirmVerify(task.id)}
-                        data-testid={`download-confirm-verify-${task.id}`}
-                      >
-                        模拟服务端确认
-                      </button>
-                    ) : null}
-                    {!task.serverConfirmedCompleted ? (
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        disabled={mutationBusy}
-                        onClick={() => void handleTogglePauseResume(task.id)}
-                        data-testid={`download-toggle-pause-${task.id}`}
-                      >
-                        {task.category === 'stopped' ? '继续' : '暂停'}
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
-                      disabled={mutationBusy}
-                      onClick={() => void handleDeleteTask(task.id)}
-                      data-testid={`download-delete-task-${task.id}`}
-                    >
-                      删除
-                    </button>
                   </div>
                 </div>
 
-                <div className="hg-dm-docker-meta hg-tabular-nums">
-                  <span>↓ {task.downloadSpeedText}</span>
-                  <span>·</span>
-                  <span>↑ {task.uploadSpeedText}</span>
-                  <span>·</span>
-                  <span>{task.etaText}</span>
-                  <span>·</span>
-                  <span>{task.peersText}</span>
-                </div>
-
-                <div className="hg-progress-wrap">
-                  <div className="hg-progress-meta hg-tabular-nums">
-                    <span>落盘路径：{task.savePath}</span>
-                    <span>{progress.statusText}</span>
-                  </div>
-                  <div className="hg-progress-track">
-                    <div
-                      className={`hg-progress-fill ${
-                        progress.tone === 'success'
-                          ? 'hg-progress-tone-ok'
-                          : progress.tone === 'warning'
-                            ? 'hg-progress-tone-warn'
+                <div className="hg-progress-track">
+                  <div
+                    className={`hg-progress-fill ${
+                      model.percentTone === 'success'
+                        ? 'hg-progress-tone-ok'
+                        : model.percentTone === 'warning'
+                          ? 'hg-progress-tone-warn'
+                          : model.percentTone === 'danger'
+                            ? 'hg-progress-tone-danger'
                             : 'hg-progress-tone-primary'
-                      }`}
-                      style={{ width: `${progress.widthPercent}%` }}
-                      data-testid={`download-progress-fill-${task.id}`}
-                    />
-                  </div>
+                    }`}
+                    style={{ width: `${model.widthPercent}%` }}
+                    data-testid={`download-progress-fill-${task.id}`}
+                  />
                 </div>
               </div>
             );
@@ -1281,104 +1508,77 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       </section>
 
       {/* New Download Task Modal + Nested FolderBrowserModal */}
-      {newTaskModalOpen ? (
-        <div
-          className="hg-modal-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !folderModalOpen) {
-              handleCloseNewTaskModal();
+      <HyperGlassModal
+        isOpen={newTaskModalOpen}
+        modalId={`download-new-task-modal-${providerId}`}
+        title={`新建${isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务`}
+        coveredByNestedModal={folderModalOpen}
+        triggerElementId="download-open-new-task-btn"
+        backdropTestId="download-new-task-modal"
+        closeAriaLabel="关闭新建下载弹窗"
+        closeTestId="download-new-task-close-btn"
+        onClose={handleCloseNewTaskModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={mutationBusy}
+              onClick={() => void handleAddDownloadTask()}
+              data-testid="download-submit-task-btn"
+            >
+              {mutationBusy ? '正在添加…' : '立即添加任务'}
+            </button>
+          </>
+        )}
+      >
+        <div>
+          <label className="hg-field-label" htmlFor="download-url-input">
+            下载链接（支持 magnet:? / HTTP / HTTPS / 种子特征码）
+          </label>
+          <input
+            id="download-url-input"
+            type="text"
+            className="hg-input hg-tabular-nums"
+            placeholder={
+              isQb
+                ? '输入 magnet:? 磁力链接或 HTTP/HTTPS 种子链接'
+                : '输入 HTTP / HTTPS / FTP / magnet:? 下载链接'
             }
-          }}
-          data-testid="download-new-task-modal"
-        >
-          <div
-            ref={newTaskDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal={folderModalOpen ? undefined : 'true'}
-            aria-hidden={folderModalOpen ? 'true' : undefined}
-            aria-labelledby="download-new-task-modal-title"
-            tabIndex={-1}
-          >
-            <div className="hg-modal-header">
-              <h3 id="download-new-task-modal-title" className="hg-modal-title">
-                新建{isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务
-              </h3>
-              <button
-                type="button"
-                className="hg-modal-close-btn"
-                aria-label="关闭新建下载弹窗"
-                onClick={handleCloseNewTaskModal}
-                data-testid="download-new-task-close-btn"
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
+            value={magnetOrUrl}
+            onChange={(e) => setMagnetOrUrl(e.target.value)}
+            data-testid="download-url-input"
+          />
+        </div>
 
-            <div className="hg-modal-body">
-              <div>
-                <label className="hg-field-label" htmlFor="download-url-input">
-                  下载链接（支持 magnet:? / HTTP / HTTPS / 种子特征码）
-                </label>
-                <input
-                  id="download-url-input"
-                  type="text"
-                  className="hg-input hg-tabular-nums"
-                  placeholder={isQb ? '输入 magnet:? 磁力链接或 HTTP/HTTPS 种子链接' : '输入 HTTP / HTTPS / FTP / magnet:? 下载链接'}
-                  value={magnetOrUrl}
-                  onChange={(e) => setMagnetOrUrl(e.target.value)}
-                  data-testid="download-url-input"
-                />
-              </div>
-
-              <div>
-                <label className="hg-field-label" htmlFor="download-save-path-input">
-                  NAS 落盘保存目录
-                </label>
-                <div className="hg-folder-new-row">
-                  <input
-                    id="download-save-path-input"
-                    type="text"
-                    readOnly
-                    className="hg-input hg-tabular-nums"
-                    value={savePath}
-                    data-testid="download-save-path-input"
-                  />
-                  <button
-                    id="download-choose-folder-btn"
-                    type="button"
-                    className="hg-btn"
-                    onClick={() => setFolderModalOpen(true)}
-                    data-testid="download-choose-folder-btn"
-                  >
-                    选择目录…
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn hg-btn-ghost"
-                onClick={handleCloseNewTaskModal}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={mutationBusy}
-                onClick={() => void handleAddDownloadTask()}
-                data-testid="download-submit-task-btn"
-              >
-                {mutationBusy ? '正在添加…' : '立即添加任务'}
-              </button>
-            </div>
+        <div>
+          <label className="hg-field-label" htmlFor="download-save-path-input">
+            NAS 落盘保存目录
+          </label>
+          <div className="hg-folder-new-row">
+            <input
+              id="download-save-path-input"
+              type="text"
+              readOnly
+              className="hg-input hg-tabular-nums"
+              value={savePath}
+              data-testid="download-save-path-input"
+            />
+            <button
+              id="download-choose-folder-btn"
+              type="button"
+              className="hg-btn"
+              onClick={() => setFolderModalOpen(true)}
+              data-testid="download-choose-folder-btn"
+            >
+              选择目录…
+            </button>
           </div>
         </div>
-      ) : null}
+      </HyperGlassModal>
 
       {folderModalOpen ? (
         <FolderBrowserModal
@@ -1402,80 +1602,52 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       ) : null}
 
       {/* UAC Double-Confirmation Modal for Opt-In docker0 Bridge NAT */}
-      {natModalAction !== null ? (
-        <div
-          className="hg-modal-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseNatModal();
-            }
-          }}
-          data-testid="download-nat-uac-modal"
-        >
-          <div
-            ref={natDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="download-nat-uac-title"
-          >
-            <div className="hg-modal-header">
-              <h3 id="download-nat-uac-title" className="hg-modal-title">
-                {natModalAction === 'enable'
-                  ? '系统网络变更授权 · 开启 docker0 出网 NAT'
-                  : '系统网络变更授权 · 撤销 docker0 出网 NAT'}
-              </h3>
-              <button
-                type="button"
-                className="hg-modal-close-btn"
-                aria-label="关闭网络变更授权弹窗"
-                onClick={handleCloseNatModal}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-            <div className="hg-modal-body">
-              <div className="hg-modal-info-box">
-                {natModalAction === 'enable'
-                  ? `本操作将仅在宿主机 iptables nat 表追加单条规则：POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE，并写入 /data/plugin/xiaomi-docker-bridge-nat.json（enabled=true）供重启后恢复重放。绝不修改 FORWARD 链。`
-                  : `本操作将从宿主机 iptables nat 表移除 POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE 规则，并将 /data/plugin/xiaomi-docker-bridge-nat.json 置为 enabled=false，停止开机自动重放。绝不修改 FORWARD 链。`}
-              </div>
-              <label
-                style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, cursor: 'pointer' }}
-              >
-                <input
-                  type="checkbox"
-                  checked={natAckChecked}
-                  onChange={(e) => setNatAckChecked(e.target.checked)}
-                  data-testid="download-nat-uac-checkbox"
-                />
-                <span>
-                  我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作
-                </span>
-              </label>
-            </div>
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn"
-                onClick={handleCloseNatModal}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className={natModalAction === 'enable' ? 'hg-btn hg-btn-primary' : 'hg-btn hg-btn-danger'}
-                disabled={!natAckChecked || mutationBusy}
-                onClick={() => void handleConfirmBridgeNatMutation()}
-                data-testid="download-nat-uac-confirm-btn"
-              >
-                {natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则'}
-              </button>
-            </div>
-          </div>
+      <HyperGlassModal
+        isOpen={natModalAction !== null}
+        modalId={`download-nat-uac-modal-${providerId}`}
+        title={
+          natModalAction === 'enable'
+            ? '系统网络变更授权 · 开启 docker0 出网 NAT'
+            : '系统网络变更授权 · 撤销 docker0 出网 NAT'
+        }
+        triggerElementId="download-nat-open-modal-btn"
+        backdropTestId="download-nat-uac-modal"
+        closeAriaLabel="关闭网络变更授权弹窗"
+        onClose={handleCloseNatModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className={
+                natModalAction === 'enable' ? 'hg-btn hg-btn-primary' : 'hg-btn hg-btn-danger'
+              }
+              disabled={!natAckChecked || mutationBusy}
+              onClick={() => void handleConfirmBridgeNatMutation()}
+              data-testid="download-nat-uac-confirm-btn"
+            >
+              {natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-modal-info-box" style={{ marginTop: 0 }}>
+          {natModalAction === 'enable'
+            ? `本操作将仅在宿主机 iptables nat 表追加单条规则：POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE，并写入 /data/plugin/xiaomi-docker-bridge-nat.json（enabled=true）供重启后恢复重放。绝不修改 FORWARD 链。`
+            : `本操作将从宿主机 iptables nat 表移除 POSTROUTING -s ${engineSnapshot?.bridgeNat.docker0Cidr || '172.17.0.0/16'} ! -o docker0 -j MASQUERADE 规则，并将 /data/plugin/xiaomi-docker-bridge-nat.json 置为 enabled=false，停止开机自动重放。绝不修改 FORWARD 链。`}
         </div>
-      ) : null}
+        <div style={{ marginTop: 12 }}>
+          <HyperGlassCheckbox
+            id="download-nat-uac-ack"
+            checked={natAckChecked}
+            onChange={setNatAckChecked}
+            testId="download-nat-uac-checkbox"
+            label="我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作"
+          />
+        </div>
+      </HyperGlassModal>
     </div>
   );
 };

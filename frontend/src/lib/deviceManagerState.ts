@@ -239,10 +239,13 @@ export function formatWallClockTime(
   return `${hh}:${mm}:${ss}`;
 }
 
+export type CapacityResourceKind = 'cpu' | 'memory' | 'storage';
+
 export type ProgressBarSpec =
   | {
       kind: 'capacity';
       percent: number | null | undefined;
+      resourceKind?: CapacityResourceKind;
       warnThreshold?: number;
       dangerThreshold?: number;
     }
@@ -299,6 +302,12 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
     const pct = clampPercent(raw);
     const warnAt = spec.warnThreshold ?? 75;
     const dangerAt = spec.dangerThreshold ?? 90;
+    const capacityStatusLabels: Record<CapacityResourceKind, { warn: string; danger: string }> = {
+      cpu: { warn: '负载偏高', danger: '高负载告警' },
+      memory: { warn: '内存占用偏高', danger: '内存即将耗尽' },
+      storage: { warn: '存储空间将满', danger: '存储空间告急' },
+    };
+    const labels = capacityStatusLabels[spec.resourceKind ?? 'cpu'];
 
     if (pct >= dangerAt) {
       return {
@@ -306,7 +315,7 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
         fillPercent: pct,
         tone: 'danger',
         valueLabel: `${pct.toFixed(1)}%`,
-        statusLabel: '高负载告警',
+        statusLabel: labels.danger,
         captionLabel: null,
       };
     }
@@ -316,7 +325,7 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
         fillPercent: pct,
         tone: 'warn',
         valueLabel: `${pct.toFixed(1)}%`,
-        statusLabel: '负载偏高',
+        statusLabel: labels.warn,
         captionLabel: null,
       };
     }
@@ -1222,6 +1231,143 @@ export function reconcileSelectedPoint(
     return closest;
   }
   return plottedPoints[plottedPoints.length - 1];
+}
+
+/**
+ * Resolves only an actively hovered, touched, or pinned point for floating popover inspection.
+ * Returns null when nothing is hovered or pinned (e.g. dismissed by clicking outside).
+ */
+export function reconcileActiveInspectionPoint(
+  plottedPoints: ReadonlyArray<PlottedHistoryPoint>,
+  pinnedAt: number | null,
+  hoveredAt: number | null,
+): PlottedHistoryPoint | null {
+  if (plottedPoints.length === 0) {
+    return null;
+  }
+  const targetAt = hoveredAt ?? pinnedAt;
+  if (targetAt === null) {
+    return null;
+  }
+  const exact = plottedPoints.find((pt) => pt.at === targetAt);
+  if (exact) {
+    return exact;
+  }
+  let closest: PlottedHistoryPoint | null = null;
+  let minDiff = Infinity;
+  for (const pt of plottedPoints) {
+    const diff = Math.abs(pt.at - targetAt);
+    if (diff < minDiff) {
+      minDiff = diff;
+      closest = pt;
+    }
+  }
+  if (closest && minDiff <= 90_000) {
+    return closest;
+  }
+  return null;
+}
+
+export interface SvgScreenTransformable {
+  getScreenCTM?: () => {
+    inverse: () => { a: number; b?: number; c?: number; d?: number; e: number; f?: number };
+  } | null;
+  createSVGPoint?: () => {
+    x: number;
+    y: number;
+    matrixTransform: (matrix?: DOMMatrixInit) => { x: number; y: number };
+  };
+  getBoundingClientRect?: () => { left: number; width: number };
+}
+
+/**
+ * Converts clientX into SVG viewBox X coordinates, using `getScreenCTM().inverse()` when
+ * available to prevent drift under dynamic aspect scaling, with bounding-rect fallback.
+ */
+export function mapClientXToChartX(
+  clientX: number,
+  svgEl: SvgScreenTransformable | null,
+  fallbackRect?: { left: number; width: number } | null,
+  viewBoxWidth = 760,
+): number | null {
+  if (!Number.isFinite(clientX) || !Number.isFinite(viewBoxWidth) || viewBoxWidth <= 0) {
+    return null;
+  }
+  try {
+    const ctm = svgEl?.getScreenCTM?.();
+    if (ctm && typeof ctm.inverse === 'function') {
+      const inv = ctm.inverse();
+      if (svgEl && typeof svgEl.createSVGPoint === 'function') {
+        const pt = svgEl.createSVGPoint();
+        pt.x = clientX;
+        pt.y = 0;
+        const mapped = pt.matrixTransform(inv);
+        if (Number.isFinite(mapped?.x)) {
+          return Math.max(0, Math.min(viewBoxWidth, mapped.x));
+        }
+      }
+      if (Number.isFinite(inv?.a) && Number.isFinite(inv?.e)) {
+        const mappedX = inv.a * clientX + inv.e;
+        if (Number.isFinite(mappedX)) {
+          return Math.max(0, Math.min(viewBoxWidth, mappedX));
+        }
+      }
+    }
+  } catch {
+    // Non-invertible CTM fallback uses bounding rect below
+  }
+
+  const rect = fallbackRect ?? svgEl?.getBoundingClientRect?.() ?? null;
+  if (!rect || !Number.isFinite(rect.width) || rect.width <= 0 || !Number.isFinite(rect.left)) {
+    return null;
+  }
+  const ratio = (clientX - rect.left) / rect.width;
+  return Math.max(0, Math.min(viewBoxWidth, ratio * viewBoxWidth));
+}
+
+export interface ChartPopoverLayout {
+  leftPx: number;
+  topPx: number;
+  placement: 'above' | 'below';
+}
+
+export function computeChartPopoverLayout(params: {
+  dotX: number;
+  dotY: number;
+  chartWidth: number;
+  chartHeight: number;
+  popoverWidth?: number;
+  popoverHeight?: number;
+  edgeMargin?: number;
+}): ChartPopoverLayout {
+  const safeWidth = Number.isFinite(params.chartWidth) ? Math.max(120, params.chartWidth) : 760;
+  const safeHeight = Number.isFinite(params.chartHeight) ? Math.max(100, params.chartHeight) : 230;
+  const popW = Number.isFinite(params.popoverWidth) ? Math.max(80, params.popoverWidth!) : 164;
+  const popH = Number.isFinite(params.popoverHeight) ? Math.max(40, params.popoverHeight!) : 64;
+  const margin = Number.isFinite(params.edgeMargin) ? Math.max(0, params.edgeMargin!) : 6;
+  const dotGap = 12;
+
+  const dotX = Number.isFinite(params.dotX) ? params.dotX : safeWidth / 2;
+  const dotY = Number.isFinite(params.dotY) ? params.dotY : safeHeight / 2;
+
+  const maxLeft = Math.max(margin, safeWidth - popW - margin);
+  const leftPx = Math.round(Math.max(margin, Math.min(maxLeft, dotX - popW / 2)));
+
+  const aboveTop = dotY - dotGap - popH;
+  if (aboveTop >= margin) {
+    return {
+      leftPx,
+      topPx: Math.round(aboveTop),
+      placement: 'above',
+    };
+  }
+  const maxTop = Math.max(margin, safeHeight - popH - margin);
+  const belowTop = Math.min(maxTop, dotY + dotGap);
+  return {
+    leftPx,
+    topPx: Math.round(Math.max(margin, belowTop)),
+    placement: 'below',
+  };
 }
 
 export function findNearestPointByX(

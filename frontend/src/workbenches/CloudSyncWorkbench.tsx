@@ -5,7 +5,8 @@ import {
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import { HyperGlassModal } from '../components/HyperGlassModal';
+import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_PROVIDERS,
   type CloudLogoutRecoveryActionType,
@@ -274,33 +275,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       void fetchLiveStatus();
     }
   }, [providerId, executionMode, providerMeta.providerName, fetchLiveStatus]);
-
-  const logoutDialogRef = useRef<HTMLDivElement | null>(null);
-  const newTaskDialogRef = useRef<HTMLDivElement | null>(null);
-
-  const { restoreTriggerFocus: restoreLogoutTriggerFocus } = useModalKeyboardFocus({
-    layerId: `cloudsync-logout-modal-${providerId}`,
-    isOpen: state.logoutModalOpen,
-    dialogRef: logoutDialogRef,
-    triggerElementId: 'cloudsync-open-logout-modal-btn',
-    disabled: state.logoutBusy,
-    onCancel: () => {
-      setState((prev) => closeCloudLogoutModal(prev));
-    },
-  });
-
-  const { restoreTriggerFocus: restoreNewTaskTriggerFocus } = useModalKeyboardFocus({
-    layerId: `cloudsync-new-task-modal-${providerId}`,
-    isOpen: newTaskModalOpen,
-    dialogRef: newTaskDialogRef,
-    triggerElementId: 'cloudsync-open-new-task-btn',
-    disabled: folderPickerTarget !== null,
-    onCancel: () => {
-      if (folderPickerTarget === null) {
-        setNewTaskModalOpen(false);
-      }
-    },
-  });
 
   const activeTasks = getActiveAccountTasks(state);
   const logoutModalPresentation = getCloudLogoutModalPresentation(state);
@@ -664,7 +638,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         return;
       }
       setNewTaskModalOpen(false);
-      restoreNewTaskTriggerFocus();
       await fetchLiveStatus();
       setNotice(`已创建同步任务「${newTaskName.trim()}」`);
       return;
@@ -692,7 +665,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       },
     }));
     setNewTaskModalOpen(false);
-    restoreNewTaskTriggerFocus();
     setNotice(
       `[演示模拟] 已为账号「${state.activeAccount.accountName}」创建同步任务：${created.name}（非真实设备状态）`,
     );
@@ -804,9 +776,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
-                  <p className="hg-dm-panel-kicker">
-                    配置 {providerMeta.providerName} 开放平台 App ID（先验证、后落盘，验证失败绝不覆盖原配置）
-                  </p>
                 </div>
               </div>
 
@@ -906,7 +875,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   {state.activeAccount ? (
                     <button
                       type="button"
-                      className="hg-btn hg-btn-ghost"
+                      className="hg-btn"
                       onClick={() =>
                         setState((prev) => ({
                           ...prev,
@@ -927,7 +896,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      className="hg-btn hg-btn-sm"
                       onClick={() =>
                         setState((prev) => resolveVerifyAppIdFailure(prev, 'invalid_app_id'))
                       }
@@ -937,7 +906,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     </button>
                     <button
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-ghost"
+                      className="hg-btn hg-btn-sm"
                       onClick={() =>
                         setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'))
                       }
@@ -964,9 +933,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <h3 className="hg-dm-panel-title" data-testid="cloudsync-connect-heading">
                     {providerMeta.connectHeading}
                   </h3>
-                  <p className="hg-dm-panel-kicker hg-tabular-nums">
-                    当前使用 App ID：{state.savedAppId}
-                  </p>
+                  <div className="hg-status-chip hg-tabular-nums" style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    当前 App ID：{state.savedAppId}
+                  </div>
                 </div>
               </div>
 
@@ -1160,7 +1129,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 {executionMode === 'demo' ? (
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => setState((prev) => ({ ...prev, qrExpired: true }))}
                     data-testid="cloudsync-expire-qr-btn"
                   >
@@ -1182,10 +1151,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 </span>
                 <div>
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
-                  <p className="hg-dm-panel-kicker hg-tabular-nums" data-testid="cloudsync-active-account-name">
+                  <div
+                    className="hg-status-chip hg-tabular-nums"
+                    style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)' }}
+                    data-testid="cloudsync-active-account-name"
+                  >
                     当前账号：{state.activeAccount.accountName} · 容量 {state.activeAccount.quotaUsedText} /{' '}
                     {state.activeAccount.quotaTotalText} · App ID: {state.savedAppId}
-                  </p>
+                  </div>
                 </div>
               </div>
 
@@ -1263,7 +1236,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>状态巡检演练：</span>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleTriggerException('app_id_invalid')}
                     data-testid="cloudsync-trigger-exc-appid"
                   >
@@ -1271,7 +1244,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleTriggerException('auth_expired')}
                     data-testid="cloudsync-trigger-exc-auth"
                   >
@@ -1279,7 +1252,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleTriggerException('network_unreachable')}
                     data-testid="cloudsync-trigger-exc-network"
                   >
@@ -1324,7 +1297,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     <div>
                       <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
                       {exc.accountName ? (
-                        <p className="hg-dm-panel-kicker">关联账号：{exc.accountName}</p>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                          关联账号：{exc.accountName}
+                        </div>
                       ) : null}
                     </div>
                   </div>
@@ -1379,9 +1354,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             </span>
             <div>
               <h3 className="hg-dm-panel-title">同步任务列表</h3>
-              <p className="hg-dm-panel-kicker">
-                按当前登录网盘账号 (`account_id`) 严格隔离展示，绝不跨账号混显任务记录
-              </p>
             </div>
           </div>
         </div>
@@ -1465,7 +1437,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                           </button>
                           <button
                             type="button"
-                            className="hg-btn hg-btn-sm hg-btn-ghost"
+                            className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                             disabled={mutationBusy}
                             onClick={() => void handleTaskAction(task.id, 'delete')}
                             data-testid={`cloudsync-task-delete-${task.id}`}
@@ -1503,50 +1475,34 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       </section>
 
       {/* Phase 4: Dual-Level Logout Confirmation Modal (In-Place Mutually Exclusive Replacement) */}
-      {state.logoutModalOpen ? (
-        <div
-          className="hg-modal-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !state.logoutBusy) {
-              setState((prev) => closeCloudLogoutModal(prev));
-              restoreLogoutTriggerFocus();
-            }
-          }}
-          data-testid="cloudsync-logout-modal"
-        >
-          <div
-            ref={logoutDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="cloudsync-logout-modal-title"
+      <HyperGlassModal
+        isOpen={state.logoutModalOpen}
+        modalId={`cloudsync-logout-modal-${providerId}`}
+        title={logoutModalPresentation.title}
+        titleTestId="cloudsync-logout-title"
+        closeDisabled={state.logoutBusy}
+        closeAriaLabel="关闭退出账号确认弹窗"
+        closeButtonAutoFocus
+        closeTestId="cloudsync-logout-close-btn"
+        triggerElementId="cloudsync-open-logout-modal-btn"
+        backdropTestId="cloudsync-logout-modal"
+        onClose={() => setState((prev) => closeCloudLogoutModal(prev))}
+        footer={
+          <button
+            type="button"
+            disabled={state.logoutBusy}
+            className={`hg-btn ${
+              logoutModalPresentation.primaryButtonTone === 'danger'
+                ? 'hg-btn-danger'
+                : 'hg-btn-primary'
+            }`}
+            onClick={() => void handleConfirmLogout()}
+            data-testid="cloudsync-logout-primary-btn"
           >
-            <div className="hg-modal-header">
-              <h3
-                id="cloudsync-logout-modal-title"
-                className="hg-modal-title"
-                data-testid="cloudsync-logout-title"
-              >
-                {logoutModalPresentation.title}
-              </h3>
-              <button
-                type="button"
-                className="hg-modal-close-btn"
-                aria-label="关闭退出账号确认弹窗"
-                data-autofocus="true"
-                disabled={state.logoutBusy}
-                onClick={() => {
-                  setState((prev) => closeCloudLogoutModal(prev));
-                  restoreLogoutTriggerFocus();
-                }}
-                data-testid="cloudsync-logout-close-btn"
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-
-            <div className="hg-modal-body">
+            {logoutModalPresentation.primaryButtonLabel}
+          </button>
+        }
+      >
               {/* Custom Super-Ellipse Checkbox Row */}
               <button
                 type="button"
@@ -1631,7 +1587,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>异常恢复演练：</span>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleSimulateLogoutFailure('timeout_unknown')}
                     data-testid="cloudsync-sim-logout-timeout"
                   >
@@ -1639,7 +1595,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleSimulateLogoutFailure('cleanup_incomplete')}
                     data-testid="cloudsync-sim-logout-incomplete"
                   >
@@ -1647,7 +1603,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-ghost"
+                    className="hg-btn hg-btn-sm"
                     onClick={() => handleSimulateLogoutFailure('pause_failed')}
                     data-testid="cloudsync-sim-logout-pause-fail"
                   >
@@ -1655,68 +1611,36 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   </button>
                 </div>
               ) : null}
-            </div>
-
-            {/* Footer: Only Primary Action Button on Right (Cancel via top-right [✕] or Escape) */}
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                disabled={state.logoutBusy}
-                className={`hg-btn ${
-                  logoutModalPresentation.primaryButtonTone === 'danger'
-                    ? 'hg-btn-danger'
-                    : 'hg-btn-primary'
-                }`}
-                onClick={() => void handleConfirmLogout()}
-                data-testid="cloudsync-logout-primary-btn"
-              >
-                {logoutModalPresentation.primaryButtonLabel}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      </HyperGlassModal>
 
       {/* New Cloud Sync Task Modal */}
-      {newTaskModalOpen ? (
-        <div
-          className="hg-modal-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !folderPickerTarget) {
-              setNewTaskModalOpen(false);
-              restoreNewTaskTriggerFocus();
-            }
-          }}
-          data-testid="cloudsync-new-task-modal"
-        >
-          <div
-            ref={newTaskDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal={folderPickerTarget === null ? 'true' : undefined}
-            aria-hidden={folderPickerTarget !== null ? 'true' : undefined}
-            aria-labelledby="cloudsync-new-task-modal-title"
-          >
-            <div className="hg-modal-header">
-              <h3 id="cloudsync-new-task-modal-title" className="hg-modal-title">
-                新建{providerMeta.providerName}同步任务
-              </h3>
-              <button
-                type="button"
-                className="hg-modal-close-btn"
-                aria-label="关闭新建同步任务弹窗"
-                data-autofocus="true"
-                onClick={() => {
-                  setNewTaskModalOpen(false);
-                  restoreNewTaskTriggerFocus();
-                }}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-
-            <div className="hg-modal-body">
+      <HyperGlassModal
+        isOpen={newTaskModalOpen}
+        modalId={`cloudsync-new-task-modal-${providerId}`}
+        title={`新建${providerMeta.providerName}同步任务`}
+        coveredByNestedModal={folderPickerTarget !== null}
+        triggerElementId="cloudsync-open-new-task-btn"
+        backdropTestId="cloudsync-new-task-modal"
+        closeAriaLabel="关闭新建同步任务弹窗"
+        closeButtonAutoFocus
+        onClose={() => setNewTaskModalOpen(false)}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={mutationBusy}
+              onClick={() => void handleCreateSyncTask()}
+              data-testid="cloudsync-save-task-btn"
+            >
+              {mutationBusy ? '正在保存…' : '保存任务'}
+            </button>
+          </>
+        )}
+      >
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-new-task-name">
                   任务名称
@@ -1733,24 +1657,22 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
               <div>
                 <span className="hg-field-label">同步方向</span>
-                <div className="hg-segmented-group" role="radiogroup" aria-label="云盘同步方向">
-                  <button
-                    type="button"
-                    className={`hg-segmented-btn ${newTaskDirection === 'upload' ? 'is-active' : ''}`}
-                    onClick={() => setNewTaskDirection('upload')}
-                  >
-                    NAS → {providerMeta.providerName} · 上传
-                  </button>
-                  <button
-                    type="button"
-                    className={`hg-segmented-btn ${
-                      newTaskDirection === 'download' ? 'is-active' : ''
-                    }`}
-                    onClick={() => setNewTaskDirection('download')}
-                  >
-                    {providerMeta.providerName} → NAS · 下载
-                  </button>
-                </div>
+                <SegmentedControl
+                  role="radiogroup"
+                  ariaLabel="云盘同步方向"
+                  value={newTaskDirection}
+                  onChange={(nextId) => setNewTaskDirection(nextId as WebdavDirection)}
+                  options={[
+                    {
+                      id: 'upload',
+                      label: `NAS → ${providerMeta.providerName} · 上传`,
+                    },
+                    {
+                      id: 'download',
+                      label: `${providerMeta.providerName} → NAS · 下载`,
+                    },
+                  ]}
+                />
               </div>
 
               <div>
@@ -1814,32 +1736,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 onChange={setNewTaskSchedule}
                 testId="cloudsync-schedule-picker"
               />
-            </div>
-
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn hg-btn-ghost"
-                onClick={() => {
-                  setNewTaskModalOpen(false);
-                  restoreNewTaskTriggerFocus();
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={mutationBusy}
-                onClick={() => void handleCreateSyncTask()}
-                data-testid="cloudsync-save-task-btn"
-              >
-                {mutationBusy ? '正在保存…' : '保存任务'}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      </HyperGlassModal>
 
       {folderPickerTarget ? (
         <FolderBrowserModal
@@ -1858,6 +1755,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               : (executionMode === 'demo' ? DEFAULT_CLOUD_DIRECTORIES : EMPTY_NAS_DIRECTORIES)
           }
           initialPath={folderPickerTarget === 'nas' ? newTaskNasPath : newTaskCloudPath}
+          rootPath={folderPickerTarget === 'cloud' ? '/' : undefined}
           triggerElementId={
             folderPickerTarget === 'nas'
               ? 'cloudsync-choose-nas-btn'

@@ -50,6 +50,7 @@ export type HyperGlassIconName =
   | 'folder'
   | 'folder-plus'
   | 'chevron-down'
+  | 'chevron-right'
   | 'logout'
   | 'settings-gear'
   | 'play'
@@ -59,6 +60,7 @@ export type HyperGlassIconName =
   | 'terminal-log'
   | 'cloud-key'
   | 'more-horizontal'
+  | 'menu-lines'
   | 'pin'
   | 'info-circle'
   | 'broom'
@@ -728,6 +730,15 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
           </>
         );
 
+      case 'menu-lines':
+        return (
+          <>
+            <line x1="4.5" y1="6.5" x2="19.5" y2="6.5" />
+            <line x1="4.5" y1="12" x2="19.5" y2="12" />
+            <line x1="4.5" y1="17.5" x2="19.5" y2="17.5" />
+          </>
+        );
+
       case 'pin':
         return (
           <>
@@ -793,6 +804,9 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             <path d="M15 9V6.5a2 2 0 0 0-2-2H6.5a2 2 0 0 0-2 2V13a2 2 0 0 0 2 2H9" />
           </>
         );
+
+      case 'chevron-right':
+        return <polyline points="9 6 15 12 9 18" />;
     }
   };
 

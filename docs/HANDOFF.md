@@ -4,29 +4,34 @@
 
 ## 1. 当前基线与状态
 
-- **代码基线**：PR #35 至 #38 涵盖 P0、P1-A Docker 宿主级权限、P1-B 第一方原生入口投影与插件信息弹窗，以及 P2-A 一键部署与独立信任锚、P2-B 诊断导出。
-- **当前阶段**：P2 已完成离线验证，下一阶段为 RP05 真机部署与验收。P1-C 业务服务降权待取得数据池权限与 SMB 兼容性实测证据后评估。
+- **代码基线**：PR #35–#38 涵盖 P0、Docker 宿主级权限、原生入口投影、部署信任锚与诊断导出。PR #39 在此基础上更新了插件界面、分级目录浏览、后台操作进度与 PC 备份在研提示。
+- **当前阶段**：下一阶段为 RP05 与小米桌面、手机客户端验收。P1-C 业务服务降权需依据数据池文件权限与 SMB 兼容性实测结果评估。
 - **基线验证边界**：
   - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
-  - **离线 / CI 验证（PR #35–#38）**：
-    - `P1-A / P1-B`（已并入 `main`）：`dockerctl` 宿主级模式与 AST 审计、第一方插件 `xmhub_<id>` 按需原生入口投影与升级/恢复同步、受管与外部插件信息弹窗、私有目录占用统计与缓存清理（下载引擎容器按名称与归属标签识别）、桌面 `micro-app` 直开无返回键适配。
-    - `P2-A`（PR #38）：`hub/deploy.py` + `scripts/deploy.sh`（`preflight / install / upgrade / repair / uninstall`、`--dry-run`、`--json`、`--root` 自动隔离与防符号链接越界、部署锁与事务回滚）及独立持久化信任锚 `/data/plugin/plugin-hub/trusted-repository-public.pem`（首次带外校验、无 TOFU 绕过、复用锚点与 `--rotate-trust-anchor` 显式轮换）。
-    - `P2-B`（PR #38）：统一只读 `hub/diagnostics.py`、`hub.cli diagnostics` 与 `GET /api/diagnostics`（默认关日志、允许字段白名单、受管 unit 限定日志脱敏与丢弃、`512 KiB` 全局上限）、Hub 顶栏「诊断导出」纯文本预览与同快照本地下载弹窗。
-    - 上述能力均通过本地单测/前端构建门禁与 GitHub Actions CI（含四种界面的浏览器走查与锁定上游离线 E2E）验证；四种 `DEV_TYPE` 的固件行为仍待在 RP05 上运行 `tests/native_entry_firmware.lua` 核验，**PR #35 以来所有新增版本、P1-A、P1-B 与 P2-A/P2-B 均尚未在 RP05 真机部署或实机验收**，且官方 Release 前独立引导安装分发渠道留待 P3 公开发布前交付。
+  - **离线 / CI 验证（PR #35–#39）**：
+    - `P1-A / P1-B / P2-A / P2-B`：已完成各自模块离线单测、打包门禁、Lua 固件回归与锁定上游离线 E2E 验证（详见 `docs/DEPLOYMENT.md`、`docs/ROADMAP.md`）。
+    - **本轮交互体验、目录浏览、后台进度与 PC 备份收敛**：
+      - Hub 顶栏收敛：图标化两行主题切换（全站统一保留于 Hub 顶栏三横线 `36×36px` 溢出菜单，各独立插件顶栏不再重复挂载）、诊断导出与 LAN 登出移入菜单，修复模态复选框显示。
+      - 全端一致性打磨：桌面客户端原生微应用有界纵向滚动（`useDesktopScrollViewport`）、清除冗长修饰小标题并增设独立 `.hg-status-strip` 状态栏、统一 `<HyperGlassModal>` 高斯模糊与引用计数滚动条宽度补偿零抖动锁定（`acquireModalScrollLock`）、统一 `<HyperGlassCheckbox>` 与单选样式、清除 Docker 容器页冗余 Compose 入口并对齐编排页卡片、扁平为基的克制轻拟物柔光按钮（`4%–6%` 极弱顶部柔光过渡 + 紧致短影，裸 `.hg-btn` 默认即柔光态，彻底清除过重渐变/霓虹拖影）、二阶欠阻尼弹簧物理滑块（`useSlidingThumb` + `stepSpring1D` 统一接入主题切换与全站 6 处分段控件）、Hub 首页只读官方应用状态监测（`<OfficialAppsMonitor>` 过滤未安装可选应用，正常态收敛为绿色胶囊内纯扁平 `+N` 弹窗触发器，异常态转为均匀橙红纯底+深红独立告警胶囊）。
+      - 设备管家 24h 趋势图：动态 `ResizeObserver` `viewBox` + `getScreenCTM().inverse()` 准星 1:1 对齐、圆点旁自动避让浮动卡片（`.hg-chart-popover`）、静态右上角总览、桌面悬停预览/点击锁定与手机端横向触摸搓动预览/松手锁定、显式点击图表外空白处自动解散（无多余取消按钮）。
+      - 单层分级 NAS/云端目录浏览器（`FolderBrowserModal`）：可点击面包屑 + 根目录自动隐藏 `↑ 上一级` + 单层直属子目录列表 + 原位新建子目录。
+      - 真实后台进度与资源锁（`hub/operations.py` + 各服务独立进程闭环 + `<OperationProgressCard>`）：Docker `pull` 非 TTY CLI 管道按层完成度追踪（`已完成 n/m 层`，首层完成前保持 `indeterminate`；字节级 Docker pull 需待 RP05 实机确认 Engine API 后再演进）与 Compose 二进制字节下载进度、不可量化任务真实阶段 `indeterminate` 展示、退出重进状态恢复与 `1200ms` 轮询、选择性冲突禁用及 `409/429 activeOperation` 回传、仅起止/重算落盘（不在进度 tick 写闪存）及重启 `interrupted` 收口、Hub 资源粒度锁（清缓存与异插件部署解耦）。
+      - PC 备份诚实在研收敛：移除未实装的小米桌面桥接假定与“免填”文案，保留 `pcbackup-wip-banner` 在研提示与 `/healthz`（`127.0.0.1:19303`）连通性检测，并将完整 Windows 伴侣应用列入 `docs/ROADMAP.md` 后续里程碑。
+    - 上述全部新增/改动能力均经过前端 TypeScript/单测/构建、Python 后端单测、`tests/hub_bridge.cjs`、打包隔离冒烟及无头 Chromium 走查脚本离线/CI 校验；**PR #35 以来的新增版本、全部前端交互改版、后台进度链路及小米桌面/手机客户端真实宿主行为均尚未在 RP05 真机及真实官方客户端中实测验收**。
 
 ## 2. 正在推进的任务
 
-- [ ] 在获得机主明确授权后，使用 `scripts/deploy.sh` 在 RP05 执行全新洁净部署与恢复验收（P0、P1-A、P1-B、P2-A/P2-B），并采集数据池文件权限/SMB 兼容性实测证据以评估 P1-C。
+- [ ] 在获得机主明确授权后，使用 `scripts/deploy.sh` 在 RP05 执行全新洁净部署与恢复验收（含小米桌面端/手机端客户端实机滑动、图表触摸与真实后台拉取部署体验），并采集数据池文件权限/SMB 兼容性实测证据以评估 P1-C。
 
 ## 3. 下一步行动
 
-1. 在机主授权后，按 `docs/DEPLOYMENT.md` 在 RP05 先运行 `sh scripts/deploy.sh preflight` 与带外指纹校验安装（旧版本重装前先备份并按需 `--withdraw --clean-security`），逐项实机验证：独立信任锚固定与 `repair`、Hub 及 `xmhub_<id>` 原生入口直开、官方目录刷新共存、`plugin/info` 存储划分与缓存清理、`diagnostics` 真机安全导出与 `journalctl` 脱敏、LAN HTTPS（`:18443`）与 `dockerctl` 宿主级权限闭环。
-2. 依据 RP05 实测 SMB/文件权限行为评估 P1-C，并在 P3 首个正式 Release 前补齐独立预置指纹引导分发路径与跨版本配置兼容策略。
+1. 在机主授权后，按 `docs/DEPLOYMENT.md` 在 RP05 先运行 `sh scripts/deploy.sh preflight` 与带外指纹校验安装（旧版本重装前先备份并按需 `--withdraw --clean-security`），逐项实机验证：独立信任锚与 `repair`、原生入口投影、诊断安全导出、桌面 `micro-app` 滚动与手机客户端图表搓动锁定、`FolderBrowserModal` 真实盘符层级浏览、Docker/qB 镜像后台拉取进度（含实机确认 `docker pull` 非 TTY 输出并评估是否切换 Docker Engine API 字节级流式进度）与断电重启中断恢复，以及 `dockerctl` 宿主级模式闭环。
+2. 根据 RP05 实机证据评估 P1-C，后续按 `docs/ROADMAP.md` 独立规划 Windows PC 备份完整伴侣端开发与 P3 正式发行引导链路。
 
 ## 4. 阻塞及未验证事项
 
-- **当前阻断**：暂无（出现真实阻断时填写，解决后直接删除）。
-- **待实机验证**：RP05 真机上的 `scripts/deploy.sh` 一键部署/升级/修复/信任锚固定闭环与真实 `journalctl` 白名单诊断日志脱敏效果；P0 瘦身重装链路；P1-A `dockerctl` `root SSH` 宿主级模式；P1-B `xmhub_<id>` 原生投影与桌面 `micro-app`/手机 WebView 导航兼容性；P1-C 降权前的数据池权限与 SMB/小米原厂 App 兼容实测；真实 115/阿里云盘、外部 WebDAV 与 PC 备份全量场景。
+- **当前阻断**：暂无（PC 备份完整 Windows 伴侣上传引擎与构建产物明确列入 `docs/ROADMAP.md` 后续里程碑，不再在网页端假定免配对直通）。
+- **待实机验证**：RP05 真机 `scripts/deploy.sh` 一键部署/修复/诊断闭环；小米官方桌面客户端（`desktop_micro_app`）与手机客户端（`mobile_app_webview`）真机滚动、弹窗模糊、24h 图表触摸搓动锁定与实机网络下的 Docker/下载引擎后台拉取进度恢复；P1-C 数据池降权与 SMB 兼容实测；真实 115/阿里云盘、外部 WebDAV 与完整 PC 备份端到端链路。
 
 ## 5. 关键证据与当前任务入口
 

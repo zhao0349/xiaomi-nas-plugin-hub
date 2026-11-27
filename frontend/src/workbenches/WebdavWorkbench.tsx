@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { useModalKeyboardFocus } from '../components/useModalKeyboardFocus';
+import { HyperGlassModal } from '../components/HyperGlassModal';
+import { SegmentedControl } from '../components/SegmentedControl';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -282,20 +283,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
     }
   };
 
-  const parentTaskDialogRef = useRef<HTMLDivElement | null>(null);
-  const connDialogRef = useRef<HTMLDivElement | null>(null);
-
-  const { restoreTriggerFocus: restoreConnTriggerFocus } = useModalKeyboardFocus({
-    layerId: 'webdav-connection-modal',
-    isOpen: connModalOpen,
-    dialogRef: connDialogRef,
-    triggerElementId: 'webdav-open-conn-modal-btn',
-    onCancel: () => setConnModalOpen(false),
-  });
-
   const handleCloseConnModal = () => {
     setConnModalOpen(false);
-    restoreConnTriggerFocus();
   };
 
   // Category III Dual-line options for remote WebDAV connections (Name + Full URL)
@@ -340,26 +329,12 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
 
   const canSave = useMemo(() => canSaveWebdavTask(formState), [formState]);
 
-  const { restoreTriggerFocus: restoreTaskTriggerFocus } = useModalKeyboardFocus({
-    layerId: 'webdav-parent-task-modal',
-    isOpen: taskModalOpen,
-    dialogRef: parentTaskDialogRef,
-    triggerElementId: 'webdav-open-task-modal-btn',
-    disabled: folderPickerTarget !== null,
-    onCancel: () => {
-      if (folderPickerTarget === null) {
-        setTaskModalOpen(false);
-      }
-    },
-  });
-
   const handleCloseParentTaskModal = () => {
     if (folderPickerTarget !== null) {
       // Child modal is on top; do not close parent
       return;
     }
     setTaskModalOpen(false);
-    restoreTaskTriggerFocus();
   };
 
   const handleSaveTask = async () => {
@@ -387,14 +362,12 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       };
       setSavedTasks((prev) => [nextTask, ...prev]);
       setTaskModalOpen(false);
-      restoreTaskTriggerFocus();
       setNotice(feedback.message);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
       setTaskModalOpen(false);
-      restoreTaskTriggerFocus();
       setNotice(
         formatWorkbenchMutationFeedback('live', `保存 WebDAV 同步任务「${formState.name.trim()}」`, '')
           .message,
@@ -420,7 +393,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         return;
       }
       setTaskModalOpen(false);
-      restoreTaskTriggerFocus();
       await fetchLiveStatus({ clearNotice: false });
       setNotice(`已保存 WebDAV 同步任务：${res.data.task.name}`);
     } finally {
@@ -431,7 +403,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   const handleSaveConnection = async () => {
     if (executionMode !== 'live') {
       setConnModalOpen(false);
-      restoreConnTriggerFocus();
       setNotice('[演示模拟] 远程 WebDAV 连接节点已就绪');
       return;
     }
@@ -461,7 +432,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       setConnUserInput('');
       setConnPassInput('');
       setConnModalOpen(false);
-      restoreConnTriggerFocus();
       await fetchLiveStatus({ clearNotice: false });
       setNotice(`已添加远程 WebDAV 连接：${res.data.connection.name}`);
     } finally {
@@ -636,9 +606,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
             </span>
             <div>
               <h3 className="hg-dm-panel-title">WebDAV 文件桥与双向同步任务</h3>
-              <p className="hg-dm-panel-kicker">
-                提供本地 HTTPS WebDAV 挂载点与远端 WebDAV 存储节点双向定时同步
-              </p>
             </div>
           </div>
 
@@ -859,50 +826,41 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       </section>
 
       {/* Parent Modal: WebDAV Backup Task Modal (§3.3 Nested Modal & Connection Reset Contract) */}
-      {taskModalOpen ? (
-        <div
-          className="hg-modal-overlay"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseParentTaskModal();
-            }
-          }}
-          data-testid="webdav-task-modal-overlay"
-        >
-          <div
-            ref={parentTaskDialogRef}
-            className="hg-modal-dialog hg-modal-wide"
-            role="dialog"
-            aria-modal={folderPickerTarget === null ? 'true' : undefined}
-            aria-hidden={folderPickerTarget !== null ? 'true' : undefined}
-            aria-labelledby="webdav-task-modal-title"
-            tabIndex={-1}
-            data-testid="webdav-task-modal"
-          >
-            {/* Zone 1: Sticky Header */}
-            <div className="hg-modal-header">
-              <div>
-                <h3 id="webdav-task-modal-title" className="hg-modal-title">
-                  新建 WebDAV 备份任务
-                </h3>
-                <p className="hg-modal-subtitle">
-                  配置双向同步方向、远端 WebDAV 连接与两端目录映射
-                </p>
-              </div>
-              <button
-                type="button"
-                className="hg-modal-close"
-                aria-label="关闭新建任务弹窗"
-                onClick={handleCloseParentTaskModal}
-                data-testid="webdav-task-modal-close"
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-
-            {/* Zone 2: Scrollable Body */}
-            <div className="hg-modal-body">
+      <HyperGlassModal
+        isOpen={taskModalOpen}
+        modalId="webdav-parent-task-modal"
+        title="新建 WebDAV 备份任务"
+        subtitle="配置双向同步方向、远端 WebDAV 连接与两端目录映射"
+        size="wide"
+        coveredByNestedModal={folderPickerTarget !== null}
+        triggerElementId="webdav-open-task-modal-btn"
+        backdropTestId="webdav-task-modal-overlay"
+        dialogTestId="webdav-task-modal"
+        closeAriaLabel="关闭新建任务弹窗"
+        closeTestId="webdav-task-modal-close"
+        onClose={handleCloseParentTaskModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              onClick={onRequestClose}
+              data-testid="webdav-task-cancel-btn"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={!canSave || mutationBusy}
+              onClick={() => void handleSaveTask()}
+              data-testid="webdav-task-save-btn"
+            >
+              保存任务
+            </button>
+          </>
+        )}
+      >
               <div className="hg-workbench-stack" style={{ gap: 14 }}>
                 <div>
                   <label className="hg-field-label" htmlFor="webdav-task-name-input">
@@ -923,37 +881,29 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 {/* Category I SegmentedControl: Backup Direction */}
                 <div>
                   <span className="hg-field-label">备份方向</span>
-                  <div
-                    className="hg-segmented"
+                  <SegmentedControl
                     role="radiogroup"
-                    aria-label="备份方向"
-                    data-testid="webdav-direction-segmented"
-                  >
-                    <button
-                      type="button"
-                      className={`hg-segmented-item ${
-                        formState.direction === 'upload' ? 'is-active' : ''
-                      }`}
-                      onClick={() =>
-                        setFormState((prev) => setWebdavDirection(prev, 'upload'))
-                      }
-                      data-testid="webdav-direction-upload"
-                    >
-                      NAS → 远程 · 上传
-                    </button>
-                    <button
-                      type="button"
-                      className={`hg-segmented-item ${
-                        formState.direction === 'download' ? 'is-active' : ''
-                      }`}
-                      onClick={() =>
-                        setFormState((prev) => setWebdavDirection(prev, 'download'))
-                      }
-                      data-testid="webdav-direction-download"
-                    >
-                      远程 → NAS · 下载
-                    </button>
-                  </div>
+                    ariaLabel="备份方向"
+                    dataTestId="webdav-direction-segmented"
+                    value={formState.direction}
+                    onChange={(nextId) =>
+                      setFormState((prev) =>
+                        setWebdavDirection(prev, nextId as WebdavDirection),
+                      )
+                    }
+                    options={[
+                      {
+                        id: 'upload',
+                        label: 'NAS → 远程 · 上传',
+                        testId: 'webdav-direction-upload',
+                      },
+                      {
+                        id: 'download',
+                        label: '远程 → NAS · 下载',
+                        testId: 'webdav-direction-download',
+                      },
+                    ]}
+                  />
                 </div>
 
                 {/* Category III AdaptivePicker: Remote Connection (Name + Full URL) */}
@@ -1084,72 +1034,36 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                   </div>
                 </div>
               </div>
-            </div>
-
-            {/* Zone 3: Sticky Footer */}
-            <div className="hg-modal-footer">
-              <button
-                type="button"
-                className="hg-btn"
-                onClick={handleCloseParentTaskModal}
-                data-testid="webdav-task-cancel-btn"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={!canSave || mutationBusy}
-                onClick={() => void handleSaveTask()}
-                data-testid="webdav-task-save-btn"
-              >
-                保存任务
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      </HyperGlassModal>
 
       {/* Remote WebDAV Connection Modal */}
-      {connModalOpen ? (
-        <div
-          className="hg-modal-overlay"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              handleCloseConnModal();
-            }
-          }}
-          data-testid="webdav-conn-modal-overlay"
-        >
-          <div
-            ref={connDialogRef}
-            className="hg-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="webdav-conn-modal-title"
-            tabIndex={-1}
-            data-testid="webdav-conn-modal"
-          >
-            <div className="hg-modal-header">
-              <div>
-                <h3 id="webdav-conn-modal-title" className="hg-modal-title">
-                  添加远程 WebDAV 连接
-                </h3>
-                <p className="hg-modal-subtitle">
-                  仅允许安全公网/局域网 HTTPS/HTTP 节点，凭据加密存储在受保护状态文件
-                </p>
-              </div>
-              <button
-                type="button"
-                className="hg-modal-close"
-                aria-label="关闭添加连接弹窗"
-                onClick={handleCloseConnModal}
-              >
-                <HyperGlassIcon name="close" size={16} />
-              </button>
-            </div>
-            <div className="hg-modal-body">
+      <HyperGlassModal
+        isOpen={connModalOpen}
+        modalId="webdav-connection-modal"
+        title="添加远程 WebDAV 连接"
+        subtitle="仅允许安全公网/局域网 HTTPS/HTTP 节点，凭据加密存储在受保护状态文件"
+        triggerElementId="webdav-open-conn-modal-btn"
+        backdropTestId="webdav-conn-modal-overlay"
+        dialogTestId="webdav-conn-modal"
+        closeAriaLabel="关闭添加连接弹窗"
+        onClose={handleCloseConnModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={!connNameInput.trim() || !connUrlInput.trim() || mutationBusy}
+              onClick={() => void handleSaveConnection()}
+              data-testid="webdav-conn-save-btn"
+            >
+              保存连接
+            </button>
+          </>
+        )}
+      >
               <div className="hg-workbench-stack" style={{ gap: 12 }}>
                 <div>
                   <label className="hg-field-label" htmlFor="webdav-conn-name-input">
@@ -1202,24 +1116,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                   />
                 </div>
               </div>
-            </div>
-            <div className="hg-modal-footer">
-              <button type="button" className="hg-btn" onClick={handleCloseConnModal}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={!connNameInput.trim() || !connUrlInput.trim() || mutationBusy}
-                onClick={() => void handleSaveConnection()}
-                data-testid="webdav-conn-save-btn"
-              >
-                保存连接
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      </HyperGlassModal>
 
       {/* Child Modal: Nested FolderBrowserModal on top of WebDAV Task Modal */}
       {taskModalOpen &&
@@ -1250,6 +1147,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
               ? formState.nasPath
               : formState.remotePath || activeConnection?.directories[0] || '/'
           }
+          rootPath={folderPickerTarget === 'remote' ? '/' : undefined}
           triggerElementId={
             folderPickerTarget === 'nas'
               ? 'webdav-select-nas-dir-btn'

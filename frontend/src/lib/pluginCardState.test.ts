@@ -4,10 +4,13 @@ import {
   buildPluginMutationPayload,
   derivePluginCardModel,
   filterCatalogPackages,
+  formatHubOperationSuccessToast,
   formatInstalledTime,
+  formatOfficialAppStatus,
   formatStorageBytes,
   formatUninstallSuccessToast,
   getUninstallCleanOptions,
+  partitionOfficialApps,
   type CatalogPackage,
 } from './pluginCardState';
 
@@ -178,10 +181,81 @@ test('buildPluginMutationPayload and formatUninstallSuccessToast reflect cleanMo
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'none'), /用户数据与持久状态已保留/);
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'config'), /清理配置与运行状态/);
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'all'), /彻底卸载并清理受管目录/);
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_uninstall', target: 'dockerctl', title: '卸载插件 dockerctl' },
+      { pluginName: 'Docker 容器管理', cleanMode: 'config' },
+    ),
+    formatUninstallSuccessToast('Docker 容器管理', 'config'),
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      {
+        kind: 'plugin_uninstall',
+        target: 'dockerctl',
+        title: '卸载插件 dockerctl',
+        detail: '停止服务并彻底清理受管目录',
+      },
+      { pluginName: 'Docker 容器管理' },
+    ),
+    formatUninstallSuccessToast('Docker 容器管理', 'all'),
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      {
+        kind: 'plugin_uninstall',
+        target: 'devicemanager',
+        title: '卸载插件 devicemanager',
+        detail: '停止服务并卸载插件（保留用户数据）',
+      },
+      { pluginName: '设备管家' },
+    ),
+    formatUninstallSuccessToast('设备管家', 'none'),
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_install', target: 'devicemanager', title: '安装 / 更新插件 devicemanager' },
+      { pluginName: '设备管家' },
+    ),
+    '设备管家 已部署完成',
+  );
+  assert.equal(
+    formatHubOperationSuccessToast({
+      kind: 'plugin_clear_cache',
+      target: 'dockerctl',
+      title: '清理插件缓存 dockerctl',
+    }),
+    '清理插件缓存 dockerctl 已完成',
+  );
   assert.equal(formatStorageBytes(0), '0 B');
   assert.equal(formatStorageBytes(512), '512 B');
   assert.equal(formatStorageBytes(2048), '2.0 KB');
   assert.equal(formatStorageBytes(1048576), '1.0 MB');
   assert.equal(formatInstalledTime(null), '未记录');
   assert.notEqual(formatInstalledTime(1700000000), '未记录');
+});
+
+test('partitionOfficialApps hides uninstalled optional apps and separates healthy vs abnormal apps', () => {
+  const res = partitionOfficialApps([
+    { id: 'xunlei', name: '迅雷下载', status: 'running', healthy: true, installed: true, version: '3.18.2' },
+    { id: 'baidunetdisk', name: '百度网盘', status: 'stopped', healthy: false, installed: true, version: '2.4.0' },
+    { id: 'opt1', name: '未装应用A', status: 'not_installed', installed: true },
+    { id: 'opt2', name: '未装应用B', status: 'running', installed: false },
+    { id: 'legacy_ok', name: '内置工具', status: 'running' },
+    { id: 'missing_stat', name: '缺失状态', status: '' },
+  ]);
+
+  assert.deepEqual(
+    res.normalApps.map((a) => a.id),
+    ['xunlei', 'legacy_ok'],
+  );
+  assert.deepEqual(
+    res.abnormalApps.map((a) => a.id),
+    ['baidunetdisk', 'missing_stat'],
+  );
+  assert.equal(formatOfficialAppStatus('running'), '运行中');
+  assert.equal(formatOfficialAppStatus('stopped'), '已停止');
+  assert.equal(formatOfficialAppStatus('disabled'), '已停用');
+  assert.equal(formatOfficialAppStatus('error'), '运行异常');
+  assert.equal(formatOfficialAppStatus(''), '状态未知');
 });

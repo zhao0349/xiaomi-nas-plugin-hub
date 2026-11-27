@@ -297,6 +297,7 @@ export const EMPTY_NAS_DIRECTORIES: readonly string[] = [] as const;
 export const DEFAULT_NAS_DIRECTORIES: readonly string[] = [
   '/nas/pool0/u10001/data',
   '/nas/pool0/u10001/data/Photos',
+  '/nas/pool0/u10001/data/Photos/2026',
   '/nas/pool0/u10001/data/FamilyVideo',
   '/nas/pool0/u10001/data/Documents',
   '/nas/pool0/u10001/data/WorkArchive',
@@ -909,7 +910,9 @@ export function sortDockerImages(
 
 export const PC_BACKUP_STEP_1_TITLE = '1 · 选择这台电脑上的源目录';
 export const PC_BACKUP_MOBILE_GUIDANCE_TEXT =
-  '请在要备份的电脑上打开桌面客户端，选择源目录';
+  '移动端不支持访问 Windows 本机磁盘目录；请在 PC 端打开并启动本机伴侣服务后再执行跨端配置。';
+export const PC_BACKUP_WIP_NOTICE =
+  '功能开发中：当前 NAS 端备份接收存储接口已就绪，但完整的 Windows PC 端备份伴侣（本地文件扫描、增量分片上传与安装包分发）尚未发布；即使已完成目录选择或伴侣探测，也暂不可启动完整 PC 增量备份。';
 
 export type PcBackupSourceStepMode = 'desktop_local_picker' | 'mobile_cross_device_notice';
 
@@ -918,30 +921,62 @@ export function resolvePcBackupSourceStepMode(isMobileOrTouchViewport: boolean):
 }
 
 export const PC_BACKUP_COMPANION_LOOPBACK_ORIGIN = 'http://127.0.0.1:19303';
+export const PC_BACKUP_COMPANION_HEALTH_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/healthz`;
 export const PC_BACKUP_COMPANION_SELECT_FOLDER_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/api/select-folder`;
 
-export type PcBackupBridgeTarget =
-  | { mode: 'desktop_ipc'; endpointUrl: null }
-  | { mode: 'loopback_http'; endpointUrl: string };
+export type PcBackupBridgeTarget = { mode: 'loopback_http'; endpointUrl: string };
 
 /**
- * Explicitly resolves the PC folder selection target to either the injected desktop IPC bridge
- * (`window.xiaomiPcBackupBridge.selectFolder`) or the local PC loopback companion endpoint
- * (`http://127.0.0.1:19303/api/select-folder`), never sending a relative URL to the NAS origin.
+ * Resolves the local PC loopback companion endpoint (`http://127.0.0.1:19303/api/select-folder`),
+ * never sending a local PC folder-selection request to the remote NAS origin.
  */
 export function resolvePcBackupFolderBridgeTarget(options?: {
-  hasDesktopIpcBridge?: boolean;
   customLoopbackOrigin?: string;
 }): PcBackupBridgeTarget {
-  if (options?.hasDesktopIpcBridge) {
-    return { mode: 'desktop_ipc', endpointUrl: null };
-  }
   const baseOrigin = (options?.customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
     .trim()
     .replace(/\/+$/, '');
   return {
     mode: 'loopback_http',
     endpointUrl: `${baseOrigin}/api/select-folder`,
+  };
+}
+
+export function resolvePcBackupCompanionHealthUrl(customLoopbackOrigin?: string): string {
+  const baseOrigin = (customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
+    .trim()
+    .replace(/\/+$/, '');
+  return `${baseOrigin}/healthz`;
+}
+
+export interface PcBackupCompanionHealthOutcome {
+  ok: boolean;
+  message: string;
+}
+
+export function resolvePcBackupCompanionHealthOutcome(response: {
+  ok: boolean;
+  status?: number | null;
+  deviceScope?: string | null;
+  service?: string | null;
+}): PcBackupCompanionHealthOutcome {
+  if (response.ok && response.deviceScope === 'local_pc') {
+    return {
+      ok: true,
+      message:
+        '本机伴侣目录选择服务在线（127.0.0.1:19303），仅支持源目录选择探测；完整 Windows PC 增量备份客户端尚未发布。',
+    };
+  }
+  if (response.status === 401 || response.status === 403) {
+    return {
+      ok: false,
+      message: `本机伴侣拒绝访问（HTTP ${response.status}），请核对本地配对令牌后重试。`,
+    };
+  }
+  return {
+    ok: false,
+    message:
+      '未检测到运行中的本机伴侣服务（127.0.0.1:19303 不可达）。完整 Windows PC 备份客户端尚未发布。',
   };
 }
 
@@ -1006,7 +1041,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
       ok: false,
       selectedPath: '',
       error:
-        '尚未提供本机伴侣配对令牌（X-PCBackup-Companion-Token）。请先输入桌面伴侣状态栏显示的配对码，或在小米桌面客户端内直接打开本工作台。',
+        '尚未提供本机伴侣配对令牌（X-PCBackup-Companion-Token）。请先输入本机伴侣服务状态显示的配对码后再尝试。',
       notice: null,
     };
   }
@@ -1098,7 +1133,7 @@ export function resolvePcBackupFolderBridgeOutcome(response: {
     ok: false,
     selectedPath: '',
     error:
-      '未能连接这台电脑上的 PC 备份桌面伴侣桥接（http://127.0.0.1:19303/api/select-folder 或宿主 IPC 不可达）。请确认已在这台电脑启动桌面客户端，勿将 NAS 服务端路径当作本机源目录。',
+      '未能连接这台电脑上的 PC 备份本机伴侣服务（http://127.0.0.1:19303 不可达）。完整 Windows PC 端伴侣客户端尚未随本仓库构建发布，请先使用「测试本机伴侣连接」确认服务状态，勿将 NAS 服务端路径当作本机源目录。',
     notice: null,
   };
 }
@@ -1179,7 +1214,11 @@ export const DOWNLOAD_FILTER_OPTIONS: readonly { value: DownloadTaskFilter; labe
 export interface DownloadTaskItem {
   id: string;
   name: string;
+  sourceUri?: string;
   sizeText: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  downloadedSizeText?: string;
   downloadSpeedText: string;
   uploadSpeedText: string;
   etaText: string;
@@ -1187,8 +1226,174 @@ export interface DownloadTaskItem {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   category: 'downloading' | 'completed' | 'stopped';
+  engineStatus?: string;
   savePath: string;
   peersText: string;
+}
+
+export type DownloadTaskBadgeTone = 'primary' | 'success' | 'warning' | 'danger' | 'neutral';
+
+export interface DownloadTaskCardModel {
+  statusLabel: string;
+  statusTone: DownloadTaskBadgeTone;
+  percent: number;
+  widthPercent: number;
+  percentText: string;
+  percentTone: 'primary' | 'success' | 'warning' | 'danger';
+  isIndeterminateConfirm: boolean;
+  sizeProgressText: string;
+  activityText: string;
+  sourceUri: string | null;
+  canCopyLink: boolean;
+}
+
+function formatCompactBytes(bytes: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(bytes) ? bytes : 0));
+  if (safe < 1024) {
+    return `${safe} B`;
+  }
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let val = safe;
+  for (const unit of units) {
+    val /= 1024;
+    if (val < 1024 || unit === units[units.length - 1]) {
+      return `${val.toFixed(1)} ${unit}`;
+    }
+  }
+  return `${safe} B`;
+}
+
+function isSeedingDownloadTask(
+  task: DownloadTaskItem,
+  providerId: 'qbittorrent' | 'motrix',
+): boolean {
+  if (providerId !== 'qbittorrent' || task.serverConfirmedCompleted !== true) {
+    return false;
+  }
+  const eng = (task.engineStatus ?? '').trim().toLowerCase();
+  if (['uploading', 'stalledup', 'forcedup', 'queuedup', 'seeding'].includes(eng)) {
+    return true;
+  }
+  if ((task.etaText ?? '').includes('做种')) {
+    return true;
+  }
+  const ul = (task.uploadSpeedText ?? '').trim();
+  return Boolean(ul && ul !== '0 B/s' && ul !== '0B/s');
+}
+
+function isRedundantActivitySegment(segment: string): boolean {
+  const s = segment.trim();
+  if (!s) {
+    return true;
+  }
+  if (/^\d+(?:\.\d+)?%$/.test(s)) {
+    return true;
+  }
+  if (/^下载进行中(?:\s*\(\d+%\))?$/.test(s)) {
+    return true;
+  }
+  if (/^(?:已暂停|已手动暂停|暂停中|下载中|传输中|已完成|已确认|等待传输速率)$/.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeActivitySegment(segment: string): string {
+  const s = segment.trim();
+  if (s === '已完成落盘完整性校验' || s === '落盘校验一致') {
+    return '已完成落盘校验';
+  }
+  return s;
+}
+
+export function resolveDownloadTaskCardModel(
+  task: DownloadTaskItem,
+  providerId: 'qbittorrent' | 'motrix',
+): DownloadTaskCardModel {
+  const clamped = Math.max(
+    0,
+    Math.min(100, Math.round(Number.isFinite(task.percent) ? task.percent : 0)),
+  );
+  const progress = resolveTaskProgressPresentation(
+    clamped,
+    task.serverConfirmedCompleted,
+    task.status,
+  );
+
+  let statusLabel = '下载中';
+  let statusTone: DownloadTaskBadgeTone = 'primary';
+  if (task.status === 'error') {
+    statusLabel = '异常';
+    statusTone = 'danger';
+  } else if (task.status === 'paused') {
+    statusLabel = '暂停中';
+    statusTone = 'warning';
+  } else if (task.serverConfirmedCompleted === true) {
+    statusLabel = isSeedingDownloadTask(task, providerId) ? '做种中' : '已完成';
+    statusTone = 'success';
+  } else if (progress.isIndeterminateConfirm || task.status === 'confirming') {
+    statusLabel = '校验中';
+    statusTone = 'primary';
+  } else if ((task.status as string) === 'queued') {
+    statusLabel = '队列中';
+    statusTone = 'neutral';
+  }
+
+  const rawTotalText = (task.sizeText ?? '').trim();
+  const totalText = rawTotalText && rawTotalText !== '--' ? rawTotalText : '待解析';
+  const rawDlBytes = typeof task.downloadedBytes === 'number' && Number.isFinite(task.downloadedBytes)
+    ? Math.max(0, task.downloadedBytes)
+    : undefined;
+  const rawTotalBytes = typeof task.totalBytes === 'number' && Number.isFinite(task.totalBytes)
+    ? Math.max(0, task.totalBytes)
+    : undefined;
+  let downloadedText = (task.downloadedSizeText ?? '').trim();
+  if (!downloadedText) {
+    if (task.serverConfirmedCompleted === true && totalText !== '待解析') {
+      downloadedText = totalText;
+    } else if (rawDlBytes !== undefined && rawDlBytes > 0) {
+      downloadedText = formatCompactBytes(rawDlBytes);
+    } else if (rawTotalBytes !== undefined && rawTotalBytes > 0 && progress.percent > 0) {
+      downloadedText = formatCompactBytes(Math.round((progress.percent / 100) * rawTotalBytes));
+    } else {
+      downloadedText = '0 B';
+    }
+  }
+  const resolvedTotalText =
+    totalText === '待解析' && rawTotalBytes !== undefined && rawTotalBytes > 0
+      ? formatCompactBytes(rawTotalBytes)
+      : totalText;
+
+  const sizeProgressText = `${downloadedText} / ${resolvedTotalText}`;
+
+  const rawParts = [task.etaText ?? '', task.peersText ?? '']
+    .flatMap((chunk) => chunk.split('·'))
+    .map((s) => s.trim())
+    .filter((s) => !isRedundantActivitySegment(s))
+    .map((s) => normalizeActivitySegment(s));
+  const uniqueParts: string[] = [];
+  for (const part of rawParts) {
+    if (!uniqueParts.includes(part)) {
+      uniqueParts.push(part);
+    }
+  }
+
+  const cleanSource = (task.sourceUri ?? '').trim();
+  const sourceUri = cleanSource.length > 0 ? cleanSource : null;
+
+  return {
+    statusLabel,
+    statusTone,
+    percent: progress.percent,
+    widthPercent: progress.widthPercent,
+    percentText: `${progress.percent}%`,
+    percentTone: progress.tone,
+    isIndeterminateConfirm: progress.isIndeterminateConfirm,
+    sizeProgressText,
+    activityText: uniqueParts.join(' · '),
+    sourceUri,
+    canCopyLink: Boolean(sourceUri),
+  };
 }
 
 export function filterDownloadTasks(

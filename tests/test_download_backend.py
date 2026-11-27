@@ -138,11 +138,19 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(_http_req(f"{base}/api/tasks", post_h, {"sourceUri": "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu.iso", "savePath": "/etc"})[0], 403)
 
                     self.assertEqual(_http_req(f"{base}/api/limits", post_h, {"downloadLimitMib": 150, "uploadLimitMib": 35})[1]["speedLimits"], {"downloadLimitMib": 150, "uploadLimitMib": 35})
-                    task = _http_req(f"{base}/api/tasks", post_h, {"sourceUri": "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04-arm64.iso", "savePath": "/nas/pool0/u10001/data/MediaLibrary"})[1]["task"]
+                    source_uri = "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04-arm64.iso"
+                    task = _http_req(f"{base}/api/tasks", post_h, {"sourceUri": source_uri, "savePath": "/nas/pool0/u10001/data/MediaLibrary"})[1]["task"]
                     tid = task["id"]
+                    self.assertEqual(task["sourceUri"], source_uri)
+                    self.assertEqual((task["downloadedBytes"], task["totalBytes"], task["downloadedSizeText"]), (0, 0, "0 B"))
+
+                    p50 = backend.report_engine_progress(task_id=tid, percent=50, size_text="12 B", expected_bytes=12)
+                    self.assertEqual((p50["downloadedBytes"], p50["totalBytes"], p50["downloadedSizeText"]), (6, 12, "6 B"))
+                    self.assertNotIn("%", p50["etaText"])
 
                     p100 = backend.report_engine_progress(task_id=tid, percent=100, size_text="12 B", expected_bytes=12)
                     self.assertEqual((p100["status"], p100["serverConfirmedCompleted"]), ("confirming", False))
+                    self.assertEqual((p100["downloadedBytes"], p100["totalBytes"], p100["downloadedSizeText"]), (12, 12, "12 B"))
                     self.assertEqual(_http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})[0], 409)
 
                     media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
@@ -150,6 +158,8 @@ class DownloadBackendTest(unittest.TestCase):
                     payload_file.write_bytes(b"iso-bytes-12"); neighbor_file.write_bytes(b"precious-movie")
                     st_v, v_doc = _http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})
                     self.assertEqual((st_v, v_doc["task"]["serverConfirmedCompleted"], v_doc["task"]["status"], v_doc["task"]["category"]), (200, True, "completed", "completed"))
+                    self.assertEqual((v_doc["task"]["sourceUri"], v_doc["task"]["downloadedBytes"], v_doc["task"]["totalBytes"], v_doc["task"]["downloadedSizeText"]), (source_uri, 12, 12, "12 B"))
+                    self.assertEqual((v_doc["task"]["etaText"], v_doc["task"]["peersText"]), ("已完成落盘校验", ""))
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=completed", get_h)[1]["tasks"]), 1)
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=stopped", get_h)[1]["tasks"]), 0)
 
@@ -359,7 +369,9 @@ class DownloadBackendTest(unittest.TestCase):
                     t_delay = qb.create_task(source_uri="https://releases.example.com/Debian.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
                     self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
                     qb_state["delayed"] = True
-                    self.assertEqual((qb.get_status()["tasks"][0]["id"], qb.get_status()["tasks"][0]["percent"], qb._state["tasks"][0]["engineGid"]), (t_delay["id"], 25, "cccc" * 10))
+                    delayed_tasks = qb.get_status()["tasks"]
+                    self.assertEqual((delayed_tasks[0]["id"], delayed_tasks[0]["percent"], qb._state["tasks"][0]["engineGid"]), (t_delay["id"], 25, "cccc" * 10))
+                    self.assertEqual(delayed_tasks[0]["etaText"], "")
 
                     t_qbig = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'3200' * 10}&dn=QbBig", save_path="/nas/pool0/u10001/data/BigManifest")
                     for i in range(shard_count):
@@ -714,6 +726,137 @@ class DownloadBackendTest(unittest.TestCase):
                         srv.shutdown(); srv.server_close()
             finally:
                 qb.close(); mx.close()
+
+    def test_managed_engine_progress_conflict_active_op_and_restart_recovery(self) -> None:
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            daemon_json, ip_fwd, nat_state = root / "daemon.json", root / "ip_forward", root / "nat.json"
+            daemon_json.write_text('{"iptables": false}', encoding="utf-8")
+            ip_fwd.write_text("1\n", encoding="utf-8")
+
+            pull_entered = threading.Event()
+            pull_release = threading.Event()
+            containers: dict[str, dict[str, Any]] = {}
+
+            def fake_cmd(argv: list[str], _t: float = 10.0) -> tuple[int, str, str]:
+                if argv[0] == "/data/docker/docker":
+                    sub = argv[1]
+                    if sub == "version":
+                        return 0, "20.10.17\n", ""
+                    if sub == "inspect":
+                        c = containers.get(argv[2])
+                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
+                    if sub == "pull":
+                        pull_entered.set()
+                        pull_release.wait(timeout=5.0)
+                        return 0, "l1: Downloading 5MB/10MB\nl1: Pull complete\n", ""
+                    if sub == "run":
+                        cname = argv[argv.index("--name") + 1]
+                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": {"com.xiaomi-nas-plugin-hub.managed": "true", "com.xiaomi-nas-plugin-hub.provider": "qbittorrent"}}}
+                        return 0, "cid\n", ""
+                return 0, "", ""
+
+            qb_st = root / "qb-st"
+            qb = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=qb_st,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=StubDownloadDriver(),
+                engine_config_dir=root / "qb-cfg",
+                data_partition_probe_path=root,
+                nat_state_file=nat_state,
+                docker_daemon_json=daemon_json,
+                ip_forward_file=ip_fwd,
+                cmd_runner=fake_cmd,
+                disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3),
+                http_long_op_wait_sec=0.05,
+            )
+            ui_dir = root / "qb-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
+                with mock.patch.object(
+                    dl_mod,
+                    "save_operation_state_snapshot",
+                    wraps=dl_mod.save_operation_state_snapshot,
+                ) as save_spy:
+                    op_id, _ev = qb._create_engine_operation(kind="engine_deploy", target="img:1")
+                    self.assertEqual(save_spy.call_count, 1)
+                    for step in range(12):
+                        qb._update_engine_operation_progress(op_id, stage="拉取镜像", progress_mode="determinate", percent=float(step * 8), detail="tick")
+                    self.assertEqual(save_spy.call_count, 1)
+                    qb._finish_engine_operation_success(op_id, {"ok": True})
+                    self.assertEqual(save_spy.call_count, 2)
+
+                st1, b1 = _http_req(f"{base}/api/engine/deploy", post_h, {"image": "lscr.io/linuxserver/qbittorrent:latest", "waitTimeoutSec": 0.05})
+                self.assertEqual((st1, b1["accepted"], b1["operationStatus"]), (202, True, "running"))
+                self.assertTrue(pull_entered.wait(timeout=2.0))
+
+                with mock.patch.object(
+                    dl_mod,
+                    "save_operation_state_snapshot",
+                    wraps=dl_mod.save_operation_state_snapshot,
+                ) as dl_conflict_spy:
+                    st2, b2 = _http_req(f"{base}/api/engine/deploy", post_h, {"image": "lscr.io/linuxserver/qbittorrent:latest", "waitTimeoutSec": 0.05})
+                    self.assertEqual(dl_conflict_spy.call_count, 0)
+                self.assertEqual((st2, b2["errorCode"], b2["activeOperation"]["operationId"]), (429, "ENGINE_OP_BUSY", b1["operationId"]))
+                self.assertFalse(any(o.get("operationStatus") == "failed" for o in qb.list_engine_operations()))
+
+                st_status, b_status = _http_req(f"{base}/api/status?filter=all", get_h)
+                self.assertEqual(st_status, 200)
+                self.assertTrue(any(o["operationId"] == b1["operationId"] for o in b_status["operations"]))
+                pull_release.set()
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    st_op, b_op = _http_req(f"{base}/api/engine/operations?id={b1['operationId']}", get_h)
+                    if st_op == 200 and b_op.get("operationStatus") == "succeeded":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(b_op.get("operationStatus"), "succeeded")
+            finally:
+                pull_release.set()
+                srv.shutdown()
+                srv.server_close()
+                qb.close()
+
+            # Startup reconciliation marks prior running records as interrupted
+            rec_st = root / "rec-st"
+            rec_st.mkdir(parents=True)
+            atomic_write_private_json(
+                rec_st / "operations-state.json",
+                {
+                    "version": 1,
+                    "operations": [
+                        {
+                            "operationId": "dl-op-123456abcdef",
+                            "kind": "engine_deploy",
+                            "target": "img:1",
+                            "operationStatus": "running",
+                            "stage": "拉取受管引擎镜像",
+                            "progressMode": "determinate",
+                            "percent": 33.0,
+                            "startedAtMs": 1000,
+                            "updatedAtMs": 2000,
+                        }
+                    ],
+                },
+                mode=0o600,
+            )
+            qb_rec = DownloadBackend(provider_id="qbittorrent", state_dir=rec_st, pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), cmd_runner=fake_cmd)
+            try:
+                ops = qb_rec.list_engine_operations()
+                self.assertEqual(len(ops), 1)
+                self.assertEqual((ops[0]["operationStatus"], ops[0]["errorCode"], ops[0]["percent"]), ("interrupted", "INTERRUPTED_BY_RESTART", None))
+            finally:
+                qb_rec.close()
 
 
 if __name__ == "__main__":

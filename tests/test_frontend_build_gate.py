@@ -212,19 +212,50 @@ class FrontendBuildGateTest(unittest.TestCase):
         self.assertNotIn(".hg-wheel-center-lens", probe_js)
         self.assertNotIn(".hg-wheel-item.is-selected", probe_js)
 
+        valid_pill = {"symmetricPadding": True, "maxDeltaY": 0.5}
         valid_dm_inner = {
             "upsToggle": {"trackWidth": 48.0, "trackHeight": 28.0, "thumbFitsTrack": True},
             "chartWell": {"width": 960, "height": 220, "svgFitsHorizontally": True, "readoutFitsHorizontally": True},
+            "statusStripAlignment": {"stripCount": 1, "maxRowCenterDeltaY": 0.0},
+            "panelHeadAlignment": {"count": 5, "maxIconTitleDeltaY": 0.5},
+        }
+        valid_ups_layout = {
+            "countdownBelowBody": True,
+            "countdownFullWidth": True,
+            "controlNotStretched": True,
+            "desktopViewport": True,
         }
         valid_captures = [
-            {"name": "01_pc_app_hub_light", "audit": {"innerChecks": {"searchClearInside": {"withinHorizontalBounds": True, "withinVerticalBounds": True, "centerDeltaY": 0.0}}}},
+            {
+                "name": "01_pc_app_hub_light",
+                "audit": {
+                    "innerChecks": {
+                        "searchClearInside": {"withinHorizontalBounds": True, "withinVerticalBounds": True, "centerDeltaY": 0.0},
+                        "officialPillAlignment": valid_pill,
+                    }
+                },
+            },
+            {"name": "01a_pc_app_hub_official_alert_light", "audit": {"innerChecks": {"officialPillAlignment": valid_pill}}},
             {"name": "03_pc_app_shadow_dm_normal_light", "audit": {"innerChecks": valid_dm_inner}},
-            {"name": "04_pc_app_shadow_dm_ups_emergency_dark", "audit": {"innerChecks": valid_dm_inner}},
-            {"name": "07_mobile_app_390_dm_ups_dark", "audit": {"innerChecks": valid_dm_inner}},
+            {"name": "04_pc_app_shadow_dm_ups_emergency_dark", "audit": {"innerChecks": {**valid_dm_inner, "upsCountdownLayout": valid_ups_layout}}},
+            {"name": "04a_pc_app_shadow_dm_high_usage_light", "audit": {"innerChecks": valid_dm_inner}},
+            {
+                "name": "07_mobile_app_390_dm_ups_dark",
+                "audit": {"innerChecks": {**valid_dm_inner, "upsCountdownLayout": {**valid_ups_layout, "desktopViewport": False}}},
+            },
             {"name": "12_desktop_chromium_cloudsync_qr_dark", "audit": {"innerChecks": {"qrFrameBg": "rgb(255, 255, 255)"}}},
             {"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 0.0}}}},
         ]
         self.assertEqual(vw_mod.validate_expected_inner_checks(valid_captures), [])
+
+        bad_pill = [{"name": "01a_pc_app_hub_official_alert_light", "audit": {"innerChecks": {"officialPillAlignment": {"symmetricPadding": False, "maxDeltaY": 1.0}}}} if c["name"] == "01a_pc_app_hub_official_alert_light" else c for c in valid_captures]
+        self.assertTrue(any("officialPillAlignment" in m for m in vw_mod.validate_expected_inner_checks(bad_pill)))
+
+        bad_strip = [{"name": "03_pc_app_shadow_dm_normal_light", "audit": {"innerChecks": {**valid_dm_inner, "statusStripAlignment": {"stripCount": 1, "maxRowCenterDeltaY": 4.2}}}} if c["name"] == "03_pc_app_shadow_dm_normal_light" else c for c in valid_captures]
+        self.assertTrue(any("statusStripAlignment" in m for m in vw_mod.validate_expected_inner_checks(bad_strip)))
+
+        bad_ups = [{"name": "04_pc_app_shadow_dm_ups_emergency_dark", "audit": {"innerChecks": {**valid_dm_inner, "upsCountdownLayout": {**valid_ups_layout, "countdownFullWidth": False}}}} if c["name"] == "04_pc_app_shadow_dm_ups_emergency_dark" else c for c in valid_captures]
+        self.assertTrue(any("upsCountdownLayout" in m for m in vw_mod.validate_expected_inner_checks(bad_ups)))
 
         missing_wheel = [{"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {}}} if c["name"] == "13_mobile_chromium_wheel_picker_light" else c for c in valid_captures]
         self.assertTrue(any("missing wheelLensAlignment probe" in m for m in vw_mod.validate_expected_inner_checks(missing_wheel)))

@@ -1,9 +1,11 @@
-import React, { useCallback, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  computeChartPopoverLayout,
   deriveChartGeometry,
   findNearestPointByX,
   HISTORY_METRICS,
-  reconcileSelectedPoint,
+  mapClientXToChartX,
+  reconcileActiveInspectionPoint,
   type HistoryMetricKey,
   type HistoryPoint,
 } from '../lib/deviceManagerState';
@@ -17,6 +19,9 @@ export interface InteractiveChartProps {
   maxPoints?: number;
 }
 
+const DEFAULT_CHART_WIDTH = 760;
+const FIXED_CHART_HEIGHT = 230;
+
 export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   points,
   activeMetric,
@@ -25,11 +30,16 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   maxPoints = 1440,
 }) => {
   const gradientId = useId().replace(/:/g, '');
+  const wellRef = useRef<HTMLDivElement | null>(null);
+  const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  // Preserve user-pinned and hovered point timestamps across background polling updates
+  const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_WIDTH);
+  // Preserve user-pinned and hovered/scrubbed sample timestamps cleanly
   const [pinnedAt, setPinnedAt] = useState<number | null>(null);
   const [hoveredAt, setHoveredAt] = useState<number | null>(null);
+
+  const lastTouchActionAtRef = useRef<number>(0);
 
   const metricOptions: SegmentedOption[] = useMemo(
     () =>
@@ -40,15 +50,56 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     [],
   );
 
+  // Keep SVG viewBox width synchronized 1:1 with rendered pixel width so curves & crosshair never compress
+  useEffect(() => {
+    const box = canvasBoxRef.current;
+    if (!box || typeof window === 'undefined') {
+      return undefined;
+    }
+    const measure = () => {
+      const nextWidth = Math.round(box.getBoundingClientRect().width || box.clientWidth || 0);
+      if (nextWidth >= 240) {
+        setChartWidth((prev) => (Math.abs(prev - nextWidth) >= 2 ? nextWidth : prev));
+      }
+    };
+    measure();
+    const observer =
+      typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            measure();
+          })
+        : null;
+    observer?.observe(box);
+    window.addEventListener('resize', measure, { passive: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [points.length]);
+
   const geometry = useMemo(
-    () => deriveChartGeometry(points, activeMetric, 760, 240),
-    [points, activeMetric],
+    () => deriveChartGeometry(points, activeMetric, chartWidth, FIXED_CHART_HEIGHT),
+    [points, activeMetric, chartWidth],
   );
 
   const activePoint = useMemo(
-    () => reconcileSelectedPoint(geometry.plottedPoints, pinnedAt, hoveredAt),
+    () => reconcileActiveInspectionPoint(geometry.plottedPoints, pinnedAt, hoveredAt),
     [geometry.plottedPoints, pinnedAt, hoveredAt],
   );
+
+  const latestPoint = geometry.latestPoint;
+
+  const popoverLayout = useMemo(() => {
+    if (!activePoint) {
+      return null;
+    }
+    return computeChartPopoverLayout({
+      dotX: activePoint.x,
+      dotY: activePoint.y,
+      chartWidth: geometry.width,
+      chartHeight: geometry.height,
+    });
+  }, [activePoint, geometry.height, geometry.width]);
 
   const resolvePointFromClientX = useCallback(
     (clientX: number) => {
@@ -57,17 +108,229 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         return null;
       }
       const rect = svgEl.getBoundingClientRect();
-      if (rect.width <= 0) {
+      const viewBoxX = mapClientXToChartX(clientX, svgEl, rect, geometry.width);
+      if (viewBoxX === null) {
         return null;
       }
-      const ratio = (clientX - rect.left) / rect.width;
-      const viewBoxX = ratio * geometry.width;
       return findNearestPointByX(geometry.plottedPoints, viewBoxX);
     },
     [geometry.plottedPoints, geometry.width],
   );
 
+  // Native non-passive touch scrubbing inside canvas box: vertical swipe still scrolls page & keeps pin;
+  // horizontal swipe captures touch to live-preview samples and locks on release.
+  useEffect(() => {
+    const boxEl = canvasBoxRef.current;
+    if (!boxEl || geometry.plottedPoints.length === 0) {
+      return undefined;
+    }
+
+    let touchState: {
+      identifier: number;
+      startX: number;
+      startY: number;
+      lastX: number;
+      mode: 'undecided' | 'horizontal_scrub' | 'vertical_scroll';
+    } | null = null;
+
+    const findTrackedTouch = (touches: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < touches.length; i += 1) {
+        if (touches[i].identifier === id) {
+          return touches[i];
+        }
+      }
+      return null;
+    };
+
+    const handleTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        return;
+      }
+      const touch = event.touches[0];
+      touchState = {
+        identifier: touch.identifier,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        mode: 'undecided',
+      };
+      lastTouchActionAtRef.current = Date.now();
+    };
+
+    const handleTouchMove = (event: TouchEvent) => {
+      if (!touchState) {
+        return;
+      }
+      const touch =
+        findTrackedTouch(event.touches, touchState.identifier) ??
+        findTrackedTouch(event.changedTouches, touchState.identifier);
+      if (!touch) {
+        return;
+      }
+      const dx = Math.abs(touch.clientX - touchState.startX);
+      const dy = Math.abs(touch.clientY - touchState.startY);
+
+      if (touchState.mode === 'undecided') {
+        if (dy >= 8 && dy > dx) {
+          touchState.mode = 'vertical_scroll';
+          return;
+        }
+        if (dx >= 6 && dx >= dy) {
+          touchState.mode = 'horizontal_scrub';
+          setPinnedAt(null);
+        }
+      }
+
+      if (touchState.mode === 'horizontal_scrub') {
+        event.preventDefault();
+        touchState.lastX = touch.clientX;
+        const nearest = resolvePointFromClientX(touch.clientX);
+        if (nearest) {
+          setHoveredAt(nearest.at);
+        }
+      }
+    };
+
+    const handleTouchEndOrCancel = (event: TouchEvent) => {
+      if (!touchState) {
+        return;
+      }
+      const current = touchState;
+      const touch = findTrackedTouch(event.changedTouches, current.identifier);
+      const releaseX = touch ? touch.clientX : current.lastX;
+      touchState = null;
+      lastTouchActionAtRef.current = Date.now();
+
+      if (current.mode === 'vertical_scroll') {
+        return;
+      }
+      if (event.type === 'touchend') {
+        const nearest = resolvePointFromClientX(releaseX);
+        if (nearest) {
+          setPinnedAt(nearest.at);
+          setHoveredAt(null);
+        }
+      } else {
+        setHoveredAt(null);
+      }
+    };
+
+    boxEl.addEventListener('touchstart', handleTouchStart, { passive: true });
+    boxEl.addEventListener('touchmove', handleTouchMove, { passive: false });
+    boxEl.addEventListener('touchend', handleTouchEndOrCancel, { passive: true });
+    boxEl.addEventListener('touchcancel', handleTouchEndOrCancel, { passive: true });
+    return () => {
+      boxEl.removeEventListener('touchstart', handleTouchStart);
+      boxEl.removeEventListener('touchmove', handleTouchMove);
+      boxEl.removeEventListener('touchend', handleTouchEndOrCancel);
+      boxEl.removeEventListener('touchcancel', handleTouchEndOrCancel);
+    };
+  }, [geometry.plottedPoints.length, resolvePointFromClientX]);
+
+  // Dismiss locked / preview popover when explicitly clicking or tapping blank space outside the chart well
+  // (vertical page scrolling outside or over the chart NEVER unlocks the popover).
+  const isInspecting = pinnedAt !== null || hoveredAt !== null;
+  useEffect(() => {
+    if (!isInspecting) {
+      return undefined;
+    }
+    const wellEl = wellRef.current;
+    if (!wellEl || typeof document === 'undefined') {
+      return undefined;
+    }
+    let outsideTouch: { id: number; startX: number; startY: number; moved: boolean } | null = null;
+
+    const isInsideWell = (event: Event): boolean => {
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      if (path.length > 0) {
+        return path.includes(wellEl);
+      }
+      const target = event.target as Node | null;
+      return Boolean(target && wellEl.contains(target));
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') {
+        return;
+      }
+      if (!isInsideWell(event)) {
+        setPinnedAt(null);
+        setHoveredAt(null);
+      }
+    };
+
+    const handleTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1 || isInsideWell(event)) {
+        outsideTouch = null;
+        return;
+      }
+      const touch = event.touches[0];
+      outsideTouch = {
+        id: touch.identifier,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        moved: false,
+      };
+    };
+
+    const handleTouchMove = (event: TouchEvent) => {
+      if (!outsideTouch) {
+        return;
+      }
+      for (let i = 0; i < event.touches.length; i += 1) {
+        const touch = event.touches[i];
+        if (touch.identifier === outsideTouch.id) {
+          if (
+            Math.abs(touch.clientX - outsideTouch.startX) > 10 ||
+            Math.abs(touch.clientY - outsideTouch.startY) > 10
+          ) {
+            outsideTouch.moved = true;
+          }
+          break;
+        }
+      }
+    };
+
+    const handleTouchEnd = (event: TouchEvent) => {
+      if (!outsideTouch) {
+        return;
+      }
+      const tracked = outsideTouch;
+      outsideTouch = null;
+      if (!tracked.moved && !isInsideWell(event)) {
+        setPinnedAt(null);
+        setHoveredAt(null);
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown as EventListener, true);
+    document.addEventListener('touchstart', handleTouchStart as EventListener, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener('touchmove', handleTouchMove as EventListener, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener('touchend', handleTouchEnd as EventListener, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown as EventListener, true);
+      document.removeEventListener('touchstart', handleTouchStart as EventListener, true);
+      document.removeEventListener('touchmove', handleTouchMove as EventListener, true);
+      document.removeEventListener('touchend', handleTouchEnd as EventListener, true);
+    };
+  }, [isInspecting]);
+
   const handleMouseMove = (event: React.MouseEvent<SVGSVGElement>) => {
+    if (Date.now() - lastTouchActionAtRef.current < 400) {
+      return;
+    }
+    if (pinnedAt !== null) {
+      return;
+    }
     const nearest = resolvePointFromClientX(event.clientX);
     if (nearest) {
       setHoveredAt(nearest.at);
@@ -75,15 +338,21 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   };
 
   const handleMouseLeave = () => {
-    setHoveredAt(null);
+    if (pinnedAt === null) {
+      setHoveredAt(null);
+    }
   };
 
-  const handleClickOrTap = (event: React.MouseEvent<SVGSVGElement>) => {
+  const handleClick = (event: React.MouseEvent<SVGSVGElement>) => {
+    if (Date.now() - lastTouchActionAtRef.current < 400) {
+      return;
+    }
     const nearest = resolvePointFromClientX(event.clientX);
     if (!nearest) {
       return;
     }
-    setPinnedAt((prev) => (prev === nearest.at ? null : nearest.at));
+    setHoveredAt(null);
+    setPinnedAt(nearest.at);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<SVGSVGElement>) => {
@@ -96,10 +365,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     if (event.key === 'ArrowLeft') {
       event.preventDefault();
       const nextIdx = Math.max(0, currentIdx - 1);
+      setHoveredAt(null);
       setPinnedAt(geometry.plottedPoints[nextIdx].at);
     } else if (event.key === 'ArrowRight') {
       event.preventDefault();
       const nextIdx = Math.min(geometry.plottedPoints.length - 1, currentIdx + 1);
+      setHoveredAt(null);
       setPinnedAt(geometry.plottedPoints[nextIdx].at);
     } else if (event.key === 'Escape') {
       setPinnedAt(null);
@@ -120,20 +391,11 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         </div>
 
         <div className="hg-chart-readout tabular-nums" aria-live="polite">
-          {activePoint ? (
+          {latestPoint ? (
             <>
-              <span className="hg-chart-readout-metric">{geometry.metric.label}</span>
-              <strong className="hg-chart-readout-val">{activePoint.formattedValue}</strong>
-              <span className="hg-chart-readout-time">采样于 {activePoint.timeLabel}</span>
-              {pinnedAt !== null && (
-                <button
-                  type="button"
-                  className="hg-chart-unpin-btn"
-                  onClick={() => setPinnedAt(null)}
-                >
-                  已锁定 · 点击解除
-                </button>
-              )}
+              <span className="hg-chart-readout-metric">最新 {geometry.metric.label}</span>
+              <strong className="hg-chart-readout-val">{latestPoint.formattedValue}</strong>
+              <span className="hg-chart-readout-time">采样于 {latestPoint.timeLabel}</span>
             </>
           ) : (
             <span className="hg-chart-readout-time">
@@ -143,26 +405,28 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         </div>
       </div>
 
-      {/* Recessed Well Canvas Container (--surface-recessed per UI_UX_DESIGN.md §4.1) */}
-      <div id="historyChartWrap" className="hg-chart-recessed-well">
+      {/* Recessed Well Canvas Container */}
+      <div id="historyChartWrap" ref={wellRef} className="hg-chart-recessed-well">
         {geometry.plottedPoints.length === 0 ? (
           <div id="historyEmpty" className="hg-chart-empty" role="status">
             暂无历史采样点（后台每 60 秒自动记录一次）
           </div>
         ) : (
-          <svg
-            id="historySvg"
-            ref={svgRef}
-            viewBox={`0 0 ${geometry.width} ${geometry.height}`}
-            className="hg-chart-svg"
-            role="img"
-            tabIndex={0}
-            aria-label={`24 小时 ${geometry.metric.label} 趋势图，共 ${geometry.plottedPoints.length} 个采样点`}
-            onMouseMove={handleMouseMove}
-            onMouseLeave={handleMouseLeave}
-            onClick={handleClickOrTap}
-            onKeyDown={handleKeyDown}
-          >
+          <div ref={canvasBoxRef} className="hg-chart-canvas-wrap">
+            <svg
+              id="historySvg"
+              ref={svgRef}
+              viewBox={`0 0 ${geometry.width} ${geometry.height}`}
+              style={{ width: '100%', height: `${geometry.height}px` }}
+              className="hg-chart-svg"
+              role="img"
+              tabIndex={0}
+              aria-label={`24 小时 ${geometry.metric.label} 趋势图，共 ${geometry.plottedPoints.length} 个采样点`}
+              onMouseMove={handleMouseMove}
+              onMouseLeave={handleMouseLeave}
+              onClick={handleClick}
+              onKeyDown={handleKeyDown}
+            >
             <defs>
               <linearGradient id={`area-${gradientId}`} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.28" />
@@ -261,6 +525,28 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
               </>
             )}
           </svg>
+
+          {activePoint && popoverLayout ? (
+            <div
+              className={`hg-chart-popover is-${popoverLayout.placement} hg-tabular-nums`}
+              style={{
+                left: `${popoverLayout.leftPx}px`,
+                top: `${popoverLayout.topPx}px`,
+              }}
+              role="status"
+              data-testid="chart-inspection-popover"
+            >
+              <div className="hg-chart-popover-head">
+                <span className="hg-chart-popover-metric">{geometry.metric.label}</span>
+                {pinnedAt !== null ? (
+                  <span className="hg-chart-popover-lock-dot" title="已锁定采样点" />
+                ) : null}
+              </div>
+              <div className="hg-chart-popover-val">{activePoint.formattedValue}</div>
+              <div className="hg-chart-popover-time">采样于 {activePoint.timeLabel}</div>
+            </div>
+          ) : null}
+          </div>
         )}
       </div>
 
@@ -275,7 +561,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             谷值：{geometry.metric.formatValue(geometry.minValue)}
           </span>
           <span>
-            最新：{geometry.latestPoint?.formattedValue ?? '--'}（支持悬停或点击锁定采样点）
+            最新：{geometry.latestPoint?.formattedValue ?? '--'}
           </span>
         </div>
       )}

@@ -25,7 +25,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from hub.security import DataPoolSandbox, SecurityBoundaryError
+from hub.operations import DockerPullProgressParser
+from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
 from hub.services import dockerctl_service
 from hub.services.dockerctl_service import (
     DEFAULT_COMPOSE_ARM64_SHA256,
@@ -1441,6 +1442,227 @@ class DockerCtlBackendTest(unittest.TestCase):
             meta_before = dk.compose_meta_file.read_text(encoding="utf-8")
             det_tamper = dk.detect_compose_engine()
             self.assertEqual((det_tamper["managedTrusted"], det_tamper["managedDigestTrustSource"], dk.compose_meta_file.read_text(encoding="utf-8")), (False, "untrusted", meta_before))
+
+    def test_operation_progress_parser_compose_download_conflict_and_restart_recovery(self) -> None:
+        with self.subTest("docker_pull_progress_parser_non_tty_and_byte_streams"):
+            non_tty = DockerPullProgressParser()
+            assert non_tty.feed_text("latest: Pulling from library/alpine\n", stream="stdout") is None
+            s_init = non_tty.feed_text("aaa111: Pulling fs layer\nbbb222: Pulling fs ", stream="stdout")
+            assert s_init is not None
+            self.assertEqual((s_init["progressMode"], s_init["percent"]), ("indeterminate", None))
+            self.assertIn("0/1 层", s_init["detail"])
+
+            s_dl = non_tty.feed_text("layer\naaa111: Verifying Checksum\naaa111: Download complete\n", stream="stdout")
+            assert s_dl is not None
+            self.assertEqual((s_dl["progressMode"], s_dl["percent"], s_dl["stage"]), ("indeterminate", None, "校验并解压镜像层"))
+            self.assertIn("0/2 层", s_dl["detail"])
+            self.assertIn("已下载待解压", s_dl["detail"])
+
+            s_one = non_tty.feed_text("aaa111: Pull complete\n", stream="stdout")
+            assert s_one is not None
+            self.assertEqual((s_one["progressMode"], s_one["percent"], s_one["detail"]), ("determinate", 49.5, "已完成 1/2 层"))
+
+            self.assertIsNone(non_tty.feed_text("bbb222: Pull comp", stream="stdout"))
+            self.assertIsNone(non_tty.feed_text("lete", stream="stdout"))
+            flushed = non_tty.flush()
+            assert flushed is not None
+            self.assertEqual((flushed["progressMode"], flushed["percent"], flushed["detail"]), ("determinate", 99.0, "已完成 2/2 层"))
+
+            byte_parser = DockerPullProgressParser()
+            s1 = byte_parser.feed_text("aaa111: Downloading [==> ] 25MB/50MB\r\nbbb222: Pulling fs layer\n", stream="stdout")
+            assert s1 is not None
+            self.assertEqual((s1["progressMode"], s1["stage"]), ("determinate", "下载镜像层"))
+            self.assertGreater(float(s1["percent"]), 0.0)
+            self.assertIn("0/2 层 ·", s1["detail"])
+            self.assertIn("/", s1["detail"])
+            s2 = byte_parser.feed_text("aaa111: Pull complete\nbbb222: Extracting [===> ] 5MB/10MB\n", stream="stdout")
+            assert s2 is not None
+            self.assertEqual(s2["stage"], "下载并解压镜像层")
+            self.assertIn("1/2 层 ·", s2["detail"])
+            byte_flushed = byte_parser.feed_text("bbb222: Pull complete\n", stream="stdout")
+            assert byte_flushed is not None
+            self.assertEqual(byte_flushed["percent"], 99.0)
+            self.assertIn("2/2 层 ·", byte_flushed["detail"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            st_dir = root / "dk-state"
+            cmp_dir = root / "dk-compose"
+
+            with self.subTest("compose_download_progress_determinate_and_indeterminate"):
+                class _FakeResp:
+                    def __init__(self, chunks: list[bytes], cl: str | None) -> None:
+                        self.status = 200
+                        self._chunks = list(chunks)
+                        self._cl = cl
+                    def getheader(self, name: str) -> str | None:
+                        return self._cl if name.lower() == "content-length" else None
+                    def read(self, _n: int = -1) -> bytes:
+                        return self._chunks.pop(0) if self._chunks else b""
+
+                current_resp: list[Any] = [_FakeResp([b"abcde", b"fghij"], "10")]
+
+                class _FakeHttpsConn:
+                    def __init__(self, *_a: Any, **_k: Any) -> None:
+                        pass
+                    def request(self, *_a: Any, **_k: Any) -> None:
+                        pass
+                    def getresponse(self) -> Any:
+                        return current_resp[0]
+                    def close(self) -> None:
+                        pass
+
+                ticks_det: list[tuple[int, int | None]] = []
+                ticks_indet: list[tuple[int, int | None]] = []
+                with (
+                    mock.patch.object(dockerctl_service.http.client, "HTTPSConnection", _FakeHttpsConn),
+                    mock.patch.object(dockerctl_service.ssl, "create_default_context", return_value=object()),
+                    mock.patch.object(
+                        dockerctl_service,
+                        "validate_compose_download_url",
+                        return_value=("https://93.184.216.34/bin", "93.184.216.34", 443, "/bin", [("93.184.216.34", 443)]),
+                    ),
+                ):
+                    sha_d, n_d, _ = dockerctl_service.download_compose_binary_to_file(
+                        "https://93.184.216.34/bin",
+                        root / "tmp-det",
+                        progress_cb=lambda done, tot: ticks_det.append((done, tot)),
+                    )
+                    current_resp[0] = _FakeResp([b"hello world"], None)
+                    _, n_i, _ = dockerctl_service.download_compose_binary_to_file(
+                        "https://93.184.216.34/bin",
+                        root / "tmp-indet",
+                        progress_cb=lambda done, tot: ticks_indet.append((done, tot)),
+                    )
+                self.assertEqual((n_d, ticks_det[-1]), (10, (10, 10)))
+                self.assertEqual(sha_d, hashlib.sha256(b"abcdefghij").hexdigest())
+                self.assertEqual((n_i, ticks_indet[-1]), (11, (11, None)))
+
+            with self.subTest("conflict_returns_429_activeOperation_and_no_disk_writes_on_ticks"):
+                pull_entered = threading.Event()
+                pull_release = threading.Event()
+                dl_entered = threading.Event()
+                dl_release = threading.Event()
+
+                def runner(argv: list[str], _t: float) -> tuple[int, str, str]:
+                    if len(argv) >= 2 and argv[1] == "pull":
+                        pull_entered.set()
+                        pull_release.wait(timeout=5.0)
+                        return 0, "deadbeef: Pulling fs layer\ndeadbeef: Downloading 10MB/10MB\ndeadbeef: Pull complete\n", ""
+                    if argv[1:] == ["version"]:
+                        return 0, "Docker Compose version v2.40.3\n", ""
+                    return 0, "", ""
+
+                def fake_compose_dl(_u: str, dest: Path, _m: int) -> tuple[str, int, str]:
+                    dl_entered.set()
+                    dl_release.wait(timeout=5.0)
+                    raw = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 64
+                    dest.write_bytes(raw)
+                    return hashlib.sha256(raw).hexdigest(), len(raw), "https://example.com/compose"
+
+                dk = DockerCtlBackend(
+                    state_dir=st_dir,
+                    compose_dir=cmp_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    cmd_runner=runner,
+                    http_long_op_wait_sec=0.05,
+                    compose_downloader=fake_compose_dl,
+                    trusted_compose_sha256s={
+                        hashlib.sha256(
+                            b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 64
+                        ).hexdigest()
+                    },
+                )
+                with mock.patch.object(
+                    dockerctl_service,
+                    "save_operation_state_snapshot",
+                    wraps=dockerctl_service.save_operation_state_snapshot,
+                ) as save_spy:
+                    op_id, _ev = dk._create_operation(kind="pull_image", target="alpine:3.20")
+                    self.assertEqual(save_spy.call_count, 1)
+                    for i in range(15):
+                        dk._update_operation_progress(op_id, stage="下载镜像层", progress_mode="determinate", percent=float(i * 5), detail="tick")
+                    self.assertEqual(save_spy.call_count, 1)
+                    dk._finish_operation_success(op_id, {"ok": True})
+                    self.assertEqual(save_spy.call_count, 2)
+
+                ui_dir = root / "dk-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+                srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    toks = _bootstrap_http_tokens(srv.server_address[1])
+                    post_h = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+                    st1, b1 = _http_post_json(f"{toks['base']}/api/images/pull", {"image": "alpine:3.20"}, post_h)
+                    self.assertEqual(st1, 202)
+                    self.assertTrue(pull_entered.wait(timeout=2.0))
+                    with mock.patch.object(
+                        dockerctl_service,
+                        "save_operation_state_snapshot",
+                        wraps=dockerctl_service.save_operation_state_snapshot,
+                    ) as conflict_save_spy:
+                        st2, b2 = _http_post_json(f"{toks['base']}/api/images/pull", {"image": "nginx:alpine", "waitTimeoutSec": 0.2}, post_h)
+                        st2_up, b2_up = _http_post_json(
+                            f"{toks['base']}/api/compose/up",
+                            {"stackName": "blocked-stack", "yaml": "name: blocked-stack\nservices:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/Apps/blocked:/data\n", "waitTimeoutSec": 0.05},
+                            post_h,
+                        )
+                        self.assertEqual(conflict_save_spy.call_count, 0)
+                    self.assertEqual((st2, b2["errorCode"], b2["activeOperation"]["operationId"]), (429, "PULL_IN_PROGRESS", b1["operationId"]))
+                    self.assertEqual((st2_up, b2_up["errorCode"], b2_up["activeOperation"]["operationId"]), (429, "PULL_IN_PROGRESS", b1["operationId"]))
+                    self.assertFalse(any(o.get("target") in ("nginx:alpine", "blocked-stack") for o in dk.list_operations()))
+                    pull_release.set()
+
+                    st_c1, bc1 = _http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "official", "waitTimeoutSec": 0.05}, post_h)
+                    self.assertEqual(st_c1, 202)
+                    self.assertTrue(dl_entered.wait(timeout=2.0))
+                    with mock.patch.object(
+                        dockerctl_service,
+                        "save_operation_state_snapshot",
+                        wraps=dockerctl_service.save_operation_state_snapshot,
+                    ) as cmp_conflict_spy:
+                        st_c2, bc2 = _http_post_json(f"{toks['base']}/api/compose/engine/install", {"sourceMode": "official", "waitTimeoutSec": 0.05}, post_h)
+                        self.assertEqual(cmp_conflict_spy.call_count, 0)
+                    self.assertEqual((st_c2, bc2["errorCode"], bc2["activeOperation"]["operationId"]), (429, "COMPOSE_ENGINE_BUSY", bc1["operationId"]))
+                    self.assertFalse(any(o.get("kind") == "compose_engine_install" and o.get("operationStatus") == "failed" for o in dk.list_operations()))
+                    dl_release.set()
+                finally:
+                    pull_release.set()
+                    dl_release.set()
+                    srv.shutdown()
+                    srv.server_close()
+
+            with self.subTest("startup_reconciliation_marks_running_as_interrupted"):
+                rec_dir = root / "dk-reconcile"
+                rec_dir.mkdir(parents=True)
+                atomic_write_private_json(
+                    rec_dir / "operations-state.json",
+                    {
+                        "version": 1,
+                        "operations": [
+                            {
+                                "operationId": "dk-op-abcdef123456",
+                                "kind": "pull_image",
+                                "target": "alpine:3.20",
+                                "operationStatus": "running",
+                                "stage": "下载镜像层",
+                                "progressMode": "determinate",
+                                "percent": 54.0,
+                                "startedAtMs": 1000,
+                                "updatedAtMs": 2000,
+                            }
+                        ],
+                    },
+                    mode=0o600,
+                )
+                dk_rec = DockerCtlBackend(state_dir=rec_dir, compose_dir=root / "cmp-rec", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""))
+                ops_rec = dk_rec.list_operations()
+                self.assertEqual(len(ops_rec), 1)
+                self.assertEqual((ops_rec[0]["operationStatus"], ops_rec[0]["errorCode"], ops_rec[0]["percent"]), ("interrupted", "INTERRUPTED_BY_RESTART", None))
 
 
 

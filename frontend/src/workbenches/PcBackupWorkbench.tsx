@@ -15,7 +15,10 @@ import {
   mergeDirectoryOptions,
   PC_BACKUP_MOBILE_GUIDANCE_TEXT,
   PC_BACKUP_STEP_1_TITLE,
+  PC_BACKUP_WIP_NOTICE,
   type PcBackupJobItem,
+  resolvePcBackupCompanionHealthOutcome,
+  resolvePcBackupCompanionHealthUrl,
   resolvePcBackupCompanionToken,
   resolvePcBackupFolderBridgeOutcome,
   resolvePcBackupFolderBridgeTarget,
@@ -29,17 +32,6 @@ import {
 declare global {
   interface Window {
     __PCBACKUP_COMPANION_TOKEN__?: string;
-    xiaomiPcBackupBridge?: {
-      selectFolder?: () => Promise<{
-        ok?: boolean;
-        cancelled?: boolean;
-        path?: string | null;
-        deviceScope?: string | null;
-        errorCode?: string | null;
-        error?: string | null;
-        retryAfterSec?: number | null;
-      }>;
-    };
   }
 }
 
@@ -119,6 +111,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const [companionChecking, setCompanionChecking] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
 
@@ -201,46 +194,46 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
   const step1Mode = resolvePcBackupSourceStepMode(isMobileViewport);
 
+  const handleCheckCompanionHealth = async () => {
+    setCompanionChecking(true);
+    setBridgeError(null);
+    try {
+      const healthUrl = resolvePcBackupCompanionHealthUrl();
+      const res = await fetch(healthUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const payload = (await res.json().catch(() => null)) as {
+        ok?: unknown;
+        deviceScope?: unknown;
+        service?: unknown;
+      } | null;
+      const outcome = resolvePcBackupCompanionHealthOutcome({
+        ok: res.ok && payload?.ok === true,
+        status: res.status,
+        deviceScope: typeof payload?.deviceScope === 'string' ? payload.deviceScope : null,
+        service: typeof payload?.service === 'string' ? payload.service : null,
+      });
+      if (outcome.ok) {
+        setNotice(outcome.message);
+        setBridgeError(null);
+      } else {
+        setBridgeError(outcome.message);
+        setNotice(null);
+      }
+    } catch {
+      const outcome = resolvePcBackupCompanionHealthOutcome({ ok: false });
+      setBridgeError(outcome.message);
+      setNotice(null);
+    } finally {
+      setCompanionChecking(false);
+    }
+  };
+
   const handleSelectNativePcFolder = async () => {
-    const hasDesktopIpc =
-      typeof window !== 'undefined' &&
-      typeof window.xiaomiPcBackupBridge?.selectFolder === 'function';
-    const bridgeTarget = resolvePcBackupFolderBridgeTarget({
-      hasDesktopIpcBridge: hasDesktopIpc,
-    });
+    const bridgeTarget = resolvePcBackupFolderBridgeTarget();
 
     try {
-      if (bridgeTarget.mode === 'desktop_ipc') {
-        if (!window.xiaomiPcBackupBridge?.selectFolder) {
-          return;
-        }
-        const ipcResult = await window.xiaomiPcBackupBridge.selectFolder();
-        const outcome = resolvePcBackupFolderBridgeOutcome({
-          ok: ipcResult?.ok !== false && ipcResult?.cancelled !== true,
-          path: typeof ipcResult?.path === 'string' ? ipcResult.path : null,
-          deviceScope: typeof ipcResult?.deviceScope === 'string' ? ipcResult.deviceScope : null,
-          bridgeSource: 'native_host',
-          cancelled: ipcResult?.cancelled === true,
-          errorCode: typeof ipcResult?.errorCode === 'string' ? ipcResult.errorCode : null,
-          errorMessage: typeof ipcResult?.error === 'string' ? ipcResult.error : null,
-          retryAfterSec: typeof ipcResult?.retryAfterSec === 'number' ? ipcResult.retryAfterSec : null,
-        });
-        if (outcome.ok) {
-          setLocalPcPath(outcome.selectedPath);
-          setBridgeError(null);
-          setNotice(outcome.notice);
-          return;
-        }
-        if (outcome.cancelled) {
-          setBridgeError(null);
-          setNotice(outcome.notice);
-          return;
-        }
-        setBridgeError(outcome.error);
-        setNotice(null);
-        return;
-      }
-
       const resolvedToken = resolvePcBackupCompanionToken({
         inputToken: companionToken,
         windowToken: typeof window !== 'undefined' ? window.__PCBACKUP_COMPANION_TOKEN__ : null,
@@ -498,6 +491,10 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
   return (
     <div className="hg-workbench-stack" data-testid="pcbackup-workbench">
+      <div className="hg-modal-info-box" role="status" data-testid="pcbackup-wip-banner">
+        {PC_BACKUP_WIP_NOTICE}
+      </div>
+
       {notice ? (
         <div className="hg-modal-info-box" role="status" data-testid="pcbackup-notice">
           {notice}
@@ -528,12 +525,9 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               <h3 className="hg-dm-panel-title" data-testid="pcbackup-step1-title">
                 {PC_BACKUP_STEP_1_TITLE}
               </h3>
-              <p className="hg-dm-panel-kicker">
-                明确区分「这台电脑上的源目录」与「小米 NAS 目标存储路径」，杜绝跨端歧义
-              </p>
             </div>
           </div>
-          <span className="hg-dm-status-pill hg-pill-system">支持断点续传与增量快照</span>
+          <span className="hg-dm-status-pill hg-pill-warn">开发中预览</span>
         </div>
 
         {step1Mode === 'mobile_cross_device_notice' ? (
@@ -572,10 +566,10 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
             >
               <HyperGlassIcon name="folder-plus" size={26} />
               <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
-                通过本机 PC 助手桥接选择文件夹
+                通过本机伴侣服务（127.0.0.1:19303）选择文件夹
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                调用本机客户端桥接（127.0.0.1:19303/api/select-folder 或桌面宿主 IPC）唤起这台电脑的原生目录选择器；未连接本机桥接时绝不伪造路径
+                仅当本机已启动 PC 备份伴侣服务并输入配对码时可唤起原生目录选择器；未运行本机伴侣时绝不伪造路径
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
                 <button
@@ -586,6 +580,15 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                 >
                   <HyperGlassIcon name="folder" size={15} />
                   <span>选择本机文件夹</span>
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn"
+                  disabled={companionChecking}
+                  onClick={() => void handleCheckCompanionHealth()}
+                  data-testid="pcbackup-test-companion-btn"
+                >
+                  <span>{companionChecking ? '探测中…' : '测试本机伴侣连接'}</span>
                 </button>
                 {executionMode === 'demo' ? (
                   <button
@@ -603,13 +606,13 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
             <div className="hg-workbench-stack" style={{ justifyContent: 'space-between' }}>
               <div>
                 <label className="hg-field-label" htmlFor="pcbackup-companion-token-input">
-                  本机伴侣配对码 (X-PCBackup-Companion-Token · 浏览器回环桥接鉴权)
+                  本机伴侣配对码 (X-PCBackup-Companion-Token · 回环服务鉴权)
                 </label>
                 <input
                   id="pcbackup-companion-token-input"
                   type="password"
                   className="hg-input hg-tabular-nums"
-                  placeholder="在小米桌面客户端内免填；浏览器访问请输入本机托盘伴侣配对码"
+                  placeholder="请输入本机伴侣服务（127.0.0.1:19303）显示的配对令牌"
                   value={companionToken}
                   onChange={(e) => setCompanionToken(e.target.value)}
                   data-testid="pcbackup-companion-token-input"
@@ -700,9 +703,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
             </span>
             <div>
               <h3 className="hg-dm-panel-title">增量备份任务与差异摘要</h3>
-              <p className="hg-dm-panel-kicker">
-                Type B 任务完成型进度条：传输中与 100% 校验确认阶段保持小米科技蓝，服务端确认完成后转为翡翠绿
-              </p>
             </div>
           </div>
           {executionMode === 'live' ? (

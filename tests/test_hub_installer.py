@@ -1145,6 +1145,37 @@ class HubInstallerTest(unittest.TestCase):
                 )
                 self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
 
+    def test_catalog_status_official_apps_monitoring_and_uninstalled_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            nas_root = work / "nas-official"
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "xunlei": {"status": "running", "install": True, "enable": True, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
+                        "baidupan": {"status": "stopped", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
+                        "photo_sync": {"status": "", "install": True, "info": {"id": 1003, "name": "相册助手"}},
+                        "disabled_tool": {"status": "running", "install": True, "enable": False, "info": {"id": 1004, "name": "已停用组件"}},
+                        "opt_false": {"status": "running", "install": False, "info": {"id": 1005, "name": "未装布尔"}},
+                        "opt_zero": {"status": "stopped", "install": 0, "info": {"id": 1006, "name": "未装数字"}},
+                        "opt_status_uninst": {"status": "uninstalled", "info": {"id": 1007, "name": "已卸载状态"}},
+                        "opt_status_not": {"status": "not_installed", "info": {"id": 1008, "name": "未安装状态"}},
+                        "opt_status_offline": {"status": "uninstall_offline", "info": {"id": 1009, "name": "离线卸载"}},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            official = {item["id"]: item for item in inst.catalog_status()["officialApps"]}
+            self.assertEqual(set(official.keys()), {"xunlei", "baidupan", "photo_sync", "disabled_tool"})
+            self.assertEqual((official["xunlei"]["healthy"], official["xunlei"]["status"], official["xunlei"]["version"]), (True, "running", "3.18.2"))
+            self.assertEqual((official["baidupan"]["healthy"], official["baidupan"]["status"]), (False, "stopped"))
+            self.assertEqual((official["photo_sync"]["healthy"], official["photo_sync"]["status"]), (False, "unknown"))
+            self.assertEqual((official["disabled_tool"]["healthy"], official["disabled_tool"]["status"]), (False, "disabled"))
+
 
 if __name__ == "__main__":
     unittest.main()

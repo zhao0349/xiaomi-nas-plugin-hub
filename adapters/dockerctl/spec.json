@@ -19,6 +19,7 @@
   },
   "vendorModules": [
     "hub/security.py",
+    "hub/operations.py",
     "hub/services/dockerctl_service.py"
   ],
   "ui": "ui",
