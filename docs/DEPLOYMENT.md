@@ -57,6 +57,7 @@
 
 3. **升级、修复与显式密钥轮换**：
    - `upgrade`（保留受管插件、配置、状态、原生投影与信任锚）：`sh scripts/deploy.sh upgrade --user-id u10001 --catalog /path/to/new-catalog`
+   - **P2 之前尚未固定信任锚的存量设备**：因尚未生成 `/data/plugin/plugin-hub/trusted-repository-public.pem`，直接执行 `upgrade`（即使附带 `--public-key-sha256`）仍会按 fail-closed 原则报错 `TRUST_ANCHOR_MISSING`（拒绝在升级路径静默补建信任锚）；请改用 `sh scripts/deploy.sh install --user-id u10001 --catalog /path/to/catalog --public-key-sha256 <SHA256>` 带外固定信任锚并刷新 Hub 运行时（从 PR #32 等开发期旧版迁移时，请先按下方「开发期洁净重装边界」备份并清理安全状态）。
    - 仅当显式传入 `--rotate-trust-anchor` 并同时提供新的带外可信来源与对应签名目录时，才允许原子切换信任锚，且校验失败或中途异常时自动回滚至旧版信任锚与目录。
    - `repair`（仅修复当前已安装版本，不隐式升级，也不允许轮换信任锚）：`sh scripts/deploy.sh repair --user-id u10001`
    - `uninstall`（默认保留已安装插件、插件配置、信任锚、Hub 安全配置与 `/nas/pool0` 用户数据；支持按需显式附加 `--uninstall-plugins`、`--clean-security`、`--remove-trust-anchor`）：`sh scripts/deploy.sh uninstall --user-id u10001 --dry-run`
