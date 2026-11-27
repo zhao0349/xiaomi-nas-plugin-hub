@@ -699,7 +699,7 @@ class CompanionAppWindow:
         if self._closing:
             return
         self._closing = True
-        self.controller.stop_background(timeout=5.0)
+        self.controller.close()
         self.tray.stop()
         self.guard.release()
         try:

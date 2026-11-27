@@ -3532,10 +3532,13 @@ class PcBackupBackend:
                 boundary_persist = True
                 updates["status"] = eff_phase
                 updates["serverConfirmedCompleted"] = bool(eff_phase == "completed")
-            elif eff_phase in ("queued", "paused"):
+            elif eff_phase == "paused":
                 boundary_persist = True
-                if job.get("status") != "paused" or eff_phase == "paused":
-                    updates["status"] = "paused" if eff_phase == "paused" else job.get("status", "queued")
+                # Local pause updates phase="paused" + localPaused without altering NAS-side pause status.
+            elif eff_phase == "queued":
+                boundary_persist = True
+                if job.get("status") != "paused":
+                    updates["status"] = "completed" if job.get("serverConfirmedCompleted") else "queued"
             elif eff_phase == "confirming":
                 boundary_persist = True
                 if job.get("status") != "paused":

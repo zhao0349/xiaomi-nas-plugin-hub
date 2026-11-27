@@ -262,4 +262,4 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         if cmd != "gui" and cmd != "gui-smoke":
-            ctrl.cache_db.close()
+            ctrl.close()

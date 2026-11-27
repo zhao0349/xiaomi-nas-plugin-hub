@@ -36,7 +36,8 @@ class SecretRedactionFilter(logging.Filter):
 
 def setup_companion_logger(log_file: Path, *, level: int = logging.INFO) -> logging.Logger:
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    logger = logging.getLogger("xiaomi.pcbackup.companion")
+    logger_name = f"xiaomi.pcbackup.companion.{abs(hash(str(log_file.resolve())))}"
+    logger = logging.getLogger(logger_name)
     logger.setLevel(level)
     logger.propagate = False
     for h in list(logger.handlers):
@@ -56,6 +57,15 @@ def setup_companion_logger(log_file: Path, *, level: int = logging.INFO) -> logg
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     logger.addHandler(handler)
     return logger
+
+
+def close_companion_logger(logger: logging.Logger) -> None:
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
 
 
 def read_recent_logs(log_file: Path, *, max_lines: int = 200) -> list[str]:

@@ -80,12 +80,14 @@ class CacheDB:
     def _open_or_recover(self) -> None:
         with self._lock:
             for attempt in range(2):
+                conn: sqlite3.Connection | None = None
                 try:
                     conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-                    self._init_schema_locked(conn)
                     self._conn = conn
+                    self._init_schema_locked(conn)
                     return
                 except sqlite3.DatabaseError:
+                    self._close_locked()
                     if attempt == 0:
                         self._quarantine_corrupt_files()
                     else:

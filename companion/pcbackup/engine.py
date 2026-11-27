@@ -19,7 +19,7 @@ from .config import (
     CompanionConfigStore,
     parse_pairing_bundle,
 )
-from .logging_utils import read_recent_logs, redact_sensitive_text, setup_companion_logger
+from .logging_utils import close_companion_logger, read_recent_logs, redact_sensitive_text, setup_companion_logger
 from .paths import CompanionPaths, LocalPathSecurityError, resolve_companion_paths, safe_open_regular_file
 from .scanner import ScanInterruptedError, ScanIssue, ScannedFile, scan_authorized_directory
 from .secrets_store import SecretsStore
@@ -407,6 +407,10 @@ class CompanionController:
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
         self.cache_db.close()
+
+    def close(self) -> None:
+        self.stop_background(timeout=5.0)
+        close_companion_logger(self.logger)
 
     def _worker_loop(self) -> None:
         last_hb = 0.0
