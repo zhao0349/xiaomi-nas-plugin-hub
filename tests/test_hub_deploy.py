@@ -180,6 +180,17 @@ class HubDeployTest(unittest.TestCase):
             bad = deploy_mod.run_preflight(root, user_id="../evil")
             self.assertFalse(bad["ok"])
 
+            stale_dir = root / "data/plugin/plugin-hub/.deploy-backup-99999"
+            stale_dir.mkdir(parents=True)
+            before_stale = _snapshot_tree(root)
+            res_stale = deploy_mod.run_preflight(root, user_id="u10001")
+            self.assertEqual(before_stale, _snapshot_tree(root))
+            self.assertTrue(res_stale["ok"])
+            self.assertGreaterEqual(res_stale["summary"]["warn"], 1)
+            stale_check = next(c for c in res_stale["checks"] if c["id"] == "stale_deploy_backup")
+            self.assertEqual(stale_check["status"], "warn")
+            self.assertEqual(stale_check["paths"], [".deploy-backup-99999"])
+
     def test_bootstrap_requires_out_of_band_trust_and_rejects_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

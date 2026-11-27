@@ -508,6 +508,27 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
     except (DeployError, SignatureError) as exc:
         checks.append({"id": "trust_anchor", "status": "fail", "summary": str(exc)})
 
+    try:
+        hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
+        if not hub_base.is_symlink() and hub_base.is_dir():
+            stale_backups = sorted(
+                p.name for p in hub_base.iterdir() if p.name.startswith(".deploy-backup-")
+            )
+            if stale_backups:
+                checks.append(
+                    {
+                        "id": "stale_deploy_backup",
+                        "status": "warn",
+                        "paths": stale_backups,
+                        "summary": (
+                            "Found leftover deploy backup directory(ies) from an interrupted run: "
+                            f"{', '.join(stale_backups)}; inspect/clean or run deploy.sh repair"
+                        ),
+                    }
+                )
+    except (DeployError, OSError):
+        pass
+
     if not isolated_root:
         missing_tools = [t for t in ("systemctl", "nginx") if not shutil.which(t)]
         checks.append(
