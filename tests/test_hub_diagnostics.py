@@ -200,6 +200,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                     _jlog("Authorization: Bearer TOPSECRET_BEARER_TOKEN"),
                     _jlog("Header dump X-Hub-Session: TOPSECRET_HUB_HDR"),
                     _jlog("Env ADMIN_TOKEN=TOPSECRET_ENV_VAL"),
+                    _jlog(json.dumps({"access_token": "PRIVATE_LOG_FIXTURE"})),
                     _jlog("binary garbage \x00\x01\x02\x03\x04\x05\x06\x07"),
                     _jlog("sync failed url=https://admin:SecretPass123@nas.lan:8443/upload?token=LeakQuery99"),
                     _jlog("read error at /nas/pool0/u10001/data/private-photo-2026.jpg token=SecretInlineVal"),
@@ -229,6 +230,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                 "TOPSECRET_BEARER_TOKEN",
                 "TOPSECRET_HUB_HDR",
                 "TOPSECRET_ENV_VAL",
+                "PRIVATE_LOG_FIXTURE",
                 "SecretPass123",
                 "LeakQuery99",
                 "private-photo-2026.jpg",
@@ -276,7 +278,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                     include_logs=True,
                     log_runner=_mixed_runner,
                 )
-            encoded = json.dumps(report, ensure_ascii=False).encode("utf-8")
+            encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             self.assertLessEqual(len(encoded), 8192)
             self.assertTrue(report["truncated"])
             self.assertEqual(report["sectionStatus"]["hub"], "degraded")
@@ -307,10 +309,6 @@ class HubDiagnosticsTest(unittest.TestCase):
             out_file = work / "cli-diag.json"
             rc = hub_cli.main(
                 [
-                    "--catalog-dir",
-                    str(hub_base / "catalog"),
-                    "--public-key",
-                    str(anchor),
                     "--user-id",
                     "u10001",
                     "--root",

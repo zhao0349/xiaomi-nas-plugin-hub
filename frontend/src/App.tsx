@@ -791,6 +791,7 @@ const HubStoreScreen: React.FC = () => {
   const loadDiagnosticsSnapshot = useCallback(
     async (includeLogs: boolean) => {
       setDiagnosticsLoading(true);
+      setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
       if (isPreview) {
         const previewReport = createPreviewDiagnosticsReport(includeLogs);

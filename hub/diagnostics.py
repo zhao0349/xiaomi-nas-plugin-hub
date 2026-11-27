@@ -52,8 +52,12 @@ REVIEW_NOTICE = (
     "文件仅本地保存且不会自动上传；公开分享或发送给他人协助排查前，请先预览并自行复核内容。"
 )
 
-_PROJECTION_KEY_RE = re.compile(r"^xmhub_[a-z0-9-]+$")
+_SECRET_FIELD = (
+    r"password|passwd|secret|token|cookie|set-cookie|authorization|apikey|api_key|csrf|session|"
+    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token"
+)
 _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(rf"""["'](?:{_SECRET_FIELD})["']\s*:""", re.IGNORECASE), "structured_secret"),
     (re.compile(r"-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|EC|RSA|OPENSSH|ENCRYPTED|CERTIFICATE)", re.IGNORECASE), "pem_block"),
     (re.compile(r"(?:^|[\s,{;])(?:cookie|set-cookie|authorization)\s*:", re.IGNORECASE), "raw_auth_header"),
     (
@@ -80,11 +84,10 @@ _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?)://[^/\s@]+@", re.IGNORECA
 _URL_QUERY_RE = re.compile(r"((?:https?://[^\s?#]+|/(?:api|plugin|cgi-bin|apps)/[^\s?#]*))\?[^\s#\"'<>]+", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|token|cookie|apikey|api_key|csrf|session|"
-    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token)"
+    rf"(?i)\b({_SECRET_FIELD})"
     r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}\]<]+)"
 )
-_POOL_PATH_RE = re.compile(r"(/nas/pool\d+)(?:/[^\s'\",:;)\]}>`]+)+")
+_POOL_PATH_RE = re.compile(r"(/nas/pool\d+)/[^\r\n]*")
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b")
 
 
@@ -261,11 +264,11 @@ def _is_regular_present(path: Path) -> bool:
 
 
 def _utf8_json_bytes(obj: Any) -> int:
-    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    return len(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")) + 1
 
 
 def _enforce_size_budget(report: dict[str, Any]) -> None:
-    trunc_reasons: list[str] = list(report.get("truncationReasons") or [])
+    trunc_reasons: list[str] = report["truncationReasons"]
     logs_obj = report.get("logs") if isinstance(report.get("logs"), dict) else None
     entries = logs_obj.get("entries") if logs_obj and isinstance(logs_obj.get("entries"), list) else []
 
@@ -285,10 +288,10 @@ def _enforce_size_budget(report: dict[str, Any]) -> None:
         for chk in preflight_obj["checks"]:
             if isinstance(chk, dict) and isinstance(chk.get("summary"), str) and len(chk["summary"]) > 80:
                 chk["summary"] = chk["summary"][:79] + "…"
-        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES:
-            preflight_obj["checks"] = []
         if "global_budget_512kib_trimmed_details" not in trunc_reasons:
             trunc_reasons.append("global_budget_512kib_trimmed_details")
+        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES:
+            preflight_obj["checks"] = []
 
     plugins_obj = report.get("plugins") if isinstance(report.get("plugins"), dict) else None
     if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and plugins_obj and isinstance(plugins_obj.get("packages"), list):
@@ -299,10 +302,11 @@ def _enforce_size_budget(report: dict[str, Any]) -> None:
         ]
         if "global_budget_512kib_trimmed_plugins" not in trunc_reasons:
             trunc_reasons.append("global_budget_512kib_trimmed_plugins")
+        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES:
+            plugins_obj["packages"] = []
 
     if trunc_reasons:
         report["truncated"] = True
-        report["truncationReasons"] = trunc_reasons
 
 
 def collect_diagnostics(
@@ -325,7 +329,7 @@ def collect_diagnostics(
         eff_public_key = installer.public_key
         eff_uid = installer.user_id
         raw_exec = bool(installer.execute_system)
-        svc_fn = service_inspector or installer._inspect_service_status
+        svc_fn = service_inspector
     else:
         raw_root = root
         eff_uid = user_id if user_id.startswith("u") else f"u{user_id}"
@@ -419,7 +423,7 @@ def collect_diagnostics(
         try:
             raw_proj = json.loads(read_regular_file_bytes(proj_file, max_bytes=256 * 1024).decode("utf-8"))
             if isinstance(raw_proj, dict):
-                proj_keys = sorted(k for k in raw_proj.keys() if isinstance(k, str) and _PROJECTION_KEY_RE.fullmatch(k))
+                proj_keys = sorted(set(native_entry.MANAGED_APP_PROJECTION_KEYS.values()).intersection(raw_proj))
                 proj_status = "ok"
             else:
                 proj_status = "corrupted"

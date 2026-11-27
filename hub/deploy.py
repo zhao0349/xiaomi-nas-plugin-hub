@@ -99,7 +99,7 @@ def _safe_hub_current_target(resolved_root: Path) -> Path:
     hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
     cur_dir = hub_base / "current"
     if cur_dir.is_symlink():
-        releases_dir = (hub_base / "releases").resolve()
+        releases_dir = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/releases")
         try:
             target = cur_dir.resolve(strict=True)
             target.relative_to(releases_dir)
@@ -221,12 +221,15 @@ def _load_external_public_key_bytes(key_path: Path) -> tuple[bytes, str]:
     return pem_bytes, fp
 
 
-def _verify_catalog_with_pem_bytes(catalog_dir: Path, pem_bytes: bytes) -> dict[str, Any]:
+def _verify_catalog_with_pem_bytes(catalog_dir: Path, pem_bytes: bytes, fingerprint: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="xmhub-verify-") as tmp_dir:
         tmp_pem = Path(tmp_dir) / "trusted-public.pem"
         tmp_pem.write_bytes(pem_bytes)
         try:
-            return verify_signed_catalog_dir(catalog_dir, tmp_pem)
+            verified = verify_signed_catalog_dir(catalog_dir, tmp_pem)
+            if verified["publicKeySha256"] != fingerprint:
+                raise SignatureError("Verified key differs from the selected fingerprint")
+            return verified
         except SignatureError as exc:
             raise DeployError("CATALOG_VERIFICATION_FAILED", f"Catalog signature/checksum verification failed: {exc}") from exc
 
@@ -253,7 +256,9 @@ def resolve_and_verify_trust_anchor(
     provided_pem_bytes: bytes | None = None
     provided_fp: str | None = None
     if trusted_public_key is not None:
-        provided_pem_bytes, provided_fp = _load_external_public_key_bytes(trusted_public_key.resolve())
+        if expected_sha256 is None and trusted_public_key.resolve().is_relative_to(resolved_catalog):
+            raise DeployError("TRUST_SOURCE_REQUIRED", "Use a trusted key outside the catalog or an independently obtained fingerprint")
+        provided_pem_bytes, provided_fp = _load_external_public_key_bytes(trusted_public_key)
         if expected_sha256 is not None and provided_fp != expected_sha256:
             raise DeployError(
                 "TRUST_ANCHOR_FINGERPRINT_MISMATCH",
@@ -281,7 +286,7 @@ def resolve_and_verify_trust_anchor(
                     "TRUST_ANCHOR_MISMATCH",
                     f"Existing pinned trust anchor ({pinned_fp}) differs from supplied source ({candidate_check_fp}); pass --rotate-trust-anchor explicitly to rotate",
                 )
-            verified = _verify_catalog_with_pem_bytes(resolved_catalog, pinned_bytes)
+            verified = _verify_catalog_with_pem_bytes(resolved_catalog, pinned_bytes, pinned_fp)
             return {
                 "action": "reused",
                 "anchorPath": str(anchor_path),
@@ -300,7 +305,7 @@ def resolve_and_verify_trust_anchor(
         new_bytes, new_fp = _resolve_candidate_trust_bytes(
             resolved_catalog, provided_pem_bytes=provided_pem_bytes, provided_fp=provided_fp, expected_sha256=expected_sha256
         )
-        verified = _verify_catalog_with_pem_bytes(resolved_catalog, new_bytes)
+        verified = _verify_catalog_with_pem_bytes(resolved_catalog, new_bytes, new_fp)
         action = "reused" if new_fp == pinned_fp else "rotated"
         return {
             "action": action,
@@ -330,7 +335,7 @@ def resolve_and_verify_trust_anchor(
     new_bytes, new_fp = _resolve_candidate_trust_bytes(
         resolved_catalog, provided_pem_bytes=provided_pem_bytes, provided_fp=provided_fp, expected_sha256=expected_sha256
     )
-    verified = _verify_catalog_with_pem_bytes(resolved_catalog, new_bytes)
+    verified = _verify_catalog_with_pem_bytes(resolved_catalog, new_bytes, new_fp)
     return {
         "action": "pinned",
         "anchorPath": str(anchor_path),
@@ -474,7 +479,7 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
         checks.append({"id": "disk_space", "status": "warn", "summary": f"Unable to query disk usage: {exc}"})
 
     symlink_issues: list[str] = []
-    for p in ("/data/plugin", "/data/plugin/plugin-hub", "/etc/nginx/conf.d/luci", "/etc/systemd/system", "/var/run"):
+    for p in ("/data/plugin", "/data/plugin/plugin-hub", "/etc/nginx/conf.d/luci", "/etc/systemd/system", "/run/lock"):
         try:
             _safe_target(resolved_root, p)
         except DeployError as exc:
@@ -763,19 +768,14 @@ def _execute_hub_deploy(
                 os.chmod(hub_base, 0o755)
             except OSError:
                 pass
-        backup_dir = hub_base / f".deploy-backup-{os.getpid()}"
-        _remove_path(backup_dir)
-        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name != "nt":
-            try:
-                os.chmod(backup_dir, 0o700)
-            except OSError:
-                pass
+        backup_dir = Path(tempfile.mkdtemp(prefix=".deploy-backup-", dir=hub_base))
         staged_catalog = backup_dir / "staged-catalog"
         tracked_targets: dict[str, Path] = {}
         existed_before: dict[str, bool] = {}
         backup_ready = False
         succeeded = False
+        rollback_errors: list[str] = []
+        started_system_changes = False
 
         try:
             shutil.copytree(
@@ -838,14 +838,16 @@ def _execute_hub_deploy(
                     _replace_tree_or_file(target, backup_dir / k)
             backup_ready = True
 
-            _remove_path(tracked_targets["current"])
-            native_entry.install(uid, resolved_root, staged_catalog)
+            if tracked_targets["current"].resolve() != native_entry.SOURCE.resolve():
+                _remove_path(tracked_targets["current"])
             _sync_clean_catalog_dir(staged_catalog, tracked_targets["catalog"])
+            native_entry.install(uid, resolved_root, tracked_targets["catalog"])
             _atomic_write_file_bytes(tracked_targets["anchor"], locked_anchor_res["pemBytes"], mode=0o644)
             if _post_install_hook is not None:
                 _post_install_hook(resolved_root)
 
             if effective_execute_system:
+                started_system_changes = True
                 _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
                 _run_sys(["nginx", "-t"], check_label="nginx -t")
                 _run_sys(["/usr/bin/systemctl", "enable", "xiaomi-plugin-hub-restore.service"], check_label="enable restore service")
@@ -856,21 +858,29 @@ def _execute_hub_deploy(
             succeeded = True
         except Exception as exc:
             if backup_ready:
+                if started_system_changes:
+                    if not existed_before["hub_service"]:
+                        _run_sys_best_effort(["/usr/bin/systemctl", "disable", "--now", "xiaomi-plugin-hub.service"])
+                    if not existed_before["restore_service"]:
+                        _run_sys_best_effort(["/usr/bin/systemctl", "disable", "xiaomi-plugin-hub-restore.service"])
                 for k, target in tracked_targets.items():
                     try:
                         if existed_before[k]:
                             _replace_tree_or_file(backup_dir / k, target)
                         else:
                             _remove_path(target)
-                    except Exception:
-                        pass
-                if effective_execute_system:
+                    except Exception as restore_error:
+                        rollback_errors.append(f"{k}: {restore_error}")
+                if started_system_changes:
                     _run_sys_best_effort(["/usr/bin/systemctl", "daemon-reload"])
-                    if existed_before.get("nginx"):
-                        _run_sys_best_effort(["nginx", "-t"])
-                        _run_sys_best_effort(["/usr/bin/systemctl", "reload", "nginx"])
+                    _run_sys_best_effort(["/usr/bin/systemctl", "reload", "nginx"])
                     if existed_before.get("hub_service"):
                         _run_sys_best_effort(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"])
+                if rollback_errors:
+                    raise DeployError(
+                        "ROLLBACK_INCOMPLETE", f"{action} failed: {exc}. Backup retained at {backup_dir}",
+                        details={"backupPath": str(backup_dir), "rollbackErrors": rollback_errors},
+                    ) from exc
                 if isinstance(exc, DeployError):
                     raise
                 raise DeployError("DEPLOY_FAILED", f"{action} failed and was rolled back: {exc}") from exc
@@ -878,7 +888,8 @@ def _execute_hub_deploy(
                 raise
             raise DeployError("DEPLOY_FAILED", f"{action} failed before applying changes: {exc}") from exc
         finally:
-            _remove_path(backup_dir)
+            if not rollback_errors:
+                _remove_path(backup_dir)
             if succeeded:
                 cleaned_backups = _cleanup_stale_deploy_backups(hub_base, exclude_name=backup_dir.name)
                 if cleaned_backups:
@@ -1010,8 +1021,8 @@ def deploy_repair(
         anchor_path = Path(locked_anchor_res["anchorPath"])
         managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
         result["managedPlugins"] = managed_ids
-        _safe_hub_current_target(resolved_root)
-        native_entry.install(uid, resolved_root, installed_catalog)
+        installed_runtime = _safe_hub_current_target(resolved_root).resolve(strict=True)
+        native_entry.install(uid, resolved_root, installed_catalog, source_root=installed_runtime)
         installer = HubInstaller(
             catalog_dir=installed_catalog,
             public_key=anchor_path,
@@ -1102,8 +1113,8 @@ def deploy_uninstall(
                 uninstalled.append(pkg_id)
         result["uninstalledPlugins"] = uninstalled
 
-        if effective_execute_system:
-            _run_sys_best_effort(["/usr/bin/systemctl", "disable", "--now", "xiaomi-plugin-hub.service"])
+        if effective_execute_system and _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service").is_file():
+            _run_sys(["/usr/bin/systemctl", "disable", "--now", "xiaomi-plugin-hub.service"], check_label="stop and disable hub service")
 
         try:
             native_entry.withdraw(
@@ -1245,7 +1256,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"ERROR [{exc.code}]: {exc}", file=sys.stderr)
         return exc.exit_code
-    except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
+    except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError, RuntimeError) as exc:
         err_payload = {"ok": False, "errorCode": "DEPLOY_ERROR", "error": str(exc)}
         if as_json:
             print(json.dumps(err_payload, ensure_ascii=False))

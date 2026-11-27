@@ -14,6 +14,5 @@ else
   exit 127
 fi
 
-PYTHONPATH="${APP_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONPATH
-exec "$PYTHON_BIN" -m hub.deploy "$@"
+# Select the runtime beside this script even when invoked from another checkout.
+exec "$PYTHON_BIN" -B -c 'import sys; sys.path[0] = sys.argv.pop(1); from hub.deploy import main; sys.exit(main())' "$APP_ROOT" "$@"

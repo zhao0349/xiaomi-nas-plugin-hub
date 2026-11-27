@@ -203,6 +203,11 @@ class HubDeployTest(unittest.TestCase):
                 deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v1, root=root)
             self.assertEqual(no_src.exception.code, "TRUST_SOURCE_REQUIRED")
 
+            with self.assertRaises(deploy_mod.DeployError) as catalog_key:
+                deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v1, root=root,
+                                          trusted_public_key=self._cat_v1 / "repository-public.pem")
+            self.assertEqual(catalog_key.exception.code, "TRUST_SOURCE_REQUIRED")
+
             with self.assertRaises(deploy_mod.DeployError) as bad_fp:
                 deploy_mod.deploy_install(
                     user_id="u10001",
@@ -275,11 +280,12 @@ class HubDeployTest(unittest.TestCase):
                 self.assertFalse(res1["executeSystem"])
 
                 # Subsequent install reuses pinned anchor automatically & is idempotent
-                res2 = deploy_mod.deploy_install(
-                    user_id="u10001",
-                    catalog_dir=self._cat_v1,
-                    root=root,
-                )
+                with patch.object(deploy_mod.native_entry, "SOURCE", root / deploy_mod.CURRENT_POSIX.lstrip("/")):
+                    res2 = deploy_mod.deploy_install(
+                        user_id="u10001",
+                        catalog_dir=self._cat_v1,
+                        root=root,
+                    )
                 self.assertEqual(res2["trustAnchor"]["action"], "reused")
             self.assertFalse(any("systemctl" in " ".join(c) or "nginx" in " ".join(c) for c in observed_cmds))
 
@@ -397,6 +403,22 @@ class HubDeployTest(unittest.TestCase):
             self.assertTrue((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-1.1.0.bundle.zip").is_file())
             self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-2.0.0.bundle.zip").exists())
 
+            replace_path = deploy_mod._replace_tree_or_file
+
+            def fail_catalog_restore(src: Path, dst: Path) -> None:
+                if src.name == "catalog" and src.parent.name.startswith(".deploy-backup-"):
+                    raise OSError("simulated catalog restore failure")
+                replace_path(src, dst)
+
+            with patch.object(deploy_mod, "_replace_tree_or_file", side_effect=fail_catalog_restore):
+                with self.assertRaises(deploy_mod.DeployError) as incomplete:
+                    deploy_mod.deploy_upgrade(
+                        user_id="u10001", catalog_dir=self._cat_v11, root=root, _post_install_hook=_boom,
+                    )
+            self.assertEqual(incomplete.exception.code, "ROLLBACK_INCOMPLETE")
+            backup = Path(incomplete.exception.details["backupPath"])
+            self.assertEqual((backup / "catalog/catalog.json").read_bytes(), (self._cat_v11 / "catalog.json").read_bytes())
+
             # Successful explicit rotation cleans pre-existing stale deploy backups
             up2 = deploy_mod.deploy_upgrade(
                 user_id="u10001",
@@ -410,7 +432,7 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(up2["trustAnchor"]["sha256"], self._fp_v2)
             self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
             self.assertFalse(stale_upgrade_dir.exists())
-            self.assertEqual(up2.get("cleanedStaleBackups"), [".deploy-backup-88888"])
+            self.assertCountEqual(up2["cleanedStaleBackups"], [stale_upgrade_dir.name, backup.name])
 
             # Deleting trust anchor blocks future upgrades (never silently re-trusts!)
             anchor.unlink()
@@ -456,7 +478,8 @@ class HubDeployTest(unittest.TestCase):
             self.assertFalse((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").exists())
             self.assertTrue(stale_repair_dir.is_dir())
 
-            rep = deploy_mod.deploy_repair(user_id="u10001", root=root)
+            with patch.object(deploy_mod.native_entry, "SOURCE", Path(tmp) / "different-checkout"):
+                rep = deploy_mod.deploy_repair(user_id="u10001", root=root)
             self.assertTrue(rep["ok"])
             self.assertFalse(stale_repair_dir.exists())
             self.assertEqual(rep.get("cleanedStaleBackups"), [".deploy-backup-99999"])
@@ -475,6 +498,8 @@ class HubDeployTest(unittest.TestCase):
             self.assertTrue(anchor.is_file())
             self.assertTrue(sec_file.is_file())
             self.assertEqual(inst.installed(), {"demoapp": "1.0.0"})
+            self.assertTrue((root / "etc/cron.d/xiaomi-plugin-hub-restore").is_file())
+            self.assertTrue((root / "data/plugin/plugin-hub/boot-restore.sh").is_file())
 
             # Opt-in --uninstall-plugins + --clean-security + --remove-trust-anchor
             un_full = deploy_mod.deploy_uninstall(
@@ -485,6 +510,7 @@ class HubDeployTest(unittest.TestCase):
                 uninstall_plugins=True,
             )
             self.assertEqual(un_full["uninstalledPlugins"], ["demoapp"])
+            self.assertFalse((root / "etc/cron.d/xiaomi-plugin-hub-restore").exists())
             self.assertFalse(anchor.exists())
             self.assertFalse(sec_file.exists())
             self.assertEqual(inst.installed(), {})
