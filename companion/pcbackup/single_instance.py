@@ -13,6 +13,30 @@ ERROR_ALREADY_EXISTS = 183
 ACTIVATION_EVENT_NAME = f"Local\\{APP_KEY}_ActivateEvent"
 MUTEX_NAME = f"Local\\{APP_KEY}_SingletonMutex"
 
+_KERNEL32: Any = None
+
+
+def _get_kernel32() -> Any:
+    """Return a cached kernel32 handle with 64-bit-safe argtypes/restype and last-error tracking."""
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+    kernel32.SetEvent.restype = ctypes.c_int
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    _KERNEL32 = kernel32
+    return _KERNEL32
+
 
 class SingleInstanceGuard:
     """Ensures only one GUI companion instance runs at a time without opening any TCP/HTTP port."""
@@ -26,11 +50,11 @@ class SingleInstanceGuard:
 
     def acquire(self) -> bool:
         if os.name == "nt":
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = _get_kernel32()
             handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+            last_err = ctypes.get_last_error()
             if not handle:
                 return True
-            last_err = kernel32.GetLastError()
             if last_err == ERROR_ALREADY_EXISTS:
                 kernel32.CloseHandle(handle)
                 self._signal_existing_windows_instance()
@@ -59,7 +83,7 @@ class SingleInstanceGuard:
         if os.name != "nt":
             return
         try:
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = _get_kernel32()
             ev = kernel32.OpenEventW(0x0002, False, ACTIVATION_EVENT_NAME)
             if ev:
                 kernel32.SetEvent(ev)
@@ -71,7 +95,7 @@ class SingleInstanceGuard:
         if os.name != "nt" or not self._activate_event:
             return False
         try:
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = _get_kernel32()
             res = kernel32.WaitForSingleObject(self._activate_event, 0)
             return res == 0
         except Exception:
@@ -79,7 +103,7 @@ class SingleInstanceGuard:
 
     def release(self) -> None:
         if os.name == "nt":
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = _get_kernel32()
             if self._activate_event:
                 try:
                     kernel32.CloseHandle(self._activate_event)

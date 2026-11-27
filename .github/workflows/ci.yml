@@ -190,15 +190,16 @@ jobs:
 
       - name: Install pinned Windows companion build dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r companion/pcbackup/requirements-build.txt
+          python -m venv "${{ runner.temp }}/companion-venv"
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install --upgrade pip
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
 
       - name: Run companion unit and live TLS E2E tests on Windows
-        run: python -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
+        run: & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
 
       - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
         run: |
-          python -X utf8 scripts/build_pcbackup_companion.py `
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/build_pcbackup_companion.py `
             --signing-key "${{ runner.temp }}/ci-keys/companion-ci-test.pem" `
             --create-key `
             --signing-mode ci-ephemeral-test-key `
@@ -206,12 +207,12 @@ jobs:
 
       - name: Verify signed companion release manifest and ZIP integrity
         run: |
-          python -X utf8 scripts/verify_pcbackup_companion.py `
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/verify_pcbackup_companion.py `
             --release-dir "${{ runner.temp }}/companion-dist"
 
       - name: Run real standalone .exe E2E against live TLS NAS
         run: |
-          python -X utf8 scripts/e2e_pcbackup_windows_exe.py `
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/e2e_pcbackup_windows_exe.py `
             --release-dir "${{ runner.temp }}/companion-dist" `
             --report-out "${{ runner.temp }}/companion-e2e-report.json"
 

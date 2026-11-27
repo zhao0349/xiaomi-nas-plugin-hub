@@ -19,6 +19,8 @@ from .tls_client import NasApiError, RedirectDisallowedError, TlsPinMismatchErro
 
 
 def _print_output(data: Any, *, as_json: bool) -> None:
+    if sys.stdout is None:
+        return
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
@@ -255,10 +257,11 @@ def main(argv: list[str] | None = None) -> int:
         err_code = getattr(exc, "error_code", None) or getattr(exc, "code", None) or type(exc).__name__
         err_msg = redact_sensitive_text(str(exc))
         err_payload = {"ok": False, "errorCode": err_code, "error": err_msg}
-        if as_json:
-            print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
-        else:
-            print(f"[{err_code}] {err_msg}", file=sys.stderr)
+        if sys.stderr is not None:
+            if as_json:
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
+            else:
+                print(f"[{err_code}] {err_msg}", file=sys.stderr)
         return 1
     finally:
         if cmd != "gui" and cmd != "gui-smoke":

@@ -719,6 +719,7 @@ def launch_gui(controller: CompanionController) -> int:
     guard = SingleInstanceGuard(controller.paths.lock_file)
     if not guard.acquire():
         controller.logger.info("Another GUI instance is already active; signaled existing window and exiting.")
+        controller.close()
         return 0
     app = CompanionAppWindow(controller=controller, guard=guard, headless_smoke=False)
     try:
@@ -747,6 +748,7 @@ def run_gui_smoke(
         if smoke_output is not None:
             smoke_output.parent.mkdir(parents=True, exist_ok=True)
             smoke_output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        controller.close()
         return report
 
     app = CompanionAppWindow(controller=controller, guard=guard, headless_smoke=True)

@@ -8,3 +8,5 @@ packaging==24.2
 pystray==0.19.5
 pillow==11.0.0
 six==1.16.0
+# altgraph==0.17.4 / pyinstaller==6.11.1 import pkg_resources, which setuptools>=82 removed.
+setuptools==75.8.2

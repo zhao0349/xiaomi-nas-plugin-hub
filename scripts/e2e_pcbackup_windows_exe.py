@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import ctypes
 import hashlib
 import http.client
 import json
@@ -30,12 +31,26 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from companion.pcbackup.single_instance import ACTIVATION_EVENT_NAME
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
 from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 from scripts.verify_pcbackup_companion import verify_companion_release
+
+
+def _activation_event_ready() -> bool:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    ev = kernel32.OpenEventW(0x0002, False, ACTIVATION_EVENT_NAME)
+    if ev:
+        kernel32.CloseHandle(ev)
+        return True
+    return False
 
 
 def _clean_standalone_env() -> dict[str, str]:
@@ -528,7 +543,7 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None) ->
                     "--data-dir",
                     str(gui_data),
                     "--hold-sec",
-                    "3.0",
+                    "5.0",
                     "--smoke-output",
                     str(smoke1),
                 ],
@@ -536,8 +551,19 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None) ->
                 env=clean_env,
             )
             try:
-                # Wait until mutex is active (short delay), confirm zero 19303 listener, then launch 2nd GUI instance
-                time.sleep(1.0)
+                # Poll until GUI single-instance activation event is registered, then confirm zero 19303 listener
+                ready_deadline = time.monotonic() + 15.0
+                event_ready = False
+                while time.monotonic() < ready_deadline:
+                    if gui_proc.poll() is not None:
+                        raise RuntimeError(
+                            f"First GUI process exited prematurely with code {gui_proc.returncode}"
+                        )
+                    if _activation_event_ready():
+                        event_ready = True
+                        break
+                    time.sleep(0.05)
+                assert event_ready, "Timed out waiting for first GUI instance activation event"
                 port_19303_closed = False
                 try:
                     with socket.create_connection(("127.0.0.1", 19303), timeout=0.4):
