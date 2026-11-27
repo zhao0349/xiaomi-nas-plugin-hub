@@ -166,6 +166,7 @@ class PcBackupBackend:
     _COMMIT_JOURNAL_KEYS = (
         "commitStarted",
         "commitGeneration",
+        "excludedRelPaths",
         "deletePlan",
         "dirDeletePlan",
         "archivedDeletes",
@@ -360,9 +361,13 @@ class PcBackupBackend:
 
     @classmethod
     def _extract_session_commit_doc(cls, sess: dict[str, Any]) -> dict[str, Any]:
+        raw_excluded = sess.get("excludedRelPaths")
         return {
             "commitStarted": bool(sess.get("commitStarted", False)),
             "commitGeneration": _safe_int(sess.get("commitGeneration"), None),
+            "excludedRelPaths": (
+                [p for p in raw_excluded if isinstance(p, str)] if isinstance(raw_excluded, list) else []
+            ),
             "deletePlan": dict(sess.get("deletePlan")) if isinstance(sess.get("deletePlan"), dict) else {},
             "dirDeletePlan": dict(sess.get("dirDeletePlan")) if isinstance(sess.get("dirDeletePlan"), dict) else {},
             "archivedDeletes": (
@@ -1786,8 +1791,11 @@ class PcBackupBackend:
                             file_tombs[del_rel] = rec
                             tombs_dirty = True
 
+        excluded_set = {
+            p for p in (active_sess.get("excludedRelPaths") or []) if isinstance(p, str)
+        }
         for rel in active_sess.get("uploadPaths") or []:
-            if not isinstance(rel, str):
+            if not isinstance(rel, str) or rel in excluded_set:
                 continue
             meta = target_manifest.get(rel)
             if not isinstance(meta, dict):
@@ -2922,13 +2930,45 @@ class PcBackupBackend:
             except OSError:
                 pass
 
+    @staticmethod
+    def _normalize_exclude_rel_paths(exclude_rel_paths: list[str] | None) -> tuple[bool, list[str]]:
+        if exclude_rel_paths is None:
+            return False, []
+        if not isinstance(exclude_rel_paths, list) or len(exclude_rel_paths) > 1000:
+            raise SecurityBoundaryError(
+                "INVALID_EXCLUDE_PATHS",
+                "excludeRelPaths 必须是不超过 1000 项的相对路径数组",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        seen: set[str] = set()
+        total_utf8_bytes = 0
+        for raw in exclude_rel_paths:
+            if not isinstance(raw, str):
+                raise SecurityBoundaryError(
+                    "INVALID_EXCLUDE_PATHS",
+                    "excludeRelPaths 中的每一项都必须是字符串相对路径",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            rel = validate_backup_rel_path(raw)
+            total_utf8_bytes += len(rel.encode("utf-8"))
+            if total_utf8_bytes > 48 * 1024:
+                raise SecurityBoundaryError(
+                    "INVALID_EXCLUDE_PATHS",
+                    "excludeRelPaths 路径总字节数超出限制",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            seen.add(rel)
+        return True, sorted(seen)
+
     def commit_incremental_sync(
         self,
         *,
         job_id: str,
         session_id: str,
+        exclude_rel_paths: list[str] | None = None,
         auth_device_id: str | None = None,
     ) -> dict[str, Any]:
+        has_excludes_arg, normalized_excludes = self._normalize_exclude_rel_paths(exclude_rel_paths)
         with self._lock:
             job = self._find_job_locked(job_id)
             self._verify_job_ownership_locked(job, auth_device_id)
@@ -2985,6 +3025,37 @@ class PcBackupBackend:
                     "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
                     int(HTTPStatus.CONFLICT),
                 )
+            if has_excludes_arg and sess.get("mode", "full") != "batch":
+                raise SecurityBoundaryError(
+                    "INVALID_COMMIT_OPTIONS",
+                    "仅 batch 增量会话支持 excludeRelPaths 部分提交",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if sess.get("commitStarted"):
+                recorded_excludes = sorted(
+                    p for p in (sess.get("excludedRelPaths") or []) if isinstance(p, str)
+                )
+                if has_excludes_arg and normalized_excludes != recorded_excludes:
+                    raise SecurityBoundaryError(
+                        "COMMIT_ALREADY_STARTED",
+                        "会话已开始提交，禁止更改 excludeRelPaths 列表",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                active_excludes = set(recorded_excludes)
+            else:
+                session_upload_set = set(sess["uploadPaths"])
+                unknown_excludes = [p for p in normalized_excludes if p not in session_upload_set]
+                if unknown_excludes:
+                    raise SecurityBoundaryError(
+                        "INVALID_EXCLUDE_PATHS",
+                        f"excludeRelPaths 包含非本会话待传路径: {unknown_excludes[0]}",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                active_excludes = set(normalized_excludes)
+            effective_upload_paths = [p for p in sess["uploadPaths"] if p not in active_excludes]
+            effective_target_manifest = {
+                k: v for k, v in sess["targetManifest"].items() if k not in active_excludes
+            }
             norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
             self._ensure_no_target_conflict_locked(
                 norm_nas_target, host_target_root, exclude_job_id=job_id
@@ -2996,8 +3067,8 @@ class PcBackupBackend:
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
             committed_prev = dict(self._manifests.get(job_id) or {})
             verified_nas_stats: dict[str, list[int]] = {}
-            upload_set = set(sess["uploadPaths"])
-            for rel, meta in sess["targetManifest"].items():
+            upload_set = set(effective_upload_paths)
+            for rel, meta in effective_target_manifest.items():
                 if rel in upload_set:
                     continue
                 prev_entry = committed_prev.get(rel)
@@ -3121,15 +3192,15 @@ class PcBackupBackend:
 
             self._ensure_no_foreign_path_type_conflict(
                 host_target_root,
-                upload_paths=list(sess["uploadPaths"]),
+                upload_paths=effective_upload_paths,
                 deleted_set=archivable_deleted_set,
                 committed_manifest=committed_prev,
                 file_tombstones=file_tombs,
                 dir_tombstones=dir_tombs,
             )
             staged_plan: list[tuple[str, Path | None, int, str, bool]] = []
-            for rel in sess["uploadPaths"]:
-                expected = sess["targetManifest"][rel]
+            for rel in effective_upload_paths:
+                expected = effective_target_manifest[rel]
                 expected_size = int(expected["size"])
                 expected_sha = str(expected["sha256"])
                 part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
@@ -3189,9 +3260,11 @@ class PcBackupBackend:
                         d_plan = self._plan_dir_tombstone(host_target_root, rel, next_gen)
                         if d_plan is not None:
                             dir_delete_plan[rel] = d_plan
+                excluded_sorted = sorted(active_excludes)
                 commit_doc = {
                     "commitStarted": True,
                     "commitGeneration": next_gen,
+                    "excludedRelPaths": excluded_sorted,
                     "deletePlan": delete_plan,
                     "dirDeletePlan": dir_delete_plan,
                     "archivedDeletes": archived_deletes,
@@ -3201,6 +3274,7 @@ class PcBackupBackend:
                 self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
                 sess["commitStarted"] = True
                 sess["commitGeneration"] = next_gen
+                sess["excludedRelPaths"] = excluded_sorted
                 sess["deletePlan"] = delete_plan
                 sess["dirDeletePlan"] = dir_delete_plan
 
@@ -3400,7 +3474,7 @@ class PcBackupBackend:
             # 4. Persist per-job committed manifest, finalize Type B `serverConfirmedCompleted = True`, then clean session/staging parts
             is_batch_mode = sess.get("mode", "full") == "batch"
             target_manifest: dict[str, dict[str, Any]] = dict(committed_prev) if is_batch_mode else {}
-            for rel, meta in sess["targetManifest"].items():
+            for rel, meta in effective_target_manifest.items():
                 entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
                 if rel in verified_nas_stats:
                     entry["nasStat"] = verified_nas_stats[rel]
@@ -3425,7 +3499,11 @@ class PcBackupBackend:
             job["lastCommittedSessionId"] = session_id
             job["lastCommittedGeneration"] = new_generation
 
-            total = int(sess["totalBytes"])
+            total = (
+                sum(int(effective_target_manifest[p]["size"]) for p in effective_upload_paths)
+                if active_excludes
+                else int(sess["totalBytes"])
+            )
             job["percent"] = 100
             job["serverConfirmedCompleted"] = True
             job["status"] = "completed"
@@ -4274,10 +4352,25 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 auth_device_id = dev["deviceId"]
             elif not self._require_auth(mutate=True):
                 return
-            body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "sessionId"})
+            body = self._read_json_object(
+                max_bytes=65536,
+                allowed_keys={"jobId", "sessionId", "excludeRelPaths"},
+            )
+            if "excludeRelPaths" in body:
+                raw_excludes = body.get("excludeRelPaths")
+                if not isinstance(raw_excludes, list):
+                    raise SecurityBoundaryError(
+                        "INVALID_EXCLUDE_PATHS",
+                        "excludeRelPaths 必须是字符串相对路径数组",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                exclude_rel_paths: list[str] | None = raw_excludes
+            else:
+                exclude_rel_paths = None
             res = self.pb_server.backend.commit_incremental_sync(
                 job_id=self._opt_str(body, "jobId"),
                 session_id=self._opt_str(body, "sessionId"),
+                exclude_rel_paths=exclude_rel_paths,
                 auth_device_id=auth_device_id,
             )
             self._send_json(HTTPStatus.OK, res)

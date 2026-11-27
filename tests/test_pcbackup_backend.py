@@ -981,6 +981,133 @@ class PcBackupBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_batch_partial_commit_exclude_rel_paths_and_full_mode_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            b = PcBackupBackend(state_dir=root / "pc-st", pool_mount=pool_mount, owner_id="u10001")
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=b,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base, _get_h, post_h = _bootstrap_http_tokens(srv.server_address[1])
+                jid = b.create_job(pc_name="PartialPC", source_path=r"D:\Work", nas_target_path="/nas/pool0/u10001/data/PartialDest")["id"]
+                dest = pool_mount / "u10001/data/PartialDest"
+
+                # Commit prev.txt first so we verify excluded modified files preserve prior NAS copy + manifest
+                prev_v1 = b"prev-committed-v1"
+                prev_v1_sha = hashlib.sha256(prev_v1).hexdigest()
+                p_init = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "prev.txt", "size": len(prev_v1), "sha256": prev_v1_sha}],
+                    mode="batch",
+                    run_id="run-init",
+                )
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p_init["sessionId"],
+                    rel_path="prev.txt",
+                    offset=0,
+                    chunk_bytes=prev_v1,
+                    chunk_sha256=prev_v1_sha,
+                    file_sha256=prev_v1_sha,
+                )
+                b.commit_incremental_sync(job_id=jid, session_id=p_init["sessionId"])
+
+                healthy_bytes = b"healthy-new-file-content"
+                healthy_sha = hashlib.sha256(healthy_bytes).hexdigest()
+                locked_bytes = b"locked-never-uploaded"
+                locked_sha = hashlib.sha256(locked_bytes).hexdigest()
+                prev_v2 = b"prev-v2-failed-midway"
+                prev_v2_sha = hashlib.sha256(prev_v2).hexdigest()
+
+                p_batch = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[
+                        {"relPath": "healthy.txt", "size": len(healthy_bytes), "sha256": healthy_sha},
+                        {"relPath": "locked.txt", "size": len(locked_bytes), "sha256": locked_sha},
+                        {"relPath": "prev.txt", "size": len(prev_v2), "sha256": prev_v2_sha},
+                    ],
+                    mode="batch",
+                    run_id="run-partial",
+                )
+                sid_batch = p_batch["sessionId"]
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=sid_batch,
+                    rel_path="healthy.txt",
+                    offset=0,
+                    chunk_bytes=healthy_bytes,
+                    chunk_sha256=healthy_sha,
+                    file_sha256=healthy_sha,
+                )
+                # Leave a partial .part for locked.txt to verify session cleanup removes excluded .part too
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=sid_batch,
+                    rel_path="locked.txt",
+                    offset=0,
+                    chunk_bytes=locked_bytes[:5],
+                    file_sha256=locked_sha,
+                )
+
+                # Non-member path in excludeRelPaths MUST fail 400
+                st_bad_member, bad_member_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": sid_batch, "excludeRelPaths": ["unknown.txt"]},
+                    post_h,
+                )
+                self.assertEqual((st_bad_member, bad_member_doc["errorCode"]), (400, "INVALID_EXCLUDE_PATHS"))
+
+                # Partial commit excluding locked.txt + prev.txt commits healthy.txt cleanly
+                st_ok, ok_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": sid_batch, "excludeRelPaths": ["locked.txt", "prev.txt"]},
+                    post_h,
+                )
+                self.assertEqual((st_ok, ok_doc["ok"]), (200, True))
+                self.assertEqual((dest / "healthy.txt").read_bytes(), healthy_bytes)
+                self.assertFalse((dest / "locked.txt").exists())
+                self.assertEqual((dest / "prev.txt").read_bytes(), prev_v1)
+                self.assertIn("healthy.txt", b._manifests[jid])
+                self.assertNotIn("locked.txt", b._manifests[jid])
+                self.assertEqual(b._manifests[jid]["prev.txt"]["sha256"], prev_v1_sha)
+                staging_dir = dest / ".xiaomi-pcbackup-staging" / sid_batch
+                self.assertFalse(staging_dir.exists())
+
+                # Full mode carrying excludeRelPaths MUST return 400
+                p_full = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[
+                        {"relPath": "healthy.txt", "size": len(healthy_bytes), "sha256": healthy_sha},
+                        {"relPath": "prev.txt", "size": len(prev_v1), "sha256": prev_v1_sha},
+                        {"relPath": "full_only.txt", "size": len(locked_bytes), "sha256": locked_sha},
+                    ],
+                    mode="full",
+                    run_id="run-full",
+                )
+                st_full_ex, full_ex_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": p_full["sessionId"], "excludeRelPaths": ["full_only.txt"]},
+                    post_h,
+                )
+                self.assertEqual((st_full_ex, full_ex_doc["errorCode"]), (400, "INVALID_COMMIT_OPTIONS"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

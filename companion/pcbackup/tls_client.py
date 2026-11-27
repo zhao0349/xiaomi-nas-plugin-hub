@@ -263,11 +263,20 @@ class PinnedNasClient:
             timeout=60.0,
         )
 
-    def commit_session(self, *, job_id: str, session_id: str) -> dict[str, Any]:
+    def commit_session(
+        self,
+        *,
+        job_id: str,
+        session_id: str,
+        exclude_rel_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"jobId": job_id, "sessionId": session_id}
+        if exclude_rel_paths is not None:
+            payload["excludeRelPaths"] = list(exclude_rel_paths)
         return self._request_json(
             "POST",
             "/api/jobs/commit",
-            payload={"jobId": job_id, "sessionId": session_id},
+            payload=payload,
             timeout=60.0,
         )
 

@@ -724,6 +724,79 @@ class PcBackupCompanionTest(unittest.TestCase):
             with self.assertRaises(CompanionVerificationError):
                 verify_companion_release(release_dir=rel_dir)
 
+    def test_batch_partial_commit_avoids_reuploading_healthy_files(self) -> None:
+        from companion.pcbackup import engine as companion_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with start_live_tls_nas(work) as nas:
+                auth = nas["admin_login"]()
+                pair_doc = nas["admin_post"]("/api/companion/pairings", {"nasUrl": nas["hub_base"], "label": "PartialPC"}, auth)
+                src = work / "pc-partial"
+                src.mkdir(parents=True)
+                healthy_one = secrets.token_bytes(20 * 1024)  # 3 chunks @ 8 KiB
+                healthy_two = secrets.token_bytes(10 * 1024)  # 2 chunks @ 8 KiB
+                locked_pst = secrets.token_bytes(12 * 1024)
+                (src / "healthy_one.bin").write_bytes(healthy_one)
+                (src / "healthy_two.bin").write_bytes(healthy_two)
+                (src / "locked_pst.bin").write_bytes(locked_pst)
+
+                ctrl = CompanionController(data_dir=work / "comp-partial", chunk_size_bytes=8192, batch_file_limit=10, retry_delays=(0.02,))
+                try:
+                    snap = ctrl.pair_with_bundle(pair_doc["pairingBundle"], device_name="WinPartial")
+                    sid = ctrl.authorize_directory(src, label="Docs")["sourceId"]
+                    ctrl.refresh_from_nas()
+                    jid = nas["admin_post"](
+                        "/api/jobs",
+                        {"deviceId": snap["deviceId"], "sourceId": sid, "nasTargetPath": "/nas/pool0/u10001/data/PartialBatchSync", "schedule": "6h"},
+                        auth,
+                    )["job"]["id"]
+
+                    upload_counts: dict[str, int] = {}
+                    orig_client_up = PinnedNasClient.upload_chunk
+                    orig_open = companion_engine.safe_open_regular_file
+
+                    def _spy_upload(self_c: PinnedNasClient, **kw: Any) -> dict[str, Any]:
+                        rel = str(kw.get("rel_path") or "")
+                        upload_counts[rel] = upload_counts.get(rel, 0) + 1
+                        return orig_client_up(self_c, **kw)
+
+                    def _locked_open(root_dir: Path, target: Path) -> tuple[int, os.stat_result]:
+                        if target.name == "locked_pst.bin":
+                            raise PermissionError("模拟 Outlook/OneDrive 文件占用锁定")
+                        return orig_open(root_dir, target)
+
+                    with mock.patch.object(PinnedNasClient, "upload_chunk", _spy_upload):
+                        with mock.patch.object(companion_engine, "safe_open_regular_file", _locked_open):
+                            res1 = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+
+                    self.assertEqual(res1[0]["phase"], "completed_with_warnings")
+                    self.assertEqual(res1[0]["summary"]["backedUp"], 2)
+                    self.assertEqual(res1[0]["summary"]["failed"], 1)
+                    # Healthy files MUST be uploaded exactly once (no offset-0 re-upload!)
+                    self.assertEqual(upload_counts.get("healthy_one.bin"), 3)
+                    self.assertEqual(upload_counts.get("healthy_two.bin"), 2)
+                    self.assertEqual(upload_counts.get("locked_pst.bin", 0), 0)
+
+                    nas_dir = nas["pool_mount"] / "u10001" / "data" / "PartialBatchSync"
+                    self.assertEqual((nas_dir / "healthy_one.bin").read_bytes(), healthy_one)
+                    self.assertEqual((nas_dir / "healthy_two.bin").read_bytes(), healthy_two)
+                    self.assertFalse((nas_dir / "locked_pst.bin").exists())
+
+                    # Second run after releasing the lock uploads ONLY locked_pst.bin
+                    upload_counts.clear()
+                    with mock.patch.object(PinnedNasClient, "upload_chunk", _spy_upload):
+                        res2 = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(res2[0]["phase"], "completed")
+                    self.assertEqual(res2[0]["summary"]["backedUp"], 1)
+                    self.assertEqual(res2[0]["summary"]["unchanged"], 2)
+                    self.assertEqual(upload_counts.get("healthy_one.bin", 0), 0)
+                    self.assertEqual(upload_counts.get("healthy_two.bin", 0), 0)
+                    self.assertEqual(upload_counts.get("locked_pst.bin"), 2)
+                    self.assertEqual((nas_dir / "locked_pst.bin").read_bytes(), locked_pst)
+                finally:
+                    ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

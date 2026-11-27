@@ -594,25 +594,36 @@ class CompanionController:
                 except Exception as exc:
                     failed_paths_out[rel] = redact_sensitive_text(str(exc))
 
-        if failed_paths_out:
+        exclude_list = sorted(failed_paths_out.keys())
+        succeeded_count = len(upload_paths) - len(exclude_list)
+        if succeeded_count <= 0:
             return 0
 
+        committed_bytes = sum(
+            scanned_map[rel].size
+            for rel in upload_paths
+            if rel not in failed_paths_out and rel in scanned_map
+        )
         self._call_with_retry(
             lambda: client.report_job_state(
                 job_id=job_id,
                 phase="confirming",
                 percent=100,
-                transferred_bytes_text=f"{format_bytes_human(total_batch_bytes)} / {format_bytes_human(total_batch_bytes)}",
+                transferred_bytes_text=f"{format_bytes_human(committed_bytes)} / {format_bytes_human(committed_bytes)}",
                 last_sync_at="等待 NAS 校验 SHA-256 并原子提交落盘…",
                 run_id=run_id,
             ),
             job_id=job_id,
         )
         self._call_with_retry(
-            lambda: client.commit_session(job_id=job_id, session_id=session_id),
+            lambda: client.commit_session(
+                job_id=job_id,
+                session_id=session_id,
+                exclude_rel_paths=exclude_list or None,
+            ),
             job_id=job_id,
         )
-        return len(upload_paths)
+        return succeeded_count
 
     def sync_single_job(self, job: dict[str, Any], *, full_verify: bool = False) -> dict[str, Any]:
         job_id = str(job["id"])
@@ -738,13 +749,11 @@ class CompanionController:
                             run_id=run_id,
                             failed_paths_out=resume_failed,
                         )
-                        if not resume_failed:
-                            backed_up_total += cnt_res
-                            handled_in_resume.update(up_paths)
-                        else:
-                            for rpath, reason in resume_failed.items():
-                                failed_count += 1
-                                issues.append(ScanIssue(path=rpath, kind="failed", reason=reason))
+                        backed_up_total += cnt_res
+                        handled_in_resume.update(up_paths)
+                        for rpath, reason in resume_failed.items():
+                            failed_count += 1
+                            issues.append(ScanIssue(path=rpath, kind="failed", reason=reason))
 
             remaining_files = [f for f in scan_res.files if f.rel_path not in handled_in_resume]
             if not remaining_files and not handled_in_resume:
@@ -788,40 +797,10 @@ class CompanionController:
                         run_id=run_id,
                         failed_paths_out=batch_failed,
                     )
-                    if batch_failed:
-                        for rpath, reason in batch_failed.items():
-                            failed_count += 1
-                            issues.append(ScanIssue(path=rpath, kind="failed", reason=reason))
-                        healthy_entries = [
-                            {"relPath": f.rel_path, "size": f.size, "sha256": f.sha256}
-                            for f in batch
-                            if f.rel_path not in batch_failed
-                        ]
-                        if healthy_entries:
-                            plan_retry = self._call_with_retry(
-                                lambda he=healthy_entries: client.plan_batch(job_id=job_id, files=he, run_id=run_id),
-                                job_id=job_id,
-                            )
-                            retry_up = list(plan_retry.get("uploadPaths") or [])
-                            retry_failed: dict[str, str] = {}
-                            cnt_r = self._run_batch_upload_and_commit(
-                                client=client,
-                                job_id=job_id,
-                                session_id=str(plan_retry["sessionId"]),
-                                root_dir=scan_res.root_dir,
-                                upload_paths=retry_up,
-                                scanned_map=scanned_map,
-                                initial_offsets={p: 0 for p in retry_up},
-                                total_batch_bytes=int(plan_retry.get("totalUploadBytes") or 0),
-                                run_id=run_id,
-                                failed_paths_out=retry_failed,
-                            )
-                            backed_up_total += cnt_r
-                            for rpath, reason in retry_failed.items():
-                                failed_count += 1
-                                issues.append(ScanIssue(path=rpath, kind="failed", reason=reason))
-                    else:
-                        backed_up_total += cnt_b
+                    backed_up_total += cnt_b
+                    for rpath, reason in batch_failed.items():
+                        failed_count += 1
+                        issues.append(ScanIssue(path=rpath, kind="failed", reason=reason))
                 else:
                     self._call_with_retry(
                         lambda sid=str(plan["sessionId"]): client.commit_session(job_id=job_id, session_id=sid),
