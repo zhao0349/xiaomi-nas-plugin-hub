@@ -3726,7 +3726,7 @@ class DownloadBackend:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
 
-    def _find_active_engine_operation_locked(
+    def _find_active_engine_operation(
         self,
         *,
         exclude_op_id: str | None = None,
@@ -4251,7 +4251,7 @@ class DownloadBackend:
 
         acquired = self._engine_mutation_lock.acquire(blocking=False)
         if not acquired:
-            active_view = self._find_active_engine_operation_locked(exclude_op_id=op_id)
+            active_view = self._find_active_engine_operation(exclude_op_id=op_id)
             exc = OperationConflictError(
                 "ENGINE_OP_BUSY",
                 "当前已有下载引擎部署或生命周期任务正在执行，请稍后再试",
@@ -4485,7 +4485,7 @@ class DownloadBackend:
                 "ENGINE_OP_BUSY",
                 "当前已有下载引擎操作正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
-                active_operation=self._find_active_engine_operation_locked(),
+                active_operation=self._find_active_engine_operation(),
             )
         try:
             existing = self._inspect_managed_container()
@@ -4525,7 +4525,7 @@ class DownloadBackend:
                 "ENGINE_OP_BUSY",
                 "当前已有下载引擎操作正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
-                active_operation=self._find_active_engine_operation_locked(),
+                active_operation=self._find_active_engine_operation(),
             )
         try:
             existing = self._inspect_managed_container()
@@ -4581,7 +4581,7 @@ class DownloadBackend:
                 "ENGINE_OP_BUSY",
                 "当前已有引擎或网络配置任务正在执行，请稍后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
-                active_operation=self._find_active_engine_operation_locked(),
+                active_operation=self._find_active_engine_operation(),
             )
         try:
             cidr = self._detect_docker0_cidr()

@@ -3671,7 +3671,7 @@ class DockerCtlBackend:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
 
-    def _find_active_operation_locked(
+    def _find_active_operation(
         self,
         *,
         kinds: tuple[str, ...],
@@ -4456,7 +4456,7 @@ class DockerCtlBackend:
 
         acquired = self._compose_engine_lock.acquire(blocking=False)
         if not acquired:
-            active_view = self._find_active_operation_locked(
+            active_view = self._find_active_operation(
                 kinds=("compose_engine_install",),
                 exclude_op_id=op_id,
             )
@@ -4704,7 +4704,7 @@ class DockerCtlBackend:
     def uninstall_compose_engine(self) -> dict[str, Any]:
         acquired = self._compose_engine_lock.acquire(blocking=False)
         if not acquired:
-            active_view = self._find_active_operation_locked(kinds=("compose_engine_install",))
+            active_view = self._find_active_operation(kinds=("compose_engine_install",))
             raise OperationConflictError(
                 "COMPOSE_ENGINE_BUSY",
                 "当前已有 Compose 引擎安装或卸载任务正在执行，请稍后再试",
@@ -4890,7 +4890,7 @@ class DockerCtlBackend:
             owns_op = True
         try:
             if not self._pull_semaphore.acquire(timeout=0.01):
-                active_view = self._find_active_operation_locked(
+                active_view = self._find_active_operation(
                     kinds=("pull_image", "compose_up"),
                     exclude_op_id=op_id,
                 )
@@ -5298,7 +5298,7 @@ class DockerCtlBackend:
         try:
             with self._get_stack_lock(cleaned_stack):
                 if not self._pull_semaphore.acquire(timeout=0.01):
-                    active_view = self._find_active_operation_locked(
+                    active_view = self._find_active_operation(
                         kinds=("pull_image", "compose_up"),
                         exclude_op_id=op_id,
                     )
