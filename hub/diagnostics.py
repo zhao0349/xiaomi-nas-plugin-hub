@@ -84,7 +84,7 @@ _KV_SECRET_RE = re.compile(
     r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token)"
     r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}\]<]+)"
 )
-_POOL_PATH_RE = re.compile(r"/nas/pool0(?:/[^\s'\",:;)\]}>`]+)+")
+_POOL_PATH_RE = re.compile(r"(/nas/pool\d+)(?:/[^\s'\",:;)\]}>`]+)+")
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b")
 
 
@@ -109,7 +109,7 @@ def sanitize_log_message(raw: Any) -> tuple[str | None, str | None]:
     cleaned = _URL_QUERY_RE.sub(r"\1?[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
-    cleaned = _POOL_PATH_RE.sub("/nas/pool0/[REDACTED_USER_PATH]", cleaned)
+    cleaned = _POOL_PATH_RE.sub(r"\1/[REDACTED_USER_PATH]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", cleaned)
     cleaned = " ".join(cleaned.split())
     if not cleaned:

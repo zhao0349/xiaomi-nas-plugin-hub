@@ -203,6 +203,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                     _jlog("binary garbage \x00\x01\x02\x03\x04\x05\x06\x07"),
                     _jlog("sync failed url=https://admin:SecretPass123@nas.lan:8443/upload?token=LeakQuery99"),
                     _jlog("read error at /nas/pool0/u10001/data/private-photo-2026.jpg token=SecretInlineVal"),
+                    _jlog("backup scan /nas/pool1/u10001/media/private-archive-2026.mkv"),
                     _jlog("ui notice <script>alert(1)</script> benign error"),
                 ]
                 return SimpleNamespace(returncode=0, stdout="\n".join(lines), stderr="")
@@ -231,10 +232,12 @@ class HubDiagnosticsTest(unittest.TestCase):
                 "SecretPass123",
                 "LeakQuery99",
                 "private-photo-2026.jpg",
+                "private-archive-2026.mkv",
                 "SecretInlineVal",
             ):
                 self.assertNotIn(forbidden, serialized)
             self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", serialized)
+            self.assertIn("/nas/pool1/[REDACTED_USER_PATH]", serialized)
             self.assertIn("https://[REDACTED]@nas.lan:8443/upload?[REDACTED]", serialized)
             self.assertIn("<script>alert(1)</script>", serialized)
 
