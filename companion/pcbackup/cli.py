@@ -18,7 +18,18 @@ from .paths import LocalPathSecurityError
 from .tls_client import NasApiError, RedirectDisallowedError, TlsPinMismatchError
 
 
+def _ensure_utf8_stdio() -> None:
+    """Ensure stdout/stderr use UTF-8 on Windows frozen executables running without `-X utf8`."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def _print_output(data: Any, *, as_json: bool) -> None:
+    _ensure_utf8_stdio()
     if sys.stdout is None:
         return
     if as_json:
@@ -119,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(raw_argv)
