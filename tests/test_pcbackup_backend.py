@@ -32,6 +32,7 @@ from hub.services.cloudsync_service import _collect_local_regular_files
 from hub.services.pcbackup_service import (
     PcBackupBackend,
     PcBackupHTTPServer,
+    _resolve_companion_release_manifest_path,
     validate_backup_rel_path,
 )
 from tests.test_hub_deploy import _build_full_signed_catalog
@@ -899,6 +900,86 @@ class PcBackupBackendTest(unittest.TestCase):
                 finally:
                     hub_srv.shutdown(); hub_srv.server_close()
                     pcb_srv.shutdown(); pcb_srv.server_close()
+
+    def test_companion_release_manifest_resolution_and_status_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "plugin-data" / "state"
+            default_manifest = root / "plugin-data" / "companion" / "companion-release.json"
+            env_manifest = root / "env-manifest.json"
+            cli_manifest = root / "cli-manifest.json"
+
+            self.assertEqual(
+                _resolve_companion_release_manifest_path(None, None, state_dir),
+                default_manifest,
+            )
+            self.assertEqual(
+                _resolve_companion_release_manifest_path(None, f" {env_manifest} ", state_dir),
+                env_manifest,
+            )
+            self.assertEqual(
+                _resolve_companion_release_manifest_path(cli_manifest, str(env_manifest), state_dir),
+                cli_manifest,
+            )
+
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            backend = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            manifest_path = root / "companion-release.json"
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+                companion_release_manifest_path=manifest_path,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base, get_h, _ = _bootstrap_http_tokens(srv.server_address[1])
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/status", headers=get_h), timeout=5) as r1:
+                    st1 = json.loads(r1.read().decode("utf-8"))
+                self.assertFalse(st1["companionRelease"]["available"])
+                self.assertIsNone(st1["companionRelease"]["downloadUrl"])
+
+                fake_sha = "a" * 64
+                manifest_path.write_text(
+                    json.dumps(
+                        {
+                            "version": "1.2.3",
+                            "protocolVersion": 1,
+                            "arch": "win-x64",
+                            "packaging": "pyinstaller-onedir-zip",
+                            "authenticodeSigned": False,
+                            "signatureType": "project-p256-detached",
+                            "downloadUrl": "https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.2.3/xiaomi-pcbackup-companion-1.2.3-win-x64.zip",
+                            "artifact": {
+                                "filename": "xiaomi-pcbackup-companion-1.2.3-win-x64.zip",
+                                "sha256": fake_sha,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/status", headers=get_h), timeout=5) as r2:
+                    st2 = json.loads(r2.read().decode("utf-8"))
+                self.assertTrue(st2["companionRelease"]["available"])
+                self.assertEqual(st2["companionRelease"]["version"], "1.2.3")
+                self.assertEqual(st2["companionRelease"]["sha256"], fake_sha)
+                self.assertEqual(
+                    st2["companionRelease"]["filename"],
+                    "xiaomi-pcbackup-companion-1.2.3-win-x64.zip",
+                )
+                self.assertFalse(st2["companionRelease"]["authenticodeSigned"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

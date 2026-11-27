@@ -4367,6 +4367,20 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
         super().handle_api_post(base_prefix, sub_path)
 
 
+def _resolve_companion_release_manifest_path(
+    cli_path: Path | None,
+    env_value: str | None,
+    state_dir: Path,
+) -> Path:
+    """Resolve companion release manifest path with CLI > env > plugin data default priority."""
+    if cli_path is not None:
+        return cli_path
+    cleaned_env = (env_value or "").strip()
+    if cleaned_env:
+        return Path(cleaned_env)
+    return state_dir.parent / "companion" / "companion-release.json"
+
+
 def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaomi NAS First-Party PC Backup Service")
     parser.add_argument("--host", default=os.environ.get("HOST", "").strip() or "127.0.0.1")
@@ -4392,6 +4406,12 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
+    parser.add_argument(
+        "--companion-release-manifest",
+        type=Path,
+        default=None,
+        help="Path to signed companion-release.json manifest",
+    )
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     if args.port is None:
@@ -4411,6 +4431,11 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     effective_na = args.native_access_file if args.native_access_file is not None else (Path(_raw_na) if _raw_na else None)
+    effective_release_manifest = _resolve_companion_release_manifest_path(
+        args.companion_release_manifest,
+        os.environ.get("COMPANION_RELEASE_MANIFEST"),
+        args.state_dir,
+    )
     admin_users, proxy_token = load_native_access_and_proxy_token(
         native_access_file=effective_na,
         proxy_token_file=args.proxy_token_file,
@@ -4445,6 +4470,7 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
                     cgi_proxy_token=proxy_token,
                     socket_group=args.socket_group,
                     require_account_header=bool(admin_users is not None),
+                    companion_release_manifest_path=effective_release_manifest,
                 )
                 health_srv = PcBackupHTTPServer(
                     (args.host, args.port),
@@ -4498,6 +4524,7 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
                 trusted_proxy=bool(args.dev),
                 proxy_token=None,
                 cgi_proxy_token=None,
+                companion_release_manifest_path=effective_release_manifest,
             )
             register_active_server(srv)
             if not stop_requested.is_set() or dispatched_box[0]:

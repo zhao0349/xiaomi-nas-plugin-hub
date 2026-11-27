@@ -4,7 +4,7 @@
 
 ## 1. 当前基线与状态
 
-- **代码基线**：PR #35–#39 已合入 `main`，涵盖 P0 收敛、Docker 宿主级权限、原生入口投影、部署信任锚、诊断导出、全端 UI/后台进度/目录浏览收敛。当前分支 `feat/pcbackup-windows-companion` 在此基础上交付 **P1 阶段 PC 增量备份 Windows 本机伴侣端与端到端闭环**。
+- **代码基线**：PR #35–#39 已合入 `main`，涵盖 P0 收敛、Docker 宿主级权限、原生入口投影、部署信任锚、诊断导出、全端 UI/后台进度/目录浏览收敛。当前分支 `feat/pcbackup-windows-companion` 在此基础上交付 **P1 阶段 PC 增量备份 Windows 本机伴侣端引擎、协议与自动化验证闭环（伴侣端正式签名发布通道与长期公钥固定待正式发布阶段补齐）**。
 - **当前阶段**：L5 级全链路自动化验证（含 Linux/Windows 单元及 TLS 网关 E2E、UI 走查与 `windows-latest` PyInstaller `--onedir + ZIP` 打包及独立 `.exe` E2E）；下一步待机主授权后开展 RP05 真机及小米桌面/手机端、Windows 10/11 桌面交互人工验收（L6）。
 - **基线验证边界**：
   - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
@@ -20,12 +20,14 @@
 ## 2. 正在推进的任务
 
 - [ ] 在获得机主明确授权后，于 RP05 真机部署新版本并执行 L6 联合验收（含小米桌面/手机端、Docker/下载后台进度恢复、PC 备份真机配对与 Windows 10/11 桌面托盘/SmartScreen 实测），同时采集数据池权限/SMB 兼容性实测证据以评估 P1-C。
+- [ ] **伴侣端正式签名发布通道**：由机主离线持有长期 ECDSA P-256 发行私钥（不使用 CI 临时测试密钥），通过正式 GitHub Release 发布签名便携包，将长期公钥 SHA-256 指纹固化至发行说明及 `verify_pcbackup_companion.py --public-key-sha256` 检查，并向 NAS `<plugin data>/companion/companion-release.json`（可通过 `--companion-release-manifest` / `COMPANION_RELEASE_MANIFEST` 指定）投递已签名发行清单。
 
 ## 3. 下一步行动
 
 1. 完成当前分支 CI（`ubuntu-latest` 与 `windows-latest` 双平台作业）与 PR 合入评审。
 2. 在机主授权后按 [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) 部署至 RP05 实机，逐项验收：信任锚与 `repair`、原生入口投影、诊断导出、桌面/手机客户端交互、`FolderBrowserModal`、`dockerctl` 宿主模式及 `pcbackup` 真机 TLS `:18443` 配对与大文件断点恢复。
-3. 依据 RP05 实机数据池属主与 SMB 兼容证据评估 P1-C，后续按 [`docs/ROADMAP.md`](ROADMAP.md) 推进 P3 正式发行与文档/合规收尾。
+3. 补齐伴侣端正式签名发布通道（托管机主长期 P-256 私钥、正式 GitHub Release 分发、固化长期公钥指纹并接入 NAS `<plugin data>/companion/companion-release.json`）。
+4. 依据 RP05 实机数据池属主与 SMB 兼容证据评估 P1-C，后续按 [`docs/ROADMAP.md`](ROADMAP.md) 推进 P3 正式发行与文档/合规收尾。
 
 ## 4. 阻塞及未验证事项
 
