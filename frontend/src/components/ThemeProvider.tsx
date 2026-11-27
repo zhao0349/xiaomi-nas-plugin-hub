@@ -227,12 +227,12 @@ const THEME_OPTIONS: ReadonlyArray<{
   { id: 'dark', label: '深色', icon: 'theme-moon' },
 ];
 
-export const ThemeSwitch: React.FC = () => {
+export const ThemeSwitch: React.FC<{ className?: string }> = ({ className }) => {
   const { mode, setMode } = useTheme();
 
   return (
     <div
-      className="hg-theme-switch"
+      className={className ? `hg-theme-switch ${className}` : 'hg-theme-switch'}
       role="group"
       aria-label="界面主题模式切换"
     >
@@ -244,11 +244,11 @@ export const ThemeSwitch: React.FC = () => {
             type="button"
             aria-pressed={active}
             aria-label={`切换至${opt.label}主题`}
+            title={opt.label}
             className={`hg-theme-btn${active ? ' is-active' : ''}`}
             onClick={() => setMode(opt.id)}
           >
             <HyperGlassIcon name={opt.icon} size={15} />
-            <span className="hg-theme-btn-text">{opt.label}</span>
           </button>
         );
       })}

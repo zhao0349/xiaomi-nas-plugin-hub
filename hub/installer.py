@@ -871,6 +871,23 @@ class HubInstaller:
                 os.chmod(deployed_boot_sh, 0o755)
             except OSError:
                 pass
+            deploy_sh_src = HUB_PACKAGE_DIR.parent / "scripts" / "deploy.sh"
+            prev_deploy_sh = hub_current / "scripts" / "deploy.sh"
+            deploy_sh_copy = (
+                deploy_sh_src
+                if deploy_sh_src.is_file() and not deploy_sh_src.is_symlink()
+                else (
+                    prev_deploy_sh
+                    if prev_deploy_sh.is_file() and not prev_deploy_sh.is_symlink()
+                    else None
+                )
+            )
+            if deploy_sh_copy is not None:
+                _atomic_write_file_bytes(
+                    hub_release / "scripts" / "deploy.sh",
+                    deploy_sh_copy.read_bytes().replace(b"\r\n", b"\n"),
+                    mode=0o755,
+                )
             native_adapter = HUB_PACKAGE_DIR.parent / 'adapters' / 'hub-store'
             if native_adapter.is_dir():
                 native_dst = hub_release / 'adapters' / 'hub-store'

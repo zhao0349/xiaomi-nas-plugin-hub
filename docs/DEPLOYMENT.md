@@ -36,6 +36,40 @@
 3. 在私有位置保存相关配置、程序版本与服务启用状态，记录用户数据所在位置；严禁将设备备份或凭据提交至仓库。
 4. 使用固定版本签名包，首次安装须独立确立本项目发行公钥的可信来源并固定信任锚，校验签名和校验和，列明本次会变更的资源。
 
+## 一键部署、信任锚固定与诊断导出（P2-A / P2-B，已完成离线与 CI 验证，待 RP05 实机验收）
+
+面向真机日常部署与运维，仓库提供极薄 POSIX `sh` 引导入口 [`scripts/deploy.sh`](../scripts/deploy.sh)（内部转发至 [`hub/deploy.py`](../hub/deploy.py)）；普通用户优先使用 Shell 入口，开发调试与 CI 可直接调用 `python3 -m hub.deploy`：
+
+1. **只读环境预检（不写入任何文件）**：
+   ```sh
+   sh scripts/deploy.sh preflight --user-id u10001
+   ```
+   支持 `--json`（稳定结构化输出）与 `--root <dir>`（传入非 `/` 目录时自动禁用宿主机 `systemctl`/`nginx` 执行，仅作隔离验证）。
+
+2. **首次部署与独立发行信任锚（Fail-Closed）**：
+   - **禁止自举盲信与无来源 TOFU**：首次 `install` 必须显式指定带外可信来源 `--public-key-sha256 <64位DER公钥指纹>` 或 `--trusted-public-key <可信PEM路径>`，校验通过后将其独立持久化至 `/data/plugin/plugin-hub/trusted-repository-public.pem`（父目录与文件受属主和权限保护）。
+   - **开发期与正式 Release 前信任边界说明**：截至当前正式 Release 前开发阶段，仓库尚未单独确立第三方/官方隔离的预置引导分发通道；若将来由同源 GitHub 仓库分发预置指纹的一键引导脚本与发行包，则引导脚本与发行包共享同一仓库/账号控制权，须在发布说明中如实标注该威胁模型，独立正式引导通道计划在 P3 首次公开发布前随官方信任根一并交付。当前离线、自建与 Fork 场景统一使用：
+     ```sh
+     sh scripts/deploy.sh install --user-id u10001 --catalog /path/to/catalog --public-key-sha256 <SHA256> --dry-run
+     sh scripts/deploy.sh install --user-id u10001 --catalog /path/to/catalog --public-key-sha256 <SHA256>
+     ```
+   - 后续升级、修复、开机恢复及服务后端均默认复用已固定的 `/data/plugin/plugin-hub/trusted-repository-public.pem`，拒绝静默替换或在信任锚异常丢失后自动降级；并发执行通过 `/run/lock/xiaomi-plugin-hub-deploy.lock` 互斥（退出码 `2`）。
+
+3. **升级、修复与显式密钥轮换**：
+   - `upgrade`（保留受管插件、配置、状态、原生投影与信任锚）：`sh scripts/deploy.sh upgrade --user-id u10001 --catalog /path/to/new-catalog`
+   - **P2 之前尚未固定信任锚的存量设备**：因尚未生成 `/data/plugin/plugin-hub/trusted-repository-public.pem`，直接执行 `upgrade`（即使附带 `--public-key-sha256`）仍会按 fail-closed 原则报错 `TRUST_ANCHOR_MISSING`（拒绝在升级路径静默补建信任锚）；请改用 `sh scripts/deploy.sh install --user-id u10001 --catalog /path/to/catalog --public-key-sha256 <SHA256>` 带外固定信任锚并刷新 Hub 运行时（从 PR #32 等开发期旧版迁移时，请先按下方「开发期洁净重装边界」备份并清理安全状态）。
+   - 仅当显式传入 `--rotate-trust-anchor` 并同时提供新的带外可信来源与对应签名目录时，才允许原子切换信任锚，且校验失败或中途异常时自动回滚至旧版信任锚与目录。
+   - 若回滚未完成，命令返回 `ROLLBACK_INCOMPLETE`，并在 `details.backupPath` 给出备份位置。再次安装、升级或修复前应先保存该备份并核对恢复失败项；上述操作成功后会清理旧部署备份。
+   - `repair` 使用设备上已安装版本的模板重建入口和服务，并保留已固定的信任锚。若运行时源文件已缺失，使用完整版本的部署脚本及已签名目录执行 `upgrade`。修复命令为 `sh scripts/deploy.sh repair --user-id u10001`。
+   - `uninstall`（默认保留已安装插件、插件配置、信任锚、Hub 安全配置与 `/nas/pool0` 用户数据；支持按需显式附加 `--uninstall-plugins`、`--clean-security`、`--remove-trust-anchor`）：`sh scripts/deploy.sh uninstall --user-id u10001 --dry-run`
+
+4. **一键白名单诊断信息导出（P2-B）**：
+   - **CLI 只读导出（`hub.cli diagnostics`）**：默认仅导出严格字段白名单下的宿主机摘要、预检状态、信任锚 SHA-256 指纹与受管插件/投影状态，不读取密码、Token、Cookie、私钥、完整环境变量、原始配置文件或 `/nas/pool0` 用户文件；日志默认关闭，仅在显式加 `--include-logs` 时采集受管 unit 最近 60 分钟警告/错误日志并经双阶段丢弃与脱敏，全局 JSON 硬上限 `512 KiB`：
+     ```sh
+     python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
+     ```
+   - **Hub Web 面板导出**：顶栏「诊断导出」按钮打开统一弹窗，调用只读 `GET /api/diagnostics?includeLogs=0|1`（需管理员鉴权且拒绝对任意 systemd unit 或路径参数探针），先以纯文本预览完整快照，点击「下载诊断文件 (.json)」确保下载字节与预览完全一致，不自动上传或落盘至 NAS。
+
 ## 分步部署与验证流程
 
 1. 部署统一插件中心入口（`hub-store`）与开机恢复组件（`hub-restore`），保留小米官方市场与原厂应用。

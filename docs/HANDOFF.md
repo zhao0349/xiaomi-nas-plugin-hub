@@ -4,35 +4,36 @@
 
 ## 1. 当前基线与状态
 
-- RP05 待验版本包含 PR #35 的两档清理、PR #36 的 `dockerctl` 宿主级权限模式，以及 PR #37 的第一方插件原生入口投影和插件信息弹窗。
-- **当前阶段**：P0 / P1-A / P1-B 收口与 RP05 真机验收准备（见 `docs/ROADMAP.md`；P1-C 业务服务降权暂缓离线修改，等待 RP05 实机权限与 SMB 兼容性实测后再决定）。
+- **代码基线**：PR #35 至 #38 涵盖 P0、P1-A Docker 宿主级权限、P1-B 第一方原生入口投影与插件信息弹窗，以及 P2-A 一键部署与独立信任锚、P2-B 诊断导出。
+- **当前阶段**：P2 已完成离线验证，下一阶段为 RP05 真机部署与验收。P1-C 业务服务降权待取得数据池权限与 SMB 兼容性实测证据后评估。
 - **基线验证边界**：
   - **RP05 实机局部验证（截至 PR #32）**：8 款插件洁净签名包部署、统一 Hub 原生入口、LAN HTTPS（`:18443`）、Docker Compose 部署与清理、下载引擎部分控制及重启恢复的局部实机验证。
-  - **离线 / CI 验证（截至 PR #37 / P1-B）**：
-    - `P1-A`（已并入 `main`）：`dockerctl` `root SSH` 三态宿主级权限存储、Compose AST 分级审计与分组风险确认、`miot_central` 与 `/data/docker`/`/nas/pool0/*/bak` 真实路径红线、三档自定义 Compose 摘要信任。
-    - P1-B 已覆盖插件固定与取消固定、升级及恢复时的投影同步、受管与外部插件的信息弹窗、私有目录占用与缓存清理。下载引擎容器按名称和归属标签识别。
-    - 本地已验证 Python 回归、前端单测及生产构建。GitHub CI 包含四种界面的浏览器走查和离线安装、恢复、卸载。四种 `DEV_TYPE` 的固件行为仍待在 RP05 上运行 `tests/native_entry_firmware.lua` 核验。
+  - **离线 / CI 验证（PR #35–#38）**：
+    - `P1-A / P1-B`（已并入 `main`）：`dockerctl` 宿主级模式与 AST 审计、第一方插件 `xmhub_<id>` 按需原生入口投影与升级/恢复同步、受管与外部插件信息弹窗、私有目录占用统计与缓存清理（下载引擎容器按名称与归属标签识别）、桌面 `micro-app` 直开无返回键适配。
+    - `P2-A`（PR #38）：`hub/deploy.py` + `scripts/deploy.sh`（`preflight / install / upgrade / repair / uninstall`、`--dry-run`、`--json`、`--root` 自动隔离与防符号链接越界、部署锁与事务回滚）及独立持久化信任锚 `/data/plugin/plugin-hub/trusted-repository-public.pem`（首次带外校验、无 TOFU 绕过、复用锚点与 `--rotate-trust-anchor` 显式轮换）。
+    - `P2-B`（PR #38）：统一只读 `hub/diagnostics.py`、`hub.cli diagnostics` 与 `GET /api/diagnostics`（默认关日志、允许字段白名单、受管 unit 限定日志脱敏与丢弃、`512 KiB` 全局上限）、Hub 顶栏「诊断导出」纯文本预览与同快照本地下载弹窗。
+    - 上述能力均通过本地单测/前端构建门禁与 GitHub Actions CI（含四种界面的浏览器走查与锁定上游离线 E2E）验证；四种 `DEV_TYPE` 的固件行为仍待在 RP05 上运行 `tests/native_entry_firmware.lua` 核验，**PR #35 以来所有新增版本、P1-A、P1-B 与 P2-A/P2-B 均尚未在 RP05 真机部署或实机验收**，且官方 Release 前独立引导安装分发渠道留待 P3 公开发布前交付。
 
 ## 2. 正在推进的任务
 
-- [ ] 在获得机主明确授权后，以开发期全新洁净安装方式将 `main` 最新版本部署至 RP05，完成 P0、P1-A 与 P1-B 真机回归验收，并采集数据池文件权限/SMB 兼容性实测证据以评估 P1-C。
+- [ ] 在获得机主明确授权后，使用 `scripts/deploy.sh` 在 RP05 执行全新洁净部署与恢复验收（P0、P1-A、P1-B、P2-A/P2-B），并采集数据池文件权限/SMB 兼容性实测证据以评估 P1-C。
 
 ## 3. 下一步行动
 
-1. 在机主授权后，按 `docs/DEPLOYMENT.md` 的洁净重装流程部署至 RP05，旧版升级重装时先备份并按需执行 `hub.native_entry --withdraw --clean-security`。核验桌面与手机的 `xmhub_<id>` 固定、直开与取消固定，官方目录刷新共存，存储统计与缓存清理，LAN HTTPS（`:18443`），受管 Compose 三档校验与 `root SSH` 宿主级授权和撤销，以及两档清理与下载容器依赖拦截。
-2. 结合 RP05 真机实测的 SMB 与官方应用文件属主表现推进 P1 其余项，并在首个正式 Release 前恢复跨版本配置兼容策略。
+1. 在机主授权后，按 `docs/DEPLOYMENT.md` 在 RP05 先运行 `sh scripts/deploy.sh preflight` 与带外指纹校验安装（旧版本重装前先备份并按需 `--withdraw --clean-security`），逐项实机验证：独立信任锚固定与 `repair`、Hub 及 `xmhub_<id>` 原生入口直开、官方目录刷新共存、`plugin/info` 存储划分与缓存清理、`diagnostics` 真机安全导出与 `journalctl` 脱敏、LAN HTTPS（`:18443`）与 `dockerctl` 宿主级权限闭环。
+2. 依据 RP05 实测 SMB/文件权限行为评估 P1-C，并在 P3 首个正式 Release 前补齐独立预置指纹引导分发路径与跨版本配置兼容策略。
 
 ## 4. 阻塞及未验证事项
 
 - **当前阻断**：暂无（出现真实阻断时填写，解决后直接删除）。
-- **待实机验证**：RP05 真机上的 P0 瘦身重装链路；P1-A `dockerctl` `root SSH` 宿主级模式闭环；P1-B `xmhub_<id>` 原生投影与官方 `plugincenter` 刷新共存、桌面 `micro-app` 与手机端直开导航、真实插件存储占用统计与缓存清理；P1-C 降权前的数据池权限与 SMB / 小米原厂 App 兼容实测；真实 115/阿里云盘、外部 WebDAV 与 PC 备份全量场景。
+- **待实机验证**：RP05 真机上的 `scripts/deploy.sh` 一键部署/升级/修复/信任锚固定闭环与真实 `journalctl` 白名单诊断日志脱敏效果；P0 瘦身重装链路；P1-A `dockerctl` `root SSH` 宿主级模式；P1-B `xmhub_<id>` 原生投影与桌面 `micro-app`/手机 WebView 导航兼容性；P1-C 降权前的数据池权限与 SMB/小米原厂 App 兼容实测；真实 115/阿里云盘、外部 WebDAV 与 PC 备份全量场景。
 
 ## 5. 关键证据与当前任务入口
 
 > 仅记录与当前在途任务直接相关的临时入口或关键证据；任务结束后清除，不维护全仓常驻索引（全仓导航见 `README.md`）。
 
 - 当前阶段路线与验收标准：`docs/ROADMAP.md`
+- 部署、信任锚与诊断操作手册：`docs/DEPLOYMENT.md`
+- 全仓安全共识与诊断/信任边界：`docs/SECURITY_ARCHITECTURE.md`
 - 原生入口读取层与按需投影契约：`docs/NATIVE_ENTRY.md`
-- 卡片交互与插件信息弹窗规范：`docs/UI_UX_DESIGN.md`
-- Docker 控制台权限与 Compose 信任规范：`adapters/dockerctl/SECURITY.md`
 - 硬件实机约束沉淀目标：`docs/RUNTIME_CONSTRAINTS.md`

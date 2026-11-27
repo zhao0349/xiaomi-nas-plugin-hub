@@ -7,7 +7,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .signing import SignatureError, validate_rel_posix_path, verify_detached
+from .signing import (
+    SignatureError,
+    public_key_der_sha256,
+    sha256_digest,
+    validate_rel_posix_path,
+    verify_detached,
+)
 
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
@@ -166,3 +172,115 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
                 raise SignatureError(f"Invalid package navigation for {pkg_id}")
     return catalog
+
+
+def verify_signed_catalog_dir(catalog_dir: Path, trusted_public_key: Path) -> dict[str, Any]:
+    """Fail-closed verification of a signed catalog directory against an external trust anchor."""
+    if catalog_dir.is_symlink() or not catalog_dir.is_dir():
+        raise SignatureError(f"Catalog path is not a regular directory: {catalog_dir}")
+    resolved_catalog = catalog_dir.resolve()
+    trusted_fp = public_key_der_sha256(trusted_public_key)
+
+    for entry in resolved_catalog.rglob("*"):
+        if entry.is_symlink():
+            rel = entry.relative_to(resolved_catalog).as_posix()
+            raise SignatureError(f"Symlink is not allowed in signed catalog: {rel}")
+
+    sums_file = resolved_catalog / "SHA256SUMS.txt"
+    pub_file = resolved_catalog / "repository-public.pem"
+    pub_fp_file = resolved_catalog / "repository-public.sha256"
+    if not sums_file.is_file():
+        raise SignatureError("Missing SHA256SUMS.txt in signed catalog")
+    if not pub_file.is_file() or not pub_fp_file.is_file():
+        raise SignatureError("Missing repository-public.pem or repository-public.sha256 in catalog")
+
+    catalog_key_fp = public_key_der_sha256(pub_file)
+    if catalog_key_fp != trusted_fp:
+        raise SignatureError(
+            f"Catalog public key mismatch against trust anchor: expected {trusted_fp}, got {catalog_key_fp}"
+        )
+    try:
+        recorded_fp = pub_fp_file.read_text(encoding="ascii").strip().lower()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SignatureError(f"Unreadable repository-public.sha256: {exc}") from exc
+    if recorded_fp != trusted_fp:
+        raise SignatureError(
+            f"Catalog repository-public.sha256 mismatch: expected {trusted_fp}, got {recorded_fp}"
+        )
+
+    recorded_sums: dict[str, str] = {}
+    try:
+        sums_lines = sums_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SignatureError(f"Unreadable SHA256SUMS.txt: {exc}") from exc
+    for line in sums_lines:
+        if not line.strip():
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            raise SignatureError(f"Malformed line in SHA256SUMS.txt: {line!r}")
+        digest, rel_name = parts
+        if not SHA256_RE.fullmatch(digest):
+            raise SignatureError(f"Invalid digest in SHA256SUMS.txt for {rel_name!r}")
+        validate_rel_posix_path(rel_name)
+        if rel_name in recorded_sums:
+            raise SignatureError(f"Duplicate entry in SHA256SUMS.txt: {rel_name!r}")
+        recorded_sums[rel_name] = digest
+
+    actual_files = {
+        p.relative_to(resolved_catalog).as_posix()
+        for p in resolved_catalog.rglob("*")
+        if p.is_file()
+        and p.relative_to(resolved_catalog).as_posix() not in ("SHA256SUMS.txt", "verification.json")
+    }
+    if set(recorded_sums.keys()) != actual_files:
+        missing = sorted(actual_files - set(recorded_sums.keys()))
+        extra = sorted(set(recorded_sums.keys()) - actual_files)
+        raise SignatureError(f"SHA256SUMS.txt mismatch: missing={missing}, extra={extra}")
+
+    for rel_name, expected_digest in sorted(recorded_sums.items()):
+        actual_digest = sha256_digest(resolved_catalog / rel_name)
+        if actual_digest != expected_digest:
+            raise SignatureError(f"Checksum mismatch for {rel_name}")
+
+    catalog = load_verified_catalog(resolved_catalog, trusted_public_key)
+    packages = catalog.get("packages")
+    if not isinstance(packages, list) or not packages:
+        raise SignatureError("Signed catalog contains no packages")
+
+    declared_artifacts = {
+        "catalog.json",
+        "catalog.json.sig",
+        "repository-public.pem",
+        "repository-public.sha256",
+    }
+    for pkg in packages:
+        pkg_id = pkg["id"]
+        if pkg.get("category") not in CATEGORY_LABELS:
+            raise SignatureError(f"Package {pkg_id} missing valid category")
+        nav = pkg.get("navigation")
+        if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
+            raise SignatureError(f"Package {pkg_id} missing valid navigation metadata")
+        declared_artifacts.add(pkg["bundle"])
+        declared_artifacts.add(pkg["signature"])
+        if pkg.get("icon"):
+            declared_artifacts.add(pkg["icon"])
+        bundle_file = resolved_catalog / pkg["bundle"]
+        sig_file = resolved_catalog / pkg["signature"]
+        if sha256_digest(bundle_file) != pkg["sha256"]:
+            raise SignatureError(f"Catalog sha256 mismatch for bundle {pkg['bundle']}")
+        verify_detached(bundle_file, sig_file, trusted_public_key)
+
+    if declared_artifacts != actual_files:
+        undeclared = sorted(actual_files - declared_artifacts)
+        missing_decl = sorted(declared_artifacts - actual_files)
+        raise SignatureError(
+            f"Catalog declared artifacts mismatch: undeclared={undeclared}, missing={missing_decl}"
+        )
+
+    return {
+        "catalog": catalog,
+        "packages": packages,
+        "publicKeySha256": trusted_fp,
+        "fileCount": len(actual_files),
+    }

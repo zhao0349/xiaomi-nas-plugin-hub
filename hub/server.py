@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .diagnostics import build_diagnostics_filename, collect_diagnostics
 from .installer import HubError, HubInstaller
 from .signing import find_openssl
 from .native_entry import MANAGED_APP_BRIDGES, page_request
@@ -1149,6 +1150,51 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         {"ok": False, "errorCode": exc.code or "PLUGIN_INFO_FAILED", "error": str(exc)},
                     )
                 return
+            if req_path == "/api/diagnostics":
+                session = self._require_auth(mutate=False)
+                if not session:
+                    return
+                qmap = parse_qs(parsed_raw.query, keep_blank_values=True)
+                unknown_keys = sorted(set(qmap.keys()) - {"includeLogs"})
+                if unknown_keys:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "errorCode": "INVALID_REQUEST",
+                            "error": f"不支持的诊断查询参数: {', '.join(unknown_keys)}",
+                        },
+                    )
+                    return
+                raw_inc = (qmap.get("includeLogs") or ["0"])[-1].strip().lower()
+                if raw_inc in ("", "0", "false"):
+                    include_logs = False
+                elif raw_inc in ("1", "true"):
+                    include_logs = True
+                else:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "errorCode": "INVALID_REQUEST",
+                            "error": "includeLogs 参数仅接受 0/1 或 true/false",
+                        },
+                    )
+                    return
+                report = collect_diagnostics(
+                    installer=self.hub_server.installer,
+                    include_logs=include_logs,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "preview": self.hub_server.dev,
+                        "filename": build_diagnostics_filename(report.get("generatedAt")),
+                        "diagnostics": report,
+                    },
+                )
+                return
 
             if req_path.startswith("/catalog/icons/"):
                 target = self._resolve_static(
@@ -1639,7 +1685,7 @@ def main(argv: list[str] | None = None) -> int:
         "--public-key",
         type=Path,
         default=Path(
-            os.environ.get("PUBLIC_KEY", "").strip() or "/data/plugin/plugin-hub/catalog/repository-public.pem"
+            os.environ.get("PUBLIC_KEY", "").strip() or "/data/plugin/plugin-hub/trusted-repository-public.pem"
         ),
     )
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "").strip() or "/"))

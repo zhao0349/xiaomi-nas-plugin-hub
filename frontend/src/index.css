@@ -260,6 +260,64 @@ textarea {
   flex-shrink: 0;
 }
 
+.hg-btn-topbar-compact {
+  width: 36px;
+  min-width: 36px;
+  padding: 0;
+  justify-content: center;
+}
+
+.hg-topbar-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.hg-topbar-menu-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 196px;
+  padding: 8px;
+  border-radius: 14px;
+  background: var(--surface-glass-3);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 80;
+}
+
+@supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
+  .hg-topbar-menu-popover {
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+  }
+}
+
+.hg-menu-theme-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 6px 6px;
+}
+
+.hg-menu-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.hg-menu-theme-switch {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.hg-menu-theme-switch .hg-theme-btn {
+  flex: 1 1 0;
+  width: auto;
+}
+
 /* ============================================================================
  * 3-State Theme Switch (Auto / Light / Dark)
  * ============================================================================ */
@@ -278,9 +336,10 @@ textarea {
 .hg-theme-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  width: 30px;
   height: 30px;
-  padding: 0 10px;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
@@ -2125,7 +2184,6 @@ textarea {
     flex-shrink: 0;
   }
 
-  .hg-theme-btn-text,
   .hg-refresh-text,
   .hg-topbar-btn-label {
     display: none;
@@ -2178,6 +2236,7 @@ textarea {
   .hg-btn.hg-btn-refresh,
   .hg-btn.hg-btn-topbar-compact {
     width: 34px;
+    min-width: 34px;
     min-height: 34px;
     height: 34px;
     padding: 0;
@@ -3099,3 +3158,60 @@ html {
   margin-bottom: 6px;
 }
 
+/* ============================================================================
+ * P2-B Allowlist Diagnostics Export Modal
+ * ============================================================================ */
+
+.hg-diagnostics-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-diagnostics-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+}
+
+.hg-diagnostics-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.hg-diagnostics-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.hg-diagnostics-preview {
+  margin: 0;
+  padding: 12px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}

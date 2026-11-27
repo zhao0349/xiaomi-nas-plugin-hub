@@ -29,12 +29,13 @@
 
 ## 3. 部署资源与原生入口撤下契约
 
-安装入口 [`hub/native_entry.py`](../hub/native_entry.py) 支持 `--user-id`、`--catalog` 与 `--root`（隔离目录验证）；启动服务与重载 Nginx 前须先通过配置校验。
+Hub 原生入口的首次部署、升级与修复统一且仅通过 `sh scripts/deploy.sh install|upgrade|repair` 执行（由 [`hub/deploy.py`](../hub/deploy.py) 在互斥锁保护下完成带外信任锚核验与目录签名/摘要校验后，内部调用 [`hub/native_entry.py`](../hub/native_entry.py) 执行部署，支持 `--root` 隔离目录验证）；`python3 -m hub.native_entry` CLI 仅保留用于 `--withdraw` 撤下入口，所有未传入 `--withdraw` 的 CLI 调用均会被拒绝（不再提供独立 CLI 安装路径）。启动服务与重载 Nginx 前须先通过配置校验。
 
 | 资源路径 | 用途 |
 | --- | --- |
 | `/data/plugin/plugin-hub/current/` | 本项目运行代码、Web 页面与 CGI 脚本 |
 | `/data/plugin/plugin-hub/catalog/` | 经验签的公开签名目录（不含签名私钥） |
+| `/data/plugin/plugin-hub/trusted-repository-public.pem` | 独立固定的仓库签名公钥信任锚（`0644`） |
 | `/data/plugin/plugin-hub/native-entry.json` | 统一 Hub 原生入口元数据描述（`0644`） |
 | `/data/plugin/plugin-hub/native-projections.json` | 当前已固定的第一方插件投影元数据集合（`0644`，按需同步） |
 | `/data/plugin/plugin-hub/native-access.json` | 账号访问白名单（`0600`） |
@@ -45,7 +46,7 @@
 | `/data/plugin/www/icon/pluginhub.icon` 与各投影插件 `<iconName>` | 原生入口 PNG 图标（按 manifest `paths.iconName` 放置并在恢复时自动补齐） |
 | `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复入口与脚本 |
 
-> **撤下边界说明**：以下命令**仅用于撤下 Hub 原生入口、`native-projections.json` 投影列表及相关接入资源，不等同于完整卸载本项目或卸载全部业务插件**，也不会清理全部认证材料或删除全部运行数据。各受管插件状态文件（`state/<id>.json`）中保存的 `nativeProjected` 固定状态会一并保留；当设备仍存在受管插件安装状态记录时，`/etc/systemd/system/xiaomi-plugin-hub-restore.service` 将被保留，且后续重新执行 `python3 -m hub.native_entry --user-id <uid> --catalog <dir>` 重装 Hub 入口时会自动从既有受管状态重新同步 `native-projections.json`（并补齐缺失图标），无需等待下次开机恢复；完整卸载、数据保留与配置清理遵循独立的生命周期契约（见 [部署与回退计划](DEPLOYMENT.md) 与 [项目路线图](ROADMAP.md)）。
+> **撤下边界说明**：以下命令**仅用于撤下 Hub 原生入口、`native-projections.json` 投影列表及相关接入资源，不等同于完整卸载本项目或卸载全部业务插件**，也不会清理全部认证材料或删除全部运行数据。各受管插件状态文件（`state/<id>.json`）中保存的 `nativeProjected` 固定状态会一并保留；当设备仍存在受管插件安装状态记录时，会保留 `xiaomi-plugin-hub-restore.service`、对应的开机 cron 条目及 `boot-restore.sh`，以便重启后恢复这些插件，且后续通过 `sh scripts/deploy.sh install|upgrade|repair` 重装 Hub 入口时（内部调用 `native_entry.install()`）会自动从既有受管状态重新同步 `native-projections.json`（并补齐缺失图标），无需等待下次开机恢复；完整卸载、数据保留与配置清理遵循独立的生命周期契约（见 [部署与回退计划](DEPLOYMENT.md) 与 [项目路线图](ROADMAP.md)）。
 
 撤下操作仅作用于本项目专属接入资源，不回写或改写任何官方 `.list` 文件：
 

@@ -131,6 +131,8 @@ class NativeEntryTest(unittest.TestCase):
             tls_cert.write_text("CERT", encoding="utf-8")
             admin_tok = hub_base / "admin-token"
             admin_tok.write_text("admin-bootstrap-token-keep-me", encoding="utf-8")
+            trust_anchor = hub_base / "trusted-repository-public.pem"
+            trust_anchor.write_text("TRUSTED-PEM", encoding="utf-8")
             signing_key_file = hub_base / "session-signing.key"
             signing_key_file.write_bytes(b"k" * 32)
             sec_names = ("lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
@@ -178,6 +180,22 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertFalse(svc_unit.exists())
                 self.assertEqual(admin_tok.read_text(encoding="utf-8"), "admin-bootstrap-token-keep-me")
                 self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
+                self.assertTrue(trust_anchor.is_file())
+
+            with self.subTest("remove_trust_anchor_requires_withdraw_and_respects_symlink_guard"):
+                with self.assertRaises(SystemExit) as cm_ta:
+                    with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--remove-trust-anchor"]):
+                        native_entry_main()
+                self.assertEqual(cm_ta.exception.code, 2)
+                orig_is_symlink = Path.is_symlink
+                nginx_conf.write_text("entry\n", encoding="utf-8")
+                with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s: True if s == trust_anchor else orig_is_symlink(s)):
+                    with self.assertRaisesRegex(RuntimeError, "Refusing symlink"):
+                        withdraw(root, remove_trust_anchor=True)
+                self.assertTrue(nginx_conf.is_file())
+                with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--withdraw", "--remove-trust-anchor"]):
+                    native_entry_main()
+                self.assertFalse(trust_anchor.exists())
 
             with self.subTest("clean_security_reinstall_invalidates_prior_revoked_and_active_sessions"):
                 cat_dir, pub_key = build_sample_catalog(root / "cat")
@@ -291,6 +309,17 @@ class NativeEntryTest(unittest.TestCase):
                     self.assertEqual(body, b"")
 
             resp = conn.return_value.getresponse.return_value
+            with self.subTest("native_diagnostics_options"):
+                resp.status = 200
+                resp.getheaders.return_value = [("Content-Type", "application/json")]
+                resp.read.return_value = b"{}"
+                uri = "/plugin/10001/pluginhub/api/diagnostics"
+                env = {"USER": "u10001", "REQUEST_METHOD": "GET", "REQUEST_URI": uri + "?includeLogs=1"}
+                self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
+                self.assertEqual(conn.return_value.request.call_args.args[1],
+                                 "/plugin/u10001/pluginhub/api/diagnostics?includeLogs=1")
+                env["REQUEST_URI"] = uri + "?unexpected=1"
+                self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 400)
             with self.subTest("hub_post_strips_spoofed_headers_and_forwards_proxy_token"):
                 resp.status = 200
                 resp.getheaders.return_value = [("Content-Type", "application/json")]
@@ -711,6 +740,7 @@ class NativeEntryTest(unittest.TestCase):
     def test_boot_unit_contracts_and_restore_write_ahead_recovery(self) -> None:
         hub_unit = (REPO_ROOT / "adapters/hub-store/xiaomi-plugin-hub.service").read_text(encoding="utf-8")
         restore_unit = (REPO_ROOT / "adapters/hub-restore/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=PUBLIC_KEY=/data/plugin/plugin-hub/trusted-repository-public.pem", hub_unit)
         for text in (hub_unit, restore_unit):
             self.assertIn("RequiresMountsFor=/data", text)
             self.assertNotIn("Group=www-data", text)
@@ -864,6 +894,47 @@ class NativeEntryTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "Refusing symlink Hub state directory"):
                     install("u10001", nas_root, catalog)
+
+    def test_cli_rejects_non_withdraw_invocation_even_with_trust_anchor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_root = root / "nas"
+            nas_root.mkdir()
+            catalog = root / "catalog"
+            catalog.mkdir()
+            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            (catalog / "repository-public.pem").write_text("dummy", encoding="utf-8")
+
+            svc_path = nas_root / "etc/systemd/system/xiaomi-plugin-hub.service"
+            entry_path = nas_root / "data/plugin/plugin-hub/native-entry.json"
+            cli_cases = [
+                ["hub.native_entry", "--root", str(nas_root)],
+                ["hub.native_entry", "--user-id", "u10001", "--catalog", str(catalog), "--root", str(nas_root)],
+            ]
+
+            for cli_argv in cli_cases:
+                with self.assertRaises(SystemExit) as cm_missing:
+                    with patch.object(sys, "argv", cli_argv), patch("sys.stderr", io.StringIO()):
+                        native_entry_main()
+                self.assertEqual(cm_missing.exception.code, 2)
+                self.assertFalse(svc_path.exists())
+                self.assertFalse(entry_path.exists())
+
+            anchor = nas_root / "data/plugin/plugin-hub/trusted-repository-public.pem"
+            anchor.parent.mkdir(parents=True, exist_ok=True)
+            anchor.write_text("PINNED-PEM", encoding="utf-8")
+            installed_catalog_json = nas_root / "data/plugin/plugin-hub/catalog/catalog.json"
+            installed_catalog_json.parent.mkdir(parents=True, exist_ok=True)
+            installed_catalog_json.write_text('{"installed": true}', encoding="utf-8")
+
+            for cli_argv in cli_cases:
+                with self.assertRaises(SystemExit) as cm_pinned:
+                    with patch.object(sys, "argv", cli_argv), patch("sys.stderr", io.StringIO()):
+                        native_entry_main()
+                self.assertEqual(cm_pinned.exception.code, 2)
+                self.assertFalse(svc_path.exists())
+                self.assertFalse(entry_path.exists())
+                self.assertEqual(installed_catalog_json.read_text(encoding="utf-8"), '{"installed": true}')
 
 
 if __name__ == "__main__":
