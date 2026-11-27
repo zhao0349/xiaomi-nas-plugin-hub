@@ -59,6 +59,7 @@ import {
   resolveCreateSubfolderAttempt,
   resolveDockerContainersEmptyState,
   resolveDockerctlOverviewRequestTarget,
+  resolveDownloadTaskCardModel,
   resolveInitialWorkbenchExecutionMode,
   resolvePcBackupCompanionHealthOutcome,
   resolvePcBackupCompanionHealthUrl,
@@ -212,7 +213,12 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-banner"'));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-revoke-btn"'));
   assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: clamped })).includes('data-testid="docker-unconfirmed-compose-banner"'));
-  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'demo' })).includes('data-testid="docker-container-row-miot_central"'));
+  const dockerDemoHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'demo' }));
+  assert.ok(dockerDemoHtml.includes('data-testid="docker-container-row-miot_central"'));
+  assert.ok(dockerDemoHtml.includes('data-testid="docker-miot-protected-badge"'));
+  assert.ok(dockerDemoHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
+  assert.ok(dockerDemoHtml.includes('>系统核心<'));
+  assert.ok(!dockerDemoHtml.includes('系统核心容器 · 禁止停止或删除'));
 
   assert.deepEqual(
     resolveDockerctlOverviewRequestTarget('/index.html', '/C:/plugin/10001/pluginhub/apps/dockerctl/', 'dk-s'),
@@ -235,7 +241,97 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
   const qbLiveHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'live' }));
   assert.ok(qbLiveHtml.includes('data-testid="download-live-empty-state"'));
   assert.ok(!qbLiveHtml.includes('80 MiB/s'));
-  assert.ok(renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'demo' })).includes('80 MiB/s'));
+  const qbDemoHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'demo' }));
+  assert.ok(qbDemoHtml.includes('80 MiB/s'));
+  assert.ok(qbDemoHtml.includes('data-testid="download-copy-link-qb-task-1"'));
+  assert.ok(qbDemoHtml.includes('data-testid="download-task-badge-qb-task-1"'));
+  assert.ok(qbDemoHtml.includes('data-testid="download-task-uri-qb-task-1"'));
+  assert.ok(qbDemoHtml.includes('data-testid="download-task-savepath-qb-task-1"'));
+  assert.ok(qbDemoHtml.includes('>下载中<'));
+  assert.ok(qbDemoHtml.includes('>做种中<'));
+  assert.ok(qbDemoHtml.includes('>暂停中<'));
+  assert.ok(qbDemoHtml.includes('>92%<'));
+  assert.ok(qbDemoHtml.includes('2.43 GiB / 2.64 GiB'));
+  assert.equal((qbDemoHtml.match(/>92%</g) ?? []).length, 1);
+  assert.ok(!qbDemoHtml.includes('体积 2.64 GiB · 存储于'));
+
+  const mxDemoHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'motrix', executionMode: 'demo' }));
+  assert.ok(mxDemoHtml.includes('>已完成<'));
+  assert.ok(mxDemoHtml.includes('622 MiB / 648 MiB'));
+  assert.equal((mxDemoHtml.match(/>96%</g) ?? []).length, 1);
+
+  const downloadingModel = resolveDownloadTaskCardModel(
+    {
+      id: 'd1',
+      name: 'Ubuntu-24.04.iso',
+      sourceUri: 'https://example.org/Ubuntu-24.04.iso',
+      sizeText: '5.68 GB',
+      downloadedSizeText: '765.4 MB',
+      downloadSpeedText: '12.4 MiB/s',
+      uploadSpeedText: '1.1 MiB/s',
+      etaText: '下载进行中 (32%) · 正在检索 DHT 与 Tracker 节点',
+      percent: 32,
+      serverConfirmedCompleted: false,
+      status: 'transferring',
+      category: 'downloading',
+      savePath: '/nas/pool0/u10001/data/MediaLibrary',
+      peersText: '正在检索 DHT 与 Tracker 节点',
+    },
+    'qbittorrent',
+  );
+  assert.equal(downloadingModel.statusLabel, '下载中');
+  assert.equal(downloadingModel.percentText, '32%');
+  assert.equal(downloadingModel.percentTone, 'primary');
+  assert.equal(downloadingModel.sizeProgressText, '765.4 MB / 5.68 GB');
+  assert.equal(downloadingModel.activityText, '正在检索 DHT 与 Tracker 节点');
+  assert.equal(downloadingModel.canCopyLink, true);
+
+  const seedingModel = resolveDownloadTaskCardModel(
+    {
+      id: 'd2',
+      name: 'OpenWrt.tar.zst',
+      sourceUri: 'magnet:?xt=urn:btih:1234',
+      sizeText: '842 MiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '3.2 MiB/s',
+      etaText: '做种中 (分享率 2.40)',
+      percent: 100,
+      serverConfirmedCompleted: true,
+      status: 'completed',
+      category: 'completed',
+      engineStatus: 'uploading',
+      savePath: '/nas/pool0/u10001/data/WorkArchive',
+      peersText: '种子 19',
+    },
+    'qbittorrent',
+  );
+  assert.equal(seedingModel.statusLabel, '做种中');
+  assert.equal(seedingModel.percentText, '100%');
+  assert.equal(seedingModel.percentTone, 'success');
+  assert.equal(seedingModel.sizeProgressText, '842 MiB / 842 MiB');
+
+  const unresolvedModel = resolveDownloadTaskCardModel(
+    {
+      id: 'd3',
+      name: 'Pending.bin',
+      sizeText: '待解析',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '已手动暂停',
+      percent: 0,
+      serverConfirmedCompleted: false,
+      status: 'paused',
+      category: 'stopped',
+      savePath: '/nas/pool0/u10001/data',
+      peersText: '',
+    },
+    'motrix',
+  );
+  assert.equal(unresolvedModel.statusLabel, '暂停中');
+  assert.equal(unresolvedModel.sizeProgressText, '0 B / 待解析');
+  assert.equal(unresolvedModel.activityText, '');
+  assert.equal(unresolvedModel.sourceUri, null);
+  assert.equal(unresolvedModel.canCopyLink, false);
 });
 
 test('CloudSync App ID verify, live isolation, dual-level logout recovery, and exception routing', () => {

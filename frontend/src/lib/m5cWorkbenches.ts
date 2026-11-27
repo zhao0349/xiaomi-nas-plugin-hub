@@ -1214,7 +1214,11 @@ export const DOWNLOAD_FILTER_OPTIONS: readonly { value: DownloadTaskFilter; labe
 export interface DownloadTaskItem {
   id: string;
   name: string;
+  sourceUri?: string;
   sizeText: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  downloadedSizeText?: string;
   downloadSpeedText: string;
   uploadSpeedText: string;
   etaText: string;
@@ -1222,8 +1226,165 @@ export interface DownloadTaskItem {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   category: 'downloading' | 'completed' | 'stopped';
+  engineStatus?: string;
   savePath: string;
   peersText: string;
+}
+
+export type DownloadTaskBadgeTone = 'primary' | 'success' | 'warning' | 'danger' | 'neutral';
+
+export interface DownloadTaskCardModel {
+  statusLabel: string;
+  statusTone: DownloadTaskBadgeTone;
+  percent: number;
+  widthPercent: number;
+  percentText: string;
+  percentTone: 'primary' | 'success' | 'warning' | 'danger';
+  isIndeterminateConfirm: boolean;
+  sizeProgressText: string;
+  activityText: string;
+  sourceUri: string | null;
+  canCopyLink: boolean;
+}
+
+function formatCompactBytes(bytes: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(bytes) ? bytes : 0));
+  if (safe < 1024) {
+    return `${safe} B`;
+  }
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let val = safe;
+  for (const unit of units) {
+    val /= 1024;
+    if (val < 1024 || unit === units[units.length - 1]) {
+      return `${val.toFixed(1)} ${unit}`;
+    }
+  }
+  return `${safe} B`;
+}
+
+function isSeedingDownloadTask(
+  task: DownloadTaskItem,
+  providerId: 'qbittorrent' | 'motrix',
+): boolean {
+  if (providerId !== 'qbittorrent' || task.serverConfirmedCompleted !== true) {
+    return false;
+  }
+  const eng = (task.engineStatus ?? '').trim().toLowerCase();
+  if (['uploading', 'stalledup', 'forcedup', 'queuedup', 'seeding'].includes(eng)) {
+    return true;
+  }
+  if ((task.etaText ?? '').includes('做种')) {
+    return true;
+  }
+  const ul = (task.uploadSpeedText ?? '').trim();
+  return Boolean(ul && ul !== '0 B/s' && ul !== '0B/s');
+}
+
+function isRedundantActivitySegment(segment: string): boolean {
+  const s = segment.trim();
+  if (!s) {
+    return true;
+  }
+  if (/^\d+(?:\.\d+)?%$/.test(s)) {
+    return true;
+  }
+  if (/^下载进行中(?:\s*\(\d+%\))?$/.test(s)) {
+    return true;
+  }
+  if (/^(?:已暂停|已手动暂停|暂停中|下载中|传输中|已完成|已确认)$/.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveDownloadTaskCardModel(
+  task: DownloadTaskItem,
+  providerId: 'qbittorrent' | 'motrix',
+): DownloadTaskCardModel {
+  const clamped = Math.max(
+    0,
+    Math.min(100, Math.round(Number.isFinite(task.percent) ? task.percent : 0)),
+  );
+  const progress = resolveTaskProgressPresentation(
+    clamped,
+    task.serverConfirmedCompleted,
+    task.status,
+  );
+
+  let statusLabel = '下载中';
+  let statusTone: DownloadTaskBadgeTone = 'primary';
+  if (task.status === 'error') {
+    statusLabel = '异常';
+    statusTone = 'danger';
+  } else if (task.status === 'paused') {
+    statusLabel = '暂停中';
+    statusTone = 'warning';
+  } else if (task.serverConfirmedCompleted === true) {
+    statusLabel = isSeedingDownloadTask(task, providerId) ? '做种中' : '已完成';
+    statusTone = 'success';
+  } else if (progress.isIndeterminateConfirm || task.status === 'confirming') {
+    statusLabel = '校验中';
+    statusTone = 'primary';
+  } else if ((task.status as string) === 'queued') {
+    statusLabel = '队列中';
+    statusTone = 'neutral';
+  }
+
+  const rawTotalText = (task.sizeText ?? '').trim();
+  const totalText = rawTotalText && rawTotalText !== '--' ? rawTotalText : '待解析';
+  const rawDlBytes = typeof task.downloadedBytes === 'number' && Number.isFinite(task.downloadedBytes)
+    ? Math.max(0, task.downloadedBytes)
+    : undefined;
+  const rawTotalBytes = typeof task.totalBytes === 'number' && Number.isFinite(task.totalBytes)
+    ? Math.max(0, task.totalBytes)
+    : undefined;
+  let downloadedText = (task.downloadedSizeText ?? '').trim();
+  if (!downloadedText) {
+    if (task.serverConfirmedCompleted === true && totalText !== '待解析') {
+      downloadedText = totalText;
+    } else if (rawDlBytes !== undefined && rawDlBytes > 0) {
+      downloadedText = formatCompactBytes(rawDlBytes);
+    } else if (rawTotalBytes !== undefined && rawTotalBytes > 0 && progress.percent > 0) {
+      downloadedText = formatCompactBytes(Math.round((progress.percent / 100) * rawTotalBytes));
+    } else {
+      downloadedText = '0 B';
+    }
+  }
+  const resolvedTotalText =
+    totalText === '待解析' && rawTotalBytes !== undefined && rawTotalBytes > 0
+      ? formatCompactBytes(rawTotalBytes)
+      : totalText;
+
+  const sizeProgressText = `${downloadedText} / ${resolvedTotalText}`;
+
+  const rawParts = [task.etaText ?? '', task.peersText ?? '']
+    .flatMap((chunk) => chunk.split('·'))
+    .map((s) => s.trim())
+    .filter((s) => !isRedundantActivitySegment(s));
+  const uniqueParts: string[] = [];
+  for (const part of rawParts) {
+    if (!uniqueParts.includes(part)) {
+      uniqueParts.push(part);
+    }
+  }
+
+  const cleanSource = (task.sourceUri ?? '').trim();
+  const sourceUri = cleanSource.length > 0 ? cleanSource : null;
+
+  return {
+    statusLabel,
+    statusTone,
+    percent: progress.percent,
+    widthPercent: progress.widthPercent,
+    percentText: `${progress.percent}%`,
+    percentTone: progress.tone,
+    isIndeterminateConfirm: progress.isIndeterminateConfirm,
+    sizeProgressText,
+    activityText: uniqueParts.join(' · '),
+    sourceUri,
+    canCopyLink: Boolean(sourceUri),
+  };
 }
 
 export function filterDownloadTasks(

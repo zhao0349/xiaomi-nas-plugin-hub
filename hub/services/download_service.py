@@ -2178,10 +2178,29 @@ class DownloadBackend:
 
     @staticmethod
     def _public_task_view(task: dict[str, Any]) -> dict[str, Any]:
+        dl_bytes = max(0, _safe_int(task.get("downloadedBytes"), 0))
+        total_bytes = max(
+            0,
+            _safe_int(task.get("totalBytes"), _safe_int(task.get("expectedBytes"), 0)),
+        )
+        size_text = str(task.get("sizeText") or "--")
+        raw_dl_text = task.get("downloadedSizeText")
+        if isinstance(raw_dl_text, str) and raw_dl_text.strip():
+            dl_text = raw_dl_text.strip()
+        elif dl_bytes > 0:
+            dl_text = _format_bytes_compact(dl_bytes)
+        elif bool(task.get("serverConfirmedCompleted")) and size_text not in ("", "--", "待解析"):
+            dl_text = size_text
+        else:
+            dl_text = "0 B"
         return {
             "id": task["id"],
             "name": task["name"],
-            "sizeText": task.get("sizeText", "--"),
+            "sourceUri": str(task.get("sourceUri") or ""),
+            "sizeText": size_text,
+            "downloadedBytes": dl_bytes,
+            "totalBytes": total_bytes,
+            "downloadedSizeText": dl_text,
             "downloadSpeedText": task.get("downloadSpeedText", "0 B/s"),
             "uploadSpeedText": task.get("uploadSpeedText", "0 B/s"),
             "etaText": task.get("etaText", "等待连接节点"),
@@ -2189,6 +2208,7 @@ class DownloadBackend:
             "serverConfirmedCompleted": bool(task.get("serverConfirmedCompleted", False)),
             "status": task.get("status", "queued"),
             "category": task.get("category", "downloading"),
+            "engineStatus": str(task.get("engineStatus") or ""),
             "savePath": task["savePath"],
             "peersText": task.get("peersText", "等待节点响应"),
         }
@@ -2271,10 +2291,14 @@ class DownloadBackend:
         task.pop("verifiedFileStats", None)
         task["sizeText"] = _format_bytes_compact(verified_total)
         task["expectedBytes"] = verified_total
+        task["totalBytes"] = verified_total
+        task["downloadedBytes"] = verified_total
+        task["downloadedSizeText"] = _format_bytes_compact(verified_total)
         task["percent"] = 100
         task["serverConfirmedCompleted"] = True
         task["status"] = "completed"
         task["category"] = "completed"
+        task["engineStatus"] = str(engine_state.get("status") or "").lower()
         task["downloadSpeedText"] = "0 B/s"
         task["uploadSpeedText"] = _format_speed_compact(max(0, _safe_int(engine_state.get("uploadSpeed"), 0)))
         task["etaText"] = "已完成落盘完整性校验"
@@ -2571,6 +2595,7 @@ class DownloadBackend:
 
                     if total_bytes > 0:
                         task["sizeText"] = _format_bytes_compact(total_bytes)
+                        task["totalBytes"] = total_bytes
 
                     if engine_done:
                         try:
@@ -2583,9 +2608,16 @@ class DownloadBackend:
                                 raise
                             # Type B invariant: engine finished receiving pieces, awaiting valid on-disk verification
                             task["percent"] = 100
+                            task["downloadedBytes"] = total_bytes
+                            task["downloadedSizeText"] = (
+                                _format_bytes_compact(total_bytes)
+                                if total_bytes > 0
+                                else str(task.get("sizeText") or "--")
+                            )
                             task["serverConfirmedCompleted"] = False
                             task["status"] = "confirming"
                             task["category"] = "downloading"
+                            task["engineStatus"] = str(engine_state.get("status") or "").lower()
                             task["downloadSpeedText"] = "0 B/s"
                             task["uploadSpeedText"] = _format_speed_compact(ul_speed)
                             task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
@@ -2612,6 +2644,9 @@ class DownloadBackend:
                         continue
 
                     task["percent"] = pct
+                    task["downloadedBytes"] = dl_bytes
+                    task["downloadedSizeText"] = _format_bytes_compact(dl_bytes)
+                    task["engineStatus"] = eng_status
                     task["downloadSpeedText"] = _format_speed_compact(dl_speed)
                     task["uploadSpeedText"] = _format_speed_compact(ul_speed)
                     if eng_status:
@@ -2630,7 +2665,7 @@ class DownloadBackend:
                             rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
                             task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
                         else:
-                            task["etaText"] = f"下载进行中 ({pct}%)"
+                            task["etaText"] = "等待传输速率"
                     if task != task_prev:
                         dirty = True
                 except SecurityBoundaryError as exc:
@@ -2872,6 +2907,9 @@ class DownloadBackend:
                 "sourceUri": valid_uri,
                 "sizeText": "待解析",
                 "expectedBytes": 0,
+                "totalBytes": 0,
+                "downloadedBytes": 0,
+                "downloadedSizeText": "0 B",
                 "createdAtNs": created_at_ns,
                 "preexistingTarget": preexisting_target,
                 "downloadSpeedText": "0 B/s",
@@ -2881,6 +2919,7 @@ class DownloadBackend:
                 "serverConfirmedCompleted": False,
                 "status": "transferring",
                 "category": "downloading",
+                "engineStatus": "",
                 "savePath": norm_save_path,
                 "peersText": peers_default,
             }
@@ -3082,6 +3121,12 @@ class DownloadBackend:
                 task["sizeText"] = size_text
             if expected_bytes is not None:
                 task["expectedBytes"] = max(0, int(expected_bytes))
+                task["totalBytes"] = max(0, int(expected_bytes))
+            eff_total = max(0, _safe_int(task.get("totalBytes"), _safe_int(task.get("expectedBytes"), 0)))
+            if eff_total > 0:
+                dl_bytes = eff_total if clamped >= 100 else int(round((clamped / 100.0) * eff_total))
+                task["downloadedBytes"] = dl_bytes
+                task["downloadedSizeText"] = _format_bytes_compact(dl_bytes)
             task["downloadSpeedText"] = download_speed_text
             task["uploadSpeedText"] = upload_speed_text
             if clamped >= 100:
@@ -3094,7 +3139,7 @@ class DownloadBackend:
                 task["serverConfirmedCompleted"] = False
                 task["status"] = "transferring"
                 task["category"] = "downloading"
-                task["etaText"] = f"下载进行中 ({clamped}%)"
+                task["etaText"] = "传输中"
             try:
                 self._persist_locked()
             except Exception:

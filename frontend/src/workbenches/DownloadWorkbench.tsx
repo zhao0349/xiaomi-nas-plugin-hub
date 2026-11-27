@@ -29,7 +29,7 @@ import {
   formatWorkbenchMutationFeedback,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
-  resolveTaskProgressPresentation,
+  resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
@@ -79,7 +79,12 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
   {
     id: 'qb-task-1',
     name: 'Ubuntu-24.04.2-live-server-arm64.iso',
+    sourceUri:
+      'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.2-live-server-arm64.iso&tr=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce',
     sizeText: '2.64 GiB',
+    downloadedBytes: 2610131927,
+    totalBytes: 2834678415,
+    downloadedSizeText: '2.43 GiB',
     downloadSpeedText: '38.4 MiB/s',
     uploadSpeedText: '4.2 MiB/s',
     etaText: '剩余 12 秒',
@@ -93,7 +98,10 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
   {
     id: 'qb-task-2',
     name: 'Xiaomi-NAS-4K-HDR-Demo-Reel-2026.mkv',
+    sourceUri:
+      'magnet:?xt=urn:btih:4c1d9e02aa7182f53a440d2109b8d47c9987a01b&dn=Xiaomi-NAS-4K-HDR-Demo-Reel-2026.mkv',
     sizeText: '18.50 GiB',
+    downloadedSizeText: '18.50 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '1.8 MiB/s',
     etaText: '正在校验分片哈希',
@@ -107,21 +115,28 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
   {
     id: 'qb-task-3',
     name: 'OpenWrt-24.10-SDK-aarch64_cortex-a53.tar.zst',
+    sourceUri:
+      'magnet:?xt=urn:btih:91c22f10bb7e54308c9d7a2f1e08446c88a1c309&dn=OpenWrt-24.10-SDK-aarch64_cortex-a53.tar.zst',
     sizeText: '842 MiB',
+    downloadedSizeText: '842 MiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '6.1 MiB/s',
-    etaText: '做种中 (分享率 2.40)',
+    etaText: '分享率 2.40',
     percent: 100,
     serverConfirmedCompleted: true,
     status: 'completed',
     category: 'completed',
+    engineStatus: 'uploading',
     savePath: '/nas/pool0/u10001/data/WorkArchive',
     peersText: '种子 19 · 用户 5',
   },
   {
     id: 'qb-task-4',
     name: 'Blender-4.4-Studio-Assets-Bundle.zip',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/assets/blender/Blender-4.4-Studio-Assets-Bundle.zip',
     sizeText: '6.10 GiB',
+    downloadedSizeText: '2.81 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '已手动暂停',
@@ -138,7 +153,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   {
     id: 'mx-task-1',
     name: 'Debian-13-Trixie-arm64-netinst.iso',
+    sourceUri:
+      'https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/Debian-13-Trixie-arm64-netinst.iso',
     sizeText: '648 MiB',
+    downloadedSizeText: '622 MiB',
     downloadSpeedText: '52.0 MiB/s',
     uploadSpeedText: '0 B/s',
     etaText: '剩余 4 秒 (16 线程 RPC)',
@@ -152,7 +170,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   {
     id: 'mx-task-2',
     name: 'MiHome-Local-Firmware-Archive-2026Q1.tar.gz',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/firmware/MiHome-Local-Firmware-Archive-2026Q1.tar.gz',
     sizeText: '4.12 GiB',
+    downloadedSizeText: '4.12 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '正在合并 Aria2 分片文件',
@@ -166,7 +187,10 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
   {
     id: 'mx-task-3',
     name: 'DaVinci-Resolve-Studio-Sample-LUTs.7z',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/media/DaVinci-Resolve-Studio-Sample-LUTs.7z',
     sizeText: '1.28 GiB',
+    downloadedSizeText: '1.28 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '已完成落盘校验',
@@ -175,12 +199,15 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     status: 'completed',
     category: 'completed',
     savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: '已完成 · SHA-256 一致',
+    peersText: 'SHA-256 一致',
   },
   {
     id: 'mx-task-4',
     name: 'Lossless-Classical-Symphony-Collection.flac.tar',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/audio/Lossless-Classical-Symphony-Collection.flac.tar',
     sizeText: '9.40 GiB',
+    downloadedSizeText: '2.91 GiB',
     downloadSpeedText: '0 B/s',
     uploadSpeedText: '0 B/s',
     etaText: '队列已停止',
@@ -189,7 +216,7 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     status: 'paused',
     category: 'stopped',
     savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: '已暂停 · 保留断点会话',
+    peersText: '保留断点会话',
   },
 ];
 
@@ -919,6 +946,46 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNotice(feedback.message);
   };
 
+  const handleCopyTaskLink = async (
+    task: DownloadTaskItem,
+    sourceUri: string | null,
+  ) => {
+    if (!sourceUri) {
+      setNotice(`任务「${task.name}」未记录原始下载链接。`);
+      return;
+    }
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(sourceUri);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = sourceUri;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setNotice(`已复制「${task.name}」的下载链接`);
+    } else {
+      setNotice(`当前环境不支持一键写入剪贴板，请鼠标悬浮或手动复制「${task.name}」的下载链接。`);
+    }
+  };
+
   const handleAddDownloadTask = async () => {
     const trimmed = magnetOrUrl.trim();
     if (!trimmed) {
@@ -966,7 +1033,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const created: DownloadTaskItem = {
       id: `${providerId}-task-${Date.now()}`,
       name: safeName,
+      sourceUri: trimmed,
       sizeText: '1.92 GiB',
+      downloadedSizeText: '354 MiB',
       downloadSpeedText: '31.5 MiB/s',
       uploadSpeedText: isQb ? '2.4 MiB/s' : '0 B/s',
       etaText: '剩余 48 秒',
@@ -1294,98 +1363,143 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </div>
           ) : null}
           {visibleTasks.map((task) => {
-            const progress = resolveTaskProgressPresentation(
-              task.percent,
-              task.serverConfirmedCompleted,
-              task.status,
-            );
+            const model = resolveDownloadTaskCardModel(task, providerId);
             return (
               <div
                 key={task.id}
-                className="hg-dm-drive-card"
+                className="hg-dm-drive-card hg-dl-task-card"
                 data-testid={`download-task-card-${task.id}`}
               >
-                <div className="hg-dm-drive-head">
-                  <div className="hg-dm-drive-title-group">
-                    <span className="hg-dm-drive-dev">{task.name}</span>
-                    <span className="hg-dm-drive-model hg-tabular-nums">
-                      体积 {task.sizeText} · 存储于 {task.savePath}
-                    </span>
+                <div className="hg-dl-task-top">
+                  <div className="hg-dl-task-main">
+                    <div className="hg-dl-task-header">
+                      <span
+                        className={`hg-dl-status-badge is-${model.statusTone}`}
+                        data-testid={`download-task-badge-${task.id}`}
+                      >
+                        {model.statusLabel}
+                      </span>
+                      <span
+                        className="hg-dl-task-title"
+                        title={task.name}
+                        data-testid={`download-task-title-${task.id}`}
+                      >
+                        {task.name}
+                      </span>
+                    </div>
+
+                    <div className="hg-dl-task-metrics hg-tabular-nums">
+                      <span>
+                        ↓ {task.downloadSpeedText} · ↑ {task.uploadSpeedText}
+                      </span>
+                      <span>·</span>
+                      <span data-testid={`download-task-size-${task.id}`}>
+                        {model.sizeProgressText}
+                      </span>
+                      {model.activityText ? (
+                        <>
+                          <span>·</span>
+                          <span>{model.activityText}</span>
+                        </>
+                      ) : null}
+                    </div>
+
+                    <div className="hg-dl-task-path-row hg-tabular-nums">
+                      <span
+                        className="hg-dl-path-text"
+                        title={model.sourceUri ?? undefined}
+                        data-testid={`download-task-uri-${task.id}`}
+                      >
+                        下载地址：{model.sourceUri ?? '未记录'}
+                      </span>
+                    </div>
+
+                    <div className="hg-dl-task-path-row hg-tabular-nums">
+                      <span
+                        className="hg-dl-path-text"
+                        title={task.savePath}
+                        data-testid={`download-task-savepath-${task.id}`}
+                      >
+                        落盘路径：{task.savePath}
+                      </span>
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+
+                  <div className="hg-dl-task-side">
+                    <div className="hg-dl-task-actions">
+                      {model.isIndeterminateConfirm && executionMode === 'demo' ? (
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => handleConfirmVerify(task.id)}
+                          data-testid={`download-confirm-verify-${task.id}`}
+                        >
+                          模拟服务端确认
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm"
+                        disabled={!model.canCopyLink}
+                        onClick={() => void handleCopyTaskLink(task, model.sourceUri)}
+                        title={model.canCopyLink ? '复制完整下载链接' : '该任务未记录原始下载链接'}
+                        data-testid={`download-copy-link-${task.id}`}
+                      >
+                        复制下载链接
+                      </button>
+                      {!task.serverConfirmedCompleted ? (
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          disabled={mutationBusy}
+                          onClick={() => void handleTogglePauseResume(task.id)}
+                          data-testid={`download-toggle-pause-${task.id}`}
+                        >
+                          {task.category === 'stopped' ? '继续' : '暂停'}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                        disabled={mutationBusy}
+                        onClick={() => void handleDeleteTask(task.id)}
+                        data-testid={`download-delete-task-${task.id}`}
+                      >
+                        删除
+                      </button>
+                    </div>
+
                     <span
-                      className={`hg-dm-status-pill ${
-                        progress.tone === 'success'
+                      className={`hg-dm-status-pill hg-dl-percent-pill hg-tabular-nums ${
+                        model.percentTone === 'success'
                           ? 'hg-pill-ok'
-                          : progress.tone === 'warning'
+                          : model.percentTone === 'warning'
                             ? 'hg-pill-warn'
-                            : 'hg-pill-system'
+                            : model.percentTone === 'danger'
+                              ? 'hg-pill-danger'
+                              : 'hg-pill-system'
                       }`}
                       data-testid={`download-task-status-${task.id}`}
                     >
-                      {progress.statusText}
+                      {model.percentText}
                     </span>
-                    {progress.isIndeterminateConfirm && executionMode === 'demo' ? (
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => handleConfirmVerify(task.id)}
-                        data-testid={`download-confirm-verify-${task.id}`}
-                      >
-                        模拟服务端确认
-                      </button>
-                    ) : null}
-                    {!task.serverConfirmedCompleted ? (
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        disabled={mutationBusy}
-                        onClick={() => void handleTogglePauseResume(task.id)}
-                        data-testid={`download-toggle-pause-${task.id}`}
-                      >
-                        {task.category === 'stopped' ? '继续' : '暂停'}
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
-                      disabled={mutationBusy}
-                      onClick={() => void handleDeleteTask(task.id)}
-                      data-testid={`download-delete-task-${task.id}`}
-                    >
-                      删除
-                    </button>
                   </div>
                 </div>
 
-                <div className="hg-dm-docker-meta hg-tabular-nums">
-                  <span>↓ {task.downloadSpeedText}</span>
-                  <span>·</span>
-                  <span>↑ {task.uploadSpeedText}</span>
-                  <span>·</span>
-                  <span>{task.etaText}</span>
-                  <span>·</span>
-                  <span>{task.peersText}</span>
-                </div>
-
-                <div className="hg-progress-wrap">
-                  <div className="hg-progress-meta hg-tabular-nums">
-                    <span>落盘路径：{task.savePath}</span>
-                    <span>{progress.statusText}</span>
-                  </div>
-                  <div className="hg-progress-track">
-                    <div
-                      className={`hg-progress-fill ${
-                        progress.tone === 'success'
-                          ? 'hg-progress-tone-ok'
-                          : progress.tone === 'warning'
-                            ? 'hg-progress-tone-warn'
+                <div className="hg-progress-track">
+                  <div
+                    className={`hg-progress-fill ${
+                      model.percentTone === 'success'
+                        ? 'hg-progress-tone-ok'
+                        : model.percentTone === 'warning'
+                          ? 'hg-progress-tone-warn'
+                          : model.percentTone === 'danger'
+                            ? 'hg-progress-tone-danger'
                             : 'hg-progress-tone-primary'
-                      }`}
-                      style={{ width: `${progress.widthPercent}%` }}
-                      data-testid={`download-progress-fill-${task.id}`}
-                    />
-                  </div>
+                    }`}
+                    style={{ width: `${model.widthPercent}%` }}
+                    data-testid={`download-progress-fill-${task.id}`}
+                  />
                 </div>
               </div>
             );

@@ -1587,59 +1587,96 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               return (
                 <div
                   key={container.id}
-                  className={`hg-dm-docker-row ${isProtected ? 'is-system' : ''}`}
+                  className={`hg-dm-docker-row hg-docker-container-row ${isProtected ? 'is-system' : ''}`}
                   data-testid={`docker-container-row-${container.name}`}
                 >
-                  <div className="hg-dm-docker-main">
-                    <div className="hg-dm-docker-title-row">
-                      <label className="hg-check-label">
-                        <input
-                          type="checkbox"
-                          className="hg-check-input"
-                          checked={isChecked}
-                          disabled={isProtected}
-                          onChange={() => toggleSelectContainer(container.id)}
-                          aria-label={`选择容器 ${container.name}`}
-                        />
-                        <span className="hg-check-box" aria-hidden="true">
-                          {isChecked ? '✓' : ''}
-                        </span>
-                      </label>
-                      <span className="hg-dm-docker-name">{container.name}</span>
-                      <span
-                        className={`hg-dm-status-pill ${
-                          container.state === 'running'
-                            ? 'hg-pill-ok'
-                            : container.state === 'restarting'
-                              ? 'hg-pill-warn'
-                              : 'hg-pill-neutral'
-                        }`}
-                      >
-                        {container.state === 'running'
-                          ? '● 运行中'
-                          : container.state === 'restarting'
-                            ? '◌ 重启中'
-                            : '○ 已停止'}
-                      </span>
-                      {isProtected ? (
+                  <div className="hg-docker-container-col-main">
+                    <div className="hg-dm-docker-main">
+                      <div className="hg-dm-docker-title-row">
+                        <label className="hg-check-label">
+                          <input
+                            type="checkbox"
+                            className="hg-check-input"
+                            checked={isChecked}
+                            disabled={isProtected}
+                            onChange={() => toggleSelectContainer(container.id)}
+                            aria-label={`选择容器 ${container.name}`}
+                          />
+                          <span className="hg-check-box" aria-hidden="true">
+                            {isChecked ? '✓' : ''}
+                          </span>
+                        </label>
+                        <span className="hg-dm-docker-name">{container.name}</span>
                         <span
-                          className="hg-dm-status-pill hg-pill-system"
-                          data-testid="docker-miot-protected-badge"
+                          className={`hg-dm-status-pill ${
+                            container.state === 'running'
+                              ? 'hg-pill-ok'
+                              : container.state === 'restarting'
+                                ? 'hg-pill-warn'
+                                : 'hg-pill-neutral'
+                          }`}
                         >
-                          系统核心容器 · 禁止停止或删除
+                          {container.state === 'running'
+                            ? '● 运行中'
+                            : container.state === 'restarting'
+                              ? '◌ 重启中'
+                              : '○ 已停止'}
                         </span>
-                      ) : null}
+                        {isProtected ? (
+                          <span
+                            className="hg-dm-status-pill hg-pill-system"
+                            title="小米 NAS 系统核心容器，禁止停止或删除"
+                            data-testid="docker-miot-protected-badge"
+                          >
+                            系统核心
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="hg-dm-docker-meta hg-tabular-nums">
+                        <span>镜像：{container.image}</span>
+                        <span>·</span>
+                        <span>端口：{container.ports}</span>
+                        <span>·</span>
+                        <span>{container.statusText}</span>
+                      </div>
                     </div>
-                    <div className="hg-dm-docker-meta hg-tabular-nums">
-                      <span>镜像：{container.image}</span>
-                      <span>·</span>
-                      <span>端口：{container.ports}</span>
-                      <span>·</span>
-                      <span>{container.statusText}</span>
+
+                    <div className="hg-card-btn-pair">
+                      <button
+                        id={`docker-logs-btn-${container.name}`}
+                        type="button"
+                        className="hg-btn"
+                        onClick={() => setLogContainer(container)}
+                        data-testid={`docker-logs-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon name="terminal-log" size={15} />
+                        <span>日志</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hg-btn"
+                        disabled={isProtected || mutationBusy}
+                        onClick={() => void handleToggleContainerState(container)}
+                        data-testid={`docker-toggle-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon
+                          name={
+                            container.state === 'running' || container.state === 'restarting'
+                              ? 'pause'
+                              : 'play'
+                          }
+                          size={15}
+                        />
+                        <span>
+                          {container.state === 'running' || container.state === 'restarting'
+                            ? '停止'
+                            : '启动'}
+                        </span>
+                      </button>
                     </div>
                   </div>
 
-                  <div className="hg-dm-docker-stats hg-tabular-nums">
+                  <div className="hg-docker-container-col-stats hg-tabular-nums">
                     <div className="hg-dm-docker-stat-cell">
                       <span>CPU 占用</span>
                       <strong>
@@ -1653,7 +1690,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </div>
 
                   {/* Category III Dual-Line Restart Policy Picker */}
-                  <div style={{ minWidth: 240 }}>
+                  <div className="hg-docker-container-col-policy">
                     <AdaptivePicker
                       label="重启策略"
                       sheetTitle={`设置「${container.name}」重启策略`}
@@ -1664,40 +1701,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       onChange={(next) => void handleRestartPolicyChange(container.id, next)}
                       testId={`docker-restart-picker-${container.name}`}
                     />
-                  </div>
-
-                  <div className="hg-card-btn-pair">
-                    <button
-                      id={`docker-logs-btn-${container.name}`}
-                      type="button"
-                      className="hg-btn"
-                      onClick={() => setLogContainer(container)}
-                      data-testid={`docker-logs-btn-${container.name}`}
-                    >
-                      <HyperGlassIcon name="terminal-log" size={15} />
-                      <span>日志</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="hg-btn"
-                      disabled={isProtected || mutationBusy}
-                      onClick={() => void handleToggleContainerState(container)}
-                      data-testid={`docker-toggle-btn-${container.name}`}
-                    >
-                      <HyperGlassIcon
-                        name={
-                          container.state === 'running' || container.state === 'restarting'
-                            ? 'pause'
-                            : 'play'
-                        }
-                        size={15}
-                      />
-                      <span>
-                        {container.state === 'running' || container.state === 'restarting'
-                          ? '停止'
-                          : '启动'}
-                      </span>
-                    </button>
                   </div>
                 </div>
               );

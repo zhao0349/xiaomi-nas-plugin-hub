@@ -138,11 +138,19 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(_http_req(f"{base}/api/tasks", post_h, {"sourceUri": "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu.iso", "savePath": "/etc"})[0], 403)
 
                     self.assertEqual(_http_req(f"{base}/api/limits", post_h, {"downloadLimitMib": 150, "uploadLimitMib": 35})[1]["speedLimits"], {"downloadLimitMib": 150, "uploadLimitMib": 35})
-                    task = _http_req(f"{base}/api/tasks", post_h, {"sourceUri": "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04-arm64.iso", "savePath": "/nas/pool0/u10001/data/MediaLibrary"})[1]["task"]
+                    source_uri = "magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04-arm64.iso"
+                    task = _http_req(f"{base}/api/tasks", post_h, {"sourceUri": source_uri, "savePath": "/nas/pool0/u10001/data/MediaLibrary"})[1]["task"]
                     tid = task["id"]
+                    self.assertEqual(task["sourceUri"], source_uri)
+                    self.assertEqual((task["downloadedBytes"], task["totalBytes"], task["downloadedSizeText"]), (0, 0, "0 B"))
+
+                    p50 = backend.report_engine_progress(task_id=tid, percent=50, size_text="12 B", expected_bytes=12)
+                    self.assertEqual((p50["downloadedBytes"], p50["totalBytes"], p50["downloadedSizeText"]), (6, 12, "6 B"))
+                    self.assertNotIn("%", p50["etaText"])
 
                     p100 = backend.report_engine_progress(task_id=tid, percent=100, size_text="12 B", expected_bytes=12)
                     self.assertEqual((p100["status"], p100["serverConfirmedCompleted"]), ("confirming", False))
+                    self.assertEqual((p100["downloadedBytes"], p100["totalBytes"], p100["downloadedSizeText"]), (12, 12, "12 B"))
                     self.assertEqual(_http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})[0], 409)
 
                     media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
@@ -150,6 +158,7 @@ class DownloadBackendTest(unittest.TestCase):
                     payload_file.write_bytes(b"iso-bytes-12"); neighbor_file.write_bytes(b"precious-movie")
                     st_v, v_doc = _http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})
                     self.assertEqual((st_v, v_doc["task"]["serverConfirmedCompleted"], v_doc["task"]["status"], v_doc["task"]["category"]), (200, True, "completed", "completed"))
+                    self.assertEqual((v_doc["task"]["sourceUri"], v_doc["task"]["downloadedBytes"], v_doc["task"]["totalBytes"], v_doc["task"]["downloadedSizeText"]), (source_uri, 12, 12, "12 B"))
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=completed", get_h)[1]["tasks"]), 1)
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=stopped", get_h)[1]["tasks"]), 0)
 
