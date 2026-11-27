@@ -963,10 +963,10 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--user-id')
+    parser = argparse.ArgumentParser(
+        description='Withdraw Hub native entry resources (install/upgrade/repair via sh scripts/deploy.sh).'
+    )
     parser.add_argument('--root', type=Path, default=Path('/'))
-    parser.add_argument('--catalog', type=Path)
     parser.add_argument('--withdraw', action='store_true', help='Remove owned entry files after stopping the market service')
     parser.add_argument(
         '--clean-security',
@@ -983,27 +983,16 @@ def main() -> None:
         parser.error('--clean-security requires --withdraw')
     if args.remove_trust_anchor and not args.withdraw:
         parser.error('--remove-trust-anchor requires --withdraw')
-    if args.withdraw:
-        withdraw(
-            args.root,
-            clean_security=args.clean_security,
-            remove_trust_anchor=args.remove_trust_anchor,
-        )
-        return
-    if not args.user_id or not args.catalog:
-        parser.error('Installation requires --user-id and --catalog')
-    try:
-        base_dir, resolved_root = _assert_base_path_safe(args.root, action_label='installing Hub native entry')
-        anchor = base_dir / TRUSTED_PUBLIC_KEY_FILE
-        _assert_safe_child_target(anchor, resolved_root, 'Hub trust anchor')
-    except RuntimeError as exc:
-        parser.error(str(exc))
-    if not anchor.is_file():
+    if not args.withdraw:
         parser.error(
-            f'Pinned trust anchor not found at {anchor}; 首次安装请使用 '
-            '`sh scripts/deploy.sh install --user-id <uid> --catalog <dir> --public-key-sha256 <SHA256>`'
+            'Hub installation/upgrade/repair must use `sh scripts/deploy.sh install|upgrade|repair`; '
+            'hub.native_entry CLI only supports --withdraw'
         )
-    install(args.user_id, args.root, args.catalog)
+    withdraw(
+        args.root,
+        clean_security=args.clean_security,
+        remove_trust_anchor=args.remove_trust_anchor,
+    )
 
 
 def _assert_base_path_safe(root: Path, *, action_label: str) -> tuple[Path, Path]:

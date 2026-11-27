@@ -884,7 +884,7 @@ class NativeEntryTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Refusing symlink Hub state directory"):
                     install("u10001", nas_root, catalog)
 
-    def test_cli_install_requires_pinned_trust_anchor_without_writing_units(self) -> None:
+    def test_cli_rejects_non_withdraw_invocation_even_with_trust_anchor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nas_root = root / "nas"
@@ -896,36 +896,34 @@ class NativeEntryTest(unittest.TestCase):
 
             svc_path = nas_root / "etc/systemd/system/xiaomi-plugin-hub.service"
             entry_path = nas_root / "data/plugin/plugin-hub/native-entry.json"
-            cli_argv = ["hub.native_entry", "--user-id", "u10001", "--catalog", str(catalog), "--root", str(nas_root)]
+            cli_cases = [
+                ["hub.native_entry", "--root", str(nas_root)],
+                ["hub.native_entry", "--user-id", "u10001", "--catalog", str(catalog), "--root", str(nas_root)],
+            ]
 
-            with self.assertRaises(SystemExit) as cm_missing:
-                with patch.object(sys, "argv", cli_argv), patch("sys.stderr", io.StringIO()):
-                    native_entry_main()
-            self.assertEqual(cm_missing.exception.code, 2)
-            self.assertFalse(svc_path.exists())
-            self.assertFalse(entry_path.exists())
+            for cli_argv in cli_cases:
+                with self.assertRaises(SystemExit) as cm_missing:
+                    with patch.object(sys, "argv", cli_argv), patch("sys.stderr", io.StringIO()):
+                        native_entry_main()
+                self.assertEqual(cm_missing.exception.code, 2)
+                self.assertFalse(svc_path.exists())
+                self.assertFalse(entry_path.exists())
 
             anchor = nas_root / "data/plugin/plugin-hub/trusted-repository-public.pem"
             anchor.parent.mkdir(parents=True, exist_ok=True)
             anchor.write_text("PINNED-PEM", encoding="utf-8")
-            orig_is_symlink = Path.is_symlink
-            with patch.object(
-                Path,
-                "is_symlink",
-                autospec=True,
-                side_effect=lambda s: True if s == anchor else orig_is_symlink(s),
-            ):
-                with self.assertRaises(SystemExit) as cm_sym:
+            installed_catalog_json = nas_root / "data/plugin/plugin-hub/catalog/catalog.json"
+            installed_catalog_json.parent.mkdir(parents=True, exist_ok=True)
+            installed_catalog_json.write_text('{"installed": true}', encoding="utf-8")
+
+            for cli_argv in cli_cases:
+                with self.assertRaises(SystemExit) as cm_pinned:
                     with patch.object(sys, "argv", cli_argv), patch("sys.stderr", io.StringIO()):
                         native_entry_main()
-                self.assertEqual(cm_sym.exception.code, 2)
-            self.assertFalse(svc_path.exists())
-            self.assertFalse(entry_path.exists())
-
-            with patch.object(sys, "argv", cli_argv):
-                native_entry_main()
-            self.assertTrue(svc_path.is_file())
-            self.assertTrue(entry_path.is_file())
+                self.assertEqual(cm_pinned.exception.code, 2)
+                self.assertFalse(svc_path.exists())
+                self.assertFalse(entry_path.exists())
+                self.assertEqual(installed_catalog_json.read_text(encoding="utf-8"), '{"installed": true}')
 
 
 if __name__ == "__main__":

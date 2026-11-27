@@ -29,7 +29,7 @@
 
 ## 3. 部署资源与原生入口撤下契约
 
-Hub 原生入口的首次部署、升级与修复统一通过 `sh scripts/deploy.sh install|upgrade|repair`（由 [`hub/deploy.py`](../hub/deploy.py) 完成带外信任锚核验与目录验签后调用 [`hub/native_entry.py`](../hub/native_entry.py) 执行部署，支持 `--root` 隔离目录验证）；直接以 CLI 调用 `python3 -m hub.native_entry --user-id <uid> --catalog <dir>` 时若设备尚未固定 `/data/plugin/plugin-hub/trusted-repository-public.pem` 将被拒绝（该 CLI 主要保留用于 `--withdraw` 撤下入口）。启动服务与重载 Nginx 前须先通过配置校验。
+Hub 原生入口的首次部署、升级与修复统一且仅通过 `sh scripts/deploy.sh install|upgrade|repair` 执行（由 [`hub/deploy.py`](../hub/deploy.py) 在互斥锁保护下完成带外信任锚核验与目录签名/摘要校验后，内部调用 [`hub/native_entry.py`](../hub/native_entry.py) 执行部署，支持 `--root` 隔离目录验证）；`python3 -m hub.native_entry` CLI 仅保留用于 `--withdraw` 撤下入口，所有未传入 `--withdraw` 的 CLI 调用均会被拒绝（不再提供独立 CLI 安装路径）。启动服务与重载 Nginx 前须先通过配置校验。
 
 | 资源路径 | 用途 |
 | --- | --- |
