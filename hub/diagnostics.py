@@ -54,12 +54,14 @@ REVIEW_NOTICE = (
 
 _SECRET_FIELD = (
     r"password|passwd|secret|token|cookie|set-cookie|authorization|apikey|api_key|csrf|session|"
-    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token"
+    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token|"
+    r"pair_?code|device_?token|pairing_?bundle"
 )
 _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"""["'](?:{_SECRET_FIELD})["']\s*:""", re.IGNORECASE), "structured_secret"),
     (re.compile(r"-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|EC|RSA|OPENSSH|ENCRYPTED|CERTIFICATE)", re.IGNORECASE), "pem_block"),
     (re.compile(r"(?:^|[\s,{;])(?:cookie|set-cookie|authorization)\s*:", re.IGNORECASE), "raw_auth_header"),
+    (re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE), "pairing_bundle"),
     (
         re.compile(
             r"\bX-(?:Hub|DeviceManager|Dockerctl|Pcbackup|Motrix|Webdav|Qbittorrent|115sync|Aliyundrivesync)-Session\b"

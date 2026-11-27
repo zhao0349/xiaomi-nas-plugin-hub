@@ -605,8 +605,16 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
         dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
         pcb_b = PcBackupBackend(state_dir=root / "pcb_s", pool_mount=pool_mount, owner_id="u10001")
-        pcb_b.create_job(pc_name="Studio", source_path=r"D:\Workspace", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
-        pcb_srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", **kw_proxy)
+        pairing_doc = pcb_b.create_pairing(nas_url="https://127.0.0.1:18443", cert_sha256="b" * 64, label="Smoke")
+        import base64 as _b64
+        pair_code = json.loads(_b64.urlsafe_b64decode(pairing_doc["pairingBundle"].split(":", 1)[1] + "===").decode())["pairCode"]
+        exch_doc = pcb_b.exchange_pairing(
+            pair_code=pair_code,
+            device_name="Studio-PC",
+            authorized_sources=[{"sourceId": "src-studio", "displayName": "Workspace", "displayPath": r"D:\Workspace", "available": True, "revoked": False}],
+        )
+        pcb_b.create_job(device_id=exch_doc["deviceId"], source_id="src-studio", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
+        pcb_srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
         wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=lambda _b, a, **_k: (0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""))
         wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
@@ -878,7 +886,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card"); set_theme("light")
             snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
-            pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-wip-banner\"]') && !(document.body.innerText||'').includes('免填'))"))
+            pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-wip-banner\"]')?.textContent?.includes('PC 备份测试版') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填') && !(document.body.innerText||'').includes('19303'))"))
+            set_env(1440, 900, 1.0, False, "light")
+            cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-open-pairing-btn\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"pcbackup-pairing-dialog\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-generate-pairing-btn\"]')?.click()")
+            pairing_bundle_ok = wait_u("Boolean((document.querySelector('[data-testid=\"pcbackup-pairing-bundle-text\"]')?.value||'').startsWith('XMHUB-PAIR-V1:'))", 5.0)
+            pcbackup_wip_banner_ok = bool(pcbackup_wip_banner_ok and pairing_bundle_ok)
+            esc()
 
             summary = {
                 "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

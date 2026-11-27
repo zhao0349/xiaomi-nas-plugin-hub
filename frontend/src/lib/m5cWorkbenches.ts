@@ -905,244 +905,94 @@ export function sortDockerImages(
 }
 
 // ============================================================================
-// 5. PC Backup Workbench Pure Logic (pcbackup, UI_UX_DESIGN.md §2.5 & §7.3)
+// 5. PC Backup Workbench Pure Logic (pcbackup, TLS-pinned Windows Companion)
 // ============================================================================
 
-export const PC_BACKUP_STEP_1_TITLE = '1 · 选择这台电脑上的源目录';
-export const PC_BACKUP_MOBILE_GUIDANCE_TEXT =
-  '移动端不支持访问 Windows 本机磁盘目录；请在 PC 端打开并启动本机伴侣服务后再执行跨端配置。';
-export const PC_BACKUP_WIP_NOTICE =
-  '功能开发中：当前 NAS 端备份接收存储接口已就绪，但完整的 Windows PC 端备份伴侣（本地文件扫描、增量分片上传与安装包分发）尚未发布；即使已完成目录选择或伴侣探测，也暂不可启动完整 PC 增量备份。';
+export const PC_BACKUP_BETA_NOTICE =
+  'PC 备份测试版：已通过离线及 Windows 发行产物自动化验证，待 RP05 真机与实际桌面客户端验收。';
 
-export type PcBackupSourceStepMode = 'desktop_local_picker' | 'mobile_cross_device_notice';
+export const PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE =
+  '单向非破坏增量备份：Windows 本机删文件、磁盘离线或撤销授权均不会删除 NAS 上已提交的历史备份。需恢复文件时，可直接通过小米 NAS 客户端或局域网 SMB 打开对应 NAS 目标目录按原目录结构复制取回。';
 
-export function resolvePcBackupSourceStepMode(isMobileOrTouchViewport: boolean): PcBackupSourceStepMode {
-  return isMobileOrTouchViewport ? 'mobile_cross_device_notice' : 'desktop_local_picker';
+export interface PcBackupAuthorizedSource {
+  sourceId: string;
+  displayName: string;
+  displayPath: string;
+  available: boolean;
+  revoked: boolean;
+  updatedAt?: number;
 }
 
-export const PC_BACKUP_COMPANION_LOOPBACK_ORIGIN = 'http://127.0.0.1:19303';
-export const PC_BACKUP_COMPANION_HEALTH_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/healthz`;
-export const PC_BACKUP_COMPANION_SELECT_FOLDER_URL = `${PC_BACKUP_COMPANION_LOOPBACK_ORIGIN}/api/select-folder`;
-
-export type PcBackupBridgeTarget = { mode: 'loopback_http'; endpointUrl: string };
-
-/**
- * Resolves the local PC loopback companion endpoint (`http://127.0.0.1:19303/api/select-folder`),
- * never sending a local PC folder-selection request to the remote NAS origin.
- */
-export function resolvePcBackupFolderBridgeTarget(options?: {
-  customLoopbackOrigin?: string;
-}): PcBackupBridgeTarget {
-  const baseOrigin = (options?.customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
-    .trim()
-    .replace(/\/+$/, '');
-  return {
-    mode: 'loopback_http',
-    endpointUrl: `${baseOrigin}/api/select-folder`,
-  };
+export interface PcBackupDeviceItem {
+  deviceId: string;
+  deviceName: string;
+  clientVersion: string;
+  protocolVersion: number;
+  createdAt: number;
+  lastSeenAt: number;
+  online: boolean;
+  revoked: boolean;
+  revokedAt?: number | null;
+  authorizedSources: PcBackupAuthorizedSource[];
 }
 
-export function resolvePcBackupCompanionHealthUrl(customLoopbackOrigin?: string): string {
-  const baseOrigin = (customLoopbackOrigin ?? PC_BACKUP_COMPANION_LOOPBACK_ORIGIN)
-    .trim()
-    .replace(/\/+$/, '');
-  return `${baseOrigin}/healthz`;
+export interface PcBackupPendingCommand {
+  id: string;
+  type: 'trigger' | 'full_verify';
+  requestedAt: number;
+  status: 'dispatched' | 'running' | 'completed' | 'rejected';
 }
 
-export interface PcBackupCompanionHealthOutcome {
-  ok: boolean;
-  message: string;
+export interface PcBackupReportIssue {
+  path: string;
+  kind: 'filtered' | 'skipped' | 'failed';
+  reason: string;
 }
 
-export function resolvePcBackupCompanionHealthOutcome(response: {
-  ok: boolean;
-  status?: number | null;
-  deviceScope?: string | null;
-  service?: string | null;
-}): PcBackupCompanionHealthOutcome {
-  if (response.ok && response.deviceScope === 'local_pc') {
-    return {
-      ok: true,
-      message:
-        '本机伴侣目录选择服务在线（127.0.0.1:19303），仅支持源目录选择探测；完整 Windows PC 增量备份客户端尚未发布。',
-    };
-  }
-  if (response.status === 401 || response.status === 403) {
-    return {
-      ok: false,
-      message: `本机伴侣拒绝访问（HTTP ${response.status}），请核对本地配对令牌后重试。`,
-    };
-  }
-  return {
-    ok: false,
-    message:
-      '未检测到运行中的本机伴侣服务（127.0.0.1:19303 不可达）。完整 Windows PC 备份客户端尚未发布。',
-  };
+export interface PcBackupReportSummary {
+  backedUp: number;
+  unchanged: number;
+  filtered: number;
+  skipped: number;
+  failed: number;
+  issues: PcBackupReportIssue[];
 }
 
-export const PC_BACKUP_COMPANION_TOKEN_HEADER = 'X-PCBackup-Companion-Token' as const;
-
-export function resolvePcBackupCompanionToken(sources?: {
-  inputToken?: string | null;
-  windowToken?: string | null;
-  metaToken?: string | null;
-}): string | null {
-  const candidates = [sources?.inputToken, sources?.windowToken, sources?.metaToken];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      return candidate.trim();
-    }
-  }
-  return null;
+export interface PcBackupCompanionReleaseInfo {
+  available: boolean;
+  version: string;
+  protocolVersion: number;
+  arch: string;
+  packaging: string;
+  authenticodeSigned: boolean;
+  signatureType: string;
+  downloadUrl: string | null;
+  sha256: string | null;
+  filename: string | null;
 }
 
-export function buildPcBackupCompanionRequestHeaders(
-  companionToken?: string | null,
-): Record<string, string> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  const trimmed = typeof companionToken === 'string' ? companionToken.trim() : '';
-  if (trimmed.length > 0) {
-    headers[PC_BACKUP_COMPANION_TOKEN_HEADER] = trimmed;
-  }
-  return headers;
-}
-
-export interface PcBackupFolderBridgeOutcome {
-  ok: boolean;
-  cancelled?: boolean;
-  selectedPath: string;
-  error: string | null;
-  notice: string | null;
-}
-
-/**
- * Resolves the local PC companion folder-selection bridge response without ever fabricating
- * a fake directory path when the bridge fails, is unreachable, lacks companion authentication,
- * or does not explicitly prove deviceScope === "local_pc" (fail-closed).
- */
-export function resolvePcBackupFolderBridgeOutcome(response: {
-  ok: boolean;
-  path?: string | null;
-  deviceScope?: 'local_pc' | 'nas' | string | null;
-  bridgeSource?: 'native_host' | 'local_companion';
-  status?: number | null;
-  companionToken?: string | null;
-  cancelled?: boolean;
-  errorCode?: string | null;
-  errorMessage?: string | null;
-  retryAfterSec?: number | null;
-}): PcBackupFolderBridgeOutcome {
-  const rawPath = typeof response.path === 'string' ? response.path : '';
-  const hasCompanionToken =
-    typeof response.companionToken === 'string' && response.companionToken.trim().length > 0;
-
-  if (response.bridgeSource === 'local_companion' && !hasCompanionToken) {
-    return {
-      ok: false,
-      selectedPath: '',
-      error:
-        '尚未提供本机伴侣配对令牌（X-PCBackup-Companion-Token）。请先输入本机伴侣服务状态显示的配对码后再尝试。',
-      notice: null,
-    };
-  }
-
-  if (response.status === 401 || response.status === 403) {
-    return {
-      ok: false,
-      selectedPath: '',
-      error:
-        'PC 本机伴侣桥接拒绝了配对令牌或 Origin 校验（HTTP 401/403）。请核对本机伴侣配对码后重试。',
-      notice: null,
-    };
-  }
-
-  if (response.deviceScope === 'nas') {
-    return {
-      ok: false,
-      selectedPath: '',
-      error:
-        '检测到目录选择响应来自远端 NAS（deviceScope="nas"）而非这台电脑的本机伴侣服务，已拒绝将该路径作为本机源目录。',
-      notice: null,
-    };
-  }
-
-  if (response.status === 429 || response.errorCode === 'COMPANION_RATE_LIMITED') {
-    const retrySec =
-      typeof response.retryAfterSec === 'number' &&
-      Number.isFinite(response.retryAfterSec) &&
-      response.retryAfterSec > 0
-        ? Math.ceil(response.retryAfterSec)
-        : null;
-    return {
-      ok: false,
-      selectedPath: '',
-      error: retrySec
-        ? `本机伴侣配对校验过于频繁（HTTP 429），请等待 ${retrySec} 秒后重试。`
-        : '本机伴侣配对校验过于频繁（HTTP 429），请稍后重试。',
-      notice: null,
-    };
-  }
-
-  if (response.status === 503 || response.errorCode === 'FOLDER_PICKER_UNAVAILABLE') {
-    const detail =
-      typeof response.errorMessage === 'string' && response.errorMessage.trim().length > 0
-        ? response.errorMessage.trim()
-        : '桌面目录选择器当前不可用（请检查本机桌面环境或图形界面支持）';
-    return {
-      ok: false,
-      selectedPath: '',
-      error: detail,
-      notice: null,
-    };
-  }
-
-  if (
-    response.cancelled === true &&
-    !response.ok &&
-    (response.deviceScope === 'local_pc' ||
-      (response.bridgeSource === 'native_host' && response.deviceScope == null))
-  ) {
-    return {
-      ok: false,
-      cancelled: true,
-      selectedPath: '',
-      error: null,
-      notice: '已取消本机目录选择',
-    };
-  }
-
-  if (response.ok && rawPath.trim().length > 0) {
-    if (response.deviceScope !== 'local_pc') {
-      return {
-        ok: false,
-        selectedPath: '',
-        error:
-          '目录选择响应缺少有效的本机归属标识（需显式返回 deviceScope="local_pc"），已按 fail-closed 策略拒绝采用该路径。',
-        notice: null,
-      };
-    }
-    return {
-      ok: true,
-      selectedPath: rawPath,
-      error: null,
-      notice: `已从这台电脑选择源目录：${rawPath}`,
-    };
-  }
-
-  return {
-    ok: false,
-    selectedPath: '',
-    error:
-      '未能连接这台电脑上的 PC 备份本机伴侣服务（http://127.0.0.1:19303 不可达）。完整 Windows PC 端伴侣客户端尚未随本仓库构建发布，请先使用「测试本机伴侣连接」确认服务状态，勿将 NAS 服务端路径当作本机源目录。',
-    notice: null,
-  };
-}
+export type PcBackupJobPhase =
+  | 'queued'
+  | 'scanning'
+  | 'planning'
+  | 'resuming'
+  | 'transferring'
+  | 'retrying'
+  | 'confirming'
+  | 'completed'
+  | 'completed_with_warnings'
+  | 'paused'
+  | 'failed';
 
 export interface PcBackupJobItem {
   id: string;
+  deviceId?: string | null;
+  sourceId?: string | null;
+  sourceName?: string;
   pcName: string;
   sourcePath: string;
   nasTargetPath: string;
+  schedule?: WebdavSchedule;
   scheduleLabel: string;
   addedFiles: number;
   modifiedFiles: number;
@@ -1151,51 +1001,136 @@ export interface PcBackupJobItem {
   percent: number;
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
+  phase?: PcBackupJobPhase | string;
+  localPaused?: boolean;
+  pendingCommand?: PcBackupPendingCommand | null;
+  reportSummary?: PcBackupReportSummary | null;
+  runId?: string | null;
+  deviceRevoked?: boolean;
   lastSyncAt: string;
 }
 
-export function buildPcBackupDraftJob(input: {
-  sourcePath: string;
-  nasTargetPath: string;
-  schedule: WebdavSchedule;
-  executionMode: WorkbenchExecutionMode;
-  nowMs?: number;
-}): {
-  ok: boolean;
-  notice: string | null;
-  job: PcBackupJobItem | null;
-} {
-  if (!input.sourcePath.trim() || !input.nasTargetPath.trim()) {
-    return { ok: false, notice: null, job: null };
+export function getSelectableDevices(
+  devices: readonly PcBackupDeviceItem[],
+): PcBackupDeviceItem[] {
+  return devices.filter((dev) => !dev.revoked);
+}
+
+export function getSelectableSourcesForDevice(
+  device: PcBackupDeviceItem | null | undefined,
+): PcBackupAuthorizedSource[] {
+  if (!device || device.revoked || !Array.isArray(device.authorizedSources)) {
+    return [];
   }
-  const feedback = formatWorkbenchMutationFeedback(
-    input.executionMode,
-    '启动 PC 增量备份任务',
-    `已创建 PC 备份任务：${input.sourcePath} → NAS (${input.nasTargetPath})`,
+  return device.authorizedSources.filter((src) => !src.revoked);
+}
+
+export interface PcBackupJobPresentation {
+  badgeLabel: string;
+  badgeTone: 'primary' | 'success' | 'warning' | 'danger' | 'neutral';
+  progress: TaskProgressPresentation;
+}
+
+export function resolvePcBackupJobPresentation(job: PcBackupJobItem): PcBackupJobPresentation {
+  const phase = String(job.phase || job.status || 'queued');
+  const progress = resolveTaskProgressPresentation(
+    job.percent,
+    job.serverConfirmedCompleted,
+    phase === 'failed' ? 'error' : job.status,
   );
-  if (!feedback.allowedInFrontend) {
-    return { ok: false, notice: feedback.message, job: null };
+
+  if (job.deviceRevoked) {
+    return {
+      badgeLabel: '设备已吊销',
+      badgeTone: 'danger',
+      progress,
+    };
   }
-  const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === input.schedule);
-  return {
-    ok: true,
-    notice: feedback.message,
-    job: {
-      id: `pc-job-${input.nowMs ?? Date.now()}`,
-      pcName: 'Current-PC-Client',
-      sourcePath: input.sourcePath,
-      nasTargetPath: input.nasTargetPath,
-      scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
-      addedFiles: 19,
-      modifiedFiles: 4,
-      unchangedFiles: 640,
-      transferredBytesText: '480 MB / 505 MB',
-      percent: 95,
-      serverConfirmedCompleted: false,
-      status: 'transferring',
-      lastSyncAt: '正在传输增量分块 (95%)…',
-    },
+  if (job.localPaused) {
+    return {
+      badgeLabel: 'Windows 本机已暂停',
+      badgeTone: 'warning',
+      progress: {
+        ...progress,
+        tone: 'warning',
+        statusText: `本机暂停 · ${progress.percent}%`,
+      },
+    };
+  }
+  if (job.status === 'paused' || phase === 'paused') {
+    return {
+      badgeLabel: 'NAS 端已暂停',
+      badgeTone: 'warning',
+      progress,
+    };
+  }
+  if (job.status === 'error' || phase === 'failed') {
+    return {
+      badgeLabel: '同步异常',
+      badgeTone: 'danger',
+      progress: {
+        ...progress,
+        tone: 'danger',
+      },
+    };
+  }
+  if (phase === 'completed_with_warnings') {
+    return {
+      badgeLabel: '本轮结束，有文件未备份',
+      badgeTone: 'warning',
+      progress: { ...progress, tone: 'warning', statusText: '请查看跳过或失败的文件', isIndeterminateConfirm: false },
+    };
+  }
+  if (job.serverConfirmedCompleted) {
+    return {
+      badgeLabel: '已完成',
+      badgeTone: 'success',
+      progress,
+    };
+  }
+  const activePhaseLabels: Record<string, string> = {
+    queued: '等待调度',
+    scanning: '正在扫描本机目录',
+    planning: '正在比对增量清单',
+    resuming: '正在断点续传',
+    transferring: '正在分块上传',
+    retrying: '网络重连中',
+    confirming: '正在校验并提交落盘',
   };
+  return {
+    badgeLabel: activePhaseLabels[phase] ?? '准备就绪',
+    badgeTone: phase === 'queued' ? 'neutral' : 'primary',
+    progress,
+  };
+}
+
+export function buildDefaultLanHttpsNasUrl(
+  locationHref?: string | null,
+  lanTlsPort = 18443,
+): string {
+  const port = Number.isFinite(lanTlsPort) && lanTlsPort >= 1 && lanTlsPort <= 65535
+    ? Math.trunc(lanTlsPort)
+    : 18443;
+  if (locationHref) {
+    try {
+      const parsed = new URL(locationHref);
+      const rawHost = parsed.hostname.trim();
+      if (rawHost && parsed.protocol !== 'file:') {
+        const hostPart = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+        return port === 443 ? `https://${hostPart}` : `https://${hostPart}:${port}`;
+      }
+    } catch {
+      // ignore invalid locationHref
+    }
+  }
+  return `https://nas.local:${port}`;
+}
+
+export function formatRemainingPairingSeconds(expiresAtSec: number, nowSec: number): string {
+  const diff = Math.max(0, Math.floor(expiresAtSec - nowSec));
+  const mins = Math.floor(diff / 60);
+  const secs = diff % 60;
+  return `${mins} 分 ${String(secs).padStart(2, '0')} 秒`;
 }
 
 // ============================================================================

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import stat
 import sys
 from http.cookies import CookieError, SimpleCookie
@@ -38,10 +40,24 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 DEFAULT_MAX_BODY_BYTES = 65536
 ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
+    ('pcbackup', '/api/companion/exchange'): 16384,
+    ('pcbackup', '/api/companion/heartbeat'): 262144,
+    ('pcbackup', '/api/companion/job-state'): 131072,
     ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
     ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
+    ('pcbackup', '/api/jobs/commit'): 65536,
     ('dockerctl', '/api/compose/up'): 256 * 1024,
 }
+PCBACKUP_COMPANION_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    ('POST', '/api/companion/exchange'),
+    ('POST', '/api/companion/heartbeat'),
+    ('GET', '/api/companion/jobs'),
+    ('GET', '/api/jobs/session'),
+    ('POST', '/api/jobs/plan'),
+    ('POST', '/api/jobs/chunk'),
+    ('POST', '/api/jobs/commit'),
+    ('POST', '/api/companion/job-state'),
+})
 ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'target',
     'connectionId',
@@ -49,6 +65,7 @@ ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'filter',
     'sort',
     'id',
+    'jobId',
     'tail',
     'channel',
     'category',
@@ -562,6 +579,27 @@ def _load_bridged_app_runtime(
     return manifest, app_proxy_token, None
 
 
+def _read_lan_tls_cert_sha256(
+    nas_root: Path | None = None,
+    *,
+    cert_path: Path | None = None,
+) -> str | None:
+    if cert_path is not None:
+        candidate = Path(cert_path)
+    elif nas_root is not None:
+        candidate = Path(nas_root) / 'data' / 'plugin' / 'plugin-hub' / 'tls' / 'lan-cert.pem'
+    else:
+        candidate = Path(BASE / 'tls' / 'lan-cert.pem')
+    try:
+        if candidate.parent.is_symlink() or candidate.is_symlink() or not candidate.is_file():
+            return None
+        pem_text = read_regular_file_bytes(candidate, max_bytes=65536).decode('utf-8')
+        der_bytes = ssl.PEM_cert_to_DER_cert(pem_text)
+        return hashlib.sha256(der_bytes).hexdigest()
+    except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+        return None
+
+
 def page_request(
     env: Mapping[str, str],
     stream: BinaryIO,
@@ -571,6 +609,9 @@ def page_request(
     nas_root: Path | None = None,
     *,
     lan_market_prefix: str | None = None,
+    companion_auth_mode: bool = False,
+    lan_tls_cert_path: Path | None = None,
+    lan_tls_port: int = 18443,
 ) -> tuple[int, list, bytes]:
     # The native CGI supplies USER after firmware authentication. The LAN handler
     # supplies its verified session owner and can proxy only installed child apps.
@@ -669,6 +710,19 @@ def page_request(
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
+    if companion_auth_mode:
+        if lan_market_prefix is None or is_direct_projection or app_id != 'pcbackup' or (method, subpath) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
+            return (
+                403,
+                [('Content-Type', 'application/json; charset=utf-8')],
+                b'{"ok":false,"errorCode":"COMPANION_ROUTE_FORBIDDEN","error":"Companion route forbidden"}',
+            )
+        if _clean_single_line(env.get('HTTP_ORIGIN'), 512) or _clean_single_line(env.get('HTTP_SEC_FETCH_SITE'), 64).lower() == 'cross-site':
+            return (
+                403,
+                [('Content-Type', 'application/json; charset=utf-8')],
+                b'{"ok":false,"errorCode":"BROWSER_ORIGIN_FORBIDDEN","error":"Browser origin forbidden on companion route"}',
+            )
     if (env.get('HTTP_TRANSFER_ENCODING') or '').strip():
         return 400, [], b'Transfer-Encoding not supported'
     raw_len = (env.get('CONTENT_LENGTH') or '').strip()
@@ -685,16 +739,31 @@ def page_request(
         return 400, [], b'GET requests must not include a body'
     if length > max_body:
         return 413, [], b'Request too large'
-    origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(
-        env, method, is_app_proxy=(lan_market_prefix is None)
-    )
-    if not origin_ok:
-        _log_redacted_origin_denial(env, method, is_app_proxy=(lan_market_prefix is None))
-        return (
-            403,
-            [('Content-Type', 'application/json; charset=utf-8')],
-            b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
+    if companion_auth_mode:
+        raw_host = env.get('HTTP_HOST', '')
+        if _has_control_chars(raw_host):
+            return 400, [], b'Invalid Host'
+        verified_gateway_headers = {}
+        eff_host = _clean_single_line(raw_host, 255)
+        if eff_host:
+            verified_gateway_headers['Host'] = eff_host
+        remote_addr = _clean_single_line(env.get('REMOTE_ADDR'), 128)
+        if remote_addr:
+            verified_gateway_headers['X-Real-IP'] = remote_addr
+        user_agent = _clean_single_line(env.get('HTTP_USER_AGENT'), 128)
+        if user_agent:
+            verified_gateway_headers['User-Agent'] = user_agent
+    else:
+        origin_ok, verified_gateway_headers = _verify_gateway_origin_headers(
+            env, method, is_app_proxy=(lan_market_prefix is None)
         )
+        if not origin_ok:
+            _log_redacted_origin_denial(env, method, is_app_proxy=(lan_market_prefix is None))
+            return (
+                403,
+                [('Content-Type', 'application/json; charset=utf-8')],
+                b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
+            )
     if is_direct_projection and subpath == '/config' and method == 'GET' and app_manifest is not None:
         cfg_body = json.dumps(
             build_plugin_projection_descriptor(app_manifest)['frontend'],
@@ -715,16 +784,35 @@ def page_request(
             return 503, [], b'Community market unavailable'
         token_header = 'X-Xiaomi-LAN-Proxy-Token' if lan_market_prefix is not None else 'X-Xiaomi-Proxy-Token'
         headers[token_header] = effective_proxy_token
-    cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
-    if cookie_val is not None:
-        headers['Cookie'] = cookie_name + '=' + cookie_val
-    forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')]
-    if method == 'POST':
-        forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
-    for cgi_name, header in forward_header_map:
-        val = _clean_single_line(env.get(cgi_name), 512)
-        if val:
-            headers[header] = val
+    if companion_auth_mode:
+        headers['X-Xiaomi-Companion-Gateway'] = '1'
+        raw_auth = env.get('HTTP_AUTHORIZATION')
+        if raw_auth is not None:
+            if _has_control_chars(raw_auth) or len(raw_auth.strip()) > 512:
+                return 400, [('Content-Type', 'application/json; charset=utf-8')], b'{"ok":false,"errorCode":"INVALID_AUTH_HEADER"}'
+            auth_clean = _clean_single_line(raw_auth, 512)
+            if auth_clean:
+                headers['Authorization'] = auth_clean
+        if method == 'POST':
+            ct_val = _clean_single_line(env.get('CONTENT_TYPE'), 512)
+            if ct_val:
+                headers['Content-Type'] = ct_val
+    else:
+        if app_id == 'pcbackup':
+            cert_fp = _read_lan_tls_cert_sha256(nas_root, cert_path=lan_tls_cert_path)
+            if cert_fp:
+                headers['X-Xiaomi-LAN-TLS-Cert-SHA256'] = cert_fp
+                headers['X-Xiaomi-LAN-TLS-Port'] = str(int(lan_tls_port))
+        cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
+        if cookie_val is not None:
+            headers['Cookie'] = cookie_name + '=' + cookie_val
+        forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')]
+        if method == 'POST':
+            forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
+        for cgi_name, header in forward_header_map:
+            val = _clean_single_line(env.get(cgi_name), 512)
+            if val:
+                headers[header] = val
     if app_id is None and subpath == '/api/diagnostics':
         options = parse_qsl(query, keep_blank_values=True)
         if any(key != 'includeLogs' or _has_control_chars(value) for key, value in options):

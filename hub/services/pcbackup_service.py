@@ -3,11 +3,9 @@
 Responsibilities (NAS side ONLY):
 - Strictly prohibits `/api/select-folder` on the NAS origin (preventing cross-device path footguns).
 - Anchors `nasTargetPath` inside the owner's external data pool via `DataPoolSandbox`.
-- Implements chunked resumable incremental upload:
-  - Manifest diffing: uploads only added/modified files, skips unchanged files automatically,
-    and renames PC-deleted files on the NAS target to `<filename>.del` tombstones without destructive loss.
-  - Type B completion confirmation: keeps `status="confirming"`, `serverConfirmedCompleted=False` at 100%
-    bytes until SHA-256 verification and atomic target replacement succeed on `POST /api/jobs/commit`.
+- Issues short-lived single-use pairing codes and per-device long-lived opaque companion tokens.
+- Implements batched & resumable incremental upload with idempotent chunk replay, SHA-256 verification,
+  atomic target replacement, and non-destructive defaults.
 """
 
 from __future__ import annotations
@@ -22,6 +20,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -30,7 +29,6 @@ from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from .pcbackup_companion import COMPANION_DEFAULT_HOST, COMPANION_DEFAULT_PORT
 from ..security import (
     DEFAULT_CSP,
     DataPoolSandbox,
@@ -47,12 +45,46 @@ from ..security import (
 )
 
 
+PCBACKUP_PROTOCOL_VERSION = 1
+PAIRING_TTL_SEC = 600
+MAX_PAIRINGS = 16
+MAX_DEVICES = 32
+MAX_AUTHORIZED_SOURCES = 64
+DEVICE_ONLINE_WINDOW_SEC = 90
+SESSION_MAX_AGE_SEC = 7 * 24 * 3600
+
+PCBACKUP_COMPANION_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/companion/exchange"),
+    ("POST", "/api/companion/heartbeat"),
+    ("GET", "/api/companion/jobs"),
+    ("GET", "/api/jobs/session"),
+    ("POST", "/api/jobs/plan"),
+    ("POST", "/api/jobs/chunk"),
+    ("POST", "/api/jobs/commit"),
+    ("POST", "/api/companion/job-state"),
+})
+
+VALID_JOB_PHASES: frozenset[str] = frozenset({
+    "queued",
+    "scanning",
+    "hashing",
+    "planning",
+    "transferring",
+    "retrying",
+    "resuming",
+    "confirming",
+    "completed",
+    "completed_with_warnings",
+    "failed",
+    "paused",
+})
+
 SCHEDULE_LABELS: dict[str, str] = {
     "manual": "仅手动触发增量同步",
     "15m": "每 15 分钟增量同步",
     "1h": "每 1 小时增量同步",
     "6h": "每 6 小时增量同步",
-    "24h": "每日凌晨增量同步",
+    "24h": "每 24 小时增量同步",
 }
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -127,13 +159,14 @@ class PcBackupBackend:
 
     MAX_CHUNK_BYTES = 8 * 1024 * 1024
     STREAM_BUFFER_BYTES = 65536
-    MAX_STATE_JSON_BYTES = 16 * 1024 * 1024
-    MAX_COMMIT_JOURNAL_BYTES = 32 * 1024 * 1024
+    MAX_STATE_JSON_BYTES = 48 * 1024 * 1024
+    MAX_COMMIT_JOURNAL_BYTES = 48 * 1024 * 1024
     CHECKPOINT_FLUSH_BYTES = 16 * 1024 * 1024
     CHECKPOINT_FLUSH_SEC = 5.0
     _COMMIT_JOURNAL_KEYS = (
         "commitStarted",
         "commitGeneration",
+        "excludedRelPaths",
         "deletePlan",
         "dirDeletePlan",
         "archivedDeletes",
@@ -174,6 +207,8 @@ class PcBackupBackend:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_flush_meta: dict[str, tuple[int, float]] = {}
         self._session_dirty_parts: dict[str, set[Path]] = {}
+        self._device_last_seen_mem: dict[str, int] = {}
+        self._live_job_overlay: dict[str, dict[str, Any]] = {}
         self._state = self._load_state()
         if self._reclaim_orphan_staging_locked():
             self._persist_locked()
@@ -326,9 +361,13 @@ class PcBackupBackend:
 
     @classmethod
     def _extract_session_commit_doc(cls, sess: dict[str, Any]) -> dict[str, Any]:
+        raw_excluded = sess.get("excludedRelPaths")
         return {
             "commitStarted": bool(sess.get("commitStarted", False)),
             "commitGeneration": _safe_int(sess.get("commitGeneration"), None),
+            "excludedRelPaths": (
+                [p for p in raw_excluded if isinstance(p, str)] if isinstance(raw_excluded, list) else []
+            ),
             "deletePlan": dict(sess.get("deletePlan")) if isinstance(sess.get("deletePlan"), dict) else {},
             "dirDeletePlan": dict(sess.get("dirDeletePlan")) if isinstance(sess.get("dirDeletePlan"), dict) else {},
             "archivedDeletes": (
@@ -471,8 +510,53 @@ class PcBackupBackend:
                 pending_cleanup.append(orphan_sid)
             pending_targets.setdefault(orphan_sid, orphan_tp)
 
+        pairings: list[dict[str, Any]] = []
+        if isinstance(loaded, dict) and isinstance(loaded.get("pairings"), list):
+            for raw_p in loaded["pairings"]:
+                if (
+                    isinstance(raw_p, dict)
+                    and SAFE_STATE_ID_RE.fullmatch(str(raw_p.get("pairingId") or ""))
+                    and SHA256_HEX_RE.fullmatch(str(raw_p.get("codeHash") or ""))
+                ):
+                    pairings.append(
+                        {
+                            "pairingId": str(raw_p["pairingId"]),
+                            "codeHash": str(raw_p["codeHash"]),
+                            "createdAt": _safe_int(raw_p.get("createdAt"), 0) or 0,
+                            "expiresAt": _safe_int(raw_p.get("expiresAt"), 0) or 0,
+                            "consumedAt": _safe_int(raw_p.get("consumedAt"), None),
+                            "label": str(raw_p.get("label") or "")[:80],
+                        }
+                    )
+
+        devices: dict[str, dict[str, Any]] = {}
+        if isinstance(loaded, dict) and isinstance(loaded.get("devices"), dict):
+            for did, raw_d in loaded["devices"].items():
+                if (
+                    not isinstance(did, str)
+                    or not SAFE_STATE_ID_RE.fullmatch(did)
+                    or not isinstance(raw_d, dict)
+                    or not SHA256_HEX_RE.fullmatch(str(raw_d.get("tokenHash") or ""))
+                ):
+                    continue
+                devices[did] = {
+                    "deviceId": did,
+                    "deviceName": str(raw_d.get("deviceName") or "Windows-PC")[:80],
+                    "tokenHash": str(raw_d["tokenHash"]),
+                    "createdAt": _safe_int(raw_d.get("createdAt"), 0) or 0,
+                    "lastSeenAt": _safe_int(raw_d.get("lastSeenAt"), 0) or 0,
+                    "clientVersion": str(raw_d.get("clientVersion") or "0.1.0")[:40],
+                    "protocolVersion": _safe_int(raw_d.get("protocolVersion"), PCBACKUP_PROTOCOL_VERSION)
+                    or PCBACKUP_PROTOCOL_VERSION,
+                    "revoked": bool(raw_d.get("revoked", False)),
+                    "revokedAt": _safe_int(raw_d.get("revokedAt"), None),
+                    "authorizedSources": self._normalize_authorized_sources(raw_d.get("authorizedSources")),
+                }
+
         return {
             "jobs": jobs_out,
+            "pairings": pairings[-MAX_PAIRINGS:],
+            "devices": devices,
             "pendingStagingCleanup": pending_cleanup,
             "pendingStagingTargets": pending_targets,
         }
@@ -578,24 +662,92 @@ class PcBackupBackend:
         self._write_bounded_json(self.state_file, self._state)
 
     @staticmethod
-    def _public_job_view(job: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_authorized_sources(raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("sourceId") or "").strip()
+            if not SAFE_STATE_ID_RE.fullmatch(sid) or sid in seen:
+                continue
+            disp_name = str(entry.get("displayName") or entry.get("label") or "").strip()[:120]
+            disp_path = str(entry.get("displayPath") or "").strip()[:512]
+            if not disp_name or any(ord(c) < 32 or ord(c) == 127 for c in disp_name + disp_path):
+                continue
+            seen.add(sid)
+            out.append(
+                {
+                    "sourceId": sid,
+                    "displayName": disp_name,
+                    "displayPath": disp_path,
+                    "available": bool(entry.get("available", True)),
+                    "revoked": bool(entry.get("revoked", False)),
+                    "updatedAt": _safe_int(entry.get("updatedAt"), 0) or 0,
+                }
+            )
+            if len(out) >= MAX_AUTHORIZED_SOURCES:
+                break
+        return out
+
+    def _public_device_view(self, dev: dict[str, Any], *, now_ts: int | None = None) -> dict[str, Any]:
+        now = int(self.wall_clock()) if now_ts is None else int(now_ts)
+        did = str(dev["deviceId"])
+        persisted_seen = _safe_int(dev.get("lastSeenAt"), 0) or 0
+        mem_seen = _safe_int(self._device_last_seen_mem.get(did), 0) or 0
+        last_seen = max(persisted_seen, mem_seen)
+        revoked = bool(dev.get("revoked", False))
+        online = (not revoked) and last_seen > 0 and (now - last_seen) <= DEVICE_ONLINE_WINDOW_SEC
         return {
-            "id": job["id"],
-            "pcName": job["pcName"],
-            "sourcePath": job["sourcePath"],
-            "nasTargetPath": job["nasTargetPath"],
-            "schedule": job.get("schedule", "6h"),
-            "scheduleLabel": job["scheduleLabel"],
-            "addedFiles": _safe_int(job.get("addedFiles", 0), 0) or 0,
-            "modifiedFiles": _safe_int(job.get("modifiedFiles", 0), 0) or 0,
-            "unchangedFiles": _safe_int(job.get("unchangedFiles", 0), 0) or 0,
-            "deletedMarkedFiles": _safe_int(job.get("deletedMarkedFiles", 0), 0) or 0,
-            "transferredBytesText": job.get("transferredBytesText", "0 B / 0 B"),
-            "percent": _safe_int(job.get("percent", 0), 0) or 0,
-            "serverConfirmedCompleted": bool(job.get("serverConfirmedCompleted", False)),
-            "status": job.get("status", "queued"),
-            "lastSyncAt": job.get("lastSyncAt", "等待首次增量扫描"),
-            "manifestGeneration": _safe_int(job.get("manifestGeneration", 0), 0) or 0,
+            "deviceId": did,
+            "deviceName": str(dev.get("deviceName") or "Windows-PC"),
+            "clientVersion": str(dev.get("clientVersion") or "0.1.0"),
+            "protocolVersion": _safe_int(dev.get("protocolVersion"), PCBACKUP_PROTOCOL_VERSION)
+            or PCBACKUP_PROTOCOL_VERSION,
+            "createdAt": _safe_int(dev.get("createdAt"), 0) or 0,
+            "lastSeenAt": last_seen,
+            "online": online,
+            "revoked": revoked,
+            "revokedAt": _safe_int(dev.get("revokedAt"), None),
+            "authorizedSources": copy.deepcopy(dev.get("authorizedSources") or []),
+        }
+
+    def _public_job_view(self, job: dict[str, Any]) -> dict[str, Any]:
+        jid = str(job["id"])
+        overlay = self._live_job_overlay.get(jid)
+        merged = {**job, **overlay} if overlay else job
+        did = merged.get("deviceId")
+        devices = self._state.get("devices") if isinstance(self._state.get("devices"), dict) else {}
+        dev_obj = devices.get(did) if isinstance(did, str) else None
+        device_revoked = bool(isinstance(dev_obj, dict) and dev_obj.get("revoked"))
+        return {
+            "id": jid,
+            "deviceId": did,
+            "sourceId": merged.get("sourceId"),
+            "sourceName": str(merged.get("sourceName") or ""),
+            "pcName": merged["pcName"],
+            "sourcePath": merged["sourcePath"],
+            "nasTargetPath": merged["nasTargetPath"],
+            "schedule": merged.get("schedule", "6h"),
+            "scheduleLabel": SCHEDULE_LABELS.get(merged.get("schedule"), merged["scheduleLabel"]),
+            "addedFiles": _safe_int(merged.get("addedFiles", 0), 0) or 0,
+            "modifiedFiles": _safe_int(merged.get("modifiedFiles", 0), 0) or 0,
+            "unchangedFiles": _safe_int(merged.get("unchangedFiles", 0), 0) or 0,
+            "deletedMarkedFiles": _safe_int(merged.get("deletedMarkedFiles", 0), 0) or 0,
+            "transferredBytesText": merged.get("transferredBytesText", "0 B / 0 B"),
+            "percent": _safe_int(merged.get("percent", 0), 0) or 0,
+            "serverConfirmedCompleted": bool(merged.get("serverConfirmedCompleted", False)),
+            "status": merged.get("status", "queued"),
+            "phase": merged.get("phase", merged.get("status", "queued")),
+            "localPaused": bool(merged.get("localPaused", False)),
+            "pendingCommand": copy.deepcopy(merged.get("pendingCommand")),
+            "reportSummary": copy.deepcopy(merged.get("reportSummary")),
+            "runId": merged.get("runId"),
+            "deviceRevoked": device_revoked,
+            "lastSyncAt": merged.get("lastSyncAt", "等待首次增量扫描"),
+            "manifestGeneration": _safe_int(merged.get("manifestGeneration", 0), 0) or 0,
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
@@ -611,37 +763,430 @@ class PcBackupBackend:
                     raise
             return [self._public_job_view(j) for j in self._state["jobs"]]
 
+    def list_jobs_for_device(self, device_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                self._public_job_view(j)
+                for j in self._state["jobs"]
+                if j.get("deviceId") == device_id
+            ]
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            now_ts = int(self.wall_clock())
+            devices = self._state.get("devices") or {}
+            views = [self._public_device_view(d, now_ts=now_ts) for d in devices.values()]
+            views.sort(key=lambda item: (item["revoked"], -item["lastSeenAt"], -item["createdAt"]))
+            return views
+
+    @staticmethod
+    def _validate_nas_https_url(raw_url: str) -> str:
+        cleaned = (raw_url or "").strip().rstrip("/")
+        if not cleaned or len(cleaned) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+            raise SecurityBoundaryError(
+                "INVALID_NAS_URL",
+                "NAS HTTPS 地址格式无效",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        try:
+            parsed = urllib.parse.urlparse(cleaned)
+        except ValueError as exc:
+            raise SecurityBoundaryError("INVALID_NAS_URL", "NAS HTTPS 地址格式无效", int(HTTPStatus.BAD_REQUEST)) from exc
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or parsed.username
+            or parsed.password
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_NAS_URL",
+                "NAS 配对地址必须为纯 https://host[:port] 格式",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise SecurityBoundaryError("INVALID_NAS_URL", "NAS HTTPS 端口无效", int(HTTPStatus.BAD_REQUEST)) from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise SecurityBoundaryError("INVALID_NAS_URL", "NAS HTTPS 端口超出范围", int(HTTPStatus.BAD_REQUEST))
+        host = parsed.hostname or ""
+        if not host:
+            raise SecurityBoundaryError("INVALID_NAS_URL", "NAS 主机名不能为空", int(HTTPStatus.BAD_REQUEST))
+        return f"https://{parsed.netloc}"
+
+    def create_pairing(
+        self,
+        *,
+        nas_url: str,
+        cert_sha256: str,
+        label: str = "",
+    ) -> dict[str, Any]:
+        norm_url = self._validate_nas_https_url(nas_url)
+        norm_cert = (cert_sha256 or "").strip().lower()
+        if not SHA256_HEX_RE.fullmatch(norm_cert):
+            raise SecurityBoundaryError(
+                "LAN_TLS_CERT_UNAVAILABLE",
+                "未检测到有效的 NAS 局域网 HTTPS 证书指纹，无法生成可信配对串",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        cleaned_label = (label or "").strip()[:80]
+        if any(ord(c) < 32 or ord(c) == 127 for c in cleaned_label):
+            raise SecurityBoundaryError("INVALID_LABEL", "配对备注不能包含控制字符", int(HTTPStatus.BAD_REQUEST))
+
+        with self._lock:
+            now_ts = int(self.wall_clock())
+            expires_at = now_ts + PAIRING_TTL_SEC
+            pairing_id = f"pair-{secrets.token_hex(6)}"
+            pair_code = secrets.token_urlsafe(24)
+            code_hash = hashlib.sha256(pair_code.encode("utf-8")).hexdigest()
+            entry = {
+                "pairingId": pairing_id,
+                "codeHash": code_hash,
+                "createdAt": now_ts,
+                "expiresAt": expires_at,
+                "consumedAt": None,
+                "label": cleaned_label,
+            }
+            pairings = [
+                p
+                for p in (self._state.get("pairings") or [])
+                if p.get("consumedAt") is None and int(p.get("expiresAt", 0)) > now_ts
+            ]
+            pairings.append(entry)
+            self._state["pairings"] = pairings[-MAX_PAIRINGS:]
+            self._persist_locked()
+
+        bundle_payload = {
+            "v": PCBACKUP_PROTOCOL_VERSION,
+            "nasUrl": norm_url,
+            "certSha256": norm_cert,
+            "pairCode": pair_code,
+            "expiresAt": expires_at,
+        }
+        raw_b64 = base64.urlsafe_b64encode(
+            json.dumps(bundle_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        return {
+            "ok": True,
+            "pairingId": pairing_id,
+            "nasUrl": norm_url,
+            "certSha256": norm_cert,
+            "expiresAt": expires_at,
+            "ttlSec": PAIRING_TTL_SEC,
+            "pairingBundle": f"XMHUB-PAIR-V1:{raw_b64}",
+        }
+
+    def exchange_pairing(
+        self,
+        *,
+        pair_code: str,
+        device_name: str,
+        client_version: str = "0.1.0",
+        protocol_version: int = PCBACKUP_PROTOCOL_VERSION,
+        authorized_sources: Any = None,
+    ) -> dict[str, Any]:
+        cleaned_code = (pair_code or "").strip()
+        if (
+            len(cleaned_code) < 16
+            or len(cleaned_code) > 256
+            or not cleaned_code.isascii()
+            or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned_code)
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_PAIRING_CODE",
+                "一次性配对凭据无效",
+                int(HTTPStatus.UNAUTHORIZED),
+            )
+        if protocol_version != PCBACKUP_PROTOCOL_VERSION:
+            raise SecurityBoundaryError(
+                "UNSUPPORTED_PROTOCOL_VERSION",
+                f"伴侣协议版本不兼容 (expected {PCBACKUP_PROTOCOL_VERSION})",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned_name = (device_name or "").strip()[:80]
+        if not cleaned_name or any(ord(c) < 32 or ord(c) == 127 for c in cleaned_name):
+            raise SecurityBoundaryError(
+                "INVALID_DEVICE_NAME",
+                "设备名称不能为空或包含控制字符",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned_ver = (client_version or "0.1.0").strip()[:40] or "0.1.0"
+        if any(ord(c) < 32 or ord(c) == 127 for c in cleaned_ver):
+            cleaned_ver = "0.1.0"
+        norm_sources = self._normalize_authorized_sources(authorized_sources)
+        cand_hash = hashlib.sha256(cleaned_code.encode("utf-8")).hexdigest()
+
+        with self._lock:
+            now_ts = int(self.wall_clock())
+            pairings = self._state.setdefault("pairings", [])
+            matched: dict[str, Any] | None = None
+            for item in pairings:
+                if secrets.compare_digest(str(item.get("codeHash") or ""), cand_hash):
+                    matched = item
+                    break
+            if matched is None:
+                raise SecurityBoundaryError(
+                    "INVALID_PAIRING_CODE",
+                    "一次性配对凭据无效或不存在",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            if matched.get("consumedAt") is not None:
+                raise SecurityBoundaryError(
+                    "PAIRING_CODE_USED",
+                    "该一次性配对串已被使用，请在 Hub 重新生成",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            if now_ts > int(matched.get("expiresAt") or 0):
+                raise SecurityBoundaryError(
+                    "PAIRING_CODE_EXPIRED",
+                    "该配对串已过期（10 分钟有效），请在 Hub 重新生成",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+
+            devices = self._state.setdefault("devices", {})
+            if len([d for d in devices.values() if not d.get("revoked")]) >= MAX_DEVICES:
+                raise SecurityBoundaryError(
+                    "DEVICE_LIMIT_REACHED",
+                    "已配对设备数量达到上限，请先吊销不再使用的旧设备",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+            device_id = f"pc-{secrets.token_hex(6)}"
+            device_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(device_token.encode("utf-8")).hexdigest()
+            prev_consumed = matched.get("consumedAt")
+            matched["consumedAt"] = now_ts
+            devices[device_id] = {
+                "deviceId": device_id,
+                "deviceName": cleaned_name,
+                "tokenHash": token_hash,
+                "createdAt": now_ts,
+                "lastSeenAt": now_ts,
+                "clientVersion": cleaned_ver,
+                "protocolVersion": PCBACKUP_PROTOCOL_VERSION,
+                "revoked": False,
+                "revokedAt": None,
+                "authorizedSources": norm_sources,
+            }
+            try:
+                self._persist_locked()
+            except Exception:
+                matched["consumedAt"] = prev_consumed
+                devices.pop(device_id, None)
+                raise
+            self._device_last_seen_mem[device_id] = now_ts
+            return {
+                "ok": True,
+                "deviceId": device_id,
+                "deviceToken": device_token,
+                "deviceName": cleaned_name,
+                "protocolVersion": PCBACKUP_PROTOCOL_VERSION,
+                "ownerId": self.sandbox.owner_id,
+                "pollIntervalSec": 30,
+            }
+
+    def authenticate_device_token(self, raw_token: str) -> dict[str, Any]:
+        cleaned = (raw_token or "").strip()
+        if (
+            len(cleaned) < 16
+            or len(cleaned) > 256
+            or not cleaned.isascii()
+            or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned)
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_COMPANION_TOKEN",
+                "伴侣同步令牌格式无效",
+                int(HTTPStatus.UNAUTHORIZED),
+            )
+        cand_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        with self._lock:
+            devices = self._state.get("devices") or {}
+            matched: dict[str, Any] | None = None
+            for dev in devices.values():
+                if secrets.compare_digest(str(dev.get("tokenHash") or ""), cand_hash):
+                    matched = dev
+                    break
+            if matched is None:
+                raise SecurityBoundaryError(
+                    "INVALID_COMPANION_TOKEN",
+                    "伴侣同步令牌无效",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            if matched.get("revoked"):
+                raise SecurityBoundaryError(
+                    "DEVICE_REVOKED",
+                    "该电脑设备授权已被吊销，请重新配对",
+                    int(HTTPStatus.UNAUTHORIZED),
+                )
+            return self._public_device_view(matched)
+
+    def companion_heartbeat(
+        self,
+        *,
+        device_id: str,
+        device_name: str | None = None,
+        client_version: str | None = None,
+        authorized_sources: Any = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            devices = self._state.get("devices") or {}
+            dev = devices.get(device_id)
+            if not isinstance(dev, dict):
+                raise SecurityBoundaryError("DEVICE_NOT_FOUND", "设备未注册", int(HTTPStatus.UNAUTHORIZED))
+            if dev.get("revoked"):
+                raise SecurityBoundaryError("DEVICE_REVOKED", "设备已吊销", int(HTTPStatus.UNAUTHORIZED))
+            now_ts = int(self.wall_clock())
+            self._device_last_seen_mem[device_id] = now_ts
+            dirty = False
+            if isinstance(device_name, str) and device_name.strip():
+                cleaned_name = device_name.strip()[:80]
+                if not any(ord(c) < 32 or ord(c) == 127 for c in cleaned_name) and dev.get("deviceName") != cleaned_name:
+                    dev["deviceName"] = cleaned_name
+                    dirty = True
+            if isinstance(client_version, str) and client_version.strip():
+                cleaned_ver = client_version.strip()[:40]
+                if not any(ord(c) < 32 or ord(c) == 127 for c in cleaned_ver) and dev.get("clientVersion") != cleaned_ver:
+                    dev["clientVersion"] = cleaned_ver
+                    dirty = True
+            if authorized_sources is not None:
+                if not isinstance(authorized_sources, list):
+                    raise SecurityBoundaryError(
+                        "INVALID_SOURCES",
+                        "authorizedSources 必须为数组",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                norm_sources = self._normalize_authorized_sources(authorized_sources)
+                if norm_sources != (dev.get("authorizedSources") or []):
+                    dev["authorizedSources"] = norm_sources
+                    dirty = True
+            if (_safe_int(dev.get("lastSeenAt"), 0) or 0) == 0 or (now_ts - (_safe_int(dev.get("lastSeenAt"), 0) or 0)) >= 300:
+                dev["lastSeenAt"] = now_ts
+                dirty = True
+            if dirty:
+                self._persist_locked()
+            return {
+                "ok": True,
+                "serverTime": now_ts,
+                "deviceId": device_id,
+                "pollIntervalSec": 30,
+                "jobs": self.list_jobs_for_device(device_id),
+            }
+
+    def revoke_device(self, *, device_id: str) -> dict[str, Any]:
+        if not SAFE_STATE_ID_RE.fullmatch(device_id or ""):
+            raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
+        with self._lock:
+            devices = self._state.get("devices") or {}
+            dev = devices.get(device_id)
+            if not isinstance(dev, dict):
+                raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
+            now_ts = int(self.wall_clock())
+            prev_dev = copy.deepcopy(dev)
+            prev_jobs = copy.deepcopy(self._state["jobs"])
+            dev["revoked"] = True
+            dev["revokedAt"] = now_ts
+            affected_sids: list[tuple[str, str]] = []
+            for job in self._state["jobs"]:
+                if job.get("deviceId") != device_id:
+                    continue
+                self._live_job_overlay.pop(str(job["id"]), None)
+                active_sid = job.get("activeSessionId")
+                if isinstance(active_sid, str) and active_sid:
+                    affected_sids.append((active_sid, str(job.get("nasTargetPath") or "")))
+                job["activeSessionId"] = None
+                job["pendingCommand"] = None
+                if not job.get("serverConfirmedCompleted") and job.get("status") != "paused":
+                    job["status"] = "queued"
+                    job["phase"] = "queued"
+                job["lastSyncAt"] = "设备授权已吊销 · 已提交的历史 NAS 备份文件完整保留"
+            try:
+                self._persist_locked()
+            except Exception:
+                dev.clear()
+                dev.update(prev_dev)
+                self._state["jobs"] = prev_jobs
+                raise
+            for sid, target_tp in affected_sids:
+                self._remove_session_artifacts_locked(sid, nas_target_path=target_tp)
+            return {"ok": True, "device": self._public_device_view(dev, now_ts=now_ts)}
+
     def create_job(
         self,
         *,
-        pc_name: str,
-        source_path: str,
+        device_id: str | None = None,
+        source_id: str | None = None,
+        pc_name: str | None = None,
+        source_path: str | None = None,
         nas_target_path: str,
         schedule: str = "6h",
     ) -> dict[str, Any]:
-        cleaned_pc = (pc_name or "PC-Client").strip()[:80] or "PC-Client"
-        raw_src = source_path if isinstance(source_path, str) else ""
-        if (
-            not raw_src
-            or not raw_src.strip()
-            or len(raw_src) > 512
-            or any(ord(c) < 32 or ord(c) == 127 for c in raw_src)
-        ):
-            raise SecurityBoundaryError(
-                "INVALID_SOURCE_PATH",
-                "PC 源目录路径不能为空或包含控制字符",
-                int(HTTPStatus.BAD_REQUEST),
-            )
         if schedule not in SCHEDULE_LABELS:
             raise SecurityBoundaryError(
                 "INVALID_SCHEDULE",
                 "无效的备份调度周期",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        self.sandbox.ensure_pool_ready()
-        norm_nas_target, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
 
         with self._lock:
+            resolved_device_id: str | None = None
+            resolved_source_id: str | None = None
+            resolved_source_name = ""
+            if device_id is not None or source_id is not None:
+                did = (device_id or "").strip()
+                sid = (source_id or "").strip()
+                if not SAFE_STATE_ID_RE.fullmatch(did) or not SAFE_STATE_ID_RE.fullmatch(sid):
+                    raise SecurityBoundaryError(
+                        "DEVICE_AND_SOURCE_REQUIRED",
+                        "请选择有效的已配对电脑与本机已授权目录",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                devices = self._state.get("devices") or {}
+                dev = devices.get(did)
+                if not isinstance(dev, dict):
+                    raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的已配对电脑", int(HTTPStatus.NOT_FOUND))
+                if dev.get("revoked"):
+                    raise SecurityBoundaryError("DEVICE_REVOKED", "该电脑设备已吊销，请重新配对", int(HTTPStatus.CONFLICT))
+                src_entry = next(
+                    (s for s in (dev.get("authorizedSources") or []) if s.get("sourceId") == sid),
+                    None,
+                )
+                if not isinstance(src_entry, dict):
+                    raise SecurityBoundaryError(
+                        "SOURCE_NOT_AUTHORIZED",
+                        "该目录未在 Windows 伴侣端授权或已撤销，请在电脑端重新授权后重试",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if src_entry.get("revoked"):
+                    raise SecurityBoundaryError(
+                        "SOURCE_REVOKED",
+                        "该目录本机授权已撤销，请在电脑端重新授权",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                resolved_device_id = did
+                resolved_source_id = sid
+                cleaned_pc = str(dev.get("deviceName") or "Windows-PC")[:80]
+                resolved_source_name = str(src_entry.get("displayName") or sid)[:120]
+                raw_src = str(src_entry.get("displayPath") or resolved_source_name)[:512]
+            else:
+                cleaned_pc = (pc_name or "PC-Client").strip()[:80] or "PC-Client"
+                raw_src = source_path if isinstance(source_path, str) else ""
+                if (
+                    not raw_src
+                    or not raw_src.strip()
+                    or len(raw_src) > 512
+                    or any(ord(c) < 32 or ord(c) == 127 for c in raw_src)
+                ):
+                    raise SecurityBoundaryError(
+                        "INVALID_SOURCE_PATH",
+                        "PC 源目录路径不能为空或包含控制字符",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+
+            self.sandbox.ensure_pool_ready()
+            norm_nas_target, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
             self._ensure_no_target_conflict_locked(norm_nas_target, host_target_root)
             rel_target_segs = host_target_root.relative_to(self.sandbox.data_root).parts
             probe_dir = self.sandbox.data_root
@@ -667,6 +1212,9 @@ class PcBackupBackend:
             job_id = f"pc-job-{secrets.token_hex(6)}"
             job = {
                 "id": job_id,
+                "deviceId": resolved_device_id,
+                "sourceId": resolved_source_id,
+                "sourceName": resolved_source_name,
                 "pcName": cleaned_pc,
                 "sourcePath": raw_src,
                 "nasTargetPath": norm_nas_target,
@@ -684,7 +1232,12 @@ class PcBackupBackend:
                 "supersededSessionIds": [],
                 "serverConfirmedCompleted": False,
                 "status": "queued",
-                "lastSyncAt": "已创建任务 · 等待桌面端提交增量清单",
+                "phase": "queued",
+                "localPaused": False,
+                "pendingCommand": None,
+                "reportSummary": None,
+                "runId": None,
+                "lastSyncAt": "已创建任务 · 等待桌面伴侣拉取并开始扫描",
             }
             self._manifests[job_id] = {}
             self._tombstones[job_id] = {}
@@ -1238,8 +1791,11 @@ class PcBackupBackend:
                             file_tombs[del_rel] = rec
                             tombs_dirty = True
 
+        excluded_set = {
+            p for p in (active_sess.get("excludedRelPaths") or []) if isinstance(p, str)
+        }
         for rel in active_sess.get("uploadPaths") or []:
-            if not isinstance(rel, str):
+            if not isinstance(rel, str) or rel in excluded_set:
                 continue
             meta = target_manifest.get(rel)
             if not isinstance(meta, dict):
@@ -1303,7 +1859,133 @@ class PcBackupBackend:
             except (OSError, SecurityBoundaryError):
                 pass
 
-    def plan_incremental_sync(self, *, job_id: str, files: list[dict[str, Any]]) -> dict[str, Any]:
+    def _verify_job_ownership_locked(self, job: dict[str, Any], auth_device_id: str | None) -> None:
+        if auth_device_id is None:
+            return
+        dev = (self._state.get("devices") or {}).get(auth_device_id)
+        if not isinstance(dev, dict) or dev.get("revoked"):
+            raise SecurityBoundaryError(
+                "DEVICE_REVOKED",
+                "该电脑设备授权已被吊销，请重新配对",
+                int(HTTPStatus.UNAUTHORIZED),
+            )
+        if job.get("deviceId") != auth_device_id:
+            raise SecurityBoundaryError(
+                "DEVICE_JOB_FORBIDDEN",
+                "无权操作不属于当前已配对电脑的备份任务",
+                int(HTTPStatus.FORBIDDEN),
+            )
+
+    def get_resumable_session(
+        self,
+        *,
+        job_id: str,
+        auth_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            self._verify_job_ownership_locked(job, auth_device_id)
+            active_sid = str(job.get("activeSessionId") or "")
+            if not active_sid:
+                return {"ok": True, "session": None}
+            sess = self._sessions.get(active_sid)
+            if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                return {"ok": True, "session": None}
+            now_ts = int(self.wall_clock())
+            created_at = _safe_int(sess.get("createdAt"), now_ts) or now_ts
+            if not sess.get("commitStarted") and (now_ts - created_at) > SESSION_MAX_AGE_SEC:
+                job["activeSessionId"] = None
+                self._persist_locked()
+                self._remove_session_artifacts_locked(
+                    active_sid, nas_target_path=str(job.get("nasTargetPath") or "")
+                )
+                return {"ok": True, "session": None}
+
+            host_target_root: Path | None = None
+            if self.sandbox.is_pool_ready():
+                try:
+                    _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+                    self._reconcile_interrupted_commit_locked(job, host_target_root)
+                except SecurityBoundaryError:
+                    host_target_root = None
+
+            staging_dir = (
+                self._locate_existing_session_staging_dir(host_target_root, active_sid)
+                if host_target_root is not None
+                else None
+            )
+            offsets_changed = False
+            cleaned_offsets: dict[str, int] = {}
+            for rel in sess.get("uploadPaths") or []:
+                rec_off = int(sess["uploadedOffsets"].get(rel, 0))
+                exp_sz = int(sess["targetManifest"][rel]["size"])
+                if exp_sz == 0:
+                    actual_off = 0
+                elif staging_dir is None:
+                    actual_off = 0
+                else:
+                    part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
+                    part_file = staging_dir / f"{part_key}.part"
+                    try:
+                        lst = os.lstat(part_file)
+                        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                            actual_off = 0
+                        else:
+                            actual_off = min(rec_off, exp_sz, int(lst.st_size))
+                    except OSError:
+                        actual_off = 0
+                cleaned_offsets[rel] = actual_off
+                if actual_off != rec_off:
+                    sess["uploadedOffsets"][rel] = actual_off
+                    offsets_changed = True
+            if offsets_changed:
+                try:
+                    self._write_bounded_json(self._session_offsets_file(active_sid), sess["uploadedOffsets"])
+                except (OSError, SecurityBoundaryError):
+                    pass
+
+            upload_set = set(sess.get("uploadPaths") or [])
+            return {
+                "ok": True,
+                "session": {
+                    "sessionId": active_sid,
+                    "jobId": job_id,
+                    "baseGeneration": _safe_int(sess.get("baseGeneration"), 0) or 0,
+                    "mode": sess.get("mode", "full"),
+                    "runId": sess.get("runId"),
+                    "commitStarted": bool(sess.get("commitStarted", False)),
+                    "uploadPaths": list(sess.get("uploadPaths") or []),
+                    "uploadedOffsets": cleaned_offsets,
+                    "targetManifest": {
+                        rel: {"size": int(m["size"]), "sha256": str(m["sha256"])}
+                        for rel, m in (sess.get("targetManifest") or {}).items()
+                        if rel in upload_set
+                    },
+                    "totalBytes": int(sess.get("totalBytes") or 0),
+                    "createdAt": created_at,
+                },
+            }
+
+    def plan_incremental_sync(
+        self,
+        *,
+        job_id: str,
+        files: list[dict[str, Any]],
+        mode: str = "full",
+        run_id: str | None = None,
+        auth_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        if mode not in ("full", "batch"):
+            raise SecurityBoundaryError(
+                "INVALID_PLAN_MODE",
+                "增量计划模式必须为 full 或 batch",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        cleaned_run_id: str | None = None
+        if run_id is not None and str(run_id).strip():
+            cleaned_run_id = str(run_id).strip()
+            if not SAFE_STATE_ID_RE.fullmatch(cleaned_run_id):
+                raise SecurityBoundaryError("INVALID_RUN_ID", "运行标识格式非法", int(HTTPStatus.BAD_REQUEST))
         if not isinstance(files, list) or len(files) > 10000:
             raise SecurityBoundaryError(
                 "INVALID_MANIFEST",
@@ -1343,6 +2025,7 @@ class PcBackupBackend:
 
         with self._lock:
             job = self._find_job_locked(job_id)
+            self._verify_job_ownership_locked(job, auth_device_id)
             if job.get("status") == "paused":
                 raise SecurityBoundaryError(
                     "JOB_PAUSED",
@@ -1380,7 +2063,11 @@ class PcBackupBackend:
                 else:
                     modified_paths.append(rel)
 
-            deleted_paths = sorted(rel for rel in committed if rel not in normalized_manifest)
+            deleted_paths = (
+                []
+                if mode == "batch"
+                else sorted(rel for rel in committed if rel not in normalized_manifest)
+            )
             upload_paths = added_paths + modified_paths
             tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
             self._ensure_no_foreign_path_type_conflict(
@@ -1412,6 +2099,8 @@ class PcBackupBackend:
                 "jobId": job_id,
                 "nasTargetPath": norm_nas_target,
                 "baseGeneration": base_generation,
+                "mode": mode,
+                "runId": cleaned_run_id,
                 "stagingDir": str(session_dir_path),
                 "targetManifest": normalized_manifest,
                 "uploadPaths": upload_paths,
@@ -1433,6 +2122,8 @@ class PcBackupBackend:
                 self._session_flush_meta[session_id] = (0, float(self.wall_clock()))
                 job["supersededSessionIds"] = superseded_ids[-16:]
                 job["activeSessionId"] = session_id
+                if cleaned_run_id:
+                    job["runId"] = cleaned_run_id
 
                 job["addedFiles"] = len(added_paths)
                 job["modifiedFiles"] = len(modified_paths)
@@ -1442,11 +2133,13 @@ class PcBackupBackend:
                 if total_upload_bytes == 0:
                     job["percent"] = 100
                     job["status"] = "confirming"
+                    job["phase"] = "confirming"
                     job["transferredBytesText"] = "0 B / 0 B"
                     job["lastSyncAt"] = "增量比对完成（无新增字节）· 等待提交确认"
                 else:
                     job["percent"] = 0
                     job["status"] = "transferring"
+                    job["phase"] = "transferring"
                     job["transferredBytesText"] = f"0 B / {format_bytes_human(total_upload_bytes)}"
                     job["lastSyncAt"] = "正在传输增量分块 (0%)…"
                 self._persist_locked()
@@ -1474,6 +2167,8 @@ class PcBackupBackend:
             return {
                 "ok": True,
                 "sessionId": session_id,
+                "mode": mode,
+                "runId": cleaned_run_id,
                 "uploadPaths": upload_paths,
                 "unchangedPaths": unchanged_paths,
                 "deletedPaths": deleted_paths,
@@ -1489,6 +2184,9 @@ class PcBackupBackend:
         rel_path: Any,
         offset: int,
         chunk_bytes: bytes,
+        chunk_sha256: str | None = None,
+        file_sha256: str | None = None,
+        auth_device_id: str | None = None,
     ) -> dict[str, Any]:
         norm_rel = validate_backup_rel_path(rel_path)
         if len(chunk_bytes) > self.MAX_CHUNK_BYTES:
@@ -1497,9 +2195,16 @@ class PcBackupBackend:
                 "单片上传体积超出上限",
                 int(HTTPStatus.BAD_REQUEST),
             )
+        if chunk_sha256 is not None and chunk_sha256 != "":
+            norm_chunk_sha = chunk_sha256.strip().lower()
+            if not SHA256_HEX_RE.fullmatch(norm_chunk_sha):
+                raise SecurityBoundaryError("INVALID_CHECKSUM", "分片摘要格式无效", int(HTTPStatus.BAD_REQUEST))
+            if hashlib.sha256(chunk_bytes).hexdigest() != norm_chunk_sha:
+                raise SecurityBoundaryError("CHUNK_CHECKSUM_MISMATCH", "分片内容 SHA-256 校验失败", int(HTTPStatus.BAD_REQUEST))
 
         with self._lock:
             job = self._find_job_locked(job_id)
+            self._verify_job_ownership_locked(job, auth_device_id)
             if job.get("status") == "paused":
                 raise SecurityBoundaryError(
                     "JOB_PAUSED",
@@ -1547,7 +2252,75 @@ class PcBackupBackend:
                     int(HTTPStatus.FORBIDDEN),
                 )
             expected_meta = sess["targetManifest"][norm_rel]
+            if file_sha256 is not None and file_sha256 != "":
+                norm_file_sha = file_sha256.strip().lower()
+                if norm_file_sha != str(expected_meta["sha256"]):
+                    raise SecurityBoundaryError(
+                        "FILE_VERSION_CONFLICT",
+                        f"文件 {norm_rel} 本地内容已变更，与当前传输会话版本不一致，请重新规划",
+                        int(HTTPStatus.CONFLICT),
+                    )
             current_offset = int(sess["uploadedOffsets"][norm_rel])
+            _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+            part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
+
+            if offset < current_offset:
+                if offset + len(chunk_bytes) > current_offset:
+                    raise SecurityBoundaryError(
+                        "OFFSET_MISMATCH",
+                        f"重传分片边界超出服务端当前偏移量 {current_offset}",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                staging_existing = self._locate_existing_session_staging_dir(host_target_root, session_id)
+                part_existing = (staging_existing / f"{part_key}.part") if staging_existing is not None else None
+                if len(chunk_bytes) == 0:
+                    return {
+                        "ok": True,
+                        "relPath": norm_rel,
+                        "nextOffset": current_offset,
+                        "idempotentReplay": True,
+                        "job": self._public_job_view(job),
+                    }
+                if part_existing is None or part_existing.is_symlink() or not part_existing.is_file():
+                    raise SecurityBoundaryError(
+                        "CHUNK_CONFLICT",
+                        "暂存分片文件不可读，无法确认重传一致性",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                rflags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_BINARY", 0)
+                )
+                rfd = os.open(part_existing, rflags)
+                try:
+                    os.lseek(rfd, offset, os.SEEK_SET)
+                    existing_chunks: list[bytes] = []
+                    rem = len(chunk_bytes)
+                    while rem > 0:
+                        buf = os.read(rfd, rem)
+                        if not buf:
+                            break
+                        existing_chunks.append(buf)
+                        rem -= len(buf)
+                    existing_slice = b"".join(existing_chunks)
+                finally:
+                    os.close(rfd)
+                if existing_slice != chunk_bytes:
+                    raise SecurityBoundaryError(
+                        "CHUNK_CONFLICT",
+                        f"重传分片与已暂存字节不一致（offset={offset}），禁止拼接不同内容",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                return {
+                    "ok": True,
+                    "relPath": norm_rel,
+                    "nextOffset": current_offset,
+                    "idempotentReplay": True,
+                    "job": self._public_job_view(job),
+                }
+
             if offset != current_offset:
                 raise SecurityBoundaryError(
                     "OFFSET_MISMATCH",
@@ -1579,10 +2352,8 @@ class PcBackupBackend:
                 or (now_ts - last_flushed_at) >= self.CHECKPOINT_FLUSH_SEC
             )
 
-            _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
             staging_dir = self._target_session_staging_dir(host_target_root, session_id, create=True)
             assert staging_dir is not None
-            part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
             part_file = staging_dir / f"{part_key}.part"
             if part_file.is_symlink():
                 raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "分片暂存目标不允许为符号链接")
@@ -1631,9 +2402,11 @@ class PcBackupBackend:
             if transferred >= total:
                 # Type B semantic: 100% uploaded stays `confirming` until commit verifies SHA-256 & replaces!
                 job["status"] = "confirming"
+                job["phase"] = "confirming"
                 job["lastSyncAt"] = "分块上传已完成 · 等待服务端完整性校验与落盘确认"
             else:
                 job["status"] = "transferring"
+                job["phase"] = "transferring"
                 job["lastSyncAt"] = f"正在传输增量分块 ({pct}%)…"
 
             if should_flush_flash:
@@ -1662,6 +2435,7 @@ class PcBackupBackend:
                 "ok": True,
                 "relPath": norm_rel,
                 "nextOffset": new_offset,
+                "idempotentReplay": False,
                 "job": self._public_job_view(job),
             }
 
@@ -2156,9 +2930,48 @@ class PcBackupBackend:
             except OSError:
                 pass
 
-    def commit_incremental_sync(self, *, job_id: str, session_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _normalize_exclude_rel_paths(exclude_rel_paths: list[str] | None) -> tuple[bool, list[str]]:
+        if exclude_rel_paths is None:
+            return False, []
+        if not isinstance(exclude_rel_paths, list) or len(exclude_rel_paths) > 1000:
+            raise SecurityBoundaryError(
+                "INVALID_EXCLUDE_PATHS",
+                "excludeRelPaths 必须是不超过 1000 项的相对路径数组",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        seen: set[str] = set()
+        total_utf8_bytes = 0
+        for raw in exclude_rel_paths:
+            if not isinstance(raw, str):
+                raise SecurityBoundaryError(
+                    "INVALID_EXCLUDE_PATHS",
+                    "excludeRelPaths 中的每一项都必须是字符串相对路径",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            rel = validate_backup_rel_path(raw)
+            total_utf8_bytes += len(rel.encode("utf-8"))
+            if total_utf8_bytes > 48 * 1024:
+                raise SecurityBoundaryError(
+                    "INVALID_EXCLUDE_PATHS",
+                    "excludeRelPaths 路径总字节数超出限制",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            seen.add(rel)
+        return True, sorted(seen)
+
+    def commit_incremental_sync(
+        self,
+        *,
+        job_id: str,
+        session_id: str,
+        exclude_rel_paths: list[str] | None = None,
+        auth_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        has_excludes_arg, normalized_excludes = self._normalize_exclude_rel_paths(exclude_rel_paths)
         with self._lock:
             job = self._find_job_locked(job_id)
+            self._verify_job_ownership_locked(job, auth_device_id)
             if session_id in (job.get("supersededSessionIds") or []):
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
@@ -2212,6 +3025,37 @@ class PcBackupBackend:
                     "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
                     int(HTTPStatus.CONFLICT),
                 )
+            if has_excludes_arg and sess.get("mode", "full") != "batch":
+                raise SecurityBoundaryError(
+                    "INVALID_COMMIT_OPTIONS",
+                    "仅 batch 增量会话支持 excludeRelPaths 部分提交",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if sess.get("commitStarted"):
+                recorded_excludes = sorted(
+                    p for p in (sess.get("excludedRelPaths") or []) if isinstance(p, str)
+                )
+                if has_excludes_arg and normalized_excludes != recorded_excludes:
+                    raise SecurityBoundaryError(
+                        "COMMIT_ALREADY_STARTED",
+                        "会话已开始提交，禁止更改 excludeRelPaths 列表",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                active_excludes = set(recorded_excludes)
+            else:
+                session_upload_set = set(sess["uploadPaths"])
+                unknown_excludes = [p for p in normalized_excludes if p not in session_upload_set]
+                if unknown_excludes:
+                    raise SecurityBoundaryError(
+                        "INVALID_EXCLUDE_PATHS",
+                        f"excludeRelPaths 包含非本会话待传路径: {unknown_excludes[0]}",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                active_excludes = set(normalized_excludes)
+            effective_upload_paths = [p for p in sess["uploadPaths"] if p not in active_excludes]
+            effective_target_manifest = {
+                k: v for k, v in sess["targetManifest"].items() if k not in active_excludes
+            }
             norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
             self._ensure_no_target_conflict_locked(
                 norm_nas_target, host_target_root, exclude_job_id=job_id
@@ -2223,8 +3067,8 @@ class PcBackupBackend:
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
             committed_prev = dict(self._manifests.get(job_id) or {})
             verified_nas_stats: dict[str, list[int]] = {}
-            upload_set = set(sess["uploadPaths"])
-            for rel, meta in sess["targetManifest"].items():
+            upload_set = set(effective_upload_paths)
+            for rel, meta in effective_target_manifest.items():
                 if rel in upload_set:
                     continue
                 prev_entry = committed_prev.get(rel)
@@ -2348,15 +3192,15 @@ class PcBackupBackend:
 
             self._ensure_no_foreign_path_type_conflict(
                 host_target_root,
-                upload_paths=list(sess["uploadPaths"]),
+                upload_paths=effective_upload_paths,
                 deleted_set=archivable_deleted_set,
                 committed_manifest=committed_prev,
                 file_tombstones=file_tombs,
                 dir_tombstones=dir_tombs,
             )
             staged_plan: list[tuple[str, Path | None, int, str, bool]] = []
-            for rel in sess["uploadPaths"]:
-                expected = sess["targetManifest"][rel]
+            for rel in effective_upload_paths:
+                expected = effective_target_manifest[rel]
                 expected_size = int(expected["size"])
                 expected_sha = str(expected["sha256"])
                 part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
@@ -2416,9 +3260,11 @@ class PcBackupBackend:
                         d_plan = self._plan_dir_tombstone(host_target_root, rel, next_gen)
                         if d_plan is not None:
                             dir_delete_plan[rel] = d_plan
+                excluded_sorted = sorted(active_excludes)
                 commit_doc = {
                     "commitStarted": True,
                     "commitGeneration": next_gen,
+                    "excludedRelPaths": excluded_sorted,
                     "deletePlan": delete_plan,
                     "dirDeletePlan": dir_delete_plan,
                     "archivedDeletes": archived_deletes,
@@ -2428,6 +3274,7 @@ class PcBackupBackend:
                 self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
                 sess["commitStarted"] = True
                 sess["commitGeneration"] = next_gen
+                sess["excludedRelPaths"] = excluded_sorted
                 sess["deletePlan"] = delete_plan
                 sess["dirDeletePlan"] = dir_delete_plan
 
@@ -2625,8 +3472,9 @@ class PcBackupBackend:
             self._tombstones[job_id] = updated_tombs_doc
 
             # 4. Persist per-job committed manifest, finalize Type B `serverConfirmedCompleted = True`, then clean session/staging parts
-            target_manifest: dict[str, dict[str, Any]] = {}
-            for rel, meta in sess["targetManifest"].items():
+            is_batch_mode = sess.get("mode", "full") == "batch"
+            target_manifest: dict[str, dict[str, Any]] = dict(committed_prev) if is_batch_mode else {}
+            for rel, meta in effective_target_manifest.items():
                 entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
                 if rel in verified_nas_stats:
                     entry["nasStat"] = verified_nas_stats[rel]
@@ -2650,13 +3498,22 @@ class PcBackupBackend:
             job["activeSessionId"] = None
             job["lastCommittedSessionId"] = session_id
             job["lastCommittedGeneration"] = new_generation
+            job["lastCommittedRunId"] = self._live_job_overlay.get(job_id, {}).get("runId") or job.get("runId")
 
-            total = int(sess["totalBytes"])
+            total = (
+                sum(int(effective_target_manifest[p]["size"]) for p in effective_upload_paths)
+                if active_excludes
+                else int(sess["totalBytes"])
+            )
             job["percent"] = 100
-            job["serverConfirmedCompleted"] = True
-            job["status"] = "completed"
+            job["serverConfirmedCompleted"] = not active_excludes
+            job["status"] = "completed_with_warnings" if active_excludes else "completed"
+            job["phase"] = job["status"]
             job["transferredBytesText"] = f"{format_bytes_human(total)} / {format_bytes_human(total)}"
-            job["lastSyncAt"] = "刚刚完成 · 增量落盘与 SHA-256 校验通过"
+            job["lastSyncAt"] = (
+                f"本批已提交，{len(active_excludes)} 个文件未备份"
+                if active_excludes else "刚刚完成 · 增量落盘与 SHA-256 校验通过"
+            )
             try:
                 self._persist_locked()
             except Exception:
@@ -2676,8 +3533,153 @@ class PcBackupBackend:
                 "job": self._public_job_view(job),
             }
 
+    def report_job_state(
+        self,
+        *,
+        job_id: str,
+        auth_device_id: str,
+        phase: str,
+        local_paused: bool | None = None,
+        percent: int | None = None,
+        transferred_bytes_text: str | None = None,
+        last_sync_at: str | None = None,
+        command_ack: dict[str, Any] | None = None,
+        report_summary: dict[str, Any] | None = None,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        if phase not in VALID_JOB_PHASES:
+            raise SecurityBoundaryError("INVALID_PHASE", "不支持的任务阶段状态", int(HTTPStatus.BAD_REQUEST))
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            self._verify_job_ownership_locked(job, auth_device_id)
+            prev_job = copy.deepcopy(job)
+            boundary_persist = False
+            nas_paused = job.get("status") == "paused"
+            if nas_paused and phase not in ("paused", "queued"):
+                raise SecurityBoundaryError("JOB_PAUSED", "任务已在 NAS 暂停", int(HTTPStatus.CONFLICT))
+
+            eff_phase = phase
+            cleaned_summary: dict[str, Any] | None = None
+            if report_summary is not None:
+                if not isinstance(report_summary, dict):
+                    raise SecurityBoundaryError("INVALID_REPORT", "reportSummary 必须为对象", int(HTTPStatus.BAD_REQUEST))
+                backed_up = max(0, _safe_int(report_summary.get("backedUp"), 0) or 0)
+                unchanged = max(0, _safe_int(report_summary.get("unchanged"), 0) or 0)
+                filtered = max(0, _safe_int(report_summary.get("filtered"), 0) or 0)
+                skipped = max(0, _safe_int(report_summary.get("skipped"), 0) or 0)
+                failed = max(0, _safe_int(report_summary.get("failed"), 0) or 0)
+                raw_issues = report_summary.get("issues") if isinstance(report_summary.get("issues"), list) else []
+                clean_issues: list[dict[str, str]] = []
+                for issue in raw_issues[:50]:
+                    if not isinstance(issue, dict):
+                        continue
+                    clean_issues.append(
+                        {
+                            "path": str(issue.get("path") or "")[:256],
+                            "kind": str(issue.get("kind") or "error")[:32],
+                            "reason": str(issue.get("reason") or "")[:200],
+                        }
+                    )
+                cleaned_summary = {
+                    "backedUp": backed_up,
+                    "unchanged": unchanged,
+                    "filtered": filtered,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "issues": clean_issues,
+                }
+                if eff_phase in ("completed", "completed_with_warnings") and failed > 0:
+                    eff_phase = "completed_with_warnings" if (backed_up > 0 or unchanged > 0) else "failed"
+                elif eff_phase == "completed" and skipped > 0:
+                    eff_phase = "completed_with_warnings"
+
+            updates: dict[str, Any] = {"phase": eff_phase}
+            if run_id is not None and SAFE_STATE_ID_RE.fullmatch(str(run_id).strip()):
+                updates["runId"] = str(run_id).strip()
+            if local_paused is not None:
+                if bool(job.get("localPaused", False)) != bool(local_paused):
+                    boundary_persist = True
+                updates["localPaused"] = bool(local_paused)
+            if percent is not None:
+                updates["percent"] = max(0, min(100, int(percent)))
+            if isinstance(transferred_bytes_text, str) and transferred_bytes_text.strip():
+                updates["transferredBytesText"] = transferred_bytes_text.strip()[:80]
+            if isinstance(last_sync_at, str) and last_sync_at.strip():
+                clean_msg = "".join(c for c in last_sync_at.strip() if ord(c) >= 32 and ord(c) != 127)[:180]
+                if clean_msg:
+                    updates["lastSyncAt"] = clean_msg
+            if cleaned_summary is not None:
+                updates["reportSummary"] = cleaned_summary
+                updates["addedFiles"] = cleaned_summary["backedUp"]
+                updates["unchangedFiles"] = cleaned_summary["unchanged"]
+
+            if eff_phase == "completed" and (
+                not job.get("serverConfirmedCompleted")
+                or job.get("activeSessionId")
+                or run_id != job.get("lastCommittedRunId")
+            ):
+                raise SecurityBoundaryError(
+                    "COMMIT_REQUIRED", "NAS 尚未确认本次备份提交", int(HTTPStatus.CONFLICT)
+                )
+            if nas_paused:
+                updates = {"phase": "paused"}
+                if local_paused is not None:
+                    updates["localPaused"] = local_paused
+                boundary_persist = True
+            elif eff_phase in ("completed", "completed_with_warnings", "failed"):
+                boundary_persist = True
+                updates["status"] = eff_phase
+                if eff_phase != "completed":
+                    updates["serverConfirmedCompleted"] = False
+            elif eff_phase == "paused":
+                boundary_persist = True
+                # Local pause updates phase="paused" + localPaused without altering NAS-side pause status.
+            elif eff_phase == "queued":
+                boundary_persist = True
+                if job.get("status") != "paused":
+                    updates["status"] = "completed" if job.get("serverConfirmedCompleted") else "queued"
+            elif eff_phase == "confirming":
+                boundary_persist = True
+                if job.get("status") != "paused":
+                    updates["status"] = "confirming"
+            elif job.get("status") != "paused":
+                updates["status"] = "transferring"
+                if eff_phase == "scanning":
+                    boundary_persist = True
+                    updates["serverConfirmedCompleted"] = False
+
+            if isinstance(command_ack, dict):
+                cmd_id = str(command_ack.get("id") or "").strip()
+                cmd_status = str(command_ack.get("status") or "").strip()
+                pending_cmd = job.get("pendingCommand")
+                if (
+                    isinstance(pending_cmd, dict)
+                    and pending_cmd.get("id") == cmd_id
+                    and cmd_status in ("acknowledged", "running", "completed", "rejected")
+                ):
+                    boundary_persist = True
+                    updates["pendingCommand"] = {
+                        **pending_cmd,
+                        "status": cmd_status,
+                        "updatedAt": int(self.wall_clock()),
+                    }
+
+            if boundary_persist:
+                job.update(updates)
+                self._live_job_overlay.pop(job_id, None)
+                try:
+                    self._persist_locked()
+                except Exception:
+                    job.clear()
+                    job.update(prev_job)
+                    raise
+            else:
+                overlay = self._live_job_overlay.setdefault(job_id, {})
+                overlay.update(updates)
+            return {"ok": True, "job": self._public_job_view(job)}
+
     def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:
-        if action not in ("pause", "resume", "delete"):
+        if action not in ("pause", "resume", "delete", "trigger", "full_verify"):
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的任务操作", int(HTTPStatus.BAD_REQUEST))
         with self._lock:
             job = self._find_job_locked(job_id)
@@ -2686,6 +3688,7 @@ class PcBackupBackend:
                 prev_pending = list(self._state.get("pendingStagingCleanup") or [])
                 job_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
                 self._state["jobs"] = [j for j in prev_jobs if j["id"] != job_id]
+                self._live_job_overlay.pop(job_id, None)
                 try:
                     self._persist_locked()
                 except Exception:
@@ -2705,8 +3708,35 @@ class PcBackupBackend:
                     except (OSError, SecurityBoundaryError):
                         pass
                 return {"ok": True, "deletedJobId": job_id}
-            prev_job = dict(job)
-            if action == "pause":
+            prev_job = copy.deepcopy(job)
+            if action in ("trigger", "full_verify"):
+                if job.get("status") == "paused":
+                    raise SecurityBoundaryError(
+                        "JOB_PAUSED",
+                        "备份任务已暂停，请先恢复后再触发备份",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                did = job.get("deviceId")
+                if isinstance(did, str) and did:
+                    dev = (self._state.get("devices") or {}).get(did)
+                    if not isinstance(dev, dict) or dev.get("revoked"):
+                        raise SecurityBoundaryError(
+                            "DEVICE_REVOKED",
+                            "关联电脑授权已被吊销，请重新配对后操作",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                job["pendingCommand"] = {
+                    "id": f"cmd-{secrets.token_hex(6)}",
+                    "type": action,
+                    "requestedAt": int(self.wall_clock()),
+                    "status": "dispatched",
+                }
+                job["lastSyncAt"] = (
+                    "已下发完整校验扫描指令 · 等待桌面伴侣确认"
+                    if action == "full_verify"
+                    else "已下发立即备份指令 · 等待桌面伴侣确认"
+                )
+            elif action == "pause":
                 for sid, sdoc in self._sessions.items():
                     if sdoc.get("jobId") == job_id:
                         self._fsync_dirty_session_parts_locked(sid)
@@ -2714,7 +3744,9 @@ class PcBackupBackend:
                         transferred = sum(int(v) for v in sdoc["uploadedOffsets"].values())
                         self._session_flush_meta[sid] = (transferred, float(self.wall_clock()))
                 job["status"] = "paused"
-                job["lastSyncAt"] = "已暂停 · 保留分片断点"
+                job["phase"] = "paused"
+                job["lastSyncAt"] = "已在 NAS 端暂停 · 保留分片断点"
+                self._live_job_overlay.pop(job_id, None)
             else:
                 active_sid = job.get("activeSessionId")
                 active_sess = self._sessions.get(str(active_sid)) if active_sid else None
@@ -2723,16 +3755,21 @@ class PcBackupBackend:
                     total = int(active_sess["totalBytes"])
                     if transferred >= total:
                         job["status"] = "confirming"
+                        job["phase"] = "confirming"
                         job["lastSyncAt"] = "已恢复 · 等待服务端完整性校验与落盘确认"
                     else:
                         job["status"] = "transferring"
+                        job["phase"] = "transferring"
                         job["lastSyncAt"] = f"已恢复增量传输 ({job.get('percent', 0)}%)…"
                 elif job.get("serverConfirmedCompleted"):
                     job["status"] = "completed"
+                    job["phase"] = "completed"
                     job["lastSyncAt"] = "已恢复 · 最近一次增量备份已完成"
                 else:
                     job["status"] = "queued"
-                    job["lastSyncAt"] = "已恢复 · 等待桌面端提交增量清单"
+                    job["phase"] = "queued"
+                    job["lastSyncAt"] = "已恢复 · 等待桌面伴侣提交增量清单"
+                self._live_job_overlay.pop(job_id, None)
             try:
                 self._persist_locked()
             except Exception:
@@ -2742,10 +3779,69 @@ class PcBackupBackend:
             return {"ok": True, "job": self._public_job_view(job)}
 
 
+class _CompanionFailureLimiter:
+    """Bounded sliding-window failure rate limiter (valid requests are never throttled)."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 8,
+        window_sec: float = 60.0,
+        cooldown_sec: float = 30.0,
+        max_buckets: int = 64,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_failures = max_failures
+        self.window_sec = window_sec
+        self.cooldown_sec = cooldown_sec
+        self.max_buckets = max_buckets
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[list[float], float]] = {}
+
+    def check_allowed(self, bucket_key: str) -> tuple[bool, int]:
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None:
+                return True, 0
+            failures, cooldown_until = entry
+            if cooldown_until > now:
+                return False, max(1, int(cooldown_until - now + 0.999))
+            pruned = [ts for ts in failures if (now - ts) <= self.window_sec]
+            if pruned:
+                self._buckets[key] = (pruned, 0.0)
+            else:
+                self._buckets.pop(key, None)
+            return True, 0
+
+    def record_failure(self, bucket_key: str) -> int:
+        now = self.clock()
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            failures, cooldown_until = self._buckets.get(key, ([], 0.0))
+            pruned = [ts for ts in failures if (now - ts) <= self.window_sec]
+            pruned.append(now)
+            if len(pruned) >= self.max_failures:
+                cooldown_until = max(cooldown_until, now + self.cooldown_sec)
+            self._buckets.pop(key, None)
+            self._buckets[key] = (pruned, cooldown_until)
+            while len(self._buckets) > self.max_buckets:
+                evict = next((k for k in self._buckets if k != key), next(iter(self._buckets)))
+                self._buckets.pop(evict, None)
+            return max(0, int(cooldown_until - now + 0.999)) if cooldown_until > now else 0
+
+    def record_success(self, bucket_key: str) -> None:
+        key = (bucket_key or "default")[:128]
+        with self._lock:
+            self._buckets.pop(key, None)
+
+
 class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
     """Zero-trust HTTP/Unix-socket server for NAS-side pcbackup."""
 
-    MAX_CONCURRENT_CHUNK_DECODES = 2
+    MAX_CONCURRENT_CHUNK_DECODES = 4
 
     def __init__(
         self,
@@ -2765,9 +3861,21 @@ class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
         default_dedicated_socket: str | Path | None = "/run/xiaomi-pcbackup/http.sock",
         max_concurrent_requests: int = ZeroTrustPluginHTTPServer.DEFAULT_MAX_CONCURRENT_REQUESTS,
         request_timeout_sec: float = ZeroTrustPluginHTTPServer.DEFAULT_REQUEST_TIMEOUT_SEC,
+        lan_tls_cert_path: Path | None = None,
+        lan_tls_cert_sha256: str | None = None,
+        lan_tls_port: int = 18443,
+        companion_release_manifest_path: Path | None = None,
     ) -> None:
         self.backend = backend
         self._chunk_decode_slots = threading.BoundedSemaphore(self.MAX_CONCURRENT_CHUNK_DECODES)
+        self.pairing_limiter = _CompanionFailureLimiter(max_failures=6, window_sec=60.0, cooldown_sec=30.0)
+        self.companion_auth_limiter = _CompanionFailureLimiter(max_failures=12, window_sec=60.0, cooldown_sec=30.0)
+        self.lan_tls_cert_path = Path(lan_tls_cert_path) if lan_tls_cert_path is not None else None
+        self.lan_tls_cert_sha256 = (lan_tls_cert_sha256 or "").strip().lower() or None
+        self.lan_tls_port = int(lan_tls_port)
+        self.companion_release_manifest_path = (
+            Path(companion_release_manifest_path) if companion_release_manifest_path is not None else None
+        )
         super().__init__(
             address,
             PcBackupRequestHandler,
@@ -2793,21 +3901,8 @@ class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
         )
 
 
-PCBACKUP_COMPANION_LOOPBACK_ORIGIN = f"http://{COMPANION_DEFAULT_HOST}:{COMPANION_DEFAULT_PORT}"
-PCBACKUP_HTML_CSP = (
-    "default-src 'self'; img-src 'self' data:; style-src 'self'; "
-    f"script-src 'self'; connect-src 'self' {PCBACKUP_COMPANION_LOOPBACK_ORIGIN}; "
-    "base-uri 'none'; form-action 'self'"
-)
-
-
 class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
     max_json_body_bytes = 12 * 1024 * 1024
-
-    def _content_security_policy(self, content_type: str) -> str:
-        if content_type.split(";", 1)[0].strip().lower() == "text/html":
-            return PCBACKUP_HTML_CSP
-        return DEFAULT_CSP
 
     @property
     def pb_server(self) -> PcBackupHTTPServer:
@@ -2822,32 +3917,256 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为字符串", int(HTTPStatus.BAD_REQUEST))
         return val
 
+    def _resolve_lan_tls_cert_info(self) -> tuple[str | None, int]:
+        port = self.pb_server.lan_tls_port
+        raw_port_hdr = (self.headers.get("X-Xiaomi-LAN-TLS-Port") or "").strip()
+        if raw_port_hdr.isdigit() and 1 <= int(raw_port_hdr) <= 65535 and (
+            self.pb_server.dev or self._has_valid_cgi_proxy_token()
+        ):
+            port = int(raw_port_hdr)
+
+        raw_fp_hdr = (self.headers.get("X-Xiaomi-LAN-TLS-Cert-SHA256") or "").strip().lower()
+        if SHA256_HEX_RE.fullmatch(raw_fp_hdr) and (self.pb_server.dev or self._has_valid_cgi_proxy_token()):
+            return raw_fp_hdr, port
+
+        if self.pb_server.lan_tls_cert_sha256 and SHA256_HEX_RE.fullmatch(self.pb_server.lan_tls_cert_sha256):
+            return self.pb_server.lan_tls_cert_sha256, port
+
+        cert_path = self.pb_server.lan_tls_cert_path
+        if cert_path is not None:
+            try:
+                if not cert_path.parent.is_symlink() and not cert_path.is_symlink() and cert_path.is_file():
+                    pem_text = read_regular_file_bytes(cert_path, max_bytes=65536).decode("utf-8")
+                    der_bytes = ssl.PEM_cert_to_DER_cert(pem_text)
+                    return hashlib.sha256(der_bytes).hexdigest(), port
+            except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+                pass
+        return None, port
+
+    def _companion_release_info(self) -> dict[str, Any]:
+        default_info: dict[str, Any] = {
+            "available": False,
+            "version": "0.1.0",
+            "protocolVersion": PCBACKUP_PROTOCOL_VERSION,
+            "arch": "win-x64",
+            "packaging": "pyinstaller-onedir-zip",
+            "authenticodeSigned": False,
+            "signatureType": "project-p256-detached",
+            "downloadUrl": None,
+            "sha256": None,
+            "filename": None,
+        }
+        m_path = self.pb_server.companion_release_manifest_path
+        if m_path is None or m_path.is_symlink() or not m_path.is_file():
+            return default_info
+        try:
+            doc = json.loads(read_regular_file_bytes(m_path, max_bytes=65536).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+            return default_info
+        if not isinstance(doc, dict):
+            return default_info
+        art = doc.get("artifact") if isinstance(doc.get("artifact"), dict) else {}
+        raw_url = doc.get("downloadUrl")
+        safe_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip().startswith("https://") else None
+        return {
+            "available": bool(safe_url and art.get("sha256")),
+            "version": str(doc.get("version") or "0.1.0")[:40],
+            "protocolVersion": _safe_int(doc.get("protocolVersion"), PCBACKUP_PROTOCOL_VERSION)
+            or PCBACKUP_PROTOCOL_VERSION,
+            "arch": str(doc.get("arch") or "win-x64")[:32],
+            "packaging": str(doc.get("packaging") or "pyinstaller-onedir-zip")[:48],
+            "authenticodeSigned": bool(doc.get("authenticodeSigned", False)),
+            "signatureType": str(doc.get("signatureType") or "project-p256-detached")[:48],
+            "downloadUrl": safe_url,
+            "sha256": str(art.get("sha256") or "").strip().lower() or None,
+            "filename": str(art.get("filename") or "").strip() or None,
+        }
+
+    def _is_companion_gateway_request(self) -> bool:
+        if (self.headers.get("X-Xiaomi-Companion-Gateway") or "").strip() == "1":
+            return True
+        auth_vals = self._header_values("Authorization")
+        return bool(auth_vals and auth_vals[0].strip().lower().startswith("bearer "))
+
+    def _verify_companion_channel_and_origin(self, method: str, sub_path: str) -> bool:
+        if (method, sub_path) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "COMPANION_ROUTE_FORBIDDEN", "error": "伴侣令牌仅允许访问受限 PC 备份接口"},
+            )
+            return False
+        if (self.headers.get("Origin") or "").strip() or (
+            self.headers.get("Sec-Fetch-Site") or ""
+        ).strip().lower() == "cross-site":
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN", "error": "拒绝浏览器跨源调用伴侣接口"},
+            )
+            return False
+        if self.pb_server.dev:
+            return True
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None:
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "COMPANION_ROUTE_FORBIDDEN", "error": "禁止从 App 代理通道进入伴侣认证模式"},
+            )
+            return False
+        if self.pb_server.cgi_proxy_token:
+            if (self.headers.get("X-Xiaomi-Companion-Gateway") or "").strip() != "1":
+                if method == "POST":
+                    self._drain_small_request_body()
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": "GATEWAY_REQUIRED", "error": "缺少网关认证头"})
+                return False
+            if not self._has_valid_cgi_proxy_token():
+                if method == "POST":
+                    self._drain_small_request_body()
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "INVALID_GATEWAY_TOKEN", "error": "网关凭证校验失败"})
+                return False
+            acct = (self.headers.get("X-Xiaomi-Authenticated-User") or "").strip()
+            if not acct or acct not in {self.pb_server.user_id, self.pb_server.uid_num}:
+                if method == "POST":
+                    self._drain_small_request_body()
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "IDENTITY_FORBIDDEN", "error": "账号不匹配"})
+                return False
+            return True
+        if not self.pb_server.trusted_proxy:
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "UNTRUSTED_CHANNEL", "error": "非可信通道禁止调用"})
+            return False
+        return True
+
+    def _require_companion_device(self, method: str, sub_path: str) -> dict[str, Any] | None:
+        if not self._verify_companion_channel_and_origin(method, sub_path):
+            return None
+        auth_vals = self._header_values("Authorization")
+        if len(auth_vals) > 1:
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "DUPLICATE_HEADER"})
+            return None
+        raw_auth = auth_vals[0].strip() if auth_vals else ""
+        token = ""
+        if raw_auth.lower().startswith("bearer "):
+            token = raw_auth[7:].strip()
+        client_bucket = self._effective_client_ip()
+        if not token:
+            allowed, retry_after = self.pb_server.companion_auth_limiter.check_allowed(client_bucket)
+            if not allowed:
+                if method == "POST":
+                    self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"ok": False, "errorCode": "COMPANION_RATE_LIMITED", "retryAfterSec": retry_after, "error": "认证失败过多，请稍后重试"},
+                )
+                return None
+            self.pb_server.companion_auth_limiter.record_failure(client_bucket)
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": "MISSING_COMPANION_TOKEN", "error": "缺少伴侣认证令牌"})
+            return None
+        try:
+            dev = self.pb_server.backend.authenticate_device_token(token)
+        except SecurityBoundaryError as exc:
+            err_bucket = f"{client_bucket}:{exc.code}"
+            allowed, retry_after = self.pb_server.companion_auth_limiter.check_allowed(err_bucket)
+            if not allowed:
+                if method == "POST":
+                    self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"ok": False, "errorCode": "COMPANION_RATE_LIMITED", "retryAfterSec": retry_after, "error": "认证失败过多，请稍后重试"},
+                )
+                return None
+            self.pb_server.companion_auth_limiter.record_failure(err_bucket)
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+            return None
+        return dev
+
+    def _reject_if_companion_bearer_on_admin_route(self, method: str) -> bool:
+        if self._is_companion_gateway_request() and self._extract_session_token() is None:
+            if method == "POST":
+                self._drain_small_request_body()
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "COMPANION_ROUTE_FORBIDDEN", "error": "伴侣令牌无权访问管理端接口"},
+            )
+            return True
+        return False
+
     def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
         if sub_path == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "service": "xiaomi-pcbackup"})
             return
         if sub_path == "/api/select-folder":
-            # Explicitly forbidden on NAS side (docs/HANDOFF.md line 342)
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {
                     "ok": False,
                     "deviceScope": "nas",
                     "errorCode": "NAS_SELECT_FOLDER_FORBIDDEN",
-                    "error": "NAS 服务端禁止提供本机源目录选择接口，请连接本机 127.0.0.1:19303 桌面伴侣桥接",
+                    "error": "NAS 服务端禁止提供本机源目录选择接口，请在 Windows 伴侣客户端本机界面中授权目录",
                 },
+            )
+            return
+        if sub_path == "/api/companion/jobs":
+            dev = self._require_companion_device("GET", sub_path)
+            if dev is None:
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "deviceId": dev["deviceId"],
+                    "jobs": self.pb_server.backend.list_jobs_for_device(dev["deviceId"]),
+                },
+            )
+            return
+        if sub_path == "/api/jobs/session":
+            dev = self._require_companion_device("GET", sub_path)
+            if dev is None:
+                return
+            params = urllib.parse.parse_qs(query)
+            job_id = (params.get("jobId") or [""])[0].strip()
+            res = self.pb_server.backend.get_resumable_session(
+                job_id=job_id,
+                auth_device_id=dev["deviceId"],
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if self._reject_if_companion_bearer_on_admin_route("GET"):
+            return
+        if sub_path == "/api/companion/devices":
+            if not self._require_auth(mutate=False):
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "devices": self.pb_server.backend.list_devices()},
             )
             return
         if sub_path in ("/api/status", "/api/jobs"):
             if not self._require_auth(mutate=False):
                 return
             pool_ready = self.pb_server.backend.sandbox.is_pool_ready()
+            cert_fp, tls_port = self._resolve_lan_tls_cert_info()
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "ok": True,
                     "poolReady": pool_ready,
                     "jobs": self.pb_server.backend.list_jobs(),
+                    "devices": self.pb_server.backend.list_devices(),
+                    "lanTlsCertSha256": cert_fp,
+                    "lanTlsPort": tls_port,
+                    "companionRelease": self._companion_release_info(),
                     "directories": (
                         self.pb_server.backend.sandbox.list_directories()
                         if pool_ready
@@ -2881,6 +4200,242 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 },
             )
             return
+        if sub_path == "/api/companion/exchange":
+            if not self._verify_companion_channel_and_origin("POST", sub_path):
+                return
+            client_bucket = self._effective_client_ip()
+            allowed, retry_after = self.pb_server.pairing_limiter.check_allowed(client_bucket)
+            if not allowed:
+                self._drain_small_request_body()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"ok": False, "errorCode": "PAIRING_RATE_LIMITED", "retryAfterSec": retry_after, "error": "配对请求过于频繁，请稍后重试"},
+                )
+                return
+            body = self._read_json_object(
+                max_bytes=16384,
+                allowed_keys={"pairCode", "deviceName", "clientVersion", "protocolVersion", "authorizedSources"},
+            )
+            proto_ver = body.get("protocolVersion", PCBACKUP_PROTOCOL_VERSION)
+            if not isinstance(proto_ver, int) or isinstance(proto_ver, bool):
+                raise SecurityBoundaryError("INVALID_FIELD_TYPE", "protocolVersion 必须为整数", int(HTTPStatus.BAD_REQUEST))
+            try:
+                res = self.pb_server.backend.exchange_pairing(
+                    pair_code=self._opt_str(body, "pairCode"),
+                    device_name=self._opt_str(body, "deviceName"),
+                    client_version=self._opt_str(body, "clientVersion", default="0.1.0"),
+                    protocol_version=proto_ver,
+                    authorized_sources=body.get("authorizedSources"),
+                )
+            except SecurityBoundaryError as exc:
+                if exc.status == int(HTTPStatus.UNAUTHORIZED):
+                    self.pb_server.pairing_limiter.record_failure(client_bucket)
+                raise
+            self.pb_server.pairing_limiter.record_success(client_bucket)
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/companion/heartbeat":
+            dev = self._require_companion_device("POST", sub_path)
+            if dev is None:
+                return
+            body = self._read_json_object(
+                max_bytes=262144,
+                allowed_keys={"deviceName", "clientVersion", "authorizedSources"},
+            )
+            res = self.pb_server.backend.companion_heartbeat(
+                device_id=dev["deviceId"],
+                device_name=self._opt_str(body, "deviceName") or None,
+                client_version=self._opt_str(body, "clientVersion") or None,
+                authorized_sources=body.get("authorizedSources") if "authorizedSources" in body else None,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/companion/job-state":
+            dev = self._require_companion_device("POST", sub_path)
+            if dev is None:
+                return
+            body = self._read_json_object(
+                max_bytes=131072,
+                allowed_keys={
+                    "jobId",
+                    "phase",
+                    "localPaused",
+                    "percent",
+                    "transferredBytesText",
+                    "lastSyncAt",
+                    "commandAck",
+                    "reportSummary",
+                    "runId",
+                },
+            )
+            local_paused_raw = body.get("localPaused")
+            if local_paused_raw is not None and not isinstance(local_paused_raw, bool):
+                raise SecurityBoundaryError("INVALID_FIELD_TYPE", "localPaused 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
+            pct_raw = body.get("percent")
+            if pct_raw is not None and (not isinstance(pct_raw, int) or isinstance(pct_raw, bool)):
+                raise SecurityBoundaryError("INVALID_FIELD_TYPE", "percent 必须为整数", int(HTTPStatus.BAD_REQUEST))
+            cmd_ack_raw = body.get("commandAck")
+            if cmd_ack_raw is not None and not isinstance(cmd_ack_raw, dict):
+                raise SecurityBoundaryError("INVALID_FIELD_TYPE", "commandAck 必须为对象", int(HTTPStatus.BAD_REQUEST))
+            rep_sum_raw = body.get("reportSummary")
+            if rep_sum_raw is not None and not isinstance(rep_sum_raw, dict):
+                raise SecurityBoundaryError("INVALID_FIELD_TYPE", "reportSummary 必须为对象", int(HTTPStatus.BAD_REQUEST))
+            res = self.pb_server.backend.report_job_state(
+                job_id=self._opt_str(body, "jobId"),
+                auth_device_id=dev["deviceId"],
+                phase=self._opt_str(body, "phase"),
+                local_paused=local_paused_raw,
+                percent=pct_raw,
+                transferred_bytes_text=self._opt_str(body, "transferredBytesText") or None,
+                last_sync_at=self._opt_str(body, "lastSyncAt") or None,
+                command_ack=cmd_ack_raw,
+                report_summary=rep_sum_raw,
+                run_id=self._opt_str(body, "runId") or None,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/plan":
+            auth_device_id: str | None = None
+            if self._is_companion_gateway_request():
+                dev = self._require_companion_device("POST", sub_path)
+                if dev is None:
+                    return
+                auth_device_id = dev["deviceId"]
+            elif not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=10 * 1024 * 1024,
+                allowed_keys={"jobId", "files", "mode", "runId"},
+            )
+            files = body.get("files")
+            if not isinstance(files, list):
+                raise SecurityBoundaryError("INVALID_MANIFEST", "files 字段必须为数组", int(HTTPStatus.BAD_REQUEST))
+            res = self.pb_server.backend.plan_incremental_sync(
+                job_id=self._opt_str(body, "jobId"),
+                files=files,
+                mode=self._opt_str(body, "mode", default="full"),
+                run_id=self._opt_str(body, "runId") or None,
+                auth_device_id=auth_device_id,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/chunk":
+            auth_device_id = None
+            if self._is_companion_gateway_request():
+                dev = self._require_companion_device("POST", sub_path)
+                if dev is None:
+                    return
+                auth_device_id = dev["deviceId"]
+            elif not self._require_auth(mutate=True):
+                return
+            if not self.pb_server._chunk_decode_slots.acquire(timeout=30.0):
+                self._drain_small_request_body()
+                raise SecurityBoundaryError(
+                    "UPLOAD_QUEUE_BUSY",
+                    "大文件分片上传并发已达内存保护上限，请稍后重试",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+            try:
+                body = self._read_json_object(
+                    allowed_keys={"jobId", "sessionId", "relPath", "offset", "dataBase64", "chunkSha256", "fileSha256"}
+                )
+                offset = body.get("offset")
+                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                    raise SecurityBoundaryError("INVALID_OFFSET", "offset 必须为非负整数", int(HTTPStatus.BAD_REQUEST))
+                try:
+                    raw_chunk = base64.b64decode(self._opt_str(body, "dataBase64"), validate=True)
+                except SecurityBoundaryError:
+                    raise
+                except Exception as exc:
+                    raise SecurityBoundaryError(
+                        "INVALID_BASE64",
+                        "dataBase64 不是有效的 Base64 编码",
+                        int(HTTPStatus.BAD_REQUEST),
+                    ) from exc
+                del body["dataBase64"]
+                res = self.pb_server.backend.upload_chunk(
+                    job_id=self._opt_str(body, "jobId"),
+                    session_id=self._opt_str(body, "sessionId"),
+                    rel_path=body.get("relPath"),
+                    offset=offset,
+                    chunk_bytes=raw_chunk,
+                    chunk_sha256=self._opt_str(body, "chunkSha256") or None,
+                    file_sha256=self._opt_str(body, "fileSha256") or None,
+                    auth_device_id=auth_device_id,
+                )
+            finally:
+                self.pb_server._chunk_decode_slots.release()
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/commit":
+            auth_device_id = None
+            if self._is_companion_gateway_request():
+                dev = self._require_companion_device("POST", sub_path)
+                if dev is None:
+                    return
+                auth_device_id = dev["deviceId"]
+            elif not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=65536,
+                allowed_keys={"jobId", "sessionId", "excludeRelPaths"},
+            )
+            if "excludeRelPaths" in body:
+                raw_excludes = body.get("excludeRelPaths")
+                if not isinstance(raw_excludes, list):
+                    raise SecurityBoundaryError(
+                        "INVALID_EXCLUDE_PATHS",
+                        "excludeRelPaths 必须是字符串相对路径数组",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                exclude_rel_paths: list[str] | None = raw_excludes
+            else:
+                exclude_rel_paths = None
+            res = self.pb_server.backend.commit_incremental_sync(
+                job_id=self._opt_str(body, "jobId"),
+                session_id=self._opt_str(body, "sessionId"),
+                exclude_rel_paths=exclude_rel_paths,
+                auth_device_id=auth_device_id,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if self._reject_if_companion_bearer_on_admin_route("POST"):
+            return
+        if sub_path == "/api/companion/pairings":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"nasUrl", "label"})
+            cert_fp, tls_port = self._resolve_lan_tls_cert_info()
+            if not cert_fp:
+                raise SecurityBoundaryError(
+                    "LAN_TLS_CERT_UNAVAILABLE",
+                    "未检测到 NAS 局域网 HTTPS 证书指纹，无法生成可信配对串",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+            raw_nas_url = self._opt_str(body, "nasUrl")
+            if not raw_nas_url.strip():
+                host_hdr = (self.headers.get("Host") or "").strip()
+                if not host_hdr or any(ord(c) < 32 or ord(c) == 127 for c in host_hdr):
+                    raise SecurityBoundaryError("INVALID_NAS_URL", "请提供有效的 NAS HTTPS 访问地址", int(HTTPStatus.BAD_REQUEST))
+                if host_hdr.startswith("["):
+                    host_only = host_hdr.split("]", 1)[0] + "]"
+                else:
+                    host_only = host_hdr.split(":", 1)[0]
+                raw_nas_url = f"https://{host_only}:{tls_port}"
+            res = self.pb_server.backend.create_pairing(
+                nas_url=raw_nas_url,
+                cert_sha256=cert_fp,
+                label=self._opt_str(body, "label"),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/companion/devices/revoke":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"deviceId"})
+            res = self.pb_server.backend.revoke_device(device_id=self._opt_str(body, "deviceId"))
+            self._send_json(HTTPStatus.OK, res)
+            return
         if sub_path == "/api/directories/mkdir":
             if not self._require_auth(mutate=True):
                 return
@@ -2904,77 +4459,15 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(
                 max_bytes=8192,
-                allowed_keys={"pcName", "sourcePath", "nasTargetPath", "schedule"},
+                allowed_keys={"deviceId", "sourceId", "nasTargetPath", "schedule"},
             )
             job = self.pb_server.backend.create_job(
-                pc_name=self._opt_str(body, "pcName", default="PC-Client"),
-                source_path=self._opt_str(body, "sourcePath"),
+                device_id=self._opt_str(body, "deviceId"),
+                source_id=self._opt_str(body, "sourceId"),
                 nas_target_path=self._opt_str(body, "nasTargetPath"),
                 schedule=self._opt_str(body, "schedule", default="6h"),
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
-            return
-        if sub_path == "/api/jobs/plan":
-            if not self._require_auth(mutate=True):
-                return
-            body = self._read_json_object(max_bytes=10 * 1024 * 1024, allowed_keys={"jobId", "files"})
-            files = body.get("files")
-            if not isinstance(files, list):
-                raise SecurityBoundaryError("INVALID_MANIFEST", "files 字段必须为数组", int(HTTPStatus.BAD_REQUEST))
-            res = self.pb_server.backend.plan_incremental_sync(
-                job_id=self._opt_str(body, "jobId"),
-                files=files,
-            )
-            self._send_json(HTTPStatus.OK, res)
-            return
-        if sub_path == "/api/jobs/chunk":
-            if not self._require_auth(mutate=True):
-                return
-            if not self.pb_server._chunk_decode_slots.acquire(timeout=10.0):
-                self._drain_small_request_body()
-                raise SecurityBoundaryError(
-                    "UPLOAD_QUEUE_BUSY",
-                    "大文件分片上传并发已达内存保护上限，请稍后重试",
-                    int(HTTPStatus.SERVICE_UNAVAILABLE),
-                )
-            try:
-                body = self._read_json_object(
-                    allowed_keys={"jobId", "sessionId", "relPath", "offset", "dataBase64"}
-                )
-                offset = body.get("offset")
-                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-                    raise SecurityBoundaryError("INVALID_OFFSET", "offset 必须为非负整数", int(HTTPStatus.BAD_REQUEST))
-                try:
-                    raw_chunk = base64.b64decode(self._opt_str(body, "dataBase64"), validate=True)
-                except SecurityBoundaryError:
-                    raise
-                except Exception as exc:
-                    raise SecurityBoundaryError(
-                        "INVALID_BASE64",
-                        "dataBase64 不是有效的 Base64 编码",
-                        int(HTTPStatus.BAD_REQUEST),
-                    ) from exc
-                del body["dataBase64"]
-                res = self.pb_server.backend.upload_chunk(
-                    job_id=self._opt_str(body, "jobId"),
-                    session_id=self._opt_str(body, "sessionId"),
-                    rel_path=body.get("relPath"),
-                    offset=offset,
-                    chunk_bytes=raw_chunk,
-                )
-            finally:
-                self.pb_server._chunk_decode_slots.release()
-            self._send_json(HTTPStatus.OK, res)
-            return
-        if sub_path == "/api/jobs/commit":
-            if not self._require_auth(mutate=True):
-                return
-            body = self._read_json_object(max_bytes=4096, allowed_keys={"jobId", "sessionId"})
-            res = self.pb_server.backend.commit_incremental_sync(
-                job_id=self._opt_str(body, "jobId"),
-                session_id=self._opt_str(body, "sessionId"),
-            )
-            self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/action":
             if not self._require_auth(mutate=True):
@@ -2989,6 +4482,20 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
         super().handle_api_post(base_prefix, sub_path)
+
+
+def _resolve_companion_release_manifest_path(
+    cli_path: Path | None,
+    env_value: str | None,
+    state_dir: Path,
+) -> Path:
+    """Resolve companion release manifest path with CLI > env > plugin data default priority."""
+    if cli_path is not None:
+        return cli_path
+    cleaned_env = (env_value or "").strip()
+    if cleaned_env:
+        return Path(cleaned_env)
+    return state_dir.parent / "companion" / "companion-release.json"
 
 
 def run_pcbackup_cli(argv: list[str] | None = None) -> int:
@@ -3016,6 +4523,12 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--native-access-file", type=Path, default=None)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
+    parser.add_argument(
+        "--companion-release-manifest",
+        type=Path,
+        default=None,
+        help="Path to signed companion-release.json manifest",
+    )
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     if args.port is None:
@@ -3035,6 +4548,11 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
     raw_uid = (args.user_id or "").strip() or "u10001"
     owner_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
     effective_na = args.native_access_file if args.native_access_file is not None else (Path(_raw_na) if _raw_na else None)
+    effective_release_manifest = _resolve_companion_release_manifest_path(
+        args.companion_release_manifest,
+        os.environ.get("COMPANION_RELEASE_MANIFEST"),
+        args.state_dir,
+    )
     admin_users, proxy_token = load_native_access_and_proxy_token(
         native_access_file=effective_na,
         proxy_token_file=args.proxy_token_file,
@@ -3069,6 +4587,7 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
                     cgi_proxy_token=proxy_token,
                     socket_group=args.socket_group,
                     require_account_header=bool(admin_users is not None),
+                    companion_release_manifest_path=effective_release_manifest,
                 )
                 health_srv = PcBackupHTTPServer(
                     (args.host, args.port),
@@ -3122,6 +4641,7 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
                 trusted_proxy=bool(args.dev),
                 proxy_token=None,
                 cgi_proxy_token=None,
+                companion_release_manifest_path=effective_release_manifest,
             )
             register_active_server(srv)
             if not stop_requested.is_set() or dispatched_box[0]:

@@ -43,7 +43,8 @@
 │   └── web/            # 插件市场前端构建产物与静态资源
 ├── adapters/           # 核心适配（hub-store / hub-restore）及 8 款第一方插件打包目录（spec/service/conf/runtime/ui）
 ├── frontend/           # React + TypeScript + Vite 前端源码（Hub 市场与各插件独立工作台入口）
-├── scripts/            # 发行目录构建（build_catalog.py）、发布校验（verify_release.py）与可视化巡检脚本
+├── companion/          # 独立桌面伴侣客户端源码（如 companion/pcbackup/ Windows 增量备份伴侣，零入站端口且不依赖 Hub 运行时）
+├── scripts/            # 发行目录构建（build_catalog.py）、伴侣打包验真、发布校验（verify_release.py）与可视化巡检脚本
 ├── tests/              # 自动化单元测试、集成测试与前端构建门禁
 └── docs/               # 现行专项规范、路线图与交接文档
 ```
@@ -69,6 +70,7 @@
 ### 3. 插件专项文档
 - [`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)：设备管家（`devicemanager`）持久化边界、采样语义、UPS 保护策略与接口职责。
 - [`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)：Docker 控制台（`dockerctl`）双模式权限模型、`miot_central` 保护边界与 Compose 二进制可信校验规范。
+- [`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)：PC 增量备份（`pcbackup`）独立 Windows 伴侣架构、TLS 指纹固定配对、便携包 P-256 验真与恢复指南。
 - 其余各插件的专属打包配置位于对应 `adapters/<plugin>/` 目录下；各插件专项文档仅约束对应插件自身，不外溢至全仓。
 
 ### 4. 历史验收与审计记录（已归档于 Git 历史，零规范约束力）

@@ -1,4 +1,4 @@
-"""First-party pcbackup NAS incremental engine and PC loopback companion tests."""
+"""First-party pcbackup NAS incremental engine, scoped companion auth, and resumable batch tests."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import io
 import json
 import os
 import socket
+import ssl
 import stat
 import tempfile
 import threading
@@ -18,23 +19,25 @@ import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
-from contextlib import redirect_stderr
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from hub import native_entry
+from hub.installer import HubInstaller
+from hub.native_entry import page_request
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
-from hub.services import pcbackup_companion as comp_mod
+from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.services import pcbackup_service
 from hub.services.cloudsync_service import _collect_local_regular_files
-from hub.services.pcbackup_companion import PcBackupCompanionServer, normalize_origin
 from hub.services.pcbackup_service import (
-    PCBACKUP_COMPANION_LOOPBACK_ORIGIN,
-    PCBACKUP_HTML_CSP,
     PcBackupBackend,
     PcBackupHTTPServer,
+    _resolve_companion_release_manifest_path,
     validate_backup_rel_path,
 )
+from tests.test_hub_deploy import _build_full_signed_catalog
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -80,36 +83,105 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue(str(backend.staging_root.resolve()).startswith(str((pool_mount / ".xiaomi-plugin-hub-staging" / "u10001").resolve())))
             self.assertFalse((flash_state / "staging").exists())
 
-            srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            cert_fp = hashlib.sha256(b"test-lan-cert-der-material").hexdigest()
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+                lan_tls_cert_sha256=cert_fp,
+                lan_tls_port=18443,
+            )
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                base, _, headers = _bootstrap_http_tokens(srv.server_address[1])
+                base, get_headers, headers = _bootstrap_http_tokens(srv.server_address[1])
                 st_sel, body_sel = _http_post_json(f"{base}/api/select-folder", {}, headers)
                 self.assertEqual((st_sel, body_sel["deviceScope"]), (403, "nas"))
 
-                job = _http_post_json(f"{base}/api/jobs", {"pcName": "Studio-WS", "sourcePath": r"D:\Studio", "nasTargetPath": "/nas/pool0/u10001/data/WorkArchive", "schedule": "6h"}, headers)[1]["job"]
+                st_pair, pair_doc = _http_post_json(
+                    f"{base}/api/companion/pairings",
+                    {"nasUrl": "https://127.0.0.1:18443", "label": "Studio-WS"},
+                    headers,
+                )
+                self.assertEqual((st_pair, pair_doc["ok"]), (200, True))
+                raw_bundle = pair_doc["pairingBundle"]
+                self.assertTrue(raw_bundle.startswith("XMHUB-PAIR-V1:"))
+                b64_part = raw_bundle.split(":", 1)[1]
+                b64_part += "=" * (-len(b64_part) % 4)
+                bundle_json = json.loads(base64.urlsafe_b64decode(b64_part).decode("utf-8"))
+                self.assertEqual(bundle_json["certSha256"], cert_fp)
+
+                st_ex, ex_doc = _http_post_json(
+                    f"{base}/api/companion/exchange",
+                    {
+                        "pairCode": bundle_json["pairCode"],
+                        "deviceName": "Studio-WS",
+                        "clientVersion": "0.1.0",
+                        "protocolVersion": 1,
+                        "authorizedSources": [
+                            {
+                                "sourceId": "src-studio-01",
+                                "displayName": "Studio",
+                                "displayPath": r"D:\Studio",
+                                "available": True,
+                            }
+                        ],
+                    },
+                    {},
+                )
+                self.assertEqual((st_ex, ex_doc["ok"]), (200, True))
+                comp_hdrs = {"Authorization": f"Bearer {ex_doc['deviceToken']}"}
+
+                job = _http_post_json(
+                    f"{base}/api/jobs",
+                    {
+                        "deviceId": ex_doc["deviceId"],
+                        "sourceId": "src-studio-01",
+                        "nasTargetPath": "/nas/pool0/u10001/data/WorkArchive",
+                        "schedule": "6h",
+                    },
+                    headers,
+                )[1]["job"]
                 jid = job["id"]
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/companion/jobs", headers=comp_hdrs), timeout=5) as r_cj:
+                    cj_doc = json.loads(r_cj.read().decode("utf-8"))
+                    self.assertEqual((r_cj.status, len(cj_doc["jobs"]), cj_doc["jobs"][0]["id"]), (200, 1, jid))
 
                 fa, fb, fc = b"alpha-doc-v1" * 20, b"beta-old-draft", b"gamma-added-v2"
                 m_r1 = [{"relPath": "docs/arch.md", "size": len(fa), "sha256": hashlib.sha256(fa).hexdigest()}, {"relPath": "drafts/legacy.txt", "size": len(fb), "sha256": hashlib.sha256(fb).hexdigest()}]
-                _, plan1 = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid, "files": m_r1}, headers)
+                _, plan1 = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid, "files": m_r1}, comp_hdrs)
                 s1, mid = plan1["sessionId"], len(fa) // 2
                 for rel, off, chk in (("docs/arch.md", 0, fa[:mid]), ("docs/arch.md", mid, fa[mid:]), ("drafts/legacy.txt", 0, fb)):
-                    _, last_c = _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": s1, "relPath": rel, "offset": off, "dataBase64": base64.b64encode(chk).decode("ascii")}, headers)
+                    _, last_c = _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": s1, "relPath": rel, "offset": off, "dataBase64": base64.b64encode(chk).decode("ascii")}, comp_hdrs)
                 self.assertEqual((last_c["job"]["percent"], last_c["job"]["status"], last_c["job"]["serverConfirmedCompleted"]), (100, "confirming", False))
+                report_url = f"{base}/api/companion/job-state"
+                complete = {"jobId": jid, "phase": "completed"}
+                self.assertEqual(_http_post_json(report_url, complete, comp_hdrs)[1]["errorCode"], "COMMIT_REQUIRED")
+                action_url = f"{base}/api/jobs/action"
+                self.assertEqual(_http_post_json(action_url, {"jobId": jid, "action": "pause"}, headers)[0], 200)
+                self.assertEqual(_http_post_json(report_url, complete, comp_hdrs)[1]["errorCode"], "JOB_PAUSED")
+                local_resume = {"jobId": jid, "phase": "queued", "localPaused": False}
+                paused_job = _http_post_json(report_url, local_resume, comp_hdrs)[1]["job"]
+                self.assertEqual((paused_job["status"], paused_job["phase"]), ("paused", "paused"))
+                self.assertEqual(_http_post_json(action_url, {"jobId": jid, "action": "resume"}, headers)[0], 200)
 
-                cm1 = _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, headers)[1]
+                cm1 = _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, comp_hdrs)[1]
                 self.assertEqual((cm1["job"]["status"], cm1["job"]["serverConfirmedCompleted"], cm1["manifestGeneration"]), ("completed", True, 1))
-                self.assertTrue(_http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, headers)[1]["idempotentReplay"])
+                self.assertTrue(_http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": s1}, comp_hdrs)[1]["idempotentReplay"])
+                self.assertEqual(_http_post_json(report_url, complete, comp_hdrs)[0], 200)
+                self.assertEqual(_http_post_json(report_url, {**complete, "runId": "next-run"}, comp_hdrs)[1]["errorCode"], "COMMIT_REQUIRED")
 
                 target = pool_mount / "u10001" / "data" / "WorkArchive"
                 self.assertEqual((target / "docs/arch.md").read_bytes(), fa)
 
-                _, plan2 = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid, "files": [m_r1[0], {"relPath": "notes/log.txt", "size": len(fc), "sha256": hashlib.sha256(fc).hexdigest()}]}, headers)
+                _, plan2 = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid, "files": [m_r1[0], {"relPath": "notes/log.txt", "size": len(fc), "sha256": hashlib.sha256(fc).hexdigest()}]}, comp_hdrs)
                 self.assertEqual((plan2["unchangedPaths"], plan2["uploadPaths"], plan2["deletedPaths"]), (["docs/arch.md"], ["notes/log.txt"], ["drafts/legacy.txt"]))
-                _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": plan2["sessionId"], "relPath": "notes/log.txt", "offset": 0, "dataBase64": base64.b64encode(fc).decode("ascii")}, headers)
-                _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": plan2["sessionId"]}, headers)
+                _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid, "sessionId": plan2["sessionId"], "relPath": "notes/log.txt", "offset": 0, "dataBase64": base64.b64encode(fc).decode("ascii")}, comp_hdrs)
+                _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid, "sessionId": plan2["sessionId"]}, comp_hdrs)
                 self.assertEqual(((target / "drafts/legacy.txt.del").read_bytes(), (target / "notes/log.txt").read_bytes()), (fb, fc))
+                self.assertEqual(_get_status := json.loads(_NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/status", headers=get_headers), timeout=5).read().decode("utf-8"))["lanTlsCertSha256"], cert_fp)
+                self.assertNotEqual(_get_status, "")
             finally:
                 srv.shutdown(); srv.server_close()
 
@@ -175,72 +247,6 @@ class PcBackupBackendTest(unittest.TestCase):
                 b_fs.mutate_job(job_id=j_fs, action="pause")
             self.assertEqual(events, [("fsync_part", 65536), ("persist_offsets", 65536), ("fsync_part", 131072), ("persist_offsets", 131072)])
 
-    def test_pc_companion_cors_pna_origin_and_token_auth(self) -> None:
-        with self.assertRaises(ValueError):
-            PcBackupCompanionServer(("0.0.0.0", 0), companion_token="pair-secret-2026", allowed_origins={"https://192.168.31.100"})
-        with self.assertRaises(ValueError):
-            PcBackupCompanionServer(("127.0.0.1", 0), companion_token="pair-secret-2026", allowed_origins={"*"})
-        self.assertIsNone(normalize_origin("http://[::1"))
-        self.assertEqual(normalize_origin("https://192.168.1.10:8443/"), "https://192.168.1.10:8443")
-
-        comp = PcBackupCompanionServer(("127.0.0.1", 0), companion_token="pair-secret-2026", allowed_origins={"https://192.168.31.100", "https://nas.local:8443"}, folder_picker=lambda: r"D:\Workspace")
-        port = comp.server_address[1]
-        threading.Thread(target=comp.serve_forever, daemon=True).start()
-        try:
-            def raw_req(method: str, path: str, hdrs: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
-                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                try:
-                    c.request(method, path, headers=hdrs)
-                    r = c.getresponse()
-                    return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
-                finally:
-                    c.close()
-
-            st_opt, hdr_opt, _ = raw_req("OPTIONS", "/api/select-folder", {"Host": f"127.0.0.1:{port}", "Origin": "https://192.168.31.100", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "X-PCBackup-Companion-Token", "Access-Control-Request-Private-Network": "true"})
-            self.assertEqual((st_opt, hdr_opt["access-control-allow-origin"], hdr_opt["access-control-allow-private-network"]), (204, "https://192.168.31.100", "true"))
-
-            for bad_h in (
-                {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "X-PCBackup-Companion-Token": "pair-secret-2026"},
-                {"Host": "rebind.example:19303", "Origin": "https://192.168.31.100", "X-PCBackup-Companion-Token": "pair-secret-2026"},
-            ):
-                st_b, hdr_b, _ = raw_req("POST", "/api/select-folder", bad_h)
-                self.assertEqual(st_b, 403); self.assertNotIn("access-control-allow-origin", hdr_b)
-
-            st_401, h401, b401 = raw_req("POST", "/api/select-folder", {"Host": f"127.0.0.1:{port}", "Origin": "https://192.168.31.100"})
-            self.assertEqual((st_401, h401["access-control-allow-origin"], json.loads(b401)["deviceScope"]), (401, "https://192.168.31.100", "local_pc"))
-            st_403, h403, b403 = raw_req("POST", "/api/select-folder", {"Host": f"127.0.0.1:{port}", "Origin": "https://192.168.31.100", "X-PCBackup-Companion-Token": "wrong"})
-            self.assertEqual((st_403, h403["access-control-allow-origin"], json.loads(b403)["errorCode"]), (403, "https://192.168.31.100", "INVALID_COMPANION_TOKEN"))
-            st_200, _, b200 = raw_req("POST", "/api/select-folder", {"Host": f"127.0.0.1:{port}", "Origin": "https://192.168.31.100", "X-PCBackup-Companion-Token": "pair-secret-2026"})
-            self.assertEqual((st_200, json.loads(b200)["path"]), (200, r"D:\Workspace"))
-
-            for method, path_raw, exp_st in (("OPTIONS", "/api/select-folder", 403), ("GET", "http://[::1/bad", 403)):
-                st_m, _, _ = raw_req(method, "/api/select-folder" if method == "OPTIONS" else path_raw, {"Host": f"127.0.0.1:{port}", "Origin": "http://[::1" if method == "OPTIONS" else "https://nas.local:8443"})
-                self.assertEqual(st_m, exp_st)
-
-            t0 = time.monotonic()
-            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s_evil:
-                s_evil.sendall(f"POST /api/select-folder HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Length: 1024\r\n\r\n".encode("ascii"))
-                r_evil = http.client.HTTPResponse(s_evil); r_evil.begin()
-                self.assertEqual(r_evil.status, 403)
-            self.assertLess(time.monotonic() - t0, 0.35)
-        finally:
-            comp.shutdown(); comp.server_close()
-
-    def test_companion_token_file_and_symlink_validators(self) -> None:
-        for bad_tok in ("short", "abc\ndef-123456", "abc\x00def-123456", "abc\x7fdef-123456"):
-            with self.assertRaises(ValueError):
-                comp_mod._validate_companion_token(bad_tok)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            tf = root / "real.token"; tf.write_text("companion-real-secret-2026\n", encoding="utf-8")
-            self.assertEqual(comp_mod._read_companion_token_file(tf), "companion-real-secret-2026")
-            with mock.patch("hub.services.pcbackup_companion.os.lstat", return_value=os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 0, 0, 10, 0, 0, 0))):
-                with self.assertRaises(ValueError):
-                    comp_mod._read_companion_token_file(tf)
-            with redirect_stderr(io.StringIO()), mock.patch.dict(os.environ, {"PCBACKUP_COMPANION_TOKEN": "tok\nbad"}, clear=False):
-                with self.assertRaises(SystemExit):
-                    comp_mod.main(["--port", "0", "--allow-origin", "https://nas.local"])
-
     def test_pcbackup_http_html_vs_api_csp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -252,8 +258,8 @@ class PcBackupBackendTest(unittest.TestCase):
             try:
                 p_csp = srv_csp.server_address[1]
                 with _NO_PROXY_OPEN(f"http://127.0.0.1:{p_csp}/", timeout=5) as rh:
-                    self.assertEqual(rh.headers.get("Content-Security-Policy"), PCBACKUP_HTML_CSP)
-                    self.assertIn(PCBACKUP_COMPANION_LOOPBACK_ORIGIN, rh.headers.get("Content-Security-Policy", ""))
+                    self.assertEqual(rh.headers.get("Content-Security-Policy"), DEFAULT_CSP)
+                    self.assertNotIn("19303", rh.headers.get("Content-Security-Policy", ""))
                 with _NO_PROXY_OPEN(f"http://127.0.0.1:{p_csp}/api/health", timeout=5) as ra:
                     self.assertEqual(ra.headers.get("Content-Security-Policy"), DEFAULT_CSP)
             finally:
@@ -586,6 +592,543 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertFalse(stg_root.exists())
             b.commit_incremental_sync(job_id=jid, session_id=p_emp["sessionId"])
             self.assertTrue((t_root / "zero.txt").is_file() and not stg_root.exists())
+
+    def test_companion_pairing_scoped_routes_revocation_and_rate_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            now_box = [1_700_000_000.0]
+            backend = PcBackupBackend(
+                state_dir=root / "st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                wall_clock=lambda: now_box[0],
+            )
+            cert_fp = hashlib.sha256(b"dummy-der-cert").hexdigest()
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+                lan_tls_cert_sha256=cert_fp,
+                lan_tls_port=18443,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base, get_hdrs, post_hdrs = _bootstrap_http_tokens(srv.server_address[1])
+
+                # 1. Pairing TTL, single-use replay rejection, hashed persistence
+                p_exp = _http_post_json(f"{base}/api/companion/pairings", {"nasUrl": "https://192.168.1.50:18443", "label": "Exp"}, post_hdrs)[1]
+                exp_code = json.loads(base64.urlsafe_b64decode(p_exp["pairingBundle"].split(":", 1)[1] + "==="))["pairCode"]
+                now_box[0] += 601.0
+                st_e, d_e = _http_post_json(f"{base}/api/companion/exchange", {"pairCode": exp_code, "deviceName": "PC-E", "protocolVersion": 1}, {})
+                self.assertEqual((st_e, d_e["errorCode"]), (401, "PAIRING_CODE_EXPIRED"))
+
+                p_a = _http_post_json(f"{base}/api/companion/pairings", {"nasUrl": "https://192.168.1.50:18443", "label": "PCA"}, post_hdrs)[1]
+                code_a = json.loads(base64.urlsafe_b64decode(p_a["pairingBundle"].split(":", 1)[1] + "==="))["pairCode"]
+                st_ea, doc_a = _http_post_json(
+                    f"{base}/api/companion/exchange",
+                    {"pairCode": code_a, "deviceName": "PC-Alpha", "protocolVersion": 1, "authorizedSources": [{"sourceId": "src-alpha", "displayName": "Docs", "displayPath": r"D:\Docs"}]},
+                    {},
+                )
+                self.assertEqual(st_ea, 200)
+                st_rep, rep_doc = _http_post_json(f"{base}/api/companion/exchange", {"pairCode": code_a, "deviceName": "PC-Replay", "protocolVersion": 1}, {})
+                self.assertEqual((st_rep, rep_doc["errorCode"]), (401, "PAIRING_CODE_USED"))
+
+                # Ensure raw secrets are NEVER persisted to state JSON
+                raw_state = (root / "st" / "pcbackup-jobs.json").read_text(encoding="utf-8")
+                self.assertNotIn(code_a, raw_state)
+                self.assertNotIn(doc_a["deviceToken"], raw_state)
+
+                # Pair second device B
+                p_b = _http_post_json(f"{base}/api/companion/pairings", {"nasUrl": "https://192.168.1.50:18443", "label": "PCB"}, post_hdrs)[1]
+                code_b = json.loads(base64.urlsafe_b64decode(p_b["pairingBundle"].split(":", 1)[1] + "==="))["pairCode"]
+                _, doc_b = _http_post_json(
+                    f"{base}/api/companion/exchange",
+                    {"pairCode": code_b, "deviceName": "PC-Beta", "protocolVersion": 1, "authorizedSources": [{"sourceId": "src-beta", "displayName": "Pics", "displayPath": r"E:\Pics"}]},
+                    {},
+                )
+
+                tok_a = {"Authorization": f"Bearer {doc_a['deviceToken']}"}
+                tok_b = {"Authorization": f"Bearer {doc_b['deviceToken']}"}
+
+                # Unknown/unpaired sourceId or arbitrary path rejected on admin POST /api/jobs
+                st_bad_src, _ = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-unknown", "nasTargetPath": "/nas/pool0/u10001/data/Bad"}, post_hdrs)
+                self.assertEqual(st_bad_src, 400)
+                st_bare, _ = _http_post_json(f"{base}/api/jobs", {"nasTargetPath": "/nas/pool0/u10001/data/Bad"}, post_hdrs)
+                self.assertEqual(st_bare, 400)
+
+                job_a = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/AlphaDest"}, post_hdrs)[1]["job"]
+                jid_a = job_a["id"]
+
+                # Companion bearer blocked on non-allowlisted admin/browser routes
+                for forbidden_path in ("/api/companion/pairings", "/api/companion/devices/revoke", "/api/jobs", "/api/jobs/action", "/api/directories/mkdir"):
+                    st_f, df = _http_post_json(f"{base}{forbidden_path}", {}, tok_a)
+                    self.assertEqual((st_f, df["errorCode"]), (403, "COMPANION_ROUTE_FORBIDDEN"))
+                for forbidden_get in ("/api/status", "/api/jobs", "/api/companion/devices", "/api/directories"):
+                    try:
+                        _NO_PROXY_OPEN(urllib.request.Request(f"{base}{forbidden_get}", headers=tok_a), timeout=5)
+                        self.fail(f"Expected 403 for {forbidden_get}")
+                    except urllib.error.HTTPError as exc:
+                        self.assertEqual(exc.code, 403)
+                        exc.close()
+
+                # Browser Origin rejected on companion route
+                st_orig, d_orig = _http_post_json(f"{base}/api/companion/heartbeat", {}, {**tok_a, "Origin": "https://evil.example"})
+                self.assertEqual((st_orig, d_orig["errorCode"]), (403, "BROWSER_ORIGIN_FORBIDDEN"))
+
+                # Cross-device ownership strictly blocked (device B cannot access device A's job)
+                st_cross, d_cross = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid_a, "files": [], "mode": "batch"}, tok_b)
+                self.assertEqual((st_cross, d_cross["errorCode"]), (403, "DEVICE_JOB_FORBIDDEN"))
+
+                # Valid chunk bursts never throttled, while invalid bearer attempts hit 429 cleanly
+                payload = b"hello-chunk"
+                sha = hashlib.sha256(payload).hexdigest()
+                _, pl_a = _http_post_json(f"{base}/api/jobs/plan", {"jobId": jid_a, "files": [{"relPath": "k.txt", "size": len(payload), "sha256": sha}], "mode": "batch"}, tok_a)
+                sid_a = pl_a["sessionId"]
+                _http_post_json(f"{base}/api/jobs/chunk", {"jobId": jid_a, "sessionId": sid_a, "relPath": "k.txt", "offset": 0, "dataBase64": base64.b64encode(payload).decode("ascii"), "chunkSha256": sha, "fileSha256": sha}, tok_a)
+                _http_post_json(f"{base}/api/jobs/commit", {"jobId": jid_a, "sessionId": sid_a}, tok_a)
+                self.assertEqual((pool_mount / "u10001/data/AlphaDest/k.txt").read_bytes(), payload)
+
+                # Invalid auth limiter isolates invalid guesses without blocking valid device token
+                for _ in range(13):
+                    st_inv, _ = _http_post_json(f"{base}/api/companion/heartbeat", {}, {"Authorization": "Bearer invalid-wrong-token-123456"})
+                self.assertEqual(st_inv, 429)
+                st_val_hb, _ = _http_post_json(f"{base}/api/companion/heartbeat", {}, tok_a)
+                self.assertEqual(st_val_hb, 200)
+
+                # Revoking device A blocks subsequent requests & preserves committed NAS files
+                st_rev, rev_doc = _http_post_json(f"{base}/api/companion/devices/revoke", {"deviceId": doc_a["deviceId"]}, post_hdrs)
+                self.assertEqual((st_rev, rev_doc["device"]["revoked"]), (200, True))
+                st_after_rev, after_doc = _http_post_json(f"{base}/api/companion/heartbeat", {}, tok_a)
+                self.assertEqual((st_after_rev, after_doc["errorCode"]), (401, "DEVICE_REVOKED"))
+                self.assertEqual((pool_mount / "u10001/data/AlphaDest/k.txt").read_bytes(), payload)
+            finally:
+                srv.shutdown(); srv.server_close()
+
+    def test_batched_non_destructive_sync_50k_manifest_and_session_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root / "batch-st", pool_mount=pool_mount, owner_id="u10001")
+            jid = b.create_job(pc_name="ScalePC", source_path=r"D:\Big", nas_target_path="/nas/pool0/u10001/data/ScaleDest")["id"]
+            dest = pool_mount / "u10001/data/ScaleDest"
+
+            # Batch 1 & Batch 2 merge cleanly without deleting batch 1 files!
+            f1, f2 = b"file-one-bytes", b"file-two-bytes"
+            h1, h2 = hashlib.sha256(f1).hexdigest(), hashlib.sha256(f2).hexdigest()
+            p1 = b.plan_incremental_sync(job_id=jid, files=[{"relPath": "b1/one.txt", "size": len(f1), "sha256": h1}], mode="batch", run_id="run-001")
+            self.assertEqual(p1["deletedPaths"], [])
+            b.upload_chunk(job_id=jid, session_id=p1["sessionId"], rel_path="b1/one.txt", offset=0, chunk_bytes=f1, chunk_sha256=h1, file_sha256=h1)
+            b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
+
+            p2 = b.plan_incremental_sync(job_id=jid, files=[{"relPath": "b2/two.txt", "size": len(f2), "sha256": h2}], mode="batch", run_id="run-001")
+            self.assertEqual(p2["deletedPaths"], [])
+            b.upload_chunk(job_id=jid, session_id=p2["sessionId"], rel_path="b2/two.txt", offset=0, chunk_bytes=f2, chunk_sha256=h2, file_sha256=h2)
+            b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"])
+            self.assertEqual(((dest / "b1/one.txt").read_bytes(), (dest / "b2/two.txt").read_bytes()), (f1, f2))
+            self.assertFalse((dest / "b1/one.txt.del").exists())
+
+            # Mid-file resume + idempotent chunk replay + conflict rejection + file version guard
+            big_payload = b"0123456789ABCDEF" * 2048
+            big_sha = hashlib.sha256(big_payload).hexdigest()
+            p3 = b.plan_incremental_sync(job_id=jid, files=[{"relPath": "big/resumable.bin", "size": len(big_payload), "sha256": big_sha}], mode="batch", run_id="run-002")
+            s3 = p3["sessionId"]
+            half = len(big_payload) // 2
+            b.upload_chunk(job_id=jid, session_id=s3, rel_path="big/resumable.bin", offset=0, chunk_bytes=big_payload[:half], file_sha256=big_sha)
+
+            # Simulate restart
+            b_restarted = PcBackupBackend(state_dir=root / "batch-st", pool_mount=pool_mount, owner_id="u10001")
+            sess_res = b_restarted.get_resumable_session(job_id=jid)["session"]
+            self.assertIsNotNone(sess_res)
+            self.assertEqual(sess_res["uploadedOffsets"]["big/resumable.bin"], half)
+
+            # Idempotent replay of exact first half succeeds; corrupted replay fails 409 CHUNK_CONFLICT
+            rep = b_restarted.upload_chunk(job_id=jid, session_id=s3, rel_path="big/resumable.bin", offset=0, chunk_bytes=big_payload[:half], file_sha256=big_sha)
+            self.assertTrue(rep["idempotentReplay"])
+            with self.assertRaises(SecurityBoundaryError) as ctx_conf:
+                b_restarted.upload_chunk(job_id=jid, session_id=s3, rel_path="big/resumable.bin", offset=0, chunk_bytes=b"Z" * half, file_sha256=big_sha)
+            self.assertEqual(ctx_conf.exception.code, "CHUNK_CONFLICT")
+            with self.assertRaises(SecurityBoundaryError) as ctx_ver:
+                b_restarted.upload_chunk(job_id=jid, session_id=s3, rel_path="big/resumable.bin", offset=half, chunk_bytes=big_payload[half:], file_sha256="f" * 64)
+            self.assertEqual(ctx_ver.exception.code, "FILE_VERSION_CONFLICT")
+
+            b_restarted.upload_chunk(job_id=jid, session_id=s3, rel_path="big/resumable.bin", offset=half, chunk_bytes=big_payload[half:], file_sha256=big_sha)
+            b_restarted.commit_incremental_sync(job_id=jid, session_id=s3)
+            self.assertEqual((dest / "big/resumable.bin").read_bytes(), big_payload)
+
+            # 50,000-entry manifest scalability check (persists & reloads cleanly)
+            empty_sha = hashlib.sha256(b"").hexdigest()
+            entries_50k = {f"d{idx // 500}/f_{idx:05d}.txt": {"size": 0, "sha256": empty_sha} for idx in range(50_000)}
+            b_restarted._manifests[jid] = entries_50k
+            b_restarted._write_bounded_json(b_restarted._manifest_file(jid), entries_50k)
+            b_50k = PcBackupBackend(state_dir=root / "batch-st", pool_mount=pool_mount, owner_id="u10001")
+            self.assertEqual(len(b_50k._manifests[jid]), 50_000)
+
+    def test_hub_tls_gateway_end_to_end_companion_proxy_and_session_isolation(self) -> None:
+        if os.name != "posix":
+            self.skipTest("Unix-socket Hub gateway test runs on POSIX")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir, pub_key, _ = _build_full_signed_catalog(work, name_prefix="pcb", version="1.0.0", plugin_id="pcbackup")
+            nas_root = work / "nas"
+            pool_mount = nas_root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.install("pcbackup")
+            pcb_state_path = inst.state_dir / "pcbackup.json"
+            pcb_state_doc = json.loads(pcb_state_path.read_text(encoding="utf-8"))
+            pcb_state_doc["manifest"]["firstPartySocketBridge"] = True
+            pcb_state_path.write_text(json.dumps(pcb_state_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            access = {"user_id": "u10001", "allowed_users": ["u10001"], "proxy_token": "hub-cgi-secret-token-2026"}
+            inst.hub_root.mkdir(parents=True, exist_ok=True)
+            (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
+
+            tls_dir = inst.hub_root / "tls"
+            cert_path, key_path = tls_dir / "lan-cert.pem", tls_dir / "lan-key.pem"
+            ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:127.0.0.1", "DNS:localhost"])
+            ssl_ctx = create_lan_ssl_context(cert_path, key_path)
+            expected_cert_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))).hexdigest()
+
+            pcb_sock = work / "pcbackup.sock"
+            pcb_tok_file = nas_root / "data/plugin/pcbackup/gateway-proxy-token"
+            pcb_tok_file.parent.mkdir(parents=True, exist_ok=True)
+            pcb_tok_file.write_text("pcbackup-plugin-proxy-token-2026\n", encoding="utf-8")
+            backend = PcBackupBackend(state_dir=work / "pcb-state", pool_mount=pool_mount, owner_id="u10001")
+            pcb_srv = PcBackupHTTPServer(
+                pcb_sock,
+                backend=backend,
+                ui_dir=Path(__file__).resolve().parents[1] / "adapters/pcbackup/ui",
+                user_id="u10001",
+                dev=False,
+                trusted_proxy=True,
+                cgi_proxy_token="pcbackup-plugin-proxy-token-2026",
+                require_account_header=True,
+                lan_tls_cert_path=cert_path,
+            )
+            hub_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_secret="hub-admin-secret-2026-long-enough",
+                dev=False,
+                trusted_proxy=False,
+                cgi_proxy_token="hub-cgi-secret-token-2026",
+                ssl_context=ssl_ctx,
+                lan_tls_cert_path=cert_path,
+            )
+            with (
+                mock.patch.dict("hub.native_entry.MANAGED_APP_BRIDGES", {"pcbackup": ("pcbackup", str(pcb_sock), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")}),
+            ):
+                threading.Thread(target=pcb_srv.serve_forever, daemon=True).start()
+                threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+                try:
+                    port = hub_srv.server_address[1]
+                    hub_base = f"https://127.0.0.1:{port}"
+                    client_ctx = ssl.create_default_context()
+                    client_ctx.check_hostname = False
+                    client_ctx.verify_mode = ssl.CERT_NONE
+                    https_open = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=client_ctx)).open
+
+                    # Admin logs in over LAN HTTPS, generates pairing bundle, then logs out (session expires/revoked)
+                    login_req = urllib.request.Request(f"{hub_base}/api/auth/login", data=json.dumps({"userId": "u10001", "token": "hub-admin-secret-2026-long-enough"}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                    with https_open(login_req, timeout=5) as rl:
+                        admin_sess = json.loads(rl.read().decode("utf-8"))
+                    admin_cookie = f"xiaomi_plugin_hub_session={admin_sess['sessionToken']}"
+                    # Bootstrap pcbackup child session & CSRF via /apps/pcbackup/index.html
+                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/index.html", headers={"Cookie": admin_cookie}), timeout=5) as ri:
+                        html = ri.read().decode("utf-8")
+                        child_cookie = ri.headers["Set-Cookie"].split(";", 1)[0]
+                    child_csrf = html.split('name="csrf-token" content="')[1].split('"')[0]
+                    both_cookies = f"{admin_cookie}; {child_cookie}"
+
+                    pair_req = urllib.request.Request(
+                        f"{hub_base}/apps/pcbackup/api/companion/pairings",
+                        data=json.dumps({"nasUrl": f"https://127.0.0.1:{port}", "label": "WinBox"}).encode(),
+                        headers={"Content-Type": "application/json", "Cookie": both_cookies, "X-CSRF-Token": child_csrf},
+                        method="POST",
+                    )
+                    with https_open(pair_req, timeout=5) as rp:
+                        pair_res = json.loads(rp.read().decode("utf-8"))
+                    self.assertEqual(pair_res["certSha256"], expected_cert_fp)
+                    pair_code = json.loads(base64.urlsafe_b64decode(pair_res["pairingBundle"].split(":", 1)[1] + "==="))["pairCode"]
+
+                    ex_req = urllib.request.Request(
+                        f"{hub_base}/apps/pcbackup/api/companion/exchange",
+                        data=json.dumps({"pairCode": pair_code, "deviceName": "WinBox", "protocolVersion": 1, "authorizedSources": [{"sourceId": "src-win-1", "displayName": "Work", "displayPath": r"C:\Work"}]}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with https_open(ex_req, timeout=5) as rex:
+                        ex_res = json.loads(rex.read().decode("utf-8"))
+                    comp_tok = ex_res["deviceToken"]
+
+                    # Create job as admin
+                    job_req = urllib.request.Request(
+                        f"{hub_base}/apps/pcbackup/api/jobs",
+                        data=json.dumps({"deviceId": ex_res["deviceId"], "sourceId": "src-win-1", "nasTargetPath": "/nas/pool0/u10001/data/WinWork"}).encode(),
+                        headers={"Content-Type": "application/json", "Cookie": both_cookies, "X-CSRF-Token": child_csrf},
+                        method="POST",
+                    )
+                    with https_open(job_req, timeout=5) as rj:
+                        jid = json.loads(rj.read().decode("utf-8"))["job"]["id"]
+
+                    # Logout admin Hub session completely; companion bearer MUST continue working independently!
+                    logout_req = urllib.request.Request(f"{hub_base}/api/auth/logout", data=b"{}", headers={"Content-Type": "application/json", "Cookie": admin_cookie, "X-CSRF-Token": admin_sess["csrfToken"]}, method="POST")
+                    with https_open(logout_req, timeout=5) as rlo:
+                        self.assertEqual(rlo.status, 200)
+
+                    # Companion syncs via Hub HTTPS gateway without any Hub session
+                    comp_h = {"Authorization": f"Bearer {comp_tok}", "Content-Type": "application/json"}
+                    raw_b = b"tls-e2e-backup-data"
+                    sha_b = hashlib.sha256(raw_b).hexdigest()
+                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/jobs/plan", data=json.dumps({"jobId": jid, "mode": "batch", "files": [{"relPath": "doc.txt", "size": len(raw_b), "sha256": sha_b}]}).encode(), headers=comp_h, method="POST"), timeout=5) as rpl:
+                        sid = json.loads(rpl.read().decode("utf-8"))["sessionId"]
+                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/jobs/chunk", data=json.dumps({"jobId": jid, "sessionId": sid, "relPath": "doc.txt", "offset": 0, "dataBase64": base64.b64encode(raw_b).decode("ascii"), "chunkSha256": sha_b, "fileSha256": sha_b}).encode(), headers=comp_h, method="POST"), timeout=5) as rck:
+                        self.assertEqual(rck.status, 200)
+                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/jobs/commit", data=json.dumps({"jobId": jid, "sessionId": sid}).encode(), headers=comp_h, method="POST"), timeout=5) as rcm:
+                        self.assertTrue(json.loads(rcm.read().decode("utf-8"))["job"]["serverConfirmedCompleted"])
+                    self.assertEqual((pool_mount / "u10001/data/WinWork/doc.txt").read_bytes(), raw_b)
+
+                    # Companion bearer rejected on Hub routes and disallowed plugin routes
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_dis:
+                        https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/status", headers={"Authorization": f"Bearer {comp_tok}"}), timeout=5)
+                    self.assertEqual(ctx_dis.exception.code, 403)
+                    ctx_dis.exception.close()
+
+                    # Also verify page_request directly rejects companion_auth_mode on app_proxy (lan_market_prefix=None)
+                    st_ap, _, _ = page_request(
+                        {"USER": "u10001", "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs", "REQUEST_METHOD": "GET", "HTTP_AUTHORIZATION": f"Bearer {comp_tok}"},
+                        io.BytesIO(),
+                        access,
+                        inst.state_dir,
+                        nas_root=inst.root,
+                        companion_auth_mode=True,
+                    )
+                    self.assertEqual(st_ap, 403)
+                finally:
+                    hub_srv.shutdown(); hub_srv.server_close()
+                    pcb_srv.shutdown(); pcb_srv.server_close()
+
+    def test_companion_release_manifest_resolution_and_status_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "plugin-data" / "state"
+            default_manifest = root / "plugin-data" / "companion" / "companion-release.json"
+            env_manifest = root / "env-manifest.json"
+            cli_manifest = root / "cli-manifest.json"
+
+            self.assertEqual(
+                _resolve_companion_release_manifest_path(None, None, state_dir),
+                default_manifest,
+            )
+            self.assertEqual(
+                _resolve_companion_release_manifest_path(None, f" {env_manifest} ", state_dir),
+                env_manifest,
+            )
+            self.assertEqual(
+                _resolve_companion_release_manifest_path(cli_manifest, str(env_manifest), state_dir),
+                cli_manifest,
+            )
+
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            backend = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            manifest_path = root / "companion-release.json"
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+                companion_release_manifest_path=manifest_path,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base, get_h, _ = _bootstrap_http_tokens(srv.server_address[1])
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/status", headers=get_h), timeout=5) as r1:
+                    st1 = json.loads(r1.read().decode("utf-8"))
+                self.assertFalse(st1["companionRelease"]["available"])
+                self.assertIsNone(st1["companionRelease"]["downloadUrl"])
+
+                fake_sha = "a" * 64
+                manifest_path.write_text(
+                    json.dumps(
+                        {
+                            "version": "1.2.3",
+                            "protocolVersion": 1,
+                            "arch": "win-x64",
+                            "packaging": "pyinstaller-onedir-zip",
+                            "authenticodeSigned": False,
+                            "signatureType": "project-p256-detached",
+                            "downloadUrl": "https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.2.3/xiaomi-pcbackup-companion-1.2.3-win-x64.zip",
+                            "artifact": {
+                                "filename": "xiaomi-pcbackup-companion-1.2.3-win-x64.zip",
+                                "sha256": fake_sha,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/status", headers=get_h), timeout=5) as r2:
+                    st2 = json.loads(r2.read().decode("utf-8"))
+                self.assertTrue(st2["companionRelease"]["available"])
+                self.assertEqual(st2["companionRelease"]["version"], "1.2.3")
+                self.assertEqual(st2["companionRelease"]["sha256"], fake_sha)
+                self.assertEqual(
+                    st2["companionRelease"]["filename"],
+                    "xiaomi-pcbackup-companion-1.2.3-win-x64.zip",
+                )
+                self.assertFalse(st2["companionRelease"]["authenticodeSigned"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_batch_partial_commit_exclude_rel_paths_and_full_mode_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            b = PcBackupBackend(state_dir=root / "pc-st", pool_mount=pool_mount, owner_id="u10001")
+            srv = PcBackupHTTPServer(
+                ("127.0.0.1", 0),
+                backend=b,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base, _get_h, post_h = _bootstrap_http_tokens(srv.server_address[1])
+                jid = b.create_job(pc_name="PartialPC", source_path=r"D:\Work", nas_target_path="/nas/pool0/u10001/data/PartialDest")["id"]
+                dest = pool_mount / "u10001/data/PartialDest"
+
+                # Commit prev.txt first so we verify excluded modified files preserve prior NAS copy + manifest
+                prev_v1 = b"prev-committed-v1"
+                prev_v1_sha = hashlib.sha256(prev_v1).hexdigest()
+                p_init = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "prev.txt", "size": len(prev_v1), "sha256": prev_v1_sha}],
+                    mode="batch",
+                    run_id="run-init",
+                )
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p_init["sessionId"],
+                    rel_path="prev.txt",
+                    offset=0,
+                    chunk_bytes=prev_v1,
+                    chunk_sha256=prev_v1_sha,
+                    file_sha256=prev_v1_sha,
+                )
+                b.commit_incremental_sync(job_id=jid, session_id=p_init["sessionId"])
+
+                healthy_bytes = b"healthy-new-file-content"
+                healthy_sha = hashlib.sha256(healthy_bytes).hexdigest()
+                locked_bytes = b"locked-never-uploaded"
+                locked_sha = hashlib.sha256(locked_bytes).hexdigest()
+                prev_v2 = b"prev-v2-failed-midway"
+                prev_v2_sha = hashlib.sha256(prev_v2).hexdigest()
+
+                p_batch = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[
+                        {"relPath": "healthy.txt", "size": len(healthy_bytes), "sha256": healthy_sha},
+                        {"relPath": "locked.txt", "size": len(locked_bytes), "sha256": locked_sha},
+                        {"relPath": "prev.txt", "size": len(prev_v2), "sha256": prev_v2_sha},
+                    ],
+                    mode="batch",
+                    run_id="run-partial",
+                )
+                sid_batch = p_batch["sessionId"]
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=sid_batch,
+                    rel_path="healthy.txt",
+                    offset=0,
+                    chunk_bytes=healthy_bytes,
+                    chunk_sha256=healthy_sha,
+                    file_sha256=healthy_sha,
+                )
+                # Leave a partial .part for locked.txt to verify session cleanup removes excluded .part too
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=sid_batch,
+                    rel_path="locked.txt",
+                    offset=0,
+                    chunk_bytes=locked_bytes[:5],
+                    file_sha256=locked_sha,
+                )
+
+                # Non-member path in excludeRelPaths MUST fail 400
+                st_bad_member, bad_member_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": sid_batch, "excludeRelPaths": ["unknown.txt"]},
+                    post_h,
+                )
+                self.assertEqual((st_bad_member, bad_member_doc["errorCode"]), (400, "INVALID_EXCLUDE_PATHS"))
+
+                # Partial commit excluding locked.txt + prev.txt commits healthy.txt cleanly
+                st_ok, ok_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": sid_batch, "excludeRelPaths": ["locked.txt", "prev.txt"]},
+                    post_h,
+                )
+                self.assertEqual((st_ok, ok_doc["ok"]), (200, True))
+                self.assertEqual(ok_doc["job"]["phase"], "completed_with_warnings")
+                self.assertFalse(ok_doc["job"]["serverConfirmedCompleted"])
+                self.assertEqual((dest / "healthy.txt").read_bytes(), healthy_bytes)
+                self.assertFalse((dest / "locked.txt").exists())
+                self.assertEqual((dest / "prev.txt").read_bytes(), prev_v1)
+                self.assertIn("healthy.txt", b._manifests[jid])
+                self.assertNotIn("locked.txt", b._manifests[jid])
+                self.assertEqual(b._manifests[jid]["prev.txt"]["sha256"], prev_v1_sha)
+                staging_dir = dest / ".xiaomi-pcbackup-staging" / sid_batch
+                self.assertFalse(staging_dir.exists())
+
+                # Full mode carrying excludeRelPaths MUST return 400
+                p_full = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[
+                        {"relPath": "healthy.txt", "size": len(healthy_bytes), "sha256": healthy_sha},
+                        {"relPath": "prev.txt", "size": len(prev_v1), "sha256": prev_v1_sha},
+                        {"relPath": "full_only.txt", "size": len(locked_bytes), "sha256": locked_sha},
+                    ],
+                    mode="full",
+                    run_id="run-full",
+                )
+                st_full_ex, full_ex_doc = _http_post_json(
+                    f"{base}/api/jobs/commit",
+                    {"jobId": jid, "sessionId": p_full["sessionId"], "excludeRelPaths": ["full_only.txt"]},
+                    post_h,
+                )
+                self.assertEqual((st_full_ex, full_ex_doc["errorCode"]), (400, "INVALID_COMMIT_OPTIONS"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_companion_route_allowlist_parity_with_native_entry(self) -> None:
+        self.assertEqual(
+            native_entry.PCBACKUP_COMPANION_ALLOWED_ROUTES,
+            pcbackup_service.PCBACKUP_COMPANION_ALLOWED_ROUTES,
+        )
 
 
 if __name__ == "__main__":

@@ -55,7 +55,9 @@
 - **剩余真实场景与客户端验收**
   - 补齐手机端、桌面端官方客户端真实日常使用验收。
   - 补齐适用条件下的真实外部 WebDAV 服务端、真实 115 / 阿里云盘账户、更多 Docker Compose / 下载协议真实使用场景验收，并修复暴露的缺陷。
-  - **PC 增量备份完整 Windows 本机伴侣程序（后续独立交付里程碑）**：当前仓库已具备 NAS 侧任务元数据管理服务（`hub/services/pcbackup_service.py`）与本地伴侣选目录服务原型（`hub/services/pcbackup_companion.py`，监听 `127.0.0.1:19303`），前端工作台已诚实收敛为“在研状态提示 + 手动输入配对令牌 + `/healthz` 连通性探测”；完整的 Windows 本机伴侣应用（本机目录持续扫描、哈希比对与断点分块增量上传引擎，以及面向用户的独立 Windows 安装包分发产物）纳入后续独立里程碑开发与发布。
+  - **PC 增量备份 Windows 本机伴侣程序与端到端闭环**：
+    - 已完成基于出站 TLS 叶证书 DER SHA-256 固定的独立 Windows 伴侣客户端（`companion/pcbackup/`，彻底退役旧版 `127.0.0.1:19303` 回环 HTTP 监听，采用设备级 Scoped Bearer + Current-User DPAPI、Win32 单实例互斥、Tkinter 四面板 GUI + `pystray` 托盘 + CLI、本机目录授权权威 `sourceId`、分批增量清单与断点续传及可自愈 SQLite 缓存），完成 Hub 网关路由白名单、服务端协议与 Web 工作台改造，并补齐 `PyInstaller --onedir + ZIP` 打包验真（明确 `authenticodeSigned: false` + 项目 P-256 分离签名）与 GitHub Actions `windows-latest` 独立 `.exe` E2E CI（详见 [`docs/PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)）。
+    - 前端工作台顶部保留诚实 **L5 测试版横幅（`pcbackup-wip-banner`）**；待在机主授权的 RP05 真机与真实 Windows 10/11 桌面环境完成 L6 人工交互与真机上传验收后，再评估移除测试版提示。
 
 **P1 验收标准**：
 - 独立原生入口在 RP05 兼容验证通过的前提下实现按需投影与重启恢复，且保留 Hub 内部导航回退路径。

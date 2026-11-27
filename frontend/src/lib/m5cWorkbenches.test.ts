@@ -11,6 +11,7 @@ import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import { M5C_PLUGIN_METADATA, M5cWorkbenchHost } from '../workbenches/M5cWorkbenchHost.tsx';
+import { PcBackupWorkbench } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
 import {
   buildEndpointUrl,
@@ -18,8 +19,7 @@ import {
   setInlineWorkbenchRuntimeContext,
 } from './workbenchClient';
 import {
-  buildPcBackupCompanionRequestHeaders,
-  buildPcBackupDraftJob,
+  buildDefaultLanHttpsNasUrl,
   cancelMobilePickerDraft,
   canSaveWebdavTask,
   computeWebdavRouteSummary,
@@ -32,10 +32,13 @@ import {
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   filterDownloadTasks,
+  formatRemainingPairingSeconds,
   formatWorkbenchMutationFeedback,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  getSelectableDevices,
+  getSelectableSourcesForDevice,
   inferDownloadTaskName,
   isExplicitDemoSearch,
   isProtectedDockerContainer,
@@ -48,12 +51,8 @@ import {
   openCloudLogoutModal,
   openMobilePickerDraft,
   parseHostPrivilegeConfirmPayload,
-  PC_BACKUP_COMPANION_HEALTH_URL,
-  PC_BACKUP_COMPANION_SELECT_FOLDER_URL,
-  PC_BACKUP_COMPANION_TOKEN_HEADER,
-  PC_BACKUP_MOBILE_GUIDANCE_TEXT,
-  PC_BACKUP_STEP_1_TITLE,
-  PC_BACKUP_WIP_NOTICE,
+  PC_BACKUP_BETA_NOTICE,
+  PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   pushTransientModalLayer,
   removeTransientModalLayer,
   resolveCreateSubfolderAttempt,
@@ -61,12 +60,7 @@ import {
   resolveDockerctlOverviewRequestTarget,
   resolveDownloadTaskCardModel,
   resolveInitialWorkbenchExecutionMode,
-  resolvePcBackupCompanionHealthOutcome,
-  resolvePcBackupCompanionHealthUrl,
-  resolvePcBackupCompanionToken,
-  resolvePcBackupFolderBridgeOutcome,
-  resolvePcBackupFolderBridgeTarget,
-  resolvePcBackupSourceStepMode,
+  resolvePcBackupJobPresentation,
   resolvePluginOpenRoute,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
@@ -432,36 +426,79 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'network_unreachable', 'Cloud').primaryButtonLabel, '↻ 重试');
 });
 
-test('PCBackup bridge fail-closed local_pc, tokens, status codes, companion health, and boundary spaces', () => {
-  assert.equal(PC_BACKUP_STEP_1_TITLE, '1 · 选择这台电脑上的源目录');
-  assert.equal(resolvePcBackupSourceStepMode(true), 'mobile_cross_device_notice');
-  assert.ok(PC_BACKUP_MOBILE_GUIDANCE_TEXT.includes('本机伴侣'));
-  assert.ok(PC_BACKUP_WIP_NOTICE.includes('Windows PC'));
-  assert.equal(resolvePcBackupCompanionHealthUrl(), PC_BACKUP_COMPANION_HEALTH_URL);
-  assert.equal(
-    resolvePcBackupCompanionHealthOutcome({ ok: true, status: 200, deviceScope: 'local_pc' }).ok,
-    true,
-  );
-  assert.equal(
-    resolvePcBackupCompanionHealthOutcome({ ok: false, status: 403 }).ok,
-    false,
-  );
-  assert.equal(resolvePcBackupFolderBridgeTarget().endpointUrl, PC_BACKUP_COMPANION_SELECT_FOLDER_URL);
-  assert.equal(resolvePcBackupCompanionToken({ inputToken: '  ', windowToken: 'win-1', metaToken: 'm' }), 'win-1');
-  assert.equal(buildPcBackupCompanionRequestHeaders('tok-1')[PC_BACKUP_COMPANION_TOKEN_HEADER], 'tok-1');
+test('PCBackup paired devices, authorized source selection, phase presentation, and zero 19303 leakage', () => {
+  assert.ok(PC_BACKUP_BETA_NOTICE.includes('测试版'));
+  assert.ok(PC_BACKUP_BETA_NOTICE.includes('RP05'));
+  assert.ok(PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE.includes('SMB'));
 
-  assert.equal(resolvePcBackupFolderBridgeOutcome({ ok: true, path: 'D:\\Photos', bridgeSource: 'native_host' }).ok, false);
-  assert.equal(resolvePcBackupFolderBridgeOutcome({ ok: true, path: 'D:\\Photos', deviceScope: 'nas', bridgeSource: 'native_host' }).ok, false);
-  assert.equal(resolvePcBackupFolderBridgeOutcome({ ok: true, path: 'D:\\Photos', deviceScope: 'local_pc', bridgeSource: 'local_companion', companionToken: '' }).ok, false);
-  assert.ok(resolvePcBackupFolderBridgeOutcome({ ok: false, status: 429, errorCode: 'COMPANION_RATE_LIMITED', retryAfterSec: 42, deviceScope: 'local_pc', bridgeSource: 'local_companion', companionToken: 't' }).error?.includes('HTTP 429'));
-  assert.ok(resolvePcBackupFolderBridgeOutcome({ ok: false, status: 503, errorCode: 'FOLDER_PICKER_UNAVAILABLE', errorMessage: '不可用', deviceScope: 'local_pc', bridgeSource: 'local_companion', companionToken: 't' }).error?.includes('不可用'));
-  assert.equal(resolvePcBackupFolderBridgeOutcome({ ok: false, cancelled: true, path: null, deviceScope: 'local_pc', bridgeSource: 'local_companion', companionToken: 't' }).cancelled, true);
+  assert.equal(buildDefaultLanHttpsNasUrl('http://192.168.31.10:8080/apps/pcbackup', 18443), 'https://192.168.31.10:18443');
+  assert.equal(buildDefaultLanHttpsNasUrl('https://[fd00::1]:443/', 18443), 'https://[fd00::1]:18443');
+  assert.equal(buildDefaultLanHttpsNasUrl('file:///C:/index.html', 18443), 'https://nas.local:18443');
+  assert.equal(formatRemainingPairingSeconds(1605, 1000), '10 分 05 秒');
 
-  const spaceOut = resolvePcBackupFolderBridgeOutcome({ ok: true, path: '/home/Archive ', deviceScope: 'local_pc', bridgeSource: 'local_companion', companionToken: 't' });
-  assert.equal(spaceOut.selectedPath, '/home/Archive ');
-  const draft = buildPcBackupDraftJob({ sourcePath: spaceOut.selectedPath, nasTargetPath: '/nas/pool0/u10001/data/Photos/Archive ', schedule: '6h', executionMode: 'demo', nowMs: 1000 });
-  assert.equal(draft.job?.sourcePath, '/home/Archive ');
-  assert.equal(draft.job?.nasTargetPath, '/nas/pool0/u10001/data/Photos/Archive ');
+  const devs = [
+    {
+      deviceId: 'pc-1',
+      deviceName: 'Office-PC',
+      clientVersion: '0.1.0',
+      protocolVersion: 1,
+      createdAt: 100,
+      lastSeenAt: 200,
+      online: true,
+      revoked: false,
+      authorizedSources: [
+        { sourceId: 's-ok', displayName: 'Work', displayPath: 'D:\\Work', available: true, revoked: false },
+        { sourceId: 's-rev', displayName: 'Old', displayPath: 'D:\\Old', available: true, revoked: true },
+      ],
+    },
+    {
+      deviceId: 'pc-2',
+      deviceName: 'Revoked-PC',
+      clientVersion: '0.1.0',
+      protocolVersion: 1,
+      createdAt: 100,
+      lastSeenAt: 200,
+      online: false,
+      revoked: true,
+      authorizedSources: [],
+    },
+  ];
+  assert.deepEqual(getSelectableDevices(devs).map((d) => d.deviceId), ['pc-1']);
+  assert.deepEqual(getSelectableSourcesForDevice(devs[0]).map((s) => s.sourceId), ['s-ok']);
+
+  const baseJob = {
+    id: 'j1',
+    pcName: 'Office-PC',
+    sourcePath: 'D:\\Work',
+    nasTargetPath: '/nas/pool0/u10001/data/Work',
+    scheduleLabel: '每 6 小时增量同步',
+    addedFiles: 1,
+    modifiedFiles: 0,
+    unchangedFiles: 2,
+    transferredBytesText: '10 KB / 10 KB',
+    percent: 100,
+    serverConfirmedCompleted: false,
+    status: 'confirming' as const,
+    phase: 'confirming' as const,
+    lastSyncAt: 'confirming',
+  };
+  assert.equal(resolvePcBackupJobPresentation(baseJob).progress.tone, 'primary');
+  const partial = resolvePcBackupJobPresentation({ ...baseJob, phase: 'completed_with_warnings' });
+  assert.equal(partial.badgeTone, 'warning');
+  assert.equal(partial.progress.isIndeterminateConfirm, false);
+  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
+  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
+  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
+
+  const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' }));
+  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-wip-banner"'));
+  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
+  assert.ok(!pcbLiveHtml.includes('19303'));
+  assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
+
+  const pcbDemoHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'demo' }));
+  assert.ok(pcbDemoHtml.includes('Xiaomi-Book-Pro-16'));
+  assert.ok(!pcbDemoHtml.includes('19303'));
 });
 
 test('FolderBrowserModal empty state, directory drilldown merge, boundary spaces & traversal guards', () => {
