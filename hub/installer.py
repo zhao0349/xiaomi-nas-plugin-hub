@@ -1818,11 +1818,12 @@ class HubInstaller:
                 code="NATIVE_PROJECTION_UNSUPPORTED",
                 status_code=400,
             )
-        state["nativeProjected"] = enabled
-        atomic_write_json(state_file, state, mode=0o600)
-        if enabled:
-            self._ensure_plugin_icon_present(manifest)
-        self.sync_native_projections()
+        atomic_write_json(state_file, {**state, "nativeProjected": enabled}, mode=0o600)
+        try:
+            self.sync_native_projections()
+        except (HubError, RegistryError, OSError):
+            atomic_write_json(state_file, state, mode=0o600)
+            raise
         return {
             "ok": True,
             "id": package_id,
@@ -1836,11 +1837,13 @@ class HubInstaller:
         }
 
     @staticmethod
+    def _storage_path_exists(path: Path) -> bool:
+        return not any(p.is_symlink() for p in (path, *path.parents)) and path.exists()
+
+    @staticmethod
     def _measure_safe_tree(
         path: Path,
         *,
-        exclude_names: set[str] | frozenset[str] = frozenset(),
-        exclude_suffixes: tuple[str, ...] = (),
         exclude_paths: set[Path] | frozenset[Path] = frozenset(),
         max_entries: int = 8000,
         max_depth: int = 12,
@@ -1853,8 +1856,6 @@ class HubInstaller:
         except OSError:
             return 0, False
         if stat.S_ISREG(st.st_mode):
-            if exclude_suffixes and path.name.endswith(exclude_suffixes):
-                return 0, False
             return int(st.st_size), False
         if not stat.S_ISDIR(st.st_mode):
             return 0, False
@@ -1875,8 +1876,6 @@ class HubInstaller:
                         if seen > max_entries:
                             truncated = True
                             return total, truncated
-                        if entry.name in exclude_names:
-                            continue
                         if exclude_paths and Path(entry.path) in exclude_paths:
                             continue
                         try:
@@ -1885,8 +1884,6 @@ class HubInstaller:
                             if entry.is_dir(follow_symlinks=False):
                                 stack.append((Path(entry.path), depth + 1))
                             elif entry.is_file(follow_symlinks=False):
-                                if exclude_suffixes and entry.name.endswith(exclude_suffixes):
-                                    continue
                                 total += int(entry.stat(follow_symlinks=False).st_size)
                         except OSError:
                             continue
@@ -1905,12 +1902,12 @@ class HubInstaller:
     ) -> list[tuple[str, Path, bool]]:
         """Locate cleanable cache paths strictly inside owned plugin directories."""
         plugin_id = manifest["id"]
-        release_posix = manifest["paths"]["releaseRoot"]
+        release_posix = f"{manifest['paths']['releaseRoot']}/releases"
         release_root = self._host(release_posix)
         targets: list[tuple[str, Path, bool]] = []
         stale_cutoff = (time.time() if now is None else now) - STALE_TMP_MIN_AGE_SEC
 
-        if not release_root.is_symlink() and release_root.is_dir():
+        if self._storage_path_exists(release_root) and release_root.is_dir():
             stack: list[tuple[str, Path, int]] = [(release_posix, release_root, 0)]
             seen = 0
             while stack:
@@ -1941,7 +1938,7 @@ class HubInstaller:
 
         state_posix = self._plugin_state_posix(plugin_id)
         state_dir = self._host(state_posix)
-        if not state_dir.is_symlink() and state_dir.is_dir():
+        if self._storage_path_exists(state_dir) and state_dir.is_dir():
             cache_sub = state_dir / "cache"
             if not cache_sub.is_symlink() and cache_sub.is_dir():
                 targets.append((f"{state_posix}/cache", cache_sub, True))
@@ -1974,6 +1971,8 @@ class HubInstaller:
         docker_exe = self._resolve_docker_bin()
         if not docker_exe:
             return {"present": False, "name": cname, "unavailable": True}
+        from .services.download_service import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
+
         try:
             proc = subprocess.run(
                 [
@@ -1983,6 +1982,10 @@ class HubInstaller:
                     "--size",
                     "--filter",
                     f"name=^/{cname}$",
+                    "--filter",
+                    f"label={MANAGED_CONTAINER_LABEL_KEY}=true",
+                    "--filter",
+                    f"label={MANAGED_PROVIDER_LABEL_KEY}={plugin_id}",
                     "--format",
                     "{{json .}}",
                 ],
@@ -2042,37 +2045,27 @@ class HubInstaller:
             (icon_posix, self._host(icon_posix)),
         ]
 
+        cache_targets = self._find_plugin_cache_targets(manifest)
+        cache_set = frozenset(host_p for _, host_p, _ in cache_targets)
         app_bytes = 0
         truncated = False
         app_paths: list[str] = []
         for posix_p, host_p in app_specs:
-            if not host_p.is_symlink() and host_p.exists():
-                app_paths.append(posix_p)
-            sz, trunc = self._measure_safe_tree(host_p, exclude_names={"__pycache__"})
+            if not self._storage_path_exists(host_p):
+                continue
+            app_paths.append(posix_p)
+            sz, trunc = self._measure_safe_tree(host_p, exclude_paths=cache_set)
             app_bytes += sz
             truncated = truncated or trunc
 
-        clean_all_targets = self._resolve_clean_targets(plugin_id, "all")
-        data_specs: list[tuple[str, Path, bool]] = [
-            (posix_p, self._host(posix_p), idx == 0)
-            for idx, posix_p in enumerate(clean_all_targets)
-        ]
-
-        cache_targets = self._find_plugin_cache_targets(manifest)
-        stale_tmp_paths = frozenset(
-            host_p for _posix, host_p, is_dir in cache_targets if not is_dir
-        )
-
         data_bytes = 0
         data_paths: list[str] = []
-        for posix_p, host_p, exclude_cache in data_specs:
-            if not host_p.is_symlink() and host_p.exists():
-                data_paths.append(posix_p)
-            sz, trunc = self._measure_safe_tree(
-                host_p,
-                exclude_names={"cache"} if exclude_cache else frozenset(),
-                exclude_paths=stale_tmp_paths if exclude_cache else frozenset(),
-            )
+        for posix_p in self._resolve_clean_targets(plugin_id, "all"):
+            host_p = self._host(posix_p)
+            if not self._storage_path_exists(host_p):
+                continue
+            data_paths.append(posix_p)
+            sz, trunc = self._measure_safe_tree(host_p, exclude_paths=cache_set)
             data_bytes += sz
             truncated = truncated or trunc
 

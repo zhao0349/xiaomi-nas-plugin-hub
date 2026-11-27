@@ -667,12 +667,6 @@ def page_request(
     method = env.get('REQUEST_METHOD', 'GET')
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
-    if is_direct_projection and subpath == '/config' and method == 'GET' and app_manifest is not None:
-        cfg_body = json.dumps(
-            build_plugin_projection_descriptor(app_manifest)['frontend'],
-            ensure_ascii=False,
-        ).encode('utf-8')
-        return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
     if (env.get('HTTP_TRANSFER_ENCODING') or '').strip():
         return 400, [], b'Transfer-Encoding not supported'
     raw_len = (env.get('CONTENT_LENGTH') or '').strip()
@@ -699,6 +693,12 @@ def page_request(
             [('Content-Type', 'application/json; charset=utf-8')],
             b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
         )
+    if is_direct_projection and subpath == '/config' and method == 'GET' and app_manifest is not None:
+        cfg_body = json.dumps(
+            build_plugin_projection_descriptor(app_manifest)['frontend'],
+            ensure_ascii=False,
+        ).encode('utf-8')
+        return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
     headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
     if app_id is not None:
         effective_proxy_token = app_proxy_token or ''

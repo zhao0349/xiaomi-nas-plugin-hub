@@ -124,6 +124,7 @@ const HubStoreScreen: React.FC = () => {
   );
   const [uninstallCleanMode, setUninstallCleanMode] = useState<PluginCleanMode>('none');
   const [pluginInfoDetail, setPluginInfoDetail] = useState<PluginInfoDetail | null>(null);
+  const pluginInfoRequest = useRef<AbortController | null>(null);
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
@@ -257,6 +258,7 @@ const HubStoreScreen: React.FC = () => {
       }
       sessionTokenRef.current = '';
       csrfTokenRef.current = '';
+      pluginInfoRequest.current?.abort();
       setSessionToken('');
       setCsrfToken('');
       setModalState(createModalStackState<HubModalPayload>());
@@ -582,6 +584,7 @@ const HubStoreScreen: React.FC = () => {
 
   const handleOpenPluginInfo = useCallback(
     async (pkg: CatalogPackage, triggerId: string) => {
+      pluginInfoRequest.current?.abort();
       setPluginInfoDetail(null);
       setPluginInfoError(null);
       setStorageExpanded(false);
@@ -628,10 +631,13 @@ const HubStoreScreen: React.FC = () => {
         return;
       }
 
+      const request = new AbortController();
+      pluginInfoRequest.current = request;
       setPluginInfoLoading(true);
       try {
         const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(pkg.id)}`), {
           method: 'GET',
+          signal: request.signal,
           credentials: 'same-origin',
           headers: buildAuthedHeaders(false, false),
         });
@@ -640,6 +646,7 @@ const HubStoreScreen: React.FC = () => {
           plugin?: PluginInfoDetail;
           error?: string;
         } | null;
+        if (request.signal.aborted) return;
         if (resp.status === 401) {
           const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
           clearAuthSession(authMsg);
@@ -651,9 +658,11 @@ const HubStoreScreen: React.FC = () => {
         }
         setPluginInfoDetail(body.plugin);
       } catch (err) {
-        setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
+        if (!request.signal.aborted) {
+          setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
+        }
       } finally {
-        setPluginInfoLoading(false);
+        if (!request.signal.aborted) setPluginInfoLoading(false);
       }
     },
     [buildAuthedHeaders, clearAuthSession, hubUrl, isPreview],
@@ -734,6 +743,7 @@ const HubStoreScreen: React.FC = () => {
   }, []);
 
   const handlePopTopModal = useCallback(() => {
+    pluginInfoRequest.current?.abort();
     setUninstallCleanMode('none');
     setStorageExpanded(false);
     setModalState((prev) => popTopModal(prev));

@@ -959,6 +959,12 @@ class HubInstallerTest(unittest.TestCase):
                 dk_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
                 self.assertEqual((dk_pkg["nativeProjected"], dk_pkg["nativeProjectionAvailable"], dk_pkg["nativeProjectionKey"]), (False, True, None))
 
+                with patch.object(inst, "sync_native_projections", side_effect=OSError("write failed")):
+                    with self.assertRaises(OSError):
+                        inst.set_native_projection("dockerctl", enabled=True)
+                self.assertFalse(inst.list_native_projections()["dockerctl"]["nativeProjected"])
+                self.assertEqual(json.loads(inst.native_projections_file.read_text(encoding="utf-8")), {})
+
                 res_pin = inst.set_native_projection("dockerctl", enabled=True)
                 self.assertEqual((res_pin["nativeProjected"], res_pin["nativeProjectionKey"]), (True, "xmhub_dockerctl"))
                 proj_doc = json.loads(inst.native_projections_file.read_text(encoding="utf-8"))
@@ -1022,6 +1028,9 @@ class HubInstallerTest(unittest.TestCase):
                 old_ts = time.time() - 7200
                 os.utime(stale_tmp, (old_ts, old_ts))
                 (dk_state_dir / "settings.json").write_bytes(b"{}" * 50)
+                nested_data = dk_state_dir / "profiles/cache"
+                nested_data.mkdir(parents=True)
+                (nested_data / "saved").write_bytes(b"P" * 42)
                 dk_cmp = nas_root / "data/backup/plugins/dockerctl/compose/demo"
                 dk_cmp.mkdir(parents=True, exist_ok=True)
                 (dk_cmp / "compose.yaml").write_bytes(b"Y" * 300)
@@ -1036,7 +1045,7 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertIn("/data/backup/plugins/dockerctl/state/transient.tmp", dk_info["storage"]["cachePaths"])
                 self.assertIn("/data/plugin/dockerctl/bin", dk_info["storage"]["dataPaths"])
                 self.assertNotIn("/data/plugin/dockerctl/bin", dk_info["storage"]["appPaths"])
-                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 150 + 300 + 400)
+                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 150 + 300 + 400 + 42)
                 self.assertGreater(dk_info["storage"]["appBytes"], 0)
                 self.assertLess(dk_info["storage"]["totalBytes"], 5_000_000)
 
@@ -1075,9 +1084,30 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual((cleared_raced["ok"], cleared_raced["freedBytes"], cleared_raced["removedPaths"]), (True, 0, []))
                 self.assertTrue(raced_tmp.is_file())
 
+                engine_data = nas_root / "data/plugin/qbittorrent/engine-config/__pycache__"
+                engine_data.mkdir(parents=True)
+                saved = engine_data / "saved"
+                saved.write_bytes(b"keep")
                 qb_info = inst.plugin_info("qbittorrent")
                 self.assertTrue(qb_info["storage"]["managedContainer"]["present"])
                 self.assertEqual(qb_info["storage"]["managedContainer"]["name"], "xiaomi-hub-qbittorrent")
+                self.assertEqual(inst.clear_plugin_cache("qbittorrent")["freedBytes"], 0)
+                self.assertEqual(saved.read_bytes(), b"keep")
+
+                with (
+                    patch.object(inst, "_container_storage_inspector", None),
+                    patch.object(inst, "execute_system", True),
+                    patch.object(inst, "_resolve_docker_bin", return_value="docker"),
+                    patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "")) as ps,
+                ):
+                    self.assertFalse(inst._inspect_managed_container_storage("qbittorrent")["present"])
+                    args = ps.call_args.args[0]
+                    filters = {args[i + 1] for i, arg in enumerate(args) if arg == "--filter"}
+                    self.assertEqual(filters, {
+                        "name=^/xiaomi-hub-qbittorrent$",
+                        "label=com.xiaomi-nas-plugin-hub.managed=true",
+                        "label=com.xiaomi-nas-plugin-hub.provider=qbittorrent",
+                    })
 
                 # External plugin read-only behavior
                 reg_doc = inst.registry.load()
