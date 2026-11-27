@@ -1721,7 +1721,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             op_kind = "plugin_uninstall"
             op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]
             op_title = f"卸载插件 {pkg_id}"
-            op_stage = "停止服务并清理插件资源"
+            if clean_mode == "all":
+                op_stage = "停止服务并彻底清理受管目录"
+            elif clean_mode == "config":
+                op_stage = "停止服务并清理配置与运行状态"
+            else:
+                op_stage = "停止服务并卸载插件（保留用户数据）"
             op_runner = lambda _op_id: self.hub_server.installer.uninstall(pkg_id, clean_mode=clean_mode)
         elif req_path == "/api/native-projection":
             op_kind = "plugin_projection"

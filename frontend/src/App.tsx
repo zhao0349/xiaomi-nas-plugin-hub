@@ -18,6 +18,7 @@ import {
 import {
   buildPluginMutationPayload,
   filterCatalogPackages,
+  formatHubOperationSuccessToast,
   formatInstalledTime,
   formatStorageBytes,
   formatUninstallSuccessToast,
@@ -161,6 +162,11 @@ const HubStoreScreen: React.FC = () => {
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
   const sessionHubOpIdsRef = useRef<Set<string>>(new Set());
   const prevActiveHubOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
+  const pendingHubOpMetaRef = useRef<Map<string, { pluginName: string; cleanMode?: PluginCleanMode }>>(
+    new Map(),
+  );
+  const catalogPackagesRef = useRef<CatalogPackage[]>(catalog.packages);
+  catalogPackagesRef.current = catalog.packages;
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -632,8 +638,18 @@ const HubStoreScreen: React.FC = () => {
           }
           if (finishedOps.length > 0) {
             for (const doneOp of finishedOps) {
+              const pendingMeta = pendingHubOpMetaRef.current.get(doneOp.operationId);
+              pendingHubOpMetaRef.current.delete(doneOp.operationId);
               if (doneOp.operationStatus === 'succeeded') {
-                showToast(`${doneOp.title} 已完成`);
+                const catalogPkgName = catalogPackagesRef.current.find(
+                  (p) => p.id === doneOp.target,
+                )?.name;
+                showToast(
+                  formatHubOperationSuccessToast(doneOp, {
+                    pluginName: pendingMeta?.pluginName ?? catalogPkgName,
+                    cleanMode: pendingMeta?.cleanMode,
+                  }),
+                );
               } else {
                 showToast(doneOp.error || `${doneOp.title} 未完成`);
               }
@@ -725,6 +741,10 @@ const HubStoreScreen: React.FC = () => {
         if (resp.status === 202 || body.accepted) {
           const acceptedOp = extractActiveOperationFromPayload(body);
           if (acceptedOp) {
+            pendingHubOpMetaRef.current.set(acceptedOp.operationId, {
+              pluginName: pkg.name,
+              cleanMode: action === 'uninstall' ? effectiveCleanMode : undefined,
+            });
             recordIncomingHubOperation(acceptedOp);
           }
           showToast(`${pkg.name} ${action === 'install' ? '部署' : '卸载'}已转入后台执行`);

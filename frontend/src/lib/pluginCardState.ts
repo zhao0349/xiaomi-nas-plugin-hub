@@ -434,6 +434,33 @@ export function formatUninstallSuccessToast(
   }
 }
 
+export function formatHubOperationSuccessToast(
+  op: { kind: string; target: string; title: string; detail?: string },
+  opts?: { pluginName?: string; cleanMode?: PluginCleanMode },
+): string {
+  if (op.kind === 'plugin_uninstall') {
+    const name = opts?.pluginName?.trim() || op.target;
+    const detail = op.detail ?? '';
+    const inferredMode: PluginCleanMode | undefined =
+      opts?.cleanMode ??
+      (detail.includes('彻底清理受管目录')
+        ? 'all'
+        : detail.includes('清理配置与运行状态')
+          ? 'config'
+          : detail.includes('保留用户数据')
+            ? 'none'
+            : undefined);
+    if (inferredMode !== undefined) {
+      return formatUninstallSuccessToast(name, inferredMode);
+    }
+    return `${op.title} 已完成`;
+  }
+  if (op.kind === 'plugin_install' && opts?.pluginName?.trim()) {
+    return `${opts.pluginName.trim()} 已部署完成`;
+  }
+  return `${op.title} 已完成`;
+}
+
 export function formatStorageBytes(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
     return '0 B';

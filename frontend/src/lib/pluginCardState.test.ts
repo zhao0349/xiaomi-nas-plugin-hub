@@ -4,6 +4,7 @@ import {
   buildPluginMutationPayload,
   derivePluginCardModel,
   filterCatalogPackages,
+  formatHubOperationSuccessToast,
   formatInstalledTime,
   formatOfficialAppStatus,
   formatStorageBytes,
@@ -180,6 +181,52 @@ test('buildPluginMutationPayload and formatUninstallSuccessToast reflect cleanMo
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'none'), /用户数据与持久状态已保留/);
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'config'), /清理配置与运行状态/);
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'all'), /彻底卸载并清理受管目录/);
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_uninstall', target: 'dockerctl', title: '卸载插件 dockerctl' },
+      { pluginName: 'Docker 容器管理', cleanMode: 'config' },
+    ),
+    formatUninstallSuccessToast('Docker 容器管理', 'config'),
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      {
+        kind: 'plugin_uninstall',
+        target: 'dockerctl',
+        title: '卸载插件 dockerctl',
+        detail: '停止服务并彻底清理受管目录',
+      },
+      { pluginName: 'Docker 容器管理' },
+    ),
+    formatUninstallSuccessToast('Docker 容器管理', 'all'),
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      {
+        kind: 'plugin_uninstall',
+        target: 'devicemanager',
+        title: '卸载插件 devicemanager',
+        detail: '停止服务并卸载插件（保留用户数据）',
+      },
+      { pluginName: '设备管家' },
+    ),
+    formatUninstallSuccessToast('设备管家', 'none'),
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_install', target: 'devicemanager', title: '安装 / 更新插件 devicemanager' },
+      { pluginName: '设备管家' },
+    ),
+    '设备管家 已部署完成',
+  );
+  assert.equal(
+    formatHubOperationSuccessToast({
+      kind: 'plugin_clear_cache',
+      target: 'dockerctl',
+      title: '清理插件缓存 dockerctl',
+    }),
+    '清理插件缓存 dockerctl 已完成',
+  );
   assert.equal(formatStorageBytes(0), '0 B');
   assert.equal(formatStorageBytes(512), '512 B');
   assert.equal(formatStorageBytes(2048), '2.0 KB');
