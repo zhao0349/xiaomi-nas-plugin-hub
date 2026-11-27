@@ -57,7 +57,11 @@ export type HyperGlassIconName =
   | 'plus'
   | 'minus'
   | 'terminal-log'
-  | 'cloud-key';
+  | 'cloud-key'
+  | 'more-horizontal'
+  | 'pin'
+  | 'info-circle'
+  | 'broom';
 
 export interface HyperGlassIconProps {
   name: HyperGlassIconName;
@@ -710,6 +714,51 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
             <polyline points="7.5 9.5 10.5 12 7.5 14.5" />
             <line x1="12.5" y1="14.5" x2="16.5" y2="14.5" />
+          </>
+        );
+
+      case 'more-horizontal':
+        return (
+          <>
+            <circle cx="5.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="18.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+          </>
+        );
+
+      case 'pin':
+        return (
+          <>
+            <path
+              d="M9 4.5h6l1 5.5 2.5 2.5v1.5H13v5.5l-1 1-1-1V14H5.5v-1.5L8 10l1-5.5Z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M9 4.5h6l1 5.5 2.5 2.5v1.5H5.5v-1.5L8 10l1-5.5Z" />
+            <line x1="12" y1="14" x2="12" y2="20" />
+          </>
+        );
+
+      case 'info-circle':
+        return (
+          <>
+            <circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity={toneOpacity} />
+            <circle cx="12" cy="12" r="8.5" />
+            <line x1="12" y1="11" x2="12" y2="16" />
+            <circle cx="12" cy="8" r="0.75" fill="currentColor" stroke="none" />
+          </>
+        );
+
+      case 'broom':
+        return (
+          <>
+            <path
+              d="M15.5 3.5l5 5-3.2 3.2-5-5 3.2-3.2Z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <line x1="18" y1="6" x2="10.5" y2="13.5" />
+            <path d="M10.5 13.5L5.5 16l-2 4.5 4.5-2 2.5-5Z" />
           </>
         );
     }

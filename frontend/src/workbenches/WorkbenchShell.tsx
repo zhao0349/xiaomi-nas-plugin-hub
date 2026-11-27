@@ -2,6 +2,7 @@ import React, { StrictMode, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider';
+import { detectFrontendHostChannel } from '../lib/navigation';
 import {
   type ManagedM5cPluginId,
   resolveInitialWorkbenchExecutionMode,
@@ -48,12 +49,19 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   themeTarget,
   children,
 }) => {
+  const isInlineFrame =
+    typeof window !== 'undefined' && Boolean(window.frameElement?.classList?.contains('managed-plugin-frame'));
+  const hideStandaloneDesktopReturn =
+    typeof onReturn !== 'function' &&
+    !isInlineFrame &&
+    detectFrontendHostChannel() === 'desktop_micro_app';
+
   const handleReturnToMarket = () => {
     if (typeof onReturn === 'function') {
       onReturn();
       return;
     }
-    if (typeof window !== 'undefined' && window.frameElement?.classList.contains('managed-plugin-frame')) {
+    if (isInlineFrame) {
       try {
         window.parent.postMessage(
           { type: 'xiaomi-nas-return-to-market', pluginId: meta.pluginId },
@@ -81,19 +89,21 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         <header className="hg-topbar">
           <div className="hg-topbar-inner">
             <div className="hg-brand-zone">
-              <button
-                type="button"
-                className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
-                aria-label="返回插件市场"
-                onClick={handleReturnToMarket}
-                data-return-to-market="true"
-                data-testid="m5c-return-market-btn"
-              >
-                <HyperGlassIcon name="arrow-left" size={15} />
-                <span>
-                  返回<span className="hg-topbar-btn-label">插件市场</span>
-                </span>
-              </button>
+              {!hideStandaloneDesktopReturn ? (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
+                  aria-label="返回插件市场"
+                  onClick={handleReturnToMarket}
+                  data-return-to-market="true"
+                  data-testid="m5c-return-market-btn"
+                >
+                  <HyperGlassIcon name="arrow-left" size={15} />
+                  <span>
+                    返回<span className="hg-topbar-btn-label">插件市场</span>
+                  </span>
+                </button>
+              ) : null}
               <span className="hg-brand-logo" aria-hidden="true">
                 <HyperGlassIcon name={meta.icon} size={18} />
               </span>

@@ -16,21 +16,24 @@ import {
 import {
   buildPluginMutationPayload,
   filterCatalogPackages,
+  formatInstalledTime,
+  formatStorageBytes,
   formatUninstallSuccessToast,
   getUninstallCleanOptions,
   type CatalogPackage,
   type CatalogPayload,
   type PluginCleanMode,
+  type PluginInfoDetail,
 } from './lib/pluginCardState';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
-import { PluginCard } from './components/PluginCard';
+import { PluginCard, type PluginCardBusyAction } from './components/PluginCard';
 
-interface UninstallModalPayload {
-  pkg: CatalogPackage;
-}
+type HubModalPayload =
+  | { kind: 'uninstall'; pkg: CatalogPackage }
+  | { kind: 'info'; pkg: CatalogPackage };
 
 declare global {
   interface Window {
@@ -112,14 +115,19 @@ const HubStoreScreen: React.FC = () => {
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [busyByPluginId, setBusyByPluginId] = useState<Record<string, 'install' | 'uninstall'>>({});
+  const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const [modalState, setModalState] = useState<ModalStackState<UninstallModalPayload>>(
-    () => createModalStackState<UninstallModalPayload>(),
+  const [modalState, setModalState] = useState<ModalStackState<HubModalPayload>>(
+    () => createModalStackState<HubModalPayload>(),
   );
   const [uninstallCleanMode, setUninstallCleanMode] = useState<PluginCleanMode>('none');
+  const [pluginInfoDetail, setPluginInfoDetail] = useState<PluginInfoDetail | null>(null);
+  const pluginInfoRequest = useRef<AbortController | null>(null);
+  const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
+  const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
+  const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -250,9 +258,10 @@ const HubStoreScreen: React.FC = () => {
       }
       sessionTokenRef.current = '';
       csrfTokenRef.current = '';
+      pluginInfoRequest.current?.abort();
       setSessionToken('');
       setCsrfToken('');
-      setModalState(createModalStackState<UninstallModalPayload>());
+      setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
       setRequiresLanLogin(true);
       if (message !== undefined) {
@@ -453,6 +462,33 @@ const HubStoreScreen: React.FC = () => {
     }
   }, [clearAuthSession, hubUrl, showToast]);
 
+  const buildAuthedHeaders = useCallback(
+    (includeJson = false, includeCsrf = false): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJson) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const activeSession = sessionTokenRef.current || sessionToken;
+      const activeCsrf = csrfTokenRef.current || csrfToken;
+      if (activeSession) {
+        headers['X-Hub-Session'] = activeSession;
+      }
+      if (includeCsrf && activeCsrf) {
+        headers['X-CSRF-Token'] = activeCsrf;
+      }
+      return headers;
+    },
+    [csrfToken, sessionToken],
+  );
+
+  const clearPluginBusy = useCallback((pkgId: string) => {
+    setBusyByPluginId((prev) => {
+      const next = { ...prev };
+      delete next[pkgId];
+      return next;
+    });
+  }, []);
+
   const runPluginMutation = useCallback(
     async (action: 'install' | 'uninstall', pkg: CatalogPackage, cleanMode: PluginCleanMode = 'none') => {
       if (isPreview) {
@@ -462,23 +498,11 @@ const HubStoreScreen: React.FC = () => {
 
       setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: action }));
       try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        const activeSession = sessionTokenRef.current || sessionToken;
-        const activeCsrf = csrfTokenRef.current || csrfToken;
-        if (activeSession) {
-          headers['X-Hub-Session'] = activeSession;
-        }
-        if (activeCsrf) {
-          headers['X-CSRF-Token'] = activeCsrf;
-        }
-
         const effectiveCleanMode: PluginCleanMode = action === 'uninstall' ? cleanMode : 'none';
         const resp = await fetch(hubUrl(`api/${action}`), {
           method: 'POST',
           credentials: 'same-origin',
-          headers,
+          headers: buildAuthedHeaders(true, true),
           body: JSON.stringify(buildPluginMutationPayload(pkg.id, effectiveCleanMode)),
         });
 
@@ -509,14 +533,183 @@ const HubStoreScreen: React.FC = () => {
         showToast(err instanceof Error ? err.message : '执行插件操作失败');
         return false;
       } finally {
-        setBusyByPluginId((prev) => {
-          const next = { ...prev };
-          delete next[pkg.id];
-          return next;
-        });
+        clearPluginBusy(pkg.id);
       }
     },
-    [clearAuthSession, csrfToken, fetchCatalog, hubUrl, isPreview, sessionToken, showToast],
+    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, fetchCatalog, hubUrl, isPreview, showToast],
+  );
+
+  const handleToggleProjection = useCallback(
+    async (pkg: CatalogPackage, nextEnabled: boolean) => {
+      if (isPreview) {
+        showToast('预览模式不会修改原生入口配置');
+        return;
+      }
+      setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'projection' }));
+      try {
+        const resp = await fetch(hubUrl('api/native-projection'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(true, true),
+          body: JSON.stringify({ id: pkg.id, enabled: nextEnabled }),
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          nativeProjectionKey?: string | null;
+          error?: string;
+        } | null;
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return;
+        }
+        if (!resp.ok || !body?.ok) {
+          throw new Error(body?.error || '更新原生入口固定状态失败');
+        }
+        showToast(
+          nextEnabled
+            ? `已将「${pkg.name}」固定到小米原生应用列表（${body.nativeProjectionKey || `xmhub_${pkg.id}`}）`
+            : `已取消「${pkg.name}」的原生入口固定`,
+        );
+        await fetchCatalog(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新原生入口状态失败');
+      } finally {
+        clearPluginBusy(pkg.id);
+      }
+    },
+    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, fetchCatalog, hubUrl, isPreview, showToast],
+  );
+
+  const handleOpenPluginInfo = useCallback(
+    async (pkg: CatalogPackage, triggerId: string) => {
+      pluginInfoRequest.current?.abort();
+      setPluginInfoDetail(null);
+      setPluginInfoError(null);
+      setStorageExpanded(false);
+      setModalState((prev) =>
+        pushModal(prev, {
+          id: `info-${pkg.id}`,
+          title: `插件信息 · ${pkg.name}`,
+          triggerElementId: triggerId,
+          payload: { kind: 'info', pkg },
+        }),
+      );
+      if (isPreview) {
+        setPluginInfoLoading(false);
+        setPluginInfoDetail({
+          id: pkg.id,
+          name: pkg.name,
+          version: pkg.version,
+          installedVersion: pkg.installedVersion,
+          category: pkg.category,
+          categoryLabel: pkg.categoryLabel,
+          summary: pkg.summary,
+          icon: pkg.icon,
+          status: pkg.status,
+          statusLabel: pkg.statusLabel,
+          managed: pkg.managed,
+          channel: pkg.channel,
+          installedAt: pkg.installedAt ?? null,
+          installSource: pkg.status === 'external' ? '外部渠道安装（只读）' : '预览模式（未部署至 NAS）',
+          signatureVerified: pkg.status !== 'external',
+          port: pkg.port,
+          service: null,
+          serviceStatus: 'preview',
+          unixSocket: null,
+          nativeProjected: Boolean(pkg.nativeProjected),
+          nativeProjectionAvailable: Boolean(pkg.nativeProjectionAvailable),
+          nativeProjectionKey: pkg.nativeProjectionKey ?? null,
+          nativeProjectionUrl: null,
+          installDir: null,
+          dataDirs: [],
+          externalUserDataNote: '/nas/pool0 数据池的用户业务文件及用户自建 Docker 容器不计入插件存储，卸载亦不删除。',
+          canClearCache: false,
+          storage: null,
+        });
+        return;
+      }
+
+      const request = new AbortController();
+      pluginInfoRequest.current = request;
+      setPluginInfoLoading(true);
+      try {
+        const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(pkg.id)}`), {
+          method: 'GET',
+          signal: request.signal,
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(false, false),
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          plugin?: PluginInfoDetail;
+          error?: string;
+        } | null;
+        if (request.signal.aborted) return;
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          setPluginInfoError(authMsg);
+          return;
+        }
+        if (!resp.ok || !body?.ok || !body.plugin) {
+          throw new Error(body?.error || '获取插件详细信息失败');
+        }
+        setPluginInfoDetail(body.plugin);
+      } catch (err) {
+        if (!request.signal.aborted) {
+          setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
+        }
+      } finally {
+        if (!request.signal.aborted) setPluginInfoLoading(false);
+      }
+    },
+    [buildAuthedHeaders, clearAuthSession, hubUrl, isPreview],
+  );
+
+  const handleClearPluginCache = useCallback(
+    async (pkg: CatalogPackage) => {
+      if (isPreview) {
+        showToast('预览模式不会执行缓存清理');
+        return;
+      }
+      setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'cache' }));
+      try {
+        const resp = await fetch(hubUrl('api/plugin/clear-cache'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(true, true),
+          body: JSON.stringify({ id: pkg.id }),
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          freedBytes?: number;
+          plugin?: PluginInfoDetail;
+          error?: string;
+        } | null;
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return;
+        }
+        if (!resp.ok || !body?.ok) {
+          throw new Error(body?.error || '清理插件缓存失败');
+        }
+        if (body.plugin) {
+          setPluginInfoDetail(body.plugin);
+        }
+        showToast(
+          `已清理「${pkg.name}」缓存 ${formatStorageBytes(body.freedBytes ?? 0)}（配置与 /nas/pool0 用户数据未受影响）`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '清理插件缓存失败');
+      } finally {
+        clearPluginBusy(pkg.id);
+      }
+    },
+    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, isPreview, showToast],
   );
 
   const handleOpenPlugin = useCallback(
@@ -544,13 +737,15 @@ const HubStoreScreen: React.FC = () => {
         id: `uninstall-${pkg.id}`,
         title: `卸载「${pkg.name}」？`,
         triggerElementId: triggerId,
-        payload: { pkg },
+        payload: { kind: 'uninstall', pkg },
       }),
     );
   }, []);
 
   const handlePopTopModal = useCallback(() => {
+    pluginInfoRequest.current?.abort();
     setUninstallCleanMode('none');
+    setStorageExpanded(false);
     setModalState((prev) => popTopModal(prev));
   }, []);
 
@@ -798,6 +993,8 @@ const HubStoreScreen: React.FC = () => {
                       busyAction={busyByPluginId[pkg.id] ?? null}
                       onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
                       onRequestUninstall={handleRequestUninstall}
+                      onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
+                      onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
                       onOpenPlugin={(target) => void handleOpenPlugin(target)}
                     />
                   ))}
@@ -808,17 +1005,198 @@ const HubStoreScreen: React.FC = () => {
         )}
       </main>
 
-      {/* 3-Zone Multi-Layer ModalStack for Uninstall Confirmation (§3.3) */}
+      {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
       <ModalStackHost
         stack={modalState.stack}
         lastRestoredTriggerId={modalState.lastRestoredTriggerId}
         onPopTop={handlePopTopModal}
         busy={isModalBusy}
         renderBody={({ entry }) => {
-          const pkg = entry.payload?.pkg;
-          if (!pkg) {
+          const payload = entry.payload;
+          if (!payload) {
             return null;
           }
+          const pkg = payload.pkg;
+          if (payload.kind === 'info') {
+            if (pluginInfoLoading && !pluginInfoDetail) {
+              return (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}>
+                  <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
+                  <span>正在统计插件元信息与 /data 受管占用…</span>
+                </div>
+              );
+            }
+            if (pluginInfoError && !pluginInfoDetail) {
+              return (
+                <div className="hg-modal-danger-box" role="alert">
+                  {pluginInfoError}
+                </div>
+              );
+            }
+            const info = pluginInfoDetail;
+            if (!info) {
+              return null;
+            }
+            const clearingCache = busyByPluginId[pkg.id] === 'cache';
+            const st = info.storage;
+            return (
+              <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>
+                <div className="hg-plugin-info-list">
+                  <div className="hg-plugin-info-row">
+                    <span>插件名称 / ID</span>
+                    <strong className="tabular-nums">
+                      {info.name}（{info.id}）
+                    </strong>
+                  </div>
+                  <div className="hg-plugin-info-row">
+                    <span>当前版本 / 仓库版本</span>
+                    <strong className="tabular-nums">
+                      {info.installedVersion || '未安装'} / {info.version}
+                    </strong>
+                  </div>
+                  <div className="hg-plugin-info-row">
+                    <span>安装时间</span>
+                    <strong className="tabular-nums">{formatInstalledTime(info.installedAt)}</strong>
+                  </div>
+                  <div className="hg-plugin-info-row">
+                    <span>安装来源</span>
+                    <strong>{info.installSource}</strong>
+                  </div>
+                  <div className="hg-plugin-info-row">
+                    <span>运行状态 / 端口</span>
+                    <strong className="tabular-nums">
+                      {info.serviceStatus} · 端口 {info.port}
+                    </strong>
+                  </div>
+                  {info.unixSocket && (
+                    <div className="hg-plugin-info-row">
+                      <span>Unix Socket</span>
+                      <code className="hg-info-code">{info.unixSocket}</code>
+                    </div>
+                  )}
+                  <div className="hg-plugin-info-row">
+                    <span>原生入口投影</span>
+                    <strong>
+                      {info.nativeProjected
+                        ? `已固定（${info.nativeProjectionKey || `xmhub_${info.id}`}）`
+                        : info.nativeProjectionAvailable
+                          ? '未固定（可通过「···」菜单固定）'
+                          : '未启用'}
+                    </strong>
+                  </div>
+                  {info.installDir && (
+                    <div className="hg-plugin-info-row">
+                      <span>安装目录</span>
+                      <code className="hg-info-code">{info.installDir}</code>
+                    </div>
+                  )}
+                  {info.dataDirs.length > 0 && (
+                    <div className="hg-plugin-info-row">
+                      <span>配置与状态目录</span>
+                      <code className="hg-info-code">{info.dataDirs.join(', ')}</code>
+                    </div>
+                  )}
+                </div>
+
+                {info.managed && st ? (
+                  <div className="hg-storage-accordion">
+                    <button
+                      type="button"
+                      className="hg-storage-toggle"
+                      data-testid={`hg-storage-toggle-${pkg.id}`}
+                      aria-expanded={storageExpanded}
+                      onClick={() => setStorageExpanded((prev) => !prev)}
+                    >
+                      <span>
+                        <strong>存储占用</strong>
+                        <span className="hg-storage-sub">
+                          {st.truncated ? '（已按安全上限抽样）' : '点击查看类安卓明细划分'}
+                        </span>
+                      </span>
+                      <span className="hg-storage-total tabular-nums">
+                        <strong>{formatStorageBytes(st.totalBytes)}</strong>
+                        <HyperGlassIcon
+                          name="chevron-down"
+                          size={16}
+                          className={storageExpanded ? 'hg-chevron-rotated' : ''}
+                        />
+                      </span>
+                    </button>
+
+                    {storageExpanded && (
+                      <div className="hg-storage-breakdown">
+                        <div className="hg-storage-item">
+                          <div>
+                            <strong>插件本体</strong>
+                            <div className="hg-storage-path">{st.appPaths.join(', ') || '—'}</div>
+                          </div>
+                          <span className="tabular-nums">{formatStorageBytes(st.appBytes)}</span>
+                        </div>
+                        <div className="hg-storage-item">
+                          <div>
+                            <strong>用户数据（配置与状态）</strong>
+                            <div className="hg-storage-path">{st.dataPaths.join(', ') || '—'}</div>
+                          </div>
+                          <span className="tabular-nums">{formatStorageBytes(st.dataBytes)}</span>
+                        </div>
+                        <div className="hg-storage-item">
+                          <div>
+                            <strong>缓存</strong>
+                            <div className="hg-storage-path">
+                              {st.cachePaths.length > 0
+                                ? `${st.cachePaths.join(', ')} · 仅清理 1 小时前遗留的 .tmp 临时文件`
+                                : '当前无冗余运行缓存（仅清理 1 小时前遗留的 .tmp 临时文件）'}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span className="tabular-nums">{formatStorageBytes(st.cacheBytes)}</span>
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-glass hg-btn-sm"
+                              data-testid={`hg-clear-cache-btn-${pkg.id}`}
+                              disabled={!info.canClearCache || clearingCache || st.cacheBytes <= 0 || isPreview}
+                              onClick={() => void handleClearPluginCache(pkg)}
+                            >
+                              {clearingCache ? (
+                                <>
+                                  <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                                  <span>清理中…</span>
+                                </>
+                              ) : (
+                                <>
+                                  <HyperGlassIcon name="broom" size={14} />
+                                  <span>清理缓存</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                        {st.managedContainer && st.managedContainer.present && (
+                          <div className="hg-storage-item">
+                            <div>
+                              <strong>受管容器（{st.managedContainer.name}）</strong>
+                              <div className="hg-storage-path">
+                                状态：{st.managedContainer.state || 'unknown'}
+                                {st.managedContainer.note ? ` · ${st.managedContainer.note}` : ''}
+                              </div>
+                            </div>
+                            <span className="tabular-nums">
+                              {st.managedContainer.sizeText || '运行中/已创建'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+
+                <div className="hg-modal-info-box" style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}>
+                  {info.externalUserDataNote}
+                </div>
+              </div>
+            );
+          }
+
           const cleanOptions = getUninstallCleanOptions(pkg.id);
           const isDestructiveClean = uninstallCleanMode !== 'none';
           return (
@@ -939,9 +1317,23 @@ const HubStoreScreen: React.FC = () => {
           );
         }}
         renderFooter={({ entry, onRequestClose }) => {
-          const pkg = entry.payload?.pkg;
-          if (!pkg) {
+          const payload = entry.payload;
+          if (!payload) {
             return null;
+          }
+          const pkg = payload.pkg;
+          if (payload.kind === 'info') {
+            return (
+              <button
+                type="button"
+                data-autofocus="true"
+                className="hg-btn hg-btn-primary"
+                disabled={busyByPluginId[pkg.id] === 'cache'}
+                onClick={onRequestClose}
+              >
+                关闭
+              </button>
+            );
           }
           const uninstalling = busyByPluginId[pkg.id] === 'uninstall';
           return (

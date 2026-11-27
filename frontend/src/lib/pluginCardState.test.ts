@@ -4,6 +4,8 @@ import {
   buildPluginMutationPayload,
   derivePluginCardModel,
   filterCatalogPackages,
+  formatInstalledTime,
+  formatStorageBytes,
   formatUninstallSuccessToast,
   getUninstallCleanOptions,
   type CatalogPackage,
@@ -94,6 +96,7 @@ test('derivePluginCardModel binds upgrade button to version row and keeps 2 butt
   assert.equal(vm.footer.layout, 'managed-active');
   if (vm.footer.layout === 'managed-active') {
     assert.equal(vm.footer.openLabel, '打开插件');
+    assert.equal(vm.footer.moreMenuLabel, '更多操作');
     assert.equal(vm.footer.uninstallLabel, '卸载');
     assert.equal(vm.footer.canOpen, true);
   }
@@ -175,4 +178,10 @@ test('buildPluginMutationPayload and formatUninstallSuccessToast reflect cleanMo
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'none'), /用户数据与持久状态已保留/);
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'config'), /清理配置与运行状态/);
   assert.match(formatUninstallSuccessToast('Docker 控制台', 'all'), /彻底卸载并清理受管目录/);
+  assert.equal(formatStorageBytes(0), '0 B');
+  assert.equal(formatStorageBytes(512), '512 B');
+  assert.equal(formatStorageBytes(2048), '2.0 KB');
+  assert.equal(formatStorageBytes(1048576), '1.0 MB');
+  assert.equal(formatInstalledTime(null), '未记录');
+  assert.notEqual(formatInstalledTime(1700000000), '未记录');
 });

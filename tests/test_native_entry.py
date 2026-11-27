@@ -22,7 +22,17 @@ from unittest.mock import patch
 import hub.installer as installer_mod
 from adapters.devicemanager.runtime.server import DeviceManagerRequestHandler
 from hub.installer import HubInstaller
-from hub.native_entry import _is_valid_gateway_token, _sanitize_forwarded_query, cgi_main, install, main as native_entry_main, page_request, render_nginx, withdraw
+from hub.native_entry import (
+    _is_valid_gateway_token,
+    _sanitize_forwarded_query,
+    build_plugin_projection_descriptor,
+    cgi_main,
+    install,
+    main as native_entry_main,
+    page_request,
+    render_nginx,
+    withdraw,
+)
 from hub.security import load_native_access_and_proxy_token, load_or_create_plugin_secret
 from hub.server import HubRequestHandler, HubWebServer
 from scripts.build_catalog import build_catalog
@@ -30,15 +40,27 @@ from scripts.verify_release import VerificationError, verify_release_catalog
 from tests._helpers import REPO_ROOT, build_sample_catalog, create_fake_minas_checkout, json_request
 
 
-def _write_bridge_state(state_dir: Path, plugin_id: str, socket_bridge: bool = True) -> None:
+def _write_bridge_state(
+    state_dir: Path,
+    plugin_id: str,
+    socket_bridge: bool = True,
+    *,
+    native_projected: bool = False,
+) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
-    manifest: dict[str, object] = {"id": plugin_id}
+    manifest: dict[str, object] = {
+        "id": plugin_id,
+        "name": f"Plugin {plugin_id}",
+        "version": "1.0.0",
+        "port": 19300,
+        "paths": {"iconName": f"{plugin_id}.icon"},
+    }
     if socket_bridge:
         manifest["firstPartySocketBridge"] = True
-    (state_dir / f"{plugin_id}.json").write_text(
-        json.dumps({"managed": True, "userId": "u10001", "manifest": manifest}),
-        encoding="utf-8",
-    )
+    payload: dict[str, object] = {"managed": True, "userId": "u10001", "manifest": manifest}
+    if native_projected:
+        payload["nativeProjected"] = True
+    (state_dir / f"{plugin_id}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 class NativeEntryTest(unittest.TestCase):
@@ -72,9 +94,12 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(entry["frontend"]["url"][0]["url"], "/index.html#/")
             self.assertEqual(json.loads((runtime / "hub/web/config").read_text(encoding="utf-8")), entry["frontend"])
             self.assertEqual(json.loads((base / "native-access.json").read_text(encoding="utf-8")), {"user_id": "u10001", "allowed_users": ["u10001"]})
+            self.assertEqual(json.loads((base / "native-projections.json").read_text(encoding="utf-8")), {})
             self.assertGreaterEqual(len((base / "gateway-proxy-token").read_text(encoding="utf-8").strip()), 32)
             nginx_conf = (root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").read_text(encoding="utf-8")
             self.assertIn("location = /cgi-bin/luci/plugincenter/plugin_control", nginx_conf)
+            self.assertIn("xmhub_dockerctl", nginx_conf)
+            self.assertIn("xmhub_devicemanager", nginx_conf)
             self.assertIn('NAS_AUTH_METHOD "3"', nginx_conf)
             self.assertEqual((root / "data/plugin/www/icon/pluginhub.icon").read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
@@ -88,6 +113,7 @@ class NativeEntryTest(unittest.TestCase):
             withdraw(root)
             self.assertFalse((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").exists())
             self.assertFalse((root / "etc/cron.d/xiaomi-plugin-hub-restore").exists())
+            self.assertFalse((base / "native-projections.json").exists())
             self.assertTrue((base / "catalog/catalog.json").exists())
             self.assertTrue(other_cron.is_file())
             for reg in registries:
@@ -354,6 +380,69 @@ class NativeEntryTest(unittest.TestCase):
                 forwarded_uri = conn.return_value.request.call_args.args[1]
                 self.assertEqual(forwarded_uri, "/plugin/u10001/webdav/api/directories?target=remote&connectionId=c1&parent=%2FBackup")
                 self.assertEqual(_sanitize_forwarded_query("v=20261118&tab=overview&evil=a\nb&ignored=1"), "v=20261118&tab=overview")
+
+            with self.subTest("direct_projected_first_party_route_and_config_isolation"):
+                _write_bridge_state(state_dir, "dockerctl", socket_bridge=True, native_projected=True)
+                conn.reset_mock()
+                st_unproj, _, _ = page_request(
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_webdav/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir,
+                )
+                self.assertEqual(st_unproj, 404)
+                st_non_owner, _, _ = page_request(
+                    {"USER": "u10002", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/config", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir,
+                )
+                self.assertEqual(st_non_owner, 403)
+                st_lan_deny, _, _ = page_request(
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir, lan_market_prefix="/",
+                )
+                self.assertEqual(st_lan_deny, 404)
+                st_redir, hdr_redir, _ = page_request(
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl?tab=compose", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir,
+                )
+                self.assertEqual((st_redir, dict(hdr_redir)["Location"]), (302, "/plugin/10001/xmhub_dockerctl/?tab=compose"))
+                st_cfg, hdr_cfg, body_cfg = page_request(
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/config", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir,
+                )
+                self.assertEqual(st_cfg, 200)
+                self.assertIn("application/json", dict(hdr_cfg)["Content-Type"])
+                self.assertEqual(json.loads(body_cfg.decode("utf-8"))["sortid"], 11102)
+                conn.assert_not_called()
+
+                resp.status = 200
+                resp.getheaders.return_value = [
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Set-Cookie", "dk=tok; Path=/plugin/u10001/dockerctl/"),
+                ]
+                resp.read.return_value = b'<meta name="base" content="__COMMUNITY_BASE_PATH__"><a href="__PLUGIN_MARKET_PATH__">'
+                st_p, hdr_p, body_p = page_request(
+                    {
+                        "USER": "10001",
+                        "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/index.html",
+                        "HTTP_X_DOCKERCTL_SESSION": "dk-sess",
+                        "HTTP_COOKIE": "xiaomi_plugin_hub_session=hub; xiaomi_dockerctl_session=dk",
+                    },
+                    io.BytesIO(),
+                    access,
+                    state_dir,
+                )
+                self.assertEqual(st_p, 200)
+                self.assertEqual(dict(hdr_p)["Set-Cookie"], "dk=tok; Path=/plugin/10001/xmhub_dockerctl/")
+                self.assertIn(b'content="/plugin/10001/xmhub_dockerctl"', body_p)
+                self.assertIn(b'href="/plugin/10001/pluginhub/"', body_p)
+                self.assertEqual(conn.return_value.request.call_args.args[1], "/plugin/u10001/dockerctl/index.html")
+                self.assertEqual(conn.return_value.request.call_args.args[3]["X-Dockerctl-Session"], "dk-sess")
+                self.assertEqual(conn.call_args.kwargs["socket_path"], "/run/xiaomi-dockerctl/http.sock")
+
+                desc = build_plugin_projection_descriptor({"id": "dockerctl", "name": "Docker 控制台", "version": "1.0.0-hub.2", "port": 9302, "paths": {"iconName": "dockerctl.icon"}})
+                self.assertEqual((desc["info"]["plugin"], desc["info"]["id"], desc["icon"]), ("xmhub_dockerctl", 11102, "/icon/dockerctl.icon"))
+                lua_src = (REPO_ROOT / "adapters" / "hub-store" / "native-read.lua").read_text(encoding="utf-8")
+                self.assertIn("native-projections.json", lua_src)
+                self.assertIn("managed_entries", lua_src)
 
     def test_route_body_limits_and_dockerctl_timeout_alignment(self) -> None:
         hub_conf = (REPO_ROOT / "adapters" / "hub-store" / "xiaomi-plugin-hub.conf").read_text(encoding="utf-8")
@@ -715,6 +804,66 @@ class NativeEntryTest(unittest.TestCase):
             with patch("hub.installer.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as mock_pub:
                 self.assertTrue(inst.restore_managed()["ok"])
             self.assertFalse(any("/usr/sbin/iptables" in c.args[0][0] for c in mock_pub.call_args_list))
+
+    def test_reinstall_after_withdraw_rebuilds_native_projections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_root = root / "nas"
+            catalog = root / "catalog"
+            (catalog / "icons").mkdir(parents=True)
+            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            (catalog / "repository-public.pem").write_text("dummy", encoding="utf-8")
+            (catalog / "icons" / "devicemanager.png").write_bytes(b"\x89PNG\r\n\x1a\nICON")
+
+            install("u10001", nas_root, catalog)
+            inst = HubInstaller(
+                catalog_dir=catalog,
+                public_key=catalog / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            state_file = inst.state_dir / "devicemanager.json"
+            state_file.write_text(
+                json.dumps({
+                    "managed": True,
+                    "userId": "u10001",
+                    "manifest": {
+                        "schemaVersion": 1, "id": "devicemanager", "name": "Device Manager", "version": "1.0.0",
+                        "pluginId": 9001, "port": 18991, "service": "xiaomi-device-manager.service",
+                        "nginx": "xiaomi-device-manager.conf", "healthPath": "/api/health", "firstPartySocketBridge": True,
+                        "paths": {"releaseRoot": "/data/plugin/xiaomi-device-manager", "uiKey": "devicemanager", "iconName": "devicemanager.icon"},
+                        "registry": {"info": {"name": "Device Manager", "version": "1.0.0"}},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            inst.set_native_projection("devicemanager", enabled=True)
+            proj_path = nas_root / "data/plugin/plugin-hub/native-projections.json"
+            icon_path = nas_root / "data/plugin/www/icon/devicemanager.icon"
+            self.assertIn("xmhub_devicemanager", json.loads(proj_path.read_text(encoding="utf-8")))
+            self.assertTrue(icon_path.is_file())
+
+            withdraw(nas_root)
+            self.assertFalse(proj_path.exists())
+            self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["nativeProjected"])
+            icon_path.unlink()
+
+            install("u10001", nas_root, catalog)
+            rebuilt = json.loads(proj_path.read_text(encoding="utf-8"))
+            self.assertIn("xmhub_devicemanager", rebuilt)
+            self.assertEqual(rebuilt["xmhub_devicemanager"]["icon"], "/icon/devicemanager.icon")
+            self.assertEqual(icon_path.read_bytes(), b"\x89PNG\r\n\x1a\nICON")
+
+            orig_is_symlink = Path.is_symlink
+            with patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda s: True if s == inst.state_dir else orig_is_symlink(s),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Refusing symlink Hub state directory"):
+                    install("u10001", nas_root, catalog)
 
 
 if __name__ == "__main__":

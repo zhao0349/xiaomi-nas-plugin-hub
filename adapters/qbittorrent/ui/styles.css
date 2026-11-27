@@ -542,6 +542,7 @@ textarea {
 }
 
 .hg-plugin-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -551,6 +552,10 @@ textarea {
   border: 1px solid var(--border-hairline);
   box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-card);
   transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease;
+}
+
+.hg-plugin-card.is-menu-open {
+  z-index: 40;
 }
 
 @supports ((backdrop-filter: blur(16px)) or (-webkit-backdrop-filter: blur(16px))) {
@@ -701,6 +706,188 @@ textarea {
 
 .hg-btn-open-main {
   flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hg-pinned-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--status-ok-text);
+  background: var(--status-ok-bg, rgba(16, 185, 129, 0.14));
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+
+.hg-card-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.hg-btn-card-more {
+  min-width: 44px;
+  padding: 0 10px;
+}
+
+.hg-card-menu-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  min-width: 188px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--surface-glass-3);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 60;
+}
+
+.hg-card-menu-item {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hg-card-menu-item:hover:not(:disabled),
+.hg-card-menu-item:focus-visible:not(:disabled) {
+  outline: none;
+  background: var(--surface-recessed);
+}
+
+.hg-card-menu-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.hg-card-menu-item-danger {
+  color: var(--status-danger-text);
+}
+
+.hg-card-menu-item-danger:hover:not(:disabled) {
+  background: var(--status-danger-bg);
+}
+
+.hg-card-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-hairline);
+}
+
+.hg-external-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hg-plugin-info-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+}
+
+.hg-plugin-info-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.hg-plugin-info-row > span:first-child {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.hg-plugin-info-row > strong,
+.hg-info-code {
+  color: var(--text-primary);
+  text-align: right;
+  word-break: break-all;
+}
+
+.hg-info-code {
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.hg-storage-accordion {
+  margin-top: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  overflow: hidden;
+}
+
+.hg-storage-toggle {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.hg-storage-sub {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.hg-storage-total {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hg-chevron-rotated {
+  transform: rotate(180deg);
+}
+
+.hg-storage-breakdown {
+  border-top: 1px solid var(--border-hairline);
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-storage-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.hg-storage-path {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  word-break: break-all;
 }
 
 .hg-external-footer {
@@ -2037,7 +2224,16 @@ textarea {
   }
 
   .hg-card-btn-pair {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+  }
+
+  .hg-btn-card-more {
+    height: 44px;
+    min-width: 44px;
+  }
+
+  .hg-card-menu-item {
+    min-height: 44px;
   }
 
   .hg-modal-backdrop {

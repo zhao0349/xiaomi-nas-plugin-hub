@@ -331,6 +331,48 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const makeDoc = (tags: Record<string, string>) => ({ querySelector: (s: string) => { const m = s.match(/meta\[name="([^"]+)"\]/); return m && m[1] in tags ? { content: tags[m[1]] } : null; } }) as unknown as Document;
   const winCtx = resolveWorkbenchRuntimeContext('115sync', makeDoc({ 'plugin-base-path': '__COMMUNITY_BASE_PATH__', 'plugin-market-path': '__PLUGIN_MARKET_PATH__', 'csrf-token': 'c1', 'session-token': 's1' }), { pathname: '/C:/plugin/u10001/115sync/index.html' });
   assert.equal(winCtx?.basePath, '/plugin/u10001/115sync');
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    location: { pathname: '/C:/plugin/10001/xmhub_dockerctl/index.html', protocol: 'file:' },
+    __MICRO_APP_ENVIRONMENT__: true,
+    __MICRO_APP_PUBLIC_PATH__: 'https://192.168.31.10:443/plugin/10001/xmhub_dockerctl/',
+  };
+  try {
+    const projCtx = resolveWorkbenchRuntimeContext(
+      'dockerctl',
+      makeDoc({ 'plugin-base-path': '__COMMUNITY_BASE_PATH__', 'plugin-market-path': '/plugin/10001/pluginhub/', 'csrf-token': 'c2', 'session-token': 's2' }),
+      { pathname: '/C:/plugin/10001/xmhub_dockerctl/index.html' },
+    );
+    assert.equal(projCtx?.basePath, '/plugin/10001/xmhub_dockerctl');
+    assert.equal(projCtx?.marketPath, '/plugin/10001/pluginhub/');
+    assert.equal(projCtx?.assetBase, 'https://192.168.31.10/plugin/10001/xmhub_dockerctl/');
+    const { WorkbenchShell } = await import('../workbenches/WorkbenchShell');
+    const deskDirectHtml = renderToStaticMarkup(
+      React.createElement(WorkbenchShell, {
+        meta: { pluginId: 'dockerctl', label: 'Docker 容器管理', subtitle: '测试', icon: 'docker-box', port: 9302 },
+        executionMode: 'live',
+        children: React.createElement('div', null, 'body'),
+      }),
+    );
+    assert.ok(!deskDirectHtml.includes('data-testid="m5c-return-market-btn"'));
+    (globalThis as { window?: unknown }).window = {
+      location: { pathname: '/plugin/10001/xmhub_dockerctl/index.html', protocol: 'https:' },
+    };
+    const mobileDirectHtml = renderToStaticMarkup(
+      React.createElement(WorkbenchShell, {
+        meta: { pluginId: 'dockerctl', label: 'Docker 容器管理', subtitle: '测试', icon: 'docker-box', port: 9302 },
+        executionMode: 'live',
+        children: React.createElement('div', null, 'body'),
+      }),
+    );
+    assert.ok(mobileDirectHtml.includes('data-testid="m5c-return-market-btn"'));
+  } finally {
+    if (prevWin === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWin;
+    }
+  }
   assert.equal(resolveWorkbenchRuntimeContext('pcbackup', makeDoc({ 'plugin-base-path': '/apps/../etc' }), { pathname: '/' }), null);
   assert.equal(resolveWorkbenchRuntimeContext('pcbackup', makeDoc({ 'plugin-base-path': '//evil.example/a' }), { pathname: '/' }), null);
   assert.equal(Object.keys(PLUGIN_SESSION_HEADER_MAP).length, 7);

@@ -2,6 +2,8 @@ import {
   mountHyperGlassDeviceManager,
   registerGlobalDeviceManagerMount,
 } from './DeviceManagerApp';
+import { detectFrontendHostChannel } from './lib/navigation';
+import { normalizeSafeAssetBase, readMicroAppPublicPath } from './lib/workbenchClient';
 import './index.css';
 
 registerGlobalDeviceManagerMount();
@@ -13,10 +15,14 @@ if (typeof document !== 'undefined') {
   const shell = document.querySelector<HTMLElement>('.dm-shell');
   if (engine === 'react-hyperglass' && shell) {
     const marketPath = document.querySelector<HTMLMetaElement>('meta[name="plugin-market-path"]')?.content;
+    const isDesktopApp = detectFrontendHostChannel() === 'desktop_micro_app';
+    const assetBase = normalizeSafeAssetBase(readMicroAppPublicPath()) || undefined;
     mountHyperGlassDeviceManager(document, {
-      onReturn: marketPath && /^\/(?:plugin\/u?\d+\/pluginhub\/)?$/.test(marketPath)
-        ? () => window.location.assign(marketPath)
-        : undefined,
+      assetBase,
+      onReturn:
+        !isDesktopApp && marketPath && /^\/(?:plugin\/u?\d+\/pluginhub\/)?$/.test(marketPath)
+          ? () => window.location.assign(marketPath)
+          : undefined,
     });
   }
 }

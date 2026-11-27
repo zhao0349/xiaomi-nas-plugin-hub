@@ -1,16 +1,20 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   derivePluginCardModel,
   type CatalogPackage,
 } from '../lib/pluginCardState';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 
+export type PluginCardBusyAction = 'install' | 'uninstall' | 'projection' | 'cache' | null;
+
 export interface PluginCardProps {
   pkg: CatalogPackage;
   iconUrl: string;
-  busyAction: 'install' | 'uninstall' | null;
+  busyAction: PluginCardBusyAction;
   onInstallOrUpdate: (pkg: CatalogPackage) => void;
   onRequestUninstall: (pkg: CatalogPackage, triggerId: string) => void;
+  onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
+  onOpenInfo: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenPlugin: (pkg: CatalogPackage) => void;
 }
 
@@ -37,18 +41,56 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   busyAction,
   onInstallOrUpdate,
   onRequestUninstall,
+  onToggleProjection,
+  onOpenInfo,
   onOpenPlugin,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const vm = derivePluginCardModel(pkg);
   const isInstalling = busyAction === 'install';
   const isUninstalling = busyAction === 'uninstall';
+  const isMenuBusy = busyAction === 'projection' || busyAction === 'cache';
   const isAnyBusy = busyAction !== null;
+  const menuTriggerId = `hg-card-menu-trigger-${pkg.id}`;
+  const infoBtnId = `hg-plugin-info-trigger-${pkg.id}`;
   const uninstallBtnId = `hg-uninstall-trigger-${pkg.id}`;
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+        const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
+        (ownerDoc.getElementById(menuTriggerId) as HTMLElement | null)?.focus?.();
+      }
+    };
+    const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
+    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
+    ownerDoc.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
+      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [menuOpen, menuTriggerId]);
+
+  useEffect(() => {
+    if (isAnyBusy && menuOpen) {
+      setMenuOpen(false);
+    }
+  }, [isAnyBusy, menuOpen]);
 
   return (
     <article
-      className={`hg-plugin-card hg-card-state-${pkg.status}`}
+      className={`hg-plugin-card hg-card-state-${pkg.status}${menuOpen ? ' is-menu-open' : ''}`}
       data-plugin-id={pkg.id}
       data-plugin-status={pkg.status}
     >
@@ -87,6 +129,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                 <span aria-hidden="true">·</span>
                 <span className="hg-candidate-text">候选通道</span>
               </>
+            )}
+            {pkg.nativeProjected && (
+              <span className="hg-pinned-pill" data-testid={`hg-pinned-badge-${pkg.id}`}>
+                原生入口已固定
+              </span>
             )}
           </div>
 
@@ -208,43 +255,109 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               )}
             </button>
 
-            <button
-              id={uninstallBtnId}
-              type="button"
-              className="hg-btn hg-btn-danger-subtle"
-              disabled={isAnyBusy}
-              aria-label={`卸载 ${pkg.name}`}
-              onClick={() => onRequestUninstall(pkg, uninstallBtnId)}
-            >
-              {isUninstalling ? (
-                <>
-                  <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
-                  <span>正在卸载…</span>
-                </>
-              ) : (
-                <>
-                  <HyperGlassIcon name="trash-uninstall" size={15} />
-                  <span>{vm.footer.uninstallLabel}</span>
-                </>
+            <div className="hg-card-menu-wrap" ref={menuWrapRef}>
+              <button
+                id={menuTriggerId}
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-card-more"
+                disabled={isAnyBusy}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label={`${pkg.name} ${vm.footer.moreMenuLabel}`}
+                onClick={() => setMenuOpen((prev) => !prev)}
+              >
+                {isUninstalling || isMenuBusy ? (
+                  <HyperGlassIcon name="spinner" size={16} className="hg-spin" />
+                ) : (
+                  <HyperGlassIcon name="more-horizontal" size={18} />
+                )}
+              </button>
+
+              {menuOpen && (
+                <div
+                  className="hg-card-menu-popover"
+                  role="menu"
+                  aria-label={`${pkg.name} 操作菜单`}
+                >
+                  <button
+                    id={`hg-projection-toggle-${pkg.id}`}
+                    type="button"
+                    role="menuitem"
+                    className="hg-card-menu-item"
+                    disabled={!pkg.nativeProjectionAvailable || isAnyBusy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onToggleProjection(pkg, !pkg.nativeProjected);
+                    }}
+                  >
+                    <HyperGlassIcon name="pin" size={15} />
+                    <span>{pkg.nativeProjected ? '取消固定原生入口' : '固定到原生入口'}</span>
+                  </button>
+
+                  <button
+                    id={infoBtnId}
+                    type="button"
+                    role="menuitem"
+                    className="hg-card-menu-item"
+                    disabled={isAnyBusy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenInfo(pkg, menuTriggerId);
+                    }}
+                  >
+                    <HyperGlassIcon name="info-circle" size={15} />
+                    <span>插件信息</span>
+                  </button>
+
+                  <div className="hg-card-menu-divider" role="separator" />
+
+                  <button
+                    id={uninstallBtnId}
+                    type="button"
+                    role="menuitem"
+                    className="hg-card-menu-item hg-card-menu-item-danger"
+                    disabled={isAnyBusy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRequestUninstall(pkg, menuTriggerId);
+                    }}
+                  >
+                    <HyperGlassIcon name="trash-uninstall" size={15} />
+                    <span>{vm.footer.uninstallLabel}</span>
+                  </button>
+                </div>
               )}
-            </button>
+            </div>
           </div>
         )}
 
         {vm.footer.layout === 'external-readonly' && (
           <div className="hg-external-footer">
-            {vm.footer.openLabel && (
+            <div className="hg-external-actions">
+              {vm.footer.openLabel && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass"
+                  disabled={isAnyBusy}
+                  aria-label={`打开外部已安装插件 ${pkg.name}`}
+                  onClick={() => onOpenPlugin(pkg)}
+                >
+                  <span>{vm.footer.openLabel}</span>
+                  <HyperGlassIcon name="open-external" size={15} />
+                </button>
+              )}
               <button
+                id={infoBtnId}
                 type="button"
-                className="hg-btn hg-btn-glass"
+                className="hg-btn hg-btn-glass hg-btn-sm"
                 disabled={isAnyBusy}
-                aria-label={`打开外部已安装插件 ${pkg.name}`}
-                onClick={() => onOpenPlugin(pkg)}
+                aria-label={`查看 ${pkg.name} 插件信息`}
+                onClick={() => onOpenInfo(pkg, infoBtnId)}
               >
-                <span>{vm.footer.openLabel}</span>
-                <HyperGlassIcon name="open-external" size={15} />
+                <HyperGlassIcon name="info-circle" size={14} />
+                <span>插件信息</span>
               </button>
-            )}
+            </div>
             <span className="hg-external-notice">
               <HyperGlassIcon name="external-lock" size={14} />
               <span>{vm.footer.readonlyNotice}</span>
