@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/companion/pcbackup"
+    schedule:
+      interval: "cron"
+      cronjob: "0 9 * * *"
+      timezone: "Asia/Shanghai"
+    groups:
+      windows-packaging:
+        applies-to: "version-updates"
+        patterns:
+          - "pyinstaller"
+          - "pyinstaller-hooks-contrib"
+          - "altgraph"
+      windows-packaging-security:
+        applies-to: "security-updates"
+        patterns:
+          - "pyinstaller"
+          - "pyinstaller-hooks-contrib"
+          - "altgraph"
