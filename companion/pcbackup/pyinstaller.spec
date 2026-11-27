@@ -38,6 +38,7 @@ COMMON_EXCLUDES = [
     "pytest",
     "pip",
     "setuptools",
+    "pkg_resources",
 ]
 
 gui_a = Analysis(
