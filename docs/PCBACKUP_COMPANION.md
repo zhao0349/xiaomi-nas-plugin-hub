@@ -50,7 +50,9 @@
 - **`.del` 结尾文件未出现在 NAS**：因 NAS 侧将 `.del` 保留为历史墓碑后缀，伴侣扫描器会明确跳过 `.del` 结尾源文件名并在任务「跳过/失败明细」如实列明原因，不会静默伪装已上传。
 - **本地 SQLite 缓存损坏**：`cache.sqlite3` 仅作加速层；若遭遇断电损坏，`CacheDB` 会自动将其隔离重命名为 `cache.sqlite3.corrupt.<ts>` 并重建新库，配合「完整校验扫描」自动与 NAS 对齐。
 
-| 验证层级 | 范围与证据状态 |
-| :--- | :--- |
-| **L5 · 离线自动化与 Windows CI 实测（当前已完成）** | 1. 网关/后端与伴侣端单测与实时 TLS E2E（Linux 与 Windows 宿主机运行 `tests/test_pcbackup_backend.py`、`tests/test_pcbackup_companion.py`、`tests/test_hub_server.py`、`tests/test_native_entry.py`）；<br>2. Hub Web 升级前端单测（52 项）、TypeScript/Vite 构建及 4 环境无头 Edge UI 走查；<br>3. GitHub Actions `windows-latest` 使用锁定 PyInstaller 依赖构建 `--onedir + ZIP` 便携包、P-256 验真，并脱离仓库以独立 `xiaomi-pcbackup-cli.exe` / `xiaomi-pcbackup-companion.exe` 跑通真文件同步、NTFS 联接点跳过、MITM 零字节拦截、中途强杀断点续传、SQLite 损坏自愈、DPAPI 加密与 Win32 单实例验证。 |
-| **L6 · 真机与桌面端交互验收（待执行）** | 在获得机主授权的 **RP05 真机** 上通过 LAN HTTPS（`:18443`）联调实际带宽上传/恢复，以及在真实 **Windows 10/11 桌面环境** 人工验收图形界面交互、系统托盘通知、HKCU 自启动重启恢复与 SmartScreen 体验。 |
+| 交付与验证分级（按 `VALIDATION.md`） | 适用范围 | 范围与当前证据边界 |
+| :--- | :--- | :--- |
+| **`发行产物闭环`（CI 等效环境，临时测试密钥）** | Windows 伴侣独立便携包（`.exe` / `.zip`） | 1. 网关/后端与伴侣端跨平台单元及实时 TLS E2E（`tests/test_pcbackup_backend.py`、`tests/test_pcbackup_companion.py`）；<br>2. GitHub Actions `windows-latest` 锁定 PyInstaller 构建 `--onedir + ZIP` 便携包、P-256 分离签名验真（`verify_pcbackup_companion.py`），并脱离仓库以独立 `xiaomi-pcbackup-cli.exe` / `xiaomi-pcbackup-companion.exe` 跑通真文件同步、NTFS 联接点跳过、MITM 零字节泄露、中途强杀断点续传、部分提交不重传健康文件、SQLite 损坏自愈、DPAPI 加密与 Win32 单实例验证（headless CI Session 0 下 `trayAvailable: false`）。 |
+| **`离线联调闭环`** | Hub Web `PcBackupWorkbench` | 4 环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）与前端类型/单测/构建门禁通过；保留 `pcbackup-wip-banner` 诚实标示，不渲染伪下载按钮。 |
+| **`WIP / 部分实现`** | 面向普通用户的正式分发与一键安装链路 | 服务端已提供 `--companion-release-manifest` / `COMPANION_RELEASE_MANIFEST`（默认 `<plugin data>/companion/companion-release.json`）及 `companionRelease` 投影，但机主长期 P-256 私钥签发与正式 GitHub Release 分发通道待补齐（当前仅 CI 临时测试密钥）。 |
+| **`实机验收通过`（待执行）** | RP05 真机与真实 Windows 10/11 桌面端 | 在获得机主明确授权的 **RP05 真机**（`:18443` LAN HTTPS、SMB/小米 App 恢复）及真实 **Windows 10/11 桌面环境**人工验收图形界面交互、系统托盘通知、HKCU 自启动重启恢复与 SmartScreen 体验。 |
