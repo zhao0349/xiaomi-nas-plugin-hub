@@ -2301,8 +2301,8 @@ class DownloadBackend:
         task["engineStatus"] = str(engine_state.get("status") or "").lower()
         task["downloadSpeedText"] = "0 B/s"
         task["uploadSpeedText"] = _format_speed_compact(max(0, _safe_int(engine_state.get("uploadSpeed"), 0)))
-        task["etaText"] = "已完成落盘完整性校验"
-        task["peersText"] = "已完成 · 落盘校验一致"
+        task["etaText"] = "已完成落盘校验"
+        task["peersText"] = ""
 
     def _resolve_active_pending_tasks_locked(self, *, cleanup_ids: set[str] | None = None) -> bool:
         resolver = getattr(self.driver, "resolve_pending_gid", None)
@@ -2665,7 +2665,7 @@ class DownloadBackend:
                             rem_sec = max(1, (total_bytes - dl_bytes) // dl_speed)
                             task["etaText"] = f"剩余约 {rem_sec} 秒" if rem_sec < 60 else f"剩余约 {rem_sec // 60} 分钟"
                         else:
-                            task["etaText"] = "等待传输速率"
+                            task["etaText"] = ""
                     if task != task_prev:
                         dirty = True
                 except SecurityBoundaryError as exc:

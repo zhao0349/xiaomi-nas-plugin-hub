@@ -332,6 +332,64 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
   assert.equal(unresolvedModel.activityText, '');
   assert.equal(unresolvedModel.sourceUri, null);
   assert.equal(unresolvedModel.canCopyLink, false);
+
+  const zeroSpeedLegacy = resolveDownloadTaskCardModel(
+    {
+      id: 'd4',
+      name: 'ZeroSpeed.iso',
+      sourceUri: 'magnet:?xt=urn:btih:5678',
+      sizeText: '1.2 GiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '等待传输速率',
+      percent: 12,
+      serverConfirmedCompleted: false,
+      status: 'transferring',
+      category: 'downloading',
+      savePath: '/nas/pool0/u10001/data',
+      peersText: '正在检索 DHT 与 Tracker 节点',
+    },
+    'qbittorrent',
+  );
+  assert.equal(zeroSpeedLegacy.activityText, '正在检索 DHT 与 Tracker 节点');
+
+  const emptyActivity = resolveDownloadTaskCardModel(
+    {
+      id: 'd5',
+      name: 'ZeroSpeedOnly.iso',
+      sizeText: '1.2 GiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '等待传输速率',
+      percent: 0,
+      serverConfirmedCompleted: false,
+      status: 'transferring',
+      category: 'downloading',
+      savePath: '/nas/pool0/u10001/data',
+      peersText: '',
+    },
+    'qbittorrent',
+  );
+  assert.equal(emptyActivity.activityText, '');
+
+  const verifiedLegacy = resolveDownloadTaskCardModel(
+    {
+      id: 'd6',
+      name: 'Done.iso',
+      sizeText: '2.0 GiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '已完成落盘完整性校验',
+      percent: 100,
+      serverConfirmedCompleted: true,
+      status: 'completed',
+      category: 'completed',
+      savePath: '/nas/pool0/u10001/data',
+      peersText: '已完成 · 落盘校验一致',
+    },
+    'motrix',
+  );
+  assert.equal(verifiedLegacy.activityText, '已完成落盘校验');
 });
 
 test('CloudSync App ID verify, live isolation, dual-level logout recovery, and exception routing', () => {

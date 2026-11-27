@@ -87,8 +87,25 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     assert.equal(low.tone, 'normal');
     assert.equal(low.statusLabel, null);
     assert.equal(low.valueLabel, '42.3%');
-    assert.equal(deriveProgressBarModel({ kind: 'capacity', percent: 78 }).tone, 'warn');
-    assert.equal(deriveProgressBarModel({ kind: 'capacity', percent: 94.6 }).tone, 'danger');
+    const cpuWarn = deriveProgressBarModel({ kind: 'capacity', percent: 78 });
+    assert.equal(cpuWarn.tone, 'warn');
+    assert.equal(cpuWarn.statusLabel, '负载偏高');
+    const cpuDanger = deriveProgressBarModel({ kind: 'capacity', percent: 94.6, resourceKind: 'cpu' });
+    assert.equal(cpuDanger.tone, 'danger');
+    assert.equal(cpuDanger.statusLabel, '高负载告警');
+    const memWarn = deriveProgressBarModel({ kind: 'capacity', percent: 81.2, resourceKind: 'memory' });
+    assert.equal(memWarn.tone, 'warn');
+    assert.equal(memWarn.statusLabel, '内存占用偏高');
+    const memDanger = deriveProgressBarModel({ kind: 'capacity', percent: 93.1, resourceKind: 'memory' });
+    assert.equal(memDanger.tone, 'danger');
+    assert.equal(memDanger.statusLabel, '内存即将耗尽');
+    const storageWarn = deriveProgressBarModel({ kind: 'capacity', percent: 78.9, resourceKind: 'storage' });
+    assert.equal(storageWarn.tone, 'warn');
+    assert.equal(storageWarn.statusLabel, '存储空间将满');
+    const storageDanger = deriveProgressBarModel({ kind: 'capacity', percent: 92.6, resourceKind: 'storage' });
+    assert.equal(storageDanger.tone, 'danger');
+    assert.equal(storageDanger.statusLabel, '存储空间告急');
+    assert.equal(deriveProgressBarModel({ kind: 'capacity', percent: 40, resourceKind: 'storage' }).statusLabel, null);
 
     const conf = deriveProgressBarModel({ kind: 'task', percent: 100, phase: 'confirming' });
     assert.equal(conf.tone, 'primary');

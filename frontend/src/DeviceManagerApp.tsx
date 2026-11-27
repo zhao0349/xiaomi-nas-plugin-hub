@@ -1073,17 +1073,6 @@ export const DeviceManagerWorkbench: React.FC<{
               <strong className="hg-ups-dim-val tabular-nums">{upsModel.policyText}</strong>
             </div>
           </div>
-
-          {/* Type C Countdown ProgressBar when on UPS battery + Policy enabled */}
-          {upsModel.countdownBar && (
-            <div className="hg-ups-countdown-box">
-              <ProgressBar
-                model={upsModel.countdownBar}
-                ariaLabel="UPS 安全关机倒计时进度"
-                showHeader
-              />
-            </div>
-          )}
         </div>
 
         {/* Policy Toggle Control Card */}
@@ -1130,6 +1119,17 @@ export const DeviceManagerWorkbench: React.FC<{
           )}
         </div>
       </div>
+
+      {/* Type C Countdown ProgressBar placed full-width below both columns */}
+      {upsModel.countdownBar && (
+        <div className="hg-ups-countdown-box">
+          <ProgressBar
+            model={upsModel.countdownBar}
+            ariaLabel="UPS 安全关机倒计时进度"
+            showHeader
+          />
+        </div>
+      )}
     </section>
   );
 
@@ -1203,7 +1203,7 @@ export const DeviceManagerWorkbench: React.FC<{
           <span className="hg-status-chip">主机：{live?.hostname || 'Xiaomi-NAS'}</span>
           <span className="hg-status-chip">内核：{live?.kernel || 'Linux'}</span>
           <span className="hg-status-chip">已运行：{formatUptimeZh(live?.uptimeSec)}</span>
-          <span id="updatedAtBadge" className="hg-dm-freshness-tag">
+          <span id="updatedAtBadge" className="hg-status-chip hg-dm-freshness-tag">
             {live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
           </span>
         </section>
@@ -1228,7 +1228,7 @@ export const DeviceManagerWorkbench: React.FC<{
             </div>
             <ProgressBar
               barId="cpuBar"
-              spec={{ kind: 'capacity', percent: cpuPercent }}
+              spec={{ kind: 'capacity', percent: cpuPercent, resourceKind: 'cpu' }}
               ariaLabel="CPU 处理器负载百分比"
             />
           </article>
@@ -1249,7 +1249,7 @@ export const DeviceManagerWorkbench: React.FC<{
             </div>
             <ProgressBar
               barId="memBar"
-              spec={{ kind: 'capacity', percent: memPercent }}
+              spec={{ kind: 'capacity', percent: memPercent, resourceKind: 'memory' }}
               ariaLabel="系统内存占用百分比"
             />
           </article>
@@ -1270,7 +1270,7 @@ export const DeviceManagerWorkbench: React.FC<{
             </div>
             <ProgressBar
               barId="storageBar"
-              spec={{ kind: 'capacity', percent: storagePercent }}
+              spec={{ kind: 'capacity', percent: storagePercent, resourceKind: 'storage' }}
               ariaLabel="存储池容量占用百分比"
             />
           </article>

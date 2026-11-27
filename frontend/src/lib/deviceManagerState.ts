@@ -239,10 +239,13 @@ export function formatWallClockTime(
   return `${hh}:${mm}:${ss}`;
 }
 
+export type CapacityResourceKind = 'cpu' | 'memory' | 'storage';
+
 export type ProgressBarSpec =
   | {
       kind: 'capacity';
       percent: number | null | undefined;
+      resourceKind?: CapacityResourceKind;
       warnThreshold?: number;
       dangerThreshold?: number;
     }
@@ -299,6 +302,12 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
     const pct = clampPercent(raw);
     const warnAt = spec.warnThreshold ?? 75;
     const dangerAt = spec.dangerThreshold ?? 90;
+    const capacityStatusLabels: Record<CapacityResourceKind, { warn: string; danger: string }> = {
+      cpu: { warn: '负载偏高', danger: '高负载告警' },
+      memory: { warn: '内存占用偏高', danger: '内存即将耗尽' },
+      storage: { warn: '存储空间将满', danger: '存储空间告急' },
+    };
+    const labels = capacityStatusLabels[spec.resourceKind ?? 'cpu'];
 
     if (pct >= dangerAt) {
       return {
@@ -306,7 +315,7 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
         fillPercent: pct,
         tone: 'danger',
         valueLabel: `${pct.toFixed(1)}%`,
-        statusLabel: '高负载告警',
+        statusLabel: labels.danger,
         captionLabel: null,
       };
     }
@@ -316,7 +325,7 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
         fillPercent: pct,
         tone: 'warn',
         valueLabel: `${pct.toFixed(1)}%`,
-        statusLabel: '负载偏高',
+        statusLabel: labels.warn,
         captionLabel: null,
       };
     }

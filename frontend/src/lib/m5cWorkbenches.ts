@@ -1292,10 +1292,18 @@ function isRedundantActivitySegment(segment: string): boolean {
   if (/^下载进行中(?:\s*\(\d+%\))?$/.test(s)) {
     return true;
   }
-  if (/^(?:已暂停|已手动暂停|暂停中|下载中|传输中|已完成|已确认)$/.test(s)) {
+  if (/^(?:已暂停|已手动暂停|暂停中|下载中|传输中|已完成|已确认|等待传输速率)$/.test(s)) {
     return true;
   }
   return false;
+}
+
+function normalizeActivitySegment(segment: string): string {
+  const s = segment.trim();
+  if (s === '已完成落盘完整性校验' || s === '落盘校验一致') {
+    return '已完成落盘校验';
+  }
+  return s;
 }
 
 export function resolveDownloadTaskCardModel(
@@ -1361,7 +1369,8 @@ export function resolveDownloadTaskCardModel(
   const rawParts = [task.etaText ?? '', task.peersText ?? '']
     .flatMap((chunk) => chunk.split('·'))
     .map((s) => s.trim())
-    .filter((s) => !isRedundantActivitySegment(s));
+    .filter((s) => !isRedundantActivitySegment(s))
+    .map((s) => normalizeActivitySegment(s));
   const uniqueParts: string[] = [];
   for (const part of rawParts) {
     if (!uniqueParts.includes(part)) {
