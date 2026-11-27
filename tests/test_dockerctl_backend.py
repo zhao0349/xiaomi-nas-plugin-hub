@@ -1444,33 +1444,45 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual((det_tamper["managedTrusted"], det_tamper["managedDigestTrustSource"], dk.compose_meta_file.read_text(encoding="utf-8")), (False, "untrusted", meta_before))
 
     def test_operation_progress_parser_compose_download_conflict_and_restart_recovery(self) -> None:
-        with self.subTest("docker_pull_progress_parser_split_chunks_and_flush"):
-            parser = DockerPullProgressParser()
-            assert parser.feed_text("Pulling from library/alpine\n", stream="stdout") is None
-            s1 = parser.feed_text("aaa111: Downloading [==> ] 25MB/50MB\r\nbbb222: Pulling fs ", stream="stdout")
-            self.assertIsNotNone(s1)
-            assert s1 is not None
-            self.assertEqual(s1["progressMode"], "determinate")
-            self.assertGreater(float(s1["percent"]), 0.0)
-            self.assertEqual(s1["stage"], "下载镜像层")
+        with self.subTest("docker_pull_progress_parser_non_tty_and_byte_streams"):
+            non_tty = DockerPullProgressParser()
+            assert non_tty.feed_text("Pulling from library/alpine\n", stream="stdout") is None
+            s_init = non_tty.feed_text("aaa111: Pulling fs layer\nbbb222: Pulling fs ", stream="stdout")
+            assert s_init is not None
+            self.assertEqual((s_init["progressMode"], s_init["percent"]), ("indeterminate", None))
+            self.assertIn("0/1 层", s_init["detail"])
 
-            s_partial = parser.feed_text("layer\n", stream="stdout")
-            self.assertIsNotNone(s_partial)
-            assert s_partial is not None
-            self.assertIn("0/2", s_partial["detail"])
-            s2 = parser.feed_text("aaa111: Pull complete\nbbb222: Extracting [===> ] 5MB/10MB\n", stream="stdout")
-            self.assertIsNotNone(s2)
+            s_dl = non_tty.feed_text("layer\naaa111: Verifying Checksum\naaa111: Download complete\n", stream="stdout")
+            assert s_dl is not None
+            self.assertEqual((s_dl["progressMode"], s_dl["percent"], s_dl["stage"]), ("indeterminate", None, "校验并解压镜像层"))
+            self.assertIn("0/2 层", s_dl["detail"])
+            self.assertIn("已下载待解压", s_dl["detail"])
+
+            s_one = non_tty.feed_text("aaa111: Pull complete\n", stream="stdout")
+            assert s_one is not None
+            self.assertEqual((s_one["progressMode"], s_one["percent"], s_one["detail"]), ("determinate", 49.5, "已完成 1/2 层"))
+
+            self.assertIsNone(non_tty.feed_text("bbb222: Pull comp", stream="stdout"))
+            self.assertIsNone(non_tty.feed_text("lete", stream="stdout"))
+            flushed = non_tty.flush()
+            assert flushed is not None
+            self.assertEqual((flushed["progressMode"], flushed["percent"], flushed["detail"]), ("determinate", 99.0, "已完成 2/2 层"))
+
+            byte_parser = DockerPullProgressParser()
+            s1 = byte_parser.feed_text("aaa111: Downloading [==> ] 25MB/50MB\r\nbbb222: Pulling fs layer\n", stream="stdout")
+            assert s1 is not None
+            self.assertEqual((s1["progressMode"], s1["stage"]), ("determinate", "下载镜像层"))
+            self.assertGreater(float(s1["percent"]), 0.0)
+            self.assertIn("0/2 层 ·", s1["detail"])
+            self.assertIn("/", s1["detail"])
+            s2 = byte_parser.feed_text("aaa111: Pull complete\nbbb222: Extracting [===> ] 5MB/10MB\n", stream="stdout")
             assert s2 is not None
             self.assertEqual(s2["stage"], "下载并解压镜像层")
-            self.assertIn("1/2", s2["detail"])
-
-            # Partial trailing line completed without newline must still flush cleanly
-            self.assertIsNone(parser.feed_text("bbb222: Pull comp", stream="stdout"))
-            self.assertIsNone(parser.feed_text("lete", stream="stdout"))
-            flushed = parser.flush()
-            self.assertIsNotNone(flushed)
-            assert flushed is not None
-            self.assertIn("2/2", flushed["detail"])
+            self.assertIn("1/2 层 ·", s2["detail"])
+            byte_flushed = byte_parser.feed_text("bbb222: Pull complete\n", stream="stdout")
+            assert byte_flushed is not None
+            self.assertEqual(byte_flushed["percent"], 99.0)
+            self.assertIn("2/2 层 ·", byte_flushed["detail"])
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

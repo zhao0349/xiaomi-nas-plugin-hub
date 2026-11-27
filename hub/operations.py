@@ -91,7 +91,7 @@ def _parse_docker_byte_pair(text: str) -> tuple[float, float] | None:
 
 
 class DockerPullProgressParser:
-    """Parses real `docker pull` stdout/stderr layer events into aggregate percentage & details."""
+    """Parses `docker pull` layer output into honest step progress (with optional byte totals)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -113,41 +113,49 @@ class DockerPullProgressParser:
 
         entry = self._layers.setdefault(
             layer_id,
-            {"phase": "waiting", "fraction": 0.0, "totalBytes": 0.0, "done": False},
+            {
+                "phase": "waiting",
+                "downloaded": False,
+                "done": False,
+                "currentBytes": 0.0,
+                "totalBytes": 0.0,
+                "hasBytes": False,
+            },
         )
 
         if "pulling fs layer" in low or low == "waiting":
             return True
         if low.startswith("downloading"):
+            entry["phase"] = "downloading"
             pair = _parse_docker_byte_pair(msg)
-            frac = 0.1
             if pair is not None:
                 cur_b, tot_b = pair
+                entry["hasBytes"] = True
                 entry["totalBytes"] = max(entry["totalBytes"], tot_b)
-                ratio = max(0.0, min(1.0, cur_b / tot_b))
-                frac = 0.05 + 0.65 * ratio
-            entry["phase"] = "downloading"
-            entry["fraction"] = max(entry["fraction"], frac)
+                entry["currentBytes"] = max(entry["currentBytes"], min(cur_b, entry["totalBytes"]))
             return True
         if "verifying checksum" in low or "download complete" in low:
             entry["phase"] = "verifying"
-            entry["fraction"] = max(entry["fraction"], 0.72)
+            entry["downloaded"] = True
+            if entry["hasBytes"]:
+                entry["currentBytes"] = entry["totalBytes"]
             return True
         if low.startswith("extracting"):
+            entry["phase"] = "extracting"
+            entry["downloaded"] = True
             pair = _parse_docker_byte_pair(msg)
-            frac = 0.75
             if pair is not None:
                 cur_b, tot_b = pair
+                entry["hasBytes"] = True
                 entry["totalBytes"] = max(entry["totalBytes"], tot_b)
-                ratio = max(0.0, min(1.0, cur_b / tot_b))
-                frac = 0.72 + 0.27 * ratio
-            entry["phase"] = "extracting"
-            entry["fraction"] = max(entry["fraction"], frac)
+                entry["currentBytes"] = max(entry["currentBytes"], min(cur_b, entry["totalBytes"]))
             return True
         if "pull complete" in low or "already exists" in low:
             entry["phase"] = "complete"
-            entry["fraction"] = 1.0
+            entry["downloaded"] = True
             entry["done"] = True
+            if entry["hasBytes"]:
+                entry["currentBytes"] = entry["totalBytes"]
             return True
         return False
 
@@ -189,28 +197,53 @@ class DockerPullProgressParser:
                 "detail": "正在等待镜像层清单…",
             }
         done_layers = sum(1 for item in self._layers.values() if item["done"])
+        downloaded_layers = sum(1 for item in self._layers.values() if item["downloaded"])
         phases = [item["phase"] for item in self._layers.values()]
         if "extracting" in phases:
             stage = "下载并解压镜像层"
-        elif "downloading" in phases or "verifying" in phases:
+        elif "verifying" in phases:
+            stage = "校验并解压镜像层"
+        elif "downloading" in phases:
             stage = "下载镜像层"
         elif done_layers == total_layers:
             stage = "校验镜像摘要"
         else:
-            stage = "准备镜像层"
+            stage = "拉取镜像层"
 
-        weighted_sum = 0.0
-        weight_total = 0.0
-        for item in self._layers.values():
-            w = item["totalBytes"] if item["totalBytes"] > 0 else 64.0 * 1024 * 1024
-            weighted_sum += item["fraction"] * w
-            weight_total += w
-        pct = round(max(0.0, min(99.0, (weighted_sum / weight_total) * 100.0)), 1) if weight_total > 0 else 0.0
+        byte_layers = [item for item in self._layers.values() if item["hasBytes"] and item["totalBytes"] > 0]
+        if not byte_layers:
+            # Non-TTY `docker pull` pipes omit byte progress; report honest layer completion counts.
+            if done_layers == 0:
+                return {
+                    "progressMode": "indeterminate",
+                    "percent": None,
+                    "stage": stage,
+                    "detail": (
+                        f"已完成 0/{total_layers} 层（{downloaded_layers} 层已下载待解压）"
+                        if downloaded_layers > 0
+                        else f"已完成 0/{total_layers} 层（正在拉取镜像层）"
+                    ),
+                }
+            pct = round(min(99.0, (done_layers / total_layers) * 99.0), 1)
+            return {
+                "progressMode": "determinate",
+                "percent": pct,
+                "stage": stage,
+                "detail": f"已完成 {done_layers}/{total_layers} 层",
+            }
+
+        cur_obs = sum(float(item["currentBytes"]) for item in byte_layers)
+        tot_obs = sum(float(item["totalBytes"]) for item in byte_layers)
+        non_byte_layers = [item for item in self._layers.values() if not (item["hasBytes"] and item["totalBytes"] > 0)]
+        mean_obs = tot_obs / len(byte_layers)
+        weighted_cur = cur_obs + sum((mean_obs if item["done"] else 0.0) for item in non_byte_layers)
+        weighted_tot = tot_obs + mean_obs * len(non_byte_layers)
+        pct = round(max(0.0, min(99.0, (weighted_cur / weighted_tot) * 99.0)), 1) if weighted_tot > 0 else 0.0
         return {
             "progressMode": "determinate",
             "percent": pct,
             "stage": stage,
-            "detail": f"已完成 {done_layers}/{total_layers} 层 · {pct:.0f}%",
+            "detail": f"已完成 {done_layers}/{total_layers} 层 · {format_progress_bytes(cur_obs)} / {format_progress_bytes(tot_obs)}",
         }
 
     def snapshot(self) -> dict[str, Any]:
