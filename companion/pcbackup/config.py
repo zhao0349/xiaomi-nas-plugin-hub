@@ -1,0 +1,252 @@
+"""Persistent companion configuration, pairing bundle parser, and local directory authority."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import secrets
+import socket
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from . import PROTOCOL_VERSION
+from .paths import LocalPathSecurityError, atomic_write_bytes, canonicalize_directory, is_reparse_or_symlink
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+DEFAULT_TEMP_EXCLUDE_PATTERNS: list[str] = [
+    "*.tmp",
+    "~$*",
+    "*.crdownload",
+    "*.part",
+    "Thumbs.db",
+    "desktop.ini",
+]
+
+
+class PairingBundleError(ValueError):
+    """Raised when a pairing bundle string is malformed, expired, or insecure."""
+
+
+def validate_https_nas_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned or len(cleaned) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        raise PairingBundleError("NAS HTTPS 地址格式无效")
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise PairingBundleError("NAS HTTPS 地址格式无效") from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+    ):
+        raise PairingBundleError("NAS 连接地址必须使用纯 https://host[:port]（禁止明文 HTTP）")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise PairingBundleError("NAS 端口无效") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise PairingBundleError("NAS 端口超出有效范围")
+    if not parsed.hostname:
+        raise PairingBundleError("NAS 主机名不能为空")
+    return f"https://{parsed.netloc}"
+
+
+def parse_pairing_bundle(raw_bundle: str) -> dict[str, Any]:
+    text = (raw_bundle or "").strip()
+    if not text.startswith("XMHUB-PAIR-V1:"):
+        raise PairingBundleError("配对串格式无效（应以 XMHUB-PAIR-V1: 开头）")
+    b64_part = text.split(":", 1)[1].strip()
+    if not b64_part or len(b64_part) > 4096:
+        raise PairingBundleError("配对串内容为空或长度异常")
+    padded = b64_part + ("=" * (-len(b64_part) % 4))
+    try:
+        raw_json = base64.urlsafe_b64decode(padded.encode("ascii"))
+        doc = json.loads(raw_json.decode("utf-8"))
+    except Exception as exc:
+        raise PairingBundleError("配对串解码失败，请确认已完整复制") from exc
+    if not isinstance(doc, dict):
+        raise PairingBundleError("配对串结构无效")
+    if doc.get("v") != PROTOCOL_VERSION:
+        raise PairingBundleError(f"不支持的配对协议版本: {doc.get('v')!r}")
+    nas_url = validate_https_nas_url(str(doc.get("nasUrl") or ""))
+    cert_sha = str(doc.get("certSha256") or "").strip().lower()
+    if not SHA256_HEX_RE.fullmatch(cert_sha):
+        raise PairingBundleError("配对串缺少有效的 64 位 TLS 证书 SHA-256 指纹")
+    pair_code = str(doc.get("pairCode") or "").strip()
+    if len(pair_code) < 16 or any(ord(c) <= 32 or ord(c) == 127 for c in pair_code):
+        raise PairingBundleError("配对串缺少有效的一次性配对凭据")
+    expires_at = doc.get("expiresAt")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise PairingBundleError("配对串缺少有效过期时间")
+    return {
+        "v": PROTOCOL_VERSION,
+        "nasUrl": nas_url,
+        "certSha256": cert_sha,
+        "pairCode": pair_code,
+        "expiresAt": expires_at,
+    }
+
+
+@dataclass
+class AuthorizedSource:
+    sourceId: str
+    rootPath: str
+    label: str
+    createdAt: int
+    revoked: bool = False
+
+    def is_available(self) -> bool:
+        if self.revoked:
+            return False
+        try:
+            p = Path(self.rootPath)
+            return p.is_dir() and not is_reparse_or_symlink(p)
+        except OSError:
+            return False
+
+    def to_heartbeat_metadata(self) -> dict[str, Any]:
+        return {
+            "sourceId": self.sourceId,
+            "displayName": self.label,
+            "displayPath": self.rootPath,
+            "available": self.is_available(),
+            "revoked": self.revoked,
+            "updatedAt": int(time.time()),
+        }
+
+
+@dataclass
+class CompanionConfig:
+    nasUrl: str = ""
+    certSha256: str = ""
+    deviceId: str = ""
+    deviceName: str = ""
+    ownerId: str = ""
+    protocolVersion: int = PROTOCOL_VERSION
+    authorizedSources: list[AuthorizedSource] = field(default_factory=list)
+    localPausedJobs: list[str] = field(default_factory=list)
+    globalLocalPaused: bool = False
+    filterPatterns: list[str] = field(default_factory=lambda: list(DEFAULT_TEMP_EXCLUDE_PATTERNS))
+    autostartEnabled: bool = False
+    firstCloseNotified: bool = False
+
+
+class CompanionConfigStore:
+    """Atomic JSON persistence for companion settings and local directory authority."""
+
+    def __init__(self, config_file: Path) -> None:
+        self.config_file = Path(config_file)
+        self.config = self._load()
+
+    def _default_device_name(self) -> str:
+        try:
+            name = socket.gethostname().strip()
+            if name:
+                return name[:80]
+        except OSError:
+            pass
+        return "Windows-PC"
+
+    def _load(self) -> CompanionConfig:
+        cfg = CompanionConfig(deviceName=self._default_device_name())
+        if self.config_file.is_symlink() or not self.config_file.is_file():
+            return cfg
+        try:
+            raw = json.loads(self.config_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cfg
+        if not isinstance(raw, dict):
+            return cfg
+        cfg.nasUrl = str(raw.get("nasUrl") or "")
+        cfg.certSha256 = str(raw.get("certSha256") or "").strip().lower()
+        cfg.deviceId = str(raw.get("deviceId") or "")
+        cfg.deviceName = str(raw.get("deviceName") or cfg.deviceName)[:80] or cfg.deviceName
+        cfg.ownerId = str(raw.get("ownerId") or "")
+        cfg.globalLocalPaused = bool(raw.get("globalLocalPaused", False))
+        cfg.autostartEnabled = bool(raw.get("autostartEnabled", False))
+        cfg.firstCloseNotified = bool(raw.get("firstCloseNotified", False))
+        raw_paused = raw.get("localPausedJobs")
+        if isinstance(raw_paused, list):
+            cfg.localPausedJobs = [str(j) for j in raw_paused if isinstance(j, str) and SAFE_ID_RE.fullmatch(j)]
+        raw_pats = raw.get("filterPatterns")
+        if isinstance(raw_pats, list):
+            cfg.filterPatterns = [str(p).strip()[:64] for p in raw_pats if isinstance(p, str) and p.strip()]
+        raw_sources = raw.get("authorizedSources")
+        if isinstance(raw_sources, list):
+            sources: list[AuthorizedSource] = []
+            seen: set[str] = set()
+            for entry in raw_sources:
+                if not isinstance(entry, dict):
+                    continue
+                sid = str(entry.get("sourceId") or "").strip()
+                rpath = str(entry.get("rootPath") or "").strip()
+                label = str(entry.get("label") or "").strip()[:120]
+                if not SAFE_ID_RE.fullmatch(sid) or sid in seen or not rpath:
+                    continue
+                seen.add(sid)
+                sources.append(
+                    AuthorizedSource(
+                        sourceId=sid,
+                        rootPath=rpath,
+                        label=label or Path(rpath).name or rpath,
+                        createdAt=int(entry.get("createdAt") or 0),
+                        revoked=bool(entry.get("revoked", False)),
+                    )
+                )
+            cfg.authorizedSources = sources
+        return cfg
+
+    def save(self) -> None:
+        doc = asdict(self.config)
+        encoded = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        atomic_write_bytes(self.config_file, encoded, mode=0o600)
+
+    def authorize_directory(self, raw_path: str | Path, *, label: str | None = None) -> AuthorizedSource:
+        canonical = canonicalize_directory(raw_path)
+        norm_key = os.path.normcase(str(canonical))
+        clean_label = (label or "").strip()[:120] or canonical.name or str(canonical)
+        for existing in self.config.authorizedSources:
+            if os.path.normcase(existing.rootPath) == norm_key:
+                existing.rootPath = str(canonical)
+                existing.label = clean_label
+                existing.revoked = False
+                self.save()
+                return existing
+        new_src = AuthorizedSource(
+            sourceId=f"src-{secrets.token_hex(6)}",
+            rootPath=str(canonical),
+            label=clean_label,
+            createdAt=int(time.time()),
+            revoked=False,
+        )
+        self.config.authorizedSources.append(new_src)
+        self.save()
+        return new_src
+
+    def revoke_directory(self, source_id: str) -> AuthorizedSource:
+        for src in self.config.authorizedSources:
+            if src.sourceId == source_id:
+                src.revoked = True
+                self.save()
+                return src
+        raise LocalPathSecurityError("SOURCE_NOT_FOUND", f"未找到已授权目录 {source_id}")
+
+    def resolve_authorized_source(self, source_id: str) -> AuthorizedSource:
+        for src in self.config.authorizedSources:
+            if src.sourceId == source_id:
+                if src.revoked:
+                    raise LocalPathSecurityError("SOURCE_REVOKED", f"目录 {src.label} 在本机已撤销授权")
+                return src
+        raise LocalPathSecurityError("SOURCE_NOT_AUTHORIZED", f"目录标识 {source_id} 未在本机授权")

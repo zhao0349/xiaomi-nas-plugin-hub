@@ -1,0 +1,269 @@
+"""Streaming, containment-checked local directory scanner with SQLite hash caching."""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import os
+import stat
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Sequence
+
+from .cache_db import CacheDB
+from .config import AuthorizedSource
+from .paths import (
+    OS_PROTECTED_DIR_NAMES,
+    LocalPathSecurityError,
+    canonicalize_directory,
+    is_cloud_placeholder_or_offline,
+    is_reparse_or_symlink,
+    safe_open_regular_file,
+)
+
+STREAM_BUFFER_BYTES = 65536
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+class ScanInterruptedError(RuntimeError):
+    """Raised when a scan is canceled by pause or shutdown."""
+
+
+@dataclass
+class ScannedFile:
+    rel_path: str
+    full_path: Path
+    size: int
+    mtime_ns: int
+    sha256: str
+
+
+@dataclass
+class ScanIssue:
+    path: str
+    kind: str  # "filtered" | "skipped" | "failed"
+    reason: str
+
+
+@dataclass
+class ScanResult:
+    root_dir: Path
+    files: list[ScannedFile] = field(default_factory=list)
+    filtered_count: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    issues: list[ScanIssue] = field(default_factory=list)
+    total_bytes: int = 0
+
+
+def _matches_filter_pattern(name: str, patterns: Sequence[str]) -> bool:
+    target = name.lower() if os.name == "nt" else name
+    for pat in patterns:
+        cleaned = pat.strip()
+        if not cleaned:
+            continue
+        p = cleaned.lower() if os.name == "nt" else cleaned
+        if fnmatch.fnmatchcase(target, p):
+            return True
+    return False
+
+
+def _validate_nas_rel_constraints(rel_posix: str, seg_name: str) -> str | None:
+    if any(ord(c) < 32 or ord(c) == 127 for c in seg_name):
+        return "文件名包含控制字符，不支持备份"
+    if seg_name.endswith(".del"):
+        return "文件名以保留墓碑后缀 .del 结尾，暂不支持直接上传"
+    try:
+        seg_bytes = len(seg_name.encode("utf-8"))
+        full_bytes = len(rel_posix.encode("utf-8"))
+    except UnicodeEncodeError:
+        return "文件名包含无效 UTF-8 字符"
+    if seg_bytes > 255:
+        return "单级文件名长度超出 255 字节限制"
+    if len(rel_posix) > 512 or full_bytes > 1024:
+        return "相对路径总长度超出 NAS 备份限制"
+    return None
+
+
+def _hash_open_fd(fd: int, expected_size: int) -> str:
+    if expected_size == 0:
+        return EMPTY_SHA256
+    hasher = hashlib.sha256()
+    while True:
+        buf = os.read(fd, STREAM_BUFFER_BYTES)
+        if not buf:
+            break
+        hasher.update(buf)
+    return hasher.hexdigest()
+
+
+def scan_authorized_directory(
+    source: AuthorizedSource,
+    *,
+    cache_db: CacheDB | None = None,
+    filter_patterns: Sequence[str] = (),
+    full_verify: bool = False,
+    stop_event: threading.Event | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> ScanResult:
+    """Walk `source.rootPath` without following symlinks/junctions/reparse points."""
+    root_dir = canonicalize_directory(source.rootPath)
+    result = ScanResult(root_dir=root_dir)
+    queue: deque[tuple[Path, str]] = deque([(root_dir, "")])
+    pending_cache_rows: list[tuple[str, str, int, int, str, int]] = []
+    seen_files = 0
+
+    while queue:
+        if stop_event is not None and stop_event.is_set():
+            raise ScanInterruptedError("扫描已停止")
+        curr_dir, rel_prefix = queue.popleft()
+        try:
+            with os.scandir(curr_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except PermissionError as exc:
+            result.failed_count += 1
+            result.issues.append(ScanIssue(path=rel_prefix or ".", kind="failed", reason=f"目录无权限访问: {exc}"))
+            continue
+        except OSError as exc:
+            result.failed_count += 1
+            result.issues.append(ScanIssue(path=rel_prefix or ".", kind="failed", reason=f"目录读取失败: {exc}"))
+            continue
+
+        for entry in entries:
+            if stop_event is not None and stop_event.is_set():
+                raise ScanInterruptedError("扫描已停止")
+            name = entry.name
+            entry_path = Path(entry.path)
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+
+            if name.lower() in OS_PROTECTED_DIR_NAMES:
+                result.filtered_count += 1
+                continue
+
+            try:
+                lst = os.lstat(entry_path)
+            except OSError as exc:
+                result.skipped_count += 1
+                result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason=f"扫描期间文件状态不可读: {exc}"))
+                continue
+
+            if is_reparse_or_symlink(entry_path, lst):
+                result.skipped_count += 1
+                result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason="跳过符号链接 / NTFS 联接点 / 重解析点"))
+                continue
+
+            if stat.S_ISDIR(lst.st_mode):
+                invalid_reason = _validate_nas_rel_constraints(rel_posix, name)
+                if invalid_reason:
+                    result.skipped_count += 1
+                    result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason=invalid_reason))
+                    continue
+                queue.append((entry_path, rel_posix))
+                continue
+
+            if not stat.S_ISREG(lst.st_mode):
+                result.skipped_count += 1
+                result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason="跳过非常规文件对象"))
+                continue
+
+            if is_cloud_placeholder_or_offline(entry_path, lst):
+                result.skipped_count += 1
+                result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason="跳过未脱机下载的云盘占位文件"))
+                continue
+
+            # Ordinary hidden dotfiles are NOT excluded by default; only explicit temp filter rules apply.
+            if _matches_filter_pattern(name, filter_patterns):
+                result.filtered_count += 1
+                continue
+
+            invalid_reason = _validate_nas_rel_constraints(rel_posix, name)
+            if invalid_reason:
+                result.skipped_count += 1
+                result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason=invalid_reason))
+                continue
+
+            file_size = int(lst.st_size)
+            mtime_ns = int(lst.st_mtime_ns)
+            digest: str | None = None
+
+            if (
+                not full_verify
+                and cache_db is not None
+                and abs(time.time_ns() - mtime_ns) >= 200_000_000
+            ):
+                digest = cache_db.get_cached_hash(
+                    source_id=source.sourceId,
+                    rel_path=rel_posix,
+                    size=file_size,
+                    mtime_ns=mtime_ns,
+                )
+
+            if digest is None:
+                try:
+                    computed_ok = False
+                    for _ in range(2):
+                        fd, fst_before = safe_open_regular_file(root_dir, entry_path)
+                        try:
+                            digest_cand = _hash_open_fd(fd, int(fst_before.st_size))
+                            fst_after = os.fstat(fd)
+                        finally:
+                            os.close(fd)
+                        if (
+                            int(fst_before.st_size) == int(fst_after.st_size)
+                            and int(fst_before.st_mtime_ns) == int(fst_after.st_mtime_ns)
+                        ):
+                            file_size = int(fst_after.st_size)
+                            mtime_ns = int(fst_after.st_mtime_ns)
+                            digest = digest_cand
+                            computed_ok = True
+                            break
+                    if not computed_ok or digest is None:
+                        result.skipped_count += 1
+                        result.issues.append(
+                            ScanIssue(path=rel_posix, kind="skipped", reason="计算摘要期间文件正在被写入")
+                        )
+                        continue
+                except LocalPathSecurityError as exc:
+                    result.skipped_count += 1
+                    result.issues.append(ScanIssue(path=rel_posix, kind="skipped", reason=exc.message))
+                    continue
+                except PermissionError as exc:
+                    result.failed_count += 1
+                    result.issues.append(ScanIssue(path=rel_posix, kind="failed", reason=f"文件被占用或权限不足: {exc}"))
+                    continue
+                except OSError as exc:
+                    result.failed_count += 1
+                    result.issues.append(ScanIssue(path=rel_posix, kind="failed", reason=f"文件读取失败: {exc}"))
+                    continue
+
+                if cache_db is not None:
+                    pending_cache_rows.append(
+                        (source.sourceId, rel_posix, file_size, mtime_ns, digest, int(time.time()))
+                    )
+                    if len(pending_cache_rows) >= 256:
+                        cache_db.upsert_hashes(pending_cache_rows)
+                        pending_cache_rows.clear()
+
+            result.files.append(
+                ScannedFile(
+                    rel_path=rel_posix,
+                    full_path=entry_path,
+                    size=file_size,
+                    mtime_ns=mtime_ns,
+                    sha256=digest,
+                )
+            )
+            result.total_bytes += file_size
+            seen_files += 1
+            if progress_cb is not None and (seen_files % 100 == 0):
+                progress_cb(seen_files, result.total_bytes)
+
+    if cache_db is not None and pending_cache_rows:
+        cache_db.upsert_hashes(pending_cache_rows)
+        pending_cache_rows.clear()
+
+    result.files.sort(key=lambda item: item.rel_path)
+    return result
