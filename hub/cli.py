@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=Path,
         default=None,
-        help="Optional output file path (refuses symlinks, writes mode 0600)",
+        help="Optional output file path (refuses symlink target or direct parent dir, writes mode 0600)",
     )
 
     args = parser.parse_args(argv)
