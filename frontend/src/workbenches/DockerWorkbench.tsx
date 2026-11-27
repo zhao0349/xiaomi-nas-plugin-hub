@@ -503,8 +503,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             sessionOpIdsRef.current.add(op.operationId);
           }
         }
-        setOperations(nextList);
-
         const finishedOps: OperationSnapshot[] = [];
         for (const op of nextList) {
           if (!isOperationActive(op) && prevActiveOpsRef.current.has(op.operationId)) {
@@ -513,6 +511,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           }
         }
 
+        let overviewRefreshed = false;
         if (finishedOps.length > 0) {
           let refreshNeeded = false;
           for (const doneOp of finishedOps) {
@@ -537,11 +536,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 `/api/operations?id=${encodeURIComponent(doneOp.operationId)}`,
                 { timeoutMs: 8000, signal: controller.signal },
               );
+              if (cancelled) {
+                return;
+              }
               const rawConfirm = detailRes.ok ? detailRes.data : null;
               const fallbackKind =
                 doneOp.kind === 'compose_engine_install' ? 'compose_engine_install' : 'compose_up';
               const confirmPayload = parseHostPrivilegeConfirmPayload(rawConfirm, fallbackKind);
-              if (confirmPayload && !pendingCtx?.confirmHostPrivilege) {
+              if (
+                confirmPayload && !pendingCtx?.confirmHostPrivilege &&
+                (doneOp.kind === 'compose_engine_install' || pendingCtx?.yaml)
+              ) {
                 setHostPrivConfirm({
                   payload: confirmPayload,
                   stackName: pendingCtx?.stackName,
@@ -563,11 +568,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             }
           }
           if (refreshNeeded && !cancelled) {
-            void fetchLiveOverview({ clearNoticeOnSuccess: false, signal: controller.signal });
+            overviewRefreshed = await fetchLiveOverview({ clearNoticeOnSuccess: false, signal: controller.signal });
           }
         }
 
-        if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
+        // Publishing the last terminal operation stops this effect and aborts its requests.
+        // A successful overview already includes the latest operation list.
+        if (!cancelled && !overviewRefreshed) {
+          setOperations(nextList);
+        }
+        if (!cancelled) {
           timerId = window.setTimeout(() => {
             void pollOnce();
           }, OPERATION_POLL_INTERVAL_MS);

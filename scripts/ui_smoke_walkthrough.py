@@ -582,6 +582,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         dm_b = MockDeviceMonitorBackend(root / "dm_st")
         dm_srv = dm_mod.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=dm_b, ui_dir=REPO_ROOT / "adapters" / "devicemanager" / "ui", **kw_proxy)
 
+        finish_pull = threading.Event()
+
         def fake_dk(argv: list[str], _t: float) -> tuple[int, str, str]:
             v = argv[1] if len(argv) > 1 else ""
             if v == "ps":
@@ -591,7 +593,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             if v == "inspect":
                 return 0, "99aa|always\n1122|unless-stopped\n", ""
             if v == "images":
-                return 0, json.dumps({"ID": "sha256:aa", "Repository": "jellyfin/jellyfin", "Tag": "10", "Size": "1GB", "CreatedAt": "2026-11-05 10:00:00 +0000 UTC"}) + "\n", ""
+                images = [{"ID": "sha256:aa", "Repository": "jellyfin/jellyfin", "Tag": "10", "Size": "1GB", "CreatedAt": "2026-11-05 10:00:00 +0000 UTC"}]
+                if finish_pull.is_set():
+                    images.append({"ID": "sha256:bb", "Repository": "alpine", "Tag": "latest", "Size": "8MB"})
+                return 0, "\n".join(map(json.dumps, images)), ""
+            if v == "pull":
+                if not finish_pull.wait(timeout=15):
+                    return 1, "", "Timed out waiting for the background operation card"
+                return 0, "aaa111: Pull complete\n", ""
             return 0, "", ""
 
         dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
@@ -804,6 +813,15 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
             time.sleep(0.45)
             dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))
+
+            cdp.eval_js("""document.querySelector('[data-testid="docker-tab-images"]').click()""")
+            wait_u("""Boolean(document.querySelector('[data-testid="docker-image-row-jellyfin/jellyfin"]'))""")
+            cdp.eval_js("""document.querySelector('[data-testid="docker-images-view"] input').focus()""")
+            cdp.call("Input.insertText", {"text": "alpine:latest"})
+            cdp.eval_js("""document.querySelector('[data-testid="docker-pull-image-btn"]').click()""")
+            wait_u("""Boolean(document.querySelector('[data-testid="docker-pull-operation-card"]'))""")
+            finish_pull.set()
+            wait_u("""Boolean(document.querySelector('[data-testid="docker-image-row-alpine"]'))""")
 
             nav(app_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']"); set_theme("light")
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")

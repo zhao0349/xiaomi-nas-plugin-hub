@@ -1446,7 +1446,7 @@ class DockerCtlBackendTest(unittest.TestCase):
     def test_operation_progress_parser_compose_download_conflict_and_restart_recovery(self) -> None:
         with self.subTest("docker_pull_progress_parser_non_tty_and_byte_streams"):
             non_tty = DockerPullProgressParser()
-            assert non_tty.feed_text("Pulling from library/alpine\n", stream="stdout") is None
+            assert non_tty.feed_text("latest: Pulling from library/alpine\n", stream="stdout") is None
             s_init = non_tty.feed_text("aaa111: Pulling fs layer\nbbb222: Pulling fs ", stream="stdout")
             assert s_init is not None
             self.assertEqual((s_init["progressMode"], s_init["percent"]), ("indeterminate", None))

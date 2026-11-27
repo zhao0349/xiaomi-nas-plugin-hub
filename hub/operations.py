@@ -111,20 +111,15 @@ class DockerPullProgressParser:
         if layer_id.lower() in ("digest", "status", "error"):
             return False
 
-        entry = self._layers.setdefault(
-            layer_id,
-            {
-                "phase": "waiting",
-                "downloaded": False,
-                "done": False,
-                "currentBytes": 0.0,
-                "totalBytes": 0.0,
-                "hasBytes": False,
-            },
-        )
+        entry = self._layers.get(layer_id) or {
+            "phase": "waiting",
+            "downloaded": False,
+            "done": False,
+            "currentBytes": 0.0,
+            "totalBytes": 0.0,
+            "hasBytes": False,
+        }
 
-        if "pulling fs layer" in low or low == "waiting":
-            return True
         if low.startswith("downloading"):
             entry["phase"] = "downloading"
             pair = _parse_docker_byte_pair(msg)
@@ -133,14 +128,12 @@ class DockerPullProgressParser:
                 entry["hasBytes"] = True
                 entry["totalBytes"] = max(entry["totalBytes"], tot_b)
                 entry["currentBytes"] = max(entry["currentBytes"], min(cur_b, entry["totalBytes"]))
-            return True
-        if "verifying checksum" in low or "download complete" in low:
+        elif "verifying checksum" in low or "download complete" in low:
             entry["phase"] = "verifying"
             entry["downloaded"] = True
             if entry["hasBytes"]:
                 entry["currentBytes"] = entry["totalBytes"]
-            return True
-        if low.startswith("extracting"):
+        elif low.startswith("extracting"):
             entry["phase"] = "extracting"
             entry["downloaded"] = True
             pair = _parse_docker_byte_pair(msg)
@@ -149,15 +142,17 @@ class DockerPullProgressParser:
                 entry["hasBytes"] = True
                 entry["totalBytes"] = max(entry["totalBytes"], tot_b)
                 entry["currentBytes"] = max(entry["currentBytes"], min(cur_b, entry["totalBytes"]))
-            return True
-        if "pull complete" in low or "already exists" in low:
+        elif "pull complete" in low or "already exists" in low:
             entry["phase"] = "complete"
             entry["downloaded"] = True
             entry["done"] = True
             if entry["hasBytes"]:
                 entry["currentBytes"] = entry["totalBytes"]
-            return True
-        return False
+        elif "pulling fs layer" not in low and low != "waiting":
+            return False
+
+        self._layers[layer_id] = entry
+        return True
 
     def feed_text(self, chunk: str, *, stream: str = "stdout") -> dict[str, Any] | None:
         if not chunk:
