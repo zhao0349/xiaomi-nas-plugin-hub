@@ -743,7 +743,12 @@ def _execute_hub_deploy(
                 pass
         backup_dir = hub_base / f".deploy-backup-{os.getpid()}"
         _remove_path(backup_dir)
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(backup_dir, 0o700)
+            except OSError:
+                pass
         staged_catalog = backup_dir / "staged-catalog"
         tracked_targets: dict[str, Path] = {}
         existed_before: dict[str, bool] = {}
@@ -799,7 +804,9 @@ def _execute_hub_deploy(
                 "restore_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub-restore.service"),
                 "restore_cron": _safe_target(resolved_root, "/etc/cron.d/xiaomi-plugin-hub-restore"),
                 "boot_script": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/boot-restore.sh"),
+                "native_access": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-access.json"),
                 "native_entry": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-entry.json"),
+                "native_projections": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-projections.json"),
                 "hub_icon": _safe_target(resolved_root, "/data/plugin/www/icon/pluginhub.icon"),
             }
             existed_before = {k: p.exists() or p.is_symlink() for k, p in tracked_targets.items()}

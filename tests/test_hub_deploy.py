@@ -363,8 +363,16 @@ class HubDeployTest(unittest.TestCase):
                 )
             self.assertEqual(rot_no_src.exception.code, "TRUST_SOURCE_REQUIRED")
 
-            # Mid-flight failure during rotation rolls back BOTH old anchor and old catalog!
+            # Mid-flight failure during rotation rolls back old anchor, catalog, native-access, and native-projections!
+            access_file = root / "data/plugin/plugin-hub/native-access.json"
+            proj_file = root / "data/plugin/plugin-hub/native-projections.json"
+            orig_access = b'{"user_id":"u10001","allowed_users":["u10001","u10099"]}\n'
+            orig_proj = b'{"xmhub_demoapp":{"status":"running"}}\n'
+            access_file.write_bytes(orig_access)
+            proj_file.write_bytes(orig_proj)
+
             def _boom(_root: Path) -> None:
+                proj_file.write_bytes(b"{}\n")
                 raise RuntimeError("simulated mid-upgrade failure")
 
             with self.assertRaises(deploy_mod.DeployError):
@@ -377,6 +385,8 @@ class HubDeployTest(unittest.TestCase):
                     _post_install_hook=_boom,
                 )
             self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
+            self.assertEqual(access_file.read_bytes(), orig_access)
+            self.assertEqual(proj_file.read_bytes(), orig_proj)
             self.assertTrue((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-1.1.0.bundle.zip").is_file())
             self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-2.0.0.bundle.zip").exists())
 
