@@ -615,6 +615,28 @@ def _sync_clean_catalog_dir(source_catalog: Path, dest_catalog: Path) -> None:
         _remove_path(stage_dir)
 
 
+def _ensure_hub_installed(resolved_root: Path) -> None:
+    cur_dir = _safe_hub_current_target(resolved_root)
+    entry_json = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-entry.json")
+    if not cur_dir.is_dir() or not entry_json.is_file():
+        raise DeployError(
+            "HUB_NOT_INSTALLED",
+            "Plugin Hub is not installed yet; run 'install' instead of 'upgrade'",
+        )
+
+
+def _run_preflight_or_raise(resolved_root: Path, uid: str) -> dict[str, Any]:
+    preflight = run_preflight(resolved_root, user_id=uid)
+    if not preflight["ok"]:
+        failed_msgs = [f"{c['id']}: {c['summary']}" for c in preflight["checks"] if c["status"] == "fail"]
+        raise DeployError(
+            "PREFLIGHT_FAILED",
+            "Preflight checks failed: " + "; ".join(failed_msgs),
+            details={"preflight": preflight},
+        )
+    return preflight
+
+
 def _execute_hub_deploy(
     *,
     action: str,
@@ -634,22 +656,9 @@ def _execute_hub_deploy(
     effective_execute_system = False if isolated_root else bool(execute_system)
 
     if require_existing_hub:
-        cur_dir = _safe_hub_current_target(resolved_root)
-        entry_json = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-entry.json")
-        if not cur_dir.is_dir() or not entry_json.is_file():
-            raise DeployError(
-                "HUB_NOT_INSTALLED",
-                "Plugin Hub is not installed yet; run 'install' instead of 'upgrade'",
-            )
+        _ensure_hub_installed(resolved_root)
 
-    preflight = run_preflight(resolved_root, user_id=uid)
-    if not preflight["ok"]:
-        failed_msgs = [f"{c['id']}: {c['summary']}" for c in preflight["checks"] if c["status"] == "fail"]
-        raise DeployError(
-            "PREFLIGHT_FAILED",
-            "Preflight checks failed: " + "; ".join(failed_msgs),
-            details={"preflight": preflight},
-        )
+    preflight = _run_preflight_or_raise(resolved_root, uid)
 
     anchor_res = resolve_and_verify_trust_anchor(
         resolved_root=resolved_root,
@@ -698,6 +707,12 @@ def _execute_hub_deploy(
         return result_base
 
     with _deploy_lock(resolved_root):
+        if require_existing_hub:
+            _ensure_hub_installed(resolved_root)
+        locked_preflight = _run_preflight_or_raise(resolved_root, uid)
+        if catalog_dir.is_symlink() or not catalog_dir.is_dir():
+            raise DeployError("INVALID_CATALOG", f"Catalog path is not a regular directory: {catalog_dir}")
+
         hub_base = _safe_target(resolved_root, HUB_BASE_POSIX)
         _mkdir_traversable(hub_base, 0o755)
         if os.name != "nt":
@@ -708,28 +723,74 @@ def _execute_hub_deploy(
         backup_dir = hub_base / f".deploy-backup-{os.getpid()}"
         _remove_path(backup_dir)
         backup_dir.mkdir(parents=True, exist_ok=True)
-        tracked_targets = {
-            "anchor": _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX),
-            "catalog": _safe_target(resolved_root, CATALOG_POSIX),
-            "current": _safe_hub_current_target(resolved_root),
-            "nginx": _safe_target(resolved_root, NGINX_CONF_POSIX),
-            "hub_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service"),
-            "restore_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub-restore.service"),
-            "restore_cron": _safe_target(resolved_root, "/etc/cron.d/xiaomi-plugin-hub-restore"),
-            "boot_script": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/boot-restore.sh"),
-            "native_entry": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-entry.json"),
-            "hub_icon": _safe_target(resolved_root, "/data/plugin/www/icon/pluginhub.icon"),
-        }
-        existed_before = {k: p.exists() or p.is_symlink() for k, p in tracked_targets.items()}
-        for k, target in tracked_targets.items():
-            if existed_before[k]:
-                _replace_tree_or_file(target, backup_dir / k)
+        staged_catalog = backup_dir / "staged-catalog"
+        tracked_targets: dict[str, Path] = {}
+        existed_before: dict[str, bool] = {}
+        backup_ready = False
 
         try:
+            shutil.copytree(
+                catalog_dir.resolve(),
+                staged_catalog,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(".deploy-backup-*"),
+            )
+            locked_anchor_res = resolve_and_verify_trust_anchor(
+                resolved_root=resolved_root,
+                isolated_root=isolated_root,
+                catalog_dir=staged_catalog,
+                trusted_public_key=trusted_public_key,
+                public_key_sha256=public_key_sha256,
+                rotate_trust_anchor=rotate_trust_anchor,
+                require_existing=require_existing_hub,
+                allow_rotation=True,
+            )
+            if (
+                locked_anchor_res["previousSha256"] != anchor_res["previousSha256"]
+                or locked_anchor_res["sha256"] != anchor_res["sha256"]
+            ):
+                raise DeployError(
+                    "TRUST_ANCHOR_CHANGED",
+                    "Pinned trust anchor changed concurrently before lock acquisition; please re-run",
+                    exit_code=2,
+                )
+
+            locked_catalog = locked_anchor_res["verifiedCatalog"]
+            locked_pkg_ids = [p["id"] for p in locked_catalog["packages"]]
+            result_base["trustAnchor"] = {
+                "action": locked_anchor_res["action"],
+                "path": locked_anchor_res["anchorPath"],
+                "sha256": locked_anchor_res["sha256"],
+                "previousSha256": locked_anchor_res["previousSha256"],
+            }
+            result_base["catalog"] = {
+                "packageCount": len(locked_pkg_ids),
+                "packages": locked_pkg_ids,
+            }
+            result_base["preflightSummary"] = locked_preflight["summary"]
+
+            tracked_targets = {
+                "anchor": _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX),
+                "catalog": _safe_target(resolved_root, CATALOG_POSIX),
+                "current": _safe_hub_current_target(resolved_root),
+                "nginx": _safe_target(resolved_root, NGINX_CONF_POSIX),
+                "hub_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service"),
+                "restore_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub-restore.service"),
+                "restore_cron": _safe_target(resolved_root, "/etc/cron.d/xiaomi-plugin-hub-restore"),
+                "boot_script": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/boot-restore.sh"),
+                "native_entry": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-entry.json"),
+                "hub_icon": _safe_target(resolved_root, "/data/plugin/www/icon/pluginhub.icon"),
+            }
+            existed_before = {k: p.exists() or p.is_symlink() for k, p in tracked_targets.items()}
+            for k, target in tracked_targets.items():
+                if existed_before[k]:
+                    _replace_tree_or_file(target, backup_dir / k)
+            backup_ready = True
+
             _remove_path(tracked_targets["current"])
-            native_entry.install(uid, resolved_root, catalog_dir.resolve())
-            _sync_clean_catalog_dir(catalog_dir.resolve(), tracked_targets["catalog"])
-            _atomic_write_file_bytes(tracked_targets["anchor"], anchor_res["pemBytes"], mode=0o644)
+            native_entry.install(uid, resolved_root, staged_catalog)
+            _sync_clean_catalog_dir(staged_catalog, tracked_targets["catalog"])
+            _atomic_write_file_bytes(tracked_targets["anchor"], locked_anchor_res["pemBytes"], mode=0o644)
             if _post_install_hook is not None:
                 _post_install_hook(resolved_root)
 
@@ -742,24 +803,28 @@ def _execute_hub_deploy(
                 _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
         except Exception as exc:
-            for k, target in tracked_targets.items():
-                try:
-                    if existed_before[k]:
-                        _replace_tree_or_file(backup_dir / k, target)
-                    else:
-                        _remove_path(target)
-                except Exception:
-                    pass
-            if effective_execute_system:
-                _run_sys_best_effort(["/usr/bin/systemctl", "daemon-reload"])
-                if existed_before["nginx"]:
-                    _run_sys_best_effort(["nginx", "-t"])
-                    _run_sys_best_effort(["/usr/bin/systemctl", "reload", "nginx"])
-                if existed_before["hub_service"]:
-                    _run_sys_best_effort(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"])
+            if backup_ready:
+                for k, target in tracked_targets.items():
+                    try:
+                        if existed_before[k]:
+                            _replace_tree_or_file(backup_dir / k, target)
+                        else:
+                            _remove_path(target)
+                    except Exception:
+                        pass
+                if effective_execute_system:
+                    _run_sys_best_effort(["/usr/bin/systemctl", "daemon-reload"])
+                    if existed_before.get("nginx"):
+                        _run_sys_best_effort(["nginx", "-t"])
+                        _run_sys_best_effort(["/usr/bin/systemctl", "reload", "nginx"])
+                    if existed_before.get("hub_service"):
+                        _run_sys_best_effort(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"])
+                if isinstance(exc, DeployError):
+                    raise
+                raise DeployError("DEPLOY_FAILED", f"{action} failed and was rolled back: {exc}") from exc
             if isinstance(exc, DeployError):
                 raise
-            raise DeployError("DEPLOY_FAILED", f"{action} failed and was rolled back: {exc}") from exc
+            raise DeployError("DEPLOY_FAILED", f"{action} failed before applying changes: {exc}") from exc
         finally:
             _remove_path(backup_dir)
 
@@ -832,10 +897,7 @@ def deploy_repair(
     resolved_root, isolated_root = _validate_root(root)
     effective_execute_system = False if isolated_root else bool(execute_system)
 
-    preflight = run_preflight(resolved_root, user_id=uid)
-    if not preflight["ok"]:
-        failed_msgs = [f"{c['id']}: {c['summary']}" for c in preflight["checks"] if c["status"] == "fail"]
-        raise DeployError("PREFLIGHT_FAILED", "Preflight checks failed: " + "; ".join(failed_msgs))
+    preflight = _run_preflight_or_raise(resolved_root, uid)
 
     installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
     anchor_res = resolve_and_verify_trust_anchor(
@@ -873,6 +935,25 @@ def deploy_repair(
         return result
 
     with _deploy_lock(resolved_root):
+        _run_preflight_or_raise(resolved_root, uid)
+        installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
+        locked_anchor_res = resolve_and_verify_trust_anchor(
+            resolved_root=resolved_root,
+            isolated_root=isolated_root,
+            catalog_dir=installed_catalog,
+            rotate_trust_anchor=False,
+            require_existing=True,
+            allow_rotation=False,
+        )
+        if locked_anchor_res["sha256"] != anchor_res["sha256"]:
+            raise DeployError(
+                "TRUST_ANCHOR_CHANGED",
+                "Pinned trust anchor changed concurrently before lock acquisition; please re-run",
+                exit_code=2,
+            )
+        anchor_path = Path(locked_anchor_res["anchorPath"])
+        managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
+        result["managedPlugins"] = managed_ids
         _safe_hub_current_target(resolved_root)
         native_entry.install(uid, resolved_root, installed_catalog)
         installer = HubInstaller(
@@ -944,6 +1025,9 @@ def deploy_uninstall(
         return result
 
     with _deploy_lock(resolved_root):
+        managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
+        result["managedPlugins"] = managed_ids
+        result["willUninstallPlugins"] = managed_ids if uninstall_plugins else []
         uninstalled: list[str] = []
         if uninstall_plugins and managed_ids:
             installer = HubInstaller(

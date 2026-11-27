@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -524,6 +525,81 @@ class HubDeployTest(unittest.TestCase):
                 )
             self.assertIn(exc_ctx.exception.code, ("PREFLIGHT_FAILED", "UNSAFE_SYMLINK"))
             self.assertIn("Refusing symlink", str(exc_ctx.exception))
+
+    def test_in_lock_reverification_blocks_concurrent_anchor_change_and_catalog_toctou(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            root.mkdir()
+            deploy_mod.deploy_install(
+                user_id="u10001",
+                catalog_dir=self._cat_v1,
+                root=root,
+                public_key_sha256=self._fp_v1,
+            )
+
+            anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
+            orig_lock = deploy_mod._deploy_lock
+
+            @contextlib.contextmanager
+            def _rotate_before_lock(r: Path):
+                anchor.write_bytes(self._pub_v2.read_bytes())
+                with orig_lock(r):
+                    yield
+
+            with patch.object(deploy_mod, "_deploy_lock", side_effect=_rotate_before_lock):
+                with self.assertRaises(deploy_mod.DeployError) as changed_exc:
+                    deploy_mod.deploy_upgrade(
+                        user_id="u10001",
+                        catalog_dir=self._cat_v2_newkey,
+                        root=root,
+                        trusted_public_key=self._pub_v2,
+                        rotate_trust_anchor=True,
+                    )
+            self.assertEqual(changed_exc.exception.code, "TRUST_ANCHOR_CHANGED")
+            self.assertEqual(changed_exc.exception.exit_code, 2)
+            self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
+
+            # Restore v1 anchor so pre-lock repair sees v1, while concurrent process upgrades catalog+anchor to v2
+            anchor.write_bytes(self._pub_v1.read_bytes())
+            installed_cat = root / "data/plugin/plugin-hub/catalog"
+
+            @contextlib.contextmanager
+            def _concurrent_upgrade_to_v2(r: Path):
+                shutil.rmtree(installed_cat)
+                shutil.copytree(self._cat_v2_newkey, installed_cat)
+                anchor.write_bytes(self._pub_v2.read_bytes())
+                with orig_lock(r):
+                    yield
+
+            with patch.object(deploy_mod, "_deploy_lock", side_effect=_concurrent_upgrade_to_v2):
+                with self.assertRaises(deploy_mod.DeployError) as repair_exc:
+                    deploy_mod.deploy_repair(user_id="u10001", root=root)
+            self.assertEqual(repair_exc.exception.code, "TRUST_ANCHOR_CHANGED")
+            self.assertEqual(repair_exc.exception.exit_code, 2)
+
+            tamper_root = work / "nas-tamper"
+            tamper_root.mkdir()
+            cat_copy = work / "cat-toctou"
+            shutil.copytree(self._cat_v1, cat_copy)
+
+            @contextlib.contextmanager
+            def _tamper_before_lock(r: Path):
+                (cat_copy / "evil.txt").write_text("late-tamper", encoding="utf-8")
+                with orig_lock(r):
+                    yield
+
+            with patch.object(deploy_mod, "_deploy_lock", side_effect=_tamper_before_lock):
+                with self.assertRaises(deploy_mod.DeployError) as tamper_exc:
+                    deploy_mod.deploy_install(
+                        user_id="u10001",
+                        catalog_dir=cat_copy,
+                        root=tamper_root,
+                        public_key_sha256=self._fp_v1,
+                    )
+            self.assertEqual(tamper_exc.exception.code, "CATALOG_VERIFICATION_FAILED")
+            self.assertFalse((tamper_root / "data/plugin/plugin-hub/native-entry.json").exists())
+            self.assertFalse((tamper_root / "data/plugin/plugin-hub/trusted-repository-public.pem").exists())
 
 
 if __name__ == "__main__":
